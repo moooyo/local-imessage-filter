@@ -144,7 +144,7 @@ private struct AIEngineSettingsTab: View {
                                 Text("局域网 / 本机 API 接口")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.green)
-                                Text("当前 Base URL 位于本机或局域网内，数据仅在内网流转；批量扫描将采用 10 条/批快速筛选并支持自定义并发数。")
+                                Text("当前 Base URL 位于本机或局域网内，数据仅在内网流转；批量扫描支持自定义每批条数与高并发满速执行。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -168,7 +168,7 @@ private struct AIEngineSettingsTab: View {
                     }
                 }
 
-                Section("API 配置（批量重扫 10 条/批 + 失败自动回退）") {
+                Section("API 配置（高并发批量快筛 + 失败自动回退）") {
                     Picker("服务商预设", selection: Binding(
                         get: { store.settings.cloudProvider },
                         set: { provider in
@@ -208,10 +208,24 @@ private struct AIEngineSettingsTab: View {
                             get: { store.settings.clampedCloudConcurrency },
                             set: { val in store.updateSettings { $0.cloudConcurrency = val } }
                         ),
-                        in: 1...16
+                        in: 1...32
                     ) {
                         LabeledContent("批量扫描并发数") {
                             Text("\(store.settings.clampedCloudConcurrency) 路")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Stepper(
+                        value: Binding(
+                            get: { store.settings.clampedCloudBatchSize },
+                            set: { val in store.updateSettings { $0.cloudBatchSize = val } }
+                        ),
+                        in: 1...24
+                    ) {
+                        LabeledContent("快筛每批条数") {
+                            Text("\(store.settings.clampedCloudBatchSize) 条/批")
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }

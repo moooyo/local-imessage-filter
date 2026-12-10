@@ -57,6 +57,7 @@ public final class DatabaseService: @unchecked Sendable {
         }
         self.db = handle
         try execute("PRAGMA journal_mode = WAL;")
+        try execute("PRAGMA synchronous = NORMAL;")
         try execute("PRAGMA busy_timeout = 3000;")
     }
 
@@ -272,6 +273,49 @@ public final class DatabaseService: @unchecked Sendable {
 
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw lastError()
+            }
+        }
+    }
+
+    public func upsertScanLogs(_ entries: [ScanLogEntry]) throws {
+        guard !entries.isEmpty else { return }
+        try queue.sync {
+            try execute("BEGIN IMMEDIATE;")
+            do {
+                let sql = """
+                INSERT INTO scan_logs (id, timestamp, outcome, source_message_id, content_hash, payload)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(id) DO UPDATE SET
+                    timestamp = excluded.timestamp,
+                    outcome = excluded.outcome,
+                    source_message_id = excluded.source_message_id,
+                    content_hash = excluded.content_hash,
+                    payload = excluded.payload;
+                """
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                    throw lastError()
+                }
+                defer { sqlite3_finalize(stmt) }
+
+                for entry in entries {
+                    let data = try encoder.encode(entry)
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    bindText(stmt, index: 1, value: entry.id.uuidString)
+                    sqlite3_bind_double(stmt, 2, entry.timestamp.timeIntervalSince1970)
+                    bindText(stmt, index: 3, value: entry.outcome.rawValue)
+                    bindOptionalText(stmt, index: 4, value: entry.sourceMessageID)
+                    bindText(stmt, index: 5, value: entry.contentHash)
+                    bindBlob(stmt, index: 6, data: data)
+                    guard sqlite3_step(stmt) == SQLITE_DONE else {
+                        throw lastError()
+                    }
+                }
+                try execute("COMMIT;")
+            } catch {
+                try? execute("ROLLBACK;")
+                throw error
             }
         }
     }

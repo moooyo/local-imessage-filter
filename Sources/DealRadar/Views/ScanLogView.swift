@@ -10,48 +10,52 @@ struct ScanLogListView: View {
     }
 
     var body: some View {
-        Group {
-            if filteredLogs.isEmpty {
-                ContentUnavailableView(
-                    "暂无扫描记录",
-                    systemImage: "doc.text.magnifyingglass",
-                    description: Text("AI 判定为非优惠或识别失败的消息会记录在这里，方便核对和一键捞回。")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(selection: $store.selectedLogID) {
-                    ForEach(filteredLogs) { entry in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(entry.sender.isEmpty ? entry.sourceKind.displayName : entry.sender)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                outcomeBadge(entry.outcome)
+        VStack(spacing: 0) {
+            WorkspaceBannerStack(store: store)
+
+            Group {
+                if filteredLogs.isEmpty {
+                    ContentUnavailableView(
+                        "暂无扫描记录",
+                        systemImage: "doc.text.magnifyingglass",
+                        description: Text("AI 判定为非优惠或识别失败的消息会记录在这里，方便核对和一键捞回。")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(selection: $store.selectedLogID) {
+                        ForEach(filteredLogs) { entry in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(entry.sender.isEmpty ? entry.sourceKind.displayName : entry.sender)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    outcomeBadge(entry.outcome)
+                                }
+                                Text(entry.snippet)
+                                    .font(.callout)
+                                    .lineLimit(2)
+                                if !entry.aiReason.isEmpty {
+                                    Text(entry.aiReason)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                } else if let err = entry.errorMessage {
+                                    Text(err)
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                        .lineLimit(1)
+                                }
+                                Text(entry.timestamp, format: .dateTime.month().day().hour().minute())
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
                             }
-                            Text(entry.snippet)
-                                .font(.callout)
-                                .lineLimit(2)
-                            if !entry.aiReason.isEmpty {
-                                Text(entry.aiReason)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            } else if let err = entry.errorMessage {
-                                Text(err)
-                                    .font(.caption)
-                                    .foregroundStyle(.red)
-                                    .lineLimit(1)
-                            }
-                            Text(entry.timestamp, format: .dateTime.month().day().hour().minute())
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                            .padding(.vertical, 4)
+                            .tag(entry.id)
                         }
-                        .padding(.vertical, 4)
-                        .tag(entry.id)
                     }
+                    .listStyle(.inset)
                 }
-                .listStyle(.inset)
             }
         }
         .navigationTitle("扫描记录")

@@ -283,9 +283,17 @@ struct DealRadarCoreTests {
         var settings = AppSettings()
         settings.cloudConcurrency = 0
         #expect(settings.clampedCloudConcurrency == 1)
-        settings.cloudConcurrency = 32
-        #expect(settings.clampedCloudConcurrency == 16)
-        settings.cloudConcurrency = 8
-        #expect(settings.clampedCloudConcurrency == 8)
+        settings.cloudConcurrency = 64
+        #expect(settings.clampedCloudConcurrency == 32)
+        settings.cloudConcurrency = 20
+        #expect(settings.clampedCloudConcurrency == 20)
+
+        settings.cloudBatchSize = 0
+        #expect(settings.clampedCloudBatchSize == 1)
+        settings.cloudBatchSize = 40
+        #expect(settings.clampedCloudBatchSize == 24)
+        settings.cloudBatchSize = 20
+        #expect(settings.clampedCloudBatchSize == 20)
+        #expect(settings.cloudBatchMaxChars == 5600)
     }
 }

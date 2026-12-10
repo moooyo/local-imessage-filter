@@ -71,11 +71,11 @@ struct RescanSheet: View {
                         }
                         if store.settings.aiEngineMode == .cloudAPI {
                             if store.settings.isLocalOrLANEndpoint {
-                                Text("当前使用局域网 AI（10 条/批 · \(store.settings.clampedCloudConcurrency) 路并发），数据不出内网。")
+                                Text("当前使用局域网 AI（\(store.settings.clampedCloudBatchSize) 条/批 · \(store.settings.clampedCloudConcurrency) 路并发），数据不出内网。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else {
-                                Text("当前使用云端 API（\(store.settings.cloudProvider.displayName) · 10 条/批 · \(store.settings.clampedCloudConcurrency) 路并发），批量扫描将把消息发往第三方服务器并消耗额度。")
+                                Text("当前使用云端 API（\(store.settings.cloudProvider.displayName) · \(store.settings.clampedCloudBatchSize) 条/批 · \(store.settings.clampedCloudConcurrency) 路并发），批量扫描将把消息发往第三方服务器并消耗额度。")
                                     .font(.caption)
                                     .foregroundStyle(.orange)
                             }

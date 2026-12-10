@@ -770,7 +770,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var cloudProvider: CloudAPIProvider = .openAICompatible
     public var cloudBaseURL: String = CloudAPIProvider.openAICompatible.defaultBaseURL
     public var cloudModel: String = CloudAPIProvider.openAICompatible.defaultModel
-    public var cloudConcurrency: Int = 6
+    public var cloudConcurrency: Int = 8
+    public var cloudBatchSize: Int = 16
     public var cloudPrivacyAcknowledged: Bool = false
     public var enabledDomains: Set<DealDomain> = Set(DealDomain.allCases)
     public var userPreferencePrompt: String = ""
@@ -782,7 +783,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public init() {}
 
     public var clampedCloudConcurrency: Int {
-        min(16, max(1, cloudConcurrency))
+        min(32, max(1, cloudConcurrency))
+    }
+
+    public var clampedCloudBatchSize: Int {
+        min(24, max(1, cloudBatchSize))
+    }
+
+    public var cloudBatchMaxChars: Int {
+        max(1200, clampedCloudBatchSize * 280)
     }
 
     public var isLocalOrLANEndpoint: Bool {

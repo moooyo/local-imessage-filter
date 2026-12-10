@@ -747,6 +747,8 @@ public final class DealStore {
                 var foundCount = 0
                 var analyzedCount = 0
                 var skippedCount = 0
+                var failedCount = 0
+                var consecutiveFailures = 0
 
                 let persistedProcessed = database.loadProcessedNonFailedKeys()
                 let dealMessageIDs = Set(deals.compactMap(\.sourceMessageID))
@@ -780,137 +782,189 @@ public final class DealStore {
                 }
 
                 if settingsSnapshot.aiEngineMode == .appleOnDevice || settingsSnapshot.aiEngineMode == .cloudAPI {
-                    // Historical backfill: dense batch Stage-1 triage (Apple AI: 6/batch <=1200 chars;
-                    // Cloud/LAN API: 10/batch <=2400 chars) with automatic per-item fallback on error/guardrail.
+                    // Decoupled unified concurrency pool: Stage-1 dense/compact batch triage and Stage-2 full
+                    // extraction share all worker slots so high-speed LAN/Cloud APIs stay 100% saturated
+                    // with zero head-of-line blocking when multiple deals hit in the same batch.
+                    enum BatchPoolEvent: Sendable {
+                        case triageCompleted(
+                            rejected: [IncomingMessage],
+                            hits: [IncomingMessage],
+                            failures: [(IncomingMessage, Error)]
+                        )
+                        case extractionCompleted(IncomingMessage, Result<DealAnalysisResult, Error>)
+                    }
+
                     let isCloudMode = settingsSnapshot.aiEngineMode == .cloudAPI
-                    let batchMaxCount = isCloudMode ? 10 : 6
-                    let batchMaxChars = isCloudMode ? 2400 : 1200
+                    let batchMaxCount = isCloudMode ? settingsSnapshot.clampedCloudBatchSize : 6
+                    let batchMaxChars = isCloudMode ? settingsSnapshot.cloudBatchMaxChars : 1200
 
                     let textOnlyMessages = toAnalyze.filter { $0.attachmentPaths.isEmpty }
                     let imageMessages = toAnalyze.filter { !$0.attachmentPaths.isEmpty }
 
-                    var workUnits: [[IncomingMessage]] = AIAnalyzerService.makeDenseTriageChunks(
+                    let triageChunks: [[IncomingMessage]] = AIAnalyzerService.makeDenseTriageChunks(
                         items: textOnlyMessages,
                         maxCount: batchMaxCount,
                         maxChars: batchMaxChars,
                         textLength: { $0.text.count }
                     )
-                    for imgMsg in imageMessages {
-                        workUnits.append([imgMsg])
-                    }
 
-                    await withTaskGroup(of: [(IncomingMessage, Result<DealAnalysisResult, Error>)].self) { group in
-                        var nextUnit = 0
+                    await withTaskGroup(of: BatchPoolEvent.self) { group in
+                        var nextChunkIndex = 0
+                        var pendingStage2: [IncomingMessage] = imageMessages
+                        var activeTasks = 0
                         var lastProgressFlush = Date.distantPast
 
-                        func enqueueUnit(_ unit: [IncomingMessage], into group: inout TaskGroup<[(IncomingMessage, Result<DealAnalysisResult, Error>)]>) {
+                        func enqueueExtraction(_ message: IncomingMessage, into group: inout TaskGroup<BatchPoolEvent>) {
+                            activeTasks += 1
                             group.addTask {
-                                if unit.count == 1 && !unit[0].attachmentPaths.isEmpty {
-                                    let message = unit[0]
-                                    let input = DealAnalysisInput(
-                                        sender: message.sender,
-                                        text: message.text,
-                                        imageURLs: message.attachmentPaths.map { URL(fileURLWithPath: $0) },
-                                        receivedAt: message.date,
-                                        sourceKind: .messages,
-                                        sourceMessageID: message.sourceMessageID
-                                    )
-                                    do {
-                                        let res = try await analyzer.analyze(input: input, settings: settingsSnapshot, skipStage1Triage: true)
-                                        return [(message, .success(res))]
-                                    } catch {
-                                        return [(message, .failure(error))]
-                                    }
+                                let input = DealAnalysisInput(
+                                    sender: message.sender,
+                                    text: message.text,
+                                    imageURLs: message.attachmentPaths.map { URL(fileURLWithPath: $0) },
+                                    receivedAt: message.date,
+                                    sourceKind: .messages,
+                                    sourceMessageID: message.sourceMessageID
+                                )
+                                do {
+                                    let res = try await analyzer.analyze(input: input, settings: settingsSnapshot, skipStage1Triage: true)
+                                    return .extractionCompleted(message, .success(res))
+                                } catch {
+                                    return .extractionCompleted(message, .failure(error))
                                 }
+                            }
+                        }
 
+                        func enqueueTriageChunk(_ chunk: [IncomingMessage], into group: inout TaskGroup<BatchPoolEvent>) {
+                            activeTasks += 1
+                            group.addTask {
                                 let verdicts: [Result<Bool, Error>] = if isCloudMode {
                                     await analyzer.triageChunkWithCloudAPI(
-                                        texts: unit.map(\.text),
+                                        texts: chunk.map(\.text),
                                         settings: settingsSnapshot
                                     )
                                 } else {
                                     await analyzer.triageChunkWithAppleOnDevice(
-                                        texts: unit.map(\.text),
+                                        texts: chunk.map(\.text),
                                         settings: settingsSnapshot
                                     )
                                 }
-                                var outputs: [(IncomingMessage, Result<DealAnalysisResult, Error>)] = []
-                                outputs.reserveCapacity(unit.count)
 
-                                for (message, verdict) in zip(unit, verdicts) {
-                                    if Task.isCancelled { break }
+                                var rejected: [IncomingMessage] = []
+                                var hits: [IncomingMessage] = []
+                                var failures: [(IncomingMessage, Error)] = []
+                                for (message, verdict) in zip(chunk, verdicts) {
                                     switch verdict {
-                                    case .success(false):
-                                        outputs.append((message, .success(DealAnalysisResult(
-                                            isDeal: false,
-                                            offerKind: .reward,
-                                            campaignDetails: nil,
-                                            isCompletionNotice: false,
-                                            completedCampaignHint: "",
-                                            confidence: 0,
-                                            reason: "批量快筛判定为非目标优惠",
-                                            issuerName: "",
-                                            domain: .bank,
-                                            title: "",
-                                            benefitSummary: "",
-                                            conditions: [],
-                                            startTime: nil,
-                                            expireTime: nil,
-                                            rawTimeText: "",
-                                            actionEntries: [],
-                                            needsReview: false,
-                                            ocrText: "",
-                                            providerName: providerFallback
-                                        ))))
-                                    case .success(true):
-                                        let input = DealAnalysisInput(
-                                            sender: message.sender,
-                                            text: message.text,
-                                            imageURLs: [],
-                                            receivedAt: message.date,
-                                            sourceKind: .messages,
-                                            sourceMessageID: message.sourceMessageID
-                                        )
-                                        do {
-                                            let full = try await analyzer.analyze(input: input, settings: settingsSnapshot, skipStage1Triage: true)
-                                            outputs.append((message, .success(full)))
-                                        } catch {
-                                            outputs.append((message, .failure(error)))
-                                        }
-                                    case .failure(let error):
-                                        outputs.append((message, .failure(error)))
+                                    case .success(false): rejected.append(message)
+                                    case .success(true): hits.append(message)
+                                    case .failure(let err): failures.append((message, err))
                                     }
                                 }
-                                return outputs
+                                return .triageCompleted(rejected: rejected, hits: hits, failures: failures)
                             }
                         }
 
-                        var active = 0
-                        while active < maxConcurrency && nextUnit < workUnits.count {
-                            enqueueUnit(workUnits[nextUnit], into: &group)
-                            nextUnit += 1
-                            active += 1
+                        func fillPool(into group: inout TaskGroup<BatchPoolEvent>) {
+                            while activeTasks < maxConcurrency {
+                                // Prioritize Stage-2 extractions so discovered deals stream into the UI immediately.
+                                if !pendingStage2.isEmpty {
+                                    let nextMsg = pendingStage2.removeFirst()
+                                    enqueueExtraction(nextMsg, into: &group)
+                                } else if nextChunkIndex < triageChunks.count {
+                                    let chunk = triageChunks[nextChunkIndex]
+                                    nextChunkIndex += 1
+                                    enqueueTriageChunk(chunk, into: &group)
+                                } else {
+                                    break
+                                }
+                            }
                         }
 
-                        while let batchResults = await group.next() {
-                            var batchFoundAny = false
-                            for (message, result) in batchResults {
+                        fillPool(into: &group)
+
+                        while let event = await group.next() {
+                            activeTasks -= 1
+                            var foundNewDeal = false
+
+                            switch event {
+                            case .triageCompleted(let rejected, let hits, let failures):
+                                if !rejected.isEmpty || !hits.isEmpty {
+                                    consecutiveFailures = 0
+                                }
+                                if !rejected.isEmpty {
+                                    analyzedCount += rejected.count
+                                    let now = Date()
+                                    let rejectedLogs: [ScanLogEntry] = rejected.map { message in
+                                        let baseText = message.text.isEmpty ? "[图片] \(message.attachmentPaths.count) 张" : message.text
+                                        let snippet = baseText.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                                        return ScanLogEntry(
+                                            timestamp: now,
+                                            sourceKind: .messages,
+                                            sender: message.sender,
+                                            sourceMessageID: message.sourceMessageID,
+                                            contentHash: DeduplicationService.contentHash(text: message.text, imagePaths: message.attachmentPaths),
+                                            snippet: String(snippet.prefix(120)),
+                                            rawText: message.text,
+                                            imageFilePaths: message.attachmentPaths,
+                                            outcome: .notDeal,
+                                            aiReason: "批量快筛判定为非目标优惠",
+                                            errorMessage: nil,
+                                            providerName: providerFallback,
+                                            linkedDealID: nil
+                                        )
+                                    }
+                                    try? database.upsertScanLogs(rejectedLogs)
+                                    if selectedDestination == .scanLog {
+                                        scanLogs.insert(contentsOf: rejectedLogs, at: 0)
+                                        if scanLogs.count > 500 {
+                                            scanLogs = Array(scanLogs.prefix(500))
+                                        }
+                                    }
+                                }
+                                for (message, err) in failures {
+                                    analyzedCount += 1
+                                    failedCount += 1
+                                    consecutiveFailures += 1
+                                    _ = applyAnalysisResult(
+                                        .failure(err),
+                                        for: message,
+                                        notifyUser: false,
+                                        fallbackProviderName: providerFallback,
+                                        deferLogUIRefresh: selectedDestination != .scanLog,
+                                        suppressGlobalErrorBanner: consecutiveFailures < 5
+                                    )
+                                }
+                                if !hits.isEmpty {
+                                    pendingStage2.append(contentsOf: hits)
+                                }
+
+                            case .extractionCompleted(let message, let result):
                                 analyzedCount += 1
+                                switch result {
+                                case .success:
+                                    consecutiveFailures = 0
+                                case .failure:
+                                    failedCount += 1
+                                    consecutiveFailures += 1
+                                }
                                 let found = applyAnalysisResult(
                                     result,
                                     for: message,
                                     notifyUser: false,
                                     fallbackProviderName: providerFallback,
-                                    deferLogUIRefresh: selectedDestination != .scanLog
+                                    deferLogUIRefresh: selectedDestination != .scanLog,
+                                    suppressGlobalErrorBanner: consecutiveFailures < 5
                                 )
                                 if found {
                                     foundCount += 1
-                                    batchFoundAny = true
+                                    foundNewDeal = true
+                                    if selectedDealID == nil {
+                                        syncSelectionWithFilteredList()
+                                    }
                                 }
                             }
 
                             let now = Date()
-                            if batchFoundAny || now.timeIntervalSince(lastProgressFlush) >= 0.25 || (skippedCount + analyzedCount) == messages.count {
+                            if foundNewDeal || now.timeIntervalSince(lastProgressFlush) >= 0.25 || (skippedCount + analyzedCount) == messages.count {
                                 scanProgress?.completed = skippedCount + analyzedCount
                                 scanProgress?.newlyFound = foundCount
                                 lastProgressFlush = now
@@ -929,10 +983,8 @@ public final class DealStore {
                                 break
                             }
 
-                            if nextUnit < workUnits.count {
-                                enqueueUnit(workUnits[nextUnit], into: &group)
-                                nextUnit += 1
-                            }
+                            fillPool(into: &group)
+                            await Task.yield()
                         }
                     }
                 } else {
@@ -979,12 +1031,19 @@ public final class DealStore {
                             var lastProgressFlush = Date.distantPast
                             while let (message, result) = await group.next() {
                                 analyzedCount += 1
+                                switch result {
+                                case .success: consecutiveFailures = 0
+                                case .failure:
+                                    failedCount += 1
+                                    consecutiveFailures += 1
+                                }
                                 let found = applyAnalysisResult(
                                     result,
                                     for: message,
                                     notifyUser: false,
                                     fallbackProviderName: providerFallback,
-                                    deferLogUIRefresh: selectedDestination != .scanLog
+                                    deferLogUIRefresh: selectedDestination != .scanLog,
+                                    suppressGlobalErrorBanner: consecutiveFailures < 5
                                 )
                                 if found { foundCount += 1 }
 
@@ -1044,15 +1103,16 @@ public final class DealStore {
 
                 let finalFound = scanProgress?.newlyFound ?? 0
                 scanProgress = nil
+                let failedSuffix = failedCount > 0 ? "（\(failedCount) 条失败，可在扫描记录重扫）" : ""
                 let summary: String
                 if Task.isCancelled {
-                    summary = "已取消扫描：分析 \(analyzedCount) 条，发现 \(finalFound) 条优惠"
+                    summary = "已取消扫描：分析 \(analyzedCount) 条，发现 \(finalFound) 条优惠\(failedSuffix)"
                 } else if skippedCount > 0 && analyzedCount == 0 {
                     summary = "共 \(skippedCount) 条均已扫描过，如需重跑请选「含此前判定非优惠项」或「全量重新分析」"
                 } else if skippedCount > 0 {
-                    summary = "扫描完成：分析 \(analyzedCount) 条（跳过 \(skippedCount) 条已扫），发现 \(finalFound) 条优惠"
+                    summary = "扫描完成：分析 \(analyzedCount) 条（跳过 \(skippedCount) 条已扫），发现 \(finalFound) 条优惠\(failedSuffix)"
                 } else {
-                    summary = "扫描完成：分析 \(analyzedCount) 条，发现 \(finalFound) 条优惠"
+                    summary = "扫描完成：分析 \(analyzedCount) 条，发现 \(finalFound) 条优惠\(failedSuffix)"
                 }
                 showToast(summary)
             } catch {
@@ -1387,7 +1447,8 @@ public final class DealStore {
         for message: IncomingMessage,
         notifyUser: Bool,
         fallbackProviderName: String,
-        deferLogUIRefresh: Bool = false
+        deferLogUIRefresh: Bool = false,
+        suppressGlobalErrorBanner: Bool = false
     ) -> Bool {
         let input = DealAnalysisInput(
             sender: message.sender,
@@ -1451,7 +1512,7 @@ public final class DealStore {
             }
         case .failure(let error):
             recordLog(for: input, persistedPaths: message.attachmentPaths, outcome: .failed, reason: "", errorMessage: error.localizedDescription, providerName: fallbackProviderName, linkedDealID: nil, updateMemoryList: !deferLogUIRefresh)
-            if settings.aiEngineMode == .cloudAPI {
+            if settings.aiEngineMode == .cloudAPI && !suppressGlobalErrorBanner {
                 globalErrorBanner = error.localizedDescription
             }
             return false

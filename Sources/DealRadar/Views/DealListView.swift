@@ -5,6 +5,8 @@ struct DealListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            WorkspaceBannerStack(store: store)
+
             if store.supportsOfferKindFilter {
                 Picker("类型", selection: $store.offerKindFilter) {
                     Text("全部").tag(OfferKind?.none)
@@ -256,6 +258,8 @@ private struct DealListRow: View {
             .foregroundStyle(.tertiary)
         }
         .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, minHeight: 72, alignment: .topLeading)
+        .fixedSize(horizontal: false, vertical: true)
         .contentShape(Rectangle())
         .onHover { hovering in
             isHovered = hovering

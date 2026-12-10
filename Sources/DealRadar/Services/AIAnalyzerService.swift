@@ -209,6 +209,67 @@ private struct CloudExtractionPayload: Decodable {
     let codesAndPassphrases: [String]?
     let links: [String]?
     let participationGuide: String?
+
+    enum CodingKeys: String, CodingKey {
+        case messageType, isDeal, offerKind, recurrence, recurrenceNote, progressUnit
+        case targetValue, tiersSummary, rewardDescription, payoutTiming
+        case isCompletionNotice, completedCampaignHint, confidence, reason
+        case domain, issuerName, title, benefitSummary, conditions
+        case startTime, expireTime, rawTimeText, codesAndPassphrases, links, participationGuide
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func decodeFlexibleDouble(_ key: CodingKeys) -> Double? {
+            if let d = try? c.decodeIfPresent(Double.self, forKey: key) { return d }
+            if let i = try? c.decodeIfPresent(Int.self, forKey: key) { return Double(i) }
+            if let s = try? c.decodeIfPresent(String.self, forKey: key) {
+                return Double(s.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces))
+            }
+            return nil
+        }
+        func decodeFlexibleBool(_ key: CodingKeys) -> Bool? {
+            if let b = try? c.decodeIfPresent(Bool.self, forKey: key) { return b }
+            if let s = try? c.decodeIfPresent(String.self, forKey: key) {
+                let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if low == "true" || low == "1" { return true }
+                if low == "false" || low == "0" { return false }
+            }
+            if let i = try? c.decodeIfPresent(Int.self, forKey: key) { return i != 0 }
+            return nil
+        }
+        func decodeStringArray(_ key: CodingKeys) -> [String]? {
+            if let arr = try? c.decodeIfPresent([String].self, forKey: key) { return arr }
+            if let single = try? c.decodeIfPresent(String.self, forKey: key), !single.isEmpty { return [single] }
+            return nil
+        }
+
+        messageType = try? c.decodeIfPresent(String.self, forKey: .messageType)
+        isDeal = decodeFlexibleBool(.isDeal) ?? false
+        offerKind = try? c.decodeIfPresent(String.self, forKey: .offerKind)
+        recurrence = try? c.decodeIfPresent(String.self, forKey: .recurrence)
+        recurrenceNote = try? c.decodeIfPresent(String.self, forKey: .recurrenceNote)
+        progressUnit = try? c.decodeIfPresent(String.self, forKey: .progressUnit)
+        targetValue = decodeFlexibleDouble(.targetValue)
+        tiersSummary = decodeStringArray(.tiersSummary)
+        rewardDescription = try? c.decodeIfPresent(String.self, forKey: .rewardDescription)
+        payoutTiming = try? c.decodeIfPresent(String.self, forKey: .payoutTiming)
+        isCompletionNotice = decodeFlexibleBool(.isCompletionNotice)
+        completedCampaignHint = try? c.decodeIfPresent(String.self, forKey: .completedCampaignHint)
+        confidence = decodeFlexibleDouble(.confidence)
+        reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+        domain = try? c.decodeIfPresent(String.self, forKey: .domain)
+        issuerName = try? c.decodeIfPresent(String.self, forKey: .issuerName)
+        title = try? c.decodeIfPresent(String.self, forKey: .title)
+        benefitSummary = try? c.decodeIfPresent(String.self, forKey: .benefitSummary)
+        conditions = decodeStringArray(.conditions)
+        startTime = try? c.decodeIfPresent(String.self, forKey: .startTime)
+        expireTime = try? c.decodeIfPresent(String.self, forKey: .expireTime)
+        rawTimeText = try? c.decodeIfPresent(String.self, forKey: .rawTimeText)
+        codesAndPassphrases = decodeStringArray(.codesAndPassphrases)
+        links = decodeStringArray(.links)
+        participationGuide = try? c.decodeIfPresent(String.self, forKey: .participationGuide)
+    }
 }
 
 private struct CloudDenseTriageItem: Decodable {
@@ -216,8 +277,9 @@ private struct CloudDenseTriageItem: Decodable {
     let isDeal: Bool
 }
 
-private struct CloudDenseTriagePayload: Decodable {
-    let items: [CloudDenseTriageItem]
+private struct CloudBatchTriagePayload: Decodable {
+    let hits: [Int]?
+    let items: [CloudDenseTriageItem]?
 }
 
 private struct CloudSingleTriagePayload: Decodable {
@@ -232,7 +294,16 @@ private struct CloudProgressPayload: Decodable {
 }
 
 public final class AIAnalyzerService: Sendable {
-    public init() {}
+    /// Dedicated high-concurrency session (macOS `URLSession.shared` caps `httpMaximumConnectionsPerHost` at 6).
+    private let cloudURLSession: URLSession
+
+    public init() {
+        let config = URLSessionConfiguration.default
+        config.httpMaximumConnectionsPerHost = 32
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 120
+        self.cloudURLSession = URLSession(configuration: config)
+    }
 
     public func checkAppleAIAvailability() -> AppleAIAvailabilityStatus {
         let model = SystemLanguageModel.default
@@ -434,8 +505,9 @@ public final class AIAnalyzerService: Sendable {
         return "连接成功（\(result.providerName)）"
     }
 
-    /// Dense 10-item batch Stage-1 triage for Cloud / LAN AI APIs.
-    /// Automatically falls back to per-item triage if the batch call fails, returns malformed JSON, or omits any index.
+    /// Compact batch Stage-1 triage for Cloud / LAN AI APIs (`{"hits":[2,5]}`).
+    /// Returns only hit indices (~1.5 output tokens/msg instead of ~10) for 2-3x faster throughput,
+    /// while falling back per item if the batch call fails or returns malformed JSON.
     public func triageChunkWithCloudAPI(
         texts: [String],
         settings: AppSettings
@@ -455,9 +527,9 @@ public final class AIAnalyzerService: Sendable {
 
         let systemPrompt = """
         \(buildTriageInstructions(settings: settings))
-        下面共有 \(texts.count) 条带局部编号（1 到 \(texts.count)）的短信，请逐条独立判断，不得遗漏任何编号。
-        严格只返回合法 JSON 对象，不要输出 Markdown 代码块或任何多余文字：
-        {"items": [{"id": 1, "isDeal": false}, {"id": 2, "isDeal": true}]}
+        下面共有 \(texts.count) 条带局部编号（1 到 \(texts.count)）的短信，请逐条独立判断。
+        只返回命中目标优惠的编号数组（全部非目标优惠时返回空数组 []）。严格只输出合法 JSON 对象，不要包含 Markdown 代码块或任何多余文字：
+        {"hits": [2, 5]}
         """
         let userText = texts.enumerated()
             .map { "\($0.offset + 1). \($0.element)" }
@@ -470,28 +542,34 @@ public final class AIAnalyzerService: Sendable {
                 systemPrompt: systemPrompt,
                 userText: userText,
                 imageURLs: [],
-                maxTokens: max(180, texts.count * 28)
+                maxTokens: max(80, texts.count * 8)
             )
             let cleaned = extractJSONObject(from: raw)
             guard let data = cleaned.data(using: .utf8) else {
                 throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "批量快筛返回无效 UTF-8"])
             }
-            let payload = try JSONDecoder().decode(CloudDenseTriagePayload.self, from: data)
-            var mapped: [Int: Bool] = [:]
-            for item in payload.items where item.id >= 1 && item.id <= texts.count {
-                mapped[item.id] = item.isDeal
+            let payload = try JSONDecoder().decode(CloudBatchTriagePayload.self, from: data)
+            if let hits = payload.hits {
+                let hitSet = Set(hits.filter { $0 >= 1 && $0 <= texts.count })
+                return (1...texts.count).map { .success(hitSet.contains($0)) }
             }
-
-            var results: [Result<Bool, Error>] = []
-            results.reserveCapacity(texts.count)
-            for idx in 0..<texts.count {
-                if let verdict = mapped[idx + 1] {
-                    results.append(.success(verdict))
-                } else {
-                    results.append(await singleTriageWithCloudAPI(text: texts[idx], apiKey: apiKey, settings: settings))
+            if let items = payload.items {
+                var mapped: [Int: Bool] = [:]
+                for item in items where item.id >= 1 && item.id <= texts.count {
+                    mapped[item.id] = item.isDeal
                 }
+                var results: [Result<Bool, Error>] = []
+                results.reserveCapacity(texts.count)
+                for idx in 0..<texts.count {
+                    if let verdict = mapped[idx + 1] {
+                        results.append(.success(verdict))
+                    } else {
+                        results.append(await singleTriageWithCloudAPI(text: texts[idx], apiKey: apiKey, settings: settings))
+                    }
+                }
+                return results
             }
-            return results
+            throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "批量快筛缺少 hits 字段"])
         } catch {
             var results: [Result<Bool, Error>] = []
             results.reserveCapacity(texts.count)
@@ -884,7 +962,7 @@ public final class AIAnalyzerService: Sendable {
             throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的 Base URL"])
         }
 
-        func sendRequest(includeImages: Bool) async throws -> (Data, URLResponse) {
+        func sendRequest(includeImages: Bool, useJSONResponseFormat: Bool) async throws -> (Data, URLResponse) {
             let userPayload: Any
             if includeImages && !imageURLs.isEmpty {
                 var blocks: [[String: Any]] = [["type": "text", "text": userText]]
@@ -905,13 +983,15 @@ public final class AIAnalyzerService: Sendable {
             var body: [String: Any] = [
                 "model": model,
                 "max_tokens": maxTokens,
-                "temperature": 0,
-                "response_format": ["type": "json_object"],
+                "temperature": useJSONResponseFormat ? 0 : 0.1,
                 "messages": [
                     ["role": "system", "content": systemPrompt],
                     ["role": "user", "content": userPayload]
                 ]
             ]
+            if useJSONResponseFormat {
+                body["response_format"] = ["type": "json_object"]
+            }
             if isLocalOrLAN {
                 // Disable thinking tokens on local llama.cpp/vLLM Qwen models for deterministic low-latency JSON.
                 body["chat_template_kwargs"] = ["enable_thinking": false]
@@ -919,19 +999,26 @@ public final class AIAnalyzerService: Sendable {
 
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
-            request.timeoutInterval = 45
+            request.timeoutInterval = 60
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             if !apiKey.isEmpty {
                 request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
             }
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            return try await URLSession.shared.data(for: request)
+            return try await cloudURLSession.data(for: request)
         }
 
-        var (data, response) = try await sendRequest(includeImages: !imageURLs.isEmpty)
+        var includeImages = !imageURLs.isEmpty
+        var (data, response) = try await sendRequest(includeImages: includeImages, useJSONResponseFormat: true)
         // If a text-only LAN server rejects image_url with HTTP 400/422, seamlessly retry with local OCR text only.
-        if !imageURLs.isEmpty, let http = response as? HTTPURLResponse, http.statusCode == 400 || http.statusCode == 422 {
-            (data, response) = try await sendRequest(includeImages: false)
+        if includeImages, let http = response as? HTTPURLResponse, http.statusCode == 400 || http.statusCode == 422 {
+            includeImages = false
+            (data, response) = try await sendRequest(includeImages: false, useJSONResponseFormat: true)
+        }
+        // If a proxy/server fails strict server-side JSON validation (e.g. HTTP 502 structured_output_failed),
+        // retry once without `response_format` and let client-side `extractJSONObject` parse it.
+        if let http = response as? HTTPURLResponse, (http.statusCode == 502 || http.statusCode == 400 || http.statusCode == 422) {
+            (data, response) = try await sendRequest(includeImages: includeImages, useJSONResponseFormat: false)
         }
         try validateHTTP(response: response, data: data)
 
@@ -990,7 +1077,7 @@ public final class AIAnalyzerService: Sendable {
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await cloudURLSession.data(for: request)
         try validateHTTP(response: response, data: data)
 
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1038,7 +1125,7 @@ public final class AIAnalyzerService: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await cloudURLSession.data(for: request)
         try validateHTTP(response: response, data: data)
 
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],

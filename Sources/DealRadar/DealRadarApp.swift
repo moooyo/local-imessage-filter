@@ -53,8 +53,7 @@ struct DealRadarApp: App {
         MenuBarExtra {
             MenuBarPopoverView(store: store)
         } label: {
-            Image(systemName: menuBarSymbolName)
-                .accessibilityLabel("DealRadar")
+            MenuBarIconView(store: store)
         }
         .menuBarExtraStyle(.window)
 
@@ -62,8 +61,18 @@ struct DealRadarApp: App {
             SettingsView(store: store)
         }
     }
+}
 
-    private var menuBarSymbolName: String {
+/// Isolated menu bar icon observer so `scanProgress` ticks never trigger `App.body` / `WindowGroup` re-evaluation.
+private struct MenuBarIconView: View {
+    let store: DealStore
+
+    var body: some View {
+        Image(systemName: symbolName)
+            .accessibilityLabel("DealRadar")
+    }
+
+    private var symbolName: String {
         if store.scanProgress != nil {
             return "tag.circle.fill"
         }
