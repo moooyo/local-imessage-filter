@@ -47,6 +47,13 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>DealRadar 需要访问局域网以连接你配置的本机或局域网 AI 接口。</string>
 </dict>
 </plist>
 PLIST
