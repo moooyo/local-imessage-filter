@@ -296,4 +296,18 @@ struct DealRadarCoreTests {
         #expect(settings.clampedCloudBatchSize == 20)
         #expect(settings.cloudBatchMaxChars == 5600)
     }
+
+    @Test("JSON quote repair rescues unescaped quotes emitted inside LLM string values")
+    func jsonQuoteRepair() throws {
+        let broken = #"{"messageType":"actionable_deal","isDeal":true,"title":"无限次机场贵宾厅","participationGuide":"打开农行掌银App → 点击"我的" → 进入"礼券"查看详情，或登录"我的优惠券",即可使用。"}"#
+        let repaired = AIAnalyzerService.repairUnescapedQuotesInJSON(broken)
+        let data = try #require(repaired.data(using: .utf8))
+        let dict = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(dict["isDeal"] as? Bool == true)
+        #expect((dict["participationGuide"] as? String)?.contains("我的") == true)
+        #expect((dict["participationGuide"] as? String)?.contains("我的优惠券") == true)
+
+        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "12月通过微信使用浦发借记卡消费达100元") == true)
+        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "8月通过链接查看账单次月得微信立减金") == true)
+    }
 }

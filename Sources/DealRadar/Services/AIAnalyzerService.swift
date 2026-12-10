@@ -544,11 +544,7 @@ public final class AIAnalyzerService: Sendable {
                 imageURLs: [],
                 maxTokens: max(80, texts.count * 8)
             )
-            let cleaned = extractJSONObject(from: raw)
-            guard let data = cleaned.data(using: .utf8) else {
-                throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "批量快筛返回无效 UTF-8"])
-            }
-            let payload = try JSONDecoder().decode(CloudBatchTriagePayload.self, from: data)
+            let payload = try decodeJSONWithQuoteRepair(CloudBatchTriagePayload.self, from: raw)
             if let hits = payload.hits {
                 let hitSet = Set(hits.filter { $0 >= 1 && $0 <= texts.count })
                 return (1...texts.count).map { .success(hitSet.contains($0)) }
@@ -598,11 +594,7 @@ public final class AIAnalyzerService: Sendable {
                 imageURLs: [],
                 maxTokens: 32
             )
-            let cleaned = extractJSONObject(from: raw)
-            guard let data = cleaned.data(using: .utf8) else {
-                return .failure(NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "单条快筛返回无效 JSON"]))
-            }
-            let payload = try JSONDecoder().decode(CloudSingleTriagePayload.self, from: data)
+            let payload = try decodeJSONWithQuoteRepair(CloudSingleTriagePayload.self, from: raw)
             return .success(payload.isDeal)
         } catch {
             return .failure(error)
@@ -817,7 +809,7 @@ public final class AIAnalyzerService: Sendable {
         let jsonInstruction = """
         \(instructions)
 
-        严格只返回合法 JSON 对象，不要包含 Markdown 代码块或任何多余说明，字段结构如下：
+        严格只返回合法 JSON 对象，不要包含 Markdown 代码块或任何多余说明；所有 JSON 字符串值内部严禁出现英文双引号 "（如需引号请改用「」），字段结构如下：
         {
           "messageType": "actionable_deal|card_or_limit_ad|enrollment_receipt|auto_credited_notice|insurance_or_wealth|other_noise",
           "isDeal": true/false,
@@ -856,11 +848,7 @@ public final class AIAnalyzerService: Sendable {
             maxTokens: 1024
         )
 
-        let cleaned = extractJSONObject(from: rawJSONString)
-        guard let data = cleaned.data(using: .utf8) else {
-            throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "API 返回了无效的 UTF-8 内容"])
-        }
-        let payload = try JSONDecoder().decode(CloudExtractionPayload.self, from: data)
+        let payload = try decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: rawJSONString)
         let nonActionableTypes: Set<String> = [
             "card_or_limit_ad", "card_apply_ad", "enrollment_receipt",
             "auto_credited_notice", "insurance_or_wealth", "other_noise"
@@ -1150,7 +1138,7 @@ public final class AIAnalyzerService: Sendable {
         }.joined(separator: "、")
 
         var text = """
-        判断短信是否为【\(enabled)】发起的真实优惠券、立减金、消费返现、达标领奖、中奖或机票促销。
+        判断短信是否为【\(enabled)】发起的真实优惠券、立减金、消费返现、多倍积分、贵宾厅/礼遇权益、达标领奖、中奖或机票促销。
         以下一律判定 false：验证码、取件码、普通消费/转账/余额/还款提醒、临时或固定提额通知/邀请、升级白金卡或办新卡推销、账单分期手续费折扣、保险/理财/贷款推广、电商(如京东/淘宝)与运营商(如中国电信/移动/联通)广告、评价邀请与快递打车通知。
         """
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1180,10 +1168,11 @@ public final class AIAnalyzerService: Sendable {
 
         var lines: [String] = [
             "你是一个运行在 Mac 上的个人羊毛优惠筛选助手。请完整阅读整条消息（及图片），由你自主思考判断这是谁发起的活动、属于哪一类以及是否值得收录。",
-            "基准时间：\(formatter.string(from: anchorDate))。仅当原文明确出现日期、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对时间（如“今晚”“明天”“本周末”）时，才换算填写 startTime / expireTime；若原文未提及任何时间，必须全部返回空字符串，严禁填入基准时间。",
-            "【严格关注机构范围】收录以下机构发起的真实优惠与奖励活动——包括立减金券码、兑换链接、达标领奖/查询返现链接、消费满减/抽奖、积分/里程加赠、机票折扣券：\(enabledLabels)。凡是带有券码或领奖/兑换/报名链接的银行/支付/航司活动都必须判定 isDeal = true。",
-            "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款提醒、临时或固定额度提升通知/邀请、推销办新卡或升级白金卡（免年费/以审批为准）、账单分期手续费折扣（如分期4折）、保险推销（如苏惠保/车险）、理财/贷款/备用金、纯“已成功报名”回执、已触发等待自动入账的返现通知，以及非上述机构的其他广告（如京东电商促销、中国电信/移动/联通流量活动）。",
+            "基准时间：\(formatter.string(from: anchorDate))。仅当原文明确出现日期、月份（如“8月查看账单”“12月消费满100”“本月”“月底”均取该月最后一天 23:59）、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对时间（如“今晚”“明天”“本周末”）时，才换算填写 startTime / expireTime；若原文未提及任何时间，必须全部返回空字符串，严禁填入基准时间。",
+            "【严格关注机构范围】收录以下机构发起的真实优惠与奖励活动——包括立减金券码、兑换链接、达标领奖/查询返现链接、消费满减/抽奖、积分/里程加赠、机票折扣券：\(enabledLabels)。凡是带有券码或需要点击/登录App主动领取兑换的银行/支付/航司优惠与中奖通知都必须判定 messageType = actionable_deal 且 isDeal = true。",
+            "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款提醒、临时或固定额度提升通知/邀请、推销办新卡或升级白金卡（免年费/以审批为准）、账单分期手续费折扣（如分期4折）、保险推销（如苏惠保/车险）、理财/贷款/备用金、纯“已成功报名”回执、已触发且无需操作等待自动入账的返现通知，以及非上述机构的其他广告（如京东电商促销、中国电信/移动/联通流量活动）。",
             "【区分活动与奖励】判断标准只有一个——领奖前是否需要先刷卡消费：凡是要求“累计消费满X元/满X笔/消费达标后返现或抽奖”（如本月消费满20000元得30元刷卡金券、境外消费返3%）一律填 campaign，且 targetValue 填消费门槛（如 20000），满X元单位必须是 cny；凡是“已达标发来券码（如兴业5元券码）”或“立即点击直接限量领（如88元立返金限量领、满35减6券）”无需先刷卡累计的填 reward。",
+            "【活动周期与进度单位】仅当原文明确写明长期多期循环（如“每月”“月月刷”“月月达标”“每周四”“每日”）时才填 monthly/weekly/daily；若原文只针对单个具体月份或当月（如“8月查看账单”“12月消费满100元”“本月已达标次月可抽”），一律填 one_time 并把 expireTime 设为该月月底。若原文未写具体消费金额或笔数门槛，progressUnit 必须填 checklist 且 targetValue 填 0；查看账单/打卡/笔数类目标填 count 或 checklist，严禁把 1 次操作填成 cny。",
             "【归属思考】根据全文语义判断活动真正的发起方并填为标准机构名（issuerName）。注意：支付平台仅限微信支付、支付宝、抖音支付、云闪付四家；美国运通/Visa/万事达/JCB等卡组织与所有银行均归入“银行”。例如兴业银行发的“微信立减金”属于“兴业银行”（银行）；掌上生活活动属于“招商银行”（银行）；凤凰知音活动属于“中国国航”（航司）。",
             "【入口区分】URL 链接只放进 links，不要重复放进 codesAndPassphrases；links 和 codesAndPassphrases 必须逐字来自原文或 OCR，严禁编造。"
         ]
@@ -1346,7 +1335,21 @@ public final class AIAnalyzerService: Sendable {
         let parsedTiers = Self.parseTiers(from: tiersSummary)
         let campaignDetails: CampaignDetails?
         if effectiveIsDeal && resolvedOfferKind == .campaign {
-            let recurrence = CampaignRecurrence.fromModelOutput(recurrenceRaw)
+            var recurrence = CampaignRecurrence.fromModelOutput(recurrenceRaw)
+            let hasExplicitRecurringCue = combinedSource.contains("每月")
+                || combinedSource.contains("月月")
+                || combinedSource.contains("每周")
+                || combinedSource.contains("每日")
+                || combinedSource.contains("每天")
+                || combinedSource.contains("每期")
+                || combinedSource.contains("每周")
+            let hasSingleMonthCue = combinedSource.contains("本月")
+                || combinedSource.contains("当月")
+                || combinedSource.range(of: #"(?<!每)\d{1,2}月(?!底前.*每月)"#, options: .regularExpression) != nil
+            if recurrence == .monthly && !hasExplicitRecurringCue && hasSingleMonthCue {
+                recurrence = .oneTime
+            }
+
             var unit = ProgressUnit.fromModelOutput(progressUnitRaw)
             let cleanTarget = max(0, targetValue)
             let effectiveTarget = cleanTarget > 0 ? cleanTarget : (parsedTiers.map(\.targetValue).max() ?? 0)
@@ -1354,13 +1357,32 @@ public final class AIAnalyzerService: Sendable {
             if unit == .count && effectiveTarget >= 200 {
                 unit = .cny
             }
-            let resolvedUnit: ProgressUnit = (effectiveTarget > 0 && unit == .checklist) ? .cny : unit
+            // Sanity correction: small action/bill-view counts (e.g., target=1 for "查看账单") are counts, not ¥1.
+            let hasSmallMoneyCue = combinedSource.range(of: #"(满|达|实付|消费)\s*[1-5](\.\d+)?\s*元|[1-5]元购"#, options: .regularExpression) != nil
+            let hasActionCountCue = combinedSource.contains("查看账单")
+                || combinedSource.contains("打卡")
+                || combinedSource.contains("签到")
+                || combinedSource.contains("登录")
+                || combinedSource.range(of: #"\d+\s*[笔次]"#, options: .regularExpression) != nil
+            if unit == .cny && effectiveTarget > 0 && effectiveTarget <= 5 && hasActionCountCue && !hasSmallMoneyCue {
+                unit = .count
+            }
+            // Campaigns with no numeric threshold should display as checklist rather than "¥0 / ¥0".
+            let resolvedUnit: ProgressUnit
+            if effectiveTarget <= 0 && parsedTiers.isEmpty && (unit == .cny || unit == .usd) {
+                resolvedUnit = .checklist
+            } else if effectiveTarget > 0 && unit == .checklist {
+                resolvedUnit = .cny
+            } else {
+                resolvedUnit = unit
+            }
+
             let cleanedReward = rewardDescription.trimmingCharacters(in: .whitespacesAndNewlines)
             let initialStage: CampaignStage = (input.text.contains("报名") && !isCompletionNotice) ? .pendingEnrollment : .inProgress
 
             campaignDetails = CampaignDetails(
                 recurrence: recurrence,
-                recurrenceNote: recurrenceNote.trimmingCharacters(in: .whitespacesAndNewlines),
+                recurrenceNote: recurrence == .oneTime ? "" : recurrenceNote.trimmingCharacters(in: .whitespacesAndNewlines),
                 stage: initialStage,
                 progressUnit: resolvedUnit,
                 currentValue: 0,
@@ -1470,11 +1492,7 @@ public final class AIAnalyzerService: Sendable {
                 imageURLs: imageURLs,
                 maxTokens: 256
             )
-            let cleaned = extractJSONObject(from: raw)
-            guard let data = cleaned.data(using: .utf8) else {
-                throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "无法解析云端返回内容"])
-            }
-            let payload = try JSONDecoder().decode(CloudProgressPayload.self, from: data)
+            let payload = try decodeJSONWithQuoteRepair(CloudProgressPayload.self, from: raw)
             return ProgressUpdateResult(
                 currentValue: payload.currentValue.flatMap { $0 >= 0 ? $0 : nil },
                 targetValue: payload.targetValue.flatMap { $0 > 0 ? $0 : nil },
@@ -1507,7 +1525,7 @@ public final class AIAnalyzerService: Sendable {
     /// Checks whether the raw source text actually mentions a date, deadline, or relative time cue,
     /// preventing small on-device models from echoing the anchor timestamp as a fake expiration date.
     public static func containsExplicitTimeExpression(in text: String) -> Bool {
-        let pattern = #"(\d{4}[-/年]\d{1,2}|\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|有效期为?\d{1,2}月|\d{1,2}:\d{2}|今天|今日|今晚|明天|明日|明晚|后天|本周|本周末|本月|月底|下周|下月|周[一二三四五六日天]|星期[一二三四五六日天]|截止|有效期|有效|前[可领下兑]|内有效|\d+天内|\d+小时内)"#
+        let pattern = #"(\d{4}[-/年]\d{1,2}|\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|(?<!每)\d{1,2}月(底|份|内|通过|消费|活动|截止|有效|前)|有效期为?\d{1,2}月|\d{1,2}:\d{2}|今天|今日|今晚|明天|明日|明晚|后天|本周|本周末|本月|月底|下周|下月|周[一二三四五六日天]|星期[一二三四五六日天]|截止|有效期|有效|前[可领下兑]|内有效|\d+天内|\d+小时内)"#
         return text.range(of: pattern, options: .regularExpression) != nil
     }
 
@@ -1546,6 +1564,133 @@ public final class AIAnalyzerService: Sendable {
             return String(trimmed[start...end])
         }
         return trimmed
+    }
+
+    private func decodeJSONWithQuoteRepair<T: Decodable>(_ type: T.Type, from raw: String) throws -> T {
+        let cleaned = extractJSONObject(from: raw)
+        guard let data = cleaned.data(using: .utf8) else {
+            throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "API 返回了无效的 UTF-8 内容"])
+        }
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            let repaired = Self.repairUnescapedQuotesInJSON(cleaned)
+            guard repaired != cleaned, let repairedData = repaired.data(using: .utf8) else {
+                throw error
+            }
+            return try JSONDecoder().decode(type, from: repairedData)
+        }
+    }
+
+    /// Escapes unescaped ASCII double quotes that LLMs occasionally emit inside JSON string values
+    /// (for example when rewriting Chinese quotes “我的” into `"我的"` inside `"participationGuide"`).
+    public static func repairUnescapedQuotesInJSON(_ json: String) -> String {
+        let chars = Array(json)
+        let count = chars.count
+        var output = String()
+        output.reserveCapacity(count + 16)
+
+        enum Container { case object, array }
+        var stack: [Container] = []
+        var expectingKey = false
+        var inString = false
+        var currentStringIsKey = false
+        var escaped = false
+
+        func nextNonWhitespaceIndex(after idx: Int) -> Int? {
+            var j = idx + 1
+            while j < count {
+                let ch = chars[j]
+                if ch != " " && ch != "\t" && ch != "\r" && ch != "\n" {
+                    return j
+                }
+                j += 1
+            }
+            return nil
+        }
+
+        func isValidJSONValueStart(_ ch: Character) -> Bool {
+            ch == "\"" || ch == "{" || ch == "[" || ch == "-" || ch == "t" || ch == "f" || ch == "n" || (ch >= "0" && ch <= "9")
+        }
+
+        for i in 0..<count {
+            let ch = chars[i]
+            if inString {
+                if escaped {
+                    output.append(ch)
+                    escaped = false
+                    continue
+                }
+                if ch == "\\" {
+                    output.append(ch)
+                    escaped = true
+                    continue
+                }
+                if ch == "\n" {
+                    output.append("\\n")
+                    continue
+                }
+                if ch == "\r" {
+                    continue
+                }
+                if ch == "\"" {
+                    var isClosingQuote = false
+                    if let nextIdx = nextNonWhitespaceIndex(after: i) {
+                        let nextCh = chars[nextIdx]
+                        if currentStringIsKey {
+                            isClosingQuote = (nextCh == ":")
+                        } else if nextCh == "}" || nextCh == "]" {
+                            isClosingQuote = true
+                        } else if nextCh == "," {
+                            if let afterCommaIdx = nextNonWhitespaceIndex(after: nextIdx) {
+                                let afterCommaCh = chars[afterCommaIdx]
+                                if stack.last == .object {
+                                    isClosingQuote = (afterCommaCh == "\"")
+                                } else {
+                                    isClosingQuote = isValidJSONValueStart(afterCommaCh)
+                                }
+                            }
+                        }
+                    } else {
+                        isClosingQuote = true
+                    }
+
+                    if isClosingQuote {
+                        output.append(ch)
+                        inString = false
+                        currentStringIsKey = false
+                    } else {
+                        output.append("\\\"")
+                    }
+                } else {
+                    output.append(ch)
+                }
+            } else {
+                output.append(ch)
+                switch ch {
+                case "{":
+                    stack.append(.object)
+                    expectingKey = true
+                case "[":
+                    stack.append(.array)
+                    expectingKey = false
+                case "}", "]":
+                    _ = stack.popLast()
+                    expectingKey = false
+                case ":":
+                    expectingKey = false
+                case ",":
+                    expectingKey = (stack.last == .object)
+                case "\"":
+                    inString = true
+                    currentStringIsKey = expectingKey
+                    expectingKey = false
+                default:
+                    break
+                }
+            }
+        }
+        return output
     }
 
     private func validateHTTP(response: URLResponse, data: Data) throws {
