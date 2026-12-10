@@ -910,6 +910,7 @@ public final class DealStore {
                                         let snippet = baseText.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
                                         return ScanLogEntry(
                                             timestamp: now,
+                                            messageDate: message.date,
                                             sourceKind: .messages,
                                             sender: message.sender,
                                             sourceMessageID: message.sourceMessageID,
@@ -1169,7 +1170,7 @@ public final class DealStore {
                         sender: entry.sender,
                         text: entry.rawText,
                         imageURLs: entry.imageFilePaths.map { URL(fileURLWithPath: $0) },
-                        receivedAt: entry.timestamp,
+                        receivedAt: entry.effectiveMessageDate,
                         sourceKind: entry.sourceKind,
                         sourceMessageID: entry.sourceMessageID
                     )
@@ -1201,7 +1202,7 @@ public final class DealStore {
                                 sender: entry.sender,
                                 text: entry.rawText,
                                 imageURLs: entry.imageFilePaths.map { URL(fileURLWithPath: $0) },
-                                receivedAt: entry.timestamp,
+                                receivedAt: entry.effectiveMessageDate,
                                 sourceKind: entry.sourceKind,
                                 sourceMessageID: entry.sourceMessageID
                             )
@@ -1372,7 +1373,7 @@ public final class DealStore {
             sender: entry.sender,
             text: entry.rawText,
             imageURLs: entry.imageFilePaths.map { URL(fileURLWithPath: $0) },
-            receivedAt: entry.timestamp,
+            receivedAt: entry.effectiveMessageDate,
             sourceKind: entry.sourceKind,
             sourceMessageID: entry.sourceMessageID,
             userHint: userHint
@@ -1425,7 +1426,7 @@ public final class DealStore {
             contentHash: entry.contentHash,
             rawText: entry.rawText,
             imageFilePaths: entry.imageFilePaths,
-            discoveredAt: entry.timestamp,
+            discoveredAt: entry.effectiveMessageDate,
             userEdited: true
         )
         deals.insert(deal, at: 0)
@@ -1790,6 +1791,7 @@ public final class DealStore {
         let snippet = baseText.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         let entry = ScanLogEntry(
             timestamp: Date(),
+            messageDate: input.receivedAt,
             sourceKind: input.sourceKind,
             sender: input.sender,
             sourceMessageID: input.sourceMessageID,

@@ -625,6 +625,7 @@ public enum ScanOutcome: String, Codable, CaseIterable, Identifiable, Sendable {
 public struct ScanLogEntry: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
     public var timestamp: Date
+    public var messageDate: Date?
     public var sourceKind: SourceKind
     public var sender: String
     public var sourceMessageID: String?
@@ -638,9 +639,14 @@ public struct ScanLogEntry: Identifiable, Codable, Hashable, Sendable {
     public var providerName: String
     public var linkedDealID: UUID?
 
+    public var effectiveMessageDate: Date {
+        messageDate ?? timestamp
+    }
+
     public init(
         id: UUID = UUID(),
         timestamp: Date = Date(),
+        messageDate: Date? = nil,
         sourceKind: SourceKind,
         sender: String,
         sourceMessageID: String? = nil,
@@ -656,6 +662,7 @@ public struct ScanLogEntry: Identifiable, Codable, Hashable, Sendable {
     ) {
         self.id = id
         self.timestamp = timestamp
+        self.messageDate = messageDate
         self.sourceKind = sourceKind
         self.sender = sender
         self.sourceMessageID = sourceMessageID

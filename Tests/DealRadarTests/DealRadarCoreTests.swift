@@ -439,4 +439,27 @@ struct DealRadarCoreTests {
             hasDirectRedeemCode: false, isCompletionNotice: false, targetValue: 100, tiersCount: 0
         ) == false)
     }
+
+    @Test("ScanLogEntry preserves original messageDate for retries and generic/phishing issuers are blocked")
+    func retryTimestampAndPhishingIssuerGuard() {
+        let originalDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let logTime = Date()
+        let entry = ScanLogEntry(
+            timestamp: logTime,
+            messageDate: originalDate,
+            sourceKind: .messages,
+            sender: "95599",
+            snippet: "旧短信",
+            rawText: "旧短信",
+            outcome: .failed
+        )
+        #expect(entry.effectiveMessageDate == originalDate)
+
+        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("银行") == true)
+        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("用户 通知") == true)
+        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("品兑好货") == true)
+        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("") == true)
+        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("中国农业银行") == false)
+        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("美国运通") == false)
+    }
 }
