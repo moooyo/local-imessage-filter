@@ -1,6 +1,6 @@
 # DealRadar (Local iMessage Filter)
 
-A native macOS application built with SwiftUI and standard macOS Liquid Glass controls that monitors user-authorized macOS Messages (`chat.db`) and manual text/image imports, identifies genuine promotions and time-limited offers using on-device Apple Intelligence or user-configured AI APIs, and archives them with actionable redemption entries.
+A native macOS application built with SwiftUI and standard macOS Liquid Glass controls that monitors user-authorized macOS Messages (`chat.db`) and manual text/image imports, separates valuable bank, payment-platform, and airline offers into **Campaigns** (progress-tracked) and **Rewards** (ready to redeem) using on-device Apple Intelligence or user-configured AI APIs, and archives them into dynamically grouped institution tabs.
 
 ## Requirements
 
@@ -25,14 +25,14 @@ open dist/DealRadar.app
 
 ## Architecture Overview
 
-- `Sources/DealRadar/Models/` — Core data models (`DealDomain` [Banks / 4 Payment Platforms / Airlines], `DealItem`, `ActionEntry`, `ScanLogEntry`, `AppSettings`, dynamic `SidebarDestination`).
+- `Sources/DealRadar/Models/` — Core models covering **Campaigns vs. Rewards** (`OfferKind`, `CampaignDetails`, `CampaignRecurrence`, `CampaignStage`, `ProgressUnit`, `CampaignTier`, `ProgressEntry`), target domains (`DealDomain`: Banks & Card Networks / WeChat·Alipay·Douyin·UnionPay / Airlines), `ActionEntry` (codes, passphrases, links, QR/poster images, concise participation guide), `ScanLogEntry`, `AppSettings`, and dynamic `SidebarDestination`.
 - `Sources/DealRadar/Services/`:
   - `MessagesReaderService` — Read-only SQLite WAL reader for `~/Library/Messages/chat.db` covering all incoming messages (including unknown senders and spam/junk) with `attributedBody` typedstream extraction, attachment resolution, and directory monitoring.
-  - `AIAnalyzerService` — Pure AI-first full-text attribution and two-stage pipeline (fast 2-field AI triage ~0.48s → full 14-field extraction only on hits) supporting on-device Apple Intelligence (`FoundationModels` with `@Generable` + `Attachment` vision + local Vision OCR), Apple Private Cloud Compute, and user-configured Cloud APIs (OpenAI-compatible, Anthropic, Google Gemini).
-  - `VisionOCRService` — Fast local `VNRecognizeTextRequest` OCR for exact coupon code and URL preservation on poster images.
-  - `DeduplicationService` — Anti-hallucination substring validation, short-URL tagging, and two-level deduplication/merging.
-  - `DatabaseService`, `KeychainService`, & `NotificationService` — Local SQLite archive with full-table resumable scan indexing (`schema_version`), JSON/Markdown export, macOS Keychain storage for API keys, and automatic reminder cancellation when deals are marked used.
-- `Sources/DealRadar/Store/` — `@Observable` `DealStore` coordinating auto-monitoring, 3-way concurrent batch rescan (up to 1 year / 50,000 messages), single/snippet rescan, dynamic institution tabs, and quick paste/drop import.
+  - `AIAnalyzerService` — Pure AI-first full-text attribution and hybrid two-stage pipeline: lean `Bool`-only single-item triage (~250 ms) for live messages, **dense 6-item / ≤1,200-char batch triage** (~216 ms/msg, 100% recall, per-item guardrail fallback) for on-device historical backfills, Stage-2 `messageType` chain-of-thought filtering + structured Campaign/Reward extraction, and **screenshot/text campaign progress parsing** (`analyzeProgressUpdate`). Supports on-device Apple Intelligence (`FoundationModels`), Apple Private Cloud Compute, and user-configured Cloud APIs (OpenAI-compatible, Anthropic, Google Gemini).
+  - `VisionOCRService` — Local `VNRecognizeTextRequest` OCR, `VNDetectBarcodesRequest` QR decoding for posters/screenshots, and native `CIQRCodeGenerator` QR rendering for links.
+  - `DeduplicationService` — Anti-hallucination substring verification, short-URL tagging, distinct-voucher-safe deduplication, and automatic active-campaign completion matching (`findMatchingActiveCampaign`).
+  - `DatabaseService`, `KeychainService`, & `NotificationService` — Local SQLite archive with full-table resumable scan indexing, JSON/Markdown export, macOS Keychain API key storage, and automatic reminder cancellation on completion/redemption.
+- `Sources/DealRadar/Store/` — `@Observable` `DealStore` coordinating auto-monitoring, engine-tuned concurrent batch rescan (2-way dense batch on-device, 6-way Cloud API, up to 1 year / 50,000 messages), progress tracking & auto-completion, undoable delete, `SMAppService` Launch at Login, and quick paste/drop import.
 - `Sources/DealRadar/Views/` — Standard Apple macOS 26/27 SwiftUI Liquid Glass views (`NavigationSplitView`, `MenuBarExtra`, `Settings`, `QuickImportSheet`, `RescanSheet`, `ScanLogView`, `OnboardingView`).
 
 ## Documents
