@@ -107,7 +107,7 @@ private struct AFMDenseBatchTriage {
 
 @Generable
 private struct AFMDealExtraction {
-    @Guide(description: "先思考消息意图，五选一：actionable_deal（有券码/兑换链接/报名链接/领券路径，或需要用户去参与的银行/支付/航司优惠）、card_apply_ad（推销办新卡或申请信用卡，如免年费/以审批为准）、enrollment_receipt（纯“已成功报名/无需重复报名”回执）、auto_credited_notice（已触发返现并提示“预计X日内自动入账”的结果通知）、other_noise（验证码/账单/贷款/非目标广告）")
+    @Guide(description: "先思考消息意图，六选一：actionable_deal（银行/卡组织、微信支付宝抖音云闪付、或航司发起的真实消费返现/满减活动、立减金券码、领券或积分里程兑换）、card_or_limit_ad（办新卡、升级白金卡、临时/固定额度提升邀请、账单分期手续费折扣、贷款备用金）、enrollment_receipt（纯“已成功报名/无需重复报名”回执）、auto_credited_notice（已触发返现并提示“预计X日内自动入账”）、insurance_or_wealth（保险如苏惠保/车险、理财、基金推广）、other_noise（验证码、普通消费/账单/还款通知、或非银行/四大支付/航司的电商如京东/运营商如电信移动联通广告）")
     var messageType: String
 
     @Guide(description: "一句话简述判定理由")
@@ -119,7 +119,7 @@ private struct AFMDealExtraction {
     @Guide(description: "判定置信度 0.0 到 1.0")
     var confidence: Double
 
-    @Guide(description: "所属大类，仅限三选一：银行（含各大银行、信用卡与美国运通/Visa/万事达/JCB等卡组织）、支付平台（微信支付/支付宝/抖音支付/云闪付）、航司；非目标优惠时返回空字符串")
+    @Guide(description: "所属大类，仅限三选一：银行（各大银行、信用卡与美国运通/Visa/万事达/JCB）、支付平台（仅限微信支付/支付宝/抖音支付/云闪付，不含电信/联通/移动/京东）、航司；非目标优惠时返回空字符串")
     var domain: String
 
     @Guide(description: "规范的机构或卡组织名称，例如：招商银行、建设银行、中国银行、兴业银行、美国运通、微信支付、支付宝、抖音支付、云闪付、中国国航；非目标优惠时返回空字符串")
@@ -149,7 +149,7 @@ private struct AFMDealExtraction {
     @Guide(description: "原文或图片中出现的精确活动链接或兑换 URL（严禁编造），无则返回空数组")
     var links: [String]
 
-    @Guide(description: "优惠形态，二选一：campaign（需要满足消费门槛、周期刷卡累计、报名参与后再发奖的活动）或 reward（已到手/可直接点击领取、输入券码兑换或扫码使用的刷卡金/立减金/优惠券/已达标返现）")
+    @Guide(description: "优惠形态，严格二选一：reward（点开链接/输券码/扫码即可直接领取、兑换或使用的立减金、刷卡金、满减券、数字藏品、积分兑换商品、限量领立返金，无需先刷卡达标）或 campaign（必须先在周期内累计消费满额、刷满N笔或报名刷卡达标后才发奖的任务型活动）")
     var offerKind: String
 
     @Guide(description: "仅 campaign 填写周期：one_time（一次性/某截止日前）、daily（每日）、weekly（每周）、monthly（每月）；reward 留空")
@@ -158,10 +158,10 @@ private struct AFMDealExtraction {
     @Guide(description: "周期补充说明（如“每周三”“每月限1次”），无则留空")
     var recurrenceNote: String
 
-    @Guide(description: "仅 campaign 填写进度单位：cny（人民币元）、usd（美元）、count（消费笔数）、checklist（无具体数值仅勾选）；reward 留空")
+    @Guide(description: "仅 campaign 填写消费门槛单位：cny（满X元人民币，如满5000元/满2万元）、usd（满X美元）、count（仅明确写满X笔或X次时才填 count）、checklist（无具体数值）；reward 留空")
     var progressUnit: String
 
-    @Guide(description: "仅 campaign 填写主要达标目标数值（如消费满2万填 20000，满3笔填 3；无明确数字或 reward 填 0）")
+    @Guide(description: "仅 campaign 填写需要消费达标的任务门槛数值（如消费满20000元填 20000，满3笔填 3）。严禁填入奖励金额（如5元、88元）或单笔最高抵扣额；无消费门槛或 reward 必须填 0")
     var targetValue: Double
 
     @Guide(description: "仅 campaign 存在多档位时填写，格式“数值:对应奖励”，如 [\"5000:多倍积分券\", \"20000:30元刷卡金\"]；无则空数组")
@@ -494,7 +494,10 @@ public final class AIAnalyzerService: Sendable {
             extracted = response.content
         }
 
-        let nonActionableTypes: Set<String> = ["card_apply_ad", "enrollment_receipt", "auto_credited_notice", "other_noise"]
+        let nonActionableTypes: Set<String> = [
+            "card_or_limit_ad", "card_apply_ad", "enrollment_receipt",
+            "auto_credited_notice", "insurance_or_wealth", "other_noise"
+        ]
         let extractedIsDeal = extracted.isDeal && !nonActionableTypes.contains(extracted.messageType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 
         return finalizeResult(
@@ -565,7 +568,10 @@ public final class AIAnalyzerService: Sendable {
             extracted = response.content
         }
 
-        let nonActionableTypes: Set<String> = ["card_apply_ad", "enrollment_receipt", "auto_credited_notice", "other_noise"]
+        let nonActionableTypes: Set<String> = [
+            "card_or_limit_ad", "card_apply_ad", "enrollment_receipt",
+            "auto_credited_notice", "insurance_or_wealth", "other_noise"
+        ]
         let extractedIsDeal = extracted.isDeal && !nonActionableTypes.contains(extracted.messageType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 
         return finalizeResult(
@@ -891,8 +897,8 @@ public final class AIAnalyzerService: Sendable {
         }.joined(separator: "、")
 
         var text = """
-        判断短信是否为【\(enabled)】发起的优惠券、立减金、返现、达标领奖、中奖或机票促销。
-        验证码、取件码、普通消费/转账/余额/还款提醒、推销办新卡（审批为准）、评价邀请、普通订单通知、贷款/备用金/分期推广、以及非上述机构的广告均为 false。
+        判断短信是否为【\(enabled)】发起的真实优惠券、立减金、消费返现、达标领奖、中奖或机票促销。
+        以下一律判定 false：验证码、取件码、普通消费/转账/余额/还款提醒、临时或固定提额通知/邀请、升级白金卡或办新卡推销、账单分期手续费折扣、保险/理财/贷款推广、电商(如京东/淘宝)与运营商(如中国电信/移动/联通)广告、评价邀请与快递打车通知。
         """
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             text += "\n用户偏好：\(settings.userPreferencePrompt)"
@@ -923,7 +929,8 @@ public final class AIAnalyzerService: Sendable {
             "你是一个运行在 Mac 上的个人羊毛优惠筛选助手。请完整阅读整条消息（及图片），由你自主思考判断这是谁发起的活动、属于哪一类以及是否值得收录。",
             "基准时间：\(formatter.string(from: anchorDate))。仅当原文明确出现日期、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对时间（如“今晚”“明天”“本周末”）时，才换算填写 startTime / expireTime；若原文未提及任何时间，必须全部返回空字符串，严禁填入基准时间。",
             "【严格关注机构范围】收录以下机构发起的真实优惠与奖励活动——包括立减金券码、兑换链接、达标领奖/查询返现链接、消费满减/抽奖、积分/里程加赠、机票折扣券：\(enabledLabels)。凡是带有券码或领奖/兑换/报名链接的银行/支付/航司活动都必须判定 isDeal = true。",
-            "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款提醒、推销申请办新卡（免年费/以审批为准）、纯“已成功报名”回执（无新链接/券码）、已触发等待自动入账的通知（如“预计7日内入账”）、贷款/分期/备用金推销，以及其他非上述机构的广告。",
+            "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款提醒、临时或固定额度提升通知/邀请、推销办新卡或升级白金卡（免年费/以审批为准）、账单分期手续费折扣（如分期4折）、保险推销（如苏惠保/车险）、理财/贷款/备用金、纯“已成功报名”回执、已触发等待自动入账的返现通知，以及非上述机构的其他广告（如京东电商促销、中国电信/移动/联通流量活动）。",
+            "【区分活动与奖励】点开链接、输券码或扫码即可直接领/用的券（如5元微信立减金、88元立返金限量领、满35减6券、直接领数字藏品）一律为 reward；必须先刷卡累计满额/满笔数后才发奖的才为 campaign，且 targetValue 只填消费门槛，不填奖励面额；满X元单位必须是 cny，只有明确满X笔才用 count。",
             "【归属思考】根据全文语义判断活动真正的发起方并填为标准机构名（issuerName）。注意：支付平台仅限微信支付、支付宝、抖音支付、云闪付四家；美国运通/Visa/万事达/JCB等卡组织与所有银行均归入“银行”。例如兴业银行发的“微信立减金”属于“兴业银行”（银行）；掌上生活活动属于“招商银行”（银行）；凤凰知音活动属于“中国国航”（航司）。",
             "【入口区分】URL 链接只放进 links，不要重复放进 codesAndPassphrases；links 和 codesAndPassphrases 必须逐字来自原文或 OCR，严禁编造。"
         ]
@@ -1076,14 +1083,24 @@ public final class AIAnalyzerService: Sendable {
             || (parsedExpire == nil && rawEntries.isEmpty)
         )
 
-        let resolvedOfferKind = OfferKind.fromModelOutput(offerKindRaw)
+        var resolvedOfferKind = OfferKind.fromModelOutput(offerKindRaw)
+        // A message delivering a concrete coupon code/passphrase is directly redeemable -> treat as Reward.
+        let hasDirectRedeemCode = verification.entries.contains { $0.kind == .couponCode || $0.kind == .passphrase }
+        if effectiveIsDeal && hasDirectRedeemCode && isCompletionNotice {
+            resolvedOfferKind = .reward
+        }
+
         let parsedTiers = Self.parseTiers(from: tiersSummary)
         let campaignDetails: CampaignDetails?
         if effectiveIsDeal && resolvedOfferKind == .campaign {
             let recurrence = CampaignRecurrence.fromModelOutput(recurrenceRaw)
-            let unit = ProgressUnit.fromModelOutput(progressUnitRaw)
+            var unit = ProgressUnit.fromModelOutput(progressUnitRaw)
             let cleanTarget = max(0, targetValue)
             let effectiveTarget = cleanTarget > 0 ? cleanTarget : (parsedTiers.map(\.targetValue).max() ?? 0)
+            // Sanity correction: bank spend targets like 1500 / 5000 / 30000 are currency amounts, not transaction counts.
+            if unit == .count && effectiveTarget >= 200 {
+                unit = .cny
+            }
             let resolvedUnit: ProgressUnit = (effectiveTarget > 0 && unit == .checklist) ? .cny : unit
             let cleanedReward = rewardDescription.trimmingCharacters(in: .whitespacesAndNewlines)
             let initialStage: CampaignStage = (input.text.contains("报名") && !isCompletionNotice) ? .pendingEnrollment : .inProgress
