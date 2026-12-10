@@ -1,0 +1,153 @@
+import SwiftUI
+
+struct SidebarView: View {
+    @Bindable var store: DealStore
+
+    var body: some View {
+        VStack(spacing: 0) {
+            SidebarListView(store: store)
+            SidebarFooterView(store: store)
+        }
+        .navigationTitle("DealRadar")
+    }
+}
+
+/// Isolated sidebar outline list that does NOT observe `store.scanProgress`,
+/// preventing rapid progress ticks from invalidating macOS `NSOutlineView` constraints mid-layout.
+private struct SidebarListView: View {
+    @Bindable var store: DealStore
+
+    var body: some View {
+        List(selection: $store.selectedDestination) {
+            Section("智能视图") {
+                Label("待领奖励", systemImage: "gift")
+                    .lineLimit(1)
+                    .badge(store.pendingRewardsCount)
+                    .tag(SidebarDestination.pendingRewards)
+
+                Label("进行中活动", systemImage: "flag.2.crossed")
+                    .lineLimit(1)
+                    .badge(store.activeCampaignsCount)
+                    .tag(SidebarDestination.activeCampaigns)
+
+                Label("即将过期", systemImage: "clock.badge.exclamationmark")
+                    .lineLimit(1)
+                    .badge(store.expiringSoonCount)
+                    .tag(SidebarDestination.expiringSoon)
+
+                Label("已完成 / 已使用", systemImage: "checkmark.circle")
+                    .lineLimit(1)
+                    .tag(SidebarDestination.completed)
+
+                Label("全部优惠", systemImage: "square.grid.2x2")
+                    .lineLimit(1)
+                    .tag(SidebarDestination.allDeals)
+            }
+
+            if !store.dynamicBankTabs.isEmpty {
+                Section("银行") {
+                    ForEach(store.dynamicBankTabs) { tab in
+                        Label(tab.name, systemImage: DealDomain.bank.symbolName)
+                            .lineLimit(1)
+                            .badge(tab.activeCount)
+                            .tag(SidebarDestination.issuer(domain: .bank, name: tab.name))
+                    }
+                }
+            }
+
+            if !store.dynamicPaymentTabs.isEmpty {
+                Section("支付平台") {
+                    ForEach(store.dynamicPaymentTabs) { tab in
+                        Label(tab.name, systemImage: paymentSymbol(for: tab.name))
+                            .lineLimit(1)
+                            .badge(tab.activeCount)
+                            .tag(SidebarDestination.issuer(domain: .payment, name: tab.name))
+                    }
+                }
+            }
+
+            if !store.dynamicAirlineTabs.isEmpty {
+                Section("航司") {
+                    ForEach(store.dynamicAirlineTabs) { tab in
+                        Label(tab.name, systemImage: DealDomain.airline.symbolName)
+                            .lineLimit(1)
+                            .badge(tab.activeCount)
+                            .tag(SidebarDestination.issuer(domain: .airline, name: tab.name))
+                    }
+                }
+            }
+
+            Section("管理") {
+                Label("扫描记录", systemImage: "doc.text.magnifyingglass")
+                    .lineLimit(1)
+                    .tag(SidebarDestination.scanLog)
+
+                Label("已过期", systemImage: "archivebox")
+                    .lineLimit(1)
+                    .tag(SidebarDestination.expired)
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    private func paymentSymbol(for name: String) -> String {
+        if name.contains("微信") { return "message.badge.filled.fill" }
+        if name.contains("支付宝") { return "yensign.circle" }
+        if name.contains("抖音") { return "music.note" }
+        if name.contains("云闪付") { return "wave.3.right.circle" }
+        return DealDomain.payment.symbolName
+    }
+}
+
+/// Separate footer view observing `scanProgress` outside `List(.sidebar)`'s `NSOutlineView` hierarchy.
+private struct SidebarFooterView: View {
+    let store: DealStore
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let progress = store.scanProgress {
+                ScanProgressCard(
+                    progress: progress,
+                    onTogglePause: { store.togglePauseScan() },
+                    onCancel: { store.cancelBatchScan() }
+                )
+                .padding(.horizontal, 10)
+            }
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 7, height: 7)
+                Text(statusSummaryText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                SettingsLink {
+                    Image(systemName: "gearshape")
+                        .font(.callout)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("偏好设置 (⌘,)")
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 10)
+        }
+        .padding(.top, 6)
+    }
+
+    private var statusDotColor: Color {
+        if store.permissionStatus != .authorized {
+            return .orange
+        }
+        return store.settings.messagesMonitoringEnabled ? .green : .secondary
+    }
+
+    private var statusSummaryText: String {
+        if store.permissionStatus != .authorized {
+            return "未授权信息权限"
+        }
+        return store.settings.messagesMonitoringEnabled ? "监控中 · \(store.activeEngineLabel)" : "监控已暂停"
+    }
+}

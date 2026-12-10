@@ -1,0 +1,1430 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct DealDetailView: View {
+    @Bindable var store: DealStore
+    let deal: DealItem
+
+    @State private var showAIReasoning = false
+    @State private var showOCRText = false
+    @State private var showAssociatedSources = false
+    @State private var showProgressHistory = false
+    @State private var selectedSnippet = ""
+    @State private var copiedEntryID: UUID?
+    @State private var qrPopoverEntryID: UUID?
+    @State private var lightboxImagePath: String?
+    @State private var showEditSheet = false
+    @State private var showManualProgressPopover = false
+    @State private var showProgressImportSheet = false
+    @State private var showReanalyzePopover = false
+    @State private var reanalyzeHint = ""
+    @State private var reanalyzeEngineOverride: AIEngineMode?
+
+    @State private var progressInputMode: Int = 0 // 0 = set exact, 1 = add delta
+    @State private var progressNumberText: String = ""
+    @State private var progressNoteText: String = ""
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                if let pendingUndo = store.pendingUndoDeal, pendingUndo.id == deal.id {
+                    SystemStatusBanner(
+                        tone: .info,
+                        message: "已更新此条优惠的识别结果",
+                        primaryActionTitle: "撤销",
+                        primaryAction: { store.undoLastReanalysis() },
+                        secondaryActionTitle: nil,
+                        secondaryAction: nil,
+                        onDismiss: { store.pendingUndoDeal = nil }
+                    )
+                }
+
+                headerSection
+
+                if deal.offerKind == .campaign {
+                    campaignProgressSection
+                    campaignRewardSection
+                }
+
+                redemptionSection
+
+                if !deal.conditions.isEmpty {
+                    conditionsSection
+                }
+
+                originalSourceSection
+            }
+            .padding(24)
+            .frame(maxWidth: 780, alignment: .leading)
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                if store.reanalyzingDealID == deal.id {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
+                Button {
+                    if deal.isDone {
+                        store.updateDealStatus(deal.id, status: .unused)
+                    } else {
+                        store.markDealAsUsed(deal.id)
+                    }
+                } label: {
+                    let label = deal.offerKind == .campaign
+                        ? (deal.isDone ? "已完成" : "标为完成")
+                        : (deal.isDone ? "已使用" : "标为已使用")
+                    Label(label, systemImage: deal.isDone ? "checkmark.circle.fill" : "checkmark.circle")
+                        .contentTransition(.symbolEffect(.replace))
+                }
+                .tint(deal.isDone ? .green : nil)
+                .help(deal.isDone ? "点击恢复为待处理" : "标记完成并关闭后续提醒")
+
+                Button {
+                    showEditSheet = true
+                } label: {
+                    Label("编辑", systemImage: "pencil")
+                }
+                .help("手动编辑信息")
+
+                Button {
+                    reanalyzeHint = ""
+                    reanalyzeEngineOverride = nil
+                    showReanalyzePopover = true
+                } label: {
+                    Label("重新分析", systemImage: "sparkles")
+                }
+                .help("使用 AI 重新分析此条内容")
+                .popover(isPresented: $showReanalyzePopover, arrowEdge: .bottom) {
+                    reanalyzePopoverContent
+                }
+
+                Menu {
+                    if deal.status == .ignored {
+                        Button("恢复为待处理", systemImage: "arrow.uturn.backward") {
+                            store.updateDealStatus(deal.id, status: .unused)
+                        }
+                    } else {
+                        Button("忽略此条目", systemImage: "eye.slash") {
+                            store.updateDealStatus(deal.id, status: .ignored)
+                        }
+                    }
+                    Divider()
+                    Button("删除", systemImage: "trash", role: .destructive) {
+                        store.deleteDeal(deal.id)
+                    }
+                } label: {
+                    Label("更多", systemImage: "ellipsis.circle")
+                }
+                .help("更多操作（忽略 / 删除）")
+            }
+        }
+        .sheet(isPresented: $showEditSheet) {
+            DealEditSheet(deal: deal) { updated in
+                store.saveEditedDeal(updated)
+            }
+        }
+        .sheet(isPresented: $showProgressImportSheet) {
+            ProgressImportSheet(store: store, deal: deal)
+        }
+        .sheet(isPresented: Binding(
+            get: { lightboxImagePath != nil },
+            set: { if !$0 { lightboxImagePath = nil } }
+        )) {
+            if let path = lightboxImagePath {
+                ImageLightboxSheet(imagePath: path)
+            }
+        }
+    }
+
+    // MARK: - Header
+
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Menu {
+                    Button {
+                        store.convertOfferKind(deal.id, to: .campaign)
+                    } label: {
+                        Label("活动（有周期与进度追踪）", systemImage: OfferKind.campaign.symbolName)
+                    }
+                    Button {
+                        store.convertOfferKind(deal.id, to: .reward)
+                    } label: {
+                        Label("奖励（点击直接领取/使用）", systemImage: OfferKind.reward.symbolName)
+                    }
+                } label: {
+                    Label(deal.offerKind.displayName, systemImage: deal.offerKind.symbolName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(deal.offerKind == .campaign ? Color.accentColor : .green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            (deal.offerKind == .campaign ? Color.accentColor : Color.green).opacity(0.14),
+                            in: Capsule()
+                        )
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("点击切换「活动 / 奖励」类型")
+
+                Label(deal.issuerName, systemImage: deal.domain.symbolName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                Text("·")
+                    .foregroundStyle(.tertiary)
+
+                Text(deal.domain.displayName)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                if deal.isDone {
+                    Label(deal.offerKind == .campaign ? "已完成" : "已使用", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                } else if deal.needsReview {
+                    Label("待核对", systemImage: "exclamationmark.circle.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                }
+
+                if deal.parentDealID != nil {
+                    Label("来自划词摘录", systemImage: "text.viewfinder")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+            }
+
+            Text(deal.title)
+                .font(.title.weight(.bold))
+                .textSelection(.enabled)
+
+            if !deal.benefitSummary.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: deal.offerKind == .campaign ? "flag.fill" : "gift.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text(deal.benefitSummary)
+                        .font(.headline)
+                        .monospacedDigit()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            HStack(spacing: 16) {
+                if deal.offerKind == .campaign, let c = deal.campaign, c.recurrence != .oneTime {
+                    Label(
+                        c.recurrenceNote.isEmpty ? "\(c.recurrence.displayName)循环 · \(c.periodKey)" : "\(c.recurrence.displayName)（\(c.recurrenceNote)）· \(c.periodKey)",
+                        systemImage: "repeat"
+                    )
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                }
+
+                if let startTime = deal.startTime {
+                    Label {
+                        Text("开始：\(formattedDate(startTime))")
+                            .monospacedDigit()
+                    } icon: {
+                        Image(systemName: "calendar.badge.clock")
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                }
+
+                if let expireTime = deal.expireTime {
+                    Label {
+                        Text("截止：\(formattedDate(expireTime))（\(countdownText(to: expireTime))）")
+                            .monospacedDigit()
+                    } icon: {
+                        Image(systemName: "clock")
+                    }
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(expiryForegroundColor)
+                } else {
+                    Label(deal.rawTimeText.isEmpty ? "未注明截止时间" : deal.rawTimeText, systemImage: "clock")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if !deal.aiReason.isEmpty {
+                DisclosureGroup(isExpanded: $showAIReasoning) {
+                    Text(deal.aiReason)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 4)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "apple.intelligence")
+                        Text("AI 判断理由")
+                        Text("· 置信度 \(Int(deal.confidence * 100))%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.caption.weight(.medium))
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    // MARK: - Campaign Progress Tracking
+
+    private var campaignProgressSection: some View {
+        let campaign = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("活动进度")
+                    .font(.headline)
+                Spacer()
+                if campaign.recurrence != .oneTime {
+                    Button {
+                        store.advanceCampaignToNextPeriod(deal.id)
+                    } label: {
+                        Label("开启下一期", systemImage: "arrow.trianglehead.2.clockwise")
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                Picker("活动阶段", selection: Binding(
+                    get: { campaign.stage },
+                    set: { store.updateCampaignStage(deal.id, stage: $0) }
+                )) {
+                    ForEach(CampaignStage.allCases) { stage in
+                        Text(stage.displayName).tag(stage)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+
+                HStack(alignment: .firstTextBaseline) {
+                    Text(campaign.progressSummaryText)
+                        .font(.title3.weight(.semibold))
+                        .monospacedDigit()
+                    Spacer()
+                    Text("\(Int(campaign.progressFraction * 100))%")
+                        .font(.callout.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(campaign.progressFraction >= 1.0 ? .green : Color.accentColor)
+                }
+
+                ProgressView(value: campaign.progressFraction)
+                    .progressViewStyle(.linear)
+                    .tint(campaign.progressFraction >= 1.0 ? .green : .accentColor)
+
+                if !campaign.tiers.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(campaign.tiers) { tier in
+                                let reached = campaign.currentValue >= tier.targetValue
+                                Button {
+                                    store.setCampaignProgress(
+                                        deal.id,
+                                        currentValue: tier.targetValue,
+                                        note: "点击档位「\(campaign.progressUnit.format(tier.targetValue))」",
+                                        sourceLabel: "档位快捷更新"
+                                    )
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: reached ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(reached ? .green : .secondary)
+                                        Text("\(campaign.progressUnit.format(tier.targetValue)) · \(tier.rewardDescription)")
+                                            .lineLimit(1)
+                                    }
+                                    .font(.caption)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        reached ? Color.green.opacity(0.14) : Color.secondary.opacity(0.10),
+                                        in: Capsule()
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .help("点击直接将进度设为该档位")
+                            }
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        progressInputMode = 0
+                        progressNumberText = campaign.currentValue > 0 ? formatPlainNumber(campaign.currentValue) : ""
+                        progressNoteText = ""
+                        showManualProgressPopover = true
+                    } label: {
+                        Label("直接改 / 记一笔", systemImage: "plus.forwardslash.minus")
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .popover(isPresented: $showManualProgressPopover, arrowEdge: .bottom) {
+                        manualProgressPopover(campaign: campaign)
+                    }
+
+                    Button {
+                        showProgressImportSheet = true
+                    } label: {
+                        Label("粘贴截图 / 文本更新进度", systemImage: "photo.badge.checkmark")
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.small)
+
+                    if campaign.stage != .awaitingPayout && campaign.stage != .completed {
+                        Button {
+                            let target = max(campaign.effectiveTarget, 1)
+                            store.setCampaignProgress(
+                                deal.id,
+                                currentValue: target,
+                                note: "手动标记已达标",
+                                sourceLabel: "一键达标",
+                                forceCompleted: true
+                            )
+                        } label: {
+                            Label("一键达标", systemImage: "flag.checkered")
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                    }
+
+                    Spacer()
+                }
+
+                if !campaign.progressHistory.isEmpty {
+                    DisclosureGroup(isExpanded: $showProgressHistory) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(campaign.progressHistory) { item in
+                                HStack(spacing: 8) {
+                                    Text(item.sourceLabel)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.secondary.opacity(0.12), in: Capsule())
+
+                                    Text(campaign.progressUnit.format(item.valueAfter))
+                                        .font(.caption.weight(.semibold))
+                                        .monospacedDigit()
+
+                                    if !item.note.isEmpty {
+                                        Text(item.note)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer()
+
+                                    Text(item.timestamp, format: .dateTime.month().day().hour().minute())
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+
+                                    Button {
+                                        store.deleteCampaignProgressEntry(deal.id, entryID: item.id)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption2)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(.tertiary)
+                                    .help("删除此条进度记录")
+                                }
+                            }
+                        }
+                        .padding(.top, 6)
+                    } label: {
+                        Text("进度更新记录（\(campaign.progressHistory.count)）")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(14)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+        }
+    }
+
+    private func manualProgressPopover(campaign: CampaignDetails) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("更新活动进度")
+                .font(.headline)
+
+            Picker("方式", selection: $progressInputMode) {
+                Text("直接设置当前值").tag(0)
+                Text("+ 累加一笔").tag(1)
+            }
+            .pickerStyle(.segmented)
+
+            HStack {
+                Text(progressInputMode == 0 ? "当前累计" : "本次新增")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField(campaign.progressUnit.displayName, text: $progressNumberText)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            TextField("备注（可选，例如：京东消费一笔）", text: $progressNoteText)
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Spacer()
+                Button("取消") { showManualProgressPopover = false }
+                    .buttonStyle(.glass)
+                Button("保存") {
+                    if let val = Double(progressNumberText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)) {
+                        if progressInputMode == 0 {
+                            store.setCampaignProgress(deal.id, currentValue: val, note: progressNoteText, sourceLabel: "手动更新")
+                        } else {
+                            store.addCampaignProgressDelta(deal.id, delta: val, note: progressNoteText)
+                        }
+                    }
+                    showManualProgressPopover = false
+                }
+                .buttonStyle(.glassProminent)
+            }
+        }
+        .padding(16)
+        .frame(width: 300)
+    }
+
+    private var campaignRewardSection: some View {
+        let campaign = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
+        let linkedRewards = campaign.linkedRewardDealIDs.compactMap { id in
+            store.deals.first(where: { $0.id == id })
+        }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("奖励与发放")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "gift")
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("达标奖励")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(campaign.rewardDescription.isEmpty ? (deal.benefitSummary.isEmpty ? "未注明具体奖励" : deal.benefitSummary) : campaign.rewardDescription)
+                            .font(.body.weight(.medium))
+                    }
+                    Spacer()
+                    if campaign.stage == .awaitingPayout {
+                        Button("已到账 · 完成活动") {
+                            store.updateCampaignStage(deal.id, stage: .completed)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(.green)
+                        .controlSize(.small)
+                    }
+                }
+
+                Divider()
+
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "calendar.badge.checkmark")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("发放时间 / 领取说明")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(campaign.payoutTiming.isEmpty ? "未注明发放时间，达标后请留意短信或银行 App 通知" : campaign.payoutTiming)
+                            .font(.callout)
+                            .foregroundStyle(campaign.payoutTiming.isEmpty ? .secondary : .primary)
+                    }
+                }
+
+                if !linkedRewards.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("关联已收到的奖励")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(linkedRewards) { reward in
+                            Button {
+                                store.selectedDestination = .pendingRewards
+                                store.selectDeal(reward.id)
+                            } label: {
+                                HStack {
+                                    Image(systemName: "gift.fill")
+                                        .foregroundStyle(.green)
+                                    Text(reward.title)
+                                        .font(.callout.weight(.medium))
+                                    Spacer()
+                                    Text("查看领奖 →")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                .padding(8)
+                                .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+        }
+    }
+
+    // MARK: - Redemption Entries
+
+    private var normalizedDisplayEntries: [ActionEntry] {
+        var result: [ActionEntry] = []
+        var guideLines: [String] = []
+        var coveredImagePaths = Set<String>()
+
+        for entry in deal.actionEntries {
+            if entry.kind == .steps {
+                let text = entry.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty && !guideLines.contains(text) {
+                    guideLines.append(text)
+                }
+            } else {
+                if let img = entry.imagePath {
+                    coveredImagePaths.insert(img)
+                }
+                result.append(entry)
+            }
+        }
+
+        for path in deal.imageFilePaths where !coveredImagePaths.contains(path) {
+            result.append(ActionEntry(
+                kind: .qrCode,
+                label: "活动图片 / 二维码",
+                value: "",
+                imagePath: path
+            ))
+        }
+
+        if !guideLines.isEmpty {
+            result.append(ActionEntry(
+                kind: .steps,
+                label: "参与方式",
+                value: guideLines.joined(separator: "；")
+            ))
+        }
+        return result
+    }
+
+    private var redemptionSection: some View {
+        let displayEntries = normalizedDisplayEntries
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(deal.offerKind == .campaign ? "报名与参与入口" : "领取与使用入口")
+                .font(.headline)
+
+            if displayEntries.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(.secondary)
+                    Text("原文未提取到明确的优惠码、链接或图片，请查看下方原始信息。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(displayEntries.enumerated()), id: \.element.id) { index, entry in
+                        actionEntryRow(entry)
+                        if index < displayEntries.count - 1 {
+                            Divider()
+                                .padding(.leading, 40)
+                        }
+                    }
+                }
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func actionEntryRow(_ entry: ActionEntry) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            if entry.kind == .qrCode, let imagePath = entry.imagePath, let nsImage = NSImage(contentsOfFile: imagePath) {
+                Button {
+                    lightboxImagePath = imagePath
+                } label: {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 58, height: 58)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("点击放大扫码")
+            } else {
+                Image(systemName: entry.kind.symbolName)
+                    .font(.body)
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 20)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(entry.kind == .steps ? "参与方式" : entry.label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if !entry.verifiedInSource {
+                        Text("未在原文核对到，请确认")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    } else if entry.isShortURL {
+                        Label("短链接 · 打开前请核对", systemImage: "exclamationmark.shield")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                if entry.kind == .couponCode || entry.kind == .passphrase {
+                    Text(entry.value)
+                        .font(.system(.body, design: .monospaced).weight(.semibold))
+                        .textSelection(.enabled)
+                } else if entry.kind == .link {
+                    Text(entry.displayHost ?? entry.value)
+                        .font(.body.weight(.medium))
+                    Text(entry.value)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else if entry.kind == .qrCode {
+                    if !entry.value.isEmpty {
+                        Text(entry.displayHost ?? entry.value)
+                            .font(.body.weight(.medium))
+                            .lineLimit(1)
+                        Text(entry.value)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text("可直接手机扫码，或点击查看大图")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(entry.value)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            switch entry.kind {
+            case .couponCode, .passphrase:
+                let isCopied = copiedEntryID == entry.id
+                Button {
+                    copyToPasteboard(entry.value, entryID: entry.id)
+                } label: {
+                    Label(isCopied ? "已复制" : "复制", systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                        .contentTransition(.symbolEffect(.replace))
+                }
+                .buttonStyle(.glassProminent)
+                .tint(isCopied ? .green : .accentColor)
+                .controlSize(.small)
+
+            case .link:
+                HStack(spacing: 6) {
+                    Button {
+                        qrPopoverEntryID = entry.id
+                    } label: {
+                        Image(systemName: "qrcode")
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .help("生成二维码供手机扫码")
+                    .popover(isPresented: Binding(
+                        get: { qrPopoverEntryID == entry.id },
+                        set: { if !$0 && qrPopoverEntryID == entry.id { qrPopoverEntryID = nil } }
+                    ), arrowEdge: .bottom) {
+                        qrPopoverView(for: entry.value, title: entry.displayHost ?? "活动链接")
+                    }
+
+                    Button {
+                        copyToPasteboard(entry.value, entryID: entry.id)
+                    } label: {
+                        Image(systemName: copiedEntryID == entry.id ? "checkmark" : "doc.on.doc")
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .help("复制链接")
+
+                    if let url = entry.launchURL {
+                        Button("打开链接") {
+                            NSWorkspace.shared.open(url)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.small)
+                    }
+                }
+
+            case .qrCode:
+                HStack(spacing: 6) {
+                    if let imagePath = entry.imagePath {
+                        Button("放大扫码") {
+                            lightboxImagePath = imagePath
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                    }
+                    if !entry.value.isEmpty {
+                        Button {
+                            copyToPasteboard(entry.value, entryID: entry.id)
+                        } label: {
+                            Image(systemName: copiedEntryID == entry.id ? "checkmark" : "doc.on.doc")
+                                .contentTransition(.symbolEffect(.replace))
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .help("复制二维码内容")
+                    }
+                    if let url = entry.launchURL {
+                        Button("打开链接") {
+                            NSWorkspace.shared.open(url)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.small)
+                    }
+                }
+
+            case .steps:
+                EmptyView()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+    }
+
+    private func qrPopoverView(for text: String, title: String) -> some View {
+        VStack(spacing: 10) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if let qrImage = VisionOCRService.generateQRCodeImage(from: text, dimension: 180) {
+                Image(nsImage: qrImage)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 170, height: 170)
+                    .padding(10)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            Text("手机扫码打开")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(16)
+        .frame(width: 220)
+    }
+
+    // MARK: - Conditions & Raw Source
+
+    private var conditionsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("参与条件与限制")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(deal.conditions, id: \.self) { condition in
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("•")
+                            .foregroundStyle(.secondary)
+                        Text(condition)
+                            .font(.callout)
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+        }
+    }
+
+    private var originalSourceSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("原始信息与溯源")
+                    .font(.headline)
+                Spacer()
+                Text("发件人：\(deal.sender) · \(formattedDate(deal.discoveredAt))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !deal.imageFilePaths.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(deal.imageFilePaths, id: \.self) { path in
+                            if let image = NSImage(contentsOfFile: path) {
+                                Button {
+                                    lightboxImagePath = path
+                                } label: {
+                                    Image(nsImage: image)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 120, height: 90)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help("点击查看大图")
+                            }
+                        }
+                    }
+                }
+
+                if !deal.ocrText.isEmpty {
+                    Toggle("查看图片 OCR 识别文字", isOn: $showOCRText)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                }
+            }
+
+            let displayedText = showOCRText && !deal.ocrText.isEmpty ? deal.ocrText : deal.rawText
+            if !displayedText.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    if !selectedSnippet.isEmpty {
+                        HStack {
+                            Text("已选中 \(selectedSnippet.count) 字")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                let snippet = selectedSnippet
+                                selectedSnippet = ""
+                                Task {
+                                    await store.scanSelectedSnippet(snippet, from: deal)
+                                }
+                            } label: {
+                                Label("仅扫描选中文本", systemImage: "text.viewfinder")
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .glassEffect(.regular, in: Capsule())
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+
+                    SelectableTextView(text: displayedText, selectedSnippet: $selectedSnippet)
+                        .frame(minHeight: 84, maxHeight: 200)
+                        .padding(10)
+                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                        )
+
+                    Text("提示：用鼠标划选原文中的某一段，可单独提取为一条新活动或奖励。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .animation(.smooth, value: selectedSnippet.isEmpty)
+            }
+
+            if !deal.associatedSources.isEmpty {
+                DisclosureGroup(isExpanded: $showAssociatedSources) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(deal.associatedSources) { src in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Label(src.sourceKind.displayName, systemImage: src.sourceKind.symbolName)
+                                    Text(src.sender)
+                                    Spacer()
+                                    Text(formattedDate(src.receivedAt))
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                if !src.rawText.isEmpty {
+                                    Text(src.rawText)
+                                        .font(.caption)
+                                        .lineLimit(3)
+                                }
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    Text("关联的重复推送（\(deal.associatedSources.count)）")
+                        .font(.callout.weight(.medium))
+                }
+            }
+        }
+    }
+
+    private var reanalyzePopoverContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("重新分析此条目")
+                .font(.headline)
+
+            Picker("临时切换引擎", selection: $reanalyzeEngineOverride) {
+                Text("使用当前默认（\(store.activeEngineLabel)）").tag(AIEngineMode?.none)
+                ForEach(AIEngineMode.allCases) { mode in
+                    Text(mode.displayName).tag(AIEngineMode?.some(mode))
+                }
+            }
+            .pickerStyle(.menu)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("补充上下文提示（可选）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("例如：这是一个月月刷活动，目标是 20000 元", text: $reanalyzeHint)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { showReanalyzePopover = false }
+                    .buttonStyle(.glass)
+                Button("开始重新分析") {
+                    let mode = reanalyzeEngineOverride
+                    let hint = reanalyzeHint
+                    showReanalyzePopover = false
+                    Task {
+                        await store.reanalyzeDeal(deal, overrideMode: mode, userHint: hint)
+                    }
+                }
+                .buttonStyle(.glassProminent)
+            }
+        }
+        .padding(16)
+        .frame(width: 320)
+    }
+
+    // MARK: - Helpers
+
+    private var expiryForegroundColor: Color {
+        switch deal.expiryUrgency() {
+        case .today: .red
+        case .soon: .orange
+        case .expired: .secondary
+        default: .secondary
+        }
+    }
+
+    private func formattedDate(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.string(from: date)
+    }
+
+    private func formatPlainNumber(_ val: Double) -> String {
+        val.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f", val) : String(format: "%.2f", val)
+    }
+
+    private func countdownText(to date: Date) -> String {
+        let delta = date.timeIntervalSinceNow
+        if delta <= 0 { return "已截止" }
+        let hours = Int(delta / 3600)
+        if hours < 24 {
+            return "剩 \(max(1, hours)) 小时"
+        }
+        let days = Int(ceil(delta / 86400))
+        return "剩 \(days) 天"
+    }
+
+    private func copyToPasteboard(_ text: String, entryID: UUID) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        withAnimation(.snappy) {
+            copiedEntryID = entryID
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            if copiedEntryID == entryID {
+                withAnimation(.snappy) {
+                    copiedEntryID = nil
+                }
+            }
+        }
+    }
+}
+
+/// Sheet for pasting a Bank/Payment/Airline App progress screenshot or text to let AI update campaign progress.
+private struct ProgressImportSheet: View {
+    @Bindable var store: DealStore
+    let deal: DealItem
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var inputText = ""
+    @State private var imageURLs: [URL] = []
+    @State private var isAnalyzing = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("解析截图 / 文本更新进度")
+                        .font(.headline)
+                    Text("\(deal.issuerName) · \(deal.title)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            if isAnalyzing {
+                VStack(spacing: 12) {
+                    ProgressView().controlSize(.large)
+                    Text("正在用 AI 解析当前活动进度…")
+                        .font(.headline)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("粘贴银行 App 进度截图或进度文本")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Button {
+                            pasteFromClipboard()
+                        } label: {
+                            Label("读取剪贴板", systemImage: "doc.on.clipboard")
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+
+                        Button {
+                            chooseImageFiles()
+                        } label: {
+                            Label("选择截图", systemImage: "photo")
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !imageURLs.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(imageURLs, id: \.self) { url in
+                                        ZStack(alignment: .topTrailing) {
+                                            if let img = NSImage(contentsOf: url) {
+                                                Image(nsImage: img)
+                                                    .resizable()
+                                                    .scaledToFill()
+                                                    .frame(width: 84, height: 84)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            }
+                                            Button {
+                                                imageURLs.removeAll(where: { $0 == url })
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .symbolRenderingMode(.palette)
+                                                    .foregroundStyle(.white, .black.opacity(0.65))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .offset(x: 4, y: -4)
+                                        }
+                                        .padding(.top, 4)
+                                    }
+                                }
+                            }
+                        }
+
+                        ZStack(alignment: .topLeading) {
+                            if inputText.isEmpty && imageURLs.isEmpty {
+                                Text("例如粘贴“本月已累计消费 12,450 元 / 目标 20,000 元”，或直接拖入手机银行进度截图…")
+                                    .font(.callout)
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.top, 6)
+                                    .padding(.leading, 4)
+                                    .allowsHitTesting(false)
+                            }
+                            TextEditor(text: $inputText)
+                                .font(.callout)
+                                .scrollContentBackground(.hidden)
+                                .frame(minHeight: imageURLs.isEmpty ? 130 : 70)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                    )
+                    .onDrop(of: [.fileURL, .plainText], isTargeted: nil) { providers in
+                        handleDrop(providers: providers)
+                    }
+
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    Spacer()
+
+                    HStack {
+                        Spacer()
+                        Button("取消") { dismiss() }
+                            .buttonStyle(.glass)
+                        Button("解析并更新进度") {
+                            runProgressParse()
+                        }
+                        .buttonStyle(.glassProminent)
+                        .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && imageURLs.isEmpty)
+                    }
+                }
+                .padding(20)
+            }
+        }
+        .frame(width: 480, height: 390)
+        .onAppear {
+            // Only preload clipboard if it explicitly contains a screenshot image; avoid dumping unrelated clipboard text.
+            let pasteboard = NSPasteboard.general
+            if let image = NSImage(pasteboard: pasteboard), let url = store.persistTempImage(image) {
+                imageURLs.append(url)
+            }
+        }
+    }
+
+    private func runProgressParse() {
+        isAnalyzing = true
+        errorMessage = nil
+        let text = inputText
+        let urls = imageURLs
+        Task {
+            let result = await store.updateCampaignProgressFromInput(deal.id, text: text, imageURLs: urls)
+            isAnalyzing = false
+            switch result {
+            case .success:
+                dismiss()
+            case .failure(let err):
+                errorMessage = err.localizedDescription
+            }
+        }
+    }
+
+    private func pasteFromClipboard() {
+        let pasteboard = NSPasteboard.general
+        if let image = NSImage(pasteboard: pasteboard), let url = store.persistTempImage(image) {
+            if !imageURLs.contains(url) { imageURLs.append(url) }
+        }
+        if let str = pasteboard.string(forType: .string), !str.isEmpty, inputText.isEmpty {
+            inputText = str
+        }
+    }
+
+    private func chooseImageFiles() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.image]
+        if panel.runModal() == .OK {
+            imageURLs.append(contentsOf: panel.urls)
+        }
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                guard let data = item as? Data,
+                      let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+                Task { @MainActor in
+                    let ext = url.pathExtension.lowercased()
+                    if ["png", "jpg", "jpeg", "heic", "webp"].contains(ext) {
+                        imageURLs.append(url)
+                    }
+                }
+            }
+        }
+        return true
+    }
+}
+
+private struct DealEditSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: DealItem
+    @State private var hasExpireTime: Bool
+    @State private var expireDate: Date
+    @State private var conditionsText: String
+    @State private var campaignRecurrence: CampaignRecurrence
+    @State private var campaignUnit: ProgressUnit
+    @State private var currentValText: String
+    @State private var targetValText: String
+    @State private var rewardDesc: String
+    @State private var payoutTiming: String
+
+    let onSave: (DealItem) -> Void
+
+    init(deal: DealItem, onSave: @escaping (DealItem) -> Void) {
+        _draft = State(initialValue: deal)
+        _hasExpireTime = State(initialValue: deal.expireTime != nil)
+        _expireDate = State(initialValue: deal.expireTime ?? Date().addingTimeInterval(24 * 3600))
+        _conditionsText = State(initialValue: deal.conditions.joined(separator: "\n"))
+
+        let c = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
+        _campaignRecurrence = State(initialValue: c.recurrence)
+        _campaignUnit = State(initialValue: c.progressUnit)
+        _currentValText = State(initialValue: c.currentValue > 0 ? String(format: "%.0f", c.currentValue) : "")
+        _targetValText = State(initialValue: c.targetValue > 0 ? String(format: "%.0f", c.targetValue) : "")
+        _rewardDesc = State(initialValue: c.rewardDescription)
+        _payoutTiming = State(initialValue: c.payoutTiming)
+        self.onSave = onSave
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("编辑优惠")
+                    .font(.headline)
+                Spacer()
+            }
+            .padding()
+
+            Divider()
+
+            Form {
+                Picker("形态类型", selection: $draft.offerKind) {
+                    ForEach(OfferKind.allCases) { kind in
+                        Text(kind.displayName).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                TextField("机构名称", text: $draft.issuerName)
+                Picker("所属分类", selection: $draft.domain) {
+                    ForEach(DealDomain.allCases) { domain in
+                        Text(domain.displayName).tag(domain)
+                    }
+                }
+                TextField("标题", text: $draft.title)
+                TextField("优惠力度摘要", text: $draft.benefitSummary)
+
+                if draft.offerKind == .campaign {
+                    Section("活动周期与进度") {
+                        Picker("活动周期", selection: $campaignRecurrence) {
+                            ForEach(CampaignRecurrence.allCases) { r in
+                                Text(r.displayName).tag(r)
+                            }
+                        }
+                        Picker("进度单位", selection: $campaignUnit) {
+                            ForEach(ProgressUnit.allCases) { u in
+                                Text(u.displayName).tag(u)
+                            }
+                        }
+                        TextField("当前进度数值", text: $currentValText)
+                        TextField("目标达标数值", text: $targetValText)
+                        TextField("达标奖励内容", text: $rewardDesc)
+                        TextField("奖励发放时间 / 规则", text: $payoutTiming)
+                    }
+                }
+
+                Toggle("设置截止时间", isOn: $hasExpireTime)
+                if hasExpireTime {
+                    DatePicker("截止时间", selection: $expireDate)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("参与条件（每行一条）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextEditor(text: $conditionsText)
+                        .frame(height: 76)
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(.glass)
+                Button("保存") {
+                    draft.expireTime = hasExpireTime ? expireDate : nil
+                    draft.conditions = conditionsText
+                        .components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    draft.needsReview = false
+                    if draft.offerKind == .campaign {
+                        var c = draft.campaign ?? CampaignDetails()
+                        c.recurrence = campaignRecurrence
+                        c.progressUnit = campaignUnit
+                        c.currentValue = Double(currentValText.replacingOccurrences(of: ",", with: "")) ?? c.currentValue
+                        c.targetValue = Double(targetValText.replacingOccurrences(of: ",", with: "")) ?? c.targetValue
+                        c.rewardDescription = rewardDesc
+                        c.payoutTiming = payoutTiming
+                        draft.campaign = c
+                    } else {
+                        draft.campaign = nil
+                    }
+                    onSave(draft)
+                    dismiss()
+                }
+                .buttonStyle(.glassProminent)
+            }
+            .padding()
+        }
+        .frame(width: 480, height: 560)
+    }
+}

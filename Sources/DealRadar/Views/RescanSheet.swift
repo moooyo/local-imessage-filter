@@ -1,0 +1,138 @@
+import SwiftUI
+
+struct RescanSheet: View {
+    @Bindable var store: DealStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedRange: RescanTimeRange = .last7Days
+    @State private var customStartDate: Date = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
+    @State private var customEndDate: Date = Date()
+    @State private var selectedMode: RescanMode = .includeNotDeals
+    @State private var estimatedCount: Int = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("重新扫描信息")
+                    .font(.headline)
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            Form {
+                Section("信息来源") {
+                    LabeledContent("macOS 信息") {
+                        Text(store.permissionStatus == .authorized ? "已授权" : "未授权")
+                            .foregroundStyle(store.permissionStatus == .authorized ? .green : .orange)
+                    }
+                }
+
+                Section("时间范围") {
+                    Picker("时间区间", selection: $selectedRange) {
+                        ForEach(RescanTimeRange.allCases) { range in
+                            Text(range.displayName).tag(range)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if selectedRange == .custom {
+                        DatePicker("开始时间", selection: $customStartDate, displayedComponents: [.date, .hourAndMinute])
+                        DatePicker("结束时间", selection: $customEndDate, in: customStartDate...Date(), displayedComponents: [.date, .hourAndMinute])
+                    }
+                }
+
+                Section("扫描模式") {
+                    Picker("范围", selection: $selectedMode) {
+                        ForEach(RescanMode.allCases) { mode in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(mode.displayName)
+                                Text(mode.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .tag(mode)
+                        }
+                    }
+                    .pickerStyle(.radioGroup)
+                }
+
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("所选时间内约有 \(estimatedCount) 条收到的信息")
+                            .font(.callout.weight(.medium))
+                            .monospacedDigit()
+                        if estimatedCount > 0 {
+                            Text(estimatedDurationText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if store.settings.aiEngineMode == .cloudAPI {
+                            Text("当前使用云端 API（\(store.settings.cloudProvider.displayName)），批量扫描将把消息发往第三方服务器并消耗额度。")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(.glass)
+                Button("开始扫描") {
+                    let (start, end) = resolvedDateRange
+                    store.startManualRescan(from: start, to: end, mode: selectedMode)
+                    dismiss()
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(store.permissionStatus != .authorized)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 520, height: 490)
+        .onAppear { refreshEstimate() }
+        .onChange(of: selectedRange) { refreshEstimate() }
+        .onChange(of: customStartDate) { refreshEstimate() }
+        .onChange(of: customEndDate) { refreshEstimate() }
+    }
+
+    private var estimatedDurationText: String {
+        // Rough estimate with 2-stage triage + 3-way concurrency (~0.6s/msg average in typical inbox).
+        let seconds = max(1, Int(Double(estimatedCount) * 0.6))
+        if seconds < 60 {
+            return "本机 Apple AI 预计耗时约 \(seconds) 秒，可随时暂停或后台继续使用。"
+        }
+        let minutes = Int(ceil(Double(seconds) / 60.0))
+        return "本机 Apple AI 预计耗时约 \(minutes) 分钟，支持随时暂停/取消，已扫记录会自动断点保存。"
+    }
+
+    private var resolvedDateRange: (Date, Date) {
+        let now = Date()
+        switch selectedRange {
+        case .last24Hours:
+            return (Calendar.current.date(byAdding: .hour, value: -24, to: now) ?? now, now)
+        case .last7Days:
+            return (Calendar.current.date(byAdding: .day, value: -7, to: now) ?? now, now)
+        case .last30Days:
+            return (Calendar.current.date(byAdding: .day, value: -30, to: now) ?? now, now)
+        case .last90Days:
+            return (Calendar.current.date(byAdding: .day, value: -90, to: now) ?? now, now)
+        case .last1Year:
+            return (Calendar.current.date(byAdding: .year, value: -1, to: now) ?? now, now)
+        case .custom:
+            return (min(customStartDate, customEndDate), max(customStartDate, customEndDate))
+        }
+    }
+
+    private func refreshEstimate() {
+        let (start, end) = resolvedDateRange
+        estimatedCount = store.estimateMessageCount(from: start, to: end)
+    }
+}

@@ -1,0 +1,392 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct SettingsView: View {
+    @Bindable var store: DealStore
+
+    var body: some View {
+        TabView {
+            SourcesSettingsTab(store: store)
+                .tabItem {
+                    Label("信息来源", systemImage: "message")
+                }
+
+            AIEngineSettingsTab(store: store)
+                .tabItem {
+                    Label("AI 引擎", systemImage: "sparkles")
+                }
+
+            PreferencesSettingsTab(store: store)
+                .tabItem {
+                    Label("关注偏好", systemImage: "slider.horizontal.3")
+                }
+
+            NotificationsAndDataSettingsTab(store: store)
+                .tabItem {
+                    Label("通知与数据", systemImage: "bell.badge")
+                }
+        }
+        .frame(width: 620, height: 480)
+    }
+}
+
+private struct SourcesSettingsTab: View {
+    @Bindable var store: DealStore
+
+    var body: some View {
+        Form {
+            Section("macOS 信息（iMessage 与转发短信）") {
+                Toggle("启用后台自动监控", isOn: Binding(
+                    get: { store.settings.messagesMonitoringEnabled },
+                    set: { newValue in store.updateSettings { $0.messagesMonitoringEnabled = newValue } }
+                ))
+
+                LabeledContent("完全磁盘访问权限（FDA）") {
+                    HStack(spacing: 8) {
+                        Text(permissionLabel)
+                            .foregroundStyle(store.permissionStatus == .authorized ? .green : .orange)
+                        Button("打开系统设置") {
+                            MessagesReaderService.openFullDiskAccessSettings()
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        Button("重新检测") {
+                            store.refreshSystemStatus()
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                    }
+                }
+
+                Text("将扫描「信息」App 中收到的全部信息，用于识别优惠活动；接收普通手机短信需在 iPhone 的「设置 → 信息 → 信息转发」中开启本台 Mac。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("应用行为") {
+                Toggle("开机自动启动", isOn: Binding(
+                    get: { store.settings.launchAtLogin },
+                    set: { newValue in store.setLaunchAtLogin(newValue) }
+                ))
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
+    }
+
+    private var permissionLabel: String {
+        switch store.permissionStatus {
+        case .authorized: "已授权"
+        case .denied: "未授权"
+        case .unavailable(let reason): reason
+        }
+    }
+}
+
+private struct AIEngineSettingsTab: View {
+    @Bindable var store: DealStore
+
+    @State private var selectedMode: AIEngineMode = .appleOnDevice
+    @State private var apiKeyInput: String = ""
+    @State private var testStatusMessage: String?
+    @State private var testSucceeded = false
+    @State private var isTesting = false
+    @State private var showCloudPrivacyAlert = false
+
+    var body: some View {
+        Form {
+            Section("识别引擎模式") {
+                Picker("引擎", selection: $selectedMode) {
+                    Text("本机 Apple AI（默认 · 完全离线）").tag(AIEngineMode.appleOnDevice)
+                    Text("Apple 私有云计算（需联网）").tag(AIEngineMode.applePCC)
+                    Text("用户自配云端 AI API").tag(AIEngineMode.cloudAPI)
+                }
+                .pickerStyle(.radioGroup)
+                .onChange(of: selectedMode) { _, newValue in
+                    if newValue == .cloudAPI && !store.settings.cloudPrivacyAcknowledged {
+                        showCloudPrivacyAlert = true
+                    } else {
+                        store.updateSettings { $0.aiEngineMode = newValue }
+                    }
+                }
+
+                if selectedMode == .appleOnDevice {
+                    LabeledContent("本机模型状态") {
+                        switch store.appleAIStatus {
+                        case .available(let modelName, let supportsVision, let contextSize):
+                            Text("已就绪 · \(modelName)\(supportsVision ? "（支持读图）" : "") · \(contextSize) 上下文")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        case .unavailable(let reason):
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                } else if selectedMode == .applePCC {
+                    LabeledContent("私有云状态") {
+                        Text(store.applePCCAvailable ? "可用（受系统配额限制）" : "当前不可用")
+                            .font(.caption)
+                            .foregroundStyle(store.applePCCAvailable ? .green : .orange)
+                    }
+                }
+            }
+
+            if selectedMode == .cloudAPI {
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(.red)
+                            .font(.title3)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("隐私泄露风险提醒")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.red)
+                            Text("启用云端 AI API 后，系统监控到的全部信息内容与你粘贴的图文都会发送至所配置的第三方服务器，其中可能包含个人对话、隐私信息或验证码，存在数据泄露风险。如需完全离线，请切回「本机 Apple AI」。")
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("云端 API 配置") {
+                    Picker("服务商预设", selection: Binding(
+                        get: { store.settings.cloudProvider },
+                        set: { provider in
+                            store.updateSettings {
+                                $0.cloudProvider = provider
+                                $0.cloudBaseURL = provider.defaultBaseURL
+                                $0.cloudModel = provider.defaultModel
+                            }
+                            apiKeyInput = KeychainService.loadAPIKey(for: provider)
+                        }
+                    )) {
+                        ForEach(CloudAPIProvider.allCases) { provider in
+                            Text(provider.displayName).tag(provider)
+                        }
+                    }
+
+                    TextField("Base URL", text: Binding(
+                        get: { store.settings.cloudBaseURL },
+                        set: { value in store.updateSettings { $0.cloudBaseURL = value } }
+                    ))
+
+                    TextField("Model ID", text: Binding(
+                        get: { store.settings.cloudModel },
+                        set: { value in store.updateSettings { $0.cloudModel = value } }
+                    ))
+
+                    SecureField("API Key（安全存储于 macOS 钥匙串）", text: $apiKeyInput)
+                        .onChange(of: apiKeyInput) { _, newKey in
+                            try? KeychainService.saveAPIKey(newKey, for: store.settings.cloudProvider)
+                        }
+
+                    HStack {
+                        Button {
+                            testConnection()
+                        } label: {
+                            if isTesting {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("测试连接")
+                            }
+                        }
+                        .buttonStyle(.glass)
+                        .disabled(isTesting)
+
+                        if let msg = testStatusMessage {
+                            Text(msg)
+                                .font(.caption)
+                                .foregroundStyle(testSucceeded ? .green : .red)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
+        .onAppear {
+            selectedMode = store.settings.aiEngineMode
+            apiKeyInput = KeychainService.loadAPIKey(for: store.settings.cloudProvider)
+        }
+        .alert("确认启用云端 AI API？", isPresented: $showCloudPrivacyAlert) {
+            Button("继续启用云端 API", role: .destructive) {
+                store.updateSettings {
+                    $0.cloudPrivacyAcknowledged = true
+                    $0.aiEngineMode = .cloudAPI
+                }
+            }
+            Button("保持本机 Apple AI", role: .cancel) {
+                selectedMode = store.settings.aiEngineMode
+            }
+        } message: {
+            Text("开启后，本应用扫描到的全部信息文本与图片将发送至你配置的第三方 AI 服务商，可能包含个人隐私与验证码。请确认你信任所配置的 API 服务商。")
+        }
+    }
+
+    private func testConnection() {
+        isTesting = true
+        testStatusMessage = nil
+        let currentSettings = store.settings
+        let key = apiKeyInput
+        Task {
+            do {
+                let message = try await store.aiAnalyzer.testCloudConnection(settings: currentSettings, apiKey: key)
+                testSucceeded = true
+                testStatusMessage = message
+            } catch {
+                testSucceeded = false
+                testStatusMessage = error.localizedDescription
+            }
+            isTesting = false
+        }
+    }
+}
+
+private struct PreferencesSettingsTab: View {
+    @Bindable var store: DealStore
+    @State private var excludedInput: String = ""
+
+    var body: some View {
+        Form {
+            Section("关注机构范围（左侧 Tab 按命中机构动态生成）") {
+                ForEach(DealDomain.allCases) { domain in
+                    let isSelected = store.settings.enabledDomains.contains(domain)
+                    Toggle(isOn: Binding(
+                        get: { isSelected },
+                        set: { enabled in
+                            store.updateSettings {
+                                if enabled {
+                                    $0.enabledDomains.insert(domain)
+                                } else {
+                                    $0.enabledDomains.remove(domain)
+                                }
+                            }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label(domain.displayName, systemImage: domain.symbolName)
+                            Text(domainSubtitle(domain))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            Section("自然语言关注偏好") {
+                TextEditor(text: Binding(
+                    get: { store.settings.userPreferencePrompt },
+                    set: { value in store.updateSettings { $0.userPreferencePrompt = value } }
+                ))
+                .frame(height: 80)
+                Text("示例：重点关注招行/建行/云闪付立减和国航/东航里程加赠，忽略分期与贷款推广。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("不想看的关键字（逗号分隔）") {
+                TextField("例如：贷款, 备用金, 医美, 刷单", text: $excludedInput)
+                    .onChange(of: excludedInput) { _, newValue in
+                        let tokens = newValue
+                            .replacingOccurrences(of: "，", with: ",")
+                            .components(separatedBy: ",")
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        store.updateSettings { $0.excludedKeywords = tokens }
+                    }
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
+        .onAppear {
+            excludedInput = store.settings.excludedKeywords.joined(separator: ", ")
+        }
+    }
+
+    private func domainSubtitle(_ domain: DealDomain) -> String {
+        switch domain {
+        case .bank: "各大银行信用卡与借记卡立减、返现、达标活动"
+        case .payment: "仅关注微信支付、支付宝、抖音支付、云闪付"
+        case .airline: "各大航空公司机票券、会员日与里程加赠活动"
+        }
+    }
+}
+
+private struct NotificationsAndDataSettingsTab: View {
+    @Bindable var store: DealStore
+    @State private var showResetConfirm = false
+
+    var body: some View {
+        Form {
+            Section("系统通知") {
+                Toggle("发现新优惠时发送通知", isOn: Binding(
+                    get: { store.settings.notifyNewDeals },
+                    set: { value in store.updateSettings { $0.notifyNewDeals = value } }
+                ))
+
+                Picker("临期提醒提前时间", selection: Binding(
+                    get: { store.settings.expiryReminderLeadTime },
+                    set: { value in store.updateSettings { $0.expiryReminderLeadTime = value } }
+                )) {
+                    ForEach(ExpiryReminderLeadTime.allCases) { option in
+                        Text(option.displayName).tag(option)
+                    }
+                }
+            }
+
+            Section("本地数据管理") {
+                LabeledContent("本地数据库体积") {
+                    Text(ByteCountFormatter.string(fromByteCount: store.database.fileSizeBytes, countStyle: .file))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 10) {
+                    Button("导出 JSON") { exportData(asJSON: true) }
+                        .buttonStyle(.glass)
+                    Button("导出 Markdown") { exportData(asJSON: false) }
+                        .buttonStyle(.glass)
+                    Button("清空已过期") { store.clearExpiredDeals() }
+                        .buttonStyle(.glass)
+                    Spacer()
+                    Button("重置全部数据", role: .destructive) {
+                        showResetConfirm = true
+                    }
+                    .buttonStyle(.glass)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
+        .alert("确认重置全部本地数据？", isPresented: $showResetConfirm) {
+            Button("全部清空", role: .destructive) { store.resetAllLocalData() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除本地保存的全部优惠归档与扫描记录，此操作不可撤销（不会影响你的原始短信）。")
+        }
+    }
+
+    private func exportData(asJSON: Bool) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = asJSON ? "DealRadar-Export.json" : "DealRadar-Export.md"
+        panel.allowedContentTypes = [asJSON ? .json : .plainText]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            if asJSON {
+                let data = try store.database.exportDealsJSON(store.deals)
+                try data.write(to: url)
+            } else {
+                let md = store.database.exportDealsMarkdown(store.deals)
+                try md.write(to: url, atomically: true, encoding: .utf8)
+            }
+            store.showToast("已导出至 \(url.lastPathComponent)")
+        } catch {
+            store.globalErrorBanner = "导出失败：\(error.localizedDescription)"
+        }
+    }
+}

@@ -1,0 +1,271 @@
+import CryptoKit
+import Foundation
+
+public enum DuplicateMatch: Sendable {
+    case unique
+    case exactMessage(DealItem)
+    case similarDeal(DealItem)
+}
+
+public enum DeduplicationService {
+    private static let shortURLHosts: Set<String> = [
+        "t.cn", "dpurl.cn", "u.jd.com", "3.cn", "m.tb.cn", "e.tb.cn",
+        "bit.ly", "tinyurl.com", "dwz.cn", "suo.im", "url.cn", "c.tb.cn", "s.click.taobao.com"
+    ]
+
+    public static func contentHash(text: String, imagePaths: [String] = []) -> String {
+        let normalized = text
+            .lowercased()
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let imageSignature = imagePaths.map { URL(fileURLWithPath: $0).lastPathComponent }.sorted().joined(separator: "|")
+        let combined = "\(normalized)#\(imageSignature)"
+        let digest = SHA256.hash(data: Data(combined.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func isShortURL(_ raw: String) -> Bool {
+        let candidate = raw.contains("://") ? raw : "https://\(raw)"
+        guard let host = URL(string: candidate)?.host?.lowercased() else { return false }
+        return shortURLHosts.contains(host) || host.count <= 7
+    }
+
+    /// Validates extracted links, coupon codes, and passphrases against source text + OCR transcript.
+    public static func verifyActionEntries(
+        _ entries: [ActionEntry],
+        sourceText: String,
+        ocrText: String
+    ) -> (entries: [ActionEntry], hasUnverifiedCodeOrLink: Bool) {
+        let haystack = "\(sourceText)\n\(ocrText)".lowercased()
+        let compactHaystack = haystack.replacingOccurrences(of: " ", with: "")
+        var hasUnverified = false
+
+        let verified = entries.map { entry -> ActionEntry in
+            var copy = entry
+            if entry.kind == .link {
+                copy.isShortURL = isShortURL(entry.value)
+            }
+            if entry.kind == .steps || entry.kind == .qrCode {
+                copy.verifiedInSource = true
+                return copy
+            }
+            let needle = entry.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let strippedScheme = needle
+                .replacingOccurrences(of: "https://", with: "")
+                .replacingOccurrences(of: "http://", with: "")
+            let matched = !needle.isEmpty && (
+                haystack.contains(needle)
+                || compactHaystack.contains(needle.replacingOccurrences(of: " ", with: ""))
+                || haystack.contains(strippedScheme)
+            )
+            copy.verifiedInSource = matched
+            if !matched {
+                hasUnverified = true
+            }
+            return copy
+        }
+        return (verified, hasUnverified)
+    }
+
+    public static func findDuplicate(for candidate: DealItem, in existingDeals: [DealItem]) -> DuplicateMatch {
+        // Level 1: exact message ID or content hash match.
+        if let msgID = candidate.sourceMessageID,
+           let match = existingDeals.first(where: { $0.sourceMessageID == msgID }) {
+            return .exactMessage(match)
+        }
+        if !candidate.contentHash.isEmpty,
+           let match = existingDeals.first(where: { $0.contentHash == candidate.contentHash }) {
+            return .exactMessage(match)
+        }
+
+        // Level 2: cross-source semantic deal match.
+        let candidateIssuer = normalize(candidate.issuerName)
+        let candidateCodes = codeTokens(of: candidate)
+        let candidateLinks = linkTokens(of: candidate)
+
+        for existing in existingDeals where existing.status != .expired {
+            let existingCodes = codeTokens(of: existing)
+
+            // Distinct coupon/voucher codes represent separate redeemable vouchers and must NEVER be merged.
+            if !candidateCodes.isEmpty && !existingCodes.isEmpty {
+                if candidateCodes.isDisjoint(with: existingCodes) {
+                    continue
+                } else {
+                    return .similarDeal(existing)
+                }
+            }
+
+            let existingIssuer = normalize(existing.issuerName)
+            let sameIssuer = !candidateIssuer.isEmpty && (
+                candidateIssuer == existingIssuer
+                || candidateIssuer.contains(existingIssuer)
+                || existingIssuer.contains(candidateIssuer)
+            )
+
+            let titleSimilarity = jaccardBigrams(normalize(candidate.title), normalize(existing.title))
+            let closeExpiry = areExpiryWindowsClose(candidate.expireTime, existing.expireTime)
+            let closeDiscovery = abs(candidate.discoveredAt.timeIntervalSince(existing.discoveredAt)) <= 14 * 24 * 3600
+
+            // Shared link only merges when titles and timeframe also align (prevents merging different monthly rewards sharing a portal URL).
+            let existingLinks = linkTokens(of: existing)
+            let sharedLink = !candidateLinks.isDisjoint(with: existingLinks)
+            if sharedLink && (sameIssuer || candidateIssuer.isEmpty) && titleSimilarity >= 0.45 && closeExpiry && closeDiscovery {
+                return .similarDeal(existing)
+            }
+
+            if sameIssuer && titleSimilarity >= 0.55 && closeExpiry && closeDiscovery {
+                return .similarDeal(existing)
+            }
+        }
+
+        return .unique
+    }
+
+    /// Merges a newly detected duplicate into an existing deal without overwriting user edits.
+    public static func merge(incoming: DealItem, into existing: DealItem) -> DealItem {
+        var merged = existing
+        let alreadyLinked = merged.associatedSources.contains {
+            ($0.sourceMessageID != nil && $0.sourceMessageID == incoming.sourceMessageID)
+            || ($0.rawText == incoming.rawText && !incoming.rawText.isEmpty)
+        }
+        if !alreadyLinked {
+            merged.associatedSources.append(AssociatedSource(
+                sourceKind: incoming.sourceKind,
+                sender: incoming.sender,
+                sourceMessageID: incoming.sourceMessageID,
+                rawText: incoming.rawText,
+                receivedAt: incoming.discoveredAt
+            ))
+        }
+
+        if !merged.userEdited {
+            if merged.expireTime == nil, let incomingExpire = incoming.expireTime {
+                merged.expireTime = incomingExpire
+            }
+            if merged.startTime == nil, let incomingStart = incoming.startTime {
+                merged.startTime = incomingStart
+            }
+            if merged.benefitSummary.isEmpty && !incoming.benefitSummary.isEmpty {
+                merged.benefitSummary = incoming.benefitSummary
+            }
+            let existingValues = Set(merged.actionEntries.map { normalize($0.value) })
+            for entry in incoming.actionEntries where !existingValues.contains(normalize(entry.value)) {
+                merged.actionEntries.append(entry)
+            }
+        }
+        return merged
+    }
+
+    /// Finds an active campaign from the same issuer that matches an incoming completion/reward message.
+    public static func findMatchingActiveCampaign(
+        issuerName: String,
+        completionHint: String,
+        incomingTitle: String,
+        incomingRawText: String,
+        in deals: [DealItem]
+    ) -> DealItem? {
+        let targetIssuer = normalize(issuerName)
+        guard !targetIssuer.isEmpty else { return nil }
+
+        let probeText = normalize("\(completionHint) \(incomingTitle) \(incomingRawText)")
+        guard !probeText.isEmpty else { return nil }
+
+        var bestMatch: (deal: DealItem, score: Double)?
+        for deal in deals where deal.isActiveCampaign {
+            let dealIssuer = normalize(deal.issuerName)
+            let issuerMatches = dealIssuer == targetIssuer
+                || dealIssuer.contains(targetIssuer)
+                || targetIssuer.contains(dealIssuer)
+            guard issuerMatches else { continue }
+
+            let campaignTitle = normalize(deal.title)
+            let campaignReward = normalize(deal.campaign?.rewardDescription ?? deal.benefitSummary)
+
+            // Direct substring match on campaign title or hint scores highest.
+            var score = jaccardBigrams(normalize(completionHint), campaignTitle)
+            score = max(score, jaccardBigrams(normalize(incomingTitle), campaignTitle))
+            if !campaignTitle.isEmpty && campaignTitle.count >= 4 && probeText.contains(campaignTitle) {
+                score = max(score, 0.85)
+            }
+            if !completionHint.isEmpty {
+                let normHint = normalize(completionHint)
+                if normHint.count >= 4 && (campaignTitle.contains(normHint) || normalize(deal.rawText).contains(normHint)) {
+                    score = max(score, 0.85)
+                }
+            }
+            if !campaignReward.isEmpty && campaignReward.count >= 4 && probeText.contains(campaignReward) {
+                score = max(score, 0.55)
+            }
+
+            if score >= 0.35 {
+                if bestMatch == nil || score > bestMatch!.score {
+                    bestMatch = (deal, score)
+                }
+            }
+        }
+        return bestMatch?.deal
+    }
+
+    private static func codeTokens(of deal: DealItem) -> Set<String> {
+        var tokens = Set<String>()
+        for entry in deal.actionEntries where entry.kind == .couponCode || entry.kind == .passphrase {
+            let cleaned = entry.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if cleaned.count >= 3 {
+                tokens.insert(cleaned)
+            }
+        }
+        return tokens
+    }
+
+    private static func linkTokens(of deal: DealItem) -> Set<String> {
+        var tokens = Set<String>()
+        for entry in deal.actionEntries where entry.kind == .link {
+            let cleaned = entry.value
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: "https://", with: "")
+                .replacingOccurrences(of: "http://", with: "")
+            if cleaned.count >= 6 {
+                tokens.insert(cleaned)
+            }
+        }
+        return tokens
+    }
+
+    private static func normalize(_ s: String) -> String {
+        s.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .joined()
+    }
+
+    private static func jaccardBigrams(_ a: String, _ b: String) -> Double {
+        let setA = bigrams(a)
+        let setB = bigrams(b)
+        guard !setA.isEmpty, !setB.isEmpty else { return 0 }
+        let intersection = setA.intersection(setB).count
+        let union = setA.union(setB).count
+        return union > 0 ? Double(intersection) / Double(union) : 0
+    }
+
+    private static func bigrams(_ s: String) -> Set<String> {
+        let chars = Array(s)
+        guard chars.count >= 2 else { return s.isEmpty ? [] : [s] }
+        var result = Set<String>()
+        for i in 0..<(chars.count - 1) {
+            result.insert(String([chars[i], chars[i + 1]]))
+        }
+        return result
+    }
+
+    private static func areExpiryWindowsClose(_ a: Date?, _ b: Date?) -> Bool {
+        switch (a, b) {
+        case (nil, nil):
+            return true
+        case let (d1?, d2?):
+            return abs(d1.timeIntervalSince(d2)) <= 3 * 24 * 3600
+        default:
+            return true
+        }
+    }
+}

@@ -1,0 +1,1188 @@
+import Foundation
+import FoundationModels
+
+public struct DealAnalysisInput: Sendable {
+    public var sender: String
+    public var text: String
+    public var imageURLs: [URL]
+    public var receivedAt: Date
+    public var sourceKind: SourceKind
+    public var sourceMessageID: String?
+    public var userHint: String?
+
+    public init(
+        sender: String,
+        text: String,
+        imageURLs: [URL] = [],
+        receivedAt: Date = Date(),
+        sourceKind: SourceKind = .messages,
+        sourceMessageID: String? = nil,
+        userHint: String? = nil
+    ) {
+        self.sender = sender
+        self.text = text
+        self.imageURLs = imageURLs
+        self.receivedAt = receivedAt
+        self.sourceKind = sourceKind
+        self.sourceMessageID = sourceMessageID
+        self.userHint = userHint
+    }
+}
+
+public struct DealAnalysisResult: Sendable {
+    public var isDeal: Bool
+    public var offerKind: OfferKind
+    public var campaignDetails: CampaignDetails?
+    public var isCompletionNotice: Bool
+    public var completedCampaignHint: String
+    public var confidence: Double
+    public var reason: String
+    public var issuerName: String
+    public var domain: DealDomain
+    public var title: String
+    public var benefitSummary: String
+    public var conditions: [String]
+    public var startTime: Date?
+    public var expireTime: Date?
+    public var rawTimeText: String
+    public var actionEntries: [ActionEntry]
+    public var needsReview: Bool
+    public var ocrText: String
+    public var providerName: String
+}
+
+public struct ProgressUpdateResult: Sendable {
+    public var currentValue: Double?
+    public var targetValue: Double?
+    public var isCompleted: Bool
+    public var summaryNote: String
+    public var ocrText: String
+}
+
+@Generable
+private struct AFMProgressExtraction {
+    @Guide(description: "从截图或文本中解析出的当前已完成进度数值（金额或笔数，未明确出现数字时填 -1）")
+    var currentValue: Double
+
+    @Guide(description: "目标达标数值（金额或笔数，未明确出现时填 -1）")
+    var targetValue: Double
+
+    @Guide(description: "页面或文本是否明确显示该活动已经达标、已完成或已解锁奖励")
+    var isCompleted: Bool
+
+    @Guide(description: "一句话简述解析到的进度信息，如：当前已累计消费 ¥12,450 / ¥20,000")
+    var summaryNote: String
+}
+
+public enum AppleAIAvailabilityStatus: Equatable, Sendable {
+    case available(modelName: String, supportsVision: Bool, contextSize: Int)
+    case unavailable(reason: String)
+
+    public var isAvailable: Bool {
+        if case .available = self { return true }
+        return false
+    }
+}
+
+@Generable
+private struct AFMTriageResult {
+    @Guide(description: "是否为银行、信用卡/卡组织(含美国运通/Visa/万事达/JCB)、微信支付、支付宝、抖音支付、云闪付、或航空公司发起的优惠券、立减金、返现、达标领奖、中奖或机票促销。验证码、取件码、普通消费/转账/余额/还款提醒、评价邀请、订单通知、贷款/备用金/分期推广一律为 false。")
+    var isDeal: Bool
+
+    @Guide(description: "15字以内简短判定理由")
+    var reason: String
+}
+
+@Generable
+private struct AFMDealExtraction {
+    @Guide(description: "先思考消息意图，五选一：actionable_deal（有券码/兑换链接/报名链接/领券路径，或需要用户去参与的银行/支付/航司优惠）、card_apply_ad（推销办新卡或申请信用卡，如免年费/以审批为准）、enrollment_receipt（纯“已成功报名/无需重复报名”回执）、auto_credited_notice（已触发返现并提示“预计X日内自动入账”的结果通知）、other_noise（验证码/账单/贷款/非目标广告）")
+    var messageType: String
+
+    @Guide(description: "一句话简述判定理由")
+    var reason: String
+
+    @Guide(description: "仅当 messageType 为 actionable_deal 时为 true，其余一律为 false")
+    var isDeal: Bool
+
+    @Guide(description: "判定置信度 0.0 到 1.0")
+    var confidence: Double
+
+    @Guide(description: "所属大类，仅限三选一：银行（含各大银行、信用卡与美国运通/Visa/万事达/JCB等卡组织）、支付平台（微信支付/支付宝/抖音支付/云闪付）、航司；非目标优惠时返回空字符串")
+    var domain: String
+
+    @Guide(description: "规范的机构或卡组织名称，例如：招商银行、建设银行、中国银行、兴业银行、美国运通、微信支付、支付宝、抖音支付、云闪付、中国国航；非目标优惠时返回空字符串")
+    var issuerName: String
+
+    @Guide(description: "精炼优惠标题（突出核心立减/返现/奖品金额）；非目标优惠时返回空字符串")
+    var title: String
+
+    @Guide(description: "一句话优惠力度摘要；非目标优惠时返回空字符串")
+    var benefitSummary: String
+
+    @Guide(description: "门槛与限制条件列表；非目标优惠时返回空数组")
+    var conditions: [String]
+
+    @Guide(description: "仅当原文明确写出开始/开抢时间时填写（YYYY-MM-DD HH:mm 或 YYYY-MM-DD）；原文未提及具体时间时必须返回空字符串，严禁填入基准时间")
+    var startTime: String
+
+    @Guide(description: "仅当原文明确写出截止时间、日期区间（如9月20日-10月31日、2026年8-12月、有效期为09月，取结束日期）或相对有效期时填写（YYYY-MM-DD HH:mm 或 YYYY-MM-DD）；原文完全无日期或时间词时必须返回空字符串，严禁填入基准时间")
+    var expireTime: String
+
+    @Guide(description: "仅当原文包含日期或时间词时摘录该时间词片段；原文无时间表述时必须返回空字符串")
+    var rawTimeText: String
+
+    @Guide(description: "仅填写原文中的纯优惠码、兑换码或App口令（不要填 http/https 链接，严禁编造），无则返回空数组")
+    var codesAndPassphrases: [String]
+
+    @Guide(description: "原文或图片中出现的精确活动链接或兑换 URL（严禁编造），无则返回空数组")
+    var links: [String]
+
+    @Guide(description: "优惠形态，二选一：campaign（需要满足消费门槛、周期刷卡累计、报名参与后再发奖的活动）或 reward（已到手/可直接点击领取、输入券码兑换或扫码使用的刷卡金/立减金/优惠券/已达标返现）")
+    var offerKind: String
+
+    @Guide(description: "仅 campaign 填写周期：one_time（一次性/某截止日前）、daily（每日）、weekly（每周）、monthly（每月）；reward 留空")
+    var recurrence: String
+
+    @Guide(description: "周期补充说明（如“每周三”“每月限1次”），无则留空")
+    var recurrenceNote: String
+
+    @Guide(description: "仅 campaign 填写进度单位：cny（人民币元）、usd（美元）、count（消费笔数）、checklist（无具体数值仅勾选）；reward 留空")
+    var progressUnit: String
+
+    @Guide(description: "仅 campaign 填写主要达标目标数值（如消费满2万填 20000，满3笔填 3；无明确数字或 reward 填 0）")
+    var targetValue: Double
+
+    @Guide(description: "仅 campaign 存在多档位时填写，格式“数值:对应奖励”，如 [\"5000:多倍积分券\", \"20000:30元刷卡金\"]；无则空数组")
+    var tiersSummary: [String]
+
+    @Guide(description: "仅 campaign 填写达标后的奖励内容（如“50元刷卡金”“800元机票券”）；reward 留空")
+    var rewardDescription: String
+
+    @Guide(description: "仅 campaign 填写奖励发放时间或领取规则（如“次月15日前入账”“次月抽奖领取”）；reward 留空")
+    var payoutTiming: String
+
+    @Guide(description: "如果该消息宣布用户已在某项活动中达标、完成档位或获得活动奖励（如“恭喜在月月刷达标档位2”“活动已达标”），填 true，否则 false")
+    var isCompletionNotice: Bool
+
+    @Guide(description: "当 isCompletionNotice 为 true 时，填写所达成的原活动简称（如“支付有礼月月刷”“亚洲欧洲消费返2%”）；否则留空")
+    var completedCampaignHint: String
+
+    @Guide(description: "一句话简明参与方式（如 App 或小程序入口路径，不要分步编号，不要写客服热线；若已有明确链接/券码可返回空字符串）")
+    var participationGuide: String
+}
+
+private struct CloudExtractionPayload: Decodable {
+    let isDeal: Bool
+    let offerKind: String?
+    let recurrence: String?
+    let recurrenceNote: String?
+    let progressUnit: String?
+    let targetValue: Double?
+    let tiersSummary: [String]?
+    let rewardDescription: String?
+    let payoutTiming: String?
+    let isCompletionNotice: Bool?
+    let completedCampaignHint: String?
+    let confidence: Double?
+    let reason: String?
+    let domain: String?
+    let issuerName: String?
+    let title: String?
+    let benefitSummary: String?
+    let conditions: [String]?
+    let startTime: String?
+    let expireTime: String?
+    let rawTimeText: String?
+    let codesAndPassphrases: [String]?
+    let links: [String]?
+    let participationGuide: String?
+}
+
+private struct CloudProgressPayload: Decodable {
+    let currentValue: Double?
+    let targetValue: Double?
+    let isCompleted: Bool?
+    let summaryNote: String?
+}
+
+public final class AIAnalyzerService: Sendable {
+    public init() {}
+
+    public func checkAppleAIAvailability() -> AppleAIAvailabilityStatus {
+        let model = SystemLanguageModel.default
+        switch model.availability {
+        case .available:
+            if #available(macOS 27.0, *) {
+                return .available(
+                    modelName: model.variant.displayName,
+                    supportsVision: model.capabilities.contains(.vision),
+                    contextSize: model.contextSize
+                )
+            }
+            return .available(modelName: "Apple Intelligence", supportsVision: false, contextSize: model.contextSize)
+        case .unavailable(let reason):
+            switch reason {
+            case .deviceNotEligible:
+                return .unavailable(reason: "当前 Mac 硬件不支持 Apple Intelligence")
+            case .appleIntelligenceNotEnabled:
+                return .unavailable(reason: "尚未在「系统设置 → Apple 智能与 Siri」中开启 Apple Intelligence")
+            case .modelNotReady:
+                return .unavailable(reason: "本机 Apple AI 模型正在下载或准备中，请稍后再试")
+            @unknown default:
+                return .unavailable(reason: "本机 Apple AI 暂不可用")
+            }
+        }
+    }
+
+    public func isApplePCCAvailable() -> Bool {
+        if #available(macOS 27.0, *) {
+            return PrivateCloudComputeLanguageModel().isAvailable
+        }
+        return false
+    }
+
+    public func analyze(
+        input: DealAnalysisInput,
+        settings: AppSettings,
+        overrideMode: AIEngineMode? = nil
+    ) async throws -> DealAnalysisResult {
+        let activeMode = overrideMode ?? settings.aiEngineMode
+        async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
+        async let qrTask = VisionOCRService.detectQRCodes(from: input.imageURLs)
+        let ocrText = await ocrTask
+        let detectedQRCodes = await qrTask
+        let instructions = buildInstructions(settings: settings, anchorDate: input.receivedAt, userHint: input.userHint)
+
+        switch activeMode {
+        case .appleOnDevice:
+            return try await analyzeWithAppleOnDevice(
+                input: input,
+                ocrText: ocrText,
+                detectedQRCodes: detectedQRCodes,
+                instructions: instructions,
+                settings: settings
+            )
+        case .applePCC:
+            return try await analyzeWithApplePCC(
+                input: input,
+                ocrText: ocrText,
+                detectedQRCodes: detectedQRCodes,
+                instructions: instructions,
+                settings: settings
+            )
+        case .cloudAPI:
+            return try await analyzeWithCloudAPI(
+                input: input,
+                ocrText: ocrText,
+                detectedQRCodes: detectedQRCodes,
+                instructions: instructions,
+                settings: settings
+            )
+        }
+    }
+
+    public func testCloudConnection(settings: AppSettings, apiKey: String) async throws -> String {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw NSError(domain: "DealRadar.AI", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先填写 API Key"])
+        }
+        let sample = DealAnalysisInput(
+            sender: "95555",
+            text: "【招商银行】满100减30信用卡立减活动，今晚23:59截止，优惠码 CMB30",
+            receivedAt: Date(),
+            sourceKind: .manualPaste
+        )
+        let instructions = buildInstructions(settings: settings, anchorDate: Date(), userHint: nil)
+        let result = try await analyzeWithCloudAPI(
+            input: sample,
+            ocrText: "",
+            detectedQRCodes: [],
+            instructions: instructions,
+            settings: settings,
+            overrideKey: trimmedKey
+        )
+        return "连接成功（\(result.providerName)）"
+    }
+
+    // MARK: - On-Device Apple AI (Two-Stage Fast Triage -> Full Extraction)
+
+    private func analyzeWithAppleOnDevice(
+        input: DealAnalysisInput,
+        ocrText: String,
+        detectedQRCodes: [DetectedQRCode],
+        instructions: String,
+        settings: AppSettings
+    ) async throws -> DealAnalysisResult {
+        let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+        guard model.isAvailable else {
+            throw NSError(domain: "DealRadar.AI", code: 503, userInfo: [
+                NSLocalizedDescriptionKey: "本机 Apple AI 当前不可用，请在系统设置中开启或切换至云端 AI API"
+            ])
+        }
+
+        let providerLabel: String
+        if #available(macOS 27.0, *) {
+            providerLabel = "本机 Apple AI (\(model.variant.displayName))"
+        } else {
+            providerLabel = "本机 Apple AI"
+        }
+
+        let promptBody = buildPromptBody(input: input, ocrText: ocrText)
+
+        // Stage 1: Ultra-fast 2-field AI triage for text-only messages without explicit user re-analysis hint.
+        // Cuts non-deal latency from ~3.5s down to ~0.5s while still letting AI read the full message.
+        if input.imageURLs.isEmpty && (input.userHint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+            let triageInstructions = buildTriageInstructions(settings: settings)
+            let triageSession = LanguageModelSession(model: model, instructions: triageInstructions)
+            let fastOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 60)
+            let triage = try await triageSession.respond(to: promptBody, generating: AFMTriageResult.self, options: fastOptions).content
+
+            if !triage.isDeal {
+                return DealAnalysisResult(
+                    isDeal: false,
+                    offerKind: .reward,
+                    campaignDetails: nil,
+                    isCompletionNotice: false,
+                    completedCampaignHint: "",
+                    confidence: 0.0,
+                    reason: triage.reason.trimmingCharacters(in: .whitespacesAndNewlines),
+                    issuerName: "",
+                    domain: .bank,
+                    title: "",
+                    benefitSummary: "",
+                    conditions: [],
+                    startTime: nil,
+                    expireTime: nil,
+                    rawTimeText: "",
+                    actionEntries: [],
+                    needsReview: false,
+                    ocrText: ocrText,
+                    providerName: providerLabel
+                )
+            }
+        }
+
+        // Stage 2: Full structured extraction only for hit deals (or multimodal image / hinted re-analysis).
+        let session = LanguageModelSession(model: model, instructions: instructions)
+        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 560)
+
+        let extracted: AFMDealExtraction
+        if #available(macOS 27.0, *), model.capabilities.contains(.vision), let firstImage = input.imageURLs.first {
+            let response = try await session.respond(generating: AFMDealExtraction.self, options: options) {
+                promptBody
+                Attachment(imageURL: firstImage)
+            }
+            extracted = response.content
+        } else {
+            let response = try await session.respond(to: promptBody, generating: AFMDealExtraction.self, options: options)
+            extracted = response.content
+        }
+
+        let nonActionableTypes: Set<String> = ["card_apply_ad", "enrollment_receipt", "auto_credited_notice", "other_noise"]
+        let extractedIsDeal = extracted.isDeal && !nonActionableTypes.contains(extracted.messageType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+
+        return finalizeResult(
+            isDeal: extractedIsDeal,
+            offerKindRaw: extracted.offerKind,
+            recurrenceRaw: extracted.recurrence,
+            recurrenceNote: extracted.recurrenceNote,
+            progressUnitRaw: extracted.progressUnit,
+            targetValue: extracted.targetValue,
+            tiersSummary: extracted.tiersSummary,
+            rewardDescription: extracted.rewardDescription,
+            payoutTiming: extracted.payoutTiming,
+            isCompletionNotice: extracted.isCompletionNotice,
+            completedCampaignHint: extracted.completedCampaignHint,
+            confidence: extracted.confidence,
+            reason: extracted.reason,
+            domainRaw: extracted.domain,
+            issuerRaw: extracted.issuerName,
+            title: extracted.title,
+            benefitSummary: extracted.benefitSummary,
+            conditions: extracted.conditions,
+            startTimeRaw: extracted.startTime,
+            expireTimeRaw: extracted.expireTime,
+            rawTimeText: extracted.rawTimeText,
+            codes: extracted.codesAndPassphrases,
+            links: extracted.links,
+            participationGuide: extracted.participationGuide,
+            detectedQRCodes: detectedQRCodes,
+            input: input,
+            ocrText: ocrText,
+            settings: settings,
+            providerName: providerLabel
+        )
+    }
+
+    // MARK: - Apple Private Cloud Compute (macOS 27+)
+
+    private func analyzeWithApplePCC(
+        input: DealAnalysisInput,
+        ocrText: String,
+        detectedQRCodes: [DetectedQRCode],
+        instructions: String,
+        settings: AppSettings
+    ) async throws -> DealAnalysisResult {
+        guard #available(macOS 27.0, *) else {
+            throw NSError(domain: "DealRadar.AI", code: 501, userInfo: [
+                NSLocalizedDescriptionKey: "Apple 私有云计算需要 macOS 27 或更高版本"
+            ])
+        }
+        let pcc = PrivateCloudComputeLanguageModel()
+        guard pcc.isAvailable else {
+            throw NSError(domain: "DealRadar.AI", code: 503, userInfo: [
+                NSLocalizedDescriptionKey: "Apple 私有云计算当前不可用（请检查网络连接或系统状态）"
+            ])
+        }
+
+        let promptBody = buildPromptBody(input: input, ocrText: ocrText)
+        let session = LanguageModelSession(model: pcc, instructions: instructions)
+        let extracted: AFMDealExtraction
+        if let firstImage = input.imageURLs.first {
+            let response = try await session.respond(generating: AFMDealExtraction.self) {
+                promptBody
+                Attachment(imageURL: firstImage)
+            }
+            extracted = response.content
+        } else {
+            let response = try await session.respond(to: promptBody, generating: AFMDealExtraction.self)
+            extracted = response.content
+        }
+
+        let nonActionableTypes: Set<String> = ["card_apply_ad", "enrollment_receipt", "auto_credited_notice", "other_noise"]
+        let extractedIsDeal = extracted.isDeal && !nonActionableTypes.contains(extracted.messageType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+
+        return finalizeResult(
+            isDeal: extractedIsDeal,
+            offerKindRaw: extracted.offerKind,
+            recurrenceRaw: extracted.recurrence,
+            recurrenceNote: extracted.recurrenceNote,
+            progressUnitRaw: extracted.progressUnit,
+            targetValue: extracted.targetValue,
+            tiersSummary: extracted.tiersSummary,
+            rewardDescription: extracted.rewardDescription,
+            payoutTiming: extracted.payoutTiming,
+            isCompletionNotice: extracted.isCompletionNotice,
+            completedCampaignHint: extracted.completedCampaignHint,
+            confidence: extracted.confidence,
+            reason: extracted.reason,
+            domainRaw: extracted.domain,
+            issuerRaw: extracted.issuerName,
+            title: extracted.title,
+            benefitSummary: extracted.benefitSummary,
+            conditions: extracted.conditions,
+            startTimeRaw: extracted.startTime,
+            expireTimeRaw: extracted.expireTime,
+            rawTimeText: extracted.rawTimeText,
+            codes: extracted.codesAndPassphrases,
+            links: extracted.links,
+            participationGuide: extracted.participationGuide,
+            detectedQRCodes: detectedQRCodes,
+            input: input,
+            ocrText: ocrText,
+            settings: settings,
+            providerName: "Apple 私有云计算"
+        )
+    }
+
+    // MARK: - User-Configured Cloud AI APIs
+
+    private func analyzeWithCloudAPI(
+        input: DealAnalysisInput,
+        ocrText: String,
+        detectedQRCodes: [DetectedQRCode],
+        instructions: String,
+        settings: AppSettings,
+        overrideKey: String? = nil
+    ) async throws -> DealAnalysisResult {
+        let apiKey = overrideKey ?? KeychainService.loadAPIKey(for: settings.cloudProvider)
+        guard !apiKey.isEmpty else {
+            throw NSError(domain: "DealRadar.AI", code: 401, userInfo: [
+                NSLocalizedDescriptionKey: "尚未配置 \(settings.cloudProvider.displayName) 的 API Key，请前往「设置 → AI 引擎」填写"
+            ])
+        }
+
+        let promptBody = buildPromptBody(input: input, ocrText: ocrText)
+        let jsonInstruction = """
+        \(instructions)
+
+        严格只返回合法 JSON 对象，不要包含 Markdown 代码块或任何多余说明，字段结构如下：
+        {
+          "isDeal": true/false,
+          "offerKind": "campaign|reward",
+          "recurrence": "one_time|daily|weekly|monthly",
+          "recurrenceNote": "周期补充说明或空字符串",
+          "progressUnit": "cny|usd|count|checklist",
+          "targetValue": 0,
+          "tiersSummary": ["5000:奖励说明"],
+          "rewardDescription": "达标奖励说明",
+          "payoutTiming": "奖励发放时间或规则",
+          "isCompletionNotice": false,
+          "completedCampaignHint": "已达成的原活动名或空字符串",
+          "confidence": 0.0-1.0,
+          "reason": "一句话理由",
+          "domain": "银行|支付平台|航司",
+          "issuerName": "规范机构名（如招商银行、微信支付、支付宝、抖音支付、云闪付、中国国航）",
+          "title": "精炼标题",
+          "benefitSummary": "核心优惠力度",
+          "conditions": ["条件1"],
+          "startTime": "YYYY-MM-DD HH:mm 或空字符串",
+          "expireTime": "YYYY-MM-DD HH:mm 或空字符串",
+          "rawTimeText": "原文时间描述",
+          "codesAndPassphrases": ["优惠码或口令"],
+          "links": ["完整URL"],
+          "participationGuide": "一句简明参与方式，不要分步编号，无则空字符串"
+        }
+        """
+
+        let rawJSONString: String
+        switch settings.cloudProvider {
+        case .openAICompatible:
+            rawJSONString = try await callOpenAICompatible(
+                baseURL: settings.cloudBaseURL,
+                model: settings.cloudModel,
+                apiKey: apiKey,
+                systemPrompt: jsonInstruction,
+                userText: promptBody,
+                imageURLs: input.imageURLs
+            )
+        case .anthropic:
+            rawJSONString = try await callAnthropic(
+                baseURL: settings.cloudBaseURL,
+                model: settings.cloudModel,
+                apiKey: apiKey,
+                systemPrompt: jsonInstruction,
+                userText: promptBody,
+                imageURLs: input.imageURLs
+            )
+        case .gemini:
+            rawJSONString = try await callGemini(
+                baseURL: settings.cloudBaseURL,
+                model: settings.cloudModel,
+                apiKey: apiKey,
+                systemPrompt: jsonInstruction,
+                userText: promptBody,
+                imageURLs: input.imageURLs
+            )
+        }
+
+        let cleaned = extractJSONObject(from: rawJSONString)
+        guard let data = cleaned.data(using: .utf8) else {
+            throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "云端 API 返回了无效的 UTF-8 内容"])
+        }
+        let payload = try JSONDecoder().decode(CloudExtractionPayload.self, from: data)
+
+        return finalizeResult(
+            isDeal: payload.isDeal,
+            offerKindRaw: payload.offerKind ?? "reward",
+            recurrenceRaw: payload.recurrence ?? "one_time",
+            recurrenceNote: payload.recurrenceNote ?? "",
+            progressUnitRaw: payload.progressUnit ?? "checklist",
+            targetValue: payload.targetValue ?? 0,
+            tiersSummary: payload.tiersSummary ?? [],
+            rewardDescription: payload.rewardDescription ?? "",
+            payoutTiming: payload.payoutTiming ?? "",
+            isCompletionNotice: payload.isCompletionNotice ?? false,
+            completedCampaignHint: payload.completedCampaignHint ?? "",
+            confidence: payload.confidence ?? 0.85,
+            reason: payload.reason ?? "",
+            domainRaw: payload.domain ?? "",
+            issuerRaw: payload.issuerName ?? "",
+            title: payload.title ?? "",
+            benefitSummary: payload.benefitSummary ?? "",
+            conditions: payload.conditions ?? [],
+            startTimeRaw: payload.startTime ?? "",
+            expireTimeRaw: payload.expireTime ?? "",
+            rawTimeText: payload.rawTimeText ?? "",
+            codes: payload.codesAndPassphrases ?? [],
+            links: payload.links ?? [],
+            participationGuide: payload.participationGuide ?? "",
+            detectedQRCodes: detectedQRCodes,
+            input: input,
+            ocrText: ocrText,
+            settings: settings,
+            providerName: "\(settings.cloudProvider.displayName) · \(settings.cloudModel)"
+        )
+    }
+
+    private func callOpenAICompatible(
+        baseURL: String,
+        model: String,
+        apiKey: String,
+        systemPrompt: String,
+        userText: String,
+        imageURLs: [URL]
+    ) async throws -> String {
+        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/chat/completions") else {
+            throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的 Base URL"])
+        }
+
+        var userContent: [[String: Any]] = [["type": "text", "text": userText]]
+        for imageURL in imageURLs.prefix(3) {
+            if let data = try? Data(contentsOf: imageURL) {
+                let mime = mimeType(for: imageURL)
+                userContent.append([
+                    "type": "image_url",
+                    "image_url": ["url": "data:\(mime);base64,\(data.base64EncodedString())"]
+                ])
+            }
+        }
+
+        let body: [String: Any] = [
+            "model": model,
+            "response_format": ["type": "json_object"],
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userContent]
+            ]
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 45
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validateHTTP(response: response, data: data)
+
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = root["choices"] as? [[String: Any]],
+              let message = choices.first?["message"] as? [String: Any],
+              let content = message["content"] as? String else {
+            throw NSError(domain: "DealRadar.AI", code: 500, userInfo: [NSLocalizedDescriptionKey: "无法解析 OpenAI 兼容接口响应"])
+        }
+        return content
+    }
+
+    private func callAnthropic(
+        baseURL: String,
+        model: String,
+        apiKey: String,
+        systemPrompt: String,
+        userText: String,
+        imageURLs: [URL]
+    ) async throws -> String {
+        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/v1/messages") else {
+            throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的 Anthropic Base URL"])
+        }
+
+        var contentBlocks: [[String: Any]] = []
+        for imageURL in imageURLs.prefix(3) {
+            if let data = try? Data(contentsOf: imageURL) {
+                contentBlocks.append([
+                    "type": "image",
+                    "source": [
+                        "type": "base64",
+                        "media_type": mimeType(for: imageURL),
+                        "data": data.base64EncodedString()
+                    ]
+                ])
+            }
+        }
+        contentBlocks.append(["type": "text", "text": userText])
+
+        let body: [String: Any] = [
+            "model": model,
+            "max_tokens": 1024,
+            "system": systemPrompt,
+            "messages": [
+                ["role": "user", "content": contentBlocks]
+            ]
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 45
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validateHTTP(response: response, data: data)
+
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let blocks = root["content"] as? [[String: Any]],
+              let text = blocks.first(where: { ($0["type"] as? String) == "text" })?["text"] as? String else {
+            throw NSError(domain: "DealRadar.AI", code: 500, userInfo: [NSLocalizedDescriptionKey: "无法解析 Anthropic API 响应"])
+        }
+        return text
+    }
+
+    private func callGemini(
+        baseURL: String,
+        model: String,
+        apiKey: String,
+        systemPrompt: String,
+        userText: String,
+        imageURLs: [URL]
+    ) async throws -> String {
+        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/v1beta/models/\(model):generateContent?key=\(apiKey)") else {
+            throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的 Gemini URL"])
+        }
+
+        var parts: [[String: Any]] = [["text": userText]]
+        for imageURL in imageURLs.prefix(3) {
+            if let data = try? Data(contentsOf: imageURL) {
+                parts.append([
+                    "inline_data": [
+                        "mime_type": mimeType(for: imageURL),
+                        "data": data.base64EncodedString()
+                    ]
+                ])
+            }
+        }
+
+        let body: [String: Any] = [
+            "system_instruction": ["parts": [["text": systemPrompt]]],
+            "contents": [["role": "user", "parts": parts]],
+            "generationConfig": ["responseMimeType": "application/json"]
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 45
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validateHTTP(response: response, data: data)
+
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let candidates = root["candidates"] as? [[String: Any]],
+              let content = candidates.first?["content"] as? [String: Any],
+              let responseParts = content["parts"] as? [[String: Any]],
+              let text = responseParts.first?["text"] as? String else {
+            throw NSError(domain: "DealRadar.AI", code: 500, userInfo: [NSLocalizedDescriptionKey: "无法解析 Gemini API 响应"])
+        }
+        return text
+    }
+
+    // MARK: - Prompting & Post-Validation
+
+    private func buildTriageInstructions(settings: AppSettings) -> String {
+        let enabled = settings.enabledDomains.map { domain -> String in
+            switch domain {
+            case .bank: "各大银行、信用卡与国际卡组织(美国运通/Visa/万事达/JCB)"
+            case .payment: "微信支付、支付宝、抖音支付、云闪付"
+            case .airline: "各大航空公司"
+            }
+        }.joined(separator: "、")
+
+        var text = """
+        判断短信是否为【\(enabled)】发起的优惠券、立减金、返现、达标领奖、中奖或机票促销。
+        验证码、取件码、普通消费/转账/余额/还款提醒、推销办新卡（审批为准）、评价邀请、普通订单通知、贷款/备用金/分期推广、以及非上述机构的广告均为 false。
+        """
+        if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            text += "\n用户偏好：\(settings.userPreferencePrompt)"
+        }
+        let excluded = settings.excludedKeywords.filter { !$0.isEmpty }.joined(separator: "、")
+        if !excluded.isEmpty {
+            text += "\n排除关键字：\(excluded)"
+        }
+        return text
+    }
+
+    private func buildInstructions(settings: AppSettings, anchorDate: Date, userHint: String?) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd (EEEE) HH:mm"
+
+        let enabledLabels = settings.enabledDomains.map { domain -> String in
+            switch domain {
+            case .bank: "各大银行、信用卡与国际卡组织（招行/建行/工行/中行/农行/交行/中信/平安/广发/浦发/兴业/光大/民生/邮储/汇丰/美国运通/Visa/万事达/JCB等）"
+            case .payment: "指定支付平台（仅限：微信支付、支付宝、抖音支付、云闪付）"
+            case .airline: "各大航空公司（国航/南航/东航/海航/厦航/深航/川航/国泰/全日空等）"
+            }
+        }.joined(separator: "；")
+
+        let excluded = settings.excludedKeywords.filter { !$0.isEmpty }.joined(separator: "、")
+
+        var lines: [String] = [
+            "你是一个运行在 Mac 上的个人羊毛优惠筛选助手。请完整阅读整条消息（及图片），由你自主思考判断这是谁发起的活动、属于哪一类以及是否值得收录。",
+            "基准时间：\(formatter.string(from: anchorDate))。仅当原文明确出现日期、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对时间（如“今晚”“明天”“本周末”）时，才换算填写 startTime / expireTime；若原文未提及任何时间，必须全部返回空字符串，严禁填入基准时间。",
+            "【严格关注机构范围】收录以下机构发起的真实优惠与奖励活动——包括立减金券码、兑换链接、达标领奖/查询返现链接、消费满减/抽奖、积分/里程加赠、机票折扣券：\(enabledLabels)。凡是带有券码或领奖/兑换/报名链接的银行/支付/航司活动都必须判定 isDeal = true。",
+            "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款提醒、推销申请办新卡（免年费/以审批为准）、纯“已成功报名”回执（无新链接/券码）、已触发等待自动入账的通知（如“预计7日内入账”）、贷款/分期/备用金推销，以及其他非上述机构的广告。",
+            "【归属思考】根据全文语义判断活动真正的发起方并填为标准机构名（issuerName）。注意：支付平台仅限微信支付、支付宝、抖音支付、云闪付四家；美国运通/Visa/万事达/JCB等卡组织与所有银行均归入“银行”。例如兴业银行发的“微信立减金”属于“兴业银行”（银行）；掌上生活活动属于“招商银行”（银行）；凤凰知音活动属于“中国国航”（航司）。",
+            "【入口区分】URL 链接只放进 links，不要重复放进 codesAndPassphrases；links 和 codesAndPassphrases 必须逐字来自原文或 OCR，严禁编造。"
+        ]
+
+        if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("用户补充偏好：\(settings.userPreferencePrompt)")
+        }
+        if !excluded.isEmpty {
+            lines.append("用户明确不看的关键字：\(excluded)。")
+        }
+        if let hint = userHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+            lines.append("本次重新分析的用户特别提示：\(hint)")
+        }
+        lines.append("全程使用简体中文输出。")
+        return lines.joined(separator: "\n")
+    }
+
+    private func buildPromptBody(input: DealAnalysisInput, ocrText: String) -> String {
+        var sections: [String] = []
+        if !input.sender.isEmpty {
+            sections.append("来源/发件人：\(input.sender)")
+        }
+        if !input.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("原始文本：\n\(input.text)")
+        }
+        if !ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("图片本地 OCR 识别文字（用于精确核对优惠码、链接和小字细节）：\n\(ocrText)")
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    private func finalizeResult(
+        isDeal: Bool,
+        offerKindRaw: String,
+        recurrenceRaw: String,
+        recurrenceNote: String,
+        progressUnitRaw: String,
+        targetValue: Double,
+        tiersSummary: [String],
+        rewardDescription: String,
+        payoutTiming: String,
+        isCompletionNotice: Bool,
+        completedCampaignHint: String,
+        confidence: Double,
+        reason: String,
+        domainRaw: String,
+        issuerRaw: String,
+        title: String,
+        benefitSummary: String,
+        conditions: [String],
+        startTimeRaw: String,
+        expireTimeRaw: String,
+        rawTimeText: String,
+        codes: [String],
+        links: [String],
+        participationGuide: String,
+        detectedQRCodes: [DetectedQRCode],
+        input: DealAnalysisInput,
+        ocrText: String,
+        settings: AppSettings,
+        providerName: String
+    ) -> DealAnalysisResult {
+        // Trust the AI's own semantic understanding of who owns the offer and which domain it belongs to.
+        let resolvedDomain = DealDomain.fromModelOutput(domainRaw) ?? .bank
+        let cleanedIssuer = issuerRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedIssuer = cleanedIssuer.isEmpty ? resolvedDomain.displayName : cleanedIssuer
+
+        var effectiveIsDeal = isDeal
+        var effectiveReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Enforce domain scope configured by the user.
+        if effectiveIsDeal && !settings.enabledDomains.contains(resolvedDomain) {
+            effectiveIsDeal = false
+            effectiveReason = "所属类别「\(resolvedDomain.displayName)」当前未开启关注"
+        }
+
+        let normalizedLinks = links
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let linkSet = Set(normalizedLinks.map { $0.lowercased() })
+
+        var rawEntries: [ActionEntry] = []
+        for code in codes.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).filter({ !$0.isEmpty }) {
+            let lowered = code.lowercased()
+            // Prevent URLs or URL path fragments (e.g., "JjIJN" from ".../v/JjIJN") from being treated as coupon codes.
+            if lowered.hasPrefix("http://")
+                || lowered.hasPrefix("https://")
+                || linkSet.contains(lowered)
+                || normalizedLinks.contains(where: { $0.lowercased().contains(lowered) }) {
+                continue
+            }
+            let isPassphrase = code.contains("#") || code.contains("￥") || code.contains("¥") || code.count > 16
+            rawEntries.append(ActionEntry(
+                kind: isPassphrase ? .passphrase : .couponCode,
+                label: isPassphrase ? "口令" : "优惠码",
+                value: code
+            ))
+        }
+        for link in normalizedLinks {
+            rawEntries.append(ActionEntry(
+                kind: .link,
+                label: "活动链接",
+                value: link
+            ))
+        }
+
+        // Surface embedded QR codes and poster/instruction images directly inside Redemption Entries.
+        var imagesCoveredByQR = Set<String>()
+        for qr in detectedQRCodes {
+            imagesCoveredByQR.insert(qr.imagePath)
+            rawEntries.append(ActionEntry(
+                kind: .qrCode,
+                label: "海报二维码",
+                value: qr.payload,
+                isShortURL: DeduplicationService.isShortURL(qr.payload),
+                verifiedInSource: true,
+                imagePath: qr.imagePath
+            ))
+        }
+        for imageURL in input.imageURLs where !imagesCoveredByQR.contains(imageURL.path) {
+            rawEntries.append(ActionEntry(
+                kind: .qrCode,
+                label: "活动海报 / 扫码图",
+                value: "",
+                isShortURL: false,
+                verifiedInSource: true,
+                imagePath: imageURL.path
+            ))
+        }
+
+        let cleanedGuide = participationGuide.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedGuide.isEmpty {
+            rawEntries.append(ActionEntry(
+                kind: .steps,
+                label: "参与方式",
+                value: cleanedGuide
+            ))
+        }
+
+        let verification = DeduplicationService.verifyActionEntries(rawEntries, sourceText: input.text, ocrText: ocrText)
+        let combinedSource = "\(input.text)\n\(ocrText)"
+        let sourceHasExplicitTime = Self.containsExplicitTimeExpression(in: combinedSource)
+        let parsedStart = sourceHasExplicitTime ? Self.parseDateString(startTimeRaw) : nil
+        let parsedExpire = sourceHasExplicitTime ? Self.parseDateString(expireTimeRaw) : nil
+        let effectiveRawTime = sourceHasExplicitTime ? rawTimeText.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let clampedConfidence = min(1.0, max(0.0, confidence))
+        let needsReview = effectiveIsDeal && (
+            clampedConfidence < 0.72
+            || verification.hasUnverifiedCodeOrLink
+            || (parsedExpire == nil && rawEntries.isEmpty)
+        )
+
+        let resolvedOfferKind = OfferKind.fromModelOutput(offerKindRaw)
+        let parsedTiers = Self.parseTiers(from: tiersSummary)
+        let campaignDetails: CampaignDetails?
+        if effectiveIsDeal && resolvedOfferKind == .campaign {
+            let recurrence = CampaignRecurrence.fromModelOutput(recurrenceRaw)
+            let unit = ProgressUnit.fromModelOutput(progressUnitRaw)
+            let cleanTarget = max(0, targetValue)
+            let effectiveTarget = cleanTarget > 0 ? cleanTarget : (parsedTiers.map(\.targetValue).max() ?? 0)
+            let resolvedUnit: ProgressUnit = (effectiveTarget > 0 && unit == .checklist) ? .cny : unit
+            let cleanedReward = rewardDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            let initialStage: CampaignStage = (input.text.contains("报名") && !isCompletionNotice) ? .pendingEnrollment : .inProgress
+
+            campaignDetails = CampaignDetails(
+                recurrence: recurrence,
+                recurrenceNote: recurrenceNote.trimmingCharacters(in: .whitespacesAndNewlines),
+                stage: initialStage,
+                progressUnit: resolvedUnit,
+                currentValue: 0,
+                targetValue: effectiveTarget,
+                tiers: parsedTiers,
+                rewardDescription: cleanedReward.isEmpty ? benefitSummary.trimmingCharacters(in: .whitespacesAndNewlines) : cleanedReward,
+                payoutTiming: payoutTiming.trimmingCharacters(in: .whitespacesAndNewlines),
+                periodKey: recurrence.currentPeriodKey(date: input.receivedAt)
+            )
+        } else {
+            campaignDetails = nil
+        }
+
+        return DealAnalysisResult(
+            isDeal: effectiveIsDeal,
+            offerKind: resolvedOfferKind,
+            campaignDetails: campaignDetails,
+            isCompletionNotice: isCompletionNotice,
+            completedCampaignHint: completedCampaignHint.trimmingCharacters(in: .whitespacesAndNewlines),
+            confidence: clampedConfidence,
+            reason: effectiveReason,
+            issuerName: resolvedIssuer,
+            domain: resolvedDomain,
+            title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+            benefitSummary: benefitSummary.trimmingCharacters(in: .whitespacesAndNewlines),
+            conditions: conditions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+            startTime: parsedStart,
+            expireTime: parsedExpire,
+            rawTimeText: effectiveRawTime,
+            actionEntries: verification.entries,
+            needsReview: needsReview,
+            ocrText: ocrText,
+            providerName: providerName
+        )
+    }
+
+    /// Parses screenshot(s) or pasted text from a Bank/Payment/Airline App to extract current campaign progress.
+    public func analyzeProgressUpdate(
+        campaign: DealItem,
+        text: String,
+        imageURLs: [URL],
+        settings: AppSettings
+    ) async throws -> ProgressUpdateResult {
+        let ocrText = await VisionOCRService.recognizeText(from: imageURLs)
+        let unit = campaign.campaign?.progressUnit ?? .cny
+        let targetHint = campaign.campaign?.effectiveTarget ?? 0
+
+        let instructions = """
+        你是一个信用卡/银行/航司活动进度解析助手。
+        当前正在追踪的活动：\(campaign.issuerName) · \(campaign.title)
+        活动单位：\(unit.displayName)，已知目标值：\(targetHint > 0 ? unit.format(targetHint) : "未注明")。
+        请根据用户粘贴的文本或银行 App 进度页面截图（及 OCR 文字），准确提取：
+        1. currentValue：当前已经累计完成的金额或笔数（纯数字，如 12450 或 2；未明确出现填 -1）。
+        2. targetValue：页面上显示的达标目标数值（纯数字；未出现填 -1）。
+        3. isCompleted：页面是否已明确显示“已达标”“已完成”“可领奖”或当前值 >= 目标值。
+        4. summaryNote：一句简洁中文总结。
+        """
+
+        var promptParts: [String] = []
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            promptParts.append("粘贴文本：\n\(text)")
+        }
+        if !ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            promptParts.append("截图 OCR 识别文字：\n\(ocrText)")
+        }
+        let promptBody = promptParts.isEmpty ? "请直接读取截图中的活动进度数值与达标状态。" : promptParts.joined(separator: "\n\n")
+
+        switch settings.aiEngineMode {
+        case .appleOnDevice, .applePCC:
+            let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+            guard model.isAvailable else {
+                throw NSError(domain: "DealRadar.AI", code: 503, userInfo: [NSLocalizedDescriptionKey: "本机 Apple AI 当前不可用"])
+            }
+            let session = LanguageModelSession(model: model, instructions: instructions)
+            let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 160)
+            let extracted: AFMProgressExtraction
+            if #available(macOS 27.0, *), model.capabilities.contains(.vision), let firstImage = imageURLs.first {
+                extracted = try await session.respond(generating: AFMProgressExtraction.self, options: options) {
+                    promptBody
+                    Attachment(imageURL: firstImage)
+                }.content
+            } else {
+                extracted = try await session.respond(to: promptBody, generating: AFMProgressExtraction.self, options: options).content
+            }
+            return ProgressUpdateResult(
+                currentValue: extracted.currentValue >= 0 ? extracted.currentValue : nil,
+                targetValue: extracted.targetValue > 0 ? extracted.targetValue : nil,
+                isCompleted: extracted.isCompleted,
+                summaryNote: extracted.summaryNote.trimmingCharacters(in: .whitespacesAndNewlines),
+                ocrText: ocrText
+            )
+
+        case .cloudAPI:
+            let apiKey = KeychainService.loadAPIKey(for: settings.cloudProvider)
+            guard !apiKey.isEmpty else {
+                throw NSError(domain: "DealRadar.AI", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先配置云端 API Key"])
+            }
+            let jsonPrompt = """
+            \(instructions)
+            严格只返回合法 JSON：{"currentValue": 数字或null, "targetValue": 数字或null, "isCompleted": true/false, "summaryNote": "简短总结"}
+            """
+            let raw: String
+            switch settings.cloudProvider {
+            case .openAICompatible:
+                raw = try await callOpenAICompatible(baseURL: settings.cloudBaseURL, model: settings.cloudModel, apiKey: apiKey, systemPrompt: jsonPrompt, userText: promptBody, imageURLs: imageURLs)
+            case .anthropic:
+                raw = try await callAnthropic(baseURL: settings.cloudBaseURL, model: settings.cloudModel, apiKey: apiKey, systemPrompt: jsonPrompt, userText: promptBody, imageURLs: imageURLs)
+            case .gemini:
+                raw = try await callGemini(baseURL: settings.cloudBaseURL, model: settings.cloudModel, apiKey: apiKey, systemPrompt: jsonPrompt, userText: promptBody, imageURLs: imageURLs)
+            }
+            let cleaned = extractJSONObject(from: raw)
+            guard let data = cleaned.data(using: .utf8) else {
+                throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "无法解析云端返回内容"])
+            }
+            let payload = try JSONDecoder().decode(CloudProgressPayload.self, from: data)
+            return ProgressUpdateResult(
+                currentValue: payload.currentValue.flatMap { $0 >= 0 ? $0 : nil },
+                targetValue: payload.targetValue.flatMap { $0 > 0 ? $0 : nil },
+                isCompleted: payload.isCompleted ?? false,
+                summaryNote: payload.summaryNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                ocrText: ocrText
+            )
+        }
+    }
+
+    public static func parseTiers(from rawList: [String]) -> [CampaignTier] {
+        var tiers: [CampaignTier] = []
+        for raw in rawList {
+            let normalized = raw.replacingOccurrences(of: "：", with: ":")
+            let parts = normalized.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let numStr = String(parts[0]).replacingOccurrences(of: ",", with: "")
+                .components(separatedBy: CharacterSet(charactersIn: "0123456789.").inverted)
+                .joined()
+            if let value = Double(numStr), value > 0 {
+                let reward = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !reward.isEmpty {
+                    tiers.append(CampaignTier(targetValue: value, rewardDescription: reward))
+                }
+            }
+        }
+        return tiers.sorted { $0.targetValue < $1.targetValue }
+    }
+
+    /// Checks whether the raw source text actually mentions a date, deadline, or relative time cue,
+    /// preventing small on-device models from echoing the anchor timestamp as a fake expiration date.
+    public static func containsExplicitTimeExpression(in text: String) -> Bool {
+        let pattern = #"(\d{4}[-/年]\d{1,2}|\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|有效期为?\d{1,2}月|\d{1,2}:\d{2}|今天|今日|今晚|明天|明日|明晚|后天|本周|本周末|本月|月底|下周|下月|周[一二三四五六日天]|星期[一二三四五六日天]|截止|有效期|有效|前[可领下兑]|内有效|\d+天内|\d+小时内)"#
+        return text.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    public static func parseDateString(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let iso = ISO8601DateFormatter()
+        if let date = iso.date(from: trimmed) { return date }
+
+        let formats = [
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd HH:mm",
+            "yyyy/MM/dd HH:mm",
+            "yyyy-MM-dd",
+            "yyyy/MM/dd"
+        ]
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        for format in formats {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: trimmed) {
+                if format == "yyyy-MM-dd" || format == "yyyy/MM/dd" {
+                    return Calendar.current.date(bySettingHour: 23, minute: 59, second: 0, of: date) ?? date
+                }
+                return date
+            }
+        }
+        return nil
+    }
+
+    private func extractJSONObject(from raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let start = trimmed.firstIndex(of: "{"), let end = trimmed.lastIndex(of: "}") {
+            return String(trimmed[start...end])
+        }
+        return trimmed
+    }
+
+    private func validateHTTP(response: URLResponse, data: Data) throws {
+        guard let http = response as? HTTPURLResponse else { return }
+        guard (200..<300).contains(http.statusCode) else {
+            let bodySnippet = String(data: data, encoding: .utf8)?.prefix(240) ?? ""
+            let hint: String
+            switch http.statusCode {
+            case 401, 403: hint = "API Key 无效或无权限（HTTP \(http.statusCode)）"
+            case 429: hint = "API 请求频率或额度超限（HTTP 429）"
+            default: hint = "API 请求失败（HTTP \(http.statusCode)）：\(bodySnippet)"
+            }
+            throw NSError(domain: "DealRadar.AI", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: hint])
+        }
+    }
+
+    private func mimeType(for url: URL) -> String {
+        switch url.pathExtension.lowercased() {
+        case "jpg", "jpeg": "image/jpeg"
+        case "webp": "image/webp"
+        case "gif": "image/gif"
+        default: "image/png"
+        }
+    }
+}

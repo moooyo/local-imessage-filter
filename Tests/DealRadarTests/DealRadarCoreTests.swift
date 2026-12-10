@@ -1,0 +1,257 @@
+import AppKit
+import Foundation
+import Testing
+@testable import DealRadar
+
+@Suite("DealRadar Core Tests")
+struct DealRadarCoreTests {
+
+    @Test("Verify action entries detects hallucinated codes and short links")
+    func verifyActionEntries() {
+        let sourceText = "【招商银行】满100减50！口令 #CMB8899#，点击 https://dpurl.cn/demo88 领取"
+        let entries = [
+            ActionEntry(kind: .passphrase, label: "口令", value: "#CMB8899#"),
+            ActionEntry(kind: .link, label: "活动链接", value: "https://dpurl.cn/demo88"),
+            ActionEntry(kind: .couponCode, label: "优惠码", value: "FAKECODE999")
+        ]
+
+        let result = DeduplicationService.verifyActionEntries(entries, sourceText: sourceText, ocrText: "")
+        #expect(result.entries[0].verifiedInSource == true)
+        #expect(result.entries[1].verifiedInSource == true)
+        #expect(result.entries[1].isShortURL == true)
+        #expect(result.entries[2].verifiedInSource == false)
+        #expect(result.hasUnverifiedCodeOrLink == true)
+    }
+
+    @Test("DealDomain parses AI domain labels cleanly without hardcoded merchant parsing")
+    func domainLabelParsing() {
+        #expect(DealDomain.fromModelOutput("银行") == .bank)
+        #expect(DealDomain.fromModelOutput("支付平台") == .payment)
+        #expect(DealDomain.fromModelOutput("航司") == .airline)
+        #expect(DealDomain.fromModelOutput("其他") == nil)
+    }
+
+    @Test("Explicit time expression detector prevents fake anchor timestamps and recognizes month ranges")
+    func explicitTimeDetection() {
+        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "【中国银行】消费达标100%中奖，最高得1888元立减金券包") == false)
+        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "【招商银行】明晚20点开抢，7天内有效") == true)
+        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "截止至2026年12月31日") == true)
+        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "2026年8-12月境外消费累计满5000美元") == true)
+        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "积分有效期为09月") == true)
+    }
+
+    @Test("Distinct coupon codes sharing the same redemption URL are never merged")
+    func distinctCouponCodesNeverMerge() {
+        let first = DealItem(
+            issuerName: "兴业银行",
+            domain: .bank,
+            title: "5元微信立减金",
+            actionEntries: [
+                ActionEntry(kind: .couponCode, label: "优惠码", value: "CODE111"),
+                ActionEntry(kind: .link, label: "活动链接", value: "https://zfbmall.pu-up.com/qunarqiy/cibWxCode")
+            ],
+            sourceMessageID: "messages:201",
+            contentHash: "hash-201"
+        )
+        let second = DealItem(
+            issuerName: "兴业银行",
+            domain: .bank,
+            title: "5元微信立减金",
+            actionEntries: [
+                ActionEntry(kind: .couponCode, label: "优惠码", value: "CODE222"),
+                ActionEntry(kind: .link, label: "活动链接", value: "https://zfbmall.pu-up.com/qunarqiy/cibWxCode")
+            ],
+            sourceMessageID: "messages:202",
+            contentHash: "hash-202"
+        )
+
+        let match = DeduplicationService.findDuplicate(for: second, in: [first])
+        if case .unique = match {
+            // Expected: separate vouchers stay separate.
+        } else {
+            Issue.record("Distinct coupon codes must never be merged")
+        }
+    }
+
+    @Test("Undated deals older than 30 days auto-expire unless manually restored")
+    func staleUndatedDealAutoExpiry() {
+        let now = Date()
+        let oldDate = now.addingTimeInterval(-45 * 86_400)
+        let recentDate = now.addingTimeInterval(-5 * 86_400)
+
+        let oldUndated = DealItem(issuerName: "中国银行", domain: .bank, title: "旧无日期活动", discoveredAt: oldDate)
+        #expect(oldUndated.isExpiredOrStale(now: now) == true)
+
+        var restoredOld = oldUndated
+        restoredOld.userEdited = true
+        #expect(restoredOld.isExpiredOrStale(now: now) == false)
+
+        let recentUndated = DealItem(issuerName: "中国银行", domain: .bank, title: "近期无日期活动", discoveredAt: recentDate)
+        #expect(recentUndated.isExpiredOrStale(now: now) == false)
+    }
+
+    @Test("Two-level deduplication merges cross-source deal without overwriting user edits")
+    func deduplicationAndMerge() {
+        var existing = DealItem(
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "周三5折满100减50",
+            benefitSummary: "满100减50",
+            actionEntries: [ActionEntry(kind: .couponCode, label: "优惠码", value: "CMB2026")],
+            sourceKind: .messages,
+            sender: "95555",
+            sourceMessageID: "messages:100",
+            contentHash: "hash-a",
+            rawText: "招商银行周三5折 优惠码 CMB2026",
+            userEdited: true
+        )
+        existing.title = "用户手动改过的标题"
+
+        let incoming = DealItem(
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "招行周三餐饮5折券",
+            benefitSummary: "满100减50",
+            actionEntries: [
+                ActionEntry(kind: .couponCode, label: "优惠码", value: "CMB2026"),
+                ActionEntry(kind: .link, label: "活动链接", value: "https://cmbchina.com/promo")
+            ],
+            sourceKind: .manualImage,
+            sender: "微信群",
+            contentHash: "hash-b",
+            rawText: "微信群海报：招行周三5折 CMB2026"
+        )
+
+        let match = DeduplicationService.findDuplicate(for: incoming, in: [existing])
+        if case .similarDeal(let matched) = match {
+            #expect(matched.id == existing.id)
+            let merged = DeduplicationService.merge(incoming: incoming, into: matched)
+            #expect(merged.title == "用户手动改过的标题")
+            #expect(merged.associatedSources.count == 1)
+            #expect(merged.associatedSources.first?.sender == "微信群")
+        } else {
+            Issue.record("Expected similarDeal duplicate match")
+        }
+    }
+
+    @Test("SQLite DatabaseService persists deals, used status, cursor, and exports Markdown")
+    func databasePersistence() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("test.sqlite")
+        let db = try DatabaseService(databaseURL: dbURL)
+
+        let deal = DealItem(
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "周三5折满100减50",
+            benefitSummary: "满100减50",
+            actionEntries: [ActionEntry(kind: .steps, label: "步骤 1", value: "掌上生活App搜饭票")],
+            status: .used,
+            sourceKind: .messages,
+            sender: "95555",
+            contentHash: "abc123",
+            rawText: "招行周三5折"
+        )
+        try db.upsertDeal(deal)
+
+        let loaded = try db.loadAllDeals()
+        #expect(loaded.count == 1)
+        #expect(loaded.first?.issuerName == "招商银行")
+        #expect(loaded.first?.status == .used)
+
+        try db.saveLastMessageRowID(42)
+        #expect(db.loadLastMessageRowID() == 42)
+
+        let markdown = db.exportDealsMarkdown(loaded)
+        #expect(markdown.contains("招商银行"))
+        #expect(markdown.contains("已使用"))
+    }
+
+    @Test("MessagesReaderService parses legacy typedstream attributedBody")
+    func attributedBodyExtraction() {
+        let text = "【招商银行】满100减50限时券"
+        let utf8 = Array(text.utf8)
+        var blob: [UInt8] = [0x04, 0x0B]
+        blob.append(contentsOf: Array("streamtyped".utf8))
+        blob.append(contentsOf: [0x81, 0x01])
+        blob.append(contentsOf: Array("NSString".utf8))
+        blob.append(contentsOf: [0x01, 0x94, 0x84, 0x01, 0x2B]) // '+'
+        blob.append(UInt8(utf8.count))
+        blob.append(contentsOf: utf8)
+        blob.append(contentsOf: [0x86, 0x84])
+
+        let extracted = MessagesReaderService.extractText(fromAttributedBody: Data(blob))
+        #expect(extracted == text)
+    }
+
+    @Test("Date string parsing handles date-only and full timestamps")
+    func dateParsing() {
+        let full = AIAnalyzerService.parseDateString("2026-12-16 18:00")
+        #expect(full != nil)
+        let dateOnly = AIAnalyzerService.parseDateString("2026-12-15")
+        #expect(dateOnly != nil)
+        let empty = AIAnalyzerService.parseDateString("")
+        #expect(empty == nil)
+    }
+
+    @Test("QR code generation and Vision barcode detection round-trip accurately")
+    func qrCodeRoundTrip() async throws {
+        let payload = "https://mbs.boc.cn/v/JjIJN"
+        let qrImage = VisionOCRService.generateQRCodeImage(from: payload, dimension: 240)
+        #expect(qrImage != nil)
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-qr-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("qr.png")
+        let tiff = try #require(qrImage?.tiffRepresentation)
+        let rep = try #require(NSBitmapImageRep(data: tiff))
+        let png = try #require(rep.representation(using: .png, properties: [:]))
+        try png.write(to: fileURL)
+
+        let detected = await VisionOCRService.detectQRCodes(from: [fileURL])
+        #expect(detected.count == 1)
+        #expect(detected.first?.payload == payload)
+    }
+
+    @Test("Campaign tier parsing and completion matching work accurately")
+    func campaignTiersAndCompletionMatching() {
+        let tiers = AIAnalyzerService.parseTiers(from: ["5000:多倍积分券", "20000：30元刷卡金"])
+        #expect(tiers.count == 2)
+        #expect(tiers[0].targetValue == 5000)
+        #expect(tiers[1].targetValue == 20000)
+
+        let activeCampaign = DealItem(
+            offerKind: .campaign,
+            campaign: CampaignDetails(
+                recurrence: .monthly,
+                stage: .inProgress,
+                progressUnit: .cny,
+                currentValue: 8000,
+                targetValue: 20000,
+                tiers: tiers,
+                rewardDescription: "5元微信立减金 / 30元刷卡金",
+                payoutTiming: "次月15日前入账"
+            ),
+            issuerName: "兴业银行",
+            domain: .bank,
+            title: "支付有礼月月刷活动",
+            benefitSummary: "消费达标享微信立减金"
+        )
+        #expect(activeCampaign.campaign?.progressFraction == 0.4)
+        #expect(activeCampaign.isExpiredOrStale(now: Date().addingTimeInterval(60 * 86_400)) == false)
+
+        let matched = DeduplicationService.findMatchingActiveCampaign(
+            issuerName: "兴业银行",
+            completionHint: "支付有礼月月刷",
+            incomingTitle: "5元微信立减金",
+            incomingRawText: "【兴业银行】恭喜您在支付有礼 月月刷活动中达标档位2，获得5元微信立减金",
+            in: [activeCampaign]
+        )
+        #expect(matched?.id == activeCampaign.id)
+    }
+}

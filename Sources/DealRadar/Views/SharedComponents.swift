@@ -1,0 +1,279 @@
+import AppKit
+import SwiftUI
+
+struct ExpiryBadge: View {
+    let urgency: ExpiryUrgency
+    let rawTimeText: String
+
+    var body: some View {
+        let info = badgePresentation
+        Text(info.label)
+            .font(.caption2.weight(.medium))
+            .monospacedDigit()
+            .foregroundStyle(info.foreground)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(info.background, in: Capsule())
+    }
+
+    private var badgePresentation: (label: String, foreground: Color, background: Color) {
+        switch urgency {
+        case .expired:
+            return ("已过期", .secondary, Color.secondary.opacity(0.14))
+        case .today:
+            return ("今日到期", .red, Color.red.opacity(0.14))
+        case .soon(let days):
+            return ("\(days)天后到期", .orange, Color.orange.opacity(0.15))
+        case .upcoming(let date):
+            let formatter = DateFormatter()
+            formatter.dateFormat = "M月d日"
+            return (formatter.string(from: date), .secondary, Color.secondary.opacity(0.12))
+        case .unknown:
+            return (rawTimeText.isEmpty ? "未注明截止" : String(rawTimeText.prefix(8)), .secondary, Color.secondary.opacity(0.10))
+        }
+    }
+}
+
+struct SystemStatusBanner: View {
+    enum Tone {
+        case warning
+        case error
+        case info
+
+        var tint: Color {
+            switch self {
+            case .warning: .orange
+            case .error: .red
+            case .info: .accentColor
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .warning: "exclamationmark.triangle.fill"
+            case .error: "xmark.octagon.fill"
+            case .info: "info.circle.fill"
+            }
+        }
+    }
+
+    let tone: Tone
+    let message: String
+    let primaryActionTitle: String?
+    let primaryAction: (() -> Void)?
+    let secondaryActionTitle: String?
+    let secondaryAction: (() -> Void)?
+    let onDismiss: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: tone.icon)
+                    .foregroundStyle(tone.tint)
+                    .padding(.top, 1)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if let onDismiss {
+                    Button {
+                        onDismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("关闭提示")
+                }
+            }
+
+            if primaryActionTitle != nil || secondaryActionTitle != nil {
+                HStack(spacing: 8) {
+                    Spacer()
+                    if let secondaryActionTitle, let secondaryAction {
+                        Button(secondaryActionTitle, action: secondaryAction)
+                            .controlSize(.small)
+                            .buttonStyle(.glass)
+                    }
+                    if let primaryActionTitle, let primaryAction {
+                        Button(primaryActionTitle, action: primaryAction)
+                            .controlSize(.small)
+                            .buttonStyle(.glassProminent)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(tone.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(tone.tint.opacity(0.24), lineWidth: 0.75)
+        )
+    }
+}
+
+/// Compact native Liquid Glass scan status card (single glass layer, crisp typography, zero bowtie button collision).
+struct ScanProgressCard: View {
+    let progress: ScanProgress
+    let onTogglePause: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                if progress.isPaused {
+                    Image(systemName: "pause.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+
+                Text(progress.isPaused ? "扫描已暂停" : progress.statusLabel)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Button(action: onTogglePause) {
+                    Image(systemName: progress.isPaused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(progress.isPaused ? "继续扫描" : "暂停扫描")
+
+                Button(action: onCancel) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("取消扫描")
+            }
+
+            ProgressView(value: progress.fraction)
+                .progressViewStyle(.linear)
+                .controlSize(.mini)
+
+            HStack {
+                Text("\(progress.completed) / \(progress.total)")
+                    .monospacedDigit()
+                Spacer()
+                Text("发现 \(progress.newlyFound) 条")
+                    .monospacedDigit()
+                    .foregroundStyle(progress.newlyFound > 0 ? Color.accentColor : .secondary)
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+/// Native selectable NSTextView wrapper that reports mouse text selection for snippet rescanning.
+struct SelectableTextView: NSViewRepresentable {
+    let text: String
+    @Binding var selectedSnippet: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(selectedSnippet: $selectedSnippet)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+
+        let textView = NSTextView()
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.font = NSFont.preferredFont(forTextStyle: .callout)
+        textView.textColor = NSColor.labelColor
+        textView.textContainerInset = NSSize(width: 4, height: 6)
+        textView.textContainer?.widthTracksTextView = true
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.delegate = context.coordinator
+        textView.string = text
+
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let textView = scrollView.documentView as? NSTextView else { return }
+        if textView.string != text {
+            textView.string = text
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        @Binding var selectedSnippet: String
+
+        init(selectedSnippet: Binding<String>) {
+            _selectedSnippet = selectedSnippet
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            let range = textView.selectedRange()
+            guard range.length > 0,
+                  let swiftRange = Range(range, in: textView.string) else {
+                if !selectedSnippet.isEmpty {
+                    selectedSnippet = ""
+                }
+                return
+            }
+            selectedSnippet = String(textView.string[swiftRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+}
+
+struct ImageLightboxSheet: View {
+    let imagePath: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(URL(fileURLWithPath: imagePath).lastPathComponent)
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .buttonStyle(.glass)
+            }
+            .padding()
+
+            Divider()
+
+            if let image = NSImage(contentsOfFile: imagePath) {
+                ScrollView([.horizontal, .vertical]) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 760, maxHeight: 560)
+                        .padding()
+                }
+            } else {
+                ContentUnavailableView("无法加载原图", systemImage: "photo.badge.exclamationmark", description: Text("图片文件可能已被移动或删除"))
+            }
+        }
+        .frame(minWidth: 560, minHeight: 420)
+    }
+}

@@ -1,0 +1,366 @@
+import AppKit
+import Foundation
+import SQLite3
+
+public struct IncomingMessage: Identifiable, Sendable {
+    public let rowID: Int64
+    public let guid: String
+    public let sender: String
+    public let text: String
+    public let date: Date
+    public let attachmentPaths: [String]
+
+    public var id: Int64 { rowID }
+
+    public var sourceMessageID: String {
+        "messages:\(guid.isEmpty ? String(rowID) : guid)"
+    }
+}
+
+public enum MessagesPermissionStatus: Equatable, Sendable {
+    case authorized
+    case denied
+    case unavailable(String)
+}
+
+public final class MessagesReaderService: @unchecked Sendable {
+    public static let defaultChatDBURL: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Messages/chat.db")
+
+    private let chatDBURL: URL
+    private let monitorQueue = DispatchQueue(label: "com.dealradar.messages.monitor")
+    private var directoryFD: Int32 = -1
+    private var fileSource: DispatchSourceFileSystemObject?
+    private var pollTimer: DispatchSourceTimer?
+
+    public init(chatDBURL: URL = MessagesReaderService.defaultChatDBURL) {
+        self.chatDBURL = chatDBURL
+    }
+
+    deinit {
+        stopMonitoring()
+    }
+
+    public func checkPermission() -> MessagesPermissionStatus {
+        guard FileManager.default.fileExists(atPath: chatDBURL.path) else {
+            return .unavailable("未找到本机「信息」数据库（~/Library/Messages/chat.db）")
+        }
+        var db: OpaquePointer?
+        let rc = sqlite3_open_v2(chatDBURL.path, &db, SQLITE_OPEN_READONLY, nil)
+        defer {
+            if let db { sqlite3_close(db) }
+        }
+        guard rc == SQLITE_OK, let db else {
+            return .denied
+        }
+        var stmt: OpaquePointer?
+        let queryRC = sqlite3_prepare_v2(db, "SELECT MAX(ROWID) FROM message;", -1, &stmt, nil)
+        defer {
+            if let stmt { sqlite3_finalize(stmt) }
+        }
+        if queryRC == SQLITE_OK, sqlite3_step(stmt) == SQLITE_ROW {
+            return .authorized
+        }
+        return .denied
+    }
+
+    public static func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func latestRowID() throws -> Int64 {
+        try withReadOnlyDB { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(ROWID), 0) FROM message;", -1, &stmt, nil) == SQLITE_OK else {
+                throw sqliteError(db)
+            }
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+            return sqlite3_column_int64(stmt, 0)
+        }
+    }
+
+    public func countMessages(from startDate: Date, to endDate: Date) throws -> Int {
+        let startApple = Self.appleNanoseconds(from: startDate)
+        let endApple = Self.appleNanoseconds(from: endDate)
+        return try withReadOnlyDB { db in
+            // Reads ALL incoming messages in chat.db without excluding unknown senders or junk/spam buckets.
+            let sql = """
+            SELECT COUNT(*) FROM message
+            WHERE is_from_me = 0
+              AND COALESCE(associated_message_type, 0) = 0
+              AND date >= ?1 AND date <= ?2;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw sqliteError(db)
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, startApple)
+            sqlite3_bind_int64(stmt, 2, endApple)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+            return Int(sqlite3_column_int64(stmt, 0))
+        }
+    }
+
+    public func fetchMessages(afterRowID: Int64, limit: Int = 200) throws -> [IncomingMessage] {
+        try withReadOnlyDB { db in
+            // Intentionally queries the full `message` table (including unknown senders and filtered/spam messages).
+            let sql = """
+            SELECT
+                m.ROWID,
+                COALESCE(m.guid, ''),
+                COALESCE(h.id, ''),
+                m.text,
+                m.attributedBody,
+                m.date
+            FROM message m
+            LEFT JOIN handle h ON m.handle_id = h.ROWID
+            WHERE m.ROWID > ?1
+              AND m.is_from_me = 0
+              AND COALESCE(m.associated_message_type, 0) = 0
+            ORDER BY m.ROWID ASC
+            LIMIT ?2;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw sqliteError(db)
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, afterRowID)
+            sqlite3_bind_int(stmt, 2, Int32(limit))
+            return readMessages(stmt: stmt, db: db)
+        }
+    }
+
+    public func fetchMessages(from startDate: Date, to endDate: Date, limit: Int = 50_000) throws -> [IncomingMessage] {
+        let startApple = Self.appleNanoseconds(from: startDate)
+        let endApple = Self.appleNanoseconds(from: endDate)
+        return try withReadOnlyDB { db in
+            let sql = """
+            SELECT
+                m.ROWID,
+                COALESCE(m.guid, ''),
+                COALESCE(h.id, ''),
+                m.text,
+                m.attributedBody,
+                m.date
+            FROM message m
+            LEFT JOIN handle h ON m.handle_id = h.ROWID
+            WHERE m.is_from_me = 0
+              AND COALESCE(m.associated_message_type, 0) = 0
+              AND m.date >= ?1 AND m.date <= ?2
+            ORDER BY m.ROWID DESC
+            LIMIT ?3;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw sqliteError(db)
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, startApple)
+            sqlite3_bind_int64(stmt, 2, endApple)
+            sqlite3_bind_int(stmt, 3, Int32(limit))
+            return readMessages(stmt: stmt, db: db).reversed()
+        }
+    }
+
+    public func startMonitoring(onChange: @escaping @Sendable () -> Void) {
+        stopMonitoring()
+
+        let folderURL = chatDBURL.deletingLastPathComponent()
+        let fd = open(folderURL.path, O_EVTONLY)
+        if fd >= 0 {
+            directoryFD = fd
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .extend, .attrib, .rename],
+                queue: monitorQueue
+            )
+            source.setEventHandler {
+                onChange()
+            }
+            source.setCancelHandler { [fd] in
+                close(fd)
+            }
+            source.resume()
+            fileSource = source
+        }
+
+        // Low-frequency fallback timer for WAL writes that don't emit directory events.
+        let timer = DispatchSource.makeTimerSource(queue: monitorQueue)
+        timer.schedule(deadline: .now() + 8, repeating: 8)
+        timer.setEventHandler {
+            onChange()
+        }
+        timer.resume()
+        pollTimer = timer
+    }
+
+    public func stopMonitoring() {
+        fileSource?.cancel()
+        fileSource = nil
+        directoryFD = -1
+        pollTimer?.cancel()
+        pollTimer = nil
+    }
+
+    // MARK: - AttributedBody Parsing
+
+    /// Extracts readable UTF-8 text from macOS Messages `attributedBody` binary blob (NSUnarchiver / typedstream).
+    public static func extractText(fromAttributedBody data: Data) -> String? {
+        if let decoded = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSAttributedString.self, from: data) {
+            let trimmed = decoded.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+
+        // Parse Apple legacy typedstream format used in chat.db `attributedBody`.
+        let bytes = [UInt8](data)
+        let nsStringMarker: [UInt8] = Array("NSString".utf8)
+        guard let markerRange = findSubsequence(nsStringMarker, in: bytes) else {
+            return nil
+        }
+
+        var cursor = markerRange.upperBound
+        // Advance past class header bytes until `+` (0x2B) length prefix.
+        while cursor < bytes.count && bytes[cursor] != 0x2B {
+            cursor += 1
+        }
+        guard cursor + 1 < bytes.count else { return nil }
+        cursor += 1 // skip '+'
+
+        let lengthByte = bytes[cursor]
+        cursor += 1
+
+        let byteLength: Int
+        if lengthByte < 0x80 {
+            byteLength = Int(lengthByte)
+        } else if lengthByte == 0x81, cursor + 2 <= bytes.count {
+            byteLength = Int(bytes[cursor]) | (Int(bytes[cursor + 1]) << 8)
+            cursor += 2
+        } else if lengthByte == 0x82, cursor + 4 <= bytes.count {
+            byteLength = Int(bytes[cursor])
+                | (Int(bytes[cursor + 1]) << 8)
+                | (Int(bytes[cursor + 2]) << 16)
+                | (Int(bytes[cursor + 3]) << 24)
+            cursor += 4
+        } else {
+            return nil
+        }
+
+        guard byteLength > 0, cursor + byteLength <= bytes.count else { return nil }
+        let slice = Data(bytes[cursor..<(cursor + byteLength)])
+        let extracted = String(data: slice, encoding: .utf8)?
+            .replacingOccurrences(of: "\u{FFFC}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (extracted?.isEmpty == false) ? extracted : nil
+    }
+
+    private static func findSubsequence(_ needle: [UInt8], in haystack: [UInt8]) -> Range<Int>? {
+        guard !needle.isEmpty, haystack.count >= needle.count else { return nil }
+        for i in 0...(haystack.count - needle.count) {
+            if haystack[i..<(i + needle.count)].elementsEqual(needle) {
+                return i..<(i + needle.count)
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Private SQLite Helpers
+
+    private func withReadOnlyDB<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        var db: OpaquePointer?
+        let rc = sqlite3_open_v2(chatDBURL.path, &db, SQLITE_OPEN_READONLY, nil)
+        guard rc == SQLITE_OK, let db else {
+            let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "Unable to open Messages database"
+            if let db { sqlite3_close(db) }
+            throw NSError(domain: "DealRadar.Messages", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 2000)
+        return try body(db)
+    }
+
+    private func readMessages(stmt: OpaquePointer?, db: OpaquePointer) -> [IncomingMessage] {
+        var messages: [IncomingMessage] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let rowID = sqlite3_column_int64(stmt, 0)
+            let guid = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+            let sender = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? "未知发件人"
+
+            var text = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
+            text = text.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if text.isEmpty, let blob = sqlite3_column_blob(stmt, 4) {
+                let size = Int(sqlite3_column_bytes(stmt, 4))
+                let data = Data(bytes: blob, count: size)
+                if let extracted = Self.extractText(fromAttributedBody: data) {
+                    text = extracted
+                }
+            }
+
+            let rawDate = sqlite3_column_int64(stmt, 5)
+            let date = Self.date(fromAppleTimestamp: rawDate)
+            let attachments = fetchImageAttachments(forMessageRowID: rowID, db: db)
+
+            if text.isEmpty && attachments.isEmpty {
+                continue
+            }
+
+            messages.append(IncomingMessage(
+                rowID: rowID,
+                guid: guid,
+                sender: sender.isEmpty ? "未知发件人" : sender,
+                text: text,
+                date: date,
+                attachmentPaths: attachments
+            ))
+        }
+        return messages
+    }
+
+    private func fetchImageAttachments(forMessageRowID rowID: Int64, db: OpaquePointer) -> [String] {
+        let sql = """
+        SELECT a.filename, COALESCE(a.mime_type, '')
+        FROM attachment a
+        INNER JOIN message_attachment_join maj ON maj.attachment_id = a.ROWID
+        WHERE maj.message_id = ?1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, rowID)
+
+        var paths: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let rawPath = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }) else { continue }
+            let mime = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+            let expanded = (rawPath as NSString).expandingTildeInPath
+            let ext = (expanded as NSString).pathExtension.lowercased()
+            let isImage = mime.hasPrefix("image/") || ["png", "jpg", "jpeg", "heic", "webp", "gif"].contains(ext)
+            if isImage && FileManager.default.fileExists(atPath: expanded) {
+                paths.append(expanded)
+            }
+        }
+        return paths
+    }
+
+    public static func appleNanoseconds(from date: Date) -> Int64 {
+        let appleReference = Date(timeIntervalSinceReferenceDate: 0)
+        return Int64(date.timeIntervalSince(appleReference) * 1_000_000_000)
+    }
+
+    public static func date(fromAppleTimestamp raw: Int64) -> Date {
+        // Modern macOS stores nanoseconds since 2001-01-01; older builds stored seconds.
+        let seconds: TimeInterval = raw > 1_000_000_000_000 ? Double(raw) / 1_000_000_000.0 : Double(raw)
+        return Date(timeIntervalSinceReferenceDate: seconds)
+    }
+
+    private func sqliteError(_ db: OpaquePointer) -> Error {
+        NSError(domain: "DealRadar.Messages", code: 2, userInfo: [
+            NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))
+        ])
+    }
+}

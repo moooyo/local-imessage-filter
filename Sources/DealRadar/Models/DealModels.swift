@@ -1,0 +1,849 @@
+import Foundation
+
+public enum DealDomain: String, Codable, CaseIterable, Identifiable, Sendable {
+    case bank = "bank"
+    case payment = "payment"
+    case airline = "airline"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .bank: "银行"
+        case .payment: "支付平台"
+        case .airline: "航司"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .bank: "building.columns"
+        case .payment: "creditcard"
+        case .airline: "airplane"
+        }
+    }
+
+    public static func fromModelOutput(_ raw: String) -> DealDomain? {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.contains("银行") || normalized.contains("卡组织") || normalized == "bank" {
+            return .bank
+        }
+        if normalized.contains("支付") || normalized == "payment" {
+            return .payment
+        }
+        if normalized.contains("航司") || normalized.contains("航空") || normalized == "airline" {
+            return .airline
+        }
+        return nil
+    }
+}
+
+public enum OfferKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case campaign = "campaign"
+    case reward = "reward"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .campaign: "活动"
+        case .reward: "奖励"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .campaign: "flag.2.crossed"
+        case .reward: "gift"
+        }
+    }
+
+    public static func fromModelOutput(_ raw: String) -> OfferKind {
+        let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowered.contains("campaign") || lowered.contains("活动") {
+            return .campaign
+        }
+        return .reward
+    }
+}
+
+public enum CampaignRecurrence: String, Codable, CaseIterable, Identifiable, Sendable {
+    case oneTime = "one_time"
+    case daily = "daily"
+    case weekly = "weekly"
+    case monthly = "monthly"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .oneTime: "一次性"
+        case .daily: "每日"
+        case .weekly: "每周"
+        case .monthly: "每月"
+        }
+    }
+
+    public static func fromModelOutput(_ raw: String) -> CampaignRecurrence {
+        let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowered.contains("daily") || lowered.contains("每日") || lowered.contains("每天") {
+            return .daily
+        }
+        if lowered.contains("weekly") || lowered.contains("每周") || lowered.contains("周三") || lowered.contains("周五") {
+            return .weekly
+        }
+        if lowered.contains("monthly") || lowered.contains("每月") || lowered.contains("月月") {
+            return .monthly
+        }
+        return .oneTime
+    }
+
+    public func currentPeriodKey(date: Date = Date()) -> String {
+        let calendar = Calendar.current
+        switch self {
+        case .oneTime:
+            return "once"
+        case .daily:
+            let f = DateFormatter()
+            f.dateFormat = "yyyy-MM-dd"
+            return f.string(from: date)
+        case .weekly:
+            let year = calendar.component(.yearForWeekOfYear, from: date)
+            let week = calendar.component(.weekOfYear, from: date)
+            return String(format: "%04d-W%02d", year, week)
+        case .monthly:
+            let f = DateFormatter()
+            f.dateFormat = "yyyy-MM"
+            return f.string(from: date)
+        }
+    }
+}
+
+public enum CampaignStage: String, Codable, CaseIterable, Identifiable, Sendable {
+    case pendingEnrollment = "pendingEnrollment"
+    case inProgress = "inProgress"
+    case awaitingPayout = "awaitingPayout"
+    case completed = "completed"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .pendingEnrollment: "待报名"
+        case .inProgress: "进行中"
+        case .awaitingPayout: "待发奖"
+        case .completed: "已完成"
+        }
+    }
+}
+
+public enum ProgressUnit: String, Codable, CaseIterable, Identifiable, Sendable {
+    case cny = "cny"
+    case usd = "usd"
+    case count = "count"
+    case checklist = "checklist"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .cny: "人民币 (¥)"
+        case .usd: "美元 ($)"
+        case .count: "消费笔数"
+        case .checklist: "达标勾选"
+        }
+    }
+
+    public func format(_ value: Double) -> String {
+        let isWhole = value.truncatingRemainder(dividingBy: 1) == 0
+        let numStr = isWhole ? String(format: "%.0f", value) : String(format: "%.2f", value)
+        switch self {
+        case .cny: return "¥\(numStr)"
+        case .usd: return "$\(numStr)"
+        case .count: return "\(numStr) 笔"
+        case .checklist: return value >= 1 ? "已达标" : "未达标"
+        }
+    }
+
+    public static func fromModelOutput(_ raw: String) -> ProgressUnit {
+        let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowered.contains("usd") || lowered.contains("美元") || lowered.contains("$") {
+            return .usd
+        }
+        if lowered.contains("count") || lowered.contains("笔") || lowered.contains("次") {
+            return .count
+        }
+        if lowered.contains("cny") || lowered.contains("元") || lowered.contains("rmb") || lowered.contains("¥") {
+            return .cny
+        }
+        return .checklist
+    }
+}
+
+public struct CampaignTier: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var targetValue: Double
+    public var rewardDescription: String
+
+    public init(id: UUID = UUID(), targetValue: Double, rewardDescription: String) {
+        self.id = id
+        self.targetValue = targetValue
+        self.rewardDescription = rewardDescription
+    }
+}
+
+public struct ProgressEntry: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var timestamp: Date
+    public var valueAfter: Double
+    public var delta: Double?
+    public var note: String
+    public var sourceLabel: String
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        valueAfter: Double,
+        delta: Double? = nil,
+        note: String = "",
+        sourceLabel: String = "手动更新"
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.valueAfter = valueAfter
+        self.delta = delta
+        self.note = note
+        self.sourceLabel = sourceLabel
+    }
+}
+
+public struct CampaignDetails: Codable, Hashable, Sendable {
+    public var recurrence: CampaignRecurrence
+    public var recurrenceNote: String
+    public var stage: CampaignStage
+    public var progressUnit: ProgressUnit
+    public var currentValue: Double
+    public var targetValue: Double
+    public var tiers: [CampaignTier]
+    public var rewardDescription: String
+    public var payoutTiming: String
+    public var expectedPayoutDate: Date?
+    public var periodKey: String
+    public var progressHistory: [ProgressEntry]
+    public var linkedRewardDealIDs: [UUID]
+
+    public init(
+        recurrence: CampaignRecurrence = .oneTime,
+        recurrenceNote: String = "",
+        stage: CampaignStage = .inProgress,
+        progressUnit: ProgressUnit = .checklist,
+        currentValue: Double = 0,
+        targetValue: Double = 0,
+        tiers: [CampaignTier] = [],
+        rewardDescription: String = "",
+        payoutTiming: String = "",
+        expectedPayoutDate: Date? = nil,
+        periodKey: String = "",
+        progressHistory: [ProgressEntry] = [],
+        linkedRewardDealIDs: [UUID] = []
+    ) {
+        self.recurrence = recurrence
+        self.recurrenceNote = recurrenceNote
+        self.stage = stage
+        self.progressUnit = progressUnit
+        self.currentValue = currentValue
+        self.targetValue = targetValue
+        self.tiers = tiers
+        self.rewardDescription = rewardDescription
+        self.payoutTiming = payoutTiming
+        self.expectedPayoutDate = expectedPayoutDate
+        self.periodKey = periodKey.isEmpty ? recurrence.currentPeriodKey() : periodKey
+        self.progressHistory = progressHistory
+        self.linkedRewardDealIDs = linkedRewardDealIDs
+    }
+
+    public var effectiveTarget: Double {
+        if targetValue > 0 { return targetValue }
+        if let maxTier = tiers.map(\.targetValue).max(), maxTier > 0 { return maxTier }
+        return progressUnit == .checklist ? 1 : 0
+    }
+
+    public var progressFraction: Double {
+        if stage == .awaitingPayout || stage == .completed {
+            return 1.0
+        }
+        let target = effectiveTarget
+        guard target > 0 else { return 0 }
+        return min(1.0, max(0.0, currentValue / target))
+    }
+
+    public var progressSummaryText: String {
+        let target = effectiveTarget
+        if progressUnit == .checklist || target <= 0 {
+            return stage == .awaitingPayout || stage == .completed ? "已达标" : "待完成"
+        }
+        return "\(progressUnit.format(currentValue)) / \(progressUnit.format(target))"
+    }
+}
+
+public enum DealStatus: String, Codable, CaseIterable, Identifiable, Sendable {
+    case unused = "unused"
+    case used = "used"
+    case ignored = "ignored"
+    case expired = "expired"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .unused: "待使用"
+        case .used: "已使用"
+        case .ignored: "已忽略"
+        case .expired: "已过期"
+        }
+    }
+
+    public static var activeSegments: [DealStatus] {
+        [.unused, .used, .ignored]
+    }
+}
+
+public enum ActionEntryKind: String, Codable, CaseIterable, Sendable {
+    case couponCode
+    case passphrase
+    case link
+    case qrCode
+    case steps
+
+    public var displayName: String {
+        switch self {
+        case .couponCode: "优惠码"
+        case .passphrase: "口令"
+        case .link: "活动链接"
+        case .qrCode: "图片 / 二维码"
+        case .steps: "参与方式"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .couponCode: "ticket"
+        case .passphrase: "text.quote"
+        case .link: "link"
+        case .qrCode: "qrcode"
+        case .steps: "arrow.turn.down.right"
+        }
+    }
+}
+
+public struct ActionEntry: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var kind: ActionEntryKind
+    public var label: String
+    public var value: String
+    public var isShortURL: Bool
+    public var verifiedInSource: Bool
+    public var imagePath: String?
+
+    public init(
+        id: UUID = UUID(),
+        kind: ActionEntryKind,
+        label: String,
+        value: String,
+        isShortURL: Bool = false,
+        verifiedInSource: Bool = true,
+        imagePath: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.label = label
+        self.value = value
+        self.isShortURL = isShortURL
+        self.verifiedInSource = verifiedInSource
+        self.imagePath = imagePath
+    }
+
+    public var displayHost: String? {
+        guard kind == .link || kind == .qrCode else { return nil }
+        let candidate = value.contains("://") ? value : "https://\(value)"
+        return URL(string: candidate)?.host
+    }
+
+    public var launchURL: URL? {
+        guard kind == .link || kind == .qrCode else { return nil }
+        let candidate = value.contains("://") ? value : "https://\(value)"
+        guard let url = URL(string: candidate),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        return url
+    }
+}
+
+public enum SourceKind: String, Codable, Sendable {
+    case messages
+    case manualPaste
+    case manualImage
+    case snippetRescan
+
+    public var displayName: String {
+        switch self {
+        case .messages: "信息"
+        case .manualPaste: "粘贴文本"
+        case .manualImage: "粘贴图片"
+        case .snippetRescan: "划词摘录"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .messages: "message"
+        case .manualPaste: "doc.on.clipboard"
+        case .manualImage: "photo"
+        case .snippetRescan: "text.viewfinder"
+        }
+    }
+}
+
+public struct AssociatedSource: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var sourceKind: SourceKind
+    public var sender: String
+    public var sourceMessageID: String?
+    public var rawText: String
+    public var receivedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        sourceKind: SourceKind,
+        sender: String,
+        sourceMessageID: String? = nil,
+        rawText: String,
+        receivedAt: Date = Date()
+    ) {
+        self.id = id
+        self.sourceKind = sourceKind
+        self.sender = sender
+        self.sourceMessageID = sourceMessageID
+        self.rawText = rawText
+        self.receivedAt = receivedAt
+    }
+}
+
+public enum ExpiryUrgency: Equatable, Sendable {
+    case expired
+    case today
+    case soon(days: Int)
+    case upcoming(Date)
+    case unknown
+}
+
+public struct DealItem: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var offerKind: OfferKind
+    public var campaign: CampaignDetails?
+    public var issuerName: String
+    public var domain: DealDomain
+    public var title: String
+    public var benefitSummary: String
+    public var conditions: [String]
+    public var startTime: Date?
+    public var expireTime: Date?
+    public var rawTimeText: String
+    public var actionEntries: [ActionEntry]
+    public var confidence: Double
+    public var needsReview: Bool
+    public var aiReason: String
+    public var status: DealStatus
+    public var isRead: Bool
+    public var sourceKind: SourceKind
+    public var sender: String
+    public var sourceMessageID: String?
+    public var contentHash: String
+    public var rawText: String
+    public var imageFilePaths: [String]
+    public var ocrText: String
+    public var discoveredAt: Date
+    public var userEdited: Bool
+    public var associatedSources: [AssociatedSource]
+    public var parentDealID: UUID?
+
+    public init(
+        id: UUID = UUID(),
+        offerKind: OfferKind = .reward,
+        campaign: CampaignDetails? = nil,
+        issuerName: String,
+        domain: DealDomain = .bank,
+        title: String,
+        benefitSummary: String = "",
+        conditions: [String] = [],
+        startTime: Date? = nil,
+        expireTime: Date? = nil,
+        rawTimeText: String = "",
+        actionEntries: [ActionEntry] = [],
+        confidence: Double = 0.85,
+        needsReview: Bool = false,
+        aiReason: String = "",
+        status: DealStatus = .unused,
+        isRead: Bool = false,
+        sourceKind: SourceKind = .messages,
+        sender: String = "",
+        sourceMessageID: String? = nil,
+        contentHash: String = "",
+        rawText: String = "",
+        imageFilePaths: [String] = [],
+        ocrText: String = "",
+        discoveredAt: Date = Date(),
+        userEdited: Bool = false,
+        associatedSources: [AssociatedSource] = [],
+        parentDealID: UUID? = nil
+    ) {
+        self.id = id
+        self.offerKind = offerKind
+        self.campaign = offerKind == .campaign ? (campaign ?? CampaignDetails(rewardDescription: benefitSummary)) : campaign
+        self.issuerName = issuerName
+        self.domain = domain
+        self.title = title
+        self.benefitSummary = benefitSummary
+        self.conditions = conditions
+        self.startTime = startTime
+        self.expireTime = expireTime
+        self.rawTimeText = rawTimeText
+        self.actionEntries = actionEntries
+        self.confidence = confidence
+        self.needsReview = needsReview
+        self.aiReason = aiReason
+        self.status = status
+        self.isRead = isRead
+        self.sourceKind = sourceKind
+        self.sender = sender
+        self.sourceMessageID = sourceMessageID
+        self.contentHash = contentHash
+        self.rawText = rawText
+        self.imageFilePaths = imageFilePaths
+        self.ocrText = ocrText
+        self.discoveredAt = discoveredAt
+        self.userEdited = userEdited
+        self.associatedSources = associatedSources
+        self.parentDealID = parentDealID
+    }
+
+    public static let staleUndatedAgeDays: TimeInterval = 30
+
+    public var isDone: Bool {
+        if status == .used { return true }
+        if offerKind == .campaign, campaign?.stage == .completed { return true }
+        return false
+    }
+
+    public var isActiveCampaign: Bool {
+        offerKind == .campaign && status == .unused && campaign?.stage != .completed
+    }
+
+    public var isPendingReward: Bool {
+        offerKind == .reward && status == .unused
+    }
+
+    public func isExpiredOrStale(now: Date = Date()) -> Bool {
+        if let expireTime {
+            return expireTime < now
+        }
+        // Recurring campaigns stay alive across cycles; only undated one-time items expire after 30 days.
+        if offerKind == .campaign, let recurrence = campaign?.recurrence, recurrence != .oneTime {
+            return false
+        }
+        if !userEdited && now.timeIntervalSince(discoveredAt) > Self.staleUndatedAgeDays * 86_400 {
+            return true
+        }
+        return false
+    }
+
+    public func expiryUrgency(now: Date = Date()) -> ExpiryUrgency {
+        if status == .expired {
+            return .expired
+        }
+        guard let expireTime else {
+            return .unknown
+        }
+        if expireTime < now {
+            return .expired
+        }
+        let calendar = Calendar.current
+        if calendar.isDate(expireTime, inSameDayAs: now) {
+            return .today
+        }
+        let hours = expireTime.timeIntervalSince(now) / 3600
+        if hours <= 72 {
+            return .soon(days: max(1, Int(ceil(hours / 24))))
+        }
+        return .upcoming(expireTime)
+    }
+
+    public func isExpiringWithin48Hours(now: Date = Date()) -> Bool {
+        guard status == .unused && !isDone, let expireTime else { return false }
+        let delta = expireTime.timeIntervalSince(now)
+        return delta > 0 && delta <= 48 * 3600
+    }
+}
+
+public struct DynamicIssuerTab: Identifiable, Hashable, Sendable {
+    public let domain: DealDomain
+    public let name: String
+    public let activeCount: Int
+    public let totalCount: Int
+
+    public var id: String { "\(domain.rawValue)::\(name)" }
+}
+
+public enum ScanOutcome: String, Codable, CaseIterable, Identifiable, Sendable {
+    case archived
+    case notDeal
+    case failed
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .archived: "已收录"
+        case .notDeal: "判定非优惠"
+        case .failed: "识别失败"
+        }
+    }
+}
+
+public struct ScanLogEntry: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var timestamp: Date
+    public var sourceKind: SourceKind
+    public var sender: String
+    public var sourceMessageID: String?
+    public var contentHash: String
+    public var snippet: String
+    public var rawText: String
+    public var imageFilePaths: [String]
+    public var outcome: ScanOutcome
+    public var aiReason: String
+    public var errorMessage: String?
+    public var providerName: String
+    public var linkedDealID: UUID?
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        sourceKind: SourceKind,
+        sender: String,
+        sourceMessageID: String? = nil,
+        contentHash: String = "",
+        snippet: String,
+        rawText: String,
+        imageFilePaths: [String] = [],
+        outcome: ScanOutcome,
+        aiReason: String = "",
+        errorMessage: String? = nil,
+        providerName: String = "",
+        linkedDealID: UUID? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.sourceKind = sourceKind
+        self.sender = sender
+        self.sourceMessageID = sourceMessageID
+        self.contentHash = contentHash
+        self.snippet = snippet
+        self.rawText = rawText
+        self.imageFilePaths = imageFilePaths
+        self.outcome = outcome
+        self.aiReason = aiReason
+        self.errorMessage = errorMessage
+        self.providerName = providerName
+        self.linkedDealID = linkedDealID
+    }
+}
+
+public enum SidebarDestination: Hashable, Sendable {
+    case pendingRewards
+    case activeCampaigns
+    case expiringSoon
+    case completed
+    case allDeals
+    case issuer(domain: DealDomain, name: String)
+    case scanLog
+    case expired
+
+    public var title: String {
+        switch self {
+        case .pendingRewards: "待领奖励"
+        case .activeCampaigns: "进行中活动"
+        case .expiringSoon: "即将过期"
+        case .completed: "已完成 / 已使用"
+        case .allDeals: "全部优惠"
+        case .issuer(_, let name): name
+        case .scanLog: "扫描记录"
+        case .expired: "已过期"
+        }
+    }
+}
+
+public enum DealSortOrder: String, CaseIterable, Identifiable, Sendable {
+    case expiringSoon
+    case newest
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .expiringSoon: "即将过期优先"
+        case .newest: "最新发现优先"
+        }
+    }
+}
+
+public enum AIEngineMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case appleOnDevice
+    case applePCC
+    case cloudAPI
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .appleOnDevice: "本机 Apple AI"
+        case .applePCC: "Apple 私有云计算"
+        case .cloudAPI: "自定义云端 AI API"
+        }
+    }
+}
+
+public enum CloudAPIProvider: String, Codable, CaseIterable, Identifiable, Sendable {
+    case openAICompatible
+    case anthropic
+    case gemini
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .openAICompatible: "OpenAI 兼容接口"
+        case .anthropic: "Anthropic (Claude)"
+        case .gemini: "Google Gemini"
+        }
+    }
+
+    public var defaultBaseURL: String {
+        switch self {
+        case .openAICompatible: "https://api.openai.com/v1"
+        case .anthropic: "https://api.anthropic.com"
+        case .gemini: "https://generativelanguage.googleapis.com"
+        }
+    }
+
+    public var defaultModel: String {
+        switch self {
+        case .openAICompatible: "gpt-4.1-mini"
+        case .anthropic: "claude-haiku-5-5"
+        case .gemini: "gemini-2.5-flash"
+        }
+    }
+}
+
+public enum ExpiryReminderLeadTime: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case off = 0
+    case threeHours = 3
+    case twentyFourHours = 24
+
+    public var id: Int { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: "关闭"
+        case .threeHours: "提前 3 小时"
+        case .twentyFourHours: "提前 24 小时"
+        }
+    }
+}
+
+public struct AppSettings: Codable, Equatable, Sendable {
+    public var messagesMonitoringEnabled: Bool = true
+    public var launchAtLogin: Bool = false
+    public var aiEngineMode: AIEngineMode = .appleOnDevice
+    public var cloudProvider: CloudAPIProvider = .openAICompatible
+    public var cloudBaseURL: String = CloudAPIProvider.openAICompatible.defaultBaseURL
+    public var cloudModel: String = CloudAPIProvider.openAICompatible.defaultModel
+    public var cloudPrivacyAcknowledged: Bool = false
+    public var enabledDomains: Set<DealDomain> = Set(DealDomain.allCases)
+    public var userPreferencePrompt: String = ""
+    public var excludedKeywords: [String] = []
+    public var notifyNewDeals: Bool = true
+    public var expiryReminderLeadTime: ExpiryReminderLeadTime = .twentyFourHours
+    public var hasCompletedOnboarding: Bool = false
+
+    public init() {}
+}
+
+public enum RescanTimeRange: String, CaseIterable, Identifiable, Sendable {
+    case last24Hours
+    case last7Days
+    case last30Days
+    case last90Days
+    case last1Year
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .last24Hours: "24 小时"
+        case .last7Days: "7 天"
+        case .last30Days: "30 天"
+        case .last90Days: "90 天"
+        case .last1Year: "1 年"
+        case .custom: "自定义"
+        }
+    }
+}
+
+public enum RescanMode: String, CaseIterable, Identifiable, Sendable {
+    case unscannedAndFailed
+    case includeNotDeals
+    case full
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .unscannedAndFailed: "仅未扫描与失败项"
+        case .includeNotDeals: "含此前判定非优惠项"
+        case .full: "全量重新分析"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .unscannedAndFailed: "速度最快，跳过已处理消息"
+        case .includeNotDeals: "适合调整关注范围后找回漏判优惠"
+        case .full: "保留你手动标记的进度、已使用状态和编辑内容"
+        }
+    }
+}
+
+public struct ScanProgress: Equatable, Sendable {
+    public var total: Int
+    public var completed: Int
+    public var newlyFound: Int
+    public var isPaused: Bool
+    public var statusLabel: String
+
+    public init(total: Int, completed: Int = 0, newlyFound: Int = 0, isPaused: Bool = false, statusLabel: String = "正在扫描") {
+        self.total = total
+        self.completed = completed
+        self.newlyFound = newlyFound
+        self.isPaused = isPaused
+        self.statusLabel = statusLabel
+    }
+
+    public var fraction: Double {
+        guard total > 0 else { return 0 }
+        return min(1.0, Double(completed) / Double(total))
+    }
+}
