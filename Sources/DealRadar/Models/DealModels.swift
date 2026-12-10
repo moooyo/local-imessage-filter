@@ -770,6 +770,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var cloudProvider: CloudAPIProvider = .openAICompatible
     public var cloudBaseURL: String = CloudAPIProvider.openAICompatible.defaultBaseURL
     public var cloudModel: String = CloudAPIProvider.openAICompatible.defaultModel
+    public var cloudConcurrency: Int = 6
     public var cloudPrivacyAcknowledged: Bool = false
     public var enabledDomains: Set<DealDomain> = Set(DealDomain.allCases)
     public var userPreferencePrompt: String = ""
@@ -779,6 +780,33 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var hasCompletedOnboarding: Bool = false
 
     public init() {}
+
+    public var clampedCloudConcurrency: Int {
+        min(16, max(1, cloudConcurrency))
+    }
+
+    public var isLocalOrLANEndpoint: Bool {
+        Self.isLocalOrLANURL(cloudBaseURL)
+    }
+
+    public static func isLocalOrLANURL(_ rawURL: String) -> Bool {
+        guard let host = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased() else {
+            return false
+        }
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasSuffix(".local") {
+            return true
+        }
+        if host.hasPrefix("10.") || host.hasPrefix("192.168.") {
+            return true
+        }
+        if host.hasPrefix("172.") {
+            let parts = host.split(separator: ".")
+            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 public enum RescanTimeRange: String, CaseIterable, Identifiable, Sendable {

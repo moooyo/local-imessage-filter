@@ -203,7 +203,8 @@ public final class DealStore {
         switch settings.aiEngineMode {
         case .appleOnDevice: "本机 Apple AI"
         case .applePCC: "Apple 私有云"
-        case .cloudAPI: settings.cloudProvider.displayName
+        case .cloudAPI:
+            settings.isLocalOrLANEndpoint ? "局域网 AI" : settings.cloudProvider.displayName
         }
     }
 
@@ -775,19 +776,23 @@ public final class DealStore {
                 let maxConcurrency: Int = switch settingsSnapshot.aiEngineMode {
                 case .appleOnDevice: 2
                 case .applePCC: 3
-                case .cloudAPI: 6
+                case .cloudAPI: settingsSnapshot.clampedCloudConcurrency
                 }
 
-                if settingsSnapshot.aiEngineMode == .appleOnDevice {
-                    // Historical backfill on Apple AI: dense 6-item/<=1200-char batch triage (~2.2x faster, 100% recall),
-                    // running Stage-2 full extraction only on positive hits (and directly on image messages).
+                if settingsSnapshot.aiEngineMode == .appleOnDevice || settingsSnapshot.aiEngineMode == .cloudAPI {
+                    // Historical backfill: dense batch Stage-1 triage (Apple AI: 6/batch <=1200 chars;
+                    // Cloud/LAN API: 10/batch <=2400 chars) with automatic per-item fallback on error/guardrail.
+                    let isCloudMode = settingsSnapshot.aiEngineMode == .cloudAPI
+                    let batchMaxCount = isCloudMode ? 10 : 6
+                    let batchMaxChars = isCloudMode ? 2400 : 1200
+
                     let textOnlyMessages = toAnalyze.filter { $0.attachmentPaths.isEmpty }
                     let imageMessages = toAnalyze.filter { !$0.attachmentPaths.isEmpty }
 
                     var workUnits: [[IncomingMessage]] = AIAnalyzerService.makeDenseTriageChunks(
                         items: textOnlyMessages,
-                        maxCount: 6,
-                        maxChars: 1200,
+                        maxCount: batchMaxCount,
+                        maxChars: batchMaxChars,
                         textLength: { $0.text.count }
                     )
                     for imgMsg in imageMessages {
@@ -800,7 +805,6 @@ public final class DealStore {
 
                         func enqueueUnit(_ unit: [IncomingMessage], into group: inout TaskGroup<[(IncomingMessage, Result<DealAnalysisResult, Error>)]>) {
                             group.addTask {
-                                // Image messages or single-item chunks with images go straight to full extraction.
                                 if unit.count == 1 && !unit[0].attachmentPaths.isEmpty {
                                     let message = unit[0]
                                     let input = DealAnalysisInput(
@@ -819,11 +823,17 @@ public final class DealStore {
                                     }
                                 }
 
-                                // Dense Stage-1 batch triage for text-only historical messages.
-                                let verdicts = await analyzer.triageChunkWithAppleOnDevice(
-                                    texts: unit.map(\.text),
-                                    settings: settingsSnapshot
-                                )
+                                let verdicts: [Result<Bool, Error>] = if isCloudMode {
+                                    await analyzer.triageChunkWithCloudAPI(
+                                        texts: unit.map(\.text),
+                                        settings: settingsSnapshot
+                                    )
+                                } else {
+                                    await analyzer.triageChunkWithAppleOnDevice(
+                                        texts: unit.map(\.text),
+                                        settings: settingsSnapshot
+                                    )
+                                }
                                 var outputs: [(IncomingMessage, Result<DealAnalysisResult, Error>)] = []
                                 outputs.reserveCapacity(unit.count)
 

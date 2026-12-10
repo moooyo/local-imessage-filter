@@ -272,4 +272,20 @@ struct DealRadarCoreTests {
         #expect(chunks[3].count == 6)
         #expect(chunks[4].count == 1)
     }
+
+    @Test("LAN endpoint detection and cloud concurrency clamping behave accurately")
+    func lanDetectionAndConcurrencyClamping() {
+        #expect(AppSettings.isLocalOrLANURL("http://10.0.0.2:8080/v1") == true)
+        #expect(AppSettings.isLocalOrLANURL("http://192.168.1.50:8000/v1") == true)
+        #expect(AppSettings.isLocalOrLANURL("http://127.0.0.1:8080/v1") == true)
+        #expect(AppSettings.isLocalOrLANURL("https://api.openai.com/v1") == false)
+
+        var settings = AppSettings()
+        settings.cloudConcurrency = 0
+        #expect(settings.clampedCloudConcurrency == 1)
+        settings.cloudConcurrency = 32
+        #expect(settings.clampedCloudConcurrency == 16)
+        settings.cloudConcurrency = 8
+        #expect(settings.clampedCloudConcurrency == 8)
+    }
 }

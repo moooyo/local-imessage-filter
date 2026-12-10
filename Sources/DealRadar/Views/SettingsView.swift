@@ -135,23 +135,40 @@ private struct AIEngineSettingsTab: View {
 
             if selectedMode == .cloudAPI {
                 Section {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "exclamationmark.shield.fill")
-                            .foregroundStyle(.red)
-                            .font(.title3)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("隐私泄露风险提醒")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.red)
-                            Text("启用云端 AI API 后，系统监控到的全部信息内容与你粘贴的图文都会发送至所配置的第三方服务器，其中可能包含个人对话、隐私信息或验证码，存在数据泄露风险。如需完全离线，请切回「本机 Apple AI」。")
-                                .font(.caption)
-                                .foregroundStyle(.primary)
+                    if store.settings.isLocalOrLANEndpoint {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "network.badge.shield.half.filled")
+                                .foregroundStyle(.green)
+                                .font(.title3)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("局域网 / 本机 API 接口")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.green)
+                                Text("当前 Base URL 位于本机或局域网内，数据仅在内网流转；批量扫描将采用 10 条/批快速筛选并支持自定义并发数。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+                        .padding(.vertical, 4)
+                    } else {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.shield.fill")
+                                .foregroundStyle(.red)
+                                .font(.title3)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("隐私泄露风险提醒")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.red)
+                                Text("启用公网云端 AI API 后，系统监控到的全部信息内容与你粘贴的图文都会发送至所配置的第三方服务器，其中可能包含个人对话、隐私信息或验证码，存在数据泄露风险。如需完全离线，请切回「本机 Apple AI」或改用局域网接口。")
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                        .padding(.vertical, 4)
                     }
-                    .padding(.vertical, 4)
                 }
 
-                Section("云端 API 配置") {
+                Section("API 配置（批量重扫 10 条/批 + 失败自动回退）") {
                     Picker("服务商预设", selection: Binding(
                         get: { store.settings.cloudProvider },
                         set: { provider in
@@ -178,10 +195,27 @@ private struct AIEngineSettingsTab: View {
                         set: { value in store.updateSettings { $0.cloudModel = value } }
                     ))
 
-                    SecureField("API Key（安全存储于 macOS 钥匙串）", text: $apiKeyInput)
-                        .onChange(of: apiKeyInput) { _, newKey in
-                            try? KeychainService.saveAPIKey(newKey, for: store.settings.cloudProvider)
+                    SecureField(
+                        store.settings.isLocalOrLANEndpoint ? "API Key（局域网接口可留空）" : "API Key（安全存储于 macOS 钥匙串）",
+                        text: $apiKeyInput
+                    )
+                    .onChange(of: apiKeyInput) { _, newKey in
+                        try? KeychainService.saveAPIKey(newKey, for: store.settings.cloudProvider)
+                    }
+
+                    Stepper(
+                        value: Binding(
+                            get: { store.settings.clampedCloudConcurrency },
+                            set: { val in store.updateSettings { $0.cloudConcurrency = val } }
+                        ),
+                        in: 1...16
+                    ) {
+                        LabeledContent("批量扫描并发数") {
+                            Text("\(store.settings.clampedCloudConcurrency) 路")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
                         }
+                    }
 
                     HStack {
                         Button {

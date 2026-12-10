@@ -324,7 +324,9 @@ struct QuickImportSheet: View {
         case .applePCC:
             return "将使用 Apple 私有云计算识别图文"
         case .cloudAPI:
-            return "将发送至你配置的 \(store.settings.cloudProvider.displayName) 接口进行识别"
+            return store.settings.isLocalOrLANEndpoint
+                ? "将通过局域网 AI 接口识别（\(store.settings.cloudModel)，数据不出内网）"
+                : "将发送至你配置的 \(store.settings.cloudProvider.displayName) 接口进行识别"
         }
     }
 

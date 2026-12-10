@@ -184,6 +184,7 @@ private struct AFMDealExtraction {
 }
 
 private struct CloudExtractionPayload: Decodable {
+    let messageType: String?
     let isDeal: Bool
     let offerKind: String?
     let recurrence: String?
@@ -208,6 +209,19 @@ private struct CloudExtractionPayload: Decodable {
     let codesAndPassphrases: [String]?
     let links: [String]?
     let participationGuide: String?
+}
+
+private struct CloudDenseTriageItem: Decodable {
+    let id: Int
+    let isDeal: Bool
+}
+
+private struct CloudDenseTriagePayload: Decodable {
+    let items: [CloudDenseTriageItem]
+}
+
+private struct CloudSingleTriagePayload: Decodable {
+    let isDeal: Bool
 }
 
 private struct CloudProgressPayload: Decodable {
@@ -399,7 +413,7 @@ public final class AIAnalyzerService: Sendable {
 
     public func testCloudConnection(settings: AppSettings, apiKey: String) async throws -> String {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else {
+        if trimmedKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             throw NSError(domain: "DealRadar.AI", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先填写 API Key"])
         }
         let sample = DealAnalysisInput(
@@ -418,6 +432,103 @@ public final class AIAnalyzerService: Sendable {
             overrideKey: trimmedKey
         )
         return "连接成功（\(result.providerName)）"
+    }
+
+    /// Dense 10-item batch Stage-1 triage for Cloud / LAN AI APIs.
+    /// Automatically falls back to per-item triage if the batch call fails, returns malformed JSON, or omits any index.
+    public func triageChunkWithCloudAPI(
+        texts: [String],
+        settings: AppSettings
+    ) async -> [Result<Bool, Error>] {
+        guard !texts.isEmpty else { return [] }
+        let apiKey = KeychainService.loadAPIKey(for: settings.cloudProvider)
+        if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
+            let err = NSError(domain: "DealRadar.AI", code: 401, userInfo: [
+                NSLocalizedDescriptionKey: "尚未配置 \(settings.cloudProvider.displayName) 的 API Key，请前往「设置 → AI 引擎」填写"
+            ])
+            return Array(repeating: .failure(err), count: texts.count)
+        }
+
+        if texts.count == 1 {
+            return [await singleTriageWithCloudAPI(text: texts[0], apiKey: apiKey, settings: settings)]
+        }
+
+        let systemPrompt = """
+        \(buildTriageInstructions(settings: settings))
+        下面共有 \(texts.count) 条带局部编号（1 到 \(texts.count)）的短信，请逐条独立判断，不得遗漏任何编号。
+        严格只返回合法 JSON 对象，不要输出 Markdown 代码块或任何多余文字：
+        {"items": [{"id": 1, "isDeal": false}, {"id": 2, "isDeal": true}]}
+        """
+        let userText = texts.enumerated()
+            .map { "\($0.offset + 1). \($0.element)" }
+            .joined(separator: "\n")
+
+        do {
+            let raw = try await invokeCloudProvider(
+                settings: settings,
+                apiKey: apiKey,
+                systemPrompt: systemPrompt,
+                userText: userText,
+                imageURLs: [],
+                maxTokens: max(180, texts.count * 28)
+            )
+            let cleaned = extractJSONObject(from: raw)
+            guard let data = cleaned.data(using: .utf8) else {
+                throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "批量快筛返回无效 UTF-8"])
+            }
+            let payload = try JSONDecoder().decode(CloudDenseTriagePayload.self, from: data)
+            var mapped: [Int: Bool] = [:]
+            for item in payload.items where item.id >= 1 && item.id <= texts.count {
+                mapped[item.id] = item.isDeal
+            }
+
+            var results: [Result<Bool, Error>] = []
+            results.reserveCapacity(texts.count)
+            for idx in 0..<texts.count {
+                if let verdict = mapped[idx + 1] {
+                    results.append(.success(verdict))
+                } else {
+                    results.append(await singleTriageWithCloudAPI(text: texts[idx], apiKey: apiKey, settings: settings))
+                }
+            }
+            return results
+        } catch {
+            var results: [Result<Bool, Error>] = []
+            results.reserveCapacity(texts.count)
+            for text in texts {
+                results.append(await singleTriageWithCloudAPI(text: text, apiKey: apiKey, settings: settings))
+            }
+            return results
+        }
+    }
+
+    private func singleTriageWithCloudAPI(
+        text: String,
+        apiKey: String,
+        settings: AppSettings
+    ) async -> Result<Bool, Error> {
+        let systemPrompt = """
+        \(buildTriageInstructions(settings: settings))
+        严格只返回合法 JSON：{"isDeal": true} 或 {"isDeal": false}
+        """
+        do {
+            let raw = try await invokeCloudProvider(
+                settings: settings,
+                apiKey: apiKey,
+                systemPrompt: systemPrompt,
+                userText: text,
+                imageURLs: [],
+                maxTokens: 32
+            )
+            let cleaned = extractJSONObject(from: raw)
+            guard let data = cleaned.data(using: .utf8) else {
+                return .failure(NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "单条快筛返回无效 JSON"]))
+            }
+            let payload = try JSONDecoder().decode(CloudSingleTriagePayload.self, from: data)
+            return .success(payload.isDeal)
+        } catch {
+            return .failure(error)
+        }
     }
 
     // MARK: - On-Device Apple AI (Two-Stage Fast Triage -> Full Extraction)
@@ -618,7 +729,7 @@ public final class AIAnalyzerService: Sendable {
         overrideKey: String? = nil
     ) async throws -> DealAnalysisResult {
         let apiKey = overrideKey ?? KeychainService.loadAPIKey(for: settings.cloudProvider)
-        guard !apiKey.isEmpty else {
+        if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             throw NSError(domain: "DealRadar.AI", code: 401, userInfo: [
                 NSLocalizedDescriptionKey: "尚未配置 \(settings.cloudProvider.displayName) 的 API Key，请前往「设置 → AI 引擎」填写"
             ])
@@ -630,6 +741,7 @@ public final class AIAnalyzerService: Sendable {
 
         严格只返回合法 JSON 对象，不要包含 Markdown 代码块或任何多余说明，字段结构如下：
         {
+          "messageType": "actionable_deal|card_or_limit_ad|enrollment_receipt|auto_credited_notice|insurance_or_wealth|other_noise",
           "isDeal": true/false,
           "offerKind": "campaign|reward",
           "recurrence": "one_time|daily|weekly|monthly",
@@ -657,45 +769,33 @@ public final class AIAnalyzerService: Sendable {
         }
         """
 
-        let rawJSONString: String
-        switch settings.cloudProvider {
-        case .openAICompatible:
-            rawJSONString = try await callOpenAICompatible(
-                baseURL: settings.cloudBaseURL,
-                model: settings.cloudModel,
-                apiKey: apiKey,
-                systemPrompt: jsonInstruction,
-                userText: promptBody,
-                imageURLs: input.imageURLs
-            )
-        case .anthropic:
-            rawJSONString = try await callAnthropic(
-                baseURL: settings.cloudBaseURL,
-                model: settings.cloudModel,
-                apiKey: apiKey,
-                systemPrompt: jsonInstruction,
-                userText: promptBody,
-                imageURLs: input.imageURLs
-            )
-        case .gemini:
-            rawJSONString = try await callGemini(
-                baseURL: settings.cloudBaseURL,
-                model: settings.cloudModel,
-                apiKey: apiKey,
-                systemPrompt: jsonInstruction,
-                userText: promptBody,
-                imageURLs: input.imageURLs
-            )
-        }
+        let rawJSONString = try await invokeCloudProvider(
+            settings: settings,
+            apiKey: apiKey,
+            systemPrompt: jsonInstruction,
+            userText: promptBody,
+            imageURLs: input.imageURLs,
+            maxTokens: 1024
+        )
 
         let cleaned = extractJSONObject(from: rawJSONString)
         guard let data = cleaned.data(using: .utf8) else {
-            throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "云端 API 返回了无效的 UTF-8 内容"])
+            throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "API 返回了无效的 UTF-8 内容"])
         }
         let payload = try JSONDecoder().decode(CloudExtractionPayload.self, from: data)
+        let nonActionableTypes: Set<String> = [
+            "card_or_limit_ad", "card_apply_ad", "enrollment_receipt",
+            "auto_credited_notice", "insurance_or_wealth", "other_noise"
+        ]
+        let payloadType = payload.messageType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let effectiveIsDeal = payload.isDeal && !nonActionableTypes.contains(payloadType)
+
+        let providerLabel = settings.isLocalOrLANEndpoint
+            ? "局域网 AI · \(settings.cloudModel)"
+            : "\(settings.cloudProvider.displayName) · \(settings.cloudModel)"
 
         return finalizeResult(
-            isDeal: payload.isDeal,
+            isDeal: effectiveIsDeal,
             offerKindRaw: payload.offerKind ?? "reward",
             recurrenceRaw: payload.recurrence ?? "one_time",
             recurrenceNote: payload.recurrenceNote ?? "",
@@ -723,8 +823,50 @@ public final class AIAnalyzerService: Sendable {
             input: input,
             ocrText: ocrText,
             settings: settings,
-            providerName: "\(settings.cloudProvider.displayName) · \(settings.cloudModel)"
+            providerName: providerLabel
         )
+    }
+
+    private func invokeCloudProvider(
+        settings: AppSettings,
+        apiKey: String,
+        systemPrompt: String,
+        userText: String,
+        imageURLs: [URL],
+        maxTokens: Int
+    ) async throws -> String {
+        switch settings.cloudProvider {
+        case .openAICompatible:
+            return try await callOpenAICompatible(
+                baseURL: settings.cloudBaseURL,
+                model: settings.cloudModel,
+                apiKey: apiKey,
+                systemPrompt: systemPrompt,
+                userText: userText,
+                imageURLs: imageURLs,
+                isLocalOrLAN: settings.isLocalOrLANEndpoint,
+                maxTokens: maxTokens
+            )
+        case .anthropic:
+            return try await callAnthropic(
+                baseURL: settings.cloudBaseURL,
+                model: settings.cloudModel,
+                apiKey: apiKey,
+                systemPrompt: systemPrompt,
+                userText: userText,
+                imageURLs: imageURLs,
+                maxTokens: maxTokens
+            )
+        case .gemini:
+            return try await callGemini(
+                baseURL: settings.cloudBaseURL,
+                model: settings.cloudModel,
+                apiKey: apiKey,
+                systemPrompt: systemPrompt,
+                userText: userText,
+                imageURLs: imageURLs
+            )
+        }
     }
 
     private func callOpenAICompatible(
@@ -733,41 +875,64 @@ public final class AIAnalyzerService: Sendable {
         apiKey: String,
         systemPrompt: String,
         userText: String,
-        imageURLs: [URL]
+        imageURLs: [URL],
+        isLocalOrLAN: Bool,
+        maxTokens: Int = 1024
     ) async throws -> String {
         let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(base)/chat/completions") else {
             throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的 Base URL"])
         }
 
-        var userContent: [[String: Any]] = [["type": "text", "text": userText]]
-        for imageURL in imageURLs.prefix(3) {
-            if let data = try? Data(contentsOf: imageURL) {
-                let mime = mimeType(for: imageURL)
-                userContent.append([
-                    "type": "image_url",
-                    "image_url": ["url": "data:\(mime);base64,\(data.base64EncodedString())"]
-                ])
+        func sendRequest(includeImages: Bool) async throws -> (Data, URLResponse) {
+            let userPayload: Any
+            if includeImages && !imageURLs.isEmpty {
+                var blocks: [[String: Any]] = [["type": "text", "text": userText]]
+                for imageURL in imageURLs.prefix(3) {
+                    if let data = try? Data(contentsOf: imageURL) {
+                        let mime = mimeType(for: imageURL)
+                        blocks.append([
+                            "type": "image_url",
+                            "image_url": ["url": "data:\(mime);base64,\(data.base64EncodedString())"]
+                        ])
+                    }
+                }
+                userPayload = blocks
+            } else {
+                userPayload = userText
             }
+
+            var body: [String: Any] = [
+                "model": model,
+                "max_tokens": maxTokens,
+                "temperature": 0,
+                "response_format": ["type": "json_object"],
+                "messages": [
+                    ["role": "system", "content": systemPrompt],
+                    ["role": "user", "content": userPayload]
+                ]
+            ]
+            if isLocalOrLAN {
+                // Disable thinking tokens on local llama.cpp/vLLM Qwen models for deterministic low-latency JSON.
+                body["chat_template_kwargs"] = ["enable_thinking": false]
+            }
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 45
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if !apiKey.isEmpty {
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            return try await URLSession.shared.data(for: request)
         }
 
-        let body: [String: Any] = [
-            "model": model,
-            "response_format": ["type": "json_object"],
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": userContent]
-            ]
-        ]
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 45
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        let (data, response) = try await URLSession.shared.data(for: request)
+        var (data, response) = try await sendRequest(includeImages: !imageURLs.isEmpty)
+        // If a text-only LAN server rejects image_url with HTTP 400/422, seamlessly retry with local OCR text only.
+        if !imageURLs.isEmpty, let http = response as? HTTPURLResponse, http.statusCode == 400 || http.statusCode == 422 {
+            (data, response) = try await sendRequest(includeImages: false)
+        }
         try validateHTTP(response: response, data: data)
 
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -785,7 +950,8 @@ public final class AIAnalyzerService: Sendable {
         apiKey: String,
         systemPrompt: String,
         userText: String,
-        imageURLs: [URL]
+        imageURLs: [URL],
+        maxTokens: Int = 1024
     ) async throws -> String {
         let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(base)/v1/messages") else {
@@ -809,7 +975,7 @@ public final class AIAnalyzerService: Sendable {
 
         let body: [String: Any] = [
             "model": model,
-            "max_tokens": 1024,
+            "max_tokens": maxTokens,
             "system": systemPrompt,
             "messages": [
                 ["role": "user", "content": contentBlocks]
@@ -1202,22 +1368,21 @@ public final class AIAnalyzerService: Sendable {
 
         case .cloudAPI:
             let apiKey = KeychainService.loadAPIKey(for: settings.cloudProvider)
-            guard !apiKey.isEmpty else {
+            if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
                 throw NSError(domain: "DealRadar.AI", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先配置云端 API Key"])
             }
             let jsonPrompt = """
             \(instructions)
             严格只返回合法 JSON：{"currentValue": 数字或null, "targetValue": 数字或null, "isCompleted": true/false, "summaryNote": "简短总结"}
             """
-            let raw: String
-            switch settings.cloudProvider {
-            case .openAICompatible:
-                raw = try await callOpenAICompatible(baseURL: settings.cloudBaseURL, model: settings.cloudModel, apiKey: apiKey, systemPrompt: jsonPrompt, userText: promptBody, imageURLs: imageURLs)
-            case .anthropic:
-                raw = try await callAnthropic(baseURL: settings.cloudBaseURL, model: settings.cloudModel, apiKey: apiKey, systemPrompt: jsonPrompt, userText: promptBody, imageURLs: imageURLs)
-            case .gemini:
-                raw = try await callGemini(baseURL: settings.cloudBaseURL, model: settings.cloudModel, apiKey: apiKey, systemPrompt: jsonPrompt, userText: promptBody, imageURLs: imageURLs)
-            }
+            let raw = try await invokeCloudProvider(
+                settings: settings,
+                apiKey: apiKey,
+                systemPrompt: jsonPrompt,
+                userText: promptBody,
+                imageURLs: imageURLs,
+                maxTokens: 256
+            )
             let cleaned = extractJSONObject(from: raw)
             guard let data = cleaned.data(using: .utf8) else {
                 throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "无法解析云端返回内容"])
