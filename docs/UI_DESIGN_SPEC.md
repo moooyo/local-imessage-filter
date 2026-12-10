@@ -7,11 +7,11 @@ This specification reflects the implemented native macOS SwiftUI interface built
 ## 1. Product Overview & Design Principles
 
 - **Form Factor**: Pure **macOS-only** desktop application (Three-Column Main Window, `MenuBarExtra(.window)` popover, and standard tabbed `Settings` window).
-- **Focused Scope**: Promotions from **Banks & Card Networks** (including Amex/Visa/Mastercard/JCB), **Four Payment Platforms** (`微信支付`, `支付宝`, `抖音支付`, `云闪付`), and **Airlines**.
+- **Focused Scope**: Promotions from **Banks**, **Card Networks** (Amex / Visa / Mastercard / JCB / UnionPay), **Four Payment Platforms** (`微信支付`, `支付宝`, `抖音支付`, `云闪付`), and **Airlines**.
 - **Core UX Principles**:
   1. **Calm First-Party macOS Aesthetics**: Modeled on Apple Mail, Notes, and Reminders (`.windowToolbarStyle(.unified)`, `.toolbarBackgroundVisibility(.hidden, for: .windowToolbar)`, native `.glass` / `.glassProminent` buttons) — zero custom shaders, zero neon glow, zero web-app card boxes.
   2. **Clear Split Between Campaigns & Rewards**: Instant-claim **Rewards** stay ultra-fast to copy/scan/mark used; multi-day or recurring **Campaigns** surface progress bars, tiers, screenshot progress parsing, and payout timing.
-  3. **Dynamic Sidebar Grouping**: Institution tabs under `银行`, `支付平台`, and `航司` appear and disappear automatically based on discovered items.
+  3. **Dynamic Sidebar Grouping**: Institution tabs under `银行`, `卡组织`, `支付平台`, and `航司` appear and disappear automatically based on discovered items.
   4. **Safe, Smooth Daily Triage**: Automatic selection advance after marking used/completed/deleted, overflow menu protection + 5-second Undo toast on delete, and clean separation between blank `+` import and explicit `⌘⇧V` clipboard paste.
 
 ---
@@ -35,7 +35,7 @@ This specification reflects the implemented native macOS SwiftUI interface built
 
 - **Isolated Outline List (`SidebarListView`)** (single-line `.lineLimit(1)` labels, decoupled from scan progress ticks):
   - **Smart Views (`智能视图`)**: `待领奖励` (active reward count badge), `进行中活动` (active campaign count badge), `即将过期` (48h badge), `已完成 / 已使用`, `全部优惠`.
-  - **Dynamic Sections** *(shown only when non-empty)*: `银行`, `支付平台`, `航司` — each institution row displays its active item count badge.
+  - **Dynamic Sections** *(shown only when non-empty)*: `银行`, `卡组织`, `支付平台`, `航司` — each institution row displays its active item count badge.
   - **Management (`管理`)**: `扫描记录`, `已过期`.
 - **Isolated Footer (`SidebarFooterView`)** *(sits below `List` outside `NSOutlineView`)*:
   - Compact single-layer Liquid Glass `ScanProgressCard` (spinner + single-line `正在扫描` + borderless Pause/Cancel buttons, linear `ProgressView`, monospaced `completed / total` and `发现 X 条`).

@@ -182,6 +182,7 @@ public final class DealStore {
     }
 
     public var dynamicBankTabs: [DynamicIssuerTab] { dynamicTabs(for: .bank) }
+    public var dynamicCardNetworkTabs: [DynamicIssuerTab] { dynamicTabs(for: .cardNetwork) }
     public var dynamicPaymentTabs: [DynamicIssuerTab] { dynamicTabs(for: .payment) }
     public var dynamicAirlineTabs: [DynamicIssuerTab] { dynamicTabs(for: .airline) }
 

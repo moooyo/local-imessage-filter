@@ -55,6 +55,17 @@ private struct SidebarListView: View {
                 }
             }
 
+            if !store.dynamicCardNetworkTabs.isEmpty {
+                Section("卡组织") {
+                    ForEach(store.dynamicCardNetworkTabs) { tab in
+                        Label(tab.name, systemImage: DealDomain.cardNetwork.symbolName)
+                            .lineLimit(1)
+                            .badge(tab.activeCount)
+                            .tag(SidebarDestination.issuer(domain: .cardNetwork, name: tab.name))
+                    }
+                }
+            }
+
             if !store.dynamicPaymentTabs.isEmpty {
                 Section("支付平台") {
                     ForEach(store.dynamicPaymentTabs) { tab in

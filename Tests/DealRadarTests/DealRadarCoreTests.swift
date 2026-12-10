@@ -26,6 +26,7 @@ struct DealRadarCoreTests {
     @Test("DealDomain parses AI domain labels cleanly without hardcoded merchant parsing")
     func domainLabelParsing() {
         #expect(DealDomain.fromModelOutput("银行") == .bank)
+        #expect(DealDomain.fromModelOutput("卡组织") == .cardNetwork)
         #expect(DealDomain.fromModelOutput("支付平台") == .payment)
         #expect(DealDomain.fromModelOutput("航司") == .airline)
         #expect(DealDomain.fromModelOutput("其他") == nil)

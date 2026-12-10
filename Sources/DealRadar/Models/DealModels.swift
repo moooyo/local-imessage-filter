@@ -2,6 +2,7 @@ import Foundation
 
 public enum DealDomain: String, Codable, CaseIterable, Identifiable, Sendable {
     case bank = "bank"
+    case cardNetwork = "card_network"
     case payment = "payment"
     case airline = "airline"
 
@@ -10,6 +11,7 @@ public enum DealDomain: String, Codable, CaseIterable, Identifiable, Sendable {
     public var displayName: String {
         switch self {
         case .bank: "银行"
+        case .cardNetwork: "卡组织"
         case .payment: "支付平台"
         case .airline: "航司"
         }
@@ -18,14 +20,18 @@ public enum DealDomain: String, Codable, CaseIterable, Identifiable, Sendable {
     public var symbolName: String {
         switch self {
         case .bank: "building.columns"
-        case .payment: "creditcard"
+        case .cardNetwork: "creditcard"
+        case .payment: "wallet.bifold"
         case .airline: "airplane"
         }
     }
 
     public static func fromModelOutput(_ raw: String) -> DealDomain? {
         let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if normalized.contains("银行") || normalized.contains("卡组织") || normalized == "bank" {
+        if normalized.contains("卡组织") || normalized == "card_network" || normalized == "cardnetwork" {
+            return .cardNetwork
+        }
+        if normalized.contains("银行") || normalized == "bank" {
             return .bank
         }
         if normalized.contains("支付") || normalized == "payment" {
