@@ -772,7 +772,11 @@ public final class DealStore {
                 let settingsSnapshot = settings
                 let analyzer = aiAnalyzer
                 let providerFallback = activeEngineLabel
-                let maxConcurrency = 3
+                let maxConcurrency: Int = switch settingsSnapshot.aiEngineMode {
+                case .appleOnDevice: 2
+                case .applePCC: 3
+                case .cloudAPI: 6
+                }
 
                 await withTaskGroup(of: (IncomingMessage, Result<DealAnalysisResult, Error>).self) { group in
                     var nextIndex = 0
