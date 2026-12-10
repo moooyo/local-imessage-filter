@@ -125,7 +125,7 @@ struct DealListView: View {
             ContentUnavailableView {
                 Label("暂无识别到的优惠", systemImage: "building.columns")
             } description: {
-                Text("当前专注银行、微信/支付宝/抖音/云闪付及航司的活动与奖励。可回扫历史信息，或按 ⌘⇧V 粘贴文案与海报。")
+                Text("当前专注银行、卡组织、各类支付平台及航司的活动与奖励。可回扫历史信息，或按 ⌘⇧V 粘贴文案与海报。")
             } actions: {
                 if store.permissionStatus == .authorized {
                     Button("扫描最近 7 天信息") {

@@ -83,7 +83,7 @@ struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("欢迎使用 DealRadar")
                         .font(.title2.weight(.bold))
-                    Text("专注筛查银行、微信/支付宝/抖音/云闪付及航司优惠活动，按机构自动归类。")
+                    Text("专注筛查银行、卡组织、各类支付平台及航司优惠活动，按机构自动归类。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }

@@ -359,7 +359,7 @@ private struct PreferencesSettingsTab: View {
         switch domain {
         case .bank: "各大银行信用卡与借记卡立减、返现、达标活动"
         case .cardNetwork: "美国运通、Visa、万事达、JCB、银联等卡组织专属活动"
-        case .payment: "仅关注微信支付、支付宝、抖音支付、云闪付"
+        case .payment: "微信支付、支付宝、云闪付、京东支付、美团支付、抖音支付等所有支付渠道"
         case .airline: "各大航空公司机票券、会员日与里程加赠活动"
         }
     }

@@ -1363,7 +1363,7 @@ public final class DealStore {
 
             if !result.isDeal {
                 recordLog(for: input, persistedPaths: persistedPaths, outcome: .notDeal, reason: result.reason, errorMessage: nil, providerName: result.providerName, linkedDealID: nil)
-                return .notDeal(reason: result.reason.isEmpty ? "不属于当前关注的银行、支付平台或航司优惠活动" : result.reason, candidate: candidate)
+                return .notDeal(reason: result.reason.isEmpty ? "不属于当前关注的银行、卡组织、支付平台或航司优惠活动" : result.reason, candidate: candidate)
             }
 
             switch DeduplicationService.findDuplicate(for: candidate, in: deals) {

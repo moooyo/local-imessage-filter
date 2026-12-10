@@ -7,7 +7,7 @@ This specification reflects the implemented native macOS SwiftUI interface built
 ## 1. Product Overview & Design Principles
 
 - **Form Factor**: Pure **macOS-only** desktop application (Three-Column Main Window, `MenuBarExtra(.window)` popover, and standard tabbed `Settings` window).
-- **Focused Scope**: Promotions from **Banks**, **Card Networks** (Amex / Visa / Mastercard / JCB / UnionPay), **Four Payment Platforms** (`微信支付`, `支付宝`, `抖音支付`, `云闪付`), and **Airlines**.
+- **Focused Scope**: Promotions from **Banks**, **Card Networks** (Amex / Visa / Mastercard / JCB / UnionPay), **All Payment Platforms** (WeChat Pay, Alipay, UnionPay Cloud QuickPass, Douyin Pay, JD Pay, Meituan Pay, Apple Pay, etc.), and **Airlines**.
 - **Core UX Principles**:
   1. **Calm First-Party macOS Aesthetics**: Modeled on Apple Mail, Notes, and Reminders (`.windowToolbarStyle(.unified)`, `.toolbarBackgroundVisibility(.hidden, for: .windowToolbar)`, native `.glass` / `.glassProminent` buttons) — zero custom shaders, zero neon glow, zero web-app card boxes.
   2. **Clear Split Between Campaigns & Rewards**: Instant-claim **Rewards** stay ultra-fast to copy/scan/mark used; multi-day or recurring **Campaigns** surface progress bars, tiers, screenshot progress parsing, and payout timing.
@@ -76,5 +76,5 @@ This specification reflects the implemented native macOS SwiftUI interface built
 
 - `信息来源`: Messages monitoring toggle, live FDA status + `打开系统设置` + `重新检测`, real `SMAppService.mainApp` `开机自动启动` toggle.
 - `AI 引擎`: On-device Apple AI (default offline), Apple PCC (macOS 27+), and Cloud/LAN AI API with automatic local/LAN network indicator (green badge, optional API key) vs. mandatory **Red Privacy Risk Callout** + first-time confirmation alert for public Cloud APIs, Keychain-backed `SecureField`, configurable **批量扫描并发数 (`1–32 路`)** and **快筛每批条数 (`1–24 条/批`)** steppers, and `测试连接`.
-- `关注偏好`: 3 domain toggles (`银行`, `支付平台`, `航司`), natural-language preference editor, excluded keywords.
+- `关注偏好`: 4 domain toggles (`银行`, `卡组织`, `支付平台`, `航司`), natural-language preference editor, excluded keywords.
 - `通知与数据`: New-deal & expiry lead-time notifications, SQLite file size, `导出 JSON` / `导出 Markdown`, `清空已过期`, and confirmed `重置全部数据`.
