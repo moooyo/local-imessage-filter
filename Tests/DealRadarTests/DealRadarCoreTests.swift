@@ -375,4 +375,40 @@ struct DealRadarCoreTests {
             Issue.record("Expired prior-month deal should never merge into an active newer deal")
         }
     }
+
+    @Test("DatabaseService queries all failed scan logs independently of recent log cap")
+    func failedScanLogsPersistence() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-failed-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let db = try DatabaseService(databaseURL: tempURL)
+        let failedEntry = ScanLogEntry(
+            timestamp: Date(timeIntervalSinceNow: -3600),
+            sourceKind: .messages,
+            sender: "95561",
+            sourceMessageID: "messages:fail-1",
+            contentHash: "hash-fail-1",
+            snippet: "【兴业银行】5元微信立减金",
+            rawText: "【兴业银行】5元微信立减金",
+            outcome: .failed,
+            errorMessage: "请求超时。"
+        )
+        let okEntry = ScanLogEntry(
+            timestamp: Date(),
+            sourceKind: .messages,
+            sender: "95555",
+            sourceMessageID: "messages:ok-1",
+            contentHash: "hash-ok-1",
+            snippet: "验证码 123456",
+            rawText: "验证码 123456",
+            outcome: .notDeal,
+            aiReason: "验证码"
+        )
+        try db.upsertScanLogs([failedEntry, okEntry])
+        #expect(db.countFailedScanLogs() == 1)
+        let failed = try db.loadFailedScanLogs()
+        #expect(failed.count == 1)
+        #expect(failed.first?.id == failedEntry.id)
+    }
 }

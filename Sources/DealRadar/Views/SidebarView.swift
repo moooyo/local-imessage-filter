@@ -89,6 +89,13 @@ private struct SidebarListView: View {
             }
 
             Section("管理") {
+                if store.failedScanLogsCount > 0 || store.selectedDestination == .failedLogs {
+                    Label("识别失败", systemImage: "exclamationmark.triangle")
+                        .lineLimit(1)
+                        .badge(store.failedScanLogsCount)
+                        .tag(SidebarDestination.failedLogs)
+                }
+
                 Label("扫描记录", systemImage: "doc.text.magnifyingglass")
                     .lineLimit(1)
                     .tag(SidebarDestination.scanLog)

@@ -36,7 +36,7 @@ This specification reflects the implemented native macOS SwiftUI interface built
 - **Isolated Outline List (`SidebarListView`)** (single-line `.lineLimit(1)` labels, decoupled from scan progress ticks):
   - **Smart Views (`智能视图`)**: `待领奖励` (active reward count badge), `进行中活动` (active campaign count badge), `即将过期` (48h badge), `已完成 / 已使用`, `全部优惠`.
   - **Dynamic Sections** *(shown only when non-empty)*: `银行`, `卡组织`, `支付平台`, `航司` — each institution row displays its active item count badge.
-  - **Management (`管理`)**: `扫描记录`, `已过期`.
+  - **Management (`管理`)**: `识别失败` *(appears dynamically with exact SQLite count badge whenever failed messages exist, providing one-click `全部重试`, per-item re-analysis, manual recovery, and `标为已核对`)*, `扫描记录`, `已过期`.
 - **Isolated Footer (`SidebarFooterView`)** *(sits below `List` outside `NSOutlineView`)*:
   - Compact single-layer Liquid Glass `ScanProgressCard` (spinner + single-line `正在扫描` + borderless Pause/Cancel buttons, linear `ProgressView`, monospaced `completed / total` and `发现 X 条`).
   - Status dot + `监控中 · 本机 Apple AI` + `SettingsLink` gear icon.

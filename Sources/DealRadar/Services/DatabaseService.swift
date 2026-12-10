@@ -218,6 +218,43 @@ public final class DatabaseService: @unchecked Sendable {
         }
     }
 
+    public func loadFailedScanLogs(limit: Int = 500) throws -> [ScanLogEntry] {
+        try queue.sync {
+            let sql = "SELECT payload FROM scan_logs WHERE outcome = 'failed' ORDER BY timestamp DESC LIMIT ?1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw lastError()
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, Int32(limit))
+
+            var entries: [ScanLogEntry] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let bytes = sqlite3_column_blob(stmt, 0) {
+                    let count = Int(sqlite3_column_bytes(stmt, 0))
+                    let data = Data(bytes: bytes, count: count)
+                    if let decoded = try? decoder.decode(ScanLogEntry.self, from: data) {
+                        entries.append(decoded)
+                    }
+                }
+            }
+            return entries
+        }
+    }
+
+    public func countFailedScanLogs() -> Int {
+        queue.sync {
+            let sql = "SELECT COUNT(*) FROM scan_logs WHERE outcome = 'failed';"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                return 0
+            }
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+            return Int(sqlite3_column_int64(stmt, 0))
+        }
+    }
+
     /// Returns all previously scanned non-failed message IDs and content hashes across the entire SQLite log table,
     /// ensuring large multi-month/1-year rescans can resume accurately without re-scanning past the 500-item UI cache.
     public func loadProcessedNonFailedKeys() -> (messageIDs: Set<String>, contentHashes: Set<String>) {

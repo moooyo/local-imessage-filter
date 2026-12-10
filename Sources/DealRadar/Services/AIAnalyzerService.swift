@@ -300,8 +300,8 @@ public final class AIAnalyzerService: Sendable {
     public init() {
         let config = URLSessionConfiguration.default
         config.httpMaximumConnectionsPerHost = 32
-        config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForRequest = 90
+        config.timeoutIntervalForResource = 180
         self.cloudURLSession = URLSession(configuration: config)
     }
 
@@ -586,15 +586,17 @@ public final class AIAnalyzerService: Sendable {
         严格只返回合法 JSON：{"isDeal": true} 或 {"isDeal": false}
         """
         do {
-            let raw = try await invokeCloudProvider(
-                settings: settings,
-                apiKey: apiKey,
-                systemPrompt: systemPrompt,
-                userText: text,
-                imageURLs: [],
-                maxTokens: 32
-            )
-            let payload = try decodeJSONWithQuoteRepair(CloudSingleTriagePayload.self, from: raw)
+            let payload: CloudSingleTriagePayload = try await withRetry(maxAttempts: 3) {
+                let raw = try await self.invokeCloudProvider(
+                    settings: settings,
+                    apiKey: apiKey,
+                    systemPrompt: systemPrompt,
+                    userText: text,
+                    imageURLs: [],
+                    maxTokens: 32
+                )
+                return try self.decodeJSONWithQuoteRepair(CloudSingleTriagePayload.self, from: raw)
+            }
             return .success(payload.isDeal)
         } catch {
             return .failure(error)
@@ -839,16 +841,17 @@ public final class AIAnalyzerService: Sendable {
         }
         """
 
-        let rawJSONString = try await invokeCloudProvider(
-            settings: settings,
-            apiKey: apiKey,
-            systemPrompt: jsonInstruction,
-            userText: promptBody,
-            imageURLs: input.imageURLs,
-            maxTokens: 1024
-        )
-
-        let payload = try decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: rawJSONString)
+        let payload: CloudExtractionPayload = try await withRetry(maxAttempts: 3) {
+            let rawJSONString = try await self.invokeCloudProvider(
+                settings: settings,
+                apiKey: apiKey,
+                systemPrompt: jsonInstruction,
+                userText: promptBody,
+                imageURLs: input.imageURLs,
+                maxTokens: 1024
+            )
+            return try self.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: rawJSONString)
+        }
         let nonActionableTypes: Set<String> = [
             "card_or_limit_ad", "card_apply_ad", "enrollment_receipt",
             "auto_credited_notice", "insurance_or_wealth", "other_noise"
@@ -987,7 +990,7 @@ public final class AIAnalyzerService: Sendable {
 
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
-            request.timeoutInterval = 60
+            request.timeoutInterval = 90
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             if !apiKey.isEmpty {
                 request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -1140,8 +1143,8 @@ public final class AIAnalyzerService: Sendable {
 
         var text = """
         你是个人权益与优惠雷达的第一阶段【宽松初筛器】，请基于用户本质价值做第一性原理判断，不要局限于固定词汇表：
-        只要短信通知用户【\(enabled)】或其官方合作权益服务商（例如龙腾出行/空港易行等代发的银行贵宾厅或礼遇）提供了一项用户可主动领取、兑换、报名、抽奖、消费达标获取或直接享受的真实福利、礼遇、回馈或省钱机会（无论形式是立减、返现、券码、免息分期/净赚返现分期、多倍积分、里程、贵宾厅、体检/洁牙/接送机/观演等高端礼遇、实物/红包兑换，或任何未列举过的新玩法），都必须判定 true。
-        仅明确排除（判定 false）：验证码、登录/动账/转账/余额/还款/账单提醒、临时或固定提额通知/邀请、办新卡或升级卡推销、仅利息/手续费打折（如3折/5折，意味着用户仍需付利息）的现金分期/账单分期/贷款推销、保险/理财推销、纯“已报名成功”回执、无需任何操作的自动入账通知，以及与上述机构无关的普通商品促销/快递/打车/政务/运营商广告。
+        只要短信通知用户【\(enabled)】或其官方合作权益服务商（例如龙腾出行/空港易行等代发的银行贵宾厅或礼遇）提供了一项用户可主动领取、兑换、报名、抽奖、消费达标获取或直接享受的真实福利、礼遇、回馈、省钱机会，或航司里程/银行积分即将到期兑换提醒（无论形式是立减、返现、券码、免息分期/净赚返现分期、多倍积分、里程到期提醒、贵宾厅、体检/洁牙/接送机/观演等高端礼遇、实物/红包兑换，或任何未列举过的新玩法），都必须判定 true。
+        仅明确排除（判定 false）：验证码、登录/动账/转账/余额/还款/约定还款/账单提醒、临时或固定提额通知/邀请、一切办新卡或升级卡推销（哪怕附赠办卡礼）、仅利息/手续费打折（如分期3折/5折、透支转账手续费5折）或借钱/贷款/乐分易/首期免息借贷推销、保险/理财推销、纯“已报名成功”回执、无需任何操作的自动入账通知，以及与上述四类无关的酒店/票务/铁路/商品/快递/打车/政务/运营商广告（如希尔顿、淘票票、12306、中国电信）。
         原则：初筛宁宽勿严，拿不准或疑似目标机构相关权益一律判 true 交给下一阶段细审。
         """
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1173,10 +1176,10 @@ public final class AIAnalyzerService: Sendable {
         var lines: [String] = [
             "你是一个运行在 Mac 上的个人权益与优惠筛选助手。请完整阅读整条消息（及图片），基于第一性原理自主思考判断：这是谁提供的权益、用户能否通过行动获得真实价值、以及它属于活动还是奖励。",
             "基准时间：\(formatter.string(from: anchorDate))。仅当原文明确出现日期、月份（如“8月查看账单”“12月消费满100”“本月”“月底”均取该月最后一天 23:59）、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对时间（如“今晚”“明天”“本周末”）时，才换算填写 startTime / expireTime；若原文未提及任何时间，必须全部返回空字符串，严禁填入基准时间。",
-            "【第一性原理价值判断（勿局限于枚举词表）】关注机构范围：\(enabledLabels)，以及由上述机构出资、经第三方权益服务商代发给持卡人/会员的专属权益（例如龙腾出行代发的银行信用卡机场贵宾厅券码）。只要消息满足两条本质标准：① 属于上述机构或其合作方给予用户的真实好处（不论形式是现金/立减/返现/券码/多倍积分/里程/机场贵宾厅/体检洁牙/接送机/观演门票/实物或红包兑换/任何从未定义过的新型礼遇）；② 用户需要主动报名、刷卡达标、点击领取、凭码兑换或预约使用才能获得或避免过期浪费——一律判定 messageType = actionable_deal 且 isDeal = true。",
-            "【分期与贷款净收益原则】遇到分期或贷款类短信时，务必核算用户是否真能白赚/免成本：① 如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“分期利息减免券”“查分期资格”等，意味着用户依然要付利息/手续费，且没有覆盖成本的返现），一律属于垃圾推销，判 card_or_limit_ad 且 isDeal = false；② 如果是真正免息（0息/0手续费，如商城24期免息分期），或者免息叠加满减/红包，或者返现/满减净收益明显让用户稳赚的，才判 actionable_deal 且 isDeal = true。",
-            "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款提醒、临时或固定额度提升通知/邀请、推销办新卡或升级白金卡（免年费/以审批为准）、仅利息/手续费打折仍需付费的分期或贷款推销、保险推销（如苏惠保/车险）、纯理财/基金广告、纯“已成功报名”回执、已经自动入账且无需用户再领取/兑换/防过期的返现通知，以及与上述机构无关的普通商品促销/运营商/快递广告（注意：京东支付、美团支付等支付渠道自身的买单立减/红包属于支付平台优惠，应保留；但普通电商商品广告如无支付渠道优惠则排除）。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
-            "【区分活动与奖励】判断标准只有一个——领奖/享权益前是否需要先完成消费/资产/任务条件：凡是要求“累计消费满X元/满X笔/消费达标/资产达标/指定日消费后返现、加赠积分或抽奖”（如本月消费满20000元得30元刷卡金、生日当天消费10倍积分、境外消费返3%）一律填 campaign，且 targetValue 填门槛数值（如 20000），满X元单位必须是 cny；凡是“已达标发来券码/贵宾厅权益（如农行无限次贵宾厅、龙腾贵宾厅券码、兴业微信立减金券码）”或“直接点击领取/立减/抽奖”无需先刷卡累计的填 reward。",
+            "【第一性原理价值判断（勿局限于枚举词表）】关注机构范围：\(enabledLabels)，以及由上述机构出资、经第三方权益服务商代发给持卡人/会员的专属权益（例如龙腾出行代发的银行信用卡机场贵宾厅券码）。只要消息满足两条本质标准：① 属于上述机构或其合作方给予用户的真实好处或防过期权益提醒（含现金/立减/返现/券码/多倍积分/航司里程即将到期兑换提醒/机场贵宾厅/体检洁牙/接送机/观演门票/实物或红包兑换/任何新型礼遇）；② 用户需要主动报名、刷卡达标、点击领取、凭码兑换、预约使用或及时兑换以防过期浪费——一律判定 messageType = actionable_deal 且 isDeal = true。",
+            "【分期、透支与贷款净收益原则】遇到分期、透支转账或贷款类短信时，务必核算用户是否真能白赚/免成本：① 如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“透支转账手续费5折”“分期利息减免券”“查分期资格”“乐分易预授信”等），或者“借钱首期免息”这类诱导借贷广告，一律属于垃圾推销，判 card_or_limit_ad 且 isDeal = false；② 如果是真正商城 0 息免息分期（0息/0手续费），或者免息叠加满减/红包，或者返现/满减净收益明显让用户稳赚的，才判 actionable_deal 且 isDeal = true。",
+            "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款/开通约定还款提醒、临时或固定额度提升通知/邀请、一切推销办新卡或升级白金卡（哪怕附赠“办卡领50元立减金/免年费”也一律排除）、仅利息/手续费打折仍需付费的分期/透支转账/借贷推销、保险推销（如苏惠保/车险）、纯理财/基金广告、纯“已成功报名”回执、已经自动入账且无需用户再领取/兑换/防过期的返现通知，以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信等，除非由银行/卡组织/支付平台/航司直接发起）。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
+            "【区分活动与奖励】判断标准只有一个——领奖/享权益前是否还需要去完成消费或任务：凡是要求“先去累计消费满X元/满X笔/消费达标/指定日消费后返现、加赠积分或抽奖”的一律填 campaign，且 targetValue 填门槛数值（如 20000），满X元单位必须是 cny；凡是“已经达标/已满足活动条件，现在直接点击领券/抢兑/查看权益”（如“您已满足运通超然5万/12万档条件，点击领券”“一拍一Pay已达标点击查看”“农行无限次贵宾厅已达标”“兴业券码”“里程即将到期兑换提醒”）或“直接点击领取/立减/抽奖”无需再去刷卡累计的，一律填 reward。",
             "【活动周期与进度单位】仅当原文明确写明长期多期循环（如“每月”“月月刷”“月月达标”“每周四”“每日”）时才填 monthly/weekly/daily；若原文只针对单个具体月份或当月（如“8月查看账单”“12月消费满100元”“本月已达标次月可抽”），一律填 one_time 并把 expireTime 设为该月月底。若原文未写具体消费金额或笔数门槛，progressUnit 必须填 checklist 且 targetValue 填 0；查看账单/打卡/笔数类目标填 count 或 checklist，严禁把 1 次操作填成 cny。",
             "【归属思考】根据全文语义判断权益真正的出资/发起机构并填为标准机构名（issuerName），地方分行统一归并至总行（如“深圳农行”填“中国农业银行”）。大类严格四选一：① 商业银行发起的活动归“银行”（包括该银行针对旗下运通/Visa卡发起的活动，如农行运通卡活动仍归“中国农业银行/银行”）；② 美国运通/Visa/万事达/JCB/中国银联等卡组织自身官方发起的活动单列归“卡组织”（如【美国运通】一拍一PAY挑战赛归“美国运通/卡组织”）；③ 所有支付渠道（微信支付/支付宝/抖音支付/云闪付/京东支付/美团支付/Apple Pay/数字人民币等）归“支付平台”；④ 航空公司归“航司”。若由第三方权益商代发银行权益（如【龙腾出行】发给“农业银行Visa持卡人”的贵宾厅券码），归属为真正的出资银行（中国农业银行/银行）。",
             "【入口区分】URL 链接只放进 links，不要重复放进 codesAndPassphrases；links 和 codesAndPassphrases 必须逐字来自原文或 OCR，严禁编造。"
@@ -1253,6 +1256,17 @@ public final class AIAnalyzerService: Sendable {
         if isStandaloneCardNetwork {
             resolvedDomain = .cardNetwork
         }
+
+        // Normalize common issuer shorthand variants (e.g. "银联" -> "中国银联", "深圳农行" -> "中国农业银行").
+        let normalizedIssuer: String = {
+            if resolvedIssuer == "银联" { return "中国银联" }
+            if resolvedIssuer == "运通" { return "美国运通" }
+            if resolvedIssuer.hasSuffix("农行") { return "中国农业银行" }
+            if resolvedIssuer.hasSuffix("中行") && !resolvedIssuer.contains("香港") { return "中国银行" }
+            if resolvedIssuer.hasSuffix("工行") { return "中国工商银行" }
+            if resolvedIssuer.hasSuffix("建行") { return "中国建设银行" }
+            return resolvedIssuer
+        }()
 
         var effectiveIsDeal = isDeal
         var effectiveReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1418,7 +1432,7 @@ public final class AIAnalyzerService: Sendable {
             completedCampaignHint: completedCampaignHint.trimmingCharacters(in: .whitespacesAndNewlines),
             confidence: clampedConfidence,
             reason: effectiveReason,
-            issuerName: resolvedIssuer,
+            issuerName: normalizedIssuer,
             domain: resolvedDomain,
             title: title.trimmingCharacters(in: .whitespacesAndNewlines),
             benefitSummary: benefitSummary.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1705,6 +1719,40 @@ public final class AIAnalyzerService: Sendable {
             }
         }
         return output
+    }
+
+    /// Retries transient API timeouts, 429/5xx HTTP failures, and malformed JSON responses with exponential backoff.
+    private func withRetry<T>(
+        maxAttempts: Int = 3,
+        baseDelayNanoseconds: UInt64 = 800_000_000,
+        operation: () async throws -> T
+    ) async throws -> T {
+        var lastError: Error?
+        let attempts = max(1, maxAttempts)
+        for attempt in 1...attempts {
+            if Task.isCancelled { throw CancellationError() }
+            do {
+                return try await operation()
+            } catch {
+                lastError = error
+                if attempt == attempts || !shouldRetry(error) {
+                    throw error
+                }
+                let delay = baseDelayNanoseconds * UInt64(1 << (attempt - 1))
+                try? await Task.sleep(nanoseconds: delay)
+            }
+        }
+        throw lastError ?? NSError(domain: "DealRadar.AI", code: 500, userInfo: [NSLocalizedDescriptionKey: "未知重试错误"])
+    }
+
+    private func shouldRetry(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        let nsError = error as NSError
+        // Do not retry auth/config errors (400/401/403/404).
+        if nsError.domain == "DealRadar.AI", [400, 401, 403, 404, 501, 503].contains(nsError.code) {
+            return nsError.code == 503
+        }
+        return true
     }
 
     private func validateHTTP(response: URLResponse, data: Data) throws {

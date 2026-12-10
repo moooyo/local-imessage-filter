@@ -2,9 +2,13 @@ import SwiftUI
 
 struct ScanLogListView: View {
     @Bindable var store: DealStore
+    var failedOnly: Bool = false
     @State private var outcomeFilter: ScanOutcome?
 
     private var filteredLogs: [ScanLogEntry] {
+        if failedOnly {
+            return store.failedScanLogs
+        }
         guard let outcomeFilter else { return store.scanLogs }
         return store.scanLogs.filter { $0.outcome == outcomeFilter }
     }
@@ -15,12 +19,21 @@ struct ScanLogListView: View {
 
             Group {
                 if filteredLogs.isEmpty {
-                    ContentUnavailableView(
-                        "暂无扫描记录",
-                        systemImage: "doc.text.magnifyingglass",
-                        description: Text("AI 判定为非优惠或识别失败的消息会记录在这里，方便核对和一键捞回。")
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if failedOnly {
+                        ContentUnavailableView(
+                            "没有识别失败的消息",
+                            systemImage: "checkmark.shield",
+                            description: Text("所有自动重试后仍失败的消息都会集中在这里，确保不会静默漏掉任何优惠。")
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ContentUnavailableView(
+                            "暂无扫描记录",
+                            systemImage: "doc.text.magnifyingglass",
+                            description: Text("AI 判定为非优惠或识别失败的消息会记录在这里，方便核对和一键捞回。")
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 } else {
                     List(selection: $store.selectedLogID) {
                         ForEach(filteredLogs) { entry in
@@ -58,20 +71,46 @@ struct ScanLogListView: View {
                 }
             }
         }
-        .navigationTitle("扫描记录")
+        .navigationTitle(failedOnly ? "识别失败" : "扫描记录")
         .onAppear {
             store.reloadScanLogsFromDisk()
+            if failedOnly {
+                store.syncSelectionWithFilteredList()
+            }
         }
         .toolbar {
-            ToolbarItem(placement: .automatic) {
-                Picker("筛选", selection: $outcomeFilter) {
-                    Text("全部").tag(ScanOutcome?.none)
-                    ForEach(ScanOutcome.allCases) { outcome in
-                        Text(outcome.displayName).tag(ScanOutcome?.some(outcome))
+            if failedOnly {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        store.retryAllFailedLogs()
+                    } label: {
+                        Label("全部重试", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.glassProminent)
+                    .disabled(store.failedScanLogs.isEmpty || store.scanProgress != nil)
+                    .help("用当前 AI 引擎重新扫描所有失败记录")
+                }
+            } else {
+                ToolbarItem(placement: .automatic) {
+                    Picker("筛选", selection: $outcomeFilter) {
+                        Text("全部").tag(ScanOutcome?.none)
+                        ForEach(ScanOutcome.allCases) { outcome in
+                            Text(outcome.displayName).tag(ScanOutcome?.some(outcome))
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 280)
+                }
+                if store.failedScanLogsCount > 0 {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            store.retryAllFailedLogs()
+                        } label: {
+                            Label("重试失败项 (\(store.failedScanLogsCount))", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(store.scanProgress != nil)
                     }
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 280)
             }
         }
     }
@@ -179,6 +218,14 @@ struct ScanLogDetailView: View {
                 }
                 .buttonStyle(.glass)
                 .disabled(isReanalyzing)
+
+                if entry.outcome == .failed {
+                    Button("标为已核对") {
+                        store.dismissFailedLog(entry)
+                    }
+                    .buttonStyle(.glass)
+                    .help("人工核对确认为非目标优惠后移出失败列表")
+                }
 
                 if entry.outcome != .archived {
                     Button("捞回为优惠") {

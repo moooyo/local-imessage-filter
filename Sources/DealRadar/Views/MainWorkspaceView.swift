@@ -71,8 +71,10 @@ private struct ContentColumnView: View {
 
     var body: some View {
         Group {
-            if store.selectedDestination == .scanLog {
-                ScanLogListView(store: store)
+            if store.selectedDestination == .failedLogs {
+                ScanLogListView(store: store, failedOnly: true)
+            } else if store.selectedDestination == .scanLog {
+                ScanLogListView(store: store, failedOnly: false)
             } else {
                 DealListView(store: store)
             }
@@ -86,15 +88,16 @@ private struct DetailColumnView: View {
     @Bindable var store: DealStore
 
     var body: some View {
-        if store.selectedDestination == .scanLog {
+        if store.selectedDestination == .scanLog || store.selectedDestination == .failedLogs {
+            let sourceLogs = store.selectedDestination == .failedLogs ? store.failedScanLogs : store.scanLogs
             if let logID = store.selectedLogID,
-               let entry = store.scanLogs.first(where: { $0.id == logID }) {
+               let entry = sourceLogs.first(where: { $0.id == logID }) ?? store.scanLogs.first(where: { $0.id == logID }) {
                 ScanLogDetailView(store: store, entry: entry)
             } else {
                 ContentUnavailableView(
-                    "选择一条扫描记录",
-                    systemImage: "doc.text.magnifyingglass",
-                    description: Text("查看 AI 忽略或失败的详细原因，支持换模型重扫或一键捞回。")
+                    store.selectedDestination == .failedLogs ? "选择一条识别失败记录" : "选择一条扫描记录",
+                    systemImage: store.selectedDestination == .failedLogs ? "exclamationmark.triangle" : "doc.text.magnifyingglass",
+                    description: Text("查看失败或忽略的详细原因，支持一键重试、换模型重扫或手动捞回。")
                 )
             }
         } else if let deal = store.selectedDeal {

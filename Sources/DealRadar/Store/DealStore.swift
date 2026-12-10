@@ -15,6 +15,8 @@ public enum QuickImportOutcome: Sendable {
 public final class DealStore {
     public var deals: [DealItem] = []
     public var scanLogs: [ScanLogEntry] = []
+    public var failedScanLogs: [ScanLogEntry] = []
+    public var failedScanLogsCount: Int = 0
     public var settings: AppSettings = AppSettings()
 
     public var selectedDestination: SidebarDestination = .pendingRewards {
@@ -83,7 +85,7 @@ public final class DealStore {
     public func loadInitialState() {
         settings = database.loadSettings()
         deals = (try? database.loadAllDeals()) ?? []
-        scanLogs = (try? database.loadAllScanLogs()) ?? []
+        reloadScanLogsFromDisk()
         refreshExpiredStatuses()
         refreshSystemStatus()
 
@@ -103,6 +105,8 @@ public final class DealStore {
 
     public func reloadScanLogsFromDisk() {
         scanLogs = (try? database.loadAllScanLogs()) ?? scanLogs
+        failedScanLogs = (try? database.loadFailedScanLogs()) ?? failedScanLogs
+        failedScanLogsCount = database.countFailedScanLogs()
     }
 
     public func refreshSystemStatus() {
@@ -139,6 +143,11 @@ public final class DealStore {
     }
 
     public func syncSelectionWithFilteredList() {
+        if selectedDestination == .failedLogs {
+            if let selectedLogID, failedScanLogs.contains(where: { $0.id == selectedLogID }) { return }
+            selectedLogID = failedScanLogs.first?.id
+            return
+        }
         guard selectedDestination != .scanLog else { return }
         let current = filteredDeals
         if let selectedDealID, current.contains(where: { $0.id == selectedDealID }) {
@@ -218,7 +227,7 @@ public final class DealStore {
         switch selectedDestination {
         case .allDeals, .issuer, .expiringSoon, .expired, .completed:
             return true
-        case .pendingRewards, .activeCampaigns, .scanLog:
+        case .pendingRewards, .activeCampaigns, .scanLog, .failedLogs:
             return false
         }
     }
@@ -240,7 +249,7 @@ public final class DealStore {
                 return deal.domain == domain && deal.issuerName == name && deal.status != .expired
             case .expired:
                 return deal.status == .expired
-            case .scanLog:
+            case .scanLog, .failedLogs:
                 return false
             }
         }
@@ -600,6 +609,8 @@ public final class DealStore {
         try? database.resetAllData()
         deals = []
         scanLogs = []
+        failedScanLogs = []
+        failedScanLogsCount = 0
         selectedDealID = nil
         selectedLogID = nil
         selectedDestination = .pendingRewards
@@ -1093,7 +1104,7 @@ public final class DealStore {
                     }
                 }
 
-                scanLogs = (try? database.loadAllScanLogs()) ?? scanLogs
+                reloadScanLogsFromDisk()
 
                 if let maxRow = messages.map(\.rowID).max() {
                     let currentCursor = database.loadLastMessageRowID() ?? 0
@@ -1121,6 +1132,140 @@ public final class DealStore {
                 globalErrorBanner = "读取信息失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    public func retryAllFailedLogs() {
+        reloadScanLogsFromDisk()
+        let targets = failedScanLogs
+        guard !targets.isEmpty else {
+            showToast("当前没有待重试的失败记录")
+            return
+        }
+        batchScanTask?.cancel()
+
+        batchScanTask = Task { [weak self] in
+            guard let self else { return }
+            scanProgress = ScanProgress(total: targets.count, completed: 0, newlyFound: 0, isPaused: false, statusLabel: "正在重试失败项")
+            let settingsSnapshot = settings
+            let analyzer = aiAnalyzer
+            let maxConcurrency: Int = switch settingsSnapshot.aiEngineMode {
+            case .appleOnDevice: 2
+            case .applePCC: 3
+            case .cloudAPI: min(12, settingsSnapshot.clampedCloudConcurrency)
+            }
+
+            var resolvedCount = 0
+            var newlyFoundCount = 0
+            var stillFailedCount = 0
+            var completedCount = 0
+
+            await withTaskGroup(of: (ScanLogEntry, Result<DealAnalysisResult, Error>).self) { group in
+                var nextIdx = 0
+                func enqueueNext(into group: inout TaskGroup<(ScanLogEntry, Result<DealAnalysisResult, Error>)>) {
+                    guard nextIdx < targets.count else { return }
+                    let entry = targets[nextIdx]
+                    nextIdx += 1
+                    let input = DealAnalysisInput(
+                        sender: entry.sender,
+                        text: entry.rawText,
+                        imageURLs: entry.imageFilePaths.map { URL(fileURLWithPath: $0) },
+                        receivedAt: entry.timestamp,
+                        sourceKind: entry.sourceKind,
+                        sourceMessageID: entry.sourceMessageID
+                    )
+                    group.addTask {
+                        do {
+                            let res = try await analyzer.analyze(input: input, settings: settingsSnapshot, skipStage1Triage: true)
+                            return (entry, .success(res))
+                        } catch {
+                            return (entry, .failure(error))
+                        }
+                    }
+                }
+
+                for _ in 0..<min(maxConcurrency, targets.count) {
+                    enqueueNext(into: &group)
+                }
+
+                while let (entry, outcome) = await group.next() {
+                    completedCount += 1
+                    var updated = entry
+                    switch outcome {
+                    case .success(let result):
+                        resolvedCount += 1
+                        updated.aiReason = result.reason
+                        updated.errorMessage = nil
+                        updated.providerName = result.providerName
+                        if result.isDeal {
+                            let input = DealAnalysisInput(
+                                sender: entry.sender,
+                                text: entry.rawText,
+                                imageURLs: entry.imageFilePaths.map { URL(fileURLWithPath: $0) },
+                                receivedAt: entry.timestamp,
+                                sourceKind: entry.sourceKind,
+                                sourceMessageID: entry.sourceMessageID
+                            )
+                            let candidate = buildDealItem(from: result, input: input, persistedImagePaths: entry.imageFilePaths)
+                            switch DeduplicationService.findDuplicate(for: candidate, in: deals) {
+                            case .unique:
+                                deals.insert(candidate, at: 0)
+                                try? database.upsertDeal(candidate)
+                                newlyFoundCount += 1
+                                updated.linkedDealID = candidate.id
+                            case .exactMessage(let existing):
+                                updated.linkedDealID = existing.id
+                            case .similarDeal(let existing):
+                                if let idx = deals.firstIndex(where: { $0.id == existing.id }) {
+                                    var merged = DeduplicationService.merge(incoming: candidate, into: deals[idx])
+                                    if merged.status == .unused && !merged.isDone && merged.isExpiredOrStale() {
+                                        merged.status = .expired
+                                    }
+                                    deals[idx] = merged
+                                    try? database.upsertDeal(merged)
+                                }
+                                updated.linkedDealID = existing.id
+                            }
+                            updated.outcome = .archived
+                        } else {
+                            updated.outcome = .notDeal
+                        }
+                        try? database.upsertScanLog(updated)
+                    case .failure(let err):
+                        stillFailedCount += 1
+                        updated.errorMessage = err.localizedDescription
+                        try? database.upsertScanLog(updated)
+                    }
+
+                    scanProgress?.completed = completedCount
+                    scanProgress?.newlyFound = newlyFoundCount
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        break
+                    }
+                    enqueueNext(into: &group)
+                }
+            }
+
+            reloadScanLogsFromDisk()
+            if selectedDestination == .failedLogs {
+                syncSelectionWithFilteredList()
+            }
+            scanProgress = nil
+            showToast("重试完成：成功 \(resolvedCount) 条（新收录 \(newlyFoundCount) 条），仍失败 \(stillFailedCount) 条")
+        }
+    }
+
+    public func dismissFailedLog(_ entry: ScanLogEntry) {
+        var updated = entry
+        updated.outcome = .notDeal
+        updated.errorMessage = nil
+        updated.aiReason = "用户已人工核对，标记为非目标优惠"
+        try? database.upsertScanLog(updated)
+        reloadScanLogsFromDisk()
+        if selectedLogID == entry.id {
+            selectedLogID = failedScanLogs.first?.id
+        }
+        showToast("已移出失败列表")
     }
 
     public func togglePauseScan() {
@@ -1257,6 +1402,7 @@ public final class DealStore {
                 scanLogs[idx] = updatedEntry
             }
             try? database.upsertScanLog(updatedEntry)
+            reloadScanLogsFromDisk()
         } catch {
             globalErrorBanner = "重新分析失败：\(error.localizedDescription)"
         }
@@ -1289,7 +1435,14 @@ public final class DealStore {
             scanLogs[idx].outcome = .archived
             scanLogs[idx].linkedDealID = deal.id
             try? database.upsertScanLog(scanLogs[idx])
+        } else {
+            var updated = entry
+            updated.outcome = .archived
+            updated.errorMessage = nil
+            updated.linkedDealID = deal.id
+            try? database.upsertScanLog(updated)
         }
+        reloadScanLogsFromDisk()
 
         selectedDestination = .pendingRewards
         selectedDealID = deal.id
@@ -1651,10 +1804,16 @@ public final class DealStore {
             linkedDealID: linkedDealID
         )
         try? database.upsertScanLog(entry)
+        if outcome == .failed {
+            failedScanLogsCount += 1
+        }
         if updateMemoryList {
             scanLogs.insert(entry, at: 0)
             if scanLogs.count > 500 {
                 scanLogs = Array(scanLogs.prefix(500))
+            }
+            if outcome == .failed {
+                failedScanLogs.insert(entry, at: 0)
             }
         }
     }

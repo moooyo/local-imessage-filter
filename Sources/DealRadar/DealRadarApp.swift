@@ -15,7 +15,9 @@ struct DealRadarApp: App {
             MainWorkspaceView(store: store)
                 .frame(minWidth: 980, minHeight: 640)
                 .task {
-                    if CommandLine.arguments.contains("--scan-all"), store.scanProgress == nil {
+                    if CommandLine.arguments.contains("--retry-failed"), store.scanProgress == nil {
+                        store.retryAllFailedLogs()
+                    } else if CommandLine.arguments.contains("--scan-all"), store.scanProgress == nil {
                         store.startManualRescan(from: .distantPast, to: Date(), mode: .unscannedAndFailed)
                     } else if CommandLine.arguments.contains("--scan-1y"), store.scanProgress == nil {
                         let now = Date()

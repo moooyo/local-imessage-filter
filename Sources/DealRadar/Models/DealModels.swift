@@ -678,6 +678,7 @@ public enum SidebarDestination: Hashable, Sendable {
     case completed
     case allDeals
     case issuer(domain: DealDomain, name: String)
+    case failedLogs
     case scanLog
     case expired
 
@@ -689,6 +690,7 @@ public enum SidebarDestination: Hashable, Sendable {
         case .completed: "已完成 / 已使用"
         case .allDeals: "全部优惠"
         case .issuer(_, let name): name
+        case .failedLogs: "识别失败"
         case .scanLog: "扫描记录"
         case .expired: "已过期"
         }
