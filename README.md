@@ -19,7 +19,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 # so macOS Full Disk Access (TCC) persists across rebuilds.
 ./scripts/build-app.sh debug   # or: ./scripts/build-app.sh release
 
-# Launch the app (optional --scan-1y triggers an immediate 1-year resumable backfill)
+# Launch the app (optional --scan-1y or --scan-all triggers an immediate resumable backfill)
 open dist/DealRadar.app
 ```
 
@@ -32,7 +32,7 @@ open dist/DealRadar.app
   - `VisionOCRService` — Local `VNRecognizeTextRequest` OCR, `VNDetectBarcodesRequest` QR decoding for posters/screenshots, and native `CIQRCodeGenerator` QR rendering for links.
   - `DeduplicationService` — Anti-hallucination substring verification, short-URL tagging, distinct-voucher-safe deduplication, and automatic active-campaign completion matching (`findMatchingActiveCampaign`).
   - `DatabaseService`, `KeychainService`, & `NotificationService` — Local SQLite WAL archive (`PRAGMA synchronous = NORMAL` + transactional batch log writes + full-table resumable scan indexing), JSON/Markdown export, macOS Keychain API key storage, and automatic reminder cancellation on completion/redemption.
-- `Sources/DealRadar/Store/` — `@Observable` `DealStore` coordinating auto-monitoring, decoupled unified Stage-1/Stage-2 concurrent batch rescan (2-way dense batch on-device; configurable 1–32 concurrency × 1–24 items/batch for Cloud/LAN APIs; up to 1 year / 50,000 messages), progress tracking & auto-completion, undoable delete, `SMAppService` Launch at Login, and quick paste/drop import.
+- `Sources/DealRadar/Store/` — `@Observable` `DealStore` coordinating auto-monitoring, decoupled unified Stage-1/Stage-2 concurrent batch rescan (2-way dense batch on-device; configurable 1–32 concurrency × 1–24 items/batch for Cloud/LAN APIs; up to 500,000 all-time messages), progress tracking & auto-completion, undoable delete, `SMAppService` Launch at Login, and quick paste/drop import.
 - `Sources/DealRadar/Views/` — Standard Apple macOS 26/27 SwiftUI Liquid Glass views (`NavigationSplitView` at root with isolated column/overlay/menu-bar observers, `MenuBarExtra`, `Settings`, `QuickImportSheet`, `RescanSheet`, `ScanLogView`, `OnboardingView`).
 
 ## Documents

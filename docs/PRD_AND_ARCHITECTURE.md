@@ -40,7 +40,7 @@ A native macOS desktop utility (**DealRadar**) that monitors user-authorized mac
 - Strictly read-only SQLite WAL access (`SQLITE_OPEN_READONLY` + `busy_timeout`) to `~/Library/Messages/chat.db`.
 - Queries all incoming rows (`is_from_me = 0` and `COALESCE(associated_message_type, 0) = 0`) with **no** `is_spam` or `is_filtered` exclusions, covering unknown senders and junk/filtered folders once synced via Apple **Messages in iCloud** + iPhone **Text Message Forwarding**.
 - Parses both `text` and legacy typedstream / `NSAttributedString` `attributedBody` blobs plus linked image attachments.
-- Monitors `~/Library/Messages` via `DispatchSourceFileSystemObject` + low-frequency WAL polling; date-range rescans support up to **50,000 messages** per run (`24h`, `7d`, `30d`, `90d`, `1 Year`, `Custom`, and `--scan-1y`).
+- Monitors `~/Library/Messages` via `DispatchSourceFileSystemObject` + low-frequency WAL polling; date-range rescans support up to **500,000 messages** per run (`24h`, `7d`, `30d`, `90d`, `1 Year`, `All Time`, `Custom`, plus `--scan-1y` and `--scan-all` launch flags).
 
 ### AI Processing Pipeline (`AIAnalyzerService` + `VisionOCRService`)
 
@@ -75,11 +75,11 @@ flowchart LR
   - Single-month or `"本月"` promotions without explicit recurring cues (`每月`/`月月`/`每周`/`每日`) are normalized to `one_time` so past-month offers expire cleanly instead of lingering forever.
   - Campaign progress units normalize missing thresholds (`targetValue == 0`, no tiers) to `checklist` (avoiding `¥0 / ¥0`), small action counts (`1–5` with bill-view/check-in cues) to `count`, and large spend thresholds (`≥ 200`) to `cny`.
   - URLs and URL path suffixes are filtered out of coupon codes; short URLs are flagged clearly.
-  - Undated one-time deals older than **30 days** auto-archive to `Expired` unless manually restored (`userEdited = true`); recurring campaigns stay active across cycles.
+  - Undated one-time deals older than **30 days** auto-archive to `Expired` unless manually restored (`userEdited = true`); untouched undated recurring campaigns auto-archive after **45 days** so multi-year all-time backfills never resurrect stale multi-year promos (user-edited/tracked recurring campaigns remain active across cycles).
 
 ### Deduplication, Auto-Completion & Persistence (`DeduplicationService`, `DatabaseService`, `NotificationService`)
 
-- **Distinct Voucher Protection**: Offers carrying **different coupon/voucher codes** are **never merged** even if they share the same redemption portal URL (e.g., multiple monthly bank voucher codes), ensuring each voucher can be copied and marked `Used` independently.
+- **Distinct Voucher Protection & Explicit-Expiry Merging**: Offers carrying **different coupon/voucher codes** are **never merged** even if they share the same redemption portal URL (e.g., multiple monthly bank voucher codes), ensuring each voucher can be copied and marked `Used` independently. Non-code offers from the same issuer sharing the same title/link and matching explicit expiry date (±3 days) merge cleanly even when reminder messages arrive months apart, advancing `discoveredAt` to the latest push. Expired prior-period offers (or offers whose `expireTime` predates the target deal's `discoveredAt`) are never merged into active newer deals.
 - **Campaign Auto-Completion (`findMatchingActiveCampaign`)**: Matches incoming completion/reward messages against active campaigns from the same `issuerName` via bigram/title/reward overlap, advancing campaign progress to 100% and linking the reward card.
 - **Resumable Local SQLite**: Runs in WAL mode with `PRAGMA synchronous = NORMAL` and single-transaction batch log writes (`upsertScanLogs`) to keep `@MainActor` free of per-row `fsync` stalls. `loadProcessedNonFailedKeys()` indexes all non-failed `scan_logs` across the entire table (independent of the 500-item UI view cap) for crash-safe multi-thousand-message resume; supports JSON/Markdown export and 5-second undoable deletion.
 - **Anti-Disturbance Notifications**: Marking a Reward `Used` or a Campaign `Completed` immediately cancels pending and delivered notifications via `NotificationService.cancelReminders(for:)`.

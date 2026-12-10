@@ -24,7 +24,7 @@ This specification reflects the implemented native macOS SwiftUI interface built
 | 2 | **Main Workspace** | Three-column `NavigationSplitView` (min `980 × 640pt`) | Dual-track smart views + dynamic institution sidebar, Mail-style list, Campaign/Reward detail workspace |
 | 3 | **Menu Bar Companion** | Status bar SF Symbol + `340pt` window popover | Monitoring toggle, `粘贴剪贴板并扫描 (⌘⇧V)`, top 5 active items with inline Mark Used / Complete |
 | 4 | **Quick Import Sheet** | In-window Sheet (`540 × 470pt`) + full-window drop overlay | Blank canvas (`+`) or clipboard preload (`⌘⇧V`), multi-image + text drop, duplicate merge & non-deal recovery |
-| 5 | **Manual Rescan Sheet** | Grouped Form Sheet (`520 × 490pt`) | `24h` / `7d` / `30d` / `90d` / `1 Year` / `Custom` range, scan mode, message count & ETA |
+| 5 | **Manual Rescan Sheet** | Grouped Form Sheet (`520 × 490pt`) | `24h` / `7d` / `30d` / `90d` / `1 Year` / `All Time` / `Custom` range, scan mode, message count & ETA |
 | 6 | **Scan Log & Preferences** | Scan Log inside Main Window; Settings in 4-tab window (`620 × 480pt`) | Audit/recover ignored or failed messages; configure Messages, real `SMAppService` Launch at Login, AI engine + Cloud privacy alert, domains & export/reset |
 
 ---
