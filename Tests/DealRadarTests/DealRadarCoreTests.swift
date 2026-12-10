@@ -254,4 +254,22 @@ struct DealRadarCoreTests {
         )
         #expect(matched?.id == activeCampaign.id)
     }
+
+    @Test("Dense batch chunking respects both maxCount=6 and maxChars=1200 limits")
+    func denseTriageChunking() {
+        let texts = [
+            String(repeating: "a", count: 500),
+            String(repeating: "b", count: 500),
+            String(repeating: "c", count: 500), // exceeds 1200 with a+b -> starts chunk 2
+            String(repeating: "d", count: 1500), // oversized single message -> own chunk
+            "1", "2", "3", "4", "5", "6", "7" // 7 short items -> chunk of 6 + chunk of 1
+        ]
+        let chunks = AIAnalyzerService.makeDenseTriageChunks(items: texts, maxCount: 6, maxChars: 1200, textLength: \.count)
+        #expect(chunks.count == 5)
+        #expect(chunks[0].count == 2)
+        #expect(chunks[1].count == 1)
+        #expect(chunks[2].count == 1)
+        #expect(chunks[3].count == 6)
+        #expect(chunks[4].count == 1)
+    }
 }

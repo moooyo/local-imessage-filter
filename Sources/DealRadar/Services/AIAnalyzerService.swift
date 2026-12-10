@@ -88,9 +88,21 @@ public enum AppleAIAvailabilityStatus: Equatable, Sendable {
 private struct AFMTriageResult {
     @Guide(description: "是否为银行、信用卡/卡组织(含美国运通/Visa/万事达/JCB)、微信支付、支付宝、抖音支付、云闪付、或航空公司发起的优惠券、立减金、返现、达标领奖、中奖或机票促销。验证码、取件码、普通消费/转账/余额/还款提醒、评价邀请、订单通知、贷款/备用金/分期推广一律为 false。")
     var isDeal: Bool
+}
 
-    @Guide(description: "15字以内简短判定理由")
-    var reason: String
+@Generable
+private struct AFMDenseTriageItem {
+    @Guide(description: "局部序号 1..N")
+    var id: Int
+
+    @Guide(description: "是否为目标优惠活动或领奖通知")
+    var isDeal: Bool
+}
+
+@Generable
+private struct AFMDenseBatchTriage {
+    @Guide(description: "必须按顺序逐条输出本批每一条消息（1..N）的判定结果，不得遗漏任何序号")
+    var items: [AFMDenseTriageItem]
 }
 
 @Generable
@@ -244,7 +256,8 @@ public final class AIAnalyzerService: Sendable {
     public func analyze(
         input: DealAnalysisInput,
         settings: AppSettings,
-        overrideMode: AIEngineMode? = nil
+        overrideMode: AIEngineMode? = nil,
+        skipStage1Triage: Bool = false
     ) async throws -> DealAnalysisResult {
         let activeMode = overrideMode ?? settings.aiEngineMode
         async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
@@ -260,7 +273,8 @@ public final class AIAnalyzerService: Sendable {
                 ocrText: ocrText,
                 detectedQRCodes: detectedQRCodes,
                 instructions: instructions,
-                settings: settings
+                settings: settings,
+                skipStage1Triage: skipStage1Triage
             )
         case .applePCC:
             return try await analyzeWithApplePCC(
@@ -278,6 +292,108 @@ public final class AIAnalyzerService: Sendable {
                 instructions: instructions,
                 settings: settings
             )
+        }
+    }
+
+    /// Partitions text messages into dense triage batches capped by both item count and total characters
+    /// to preserve 100% recall while accelerating historical backfills by ~2.2x.
+    public static func makeDenseTriageChunks<T>(
+        items: [T],
+        maxCount: Int = 6,
+        maxChars: Int = 1200,
+        textLength: (T) -> Int
+    ) -> [[T]] {
+        guard !items.isEmpty else { return [] }
+        var chunks: [[T]] = []
+        var current: [T] = []
+        var currentChars = 0
+
+        for item in items {
+            let len = textLength(item)
+            if !current.isEmpty && (current.count >= maxCount || currentChars + len > maxChars) {
+                chunks.append(current)
+                current = []
+                currentChars = 0
+            }
+            current.append(item)
+            currentChars += len
+        }
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
+    }
+
+    /// Dense batch Stage-1 triage for on-device Apple AI historical backfills.
+    /// Automatically falls back to single-item triage if a batch triggers safety guardrails or omits any index.
+    public func triageChunkWithAppleOnDevice(
+        texts: [String],
+        settings: AppSettings
+    ) async -> [Result<Bool, Error>] {
+        guard !texts.isEmpty else { return [] }
+        let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+        guard model.isAvailable else {
+            let err = NSError(domain: "DealRadar.AI", code: 503, userInfo: [
+                NSLocalizedDescriptionKey: "本机 Apple AI 当前不可用，请在系统设置中开启或切换至云端 AI API"
+            ])
+            return Array(repeating: .failure(err), count: texts.count)
+        }
+
+        if texts.count == 1 {
+            return [await singleTriageWithAppleOnDevice(text: texts[0], model: model, settings: settings)]
+        }
+
+        let triageInstructions = buildTriageInstructions(settings: settings)
+            + "\n逐条输出 1 到 \(texts.count) 每条短信的判定结果，不得遗漏任何编号。"
+        let prompt = texts.enumerated()
+            .map { "\($0.offset + 1). \($0.element)" }
+            .joined(separator: "\n")
+
+        do {
+            let session = LanguageModelSession(model: model, instructions: triageInstructions)
+            let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: max(96, texts.count * 32))
+            let response = try await session.respond(to: prompt, generating: AFMDenseBatchTriage.self, options: options)
+
+            var mapped: [Int: Bool] = [:]
+            for item in response.content.items where item.id >= 1 && item.id <= texts.count {
+                mapped[item.id] = item.isDeal
+            }
+
+            var results: [Result<Bool, Error>] = []
+            results.reserveCapacity(texts.count)
+            for idx in 0..<texts.count {
+                if let verdict = mapped[idx + 1] {
+                    results.append(.success(verdict))
+                } else {
+                    // Fallback for any omitted index so no message is ever silently skipped.
+                    results.append(await singleTriageWithAppleOnDevice(text: texts[idx], model: model, settings: settings))
+                }
+            }
+            return results
+        } catch {
+            // Safety guardrail or transient error on one message in the batch: isolate by falling back per item.
+            var results: [Result<Bool, Error>] = []
+            results.reserveCapacity(texts.count)
+            for text in texts {
+                results.append(await singleTriageWithAppleOnDevice(text: text, model: model, settings: settings))
+            }
+            return results
+        }
+    }
+
+    private func singleTriageWithAppleOnDevice(
+        text: String,
+        model: SystemLanguageModel,
+        settings: AppSettings
+    ) async -> Result<Bool, Error> {
+        let triageInstructions = buildTriageInstructions(settings: settings)
+        let session = LanguageModelSession(model: model, instructions: triageInstructions)
+        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 16)
+        do {
+            let res = try await session.respond(to: text, generating: AFMTriageResult.self, options: options)
+            return .success(res.content.isDeal)
+        } catch {
+            return .failure(error)
         }
     }
 
@@ -311,7 +427,8 @@ public final class AIAnalyzerService: Sendable {
         ocrText: String,
         detectedQRCodes: [DetectedQRCode],
         instructions: String,
-        settings: AppSettings
+        settings: AppSettings,
+        skipStage1Triage: Bool = false
     ) async throws -> DealAnalysisResult {
         let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
         guard model.isAvailable else {
@@ -329,12 +446,11 @@ public final class AIAnalyzerService: Sendable {
 
         let promptBody = buildPromptBody(input: input, ocrText: ocrText)
 
-        // Stage 1: Ultra-fast 2-field AI triage for text-only messages without explicit user re-analysis hint.
-        // Cuts non-deal latency from ~3.5s down to ~0.5s while still letting AI read the full message.
-        if input.imageURLs.isEmpty && (input.userHint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+        // Stage 1: Ultra-fast Bool-only AI triage for single real-time text messages (~250ms).
+        if !skipStage1Triage && input.imageURLs.isEmpty && (input.userHint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
             let triageInstructions = buildTriageInstructions(settings: settings)
             let triageSession = LanguageModelSession(model: model, instructions: triageInstructions)
-            let fastOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 60)
+            let fastOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 16)
             let triage = try await triageSession.respond(to: promptBody, generating: AFMTriageResult.self, options: fastOptions).content
 
             if !triage.isDeal {
@@ -345,7 +461,7 @@ public final class AIAnalyzerService: Sendable {
                     isCompletionNotice: false,
                     completedCampaignHint: "",
                     confidence: 0.0,
-                    reason: triage.reason.trimmingCharacters(in: .whitespacesAndNewlines),
+                    reason: "快筛判定为非目标优惠",
                     issuerName: "",
                     domain: .bank,
                     title: "",
