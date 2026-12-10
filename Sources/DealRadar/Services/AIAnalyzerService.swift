@@ -342,7 +342,7 @@ public final class AIAnalyzerService: Sendable {
         input: DealAnalysisInput,
         settings: AppSettings,
         overrideMode: AIEngineMode? = nil,
-        skipStage1Triage: Bool = false
+        skipStage1Triage: Bool = true
     ) async throws -> DealAnalysisResult {
         let activeMode = overrideMode ?? settings.aiEngineMode
         async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
@@ -1354,13 +1354,20 @@ public final class AIAnalyzerService: Sendable {
         )
 
         var resolvedOfferKind = OfferKind.fromModelOutput(offerKindRaw)
-        // A message delivering a concrete coupon code/passphrase is directly redeemable -> treat as Reward.
+        let parsedTiers = Self.parseTiers(from: tiersSummary)
         let hasDirectRedeemCode = verification.entries.contains { $0.kind == .couponCode || $0.kind == .passphrase }
-        if effectiveIsDeal && hasDirectRedeemCode && isCompletionNotice {
-            resolvedOfferKind = .reward
+        if effectiveIsDeal && resolvedOfferKind == .campaign {
+            if Self.shouldNormalizeCampaignToReward(
+                sourceText: combinedSource,
+                hasDirectRedeemCode: hasDirectRedeemCode,
+                isCompletionNotice: isCompletionNotice,
+                targetValue: max(0, targetValue),
+                tiersCount: parsedTiers.count
+            ) {
+                resolvedOfferKind = .reward
+            }
         }
 
-        let parsedTiers = Self.parseTiers(from: tiersSummary)
         let campaignDetails: CampaignDetails?
         if effectiveIsDeal && resolvedOfferKind == .campaign {
             var recurrence = CampaignRecurrence.fromModelOutput(recurrenceRaw)
@@ -1529,6 +1536,42 @@ public final class AIAnalyzerService: Sendable {
                 ocrText: ocrText
             )
         }
+    }
+
+    /// Deterministic guard correcting small-model (3B) over-classification of instant vouchers/earned perks as campaigns.
+    public static func shouldNormalizeCampaignToReward(
+        sourceText: String,
+        hasDirectRedeemCode: Bool,
+        isCompletionNotice: Bool,
+        targetValue: Double,
+        tiersCount: Int
+    ) -> Bool {
+        // 1. Any message delivering a concrete coupon code / passphrase is directly redeemable.
+        if hasDirectRedeemCode {
+            return true
+        }
+
+        // 2. Check whether the text asks the user to complete a future spend/enrollment task.
+        let requiresFutureTask = sourceText.range(
+            of: #"(报名后|点击.*报名|累计消费满|消费满\s*\d+|单笔满\s*\d+|满\s*\d+.*返|满\s*\d+.*减|达标后|笔笔返|每[周月日]消费|每周[一二三四五六日天]|月月刷|月月达标|挑战赛|缴存即可)"#,
+            options: .regularExpression
+        ) != nil
+
+        // 3. Already-earned / delivered / expiring perks and instant one-click redemptions -> Reward.
+        let alreadyEarnedOrInstant = isCompletionNotice || sourceText.range(
+            of: #"(已达标|已满足.*条件|优惠券到账|已到账|可享无限次|尚未使用|待领取|待使用|里程将在.*到期|积分.*到期|1分起购|0元购|老客回馈.*红包|积分兑|积分抵现|积分抵扣)"#,
+            options: .regularExpression
+        ) != nil
+        if alreadyEarnedOrInstant && !requiresFutureTask {
+            return true
+        }
+
+        // 4. Zero-threshold, non-tiered items without any enrollment/spend/recurring cues are instant rewards.
+        if targetValue <= 0 && tiersCount == 0 && !requiresFutureTask && !sourceText.contains("报名") {
+            return true
+        }
+
+        return false
     }
 
     public static func parseTiers(from rawList: [String]) -> [CampaignTier] {

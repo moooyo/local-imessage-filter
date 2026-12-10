@@ -27,7 +27,7 @@ A native macOS desktop utility (**DealRadar**) that monitors user-authorized mac
 | **MVP Sources** | Full macOS Messages auto-monitoring (known, unknown, filtered, and spam/junk) + manual paste/drag-and-drop (text & images) | Covers iMessage and iPhone-synced/forwarded SMS automatically; WeChat/Xiaohongshu/browser offers enter via quick paste/drop. |
 | **Target Offer Scope** | Focused strictly on **four domains**: **Banks**, **Card Networks** (Amex / Visa / Mastercard / JCB / UnionPay), **All Payment Platforms** (WeChat Pay, Alipay, UnionPay Cloud QuickPass, Douyin Pay, JD Pay, Meituan Pay, Apple Pay, etc.), and **Airlines** | High signal-to-noise ratio; sidebar dynamically adds/removes institution tabs (`issuerName`) under each domain section based on discovered deals. |
 | **AI Attribution Philosophy** | **First-principles AI-first full-text reasoning** (zero hardcoded merchant regexes or closed benefit wordlists) | Full message text (plus image & Vision OCR) goes straight to the AI to evaluate real actionable user value (including unseen perk formats and partner-delivered perks like DragonPass bank lounge passes) and assign ownership, domain, and Campaign vs. Reward classification. |
-| **AI Engine & Throughput** | On-device **Apple Intelligence (`FoundationModels`)** by default (lean single triage for live SMS; **dense 6-item / ≤1,200-char batch triage** for historical backfills), plus Apple PCC and user-configured Cloud/LAN APIs (**compact `hits` batch triage**, configurable `1–24` items/batch × `1–32` concurrency over a 32-connection `URLSession`) | ~250 ms live triage, ~216 ms/msg on-device batch triage (100% recall), and up to **50+ msg/s** on LAN GPU endpoints with automatic per-item guardrail/JSON fallback and `NSAllowsLocalNetworking` support. |
+| **AI Engine & Throughput** | On-device **Apple Intelligence (`FoundationModels`)** by default (**direct Stage-2 extraction** for live SMS/imports for 100% recall; **dense 6-item / ≤1,200-char batch triage** for historical backfills), plus Apple PCC and user-configured Cloud/LAN APIs (**compact `hits` batch triage**, configurable `1–24` items/batch × `1–32` concurrency over a 32-connection `URLSession`) | 100% recall on live messages, ~216 ms/msg on-device historical batch triage, and up to **50+ msg/s** on LAN GPU endpoints with automatic retries, per-item fallback, and `NSAllowsLocalNetworking` support. |
 | **Privacy & Scope** | **Scan all incoming messages** (no default contact exclusion). Prominent privacy risk disclosure + confirmation alert before enabling public Cloud AI APIs; automatic local/LAN endpoint detection (`localhost`, `10.x`, `192.168.x`, `172.16-31.x`, `.local`) with optional empty API key. | Default on-device Apple AI keeps all message contents strictly offline; LAN endpoints keep data on the local network; public Cloud API keys are stored in **macOS Keychain**. |
 | **UI Stack & System Integration** | **Native Swift + SwiftUI (macOS 26+)** with **strictly standard Apple Liquid Glass controls** and native `SMAppService.mainApp` Launch at Login | First-party macOS appearance and motion; zero custom shaders or web-style card clutter. |
 
@@ -49,13 +49,13 @@ Verified on **Apple M5 Pro · 48 GB RAM · macOS 27.3 · Xcode 27.2** (`SystemLa
 ```mermaid
 flowchart LR
     A["Messages (chat.db) / Manual Paste & Drop"] --> B{"Live Single or Historical Backfill?"}
-    B -->|"Live Message"| C1["Stage 1: First-Principles Bool Triage (~250ms)"]
+    B -->|"Live Message / Manual Import"| E["Vision OCR + QR Decode + Direct Stage 2 Full Extraction (messageType CoT + JSON Quote Repair)"]
     B -->|"Historical (Apple AI)"| C2["Stage 1: Dense 6-Item / <=1200-Char Batch (2-way, Per-Item Fallback)"]
     B -->|"Historical (Cloud / LAN API)"| C3["Stage 1: Compact Hits Batch (1-24/batch, Unified 1-32 Pool, Per-Item Fallback)"]
-    C1 & C2 & C3 -->|"Not a Deal"| D1["SQLite Scan Log (Batch Tx, Recoverable)"]
-    C1 & C2 & C3 -->|"Hit / Image / Hint"| E["Vision OCR + QR Decode + Stage 2 Full Extraction (messageType CoT + JSON Quote Repair)"]
+    C2 & C3 -->|"Not a Deal"| D1["SQLite Scan Log (Batch Tx, Recoverable)"]
+    C2 & C3 -->|"Hit / Image / Hint"| E
     E -->|"Non-Actionable (Card/Limit/Installment/Insurance/Receipt)"| D1
-    E -->|"Actionable Offer"| F["Post-Validation (Time Guard + Single-Month & Unit Sanity + Substring Verification)"]
+    E -->|"Actionable Offer"| F["Post-Validation (Time Guard + Reward/Unit/Month Sanity + Substring Verification)"]
     F --> G["Distinct-Voucher-Safe Deduplication + Active Campaign Auto-Completion"]
     G --> H["SQLite Archive + Dynamic Sidebar Tabs + Anti-Disturbance Notifications"]
 ```

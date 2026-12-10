@@ -411,4 +411,32 @@ struct DealRadarCoreTests {
         #expect(failed.count == 1)
         #expect(failed.first?.id == failedEntry.id)
     }
+
+    @Test("Small-model campaign-to-reward guard rescues vouchers and earned perks while preserving spend campaigns")
+    func rewardNormalizationGuard() {
+        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+            sourceText: "【兴业银行】恭喜获得8.8元微信立减金，券码为05B58D6D80003395",
+            hasDirectRedeemCode: true, isCompletionNotice: false, targetValue: 0, tiersCount: 0
+        ) == true)
+        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+            sourceText: "【中国国航】您有一张50元机票优惠券到账，2026年12月31日前有效",
+            hasDirectRedeemCode: false, isCompletionNotice: false, targetValue: 0, tiersCount: 0
+        ) == true)
+        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+            sourceText: "【中国农业银行】尊敬的客户，您已满足运通超然商务卡消费达标12万档活动条件，点击领取800元机票券",
+            hasDirectRedeemCode: false, isCompletionNotice: true, targetValue: 120000, tiersCount: 0
+        ) == true)
+        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+            sourceText: "【中国农业银行】1分起购5元支付宝立减金，戳链接抢购",
+            hasDirectRedeemCode: false, isCompletionNotice: false, targetValue: 0, tiersCount: 0
+        ) == true)
+        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+            sourceText: "【中国农业银行】12月底前登录掌银报名后，境外消费享精选商户返10%、超额返3%",
+            hasDirectRedeemCode: false, isCompletionNotice: false, targetValue: 0, tiersCount: 0
+        ) == false)
+        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+            sourceText: "【浦发银行】12月通过微信/支付宝使用浦发借记卡消费满100元抽支付红包",
+            hasDirectRedeemCode: false, isCompletionNotice: false, targetValue: 100, tiersCount: 0
+        ) == false)
+    }
 }
