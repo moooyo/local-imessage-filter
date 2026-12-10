@@ -530,6 +530,7 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
     }
 
     public static let staleUndatedAgeDays: TimeInterval = 30
+    public static let staleUndatedRecurringAgeDays: TimeInterval = 45
 
     public var isDone: Bool {
         if status == .used { return true }
@@ -549,9 +550,12 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         if let expireTime {
             return expireTime < now
         }
-        // Recurring campaigns stay alive across cycles; only undated one-time items expire after 30 days.
+        // User-tracked recurring campaigns stay alive across cycles; untouched historical undated ones expire after 45 days.
         if offerKind == .campaign, let recurrence = campaign?.recurrence, recurrence != .oneTime {
-            return false
+            if userEdited {
+                return false
+            }
+            return now.timeIntervalSince(discoveredAt) > Self.staleUndatedRecurringAgeDays * 86_400
         }
         if !userEdited && now.timeIntervalSince(discoveredAt) > Self.staleUndatedAgeDays * 86_400 {
             return true
@@ -824,6 +828,7 @@ public enum RescanTimeRange: String, CaseIterable, Identifiable, Sendable {
     case last30Days
     case last90Days
     case last1Year
+    case allTime
     case custom
 
     public var id: String { rawValue }
@@ -835,6 +840,7 @@ public enum RescanTimeRange: String, CaseIterable, Identifiable, Sendable {
         case .last30Days: "30 天"
         case .last90Days: "90 天"
         case .last1Year: "1 年"
+        case .allTime: "全部"
         case .custom: "自定义"
         }
     }

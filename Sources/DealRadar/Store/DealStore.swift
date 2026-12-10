@@ -735,7 +735,7 @@ public final class DealStore {
         batchScanTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let messages = try messagesReader.fetchMessages(from: startDate, to: endDate, limit: 50_000)
+                let messages = try messagesReader.fetchMessages(from: startDate, to: endDate, limit: 500_000)
                 if messages.isEmpty {
                     showToast("所选时间范围内没有新消息")
                     return
@@ -1503,7 +1503,10 @@ public final class DealStore {
                 return false
             case .similarDeal(let existing):
                 if let idx = deals.firstIndex(where: { $0.id == existing.id }) {
-                    let merged = DeduplicationService.merge(incoming: candidate, into: deals[idx])
+                    var merged = DeduplicationService.merge(incoming: candidate, into: deals[idx])
+                    if merged.status == .unused && !merged.isDone && merged.isExpiredOrStale() {
+                        merged.status = .expired
+                    }
                     deals[idx] = merged
                     try? database.upsertDeal(merged)
                 }
@@ -1555,7 +1558,8 @@ public final class DealStore {
         let isRecurringCampaign = result.offerKind == .campaign && (result.campaignDetails?.recurrence ?? .oneTime) != .oneTime
         let status: DealStatus = {
             if let expire = result.expireTime, expire < now { return .expired }
-            if !isRecurringCampaign && result.expireTime == nil && now.timeIntervalSince(input.receivedAt) > DealItem.staleUndatedAgeDays * 86_400 {
+            let staleDays = isRecurringCampaign ? DealItem.staleUndatedRecurringAgeDays : DealItem.staleUndatedAgeDays
+            if result.expireTime == nil && now.timeIntervalSince(input.receivedAt) > staleDays * 86_400 {
                 return .expired
             }
             return .unused

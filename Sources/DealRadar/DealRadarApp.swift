@@ -15,7 +15,9 @@ struct DealRadarApp: App {
             MainWorkspaceView(store: store)
                 .frame(minWidth: 980, minHeight: 640)
                 .task {
-                    if CommandLine.arguments.contains("--scan-1y"), store.scanProgress == nil {
+                    if CommandLine.arguments.contains("--scan-all"), store.scanProgress == nil {
+                        store.startManualRescan(from: .distantPast, to: Date(), mode: .unscannedAndFailed)
+                    } else if CommandLine.arguments.contains("--scan-1y"), store.scanProgress == nil {
                         let now = Date()
                         let start = Calendar.current.date(byAdding: .year, value: -1, to: now) ?? now
                         store.startManualRescan(from: start, to: now, mode: .unscannedAndFailed)
@@ -40,6 +42,10 @@ struct DealRadarApp: App {
                     let now = Date()
                     let start = Calendar.current.date(byAdding: .year, value: -1, to: now) ?? now
                     store.startManualRescan(from: start, to: now, mode: .unscannedAndFailed)
+                }
+
+                Button("扫描全部历史信息") {
+                    store.startManualRescan(from: .distantPast, to: Date(), mode: .unscannedAndFailed)
                 }
 
                 Divider()

@@ -243,7 +243,12 @@ struct DealRadarCoreTests {
             benefitSummary: "消费达标享微信立减金"
         )
         #expect(activeCampaign.campaign?.progressFraction == 0.4)
-        #expect(activeCampaign.isExpiredOrStale(now: Date().addingTimeInterval(60 * 86_400)) == false)
+        #expect(activeCampaign.isExpiredOrStale(now: Date().addingTimeInterval(30 * 86_400)) == false)
+        #expect(activeCampaign.isExpiredOrStale(now: Date().addingTimeInterval(60 * 86_400)) == true)
+
+        var userTrackedCampaign = activeCampaign
+        userTrackedCampaign.userEdited = true
+        #expect(userTrackedCampaign.isExpiredOrStale(now: Date().addingTimeInterval(60 * 86_400)) == false)
 
         let matched = DeduplicationService.findMatchingActiveCampaign(
             issuerName: "兴业银行",
@@ -309,5 +314,64 @@ struct DealRadarCoreTests {
 
         #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "12月通过微信使用浦发借记卡消费达100元") == true)
         #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "8月通过链接查看账单次月得微信立减金") == true)
+    }
+
+    @Test("Same explicit-expiry reminders sent months apart merge while expired prior-month deals never merge into active ones")
+    func explicitExpiryDeduplicationAndExpiredGuard() throws {
+        let dec31 = try #require(AIAnalyzerService.parseDateString("2026-12-31"))
+        let jul31 = try #require(AIAnalyzerService.parseDateString("2026-07-31"))
+        let aug06 = try #require(AIAnalyzerService.parseDateString("2026-08-06"))
+        let sep01 = try #require(AIAnalyzerService.parseDateString("2026-09-01"))
+        let dec01 = try #require(AIAnalyzerService.parseDateString("2026-12-01"))
+
+        let earlierReminder = DealItem(
+            issuerName: "中国农业银行",
+            domain: .bank,
+            title: "农行信用卡支付宝消费积分抵现",
+            benefitSummary: "最高抵扣20元",
+            expireTime: dec31,
+            actionEntries: [ActionEntry(kind: .link, label: "活动链接", value: "go.abchina.com/k/AH9")],
+            discoveredAt: sep01
+        )
+        let laterReminder = DealItem(
+            issuerName: "中国农业银行",
+            domain: .bank,
+            title: "农行信用卡支付宝消费积分抵现",
+            benefitSummary: "最高抵扣20元",
+            expireTime: dec31,
+            actionEntries: [ActionEntry(kind: .link, label: "活动链接", value: "go.abchina.com/k/AH9")],
+            discoveredAt: dec01
+        )
+        if case .similarDeal(let matched) = DeduplicationService.findDuplicate(for: laterReminder, in: [earlierReminder]) {
+            #expect(matched.id == earlierReminder.id)
+        } else {
+            Issue.record("Expected identical Dec 31 reminders sent 90 days apart to merge")
+        }
+
+        let activeAug = DealItem(
+            offerKind: .campaign,
+            issuerName: "中国农业银行",
+            domain: .bank,
+            title: "农行天天返现活动",
+            benefitSummary: "随机返现",
+            expireTime: nil,
+            status: .unused,
+            discoveredAt: aug06
+        )
+        let expiredJul = DealItem(
+            offerKind: .campaign,
+            issuerName: "中国农业银行",
+            domain: .bank,
+            title: "农行天天返现活动",
+            benefitSummary: "随机返现",
+            expireTime: jul31,
+            status: .expired,
+            discoveredAt: jul31
+        )
+        if case .unique = DeduplicationService.findDuplicate(for: expiredJul, in: [activeAug]) {
+            // Expected: expired July deal must not merge into newer August deal.
+        } else {
+            Issue.record("Expired prior-month deal should never merge into an active newer deal")
+        }
     }
 }

@@ -132,6 +132,8 @@ struct RescanSheet: View {
             return (Calendar.current.date(byAdding: .day, value: -90, to: now) ?? now, now)
         case .last1Year:
             return (Calendar.current.date(byAdding: .year, value: -1, to: now) ?? now, now)
+        case .allTime:
+            return (.distantPast, now)
         case .custom:
             return (min(customStartDate, customEndDate), max(customStartDate, customEndDate))
         }

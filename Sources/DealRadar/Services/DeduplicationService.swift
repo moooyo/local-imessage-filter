@@ -80,6 +80,11 @@ public enum DeduplicationService {
         }
 
         // Level 2: cross-source semantic deal match.
+        // Never merge an already-expired historical offer into an active offer.
+        guard candidate.status != .expired else {
+            return .unique
+        }
+
         let candidateIssuer = normalize(candidate.issuerName)
         let candidateCodes = codeTokens(of: candidate)
         let candidateLinks = linkTokens(of: candidate)
@@ -96,6 +101,14 @@ public enum DeduplicationService {
                 }
             }
 
+            // Never merge a prior-period deal whose explicit expiry predates the other deal's discovery date.
+            if let candExp = candidate.expireTime, candExp < existing.discoveredAt {
+                continue
+            }
+            if let existExp = existing.expireTime, existExp < candidate.discoveredAt {
+                continue
+            }
+
             let existingIssuer = normalize(existing.issuerName)
             let sameIssuer = !candidateIssuer.isEmpty && (
                 candidateIssuer == existingIssuer
@@ -104,17 +117,23 @@ public enum DeduplicationService {
             )
 
             let titleSimilarity = jaccardBigrams(normalize(candidate.title), normalize(existing.title))
+            let bothExplicitCloseExpiry: Bool = {
+                guard let a = candidate.expireTime, let b = existing.expireTime else { return false }
+                return abs(a.timeIntervalSince(b)) <= 3 * 24 * 3600
+            }()
             let closeExpiry = areExpiryWindowsClose(candidate.expireTime, existing.expireTime)
-            let closeDiscovery = abs(candidate.discoveredAt.timeIntervalSince(existing.discoveredAt)) <= 14 * 24 * 3600
+            // When both deals share the same explicit expiry date (e.g., Dec 31), reminders sent months apart still merge.
+            let withinTimeWindow = bothExplicitCloseExpiry
+                || abs(candidate.discoveredAt.timeIntervalSince(existing.discoveredAt)) <= 14 * 24 * 3600
 
             // Shared link only merges when titles and timeframe also align (prevents merging different monthly rewards sharing a portal URL).
             let existingLinks = linkTokens(of: existing)
             let sharedLink = !candidateLinks.isDisjoint(with: existingLinks)
-            if sharedLink && (sameIssuer || candidateIssuer.isEmpty) && titleSimilarity >= 0.45 && closeExpiry && closeDiscovery {
+            if sharedLink && (sameIssuer || candidateIssuer.isEmpty) && titleSimilarity >= 0.45 && closeExpiry && withinTimeWindow {
                 return .similarDeal(existing)
             }
 
-            if sameIssuer && titleSimilarity >= 0.55 && closeExpiry && closeDiscovery {
+            if sameIssuer && titleSimilarity >= 0.55 && closeExpiry && withinTimeWindow {
                 return .similarDeal(existing)
             }
         }
@@ -139,8 +158,14 @@ public enum DeduplicationService {
             ))
         }
 
+        if incoming.discoveredAt > merged.discoveredAt {
+            merged.discoveredAt = incoming.discoveredAt
+        }
+
         if !merged.userEdited {
-            if merged.expireTime == nil, let incomingExpire = incoming.expireTime {
+            if merged.expireTime == nil,
+               let incomingExpire = incoming.expireTime,
+               incomingExpire >= merged.discoveredAt {
                 merged.expireTime = incomingExpire
             }
             if merged.startTime == nil, let incomingStart = incoming.startTime {

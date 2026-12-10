@@ -83,23 +83,33 @@ public final class MessagesReaderService: @unchecked Sendable {
     }
 
     public func countMessages(from startDate: Date, to endDate: Date) throws -> Int {
-        let startApple = Self.appleNanoseconds(from: startDate)
-        let endApple = Self.appleNanoseconds(from: endDate)
+        let isAllTime = startDate <= Date(timeIntervalSince1970: 0)
         return try withReadOnlyDB { db in
             // Reads ALL incoming messages in chat.db without excluding unknown senders or junk/spam buckets.
-            let sql = """
-            SELECT COUNT(*) FROM message
-            WHERE is_from_me = 0
-              AND COALESCE(associated_message_type, 0) = 0
-              AND date >= ?1 AND date <= ?2;
-            """
+            let sql: String
+            if isAllTime {
+                sql = """
+                SELECT COUNT(*) FROM message
+                WHERE is_from_me = 0
+                  AND COALESCE(associated_message_type, 0) = 0;
+                """
+            } else {
+                sql = """
+                SELECT COUNT(*) FROM message
+                WHERE is_from_me = 0
+                  AND COALESCE(associated_message_type, 0) = 0
+                  AND date >= ?1 AND date <= ?2;
+                """
+            }
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
                 throw sqliteError(db)
             }
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_int64(stmt, 1, startApple)
-            sqlite3_bind_int64(stmt, 2, endApple)
+            if !isAllTime {
+                sqlite3_bind_int64(stmt, 1, Self.appleNanoseconds(from: startDate))
+                sqlite3_bind_int64(stmt, 2, Self.appleNanoseconds(from: endDate))
+            }
             guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
             return Int(sqlite3_column_int64(stmt, 0))
         }
@@ -135,34 +145,56 @@ public final class MessagesReaderService: @unchecked Sendable {
         }
     }
 
-    public func fetchMessages(from startDate: Date, to endDate: Date, limit: Int = 50_000) throws -> [IncomingMessage] {
-        let startApple = Self.appleNanoseconds(from: startDate)
-        let endApple = Self.appleNanoseconds(from: endDate)
+    public func fetchMessages(from startDate: Date, to endDate: Date, limit: Int = 500_000) throws -> [IncomingMessage] {
+        let isAllTime = startDate <= Date(timeIntervalSince1970: 0)
         return try withReadOnlyDB { db in
-            let sql = """
-            SELECT
-                m.ROWID,
-                COALESCE(m.guid, ''),
-                COALESCE(h.id, ''),
-                m.text,
-                m.attributedBody,
-                m.date
-            FROM message m
-            LEFT JOIN handle h ON m.handle_id = h.ROWID
-            WHERE m.is_from_me = 0
-              AND COALESCE(m.associated_message_type, 0) = 0
-              AND m.date >= ?1 AND m.date <= ?2
-            ORDER BY m.ROWID DESC
-            LIMIT ?3;
-            """
+            let sql: String
+            if isAllTime {
+                sql = """
+                SELECT
+                    m.ROWID,
+                    COALESCE(m.guid, ''),
+                    COALESCE(h.id, ''),
+                    m.text,
+                    m.attributedBody,
+                    m.date
+                FROM message m
+                LEFT JOIN handle h ON m.handle_id = h.ROWID
+                WHERE m.is_from_me = 0
+                  AND COALESCE(m.associated_message_type, 0) = 0
+                ORDER BY m.ROWID DESC
+                LIMIT ?1;
+                """
+            } else {
+                sql = """
+                SELECT
+                    m.ROWID,
+                    COALESCE(m.guid, ''),
+                    COALESCE(h.id, ''),
+                    m.text,
+                    m.attributedBody,
+                    m.date
+                FROM message m
+                LEFT JOIN handle h ON m.handle_id = h.ROWID
+                WHERE m.is_from_me = 0
+                  AND COALESCE(m.associated_message_type, 0) = 0
+                  AND m.date >= ?1 AND m.date <= ?2
+                ORDER BY m.ROWID DESC
+                LIMIT ?3;
+                """
+            }
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
                 throw sqliteError(db)
             }
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_int64(stmt, 1, startApple)
-            sqlite3_bind_int64(stmt, 2, endApple)
-            sqlite3_bind_int(stmt, 3, Int32(limit))
+            if isAllTime {
+                sqlite3_bind_int(stmt, 1, Int32(limit))
+            } else {
+                sqlite3_bind_int64(stmt, 1, Self.appleNanoseconds(from: startDate))
+                sqlite3_bind_int64(stmt, 2, Self.appleNanoseconds(from: endDate))
+                sqlite3_bind_int(stmt, 3, Int32(limit))
+            }
             return readMessages(stmt: stmt, db: db).reversed()
         }
     }
