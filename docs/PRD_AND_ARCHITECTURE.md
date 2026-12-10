@@ -26,9 +26,9 @@ A native macOS desktop utility (**DealRadar**) that monitors user-authorized mac
 | **Distribution & Signing** | Standalone signed & Apple-notarized DMG (not Mac App Store); local dev builds auto-sign with `Developer ID Application` or `Apple Development` | Enables **Full Disk Access (FDA)** for `chat.db` and keeps macOS TCC FDA permissions stable across rebuilds. |
 | **MVP Sources** | Full macOS Messages auto-monitoring (known, unknown, filtered, and spam/junk) + manual paste/drag-and-drop (text & images) | Covers iMessage and iPhone-synced/forwarded SMS automatically; WeChat/Xiaohongshu/browser offers enter via quick paste/drop. |
 | **Target Offer Scope** | Focused strictly on **three domains**: **Banks & Card Networks** (including Amex/Visa/Mastercard/JCB), **Four Payment Platforms** (`微信支付`, `支付宝`, `抖音支付`, `云闪付`), and **Airlines** | High signal-to-noise ratio; sidebar dynamically adds/removes institution tabs (`issuerName`) based on discovered deals. |
-| **AI Attribution Philosophy** | **Pure AI-first full-text reasoning** (zero hardcoded merchant regexes or alias dictionaries) | Full message text (plus image & Vision OCR) goes straight to the AI to determine ownership, domain, and Campaign vs. Reward classification. |
-| **AI Engine & Throughput** | On-device **Apple Intelligence (`FoundationModels`)** by default (lean single triage for live SMS; **dense 6-item / ≤1,200-char batch triage** for historical backfills), plus optional Apple PCC and user-configured Cloud APIs (6-way concurrency) | ~250 ms live triage, ~216 ms/msg historical batch triage at **100% recall** with automatic per-item guardrail fallback. |
-| **Privacy & Scope** | **Scan all incoming messages** (no default contact exclusion). Prominent privacy risk disclosure + confirmation alert before enabling Cloud AI APIs. | Default on-device Apple AI keeps all message contents strictly offline; Cloud API keys are stored in **macOS Keychain**. |
+| **AI Attribution Philosophy** | **First-principles AI-first full-text reasoning** (zero hardcoded merchant regexes or closed benefit wordlists) | Full message text (plus image & Vision OCR) goes straight to the AI to evaluate real actionable user value (including unseen perk formats and partner-delivered perks like DragonPass bank lounge passes) and assign ownership, domain, and Campaign vs. Reward classification. |
+| **AI Engine & Throughput** | On-device **Apple Intelligence (`FoundationModels`)** by default (lean single triage for live SMS; **dense 6-item / ≤1,200-char batch triage** for historical backfills), plus Apple PCC and user-configured Cloud/LAN APIs (**compact `hits` batch triage**, configurable `1–24` items/batch × `1–32` concurrency over a 32-connection `URLSession`) | ~250 ms live triage, ~216 ms/msg on-device batch triage (100% recall), and up to **50+ msg/s** on LAN GPU endpoints with automatic per-item guardrail/JSON fallback and `NSAllowsLocalNetworking` support. |
+| **Privacy & Scope** | **Scan all incoming messages** (no default contact exclusion). Prominent privacy risk disclosure + confirmation alert before enabling public Cloud AI APIs; automatic local/LAN endpoint detection (`localhost`, `10.x`, `192.168.x`, `172.16-31.x`, `.local`) with optional empty API key. | Default on-device Apple AI keeps all message contents strictly offline; LAN endpoints keep data on the local network; public Cloud API keys are stored in **macOS Keychain**. |
 | **UI Stack & System Integration** | **Native Swift + SwiftUI (macOS 26+)** with **strictly standard Apple Liquid Glass controls** and native `SMAppService.mainApp` Launch at Login | First-party macOS appearance and motion; zero custom shaders or web-style card clutter. |
 
 ---
@@ -49,25 +49,31 @@ Verified on **Apple M5 Pro · 48 GB RAM · macOS 27.3 · Xcode 27.2** (`SystemLa
 ```mermaid
 flowchart LR
     A["Messages (chat.db) / Manual Paste & Drop"] --> B{"Live Single or Historical Backfill?"}
-    B -->|"Live Message"| C1["Stage 1: Lean Bool Triage (~250ms)"]
-    B -->|"Historical Batch (Apple AI)"| C2["Stage 1: Dense 6-Item / <=1200-Char Batch Triage (~216ms/msg, 2-way, Per-Item Fallback)"]
-    C1 & C2 -->|"Not a Deal"| D1["SQLite Scan Log (Recoverable)"]
-    C1 & C2 -->|"Hit / Image / Hint"| E["Vision OCR + QR Decode + Stage 2 Full Extraction (messageType CoT + Campaign/Reward Schema)"]
-    E -->|"Non-Actionable (Card Ad / Receipt / Auto-Credited)"| D1
-    E -->|"Actionable Offer"| F["Post-Validation (Time Guard + URL/Code Dedup + Substring Verification)"]
+    B -->|"Live Message"| C1["Stage 1: First-Principles Bool Triage (~250ms)"]
+    B -->|"Historical (Apple AI)"| C2["Stage 1: Dense 6-Item / <=1200-Char Batch (2-way, Per-Item Fallback)"]
+    B -->|"Historical (Cloud / LAN API)"| C3["Stage 1: Compact Hits Batch (1-24/batch, Unified 1-32 Pool, Per-Item Fallback)"]
+    C1 & C2 & C3 -->|"Not a Deal"| D1["SQLite Scan Log (Batch Tx, Recoverable)"]
+    C1 & C2 & C3 -->|"Hit / Image / Hint"| E["Vision OCR + QR Decode + Stage 2 Full Extraction (messageType CoT + JSON Quote Repair)"]
+    E -->|"Non-Actionable (Card/Limit/Installment/Insurance/Receipt)"| D1
+    E -->|"Actionable Offer"| F["Post-Validation (Time Guard + Single-Month & Unit Sanity + Substring Verification)"]
     F --> G["Distinct-Voucher-Safe Deduplication + Active Campaign Auto-Completion"]
     G --> H["SQLite Archive + Dynamic Sidebar Tabs + Anti-Disturbance Notifications"]
 ```
 
-- **Why Dense 6-Item Batching Over Sparse `hitIndices`**:
-  - Empirical stress testing across 30 long bank/payment/airline SMS (60–500 chars) proved that sparse `hitIndices`-only batching drops URL-less text offers (e.g., bank dining/cashback promos) and degrades sharply above ~2,000 tokens.
-  - **Dense local-indexed (`1..N`) batching capped at `maxCount = 6` and `maxChars = 1200`** forces the model to emit an explicit verdict per item, maintaining **8/8 (100%) recall** while accelerating historical scans by **2.2×** (`480 ms → 216 ms/msg`), with automatic per-item fallback if a chunk triggers a safety guardrail or omits an index.
-- **Stage-2 `@Generable` `messageType` Chain-of-Thought**:
-  - Places `messageType` (`actionable_deal`, `card_apply_ad`, `enrollment_receipt`, `auto_credited_notice`, `other_noise`) *before* `isDeal`, enabling the on-device model to reject card-application ads, pure enrollment receipts, and auto-credited cashback notices while keeping 100% of genuine actionable deals and voucher codes.
+- **First-Principles Wide-Triage / Strict-Extraction Design**:
+  - Rather than matching a closed whitelist of reward terms, Stage 1 evaluates a single user-value question (*"Does this message notify the user of any actionable benefit, perk, rebate, bonus points, lounge pass, voucher, or draw from a bank/card network, four payment platforms, airline, or their partner benefit operator?"*), erring on the side of recall so unseen perk formats pass into Stage 2.
+  - **Engine-Adaptive Batching**:
+    - On-device **Apple AI (3B)** uses **dense local-indexed (`1..N`) batching capped at `maxCount = 6` and `maxChars = 1200`** (2-way concurrency), preventing small-model attention dilution while accelerating historical scans by **2.2×** (`480 ms → 216 ms/msg`, 100% recall) with automatic per-item guardrail fallback.
+    - **Cloud & LAN OpenAI-compatible APIs** use **compact `{"hits":[...]}` batching** (configurable `1–24` items/batch, default `16`, character-capped at `batchSize × 280`) inside a **decoupled unified worker pool** (configurable `1–32` concurrent workers over a dedicated 32-connection `URLSession`) so Stage-1 triage batches and Stage-2 extractions share all worker slots with priority for Stage-2 deals and zero head-of-line blocking.
+- **Stage-2 `@Generable` / JSON `messageType` Chain-of-Thought & Resilience**:
+  - Places `messageType` (`actionable_deal`, `card_or_limit_ad`, `enrollment_receipt`, `auto_credited_notice`, `insurance_or_wealth`, `other_noise`) *before* `isDeal`, rejecting card-application/upgrade ads, temporary/fixed limit increases, bill installment fee discounts, insurance/wealth ads, pure enrollment receipts, and passive auto-credited notices while preserving 100% of genuine actionable offers and partner-delivered perks (e.g., attributing DragonPass bank lounge codes to the sponsoring bank).
+  - OpenAI-compatible requests disable thinking tokens on LAN endpoints (`chat_template_kwargs: {"enable_thinking": false}`), seamlessly retry text-only if a text-only server rejects `image_url`, retry once without `response_format` on HTTP 502 `structured_output_failed`, and run a deterministic state-machine **JSON quote repair** (`repairUnescapedQuotesInJSON`) if an LLM emits unescaped inner quotes.
 - **Hybrid Image & QR Pipeline**:
   - Runs local `VNRecognizeTextRequest` OCR and `VNDetectBarcodesRequest` (`.qr`) concurrently; passes both original image `Attachment(imageURL:)` and OCR transcript to Apple AI, and promotes decoded QR codes / poster images directly into `Redemption Entries`.
-- **Anti-Hallucination & Staleness Rules**:
-  - Explicit-time regex guard (covering full dates, month ranges like `2026年8-12月`, and relative cues) prevents small models from echoing the anchor timestamp as a fake expiry date.
+- **Anti-Hallucination, Recurrence, Unit & Staleness Rules**:
+  - Explicit-time regex guard (covering full dates, single-month cues like `12月消费`, month ranges like `2026年8-12月`, and relative cues) prevents models from echoing the anchor timestamp as a fake expiry date.
+  - Single-month or `"本月"` promotions without explicit recurring cues (`每月`/`月月`/`每周`/`每日`) are normalized to `one_time` so past-month offers expire cleanly instead of lingering forever.
+  - Campaign progress units normalize missing thresholds (`targetValue == 0`, no tiers) to `checklist` (avoiding `¥0 / ¥0`), small action counts (`1–5` with bill-view/check-in cues) to `count`, and large spend thresholds (`≥ 200`) to `cny`.
   - URLs and URL path suffixes are filtered out of coupon codes; short URLs are flagged clearly.
   - Undated one-time deals older than **30 days** auto-archive to `Expired` unless manually restored (`userEdited = true`); recurring campaigns stay active across cycles.
 
@@ -75,6 +81,9 @@ flowchart LR
 
 - **Distinct Voucher Protection**: Offers carrying **different coupon/voucher codes** are **never merged** even if they share the same redemption portal URL (e.g., multiple monthly bank voucher codes), ensuring each voucher can be copied and marked `Used` independently.
 - **Campaign Auto-Completion (`findMatchingActiveCampaign`)**: Matches incoming completion/reward messages against active campaigns from the same `issuerName` via bigram/title/reward overlap, advancing campaign progress to 100% and linking the reward card.
-- **Resumable Local SQLite**: `loadProcessedNonFailedKeys()` indexes all non-failed `scan_logs` across the entire table (independent of the 500-item UI view cap) for crash-safe multi-thousand-message resume; supports JSON/Markdown export and 5-second undoable deletion.
+- **Resumable Local SQLite**: Runs in WAL mode with `PRAGMA synchronous = NORMAL` and single-transaction batch log writes (`upsertScanLogs`) to keep `@MainActor` free of per-row `fsync` stalls. `loadProcessedNonFailedKeys()` indexes all non-failed `scan_logs` across the entire table (independent of the 500-item UI view cap) for crash-safe multi-thousand-message resume; supports JSON/Markdown export and 5-second undoable deletion.
 - **Anti-Disturbance Notifications**: Marking a Reward `Used` or a Campaign `Completed` immediately cancels pending and delivered notifications via `NotificationService.cancelReminders(for:)`.
-- **Stability Safeguards**: `SidebarFooterView` (`ScanProgressCard`) is isolated outside `List(.sidebar)`'s `NSOutlineView` hierarchy with 250 ms UI progress throttling and fixed list row header heights, preventing AppKit `OutlineListCoordinator` re-entrant constraint crashes during multi-thousand-message scans.
+- **macOS 26/27 SwiftUI Stability Safeguards**:
+  - `NavigationSplitView` sits directly at the root of `MainWorkspaceView` (never wrapped in an animated `ZStack` and never mutated via dynamic `.safeAreaInset` on split columns); status banners render inside the content column `VStack`, and overlays/toast/menu-bar icons observe state in isolated child views so rapid concurrent scanning never triggers blank split panes or `App.body` invalidation.
+  - `SidebarFooterView` (`ScanProgressCard`) is isolated outside `List(.sidebar)`'s `NSOutlineView` hierarchy with 250 ms UI progress throttling, and `DealListRow` enforces explicit minimum height (`72pt`) + fixed `18pt` header height to prevent `NSTableView`/`OutlineListCoordinator` row squishing or re-entrant constraint crashes during high-speed scans.
+  - Isolated single-item API failures during batch scans log silently to `Scan Log` (raising the global error banner only on `≥ 5` consecutive failures).

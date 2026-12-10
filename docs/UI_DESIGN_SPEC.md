@@ -43,10 +43,10 @@ This specification reflects the implemented native macOS SwiftUI interface built
 
 ### Main Workspace — Middle Column (Deal List, `300–430pt`)
 
-- **Top-Pinned Banner Slot** (`.safeAreaInset(edge: .top)`): Compact two-row `SystemStatusBanner` (full wrapped copy + right-aligned action buttons, zero truncation) for missing FDA, Apple AI issues, or runtime errors.
-- **Inline Type Segmented Bar**: Shown inside `全部优惠` and individual institution tabs (`全部` / `活动` / `奖励`).
+- **Inline Top Banner Slot** (`WorkspaceBannerStack` inside the column `VStack`, avoiding dynamic `.safeAreaInset` mutation on `NavigationSplitView`): Compact two-row `SystemStatusBanner` (full wrapped copy + right-aligned action buttons, zero truncation) for missing FDA, Apple AI issues, or sustained network errors (`≥ 5` consecutive failures).
+- **Inline Type Segmented Bar**: Shown inside `全部优惠`, `即将过期`, `已完成 / 已使用`, `已过期`, and individual institution tabs (`全部` / `活动` / `奖励`).
 - **Unified Toolbar**: Filter/Sort `Menu` (includes `隐藏已完成 / 已使用` toggle on overview & institution tabs), `重扫` (`⌘R`), blank `+` (`新建录入`), and `.searchable` field.
-- **Native Mail-Style Rows** (`.listStyle(.inset)`, fixed 18pt header height):
+- **Native Mail-Style Rows** (`.listStyle(.inset)`, fixed `18pt` header height and `72pt` minimum row height to prevent row collapse during high-speed insertions):
   - *Reward Row*: `gift` icon + `issuerName` + `ExpiryBadge` (or green `已使用` / hover `已使用` & `忽略`), 1–2 line title, benefit summary, source & relative time.
   - *Campaign Row*: `flag.2.crossed` accent icon + `issuerName` + recurrence/stage capsule (e.g., `每月 · 进行中` / `待发奖`), title, **inline thin `ProgressView` bar** (`¥12,450 / ¥20,000`), and hover quick `完成` action.
 - **Selection Continuity**: Switching tabs auto-selects the first matching row; marking an item used/completed or deleting smoothly advances selection to the next remaining row.
@@ -75,6 +75,6 @@ This specification reflects the implemented native macOS SwiftUI interface built
 ### Preferences (`SettingsView`, 4 Tabs)
 
 - `信息来源`: Messages monitoring toggle, live FDA status + `打开系统设置` + `重新检测`, real `SMAppService.mainApp` `开机自动启动` toggle.
-- `AI 引擎`: On-device Apple AI (default offline), Apple PCC (macOS 27+), and Cloud AI API with mandatory **Red Privacy Risk Callout** + first-time confirmation alert, Keychain-backed `SecureField`, and `测试连接`.
+- `AI 引擎`: On-device Apple AI (default offline), Apple PCC (macOS 27+), and Cloud/LAN AI API with automatic local/LAN network indicator (green badge, optional API key) vs. mandatory **Red Privacy Risk Callout** + first-time confirmation alert for public Cloud APIs, Keychain-backed `SecureField`, configurable **批量扫描并发数 (`1–32 路`)** and **快筛每批条数 (`1–24 条/批`)** steppers, and `测试连接`.
 - `关注偏好`: 3 domain toggles (`银行`, `支付平台`, `航司`), natural-language preference editor, excluded keywords.
 - `通知与数据`: New-deal & expiry lead-time notifications, SQLite file size, `导出 JSON` / `导出 Markdown`, `清空已过期`, and confirmed `重置全部数据`.
