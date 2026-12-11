@@ -35,6 +35,21 @@ struct SettingsView: View {
                 }
         }
         .frame(width: 660, height: 500)
+        .overlay(alignment: .bottom) {
+            Group {
+                if let toast = store.toast {
+                    Text(toast.message)
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .glassEffect(.regular, in: Capsule())
+                        .padding(.bottom, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .allowsHitTesting(false)
+            .animation(.smooth, value: store.toast)
+        }
     }
 }
 
@@ -96,6 +111,7 @@ private struct AIEngineSettingsTab: View {
 
     @State private var selectedMode: AIEngineMode = .appleOnDevice
     @State private var apiKeyInput: String = ""
+    @State private var savedAPIKey: String = ""
     @State private var testStatusMessage: String?
     @State private var testSucceeded = false
     @State private var isTesting = false
@@ -179,12 +195,18 @@ private struct AIEngineSettingsTab: View {
                     Picker("服务商预设", selection: Binding(
                         get: { store.settings.cloudProvider },
                         set: { provider in
+                            let oldProvider = store.settings.cloudProvider
+                            if apiKeyInput != savedAPIKey {
+                                try? KeychainService.saveAPIKey(apiKeyInput, for: oldProvider)
+                            }
                             store.updateSettings {
                                 $0.cloudProvider = provider
                                 $0.cloudBaseURL = provider.defaultBaseURL
                                 $0.cloudModel = provider.defaultModel
                             }
-                            apiKeyInput = KeychainService.loadAPIKey(for: provider)
+                            let loaded = KeychainService.loadAPIKey(for: provider)
+                            apiKeyInput = loaded
+                            savedAPIKey = loaded
                         }
                     )) {
                         ForEach(CloudAPIProvider.allCases) { provider in
@@ -202,12 +224,21 @@ private struct AIEngineSettingsTab: View {
                         set: { value in store.updateSettings { $0.cloudModel = value } }
                     ))
 
-                    SecureField(
-                        store.settings.isLocalOrLANEndpoint ? "API Key（局域网接口可留空）" : "API Key（安全存储于 macOS 钥匙串）",
-                        text: $apiKeyInput
-                    )
-                    .onChange(of: apiKeyInput) { _, newKey in
-                        try? KeychainService.saveAPIKey(newKey, for: store.settings.cloudProvider)
+                    HStack(spacing: 8) {
+                        SecureField(
+                            store.settings.isLocalOrLANEndpoint ? "API Key（局域网接口可留空）" : "API Key（安全存储于 macOS 钥匙串）",
+                            text: $apiKeyInput
+                        )
+                        .onSubmit {
+                            persistAPIKey(showFeedback: true)
+                        }
+
+                        Button("保存") {
+                            persistAPIKey(showFeedback: true)
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .disabled(apiKeyInput == savedAPIKey)
                     }
 
                     Stepper(
@@ -265,7 +296,14 @@ private struct AIEngineSettingsTab: View {
         .padding()
         .onAppear {
             selectedMode = store.settings.aiEngineMode
-            apiKeyInput = KeychainService.loadAPIKey(for: store.settings.cloudProvider)
+            let loaded = KeychainService.loadAPIKey(for: store.settings.cloudProvider)
+            apiKeyInput = loaded
+            savedAPIKey = loaded
+        }
+        .onDisappear {
+            if apiKeyInput != savedAPIKey {
+                persistAPIKey(showFeedback: false)
+            }
         }
         .alert("确认启用云端 AI API？", isPresented: $showCloudPrivacyAlert) {
             Button("继续启用云端 API", role: .destructive) {
@@ -282,7 +320,24 @@ private struct AIEngineSettingsTab: View {
         }
     }
 
+    private func persistAPIKey(showFeedback: Bool) {
+        do {
+            try KeychainService.saveAPIKey(apiKeyInput, for: store.settings.cloudProvider)
+            savedAPIKey = apiKeyInput
+            if showFeedback {
+                store.showToast("API Key 已保存到钥匙串")
+            }
+        } catch {
+            if showFeedback {
+                store.showToast("保存 API Key 失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
     private func testConnection() {
+        if apiKeyInput != savedAPIKey {
+            persistAPIKey(showFeedback: false)
+        }
         isTesting = true
         testStatusMessage = nil
         let currentSettings = store.settings
@@ -374,7 +429,13 @@ private struct PreferencesSettingsTab: View {
 
 private struct NotificationsAndDataSettingsTab: View {
     @Bindable var store: DealStore
+    @State private var showClearExpiredConfirm = false
     @State private var showResetConfirm = false
+
+    private var isSyncing: Bool {
+        if case .syncing = store.cloudKitSyncStatus { return true }
+        return false
+    }
 
     var body: some View {
         Form {
@@ -408,11 +469,12 @@ private struct NotificationsAndDataSettingsTab: View {
                             .lineLimit(2)
                             .multilineTextAlignment(.trailing)
                         if store.settings.cloudKitSyncEnabled {
-                            Button("立即同步") {
+                            Button(isSyncing ? "同步中…" : "立即同步") {
                                 Task { await store.triggerCloudKitSyncNow() }
                             }
                             .buttonStyle(.glass)
                             .controlSize(.small)
+                            .disabled(isSyncing)
                         }
                     }
                 }
@@ -464,7 +526,7 @@ private struct NotificationsAndDataSettingsTab: View {
                         .buttonStyle(.glass)
                     Button("导出 Markdown") { exportData(asJSON: false) }
                         .buttonStyle(.glass)
-                    Button("清空已过期") { store.clearExpiredDeals() }
+                    Button("清空已过期") { showClearExpiredConfirm = true }
                         .buttonStyle(.glass)
                     Spacer()
                     Button("重置全部数据", role: .destructive) {
@@ -476,6 +538,12 @@ private struct NotificationsAndDataSettingsTab: View {
         }
         .formStyle(.grouped)
         .padding()
+        .alert("确认清空所有已过期优惠？", isPresented: $showClearExpiredConfirm) {
+            Button("清空已过期", role: .destructive) { store.clearExpiredDeals() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除所有已超过截止时间的优惠条目，并同步清理 iCloud 上的对应记录。")
+        }
         .alert("确认重置全部本地数据？", isPresented: $showResetConfirm) {
             Button("全部清空", role: .destructive) { store.resetAllLocalData() }
             Button("取消", role: .cancel) {}

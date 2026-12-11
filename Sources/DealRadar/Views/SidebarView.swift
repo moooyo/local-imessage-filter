@@ -144,10 +144,23 @@ private struct SidebarFooterView: View {
                 Circle()
                     .fill(statusDotColor)
                     .frame(width: 7, height: 7)
-                Text(statusSummaryText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if store.permissionStatus != .authorized && store.isFDABannerDismissed {
+                    Button {
+                        store.isFDABannerDismissed = false
+                    } label: {
+                        Text("未授权 · 显示提示")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .help("重新显示完全磁盘访问权限引导横幅")
+                } else {
+                    Text(statusSummaryText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 Spacer()
                 SettingsLink {
                     Image(systemName: "gearshape")

@@ -4,6 +4,8 @@ import SwiftUI
 struct MenuBarPopoverView: View {
     @Bindable var store: DealStore
     @Environment(\.openWindow) private var openWindow
+    @State private var inlineFeedback: String?
+    @State private var feedbackTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -16,13 +18,21 @@ struct MenuBarPopoverView: View {
                         .font(.subheadline.weight(.semibold))
                 }
                 Spacer()
-                Toggle("", isOn: Binding(
-                    get: { store.settings.messagesMonitoringEnabled },
-                    set: { val in store.updateSettings { $0.messagesMonitoringEnabled = val } }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
+                if store.permissionStatus != .authorized {
+                    Button("去授权") {
+                        MessagesReaderService.openFullDiskAccessSettings()
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.small)
+                } else {
+                    Toggle("", isOn: Binding(
+                        get: { store.settings.messagesMonitoringEnabled },
+                        set: { val in store.updateSettings { $0.messagesMonitoringEnabled = val } }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
 
                 Button {
                     activateMainWindow()
@@ -32,6 +42,14 @@ struct MenuBarPopoverView: View {
                 .buttonStyle(.glass)
                 .controlSize(.small)
                 .help("打开主窗口")
+            }
+
+            if let progress = store.scanProgress {
+                ScanProgressCard(
+                    progress: progress,
+                    onTogglePause: { store.togglePauseScan() },
+                    onCancel: { store.cancelBatchScan() }
+                )
             }
 
             VStack(spacing: 8) {
@@ -63,6 +81,22 @@ struct MenuBarPopoverView: View {
                 .buttonStyle(.glass)
             }
 
+            if let inlineFeedback {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.caption)
+                    Text(inlineFeedback)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .transition(.opacity)
+            }
+
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
@@ -79,8 +113,7 @@ struct MenuBarPopoverView: View {
                     ForEach(store.menuBarHighlights) { deal in
                         HStack(spacing: 6) {
                             Button {
-                                store.selectedDestination = deal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
-                                store.selectDeal(deal.id)
+                                store.navigateToDeal(deal)
                                 activateMainWindow()
                             } label: {
                                 HStack(spacing: 8) {
@@ -114,8 +147,29 @@ struct MenuBarPopoverView: View {
                             }
                             .buttonStyle(.plain)
 
+                            if deal.offerKind == .reward {
+                                if let code = deal.primaryCodeValue, !code.isEmpty {
+                                    Button("复制码") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(code, forType: .string)
+                                        showFeedback("已复制券码：\(code)")
+                                    }
+                                    .buttonStyle(.glass)
+                                    .controlSize(.mini)
+                                    .fixedSize()
+                                } else if let url = deal.primaryLaunchURL {
+                                    Button("直达") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                    .buttonStyle(.glass)
+                                    .controlSize(.mini)
+                                    .fixedSize()
+                                }
+                            }
+
                             Button {
                                 store.markDealAsUsed(deal.id)
+                                showFeedback(deal.offerKind == .campaign ? "已标为完成：\(deal.title)" : "已标为已使用：\(deal.title)")
                             } label: {
                                 Image(systemName: "checkmark.circle")
                                     .font(.caption)
@@ -134,11 +188,11 @@ struct MenuBarPopoverView: View {
                 Button {
                     Task { await store.pollNewMessages() }
                 } label: {
-                    Label("立即扫描", systemImage: "arrow.clockwise")
+                    Label(store.scanProgress != nil ? "扫描中…" : "立即扫描", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
-                .disabled(store.permissionStatus != .authorized)
+                .disabled(store.permissionStatus != .authorized || store.scanProgress != nil)
 
                 Spacer()
 
@@ -148,7 +202,21 @@ struct MenuBarPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 340)
+        .frame(width: 360)
+        .animation(.snappy, value: inlineFeedback)
+        .onDisappear {
+            feedbackTask?.cancel()
+        }
+    }
+
+    private func showFeedback(_ text: String) {
+        inlineFeedback = text
+        feedbackTask?.cancel()
+        feedbackTask = Task {
+            try? await Task.sleep(for: .seconds(2.2))
+            guard !Task.isCancelled else { return }
+            inlineFeedback = nil
+        }
     }
 
     private var statusColor: Color {

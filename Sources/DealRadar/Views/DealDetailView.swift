@@ -153,7 +153,7 @@ struct DealDetailView: View {
 
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
+            FlowLayout(spacing: 8, lineSpacing: 6) {
                 Menu {
                     Button {
                         store.convertOfferKind(deal.id, to: .campaign)
@@ -180,16 +180,19 @@ struct DealDetailView: View {
                 .fixedSize()
                 .help("点击切换「活动 / 奖励」类型")
 
-                Label(deal.issuerName, systemImage: deal.domain.symbolName)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Label(deal.issuerName, systemImage: deal.domain.symbolName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
 
-                Text("·")
-                    .foregroundStyle(.tertiary)
+                    Text("·")
+                        .foregroundStyle(.tertiary)
 
-                Text(deal.domain.displayName)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    Text(deal.domain.displayName)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize()
 
                 if deal.isDone {
                     Label(deal.offerKind == .campaign ? "已完成" : "已使用", systemImage: "checkmark.circle.fill")
@@ -198,6 +201,7 @@ struct DealDetailView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Color.green.opacity(0.14), in: Capsule())
+                        .fixedSize()
                 } else if deal.needsReview {
                     Label("待核对", systemImage: "exclamationmark.circle.fill")
                         .font(.caption.weight(.medium))
@@ -205,6 +209,7 @@ struct DealDetailView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Color.orange.opacity(0.14), in: Capsule())
+                        .fixedSize()
                 }
 
                 if deal.sourceKind == .snippetRescan {
@@ -214,6 +219,7 @@ struct DealDetailView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .fixedSize()
                 }
             }
 
@@ -234,7 +240,7 @@ struct DealDetailView: View {
                 .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
-            HStack(spacing: 16) {
+            FlowLayout(spacing: 14, lineSpacing: 6) {
                 if deal.offerKind == .campaign, let c = deal.campaign, c.recurrence != .oneTime {
                     Label(
                         c.recurrenceNote.isEmpty ? "\(c.recurrence.displayName)循环 · \(c.periodKey)" : "\(c.recurrence.displayName)（\(c.recurrenceNote)）· \(c.periodKey)",
@@ -474,7 +480,7 @@ struct DealDetailView: View {
                     }
                 }
 
-                HStack(spacing: 8) {
+                FlowLayout(spacing: 8, lineSpacing: 8) {
                     if hasNumericProgress {
                         Button {
                             progressInputMode = 0
@@ -486,6 +492,7 @@ struct DealDetailView: View {
                         }
                         .buttonStyle(.glass)
                         .controlSize(.small)
+                        .fixedSize()
                         .popover(isPresented: $showManualProgressPopover, arrowEdge: .bottom) {
                             manualProgressPopover(campaign: campaign)
                         }
@@ -498,6 +505,7 @@ struct DealDetailView: View {
                     }
                     .buttonStyle(.glassProminent)
                     .controlSize(.small)
+                    .fixedSize()
 
                     if currentStage != .awaitingPayout && currentStage != .completed {
                         Button {
@@ -514,9 +522,8 @@ struct DealDetailView: View {
                         }
                         .buttonStyle(.glass)
                         .controlSize(.small)
+                        .fixedSize()
                     }
-
-                    Spacer()
                 }
 
                 if hasNumericProgress {
@@ -565,11 +572,16 @@ struct DealDetailView: View {
                                             .map { String($0).filter(\.isNumber) }
                                             .filter { $0.count == 4 }
                                         updated.allowedCardLast4s = Set(cards)
-                                        if let minVal = Double(ruleMinAmountText.trimmingCharacters(in: .whitespaces)), minVal > 0 {
+                                        let cleanedMin = ruleMinAmountText
+                                            .replacingOccurrences(of: ",", with: "")
+                                            .trimmingCharacters(in: .whitespaces)
+                                        if let minVal = Double(cleanedMin), minVal > 0 {
                                             updated.minSingleAmount = minVal
                                         } else {
                                             updated.minSingleAmount = nil
                                         }
+                                        ruleCardLast4Text = updated.allowedCardLast4s.sorted().joined(separator: ",")
+                                        ruleMinAmountText = updated.minSingleAmount.map { formatPlainNumber($0) } ?? ""
                                         store.updateCampaignAutoMatchRules(deal.id, rules: updated)
                                     }
                                     .buttonStyle(.glass)
@@ -955,20 +967,26 @@ struct DealDetailView: View {
                 .textFieldStyle(.roundedBorder)
 
             HStack {
+                let parsedProgressValue = Double(
+                    progressNumberText
+                        .replacingOccurrences(of: ",", with: "")
+                        .trimmingCharacters(in: .whitespaces)
+                )
                 Spacer()
                 Button("取消") { showManualProgressPopover = false }
                     .buttonStyle(.glass)
                 Button("保存") {
-                    if let val = Double(progressNumberText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)) {
+                    if let val = parsedProgressValue {
                         if progressInputMode == 0 {
                             store.setCampaignProgress(deal.id, currentValue: val, note: progressNoteText, sourceLabel: "手动更新")
                         } else {
                             store.addCampaignProgressDelta(deal.id, delta: val, note: progressNoteText)
                         }
+                        showManualProgressPopover = false
                     }
-                    showManualProgressPopover = false
                 }
                 .buttonStyle(.glassProminent)
+                .disabled(parsedProgressValue == nil)
             }
         }
         .padding(16)
@@ -1030,8 +1048,7 @@ struct DealDetailView: View {
                             .foregroundStyle(.secondary)
                         ForEach(linkedRewards) { reward in
                             Button {
-                                store.selectedDestination = .pendingRewards
-                                store.selectDeal(reward.id)
+                                store.navigateToDeal(reward)
                             } label: {
                                 HStack {
                                     Image(systemName: "gift.fill")
@@ -1122,47 +1139,41 @@ struct DealDetailView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else {
-                HStack(alignment: .center, spacing: 0) {
-                    VStack(spacing: 0) {
-                        ForEach(Array(displayEntries.enumerated()), id: \.element.id) { index, entry in
-                            actionEntryRow(entry, hasInlineQR: inlineQRLink?.id == entry.id)
-                            if index < displayEntries.count - 1 {
-                                Divider()
-                                    .padding(.leading, 40)
-                            }
+                let entriesList = VStack(spacing: 0) {
+                    ForEach(Array(displayEntries.enumerated()), id: \.element.id) { index, entry in
+                        actionEntryRow(entry, hasInlineQR: inlineQRLink?.id == entry.id)
+                        if index < displayEntries.count - 1 {
+                            Divider()
+                                .padding(.leading, 40)
                         }
                     }
+                }
 
+                Group {
                     if let qrTarget = inlineQRLink,
                        let qrImage = VisionOCRService.generateQRCodeImage(from: qrTarget.value, dimension: 220) {
-                        Divider()
-                            .padding(.vertical, 10)
-                        Button {
-                            qrPopoverEntryID = qrTarget.id
-                        } label: {
-                            VStack(spacing: 5) {
-                                Image(nsImage: qrImage)
-                                    .interpolation(.none)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: 88, height: 88)
-                                    .padding(6)
-                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                Text("手机扫码")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .center, spacing: 0) {
+                                entriesList
+                                    .frame(minWidth: 380, maxWidth: .infinity)
+                                Divider()
+                                    .padding(.vertical, 10)
+                                inlineQRButton(qrTarget: qrTarget, qrImage: qrImage)
+                                    .fixedSize()
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
+
+                            VStack(spacing: 0) {
+                                entriesList
+                                Divider()
+                                HStack {
+                                    Spacer()
+                                    inlineQRButton(qrTarget: qrTarget, qrImage: qrImage)
+                                    Spacer()
+                                }
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .help("直接手机扫码打开，或点击放大二维码")
-                        .popover(isPresented: Binding(
-                            get: { qrPopoverEntryID == qrTarget.id },
-                            set: { if !$0 && qrPopoverEntryID == qrTarget.id { qrPopoverEntryID = nil } }
-                        ), arrowEdge: .bottom) {
-                            qrPopoverView(for: qrTarget.value, title: qrTarget.displayHost ?? "活动链接")
-                        }
+                    } else {
+                        entriesList
                     }
                 }
                 .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -1171,6 +1182,35 @@ struct DealDetailView: View {
                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
                 )
             }
+        }
+    }
+
+    private func inlineQRButton(qrTarget: ActionEntry, qrImage: NSImage) -> some View {
+        Button {
+            qrPopoverEntryID = qrTarget.id
+        } label: {
+            VStack(spacing: 5) {
+                Image(nsImage: qrImage)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 88, height: 88)
+                    .padding(6)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                Text("手机扫码")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .buttonStyle(.plain)
+        .help("直接手机扫码打开，或点击放大二维码")
+        .popover(isPresented: Binding(
+            get: { qrPopoverEntryID == qrTarget.id },
+            set: { if !$0 && qrPopoverEntryID == qrTarget.id { qrPopoverEntryID = nil } }
+        ), arrowEdge: .bottom) {
+            qrPopoverView(for: qrTarget.value, title: qrTarget.displayHost ?? "活动链接")
         }
     }
 
@@ -1265,6 +1305,7 @@ struct DealDetailView: View {
                 .buttonStyle(.glassProminent)
                 .tint(isCopied ? .green : .accentColor)
                 .controlSize(.small)
+                .fixedSize()
 
             case .link:
                 HStack(spacing: 6) {
@@ -1303,6 +1344,7 @@ struct DealDetailView: View {
                         .controlSize(.small)
                     }
                 }
+                .fixedSize()
 
             case .qrCode:
                 HStack(spacing: 6) {
@@ -1332,6 +1374,7 @@ struct DealDetailView: View {
                         .controlSize(.small)
                     }
                 }
+                .fixedSize()
 
             case .steps:
                 EmptyView()
@@ -1439,6 +1482,15 @@ struct DealDetailView: View {
             let displayedText = showOCRText && !deal.ocrText.isEmpty ? deal.ocrText : deal.rawText
             if !displayedText.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
+                    SelectableTextView(text: displayedText, selectedSnippet: $selectedSnippet)
+                        .frame(minHeight: 56, maxHeight: 200)
+                        .padding(10)
+                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                        )
+
                     if !selectedSnippet.isEmpty {
                         HStack {
                             Text("已选中 \(selectedSnippet.count) 字")
@@ -1460,17 +1512,8 @@ struct DealDetailView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .glassEffect(.regular, in: Capsule())
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
-
-                    SelectableTextView(text: displayedText, selectedSnippet: $selectedSnippet)
-                        .frame(minHeight: 56, maxHeight: 200)
-                        .padding(10)
-                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
-                        )
 
                     Text("提示：用鼠标划选原文中的某一段，可单独提取为一条新活动或奖励。")
                         .font(.caption2)
@@ -1610,6 +1653,7 @@ private struct ProgressImportSheet: View {
     @State private var inputText = ""
     @State private var imageURLs: [URL] = []
     @State private var isAnalyzing = false
+    @State private var parseTask: Task<Void, Never>?
     @State private var errorMessage: String?
 
     var body: some View {
@@ -1641,6 +1685,13 @@ private struct ProgressImportSheet: View {
                     ProgressView().controlSize(.large)
                     Text("正在用 AI 解析当前活动进度…")
                         .font(.headline)
+                    Button("取消") {
+                        parseTask?.cancel()
+                        parseTask = nil
+                        isAnalyzing = false
+                    }
+                    .buttonStyle(.glass)
+                    .padding(.top, 4)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -1690,6 +1741,7 @@ private struct ProgressImportSheet: View {
                                             .offset(x: 4, y: -4)
                                         }
                                         .padding(.top, 4)
+                                        .padding(.trailing, 6)
                                     }
                                 }
                             }
@@ -1750,16 +1802,23 @@ private struct ProgressImportSheet: View {
                 imageURLs.append(url)
             }
         }
+        .onDisappear {
+            parseTask?.cancel()
+            parseTask = nil
+        }
     }
 
     private func runProgressParse() {
+        parseTask?.cancel()
         isAnalyzing = true
         errorMessage = nil
         let text = inputText
         let urls = imageURLs
-        Task {
+        parseTask = Task {
             let result = await store.updateCampaignProgressFromInput(deal.id, text: text, imageURLs: urls)
+            guard !Task.isCancelled else { return }
             isAnalyzing = false
+            parseTask = nil
             switch result {
             case .success:
                 dismiss()
@@ -1830,11 +1889,16 @@ private struct DealEditSheet: View {
         let c = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
         _campaignRecurrence = State(initialValue: c.recurrence)
         _campaignUnit = State(initialValue: c.progressUnit)
-        _currentValText = State(initialValue: c.currentValue > 0 ? String(format: "%.0f", c.currentValue) : "")
-        _targetValText = State(initialValue: c.targetValue > 0 ? String(format: "%.0f", c.targetValue) : "")
+        _currentValText = State(initialValue: c.currentValue > 0 ? Self.formatPlainNumber(c.currentValue) : "")
+        _targetValText = State(initialValue: c.targetValue > 0 ? Self.formatPlainNumber(c.targetValue) : "")
         _rewardDesc = State(initialValue: c.rewardDescription)
         _payoutTiming = State(initialValue: c.payoutTiming)
         self.onSave = onSave
+    }
+
+    private var canSave: Bool {
+        !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !draft.issuerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -1877,11 +1941,64 @@ private struct DealEditSheet: View {
                                 Text(u.displayName).tag(u)
                             }
                         }
-                        TextField("当前进度数值", text: $currentValText)
-                        TextField("目标达标数值", text: $targetValText)
+                        if campaignUnit != .checklist {
+                            TextField("当前进度数值", text: $currentValText)
+                            TextField("目标达标数值", text: $targetValText)
+                        }
                         TextField("达标奖励内容", text: $rewardDesc)
                         TextField("奖励发放时间 / 规则", text: $payoutTiming)
                     }
+                }
+
+                Section("入口与券码") {
+                    if draft.actionEntries.isEmpty {
+                        Text("暂无核销入口或券码，可点击下方添加。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach($draft.actionEntries) { $entry in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Picker("类型", selection: $entry.kind) {
+                                        ForEach(ActionEntryKind.allCases, id: \.self) { kind in
+                                            Text(kind.displayName).tag(kind)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 120)
+
+                                    TextField("标签（如 优惠码 / 报名链接）", text: $entry.label)
+                                        .textFieldStyle(.roundedBorder)
+
+                                    Button(role: .destructive) {
+                                        let idToRemove = entry.id
+                                        draft.actionEntries.removeAll { $0.id == idToRemove }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.secondary)
+                                    .help("删除此入口")
+                                }
+
+                                TextField("内容（券码、口令、链接或步骤）", text: $entry.value)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+
+                    Button {
+                        draft.actionEntries.append(ActionEntry(
+                            kind: .couponCode,
+                            label: "优惠码",
+                            value: "",
+                            verifiedInSource: true
+                        ))
+                    } label: {
+                        Label("添加入口 / 券码", systemImage: "plus.circle")
+                    }
+                    .buttonStyle(.borderless)
                 }
 
                 Toggle("设置截止时间", isOn: $hasExpireTime)
@@ -1902,22 +2019,45 @@ private struct DealEditSheet: View {
             Divider()
 
             HStack {
+                if !canSave {
+                    Text("请填写机构名称和标题")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 Spacer()
                 Button("取消") { dismiss() }
                     .buttonStyle(.glass)
                 Button("保存") {
+                    draft.issuerName = draft.issuerName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    draft.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
                     draft.expireTime = hasExpireTime ? expireDate : nil
                     draft.conditions = conditionsText
                         .components(separatedBy: .newlines)
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
+                    draft.actionEntries = draft.actionEntries.compactMap { entry in
+                        var cleaned = entry
+                        cleaned.label = entry.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        cleaned.value = entry.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if cleaned.label.isEmpty {
+                            cleaned.label = cleaned.kind.displayName
+                        }
+                        if cleaned.value.isEmpty && cleaned.imagePath == nil {
+                            return nil
+                        }
+                        return cleaned
+                    }
                     draft.needsReview = false
                     if draft.offerKind == .campaign {
                         var c = draft.campaign ?? CampaignDetails()
                         c.recurrence = campaignRecurrence
                         c.progressUnit = campaignUnit
-                        c.currentValue = Double(currentValText.replacingOccurrences(of: ",", with: "")) ?? c.currentValue
-                        c.targetValue = Double(targetValText.replacingOccurrences(of: ",", with: "")) ?? c.targetValue
+                        if campaignUnit != .checklist {
+                            let curClean = currentValText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
+                            let tgtClean = targetValText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
+                            c.currentValue = Double(curClean) ?? c.currentValue
+                            c.targetValue = Double(tgtClean) ?? c.targetValue
+                        }
                         c.rewardDescription = rewardDesc
                         c.payoutTiming = payoutTiming
                         draft.campaign = c
@@ -1928,9 +2068,14 @@ private struct DealEditSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.glassProminent)
+                .disabled(!canSave)
             }
             .padding()
         }
-        .frame(width: 480, height: 560)
+        .frame(minWidth: 500, idealWidth: 520, minHeight: 540, idealHeight: 620)
+    }
+
+    private static func formatPlainNumber(_ val: Double) -> String {
+        val.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f", val) : String(format: "%.2f", val)
     }
 }

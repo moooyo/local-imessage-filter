@@ -12,6 +12,18 @@ public enum QuickImportOutcome: Sendable {
     case failed(String)
 }
 
+public struct ToastState: Equatable, Sendable {
+    public let id: UUID
+    public let message: String
+    public let showsUndoDelete: Bool
+
+    public init(id: UUID = UUID(), message: String, showsUndoDelete: Bool = false) {
+        self.id = id
+        self.message = message
+        self.showsUndoDelete = showsUndoDelete
+    }
+}
+
 @Observable
 @MainActor
 public final class DealStore {
@@ -93,7 +105,9 @@ public final class DealStore {
 
     public var scanProgress: ScanProgress?
     public var globalErrorBanner: String?
-    public var toastMessage: String?
+    public var isFDABannerDismissed: Bool = false
+    public var toast: ToastState?
+    public var toastMessage: String? { toast?.message }
     public var recentlyDeletedDeal: DealItem?
     public var reanalyzingDealID: UUID?
     public var pendingUndoDeal: (id: UUID, previous: DealItem)?
@@ -425,6 +439,9 @@ public final class DealStore {
 
     public func refreshSystemStatus() {
         permissionStatus = messagesReader.checkPermission()
+        if permissionStatus == .authorized {
+            isFDABannerDismissed = false
+        }
         appleAIStatus = aiAnalyzer.checkAppleAIAvailability()
         applePCCAvailable = aiAnalyzer.isApplePCCAvailable()
 
@@ -539,16 +556,60 @@ public final class DealStore {
         selectedDealDetail?.deal
     }
 
-    public func showToast(_ message: String, duration: Double = 3.0, keepUndoDelete: Bool = false) {
-        toastMessage = message
+    public func destination(for summary: DealSummaryRow) -> SidebarDestination {
+        if summary.isDone {
+            return .completed
+        }
+        if summary.isEffectivelyExpired() {
+            return .expired
+        }
+        if summary.isIgnored {
+            return .allDeals
+        }
+        return summary.offerKind == .campaign ? .activeCampaigns : .pendingRewards
+    }
+
+    public func destination(for deal: DealItem) -> SidebarDestination {
+        if deal.isDone {
+            return .completed
+        }
+        if deal.isEffectivelyExpired() {
+            return .expired
+        }
+        if deal.isIgnored {
+            return .allDeals
+        }
+        return deal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
+    }
+
+    public func navigateToDeal(_ summary: DealSummaryRow) {
+        selectedDestination = destination(for: summary)
+        selectDeal(summary.id)
+    }
+
+    public func openDealByID(_ dealID: UUID) {
+        Task { [weak self, repository] in
+            guard let self else { return }
+            guard let deal = await repository.loadDeal(id: dealID) else {
+                self.showToast("未找到对应优惠，可能已被删除")
+                return
+            }
+            self.selectedDestination = self.destination(for: deal)
+            self.selectDeal(deal.id)
+        }
+    }
+
+    public func showToast(_ message: String, duration: Double = 3.0, showsUndoDelete: Bool = false) {
+        if !showsUndoDelete {
+            recentlyDeletedDeal = nil
+        }
+        toast = ToastState(message: message, showsUndoDelete: showsUndoDelete)
         toastClearTask?.cancel()
         toastClearTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(duration))
             guard !Task.isCancelled else { return }
-            self?.toastMessage = nil
-            if !keepUndoDelete {
-                self?.recentlyDeletedDeal = nil
-            }
+            self?.toast = nil
+            self?.recentlyDeletedDeal = nil
         }
     }
 }

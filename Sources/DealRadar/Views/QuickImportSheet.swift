@@ -10,6 +10,7 @@ struct QuickImportSheet: View {
     @State private var imageURLs: [URL] = []
     @State private var sourceNote: String = ""
     @State private var isAnalyzing = false
+    @State private var analysisTask: Task<Void, Never>?
     @State private var isDropTargeted = false
     @State private var outcome: QuickImportOutcome?
 
@@ -33,6 +34,10 @@ struct QuickImportSheet: View {
         .onAppear {
             inputText = store.quickImportInitialText
             imageURLs = store.quickImportInitialImageURLs
+        }
+        .onDisappear {
+            analysisTask?.cancel()
+            analysisTask = nil
         }
     }
 
@@ -103,6 +108,7 @@ struct QuickImportSheet: View {
                                         .offset(x: 4, y: -4)
                                     }
                                     .padding(.top, 4)
+                                    .padding(.trailing, 6)
                                 }
                             }
                         }
@@ -182,6 +188,11 @@ struct QuickImportSheet: View {
             Text("当前引擎：\(store.activeEngineLabel)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            Button("取消") {
+                cancelAnalysis()
+            }
+            .buttonStyle(.glass)
+            .padding(.top, 4)
         }
         .padding(32)
     }
@@ -303,8 +314,9 @@ struct QuickImportSheet: View {
                         var forced = candidate
                         forced.needsReview = true
                         forced.userEdited = true
-                        if forced.title.isEmpty {
-                            forced.title = String(inputText.prefix(36))
+                        if forced.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            forced.title = trimmed.isEmpty ? "手动收录图片优惠" : String(trimmed.prefix(36))
                         }
                         store.commitManualDeal(forced, mergeInto: nil)
                         dismiss()
@@ -382,21 +394,30 @@ struct QuickImportSheet: View {
     }
 
     private func startAnalysis() {
+        analysisTask?.cancel()
         isAnalyzing = true
         outcome = nil
         let text = inputText
         let urls = imageURLs
         let note = sourceNote
 
-        Task {
+        analysisTask = Task {
             let result = await store.runQuickImport(text: text, imageURLs: urls, sourceNote: note)
+            guard !Task.isCancelled else { return }
             isAnalyzing = false
+            analysisTask = nil
             if case .saved = result {
                 dismiss()
             } else {
                 outcome = result
             }
         }
+    }
+
+    private func cancelAnalysis() {
+        analysisTask?.cancel()
+        analysisTask = nil
+        isAnalyzing = false
     }
 
     private func pasteFromClipboard() {

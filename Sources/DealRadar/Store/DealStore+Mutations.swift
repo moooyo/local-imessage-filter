@@ -284,8 +284,8 @@ extension DealStore {
             if self.selectedDealID == dealID, let priorIndex {
                 self.advanceSelectionAfterRemoval(removedID: dealID, priorIndex: priorIndex)
             }
+            self.showToast("已删除「\(String(titlePreview.prefix(18)))」", duration: 5, showsUndoDelete: removed != nil)
         }
-        showToast("已删除「\(String(titlePreview.prefix(18)))」", duration: 5, keepUndoDelete: true)
     }
 
     public func undoDeleteDeal() {

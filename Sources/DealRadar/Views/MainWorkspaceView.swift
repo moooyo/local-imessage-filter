@@ -125,7 +125,7 @@ struct WorkspaceBannerStack: View {
     var body: some View {
         if hasAnyBanner {
             VStack(spacing: 6) {
-                if store.permissionStatus != .authorized {
+                if store.permissionStatus != .authorized && !store.isFDABannerDismissed {
                     SystemStatusBanner(
                         tone: .warning,
                         message: "未获得「完全磁盘访问权限」，信息自动监控已暂停，粘贴扫描仍可正常使用。",
@@ -133,7 +133,7 @@ struct WorkspaceBannerStack: View {
                         primaryAction: { MessagesReaderService.openFullDiskAccessSettings() },
                         secondaryActionTitle: "重新检测",
                         secondaryAction: { store.refreshSystemStatus() },
-                        onDismiss: nil
+                        onDismiss: { store.isFDABannerDismissed = true }
                     )
                 }
 
@@ -146,6 +146,7 @@ struct WorkspaceBannerStack: View {
                         primaryAction: { store.refreshSystemStatus() },
                         secondaryActionTitle: nil,
                         secondaryAction: nil,
+                        settingsLinkTitle: "切换引擎",
                         onDismiss: nil
                     )
                 }
@@ -169,7 +170,7 @@ struct WorkspaceBannerStack: View {
     }
 
     private var hasAnyBanner: Bool {
-        store.permissionStatus != .authorized
+        (store.permissionStatus != .authorized && !store.isFDABannerDismissed)
         || (store.settings.aiEngineMode == .appleOnDevice && !store.appleAIStatus.isAvailable)
         || store.globalErrorBanner != nil
     }
@@ -211,11 +212,11 @@ private struct ToastOverlayView: View {
 
     var body: some View {
         Group {
-            if let toast = store.toastMessage {
+            if let toast = store.toast {
                 HStack(spacing: 10) {
-                    Text(toast)
+                    Text(toast.message)
                         .font(.callout.weight(.medium))
-                    if store.recentlyDeletedDeal != nil {
+                    if toast.showsUndoDelete && store.recentlyDeletedDeal != nil {
                         Button("撤销") {
                             store.undoDeleteDeal()
                         }
@@ -230,7 +231,7 @@ private struct ToastOverlayView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.smooth, value: store.toastMessage)
+        .animation(.smooth, value: store.toast)
     }
 }
 
