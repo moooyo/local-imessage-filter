@@ -4,7 +4,7 @@ import Foundation
 
 extension DealRadarEvalMain {
     private enum ReplayPoolEvent: Sendable {
-        case triageCompleted(rejected: Int, hits: [WeChatMessageBundle], failed: [WeChatMessageBundle])
+        case triageCompleted(rejected: [WeChatMessageBundle], hits: [WeChatMessageBundle], failed: [WeChatMessageBundle])
         case extractionCompleted(
             bundle: WeChatMessageBundle,
             results: [DealAnalysisResult],
@@ -160,60 +160,109 @@ extension DealRadarEvalMain {
             activeDeals = liveDeals
         }
 
-        // Phase 1: Parallel `.dat` decode + Apple Vision OCR/QR on all image bundles (~1-2s total!)
+        // Phase 1: Bounded-parallel (8-way) `.dat` decode to temp scratch + Apple Vision OCR/QR on image bundles!
+        // Only images belonging to confirmed `isDeal == true` bundles are later ingested into live `AttachmentStore`,
+        // keeping `Application Support/DealRadar/Attachments` 100% free of chat memes & bill screenshots.
         let ocrStart = Date()
+        let tempImgDir = sandboxDir.appendingPathComponent("ocr_scratch", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempImgDir, withIntermediateDirectories: true)
+
+        // When `--write-live` is active, skip bundles already recorded in live `deals` or non-failed `scan_logs`.
+        var activeBundles = bundles
+        var skippedExistingCount = 0
+        if writeLive {
+            let dealKeys = await repo.loadDealDeduplicationKeys()
+            let logKeys = await repo.loadProcessedNonFailedKeys()
+            var filtered: [WeChatMessageBundle] = []
+            filtered.reserveCapacity(bundles.count)
+            for b in bundles {
+                let allInDeals = b.allSourceMessageIDs.allSatisfy { dealKeys.messageIDs.contains($0) }
+                let allInLogs = b.allSourceMessageIDs.allSatisfy { logKeys.messageIDs.contains($0) }
+                if allInDeals || allInLogs {
+                    skippedExistingCount += 1
+                } else {
+                    filtered.append(b)
+                }
+            }
+            activeBundles = filtered
+            if skippedExistingCount > 0 {
+                print("Idempotency Skip (live DB): skipped \(skippedExistingCount) already-processed bundles, remaining \(activeBundles.count)")
+            }
+        }
+        let activeImageBundles = activeBundles.filter(\.hasImages)
+
         var ocrByBundleID: [String: String] = [:]
-        var pathsByBundleID: [String: [String]] = [:]
+        var tempPathsByBundleID: [String: [String]] = [:]
         var totalImageAttempts = 0
         var totalImageDecoded = 0
         var totalQRCodes = 0
         let accountSnap = fetched.account
 
         await withTaskGroup(of: (String, [String], String, Int, Int, Int).self) { ocrGroup in
-            for bundle in imageBundles {
-                ocrGroup.addTask {
-                    var persistedPaths: [String] = []
-                    var seen = Set<String>()
-                    var attempted = 0
-                    var decoded = 0
-                    for imgMsg in bundle.imageMessages {
-                        attempted += 1
-                        if let imgData = await reader.decodeImageData(for: imgMsg, account: accountSnap, config: config),
-                           let stored = try? await repo.attachments.ingestImageData(imgData) {
-                            decoded += 1
-                            if seen.insert(stored.fileURL.path).inserted {
-                                persistedPaths.append(stored.fileURL.path)
+            var nextImgIdx = 0
+            var activeOCR = 0
+            let maxOCRConcurrency = 8
+
+            func fillOCR(into ocrGroup: inout TaskGroup<(String, [String], String, Int, Int, Int)>) {
+                while activeOCR < maxOCRConcurrency && nextImgIdx < activeImageBundles.count {
+                    let bundle = activeImageBundles[nextImgIdx]
+                    nextImgIdx += 1
+                    activeOCR += 1
+                    ocrGroup.addTask {
+                        var scratchPaths: [String] = []
+                        var attempted = 0
+                        var decoded = 0
+                        for (idx, imgMsg) in bundle.imageMessages.enumerated() {
+                            attempted += 1
+                            if let imgData = await reader.decodeImageData(for: imgMsg, account: accountSnap, config: config) {
+                                decoded += 1
+                                let fmt = WeChatImageDecoder.detectImageFormat(imgData)
+                                let outURL = tempImgDir.appendingPathComponent("\(imgMsg.imageMD5 ?? UUID().uuidString)_\(idx).\(fmt.fileExtension)")
+                                if !FileManager.default.fileExists(atPath: outURL.path) {
+                                    try? imgData.write(to: outURL)
+                                }
+                                scratchPaths.append(outURL.path)
                             }
                         }
+                        guard !scratchPaths.isEmpty else { return (bundle.primaryMessageID, [], "", attempted, decoded, 0) }
+                        let urls = scratchPaths.map { URL(fileURLWithPath: $0) }
+                        async let ocrTask = VisionOCRService.recognizeText(from: urls)
+                        async let qrTask = VisionOCRService.detectQRCodes(from: urls)
+                        let ocr = await ocrTask.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let qrs = await qrTask
+                        var combined = ocr
+                        if !qrs.isEmpty {
+                            combined += "\n【二维码】" + qrs.map(\.payload).joined(separator: " ")
+                        }
+                        return (bundle.primaryMessageID, scratchPaths, combined.trimmingCharacters(in: .whitespacesAndNewlines), attempted, decoded, qrs.count)
                     }
-                    guard !persistedPaths.isEmpty else { return (bundle.primaryMessageID, [], "", attempted, decoded, 0) }
-                    let urls = persistedPaths.map { URL(fileURLWithPath: $0) }
-                    async let ocrTask = VisionOCRService.recognizeText(from: urls)
-                    async let qrTask = VisionOCRService.detectQRCodes(from: urls)
-                    let ocr = await ocrTask.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let qrs = await qrTask
-                    var combined = ocr
-                    if !qrs.isEmpty {
-                        combined += "\n【二维码】" + qrs.map(\.payload).joined(separator: " ")
-                    }
-                    return (bundle.primaryMessageID, persistedPaths, combined.trimmingCharacters(in: .whitespacesAndNewlines), attempted, decoded, qrs.count)
                 }
             }
-            for await (id, paths, ocr, att, dec, qrCnt) in ocrGroup {
+
+            fillOCR(into: &ocrGroup)
+            var ocrDone = 0
+            while let (id, paths, ocr, att, dec, qrCnt) = await ocrGroup.next() {
+                activeOCR -= 1
+                ocrDone += 1
                 totalImageAttempts += att
                 totalImageDecoded += dec
                 totalQRCodes += qrCnt
-                pathsByBundleID[id] = paths
+                tempPathsByBundleID[id] = paths
                 if !ocr.isEmpty { ocrByBundleID[id] = ocr }
+                if ocrDone % 250 == 0 || ocrDone == activeImageBundles.count {
+                    print(String(format: "  OCR Progress: %d/%d image bundles (%d decoded, %d with text, %d QRs)",
+                                 ocrDone, activeImageBundles.count, totalImageDecoded, ocrByBundleID.count, totalQRCodes))
+                }
+                fillOCR(into: &ocrGroup)
             }
         }
         let ocrSec = Date().timeIntervalSince(ocrStart)
         print(String(format: "Local Vision OCR/QR: %d/%d .dat decoded, %d OCR bundles, %d QR codes in %.2fs",
                      totalImageDecoded, totalImageAttempts, ocrByBundleID.count, totalQRCodes, ocrSec))
 
-        // Phase 2: Unified 16-way 4090 pool for ALL 444 bundles (Stage-1 dense batch triage + Stage-2 extraction)!
+        // Phase 2: Unified 16-way 4090 pool for ALL active bundles (Stage-1 dense batch triage + Stage-2 extraction)!
         let ocrSnapshot = ocrByBundleID
-        let pathsSnapshot = pathsByBundleID
+        let pathsSnapshot = tempPathsByBundleID
         let triageTextFor: @Sendable (WeChatMessageBundle) -> String = { bundle in
             if let ocr = ocrSnapshot[bundle.primaryMessageID], !ocr.isEmpty {
                 return bundle.formattedForAI + "\n【图片OCR】" + String(ocr.prefix(800))
@@ -222,12 +271,12 @@ extension DealRadarEvalMain {
         }
 
         let triageChunks = AIAnalyzerService.makeDenseTriageChunks(
-            items: bundles,
+            items: activeBundles,
             maxCount: settings.clampedCloudBatchSize,
             maxChars: settings.cloudBatchMaxChars,
             textLength: { triageTextFor($0).count }
         )
-        print("Launching Unified 4090 Pool: \(triageChunks.count) dense triage chunks covering ALL \(bundles.count) bundles @ \(concurrency)x...")
+        print("Launching Unified 4090 Pool: \(triageChunks.count) dense triage chunks covering ALL \(activeBundles.count) bundles @ \(concurrency)x...")
 
         let llmStart = Date()
         let settingsSnap = settings
@@ -241,6 +290,7 @@ extension DealRadarEvalMain {
         var notDealCount = 0
         var errorCount = 0
         var sampleErrors: [String] = []
+        var pendingRejectedLogs: [ScanLogEntry] = []
 
         await withTaskGroup(of: ReplayPoolEvent.self) { group in
             var nextChunkIdx = 0
@@ -252,12 +302,12 @@ extension DealRadarEvalMain {
                 group.addTask {
                     let items = chunk.map { (sender: $0.talkerDisplayName, text: triageTextFor($0)) }
                     let verdicts = await analyzer.triageChunkWithCloudAPI(items: items, settings: settingsSnap)
-                    var rej = 0
+                    var rej: [WeChatMessageBundle] = []
                     var hits: [WeChatMessageBundle] = []
                     var failed: [WeChatMessageBundle] = []
                     for (bundle, v) in zip(chunk, verdicts) {
                         switch v {
-                        case .success(false): rej += 1
+                        case .success(false): rej.append(bundle)
                         case .success(true): hits.append(bundle)
                         case .failure: failed.append(bundle)
                         }
@@ -309,13 +359,43 @@ extension DealRadarEvalMain {
             while let event = await group.next() {
                 active4090 -= 1
                 switch event {
-                case .triageCompleted(let rej, let hits, let failed):
-                    triageRejected += rej
+                case .triageCompleted(let rejBundles, let hits, let failed):
+                    triageRejected += rejBundles.count
                     triagePassed += hits.count
                     triageFailed += failed.count
-                    completedBundles += rej
+                    completedBundles += rejBundles.count
                     pendingStage2.append(contentsOf: hits)
                     pendingStage2.append(contentsOf: failed)
+
+                    if writeLive && !rejBundles.isEmpty {
+                        let now = Date()
+                        for b in rejBundles {
+                            let hash = DeduplicationService.contentHash(text: b.canonicalContentForHash, imagePaths: [])
+                            let txt = b.formattedForAI
+                            for msgID in b.allSourceMessageIDs {
+                                pendingRejectedLogs.append(ScanLogEntry(
+                                    timestamp: now,
+                                    messageDate: b.createTime,
+                                    sourceKind: .wechat,
+                                    sender: b.talkerDisplayName,
+                                    sourceMessageID: msgID,
+                                    contentHash: hash,
+                                    snippet: String(txt.prefix(120)),
+                                    rawText: txt,
+                                    imageFilePaths: [],
+                                    outcome: .notDeal,
+                                    aiReason: "阶段一批量快筛判定非目标优惠",
+                                    errorMessage: nil,
+                                    providerName: "局域网 AI · \(settingsSnap.cloudModel)",
+                                    linkedDealID: nil
+                                ))
+                            }
+                        }
+                        if pendingRejectedLogs.count >= 200 {
+                            try? await repo.upsertScanLogs(pendingRejectedLogs)
+                            pendingRejectedLogs.removeAll(keepingCapacity: true)
+                        }
+                    }
 
                 case .extractionCompleted(let bundle, let results, let err):
                     completedBundles += 1
@@ -328,14 +408,65 @@ extension DealRadarEvalMain {
                         let positives = results.filter(\.isDeal)
                         if positives.isEmpty {
                             notDealCount += 1
+                            if writeLive {
+                                let now = Date()
+                                let hash = DeduplicationService.contentHash(text: bundle.canonicalContentForHash, imagePaths: [])
+                                let txt = bundle.formattedForAI
+                                let reason = results.first?.reason ?? "非目标银行/航司优惠"
+                                for msgID in bundle.allSourceMessageIDs {
+                                    pendingRejectedLogs.append(ScanLogEntry(
+                                        timestamp: now,
+                                        messageDate: bundle.createTime,
+                                        sourceKind: .wechat,
+                                        sender: bundle.talkerDisplayName,
+                                        sourceMessageID: msgID,
+                                        contentHash: hash,
+                                        snippet: String(txt.prefix(120)),
+                                        rawText: txt,
+                                        imageFilePaths: [],
+                                        outcome: .notDeal,
+                                        aiReason: reason,
+                                        errorMessage: nil,
+                                        providerName: results.first?.providerName ?? "局域网 AI",
+                                        linkedDealID: nil
+                                    ))
+                                }
+                            }
                         } else {
-                            let paths = pathsSnapshot[bundle.primaryMessageID] ?? []
+                            // Only ingest poster images into live `AttachmentStore` for confirmed deals!
+                            let scratchPaths = pathsSnapshot[bundle.primaryMessageID] ?? []
+                            var persistedPaths: [String] = []
+                            if writeLive {
+                                var seen = Set<String>()
+                                for p in scratchPaths {
+                                    if let d = try? Data(contentsOf: URL(fileURLWithPath: p)),
+                                       let stored = try? await repo.attachments.ingestImageData(d),
+                                       seen.insert(stored.fileURL.path).inserted {
+                                        persistedPaths.append(stored.fileURL.path)
+                                    }
+                                }
+                            } else {
+                                persistedPaths = scratchPaths
+                            }
+
+                            let companionSources: [AssociatedSource] = bundle.messages.dropFirst().map { companion in
+                                AssociatedSource(
+                                    sourceKind: .wechat,
+                                    sender: bundle.talkerDisplayName,
+                                    sourceMessageID: companion.sourceMessageID,
+                                    rawText: companion.formattedForAI,
+                                    receivedAt: companion.createTime
+                                )
+                            }
+
+                            var firstLinkedID: UUID?
+                            var logReasons: [String] = []
                             for (offerIdx, analyzed) in positives.enumerated() {
                                 let itemMsgID = positives.count > 1 ? "\(bundle.primaryMessageID)#\(offerIdx)" : bundle.primaryMessageID
                                 let input = DealAnalysisInput(
                                     sender: bundle.talkerDisplayName,
                                     text: bundle.formattedForAI,
-                                    imageURLs: paths.map { URL(fileURLWithPath: $0) },
+                                    imageURLs: persistedPaths.map { URL(fileURLWithPath: $0) },
                                     receivedAt: bundle.createTime,
                                     sourceKind: .wechat,
                                     sourceMessageID: itemMsgID
@@ -343,11 +474,21 @@ extension DealRadarEvalMain {
                                 let ingested = DealIngestionPipeline.ingest(
                                     result: analyzed,
                                     input: input,
-                                    persistedImagePaths: paths,
+                                    persistedImagePaths: persistedPaths,
                                     deals: &activeDeals,
                                     duplicateHandling: .autoMerge,
                                     notifyUser: false
                                 )
+                                firstLinkedID = firstLinkedID ?? ingested.linkedDealID
+                                logReasons.append(ingested.logReason)
+
+                                if writeLive, var toSave = ingested.dealToPersist {
+                                    for src in companionSources where !toSave.associatedSources.contains(where: { $0.sourceMessageID == src.sourceMessageID }) {
+                                        toSave.associatedSources.append(src)
+                                    }
+                                    _ = try? await repo.upsertLocalDeal(toSave, origin: .localIngestion)
+                                }
+
                                 switch ingested.action {
                                 case .inserted(let deal):
                                     insertedDeals.append((deal, bundle, analyzed.providerName))
@@ -355,20 +496,50 @@ extension DealRadarEvalMain {
                                     mergedCount += 1
                                 }
                             }
+
+                            if writeLive {
+                                let now = Date()
+                                let hash = DeduplicationService.contentHash(text: bundle.canonicalContentForHash, imagePaths: persistedPaths)
+                                let txt = bundle.formattedForAI
+                                let logs: [ScanLogEntry] = bundle.allSourceMessageIDs.enumerated().map { idx, msgID in
+                                    ScanLogEntry(
+                                        timestamp: now,
+                                        messageDate: bundle.createTime,
+                                        sourceKind: .wechat,
+                                        sender: bundle.talkerDisplayName,
+                                        sourceMessageID: msgID,
+                                        contentHash: hash,
+                                        snippet: String(txt.prefix(120)),
+                                        rawText: idx == 0 ? txt : "（已合并至主消息 \(bundle.primaryMessageID)）",
+                                        imageFilePaths: idx == 0 ? persistedPaths : [],
+                                        outcome: .archived,
+                                        aiReason: logReasons.joined(separator: "；"),
+                                        errorMessage: nil,
+                                        providerName: positives.first?.providerName ?? "局域网 AI",
+                                        linkedDealID: firstLinkedID
+                                    )
+                                }
+                                try? await repo.upsertScanLogs(logs)
+                            }
                         }
                     }
                 }
 
-                if completedBundles - lastProgressPrint >= 60 || completedBundles == bundles.count {
+                if completedBundles - lastProgressPrint >= 200 || completedBundles == activeBundles.count {
                     lastProgressPrint = completedBundles
                     let elapsed = Date().timeIntervalSince(llmStart)
                     let rate = elapsed > 0 ? Double(completedBundles) / elapsed : 0
                     print(String(format: "  Progress: %d/%d bundles (%.1f bundles/s) | 4090 active=%d | deals=%d, merged=%d",
-                                 completedBundles, bundles.count, rate, active4090, insertedDeals.count, mergedCount))
+                                 completedBundles, activeBundles.count, rate, active4090, insertedDeals.count, mergedCount))
                 }
 
                 fillPool(into: &group)
             }
+        }
+
+        if writeLive && !pendingRejectedLogs.isEmpty {
+            try? await repo.upsertScanLogs(pendingRejectedLogs)
+            pendingRejectedLogs.removeAll()
         }
 
         let llmSec = Date().timeIntervalSince(llmStart)
