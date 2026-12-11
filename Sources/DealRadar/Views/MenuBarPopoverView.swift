@@ -81,14 +81,25 @@ struct MenuBarPopoverView: View {
                 .buttonStyle(.glass)
             }
 
-            if let inlineFeedback {
+            if let feedbackText = inlineFeedback ?? store.lastManualPollSummary {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                         .font(.caption)
-                    Text(inlineFeedback)
+                    Text(feedbackText)
                         .font(.caption.weight(.medium))
-                        .lineLimit(1)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    if inlineFeedback == nil && store.lastManualPollSummary != nil {
+                        Button {
+                            store.lastManualPollSummary = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -111,17 +122,47 @@ struct MenuBarPopoverView: View {
                         .padding(.vertical, 8)
                 } else {
                     ForEach(store.menuBarHighlights) { deal in
-                        HStack(spacing: 6) {
-                            Button {
-                                store.navigateToDeal(deal)
-                                activateMainWindow()
-                            } label: {
-                                HStack(spacing: 8) {
-                                    IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(deal.issuerName) · \(deal.title)")
-                                            .font(.callout)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Button {
+                                    store.navigateToDeal(deal)
+                                    activateMainWindow()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 18)
+                                        Text(deal.issuerName)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
                                             .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        ExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    store.markDealAsUsed(deal.id)
+                                    showFeedback(deal.offerKind == .campaign ? "已标为完成：\(deal.title)" : "已标为已使用：\(deal.title)")
+                                } label: {
+                                    Image(systemName: "checkmark.circle")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.secondary)
+                                .help(deal.offerKind == .campaign ? "标为已完成" : "标为已使用")
+                            }
+
+                            HStack(alignment: .center, spacing: 8) {
+                                Button {
+                                    store.navigateToDeal(deal)
+                                    activateMainWindow()
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(deal.title)
+                                            .font(.callout.weight(.medium))
+                                            .lineLimit(1)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
                                         if deal.offerKind == .campaign {
                                             Text("\(deal.lifecycle.displayName) · \(deal.progressSummaryText)")
                                                 .font(.caption2)
@@ -135,46 +176,33 @@ struct MenuBarPopoverView: View {
                                                 .lineLimit(1)
                                         }
                                     }
-                                    Spacer(minLength: 4)
-                                    ExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.vertical, 4)
-                                .padding(.horizontal, 6)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
+                                .buttonStyle(.plain)
 
-                            if deal.offerKind == .reward {
-                                if let code = deal.primaryCodeValue, !code.isEmpty {
-                                    Button("复制码") {
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(code, forType: .string)
-                                        showFeedback("已复制券码：\(code)")
+                                if deal.offerKind == .reward {
+                                    if let code = deal.primaryCodeValue, !code.isEmpty {
+                                        Button("复制码") {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(code, forType: .string)
+                                            showFeedback("已复制券码：\(code)")
+                                        }
+                                        .buttonStyle(.glass)
+                                        .controlSize(.mini)
+                                        .fixedSize()
+                                    } else if let url = deal.primaryLaunchURL {
+                                        Button("直达") {
+                                            NSWorkspace.shared.open(url)
+                                        }
+                                        .buttonStyle(.glass)
+                                        .controlSize(.mini)
+                                        .fixedSize()
                                     }
-                                    .buttonStyle(.glass)
-                                    .controlSize(.mini)
-                                    .fixedSize()
-                                } else if let url = deal.primaryLaunchURL {
-                                    Button("直达") {
-                                        NSWorkspace.shared.open(url)
-                                    }
-                                    .buttonStyle(.glass)
-                                    .controlSize(.mini)
-                                    .fixedSize()
                                 }
                             }
-
-                            Button {
-                                store.markDealAsUsed(deal.id)
-                                showFeedback(deal.offerKind == .campaign ? "已标为完成：\(deal.title)" : "已标为已使用：\(deal.title)")
-                            } label: {
-                                Image(systemName: "checkmark.circle")
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.borderless)
-                            .foregroundStyle(.secondary)
-                            .help(deal.offerKind == .campaign ? "标为已完成" : "标为已使用")
                         }
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
                     }
                 }
             }
@@ -183,13 +211,21 @@ struct MenuBarPopoverView: View {
 
             HStack {
                 Button {
-                    Task { await store.pollNewMessages() }
+                    Task { await store.pollNewMessages(force: true) }
                 } label: {
-                    Label(store.scanProgress != nil ? "扫描中…" : "立即扫描", systemImage: "arrow.clockwise")
+                    HStack(spacing: 5) {
+                        if store.isManualPollingNow || store.scanProgress != nil {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        Text(store.isManualPollingNow || store.scanProgress != nil ? "扫描中…" : "立即扫描")
+                    }
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
-                .disabled(store.permissionStatus != .authorized || store.scanProgress != nil)
+                .disabled(store.permissionStatus != .authorized || store.scanProgress != nil || store.isManualPollingNow)
 
                 Spacer()
 
@@ -201,6 +237,7 @@ struct MenuBarPopoverView: View {
         .padding(14)
         .frame(width: 360)
         .animation(.snappy, value: inlineFeedback)
+        .animation(.snappy, value: store.lastManualPollSummary)
         .onDisappear {
             feedbackTask?.cancel()
         }

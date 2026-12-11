@@ -245,7 +245,7 @@ extension DealStore {
         }
     }
 
-    public func saveEditedDeal(_ updated: DealItem) {
+    public func saveEditedDeal(_ updated: DealItem, editedCurrentValue: Double? = nil) {
         var deal = updated
         deal.userEdited = true
         Task { [repository] in
@@ -260,6 +260,16 @@ extension DealStore {
                     offerKind: persisted.offerKind,
                     correctionKind: .editedMetadata
                 ))
+                if let newVal = editedCurrentValue {
+                    _ = try? await repository.appendProgressCheckpoint(
+                        dealID: persisted.id,
+                        authoritativeValue: newVal,
+                        asOf: Date(),
+                        origin: .manualCheckpoint,
+                        note: "编辑修改当前进度",
+                        sourceLabel: "手动编辑"
+                    )
+                }
             }
         }
         showToast("已保存修改")
@@ -329,6 +339,7 @@ extension DealStore {
         selectedLogID = nil
         selectedDestination = .pendingRewards
         KeychainService.deleteAllAirlineCredentials()
+        refreshAirlineCredentialCache()
         Task { [repository] in
             try? await repository.resetAllData()
         }

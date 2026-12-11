@@ -132,8 +132,8 @@ struct DealDetailView: View {
             }
         }
         .sheet(isPresented: $showEditSheet) {
-            DealEditSheet(deal: deal) { updated in
-                store.saveEditedDeal(updated)
+            DealEditSheet(deal: deal) { updated, editedCurrentValue in
+                store.saveEditedDeal(updated, editedCurrentValue: editedCurrentValue)
             }
         }
         .sheet(isPresented: $showProgressImportSheet) {
@@ -339,8 +339,8 @@ struct DealDetailView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     let txn = item.transaction
                                     let deltaText = item.match.deltaValue >= 0
-                                        ? "+\(item.match.unit.format(item.match.deltaValue))"
-                                        : "-\(item.match.unit.format(abs(item.match.deltaValue)))"
+                                        ? "+\(item.match.unit.format(item.match.deltaValue, domain: deal.domain))"
+                                        : "-\(item.match.unit.format(abs(item.match.deltaValue), domain: deal.domain))"
                                     Text("\(deltaText) · \(txn?.issuerName ?? deal.issuerName)\(txn?.cardLast4.map { " *\($0)" } ?? "")")
                                         .font(.caption.weight(.semibold))
                                         .monospacedDigit()
@@ -408,8 +408,8 @@ struct DealDetailView: View {
                     dualSegmentProgressBar(derived: derived, totalFraction: fraction)
 
                     if !campaign.progressEvents.isEmpty {
-                        HStack(spacing: 8) {
-                            Text(derived.formattedBreakdown(unit: campaign.progressUnit))
+                        FlowLayout(spacing: 8, lineSpacing: 4) {
+                            Text(derived.formattedBreakdown(unit: campaign.progressUnit, domain: deal.domain))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             if let asOf = derived.verifiedAsOf {
@@ -417,7 +417,6 @@ struct DealDetailView: View {
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
                             }
-                            Spacer()
                             if derived.activeCheckpointID != nil && derived.estimatedDelta > 0.005 {
                                 HStack(spacing: 6) {
                                     HStack(spacing: 3) {
@@ -431,6 +430,7 @@ struct DealDetailView: View {
                                 }
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                                .fixedSize()
                             }
                         }
                     }
@@ -441,7 +441,7 @@ struct DealDetailView: View {
                         Text(
                             currentStage == .completed
                                 ? "本活动已完成"
-                                : "无固定金额门槛，可直接切换上方阶段，或粘贴银行 App 截图自动识别具体门槛与进度。"
+                                : "无固定数值门槛，可直接切换上方阶段，或粘贴\(deal.domain == .airline ? "航司" : "银行") App 截图自动识别具体门槛与进度。"
                         )
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -457,7 +457,7 @@ struct DealDetailView: View {
                                     store.setCampaignProgress(
                                         deal.id,
                                         currentValue: tier.targetValue,
-                                        note: "点击档位「\(campaign.progressUnit.format(tier.targetValue))」",
+                                        note: "点击档位「\(campaign.progressUnit.format(tier.targetValue, domain: deal.domain))」",
                                         sourceLabel: "档位快捷更新"
                                     )
                                 } label: {
@@ -676,13 +676,13 @@ struct DealDetailView: View {
                                     }
 
                                     if item.kind == .checkpoint, let value = item.authoritativeValue {
-                                        Text("核对 \(campaign.progressUnit.format(value))")
+                                        Text("核对 \(campaign.progressUnit.format(value, domain: deal.domain))")
                                             .font(.caption.weight(.semibold))
                                             .monospacedDigit()
                                             .strikethrough(item.isExcluded)
                                     } else if let delta = item.signedDelta {
                                         let prefix = delta >= 0 ? "+" : "-"
-                                        Text("\(prefix)\(campaign.progressUnit.format(abs(delta)))")
+                                        Text("\(prefix)\(campaign.progressUnit.format(abs(delta), domain: deal.domain))")
                                             .font(.caption.weight(.semibold))
                                             .monospacedDigit()
                                             .foregroundStyle(delta < 0 ? .orange : .primary)
@@ -976,11 +976,14 @@ struct DealDetailView: View {
                 Text(progressInputMode == 0 ? "当前累计" : "本次新增")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField(campaign.progressUnit.displayName, text: $progressNumberText)
+                TextField(campaign.progressUnit.displayName(for: deal.domain), text: $progressNumberText)
                     .textFieldStyle(.roundedBorder)
             }
 
-            TextField("备注（可选，例如：京东消费一笔）", text: $progressNoteText)
+            TextField(
+                deal.domain == .airline ? "备注（可选，例如：CA1831 实飞航段）" : "备注（可选，例如：京东消费一笔）",
+                text: $progressNoteText
+            )
                 .textFieldStyle(.roundedBorder)
 
             HStack {
@@ -1670,6 +1673,7 @@ private struct ProgressImportSheet: View {
     @State private var inputText = ""
     @State private var imageURLs: [URL] = []
     @State private var isAnalyzing = false
+    @State private var isDropTargeted = false
     @State private var parseTask: Task<Void, Never>?
     @State private var errorMessage: String?
 
@@ -1783,9 +1787,12 @@ private struct ProgressImportSheet: View {
                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                            .strokeBorder(
+                                isDropTargeted ? Color.accentColor : Color.primary.opacity(0.12),
+                                lineWidth: isDropTargeted ? 2 : 1
+                            )
                     )
-                    .onDrop(of: [.fileURL, .plainText], isTargeted: nil) { providers in
+                    .onDrop(of: [.fileURL, .image, .plainText], isTargeted: $isDropTargeted) { providers in
                         handleDrop(providers: providers)
                     }
 
@@ -1847,12 +1854,16 @@ private struct ProgressImportSheet: View {
 
     private func pasteFromClipboard() {
         let pasteboard = NSPasteboard.general
+        var pastedAny = false
         if let image = NSImage(pasteboard: pasteboard), let url = store.persistTempImage(image) {
             if !imageURLs.contains(url) { imageURLs.append(url) }
+            pastedAny = true
         }
-        if let str = pasteboard.string(forType: .string), !str.isEmpty, inputText.isEmpty {
-            inputText = str
+        if let str = pasteboard.string(forType: .string), !str.isEmpty {
+            inputText = inputText.isEmpty ? str : "\(inputText)\n\(str)"
+            pastedAny = true
         }
+        errorMessage = pastedAny ? nil : "剪贴板中没有可用的图片或文本。"
     }
 
     private func chooseImageFiles() {
@@ -1866,14 +1877,42 @@ private struct ProgressImportSheet: View {
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                guard let data = item as? Data,
-                      let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                Task { @MainActor in
-                    let ext = url.pathExtension.lowercased()
-                    if ["png", "jpg", "jpeg", "heic", "webp"].contains(ext) {
-                        imageURLs.append(url)
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    guard let data = item as? Data,
+                          let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+                    Task { @MainActor in
+                        let ext = url.pathExtension.lowercased()
+                        if ["png", "jpg", "jpeg", "heic", "webp", "tiff", "gif"].contains(ext) {
+                            if !imageURLs.contains(url) { imageURLs.append(url) }
+                        } else if ["txt", "md"].contains(ext), let text = try? String(contentsOf: url, encoding: .utf8) {
+                            inputText = inputText.isEmpty ? text : "\(inputText)\n\(text)"
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in
+                        if let image = NSImage(data: data), let url = store.persistTempImage(image) {
+                            if !imageURLs.contains(url) { imageURLs.append(url) }
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+                    let resolvedText: String?
+                    if let text = item as? String {
+                        resolvedText = text
+                    } else if let data = item as? Data {
+                        resolvedText = String(data: data, encoding: .utf8)
+                    } else {
+                        resolvedText = nil
+                    }
+                    guard let resolvedText, !resolvedText.isEmpty else { return }
+                    Task { @MainActor in
+                        inputText = inputText.isEmpty ? resolvedText : "\(inputText)\n\(resolvedText)"
                     }
                 }
             }
@@ -1884,6 +1923,7 @@ private struct ProgressImportSheet: View {
 
 private struct DealEditSheet: View {
     @Environment(\.dismiss) private var dismiss
+    private let originalDeal: DealItem
     @State private var draft: DealItem
     @State private var hasExpireTime: Bool
     @State private var expireDate: Date
@@ -1895,9 +1935,10 @@ private struct DealEditSheet: View {
     @State private var rewardDesc: String
     @State private var payoutTiming: String
 
-    let onSave: (DealItem) -> Void
+    let onSave: (DealItem, Double?) -> Void
 
-    init(deal: DealItem, onSave: @escaping (DealItem) -> Void) {
+    init(deal: DealItem, onSave: @escaping (DealItem, Double?) -> Void) {
+        self.originalDeal = deal
         _draft = State(initialValue: deal)
         _hasExpireTime = State(initialValue: deal.expireTime != nil)
         _expireDate = State(initialValue: deal.expireTime ?? Date().addingTimeInterval(24 * 3600))
@@ -1955,7 +1996,7 @@ private struct DealEditSheet: View {
                         }
                         Picker("进度单位", selection: $campaignUnit) {
                             ForEach(ProgressUnit.allCases) { u in
-                                Text(u.displayName).tag(u)
+                                Text(u.displayName(for: draft.domain)).tag(u)
                             }
                         }
                         if campaignUnit != .checklist {
@@ -2065,6 +2106,15 @@ private struct DealEditSheet: View {
                         return cleaned
                     }
                     draft.needsReview = false
+                    if draft.offerKind != originalDeal.offerKind {
+                        if draft.offerKind == .campaign {
+                            draft.lifecycle = .campaign(draft.isDone ? .completed : (draft.isIgnored ? .ignored : .inProgress))
+                        } else {
+                            draft.lifecycle = .reward(draft.isDone ? .redeemed : (draft.isIgnored ? .ignored : .available))
+                        }
+                    }
+
+                    var editedCurrentValue: Double?
                     if draft.offerKind == .campaign {
                         var c = draft.campaign ?? CampaignDetails()
                         c.recurrence = campaignRecurrence
@@ -2072,8 +2122,18 @@ private struct DealEditSheet: View {
                         if campaignUnit != .checklist {
                             let curClean = currentValText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
                             let tgtClean = targetValText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
-                            c.currentValue = Double(curClean) ?? c.currentValue
-                            c.targetValue = Double(tgtClean) ?? c.targetValue
+                            if let parsedCur = Double(curClean) {
+                                let clampedCur = max(0, parsedCur)
+                                let previousVal = originalDeal.campaign?.currentValue ?? 0
+                                let hasLedger = originalDeal.campaign?.progressEvents.isEmpty == false
+                                if hasLedger && abs(clampedCur - previousVal) > 0.0001 {
+                                    editedCurrentValue = clampedCur
+                                }
+                                c.currentValue = clampedCur
+                            }
+                            if let parsedTgt = Double(tgtClean) {
+                                c.targetValue = max(0, parsedTgt)
+                            }
                         }
                         c.rewardDescription = rewardDesc
                         c.payoutTiming = payoutTiming
@@ -2081,7 +2141,7 @@ private struct DealEditSheet: View {
                     } else {
                         draft.campaign = nil
                     }
-                    onSave(draft)
+                    onSave(draft, editedCurrentValue)
                     dismiss()
                 }
                 .buttonStyle(.glassProminent)

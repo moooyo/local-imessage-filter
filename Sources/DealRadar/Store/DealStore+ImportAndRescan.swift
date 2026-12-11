@@ -138,8 +138,7 @@ extension DealStore {
                 updatedEntry.linkedDealID = ingested.linkedDealID
                 if let targetID = ingested.linkedDealID,
                    let targetDeal = activeDeals.first(where: { $0.id == targetID }) {
-                    selectedDestination = targetDeal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
-                    selectedDealID = targetDeal.id
+                    openDeal(id: targetDeal.id, destination: destination(for: targetDeal))
                     showToast("重新分析命中\(targetDeal.offerKind.displayName)，已收录")
                 }
             } else {
@@ -204,8 +203,7 @@ extension DealStore {
             await self?.reloadScanLogsFromDisk()
         }
 
-        selectedDestination = .pendingRewards
-        selectedDealID = deal.id
+        openDeal(id: deal.id, destination: .pendingRewards)
         showToast("已捞回至「待领奖励」")
     }
 
@@ -342,8 +340,7 @@ extension DealStore {
                 case .inserted(let savedDeal):
                     let completedTitle = await applyIngestionSideEffects(ingested, notifyUser: false)
                     recordLog(for: input, persistedPaths: persistedPaths, outcome: .archived, reason: savedDeal.aiReason, errorMessage: nil, providerName: result.providerName, linkedDealID: savedDeal.id)
-                    selectedDestination = savedDeal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
-                    selectedDealID = savedDeal.id
+                    openDeal(id: savedDeal.id, destination: destination(for: savedDeal))
                     if let completedTitle {
                         showToast("已收录\(savedDeal.offerKind.displayName)，并自动完成活动「\(completedTitle)」")
                     } else {
@@ -398,8 +395,7 @@ extension DealStore {
             }
 
             if let firstSaved = savedDeals.first {
-                selectedDestination = firstSaved.offerKind == .campaign ? .activeCampaigns : .pendingRewards
-                selectedDealID = firstSaved.id
+                openDeal(id: firstSaved.id, destination: destination(for: firstSaved))
                 let dupSuffix = duplicateCount > 0 ? "（跳过 \(duplicateCount) 条重复）" : ""
                 showToast("已拆分并收录 \(savedDeals.count) 条优惠\(dupSuffix)")
                 return .savedMultiple(saved: savedDeals, skippedDuplicates: duplicateCount)
@@ -419,13 +415,11 @@ extension DealStore {
                 guard let existing = await repository.loadDeal(id: existingID) else { return }
                 let merged = DeduplicationService.merge(incoming: deal, into: existing)
                 _ = try? await repository.upsertLocalDeal(merged, origin: .localUser)
-                self?.selectedDestination = merged.offerKind == .campaign ? .activeCampaigns : .pendingRewards
-                self?.selectedDealID = merged.id
+                self?.openDeal(id: merged.id, destination: self?.destination(for: merged) ?? .pendingRewards)
                 self?.showToast("已合并到已有优惠")
             }
         } else {
-            selectedDestination = deal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
-            selectedDealID = deal.id
+            openDeal(id: deal.id, destination: destination(for: deal))
             Task { [repository] in
                 _ = try? await repository.upsertLocalDeal(deal, origin: .localUser)
             }

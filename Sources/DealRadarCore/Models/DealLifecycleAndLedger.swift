@@ -470,18 +470,21 @@ public struct DerivedCampaignProgress: Equatable, Hashable, Sendable {
     public let reachedTarget: Bool
     public let reachedTierIDs: [UUID]
 
-    /// Dual-component UI breakdown ("银行核对 + 短信估算").
-    public func formattedBreakdown(unit: ProgressUnit) -> String {
+    /// Dual-component UI breakdown ("银行核对 + 短信估算" / "官方核对 + 手动估算").
+    public func formattedBreakdown(unit: ProgressUnit, domain: DealDomain = .bank) -> String {
+        let verifiedLabel = domain == .airline ? "官方核对" : "银行核对"
+        let deltaLabel = domain == .airline ? "手动估算" : "短信估算"
+        let estimatePrefix = domain == .airline ? "手动估算" : "短信/手动估算"
         guard activeCheckpointID != nil else {
             return abs(estimatedDelta) < 0.005
-                ? unit.format(0)
-                : "短信/手动估算 \(unit.format(currentValue))"
+                ? unit.format(0, domain: domain)
+                : "\(estimatePrefix) \(unit.format(currentValue, domain: domain))"
         }
         if abs(estimatedDelta) < 0.005 {
-            return "银行核对 \(unit.format(verifiedValue))"
+            return "\(verifiedLabel) \(unit.format(verifiedValue, domain: domain))"
         }
         let sign = estimatedDelta > 0 ? "+" : "-"
-        return "银行核对 \(unit.format(verifiedValue)) \(sign) 短信估算 \(unit.format(abs(estimatedDelta)))"
+        return "\(verifiedLabel) \(unit.format(verifiedValue, domain: domain)) \(sign) \(deltaLabel) \(unit.format(abs(estimatedDelta), domain: domain))"
     }
 }
 

@@ -215,6 +215,10 @@ struct SelectableTextView: NSViewRepresentable {
         textView.font = NSFont.preferredFont(forTextStyle: .callout)
         textView.textColor = NSColor.labelColor
         textView.textContainerInset = NSSize(width: 4, height: 6)
+        textView.autoresizingMask = [.width]
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: scrollView.contentSize.width, height: CGFloat.greatestFiniteMagnitude)
         textView.textContainer?.widthTracksTextView = true
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
@@ -232,6 +236,7 @@ struct SelectableTextView: NSViewRepresentable {
         }
     }
 
+    @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         @Binding var selectedSnippet: String
 
@@ -242,14 +247,18 @@ struct SelectableTextView: NSViewRepresentable {
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             let range = textView.selectedRange()
-            guard range.length > 0,
-                  let swiftRange = Range(range, in: textView.string) else {
-                if !selectedSnippet.isEmpty {
-                    selectedSnippet = ""
-                }
-                return
+            let nextSnippet: String
+            if range.length > 0, let swiftRange = Range(range, in: textView.string) {
+                nextSnippet = String(textView.string[swiftRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                nextSnippet = ""
             }
-            selectedSnippet = String(textView.string[swiftRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.selectedSnippet != nextSnippet {
+                    self.selectedSnippet = nextSnippet
+                }
+            }
         }
     }
 }
@@ -257,14 +266,26 @@ struct SelectableTextView: NSViewRepresentable {
 struct ImageLightboxSheet: View {
     let imagePath: String
     @Environment(\.dismiss) private var dismiss
+    @State private var isActualSize = false
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 Text(URL(fileURLWithPath: imagePath).lastPathComponent)
                     .font(.headline)
                     .lineLimit(1)
                 Spacer()
+                Button {
+                    isActualSize.toggle()
+                } label: {
+                    Label(
+                        isActualSize ? "适应窗口宽度" : "100% 原图",
+                        systemImage: isActualSize ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+                    )
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+
                 Button("关闭") { dismiss() }
                     .buttonStyle(.glass)
             }
@@ -273,18 +294,40 @@ struct ImageLightboxSheet: View {
             Divider()
 
             if let image = NSImage(contentsOfFile: imagePath) {
-                ScrollView([.horizontal, .vertical]) {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: 760, maxHeight: 560)
-                        .padding()
+                GeometryReader { proxy in
+                    if isActualSize {
+                        ScrollView([.horizontal, .vertical]) {
+                            Image(nsImage: image)
+                                .padding()
+                                .frame(
+                                    minWidth: proxy.size.width,
+                                    minHeight: proxy.size.height,
+                                    alignment: .center
+                                )
+                        }
+                    } else {
+                        let availableWidth = max(320, proxy.size.width - 32)
+                        let naturalWidth = image.size.width > 0 ? image.size.width : availableWidth
+                        let fitWidth = min(naturalWidth, availableWidth)
+                        ScrollView(.vertical) {
+                            Image(nsImage: image)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: fitWidth)
+                                .padding()
+                                .frame(
+                                    minWidth: proxy.size.width,
+                                    minHeight: proxy.size.height,
+                                    alignment: .center
+                                )
+                        }
+                    }
                 }
             } else {
                 ContentUnavailableView("无法加载原图", systemImage: "photo.badge.exclamationmark", description: Text("图片文件可能已被移动或删除"))
             }
         }
-        .frame(minWidth: 560, minHeight: 420)
+        .frame(minWidth: 640, idealWidth: 820, minHeight: 480, idealHeight: 640)
     }
 }
 

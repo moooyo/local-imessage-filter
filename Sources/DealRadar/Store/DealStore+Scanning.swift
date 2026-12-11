@@ -22,8 +22,8 @@ extension DealStore {
         }
     }
 
-    public func pollNewMessages() async {
-        guard settings.messagesMonitoringEnabled,
+    public func pollNewMessages(force: Bool = false) async {
+        guard (force || settings.messagesMonitoringEnabled),
               permissionStatus == .authorized,
               !isMonitoringPollActive,
               scanProgress == nil else {
@@ -31,7 +31,16 @@ extension DealStore {
         }
 
         isMonitoringPollActive = true
-        defer { isMonitoringPollActive = false }
+        if force {
+            isManualPollingNow = true
+            lastManualPollSummary = nil
+        }
+        defer {
+            isMonitoringPollActive = false
+            if force {
+                isManualPollingNow = false
+            }
+        }
 
         var cursor: Int64
         if let saved = await repository.loadLastMessageRowID() {
@@ -41,9 +50,11 @@ extension DealStore {
         }
         let pageSize = 100
         let maxPagesPerPoll = 10
+        var checkedCount = 0
+        var foundCount = 0
 
         for _ in 0..<maxPagesPerPoll {
-            guard settings.messagesMonitoringEnabled, scanProgress == nil else { break }
+            guard (force || settings.messagesMonitoringEnabled), scanProgress == nil else { break }
             guard let page = try? await messagesReader.fetchMessagePageAsync(afterRowID: cursor, limit: pageSize),
                   page.rawRowCount > 0 else {
                 break
@@ -52,11 +63,13 @@ extension DealStore {
             var maxRowID = max(cursor, page.maxScannedRowID)
             for message in page.messages {
                 maxRowID = max(maxRowID, message.rowID)
+                checkedCount += 1
                 // Strictly local (<1ms) transaction auto-progress check runs alongside offer scanning.
                 // Airline mileage balances/expiry are synced authoritatively via Keychain Token/API (not noisy spend SMS).
                 _ = await ingestTransactionFromMessage(message)
                 let outcome = await processIncomingMessage(message, rescanMode: .unscannedAndFailed, notifyUser: true)
                 if case .foundDeal = outcome {
+                    foundCount += 1
                     globalErrorBanner = nil
                 }
             }
@@ -64,6 +77,16 @@ extension DealStore {
             try? await repository.saveLastMessageRowID(cursor)
             if page.rawRowCount < pageSize {
                 break
+            }
+        }
+
+        if force {
+            if checkedCount == 0 {
+                lastManualPollSummary = "已是最新，无新消息"
+            } else if foundCount > 0 {
+                lastManualPollSummary = "已检查 \(checkedCount) 条，发现 \(foundCount) 条新优惠"
+            } else {
+                lastManualPollSummary = "已检查 \(checkedCount) 条，无新优惠"
             }
         }
     }

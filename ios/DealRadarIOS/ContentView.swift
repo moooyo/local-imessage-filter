@@ -11,10 +11,50 @@ enum IOSMainTab: Hashable {
     case sync
 }
 
+private enum ActiveRootSheet: Identifiable, Equatable {
+    case deal(UUID)
+    case mileage(UUID)
+
+    var id: String {
+        switch self {
+        case .deal(let id): "deal-\(id.uuidString)"
+        case .mileage(let id): "mileage-\(id.uuidString)"
+        }
+    }
+}
+
 struct ContentView: View {
     @Bindable var store: IOSDealStore
     @State private var selectedTab: IOSMainTab = .rewards
     @State private var selectedDealID: UUID?
+    @State private var selectedMileageAccountID: UUID?
+
+    private var activeSheetBinding: Binding<ActiveRootSheet?> {
+        Binding(
+            get: {
+                if let dealID = selectedDealID {
+                    return .deal(dealID)
+                }
+                if let accountID = selectedMileageAccountID {
+                    return .mileage(accountID)
+                }
+                return nil
+            },
+            set: { newValue in
+                switch newValue {
+                case .deal(let id):
+                    selectedMileageAccountID = nil
+                    selectedDealID = id
+                case .mileage(let id):
+                    selectedDealID = nil
+                    selectedMileageAccountID = id
+                case nil:
+                    selectedDealID = nil
+                    selectedMileageAccountID = nil
+                }
+            }
+        )
+    }
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -29,7 +69,7 @@ struct ContentView: View {
             .badge(store.bucketCounts.activeCampaigns)
 
             Tab("里程", systemImage: "airplane.circle", value: IOSMainTab.mileage) {
-                IOSMileageTab(store: store)
+                IOSMileageTab(store: store, selectedAccountID: $selectedMileageAccountID)
             }
             .badge(store.mileageExpiringSoonAccountCount)
 
@@ -38,30 +78,61 @@ struct ContentView: View {
             }
             .badge(store.pendingMacOffloadCount)
         }
-        .sheet(isPresented: Binding(
-            get: { selectedDealID != nil },
-            set: { if !$0 { selectedDealID = nil } }
-        )) {
-            if let dealID = selectedDealID {
+        .sheet(item: activeSheetBinding) { sheet in
+            switch sheet {
+            case .deal(let dealID):
                 DealDetailSheet(store: store, dealID: dealID)
+                    .id(dealID)
+            case .mileage(let accountID):
+                IOSMileageDetailSheet(
+                    store: store,
+                    accountID: accountID,
+                    onInspectDeal: { dealID in
+                        selectedMileageAccountID = nil
+                        selectedDealID = dealID
+                    }
+                )
+                .id(accountID)
             }
         }
         .onChange(of: selectedDealID) { _, newID in
+            if newID != nil {
+                selectedMileageAccountID = nil
+            }
             store.beginInspectingDeal(id: newID)
+        }
+        .onChange(of: selectedMileageAccountID) { _, newID in
+            if newID != nil {
+                selectedDealID = nil
+            }
         }
         .onOpenURL { url in
             handleDeepLink(url)
         }
+        .onChange(of: store.pendingDeepLinkURL) { _, url in
+            guard let url else { return }
+            store.pendingDeepLinkURL = nil
+            handleDeepLink(url)
+        }
+        .task {
+            if let url = store.pendingDeepLinkURL {
+                store.pendingDeepLinkURL = nil
+                handleDeepLink(url)
+            }
+        }
         .overlay(alignment: .bottom) {
             Group {
-                if selectedDealID == nil, let toast = store.toastMessage {
+                if selectedDealID == nil && selectedMileageAccountID == nil,
+                   let toast = store.toastMessage {
                     Text(toast)
                         .font(.footnote.weight(.medium))
-                        .padding(.horizontal, 14)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 8)
                         .background(.ultraThinMaterial, in: Capsule())
                         .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
-                        .padding(.bottom, 64)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 84)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
@@ -76,22 +147,31 @@ struct ContentView: View {
         switch host {
         case "rewards":
             selectedDealID = nil
+            selectedMileageAccountID = nil
             selectedTab = .rewards
         case "campaigns":
             selectedDealID = nil
+            selectedMileageAccountID = nil
             selectedTab = .campaigns
         case "mileage":
             selectedDealID = nil
             selectedTab = .mileage
+            let rawID = url.pathComponents.dropFirst().first ?? ""
+            if let uuid = UUID(uuidString: rawID) {
+                selectedMileageAccountID = uuid
+            } else {
+                selectedMileageAccountID = nil
+            }
         case "deal":
             let rawID = url.pathComponents.dropFirst().first ?? ""
             if let uuid = UUID(uuidString: rawID) {
-                if store.activeCampaignSummaries.contains(where: { $0.id == uuid }) {
-                    selectedTab = .campaigns
-                } else if store.pendingRewardSummaries.contains(where: { $0.id == uuid }) {
-                    selectedTab = .rewards
+                selectedMileageAccountID = nil
+                Task {
+                    if let deal = await store.repository.loadDeal(id: uuid) {
+                        selectedTab = deal.offerKind == .campaign ? .campaigns : .rewards
+                    }
+                    selectedDealID = uuid
                 }
-                selectedDealID = uuid
             }
         default:
             break
@@ -133,6 +213,8 @@ private struct IOSQuickImportToolbarButton: View {
                 defer { selectedPhotoItem = nil }
                 if let data = try? await newItem.loadTransferable(type: Data.self) {
                     await store.importFromPhotoData(data)
+                } else {
+                    store.showToast("无法读取所选图片，请检查网络或重试")
                 }
             }
         }
@@ -148,11 +230,13 @@ private struct IOSExpiryBadge: View {
             Text(info.label)
                 .font(.caption2.weight(.semibold))
                 .monospacedDigit()
+                .lineLimit(1)
                 .foregroundStyle(info.foreground)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
                 .background(info.background, in: Capsule())
-                .fixedSize()
+                .frame(maxWidth: 110)
+                .layoutPriority(1)
         }
     }
 
@@ -170,7 +254,7 @@ private struct IOSExpiryBadge: View {
             return (formatter.string(from: date), .secondary, Color.secondary.opacity(0.12))
         case .unknown:
             guard !rawTimeText.isEmpty else { return nil }
-            return (String(rawTimeText.prefix(8)), .secondary, Color.secondary.opacity(0.10))
+            return (rawTimeText, .secondary, Color.secondary.opacity(0.10))
         }
     }
 }
@@ -186,30 +270,36 @@ private struct PendingRewardsTab: View {
             List {
                 ForEach(items) { deal in
                     HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
-                                Text(deal.issuerName)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                IOSExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
+                        Button {
+                            selectedDealID = deal.id
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
+                                    Text(deal.issuerName)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    IOSExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
+                                }
+                                Text(deal.title)
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                if !deal.benefitSummary.isEmpty {
+                                    Text(deal.benefitSummary)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
                             }
-                            Text(deal.title)
-                                .font(.body.weight(.medium))
-                                .lineLimit(2)
-                            if !deal.benefitSummary.isEmpty {
-                                Text(deal.benefitSummary)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
-                        Spacer(minLength: 6)
+                        .buttonStyle(.plain)
+
                         quickActionButton(for: deal)
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture { selectedDealID = deal.id }
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button("已使用") {
                             store.markAsUsed(deal.id, offerKind: .reward)
@@ -279,7 +369,7 @@ private struct ActiveCampaignsTab: View {
                 if !items.isEmpty && store.totalRecordedEarningsCNY > 0 && store.campaignsSearchQuery.isEmpty {
                     Section {
                         LabeledContent("历史累计实得收益") {
-                            Text(String(format: "¥%.0f", store.totalRecordedEarningsCNY))
+                            Text(IOSFormatters.formatCNY(store.totalRecordedEarningsCNY))
                                 .font(.headline)
                                 .foregroundStyle(.green)
                                 .monospacedDigit()
@@ -289,15 +379,33 @@ private struct ActiveCampaignsTab: View {
 
                 ForEach(items) { deal in
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
-                            Text(deal.issuerName)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            IOSExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
-                            stagePill(for: deal)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 6) {
+                                IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
+                                Text(deal.issuerName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 4)
+                                IOSExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
+                                stagePill(for: deal)
+                            }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
+                                    Text(deal.issuerName)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                }
+                                HStack(spacing: 6) {
+                                    IOSExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
+                                    stagePill(for: deal)
+                                }
+                            }
                         }
                         Text(deal.title)
                             .font(.body.weight(.medium))
@@ -338,7 +446,7 @@ private struct ActiveCampaignsTab: View {
             .overlay {
                 if items.isEmpty {
                     let earningsNote = store.totalRecordedEarningsCNY > 0
-                        ? String(format: "\n历史累计实得收益 ¥%.0f", store.totalRecordedEarningsCNY)
+                        ? "\n历史累计实得收益 \(IOSFormatters.formatCNY(store.totalRecordedEarningsCNY))"
                         : ""
                     ContentUnavailableView(
                         store.campaignsSearchQuery.isEmpty ? "暂无进行中活动" : "无匹配活动",
@@ -444,7 +552,7 @@ private struct SyncAndImportTab: View {
                         value: store.syncHealth.totalDirtyCount == 0 ? "全部已同步" : "\(store.syncHealth.totalDirtyCount) 条"
                     )
                     LabeledContent("等待 Mac 后台识别", value: "\(store.pendingMacOffloadCount) 条")
-                    LabeledContent("已归档优惠总数", value: "\(store.totalDealsCount)")
+                    LabeledContent("已收录优惠总数", value: "\(store.totalDealsCount)")
                     LabeledContent("本地附件缓存") {
                         Text("\(store.syncHealth.attachmentCount) 张 · \(ByteCountFormatter.string(fromByteCount: store.syncHealth.attachmentBytes, countStyle: .file))")
                             .monospacedDigit()
@@ -554,6 +662,8 @@ private struct SyncAndImportTab: View {
                     defer { selectedPhotoItem = nil }
                     if let data = try? await newItem.loadTransferable(type: Data.self) {
                         await store.importFromPhotoData(data)
+                    } else {
+                        store.showToast("无法读取所选图片，请检查网络或重试")
                     }
                 }
             }

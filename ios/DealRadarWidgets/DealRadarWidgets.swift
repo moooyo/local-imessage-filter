@@ -112,6 +112,8 @@ struct DealRadarWidgetView: View {
                     Text("\(entry.pendingRewardsCount)")
                         .font(.headline.bold())
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                 }
             }
             .containerBackground(.clear, for: .widget)
@@ -133,20 +135,22 @@ struct DealRadarWidgetView: View {
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                     if entry.showsNumericProgress, let progress = entry.topCampaignProgressText {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             ProgressView(value: entry.topCampaignFraction)
-                                .frame(maxWidth: 52)
+                                .frame(width: 36)
                             Text(progress)
                                 .font(.caption2)
                                 .monospacedDigit()
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.8)
+                                .minimumScaleFactor(0.75)
+                                .layoutPriority(1)
                         }
                     } else if let progress = entry.topCampaignProgressText, !progress.isEmpty {
                         Text(progress)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
                 } else if let title = entry.topRewardTitle {
                     Text(title)
@@ -178,11 +182,15 @@ struct DealRadarWidgetView: View {
                             .foregroundStyle(.orange)
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 Text("\(entry.pendingRewardsCount)")
                     .font(.largeTitle.bold())
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .layoutPriority(1)
                 Spacer()
                 if let title = entry.topRewardTitle {
                     if let issuer = entry.topRewardIssuer, !issuer.isEmpty {
@@ -210,7 +218,7 @@ struct DealRadarWidgetView: View {
             HStack(spacing: 14) {
                 Link(destination: entry.rewardsURL) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Label("待用奖励", systemImage: "gift.fill")
+                        Label("待领奖励", systemImage: "gift.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -219,12 +227,15 @@ struct DealRadarWidgetView: View {
                             Text("\(entry.pendingRewardsCount)")
                                 .font(.title.bold())
                                 .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .layoutPriority(1)
                             if entry.expiringSoonCount > 0 {
                                 Text("\(entry.expiringSoonCount) 条即将过期")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.orange)
                                     .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
+                                    .minimumScaleFactor(0.8)
                             }
                         }
                         Spacer()
@@ -283,6 +294,8 @@ struct DealRadarWidgetView: View {
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                    .layoutPriority(1)
                             }
                         } else {
                             Spacer()
@@ -429,6 +442,14 @@ struct DealRadarMileageWidgetView: View {
         NumberFormatter.localizedString(from: NSNumber(value: val.rounded()), number: .decimal)
     }
 
+    private func expiryLabel(days: Int) -> String {
+        days < 0 ? "已到期" : (days == 0 ? "今日到期" : "\(days)天后过期")
+    }
+
+    private func compactExpiryLabel(days: Int) -> String {
+        days < 0 ? "到期" : (days == 0 ? "今日" : "\(days)天")
+    }
+
     var body: some View {
         switch family {
         case .accessoryRectangular:
@@ -441,20 +462,25 @@ struct DealRadarMileageWidgetView: View {
                     Text(formatNumber(entry.totalTrackedMiles))
                         .monospacedDigit()
                         .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .layoutPriority(1)
                 }
                 .font(.caption2.weight(.semibold))
 
                 if let urgent = entry.accounts.first(where: { ($0.nextExpiryDays ?? Int.max) <= 90 }),
                    let days = urgent.nextExpiryDays,
                    let miles = urgent.nextExpiryMiles {
-                    Text("\(urgent.issuerName) \(days <= 0 ? "已到期" : "\(days)天后过期")")
+                    Text("\(urgent.issuerName) \(expiryLabel(days: days))")
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                     Text("\(formatNumber(miles)) \(urgent.unitLabel)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                         .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .layoutPriority(1)
                 } else if let top = entry.accounts.first {
                     Text(top.issuerName)
                         .font(.caption.weight(.medium))
@@ -464,6 +490,8 @@ struct DealRadarMileageWidgetView: View {
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                         .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .layoutPriority(1)
                 } else {
                     Text("点击添加常旅客账户")
                         .font(.caption2)
@@ -488,6 +516,7 @@ struct DealRadarMileageWidgetView: View {
                         Text("临期")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.orange)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 Text(formatNumber(entry.totalTrackedMiles))
@@ -495,6 +524,7 @@ struct DealRadarMileageWidgetView: View {
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
+                    .layoutPriority(1)
 
                 Spacer(minLength: 2)
 
@@ -515,6 +545,8 @@ struct DealRadarMileageWidgetView: View {
                                 .font(.caption2.weight(.semibold))
                                 .monospacedDigit()
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .layoutPriority(1)
                         }
                     }
                 }
@@ -529,19 +561,25 @@ struct DealRadarMileageWidgetView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    Spacer()
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 4)
                     if entry.expiringWithin90Days > 0 {
-                        Text("90天内到期 \(formatNumber(entry.expiringWithin90Days))")
+                        Text("临期 \(formatNumber(entry.expiringWithin90Days))")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.orange)
                             .monospacedDigit()
                             .lineLimit(1)
-                    } else {
-                        Text("总计 \(formatNumber(entry.totalTrackedMiles))")
-                            .font(.caption.weight(.bold))
-                            .monospacedDigit()
-                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
                     }
+                    Text("总计 \(formatNumber(entry.totalTrackedMiles))")
+                        .font(.caption.weight(.bold))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .layoutPriority(1)
                 }
 
                 if entry.accounts.isEmpty {
@@ -557,20 +595,31 @@ struct DealRadarMileageWidgetView: View {
                             HStack(spacing: 6) {
                                 IssuerBrandBadge(issuerName: acc.issuerName, domain: .airline, size: 20)
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(acc.issuerName)
-                                        .font(.caption2.weight(.semibold))
-                                        .lineLimit(1)
                                     HStack(spacing: 3) {
+                                        Text(acc.issuerName)
+                                            .font(.caption2.weight(.semibold))
+                                            .lineLimit(1)
+                                        Spacer(minLength: 2)
+                                        if let days = acc.nextExpiryDays, days <= 90 {
+                                            Text(compactExpiryLabel(days: days))
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(days <= 30 ? .red : .orange)
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                        }
+                                    }
+                                    HStack(alignment: .firstTextBaseline, spacing: 2) {
                                         Text(formatNumber(acc.balance))
                                             .font(.caption.weight(.bold))
                                             .monospacedDigit()
                                             .lineLimit(1)
-                                        if let days = acc.nextExpiryDays, days <= 90 {
-                                            Text(days <= 0 ? "到期" : "\(days)天")
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(days <= 30 ? .red : .orange)
-                                                .lineLimit(1)
-                                        }
+                                            .minimumScaleFactor(0.75)
+                                            .layoutPriority(1)
+                                        Text(acc.unitLabel)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
                                     }
                                 }
                             }

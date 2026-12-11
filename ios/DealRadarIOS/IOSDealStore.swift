@@ -15,6 +15,7 @@ public final class IOSDealStore {
 
     public var pendingRewardSummaries: [DealSummaryRow] = []
     public var activeCampaignSummaries: [DealSummaryRow] = []
+    public var activeAirlineCampaigns: [DealSummaryRow] = []
     public var archivedSummaries: [DealSummaryRow] = []
     public var bucketCounts: SidebarBucketCounts = .zero
     public var earningsSummary: CampaignEarningsSummary = .zero
@@ -23,6 +24,7 @@ public final class IOSDealStore {
     public var inspectedDealID: UUID?
     public var inspectedDealDetail: DealDetailProjection?
     public var isLoadingInspectedDeal: Bool = false
+    public var pendingDeepLinkURL: URL?
 
     public var rewardsSearchQuery: String = "" {
         didSet {
@@ -61,6 +63,7 @@ public final class IOSDealStore {
     private var widgetSubscriberTask: Task<Void, Never>?
     private var rewardsObservationTask: Task<Void, Never>?
     private var campaignsObservationTask: Task<Void, Never>?
+    private var airlineCampaignsObservationTask: Task<Void, Never>?
     private var archivedObservationTask: Task<Void, Never>?
     private var bucketObservationTask: Task<Void, Never>?
     private var earningsObservationTask: Task<Void, Never>?
@@ -209,6 +212,16 @@ public final class IOSDealStore {
             } catch {}
         }
 
+        airlineCampaignsObservationTask?.cancel()
+        airlineCampaignsObservationTask = Task { [weak self, repository] in
+            do {
+                for try await rows in repository.observeActiveAirlineCampaigns() {
+                    if Task.isCancelled { break }
+                    self?.activeAirlineCampaigns = rows
+                }
+            } catch {}
+        }
+
         restartRewardsObservation(debounced: false)
         restartCampaignsObservation(debounced: false)
     }
@@ -305,7 +318,7 @@ public final class IOSDealStore {
 
     public var mileageExpiringSoonAccountCount: Int {
         let now = Date()
-        return mileageAccounts.filter { $0.expiringMiles(withinDays: 60, now: now) > 0 }.count
+        return mileageAccounts.filter { $0.expiringMiles(withinDays: 90, now: now) > 0 }.count
     }
 
     public func seedDomesticFourAirlines() {
@@ -387,6 +400,23 @@ public final class IOSDealStore {
                 notifications.reconcileMileageExpiryReminders(for: updated)
             }
             self?.showToast("已删除该批次")
+        }
+    }
+
+    public func setMileageEventExcluded(accountID: UUID, eventID: UUID, isExcluded: Bool) {
+        Task { [weak self, repository, notifications] in
+            if let updated = try? await repository.setMileageEventExcluded(
+                accountID: accountID,
+                eventID: eventID,
+                isExcluded: isExcluded
+            ) {
+                notifications.reconcileMileageExpiryReminders(for: updated)
+                self?.showToast(
+                    isExcluded
+                        ? "已排除此条记录，当前余额：\(updated.formattedBalance())"
+                        : "已恢复此条记录，当前余额：\(updated.formattedBalance())"
+                )
+            }
         }
     }
 
@@ -901,5 +931,20 @@ public final class IOSDealStore {
             guard !Task.isCancelled else { return }
             self?.toastMessage = nil
         }
+    }
+}
+
+enum IOSFormatters {
+    /// Formats CNY earnings with decimal grouping and up to 2 fraction digits when non-whole.
+    static func formatCNY(_ value: Double) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
+        formatter.minimumFractionDigits = 0
+        let isWhole = abs(value.truncatingRemainder(dividingBy: 1)) < 0.005
+        formatter.maximumFractionDigits = isWhole ? 0 : 2
+        let numStr = formatter.string(from: NSNumber(value: value))
+            ?? String(format: isWhole ? "%.0f" : "%.2f", value)
+        return "¥\(numStr)"
     }
 }

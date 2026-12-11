@@ -2,18 +2,73 @@ import DealRadarCore
 import DealRadarSync
 import SwiftUI
 import UIKit
+import UserNotifications
 
 @MainActor
-final class DealRadarIOSAppDelegate: NSObject, UIApplicationDelegate {
-    weak var store: IOSDealStore?
+final class DealRadarIOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    weak var store: IOSDealStore? {
+        didSet {
+            if let store, let deferred = deferredDeepLinkURL {
+                deferredDeepLinkURL = nil
+                store.pendingDeepLinkURL = deferred
+            }
+        }
+    }
+    private var deferredDeepLinkURL: URL?
     private var activeBackgroundPushCount: Int = 0
 
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
         application.registerForRemoteNotifications()
         return true
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let identifier = response.notification.request.identifier
+        guard let url = Self.deepLinkURL(forNotificationIdentifier: identifier) else { return }
+        await MainActor.run {
+            if let store = self.store {
+                store.pendingDeepLinkURL = url
+            } else {
+                self.deferredDeepLinkURL = url
+            }
+        }
+    }
+
+    nonisolated static func deepLinkURL(forNotificationIdentifier identifier: String) -> URL? {
+        if identifier.hasPrefix("deal-expiry-") {
+            let rawID = String(identifier.dropFirst("deal-expiry-".count))
+            if let uuid = UUID(uuidString: rawID) {
+                return URL(string: "dealradar://deal/\(uuid.uuidString)")
+            }
+        } else if identifier.hasPrefix("deal-new-") {
+            let rawID = String(identifier.dropFirst("deal-new-".count))
+            if let uuid = UUID(uuidString: rawID) {
+                return URL(string: "dealradar://deal/\(uuid.uuidString)")
+            }
+        } else if identifier.hasPrefix("mileage-expiry-") {
+            let remainder = String(identifier.dropFirst("mileage-expiry-".count))
+            // Format: mileage-expiry-<36-char-UUID>-30d / -7d
+            let candidate = String(remainder.prefix(36))
+            if let uuid = UUID(uuidString: candidate) {
+                return URL(string: "dealradar://mileage/\(uuid.uuidString)")
+            }
+            return URL(string: "dealradar://mileage")
+        }
+        return nil
     }
 
     func application(

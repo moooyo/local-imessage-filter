@@ -11,7 +11,27 @@ extension DealStore {
 
     public var mileageExpiringSoonAccountCount: Int {
         let now = Date()
-        return mileageAccounts.filter { $0.expiringMiles(withinDays: 60, now: now) > 0 }.count
+        return mileageAccounts.filter { $0.expiringMiles(withinDays: 90, now: now) > 0 }.count
+    }
+
+    public func directAPIEndpointCount(for issuerName: String) -> Int {
+        let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
+        return directAPIEndpointCountByIssuer[canonical] ?? 0
+    }
+
+    public func refreshAirlineCredentialCache() {
+        var counts: [String: Int] = [:]
+        var issuers = Set(AirlineMileageCatalog.presets.map(\.issuerName))
+        for account in mileageAccounts {
+            let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: account.issuerName)?.canonicalName ?? account.issuerName
+            issuers.insert(canonical)
+        }
+        for issuer in issuers {
+            if let cred = KeychainService.loadAirlineCredential(for: issuer), cred.hasDirectAPIEndpoints {
+                counts[issuer] = cred.endpoints.count
+            }
+        }
+        directAPIEndpointCountByIssuer = counts
     }
 
     public var totalMilesExpiringWithin90Days: Double {
@@ -35,8 +55,7 @@ extension DealStore {
 
     /// Jumps from the Airline Mileage workspace directly to a linked airline campaign's detail & progress ledger.
     public func navigateToAirlineCampaign(_ dealID: UUID) {
-        selectedDestination = .activeCampaigns
-        selectedDealID = dealID
+        openDeal(id: dealID, destination: .activeCampaigns)
     }
 
     /// Credits the positive mileage delta observed during the latest Direct API refresh onto an active airline
@@ -119,6 +138,18 @@ extension DealStore {
                 self?.showToast("已添加「\(saved.issuerName)」里程账户")
             } catch {
                 self?.showToast("添加失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func updateMileageAccount(_ updated: MileageAccount) {
+        Task { [weak self, repository, notifications] in
+            do {
+                let saved = try await repository.upsertMileageAccount(updated)
+                notifications.reconcileMileageExpiryReminders(for: saved)
+                self?.showToast("已保存「\(saved.issuerName)」账户信息")
+            } catch {
+                self?.showToast("保存失败：\(error.localizedDescription)")
             }
         }
     }
@@ -334,8 +365,10 @@ extension DealStore {
         let previousVerified = account.verifiedBalance
         let hadPriorVerification = (account.verifiedAsOf != nil)
         let directOutcome = await AirlineMileageAPIClient.refreshDirectly(for: account)
+        refreshAirlineCredentialCache()
         switch directOutcome {
         case .success(let snapshot, let endpointCount, let elapsedMs):
+            try? await repository.updateMileageSessionStatus(accountID: accountID, status: .active)
             if let balance = snapshot.availableBalance {
                 if let updated = try? await repository.appendMileageCheckpoint(
                     accountID: accountID,

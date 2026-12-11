@@ -90,13 +90,19 @@ struct RescanSheet: View {
 
                 Section {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("所选时间内约有 \(estimatedCount) 条收到的信息")
-                            .font(.callout.weight(.medium))
-                            .monospacedDigit()
-                        if estimatedCount > 0 {
-                            Text(estimatedDurationText)
-                                .font(.caption)
+                        if store.permissionStatus != .authorized {
+                            Text("授予「完全磁盘访问权限」后可统计并扫描历史信息")
+                                .font(.callout.weight(.medium))
                                 .foregroundStyle(.secondary)
+                        } else {
+                            Text("所选时间内约有 \(estimatedCount) 条收到的信息")
+                                .font(.callout.weight(.medium))
+                                .monospacedDigit()
+                            if estimatedCount > 0 {
+                                Text(estimatedDurationText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         if store.scanProgress != nil {
                             Label("当前已有扫描任务正在运行，请等待完成或取消后再启动新的重扫。", systemImage: "hourglass")

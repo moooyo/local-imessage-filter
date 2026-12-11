@@ -40,8 +40,11 @@ public final class DealStore {
     public var mileageAccounts: [MileageAccount] = []
     public var activeAirlineCampaigns: [DealSummaryRow] = []
     public var recentAPIMileageGainByAccountID: [UUID: Double] = [:]
+    public var directAPIEndpointCountByIssuer: [String: Int] = [:]
     public var selectedMileageAccountID: UUID?
     public var refreshingMileageAccountID: UUID?
+    public var isManualPollingNow: Bool = false
+    public var lastManualPollSummary: String?
 
     public var scanLogs: [ScanLogEntry] = []
     public var failedScanLogs: [ScanLogEntry] = []
@@ -203,6 +206,7 @@ public final class DealStore {
     public func loadInitialState() {
         settings = repository.loadSettingsSync()
         refreshSystemStatus()
+        refreshAirlineCredentialCache()
 
         if Bundle.main.bundleURL.pathExtension == "app" {
             settings.launchAtLogin = (SMAppService.mainApp.status == .enabled)
@@ -270,6 +274,7 @@ public final class DealStore {
                     if Task.isCancelled { break }
                     guard let self else { break }
                     self.mileageAccounts = accounts
+                    self.refreshAirlineCredentialCache()
                     if let sel = self.selectedMileageAccountID,
                        !accounts.contains(where: { $0.id == sel }) {
                         self.selectedMileageAccountID = accounts.first?.id
@@ -498,7 +503,7 @@ public final class DealStore {
                 updateSettings { $0.launchAtLogin = actual }
                 showToast(actual ? "已开启开机自动启动" : "已关闭开机自动启动")
             } catch {
-                globalErrorBanner = "更新开机启动失败：\(error.localizedDescription)"
+                showToast("更新开机启动失败：\(error.localizedDescription)", duration: 4.5)
                 let actual = (SMAppService.mainApp.status == .enabled)
                 updateSettings { $0.launchAtLogin = actual }
             }
@@ -616,9 +621,26 @@ public final class DealStore {
         return deal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
     }
 
+    public func openDeal(id dealID: UUID, destination: SidebarDestination) {
+        let hadActiveFilters = !searchQuery.isEmpty
+            || sourceFilter != nil
+            || offerKindFilter != nil
+            || hideCompletedInOverview
+        searchQuery = ""
+        sourceFilter = nil
+        offerKindFilter = nil
+        hideCompletedInOverview = false
+
+        if selectedDestination != destination {
+            selectedDestination = destination
+        } else if hadActiveFilters {
+            restartDealSummariesObservation(debounced: false)
+        }
+        selectDeal(dealID)
+    }
+
     public func navigateToDeal(_ summary: DealSummaryRow) {
-        selectedDestination = destination(for: summary)
-        selectDeal(summary.id)
+        openDeal(id: summary.id, destination: destination(for: summary))
     }
 
     public func openDealByID(_ dealID: UUID) {
@@ -628,8 +650,7 @@ public final class DealStore {
                 self.showToast("未找到对应优惠，可能已被删除")
                 return
             }
-            self.selectedDestination = self.destination(for: deal)
-            self.selectDeal(deal.id)
+            self.openDeal(id: deal.id, destination: self.destination(for: deal))
         }
     }
 

@@ -35,6 +35,10 @@ targets:
       path: DealRadarIOS/Info.plist
       properties:
         CFBundleDisplayName: DealRadar
+        CFBundleURLTypes:
+          - CFBundleURLName: com.dealradar.ios.deeplink
+            CFBundleURLSchemes:
+              - dealradar
         UILaunchScreen: {}
         UIBackgroundModes:
           - remote-notification

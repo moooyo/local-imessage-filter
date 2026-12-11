@@ -294,14 +294,16 @@ struct QuickImportSheet: View {
                 Label("未识别为优惠活动", systemImage: "info.circle")
                     .font(.headline)
 
-                Text(reason)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-
-                Spacer()
+                ScrollView {
+                    Text(reason)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                .frame(maxHeight: .infinity)
 
                 HStack {
                     Button("返回编辑") { self.outcome = nil }
@@ -330,10 +332,16 @@ struct QuickImportSheet: View {
                 Label("识别失败", systemImage: "exclamationmark.triangle.fill")
                     .font(.headline)
                     .foregroundStyle(.red)
-                Text(message)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Spacer()
+                ScrollView {
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                .frame(maxHeight: .infinity)
                 HStack {
                     Spacer()
                     Button("返回") { self.outcome = nil }
@@ -448,18 +456,34 @@ struct QuickImportSheet: View {
                     Task { @MainActor in
                         let ext = url.pathExtension.lowercased()
                         if ["png", "jpg", "jpeg", "heic", "webp", "tiff", "gif"].contains(ext) {
-                            imageURLs.append(url)
+                            if !imageURLs.contains(url) { imageURLs.append(url) }
                         } else if ["txt", "md"].contains(ext), let text = try? String(contentsOf: url, encoding: .utf8) {
                             inputText = inputText.isEmpty ? text : "\(inputText)\n\(text)"
                         }
                     }
                 }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in
+                        if let image = NSImage(data: data), let url = store.persistTempImage(image) {
+                            if !imageURLs.contains(url) { imageURLs.append(url) }
+                        }
+                    }
+                }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
                 provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+                    let resolvedText: String?
                     if let text = item as? String {
-                        Task { @MainActor in
-                            inputText = inputText.isEmpty ? text : "\(inputText)\n\(text)"
-                        }
+                        resolvedText = text
+                    } else if let data = item as? Data {
+                        resolvedText = String(data: data, encoding: .utf8)
+                    } else {
+                        resolvedText = nil
+                    }
+                    guard let resolvedText, !resolvedText.isEmpty else { return }
+                    Task { @MainActor in
+                        inputText = inputText.isEmpty ? resolvedText : "\(inputText)\n\(resolvedText)"
                     }
                 }
             }

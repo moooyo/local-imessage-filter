@@ -309,17 +309,6 @@ struct ScanLogDetailView: View {
                 if isReanalyzing {
                     ProgressView().controlSize(.small)
                 }
-                if let linkedID = entry.linkedDealID {
-                    Button("查看已收录优惠") {
-                        store.openDealByID(linkedID)
-                    }
-                    .buttonStyle(.glass)
-                }
-                Button("重新分析") {
-                    runReanalyze()
-                }
-                .buttonStyle(.glass)
-                .disabled(isReanalyzing)
 
                 if entry.outcome == .failed {
                     Button("标为已核对") {

@@ -94,16 +94,15 @@ private struct DetailColumnView: View {
                 MileageAccountDetailView(store: store, account: account)
                     .id(account.id)
             } else {
-                ContentUnavailableView {
-                    Label("尚未添加航司里程账户", systemImage: "airplane.circle")
-                } description: {
-                    Text("一键添加国内三大航 + 吉祥航空，即可通过官网会话抓取、官方短信和 App 截图统一追踪余额与过期明细。")
-                } actions: {
-                    Button("一键添加三大航 + 吉祥") {
-                        store.seedDomesticFourAirlines()
-                    }
-                    .buttonStyle(.glassProminent)
+                VStack(spacing: 10) {
+                    Image(systemName: "airplane.circle")
+                        .font(.system(size: 32, weight: .light))
+                        .foregroundStyle(.quaternary)
+                    Text("选择左侧航司查看里程明细")
+                        .font(.callout)
+                        .foregroundStyle(.tertiary)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         } else if store.selectedDestination == .scanLog || store.selectedDestination == .failedLogs {
             let sourceLogs = store.selectedDestination == .failedLogs ? store.failedScanLogs : store.scanLogs

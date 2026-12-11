@@ -9,9 +9,12 @@ import WebKit
 struct MileageListView: View {
     @Bindable var store: DealStore
     @State private var showAddSheet = false
+    @State private var pendingDeleteAccount: MileageAccount?
 
     var body: some View {
         VStack(spacing: 0) {
+            WorkspaceBannerStack(store: store)
+
             if !store.mileageAccounts.isEmpty {
                 summaryStrip
                 Divider().opacity(0.5)
@@ -21,7 +24,7 @@ struct MileageListView: View {
                 ContentUnavailableView {
                     Label("开始追踪航司里程", systemImage: "airplane.circle")
                 } description: {
-                    Text("支持国内三大航 + 吉祥航空（及任意常旅客计划），结合官网本机登录抓取、官方短信入账与 App 截图核对，统一监控余额与分批过期时间。")
+                    Text("支持国内三大航 + 吉祥航空（及任意常旅客计划），结合本机登录提取 Token 直连 API 同步与截图核对，统一监控余额与分批过期时间。")
                 } actions: {
                     Button("一键添加三大航 + 吉祥") {
                         store.seedDomesticFourAirlines()
@@ -36,18 +39,20 @@ struct MileageListView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(store.mileageAccounts, selection: $store.selectedMileageAccountID) { account in
+                    let hasDirectAPI = store.directAPIEndpointCount(for: account.issuerName) > 0
                     MileageAccountRow(
                         account: account,
                         isRefreshing: store.refreshingMileageAccountID == account.id
                     )
                     .tag(account.id)
                     .contextMenu {
-                        Button("静默刷新官网余额") {
+                        Button("直连 API 刷新余额") {
                             Task { await store.silentRefreshMileageAccount(account.id) }
                         }
+                        .disabled(!hasDirectAPI || store.refreshingMileageAccountID == account.id)
                         Divider()
                         Button("移除该航司", role: .destructive) {
-                            store.deleteMileageAccount(account.id)
+                            pendingDeleteAccount = account
                         }
                     }
                 }
@@ -67,6 +72,25 @@ struct MileageListView: View {
         }
         .sheet(isPresented: $showAddSheet) {
             AddMileageAccountSheet(store: store)
+        }
+        .alert(
+            "确认移除「\(pendingDeleteAccount?.issuerName ?? "")」？",
+            isPresented: Binding(
+                get: { pendingDeleteAccount != nil },
+                set: { if !$0 { pendingDeleteAccount = nil } }
+            )
+        ) {
+            Button("移除", role: .destructive) {
+                if let account = pendingDeleteAccount {
+                    store.deleteMileageAccount(account.id)
+                }
+                pendingDeleteAccount = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingDeleteAccount = nil
+            }
+        } message: {
+            Text("将从追踪列表移除该航司里程账户及其到期批次记录。")
         }
     }
 
@@ -171,7 +195,7 @@ private struct MileageAccountRow: View {
                 if let next = nextBatch {
                     let days = next.daysUntilExpiry()
                     let tint: Color = days <= 30 ? .red : (days <= 90 ? .orange : .secondary)
-                    Text(days <= 0 ? "已到期" : "\(days)天后过期 \(Int(next.milesAmount.rounded()))")
+                    Text(days <= 0 ? "已到期 \(account.formattedBalance(next.milesAmount))" : "\(days)天后过期 \(account.formattedBalance(next.milesAmount))")
                         .font(.caption2.weight(.medium))
                         .monospacedDigit()
                         .foregroundStyle(tint)
@@ -201,6 +225,9 @@ struct MileageAccountDetailView: View {
     @State private var batchNoteText: String = ""
 
     @State private var showScreenshotImportSheet = false
+    @State private var showEditAccountSheet = false
+    @State private var showDeleteAccountConfirm = false
+    @State private var showResolvedBatches = false
     @State private var showLedger = false
 
     private var isRefreshing: Bool {
@@ -219,6 +246,7 @@ struct MileageAccountDetailView: View {
                 }
             }
             .padding(24)
+            .frame(maxWidth: 780, alignment: .leading)
         }
         .sheet(isPresented: $showWebScraperSheet) {
             AirlineWebScraperSheet(store: store, account: account)
@@ -226,19 +254,32 @@ struct MileageAccountDetailView: View {
         .sheet(isPresented: $showScreenshotImportSheet) {
             MileageSnapshotImportSheet(store: store, account: account)
         }
+        .sheet(isPresented: $showEditAccountSheet) {
+            EditMileageAccountSheet(store: store, account: account)
+        }
+        .alert("确认移除「\(account.issuerName)」？", isPresented: $showDeleteAccountConfirm) {
+            Button("移除", role: .destructive) {
+                store.deleteMileageAccount(account.id)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将从追踪列表移除该航司里程账户及其到期批次记录。")
+        }
     }
 
     private var headerCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
                 IssuerBrandBadge(issuerName: account.issuerName, domain: .airline, size: 40)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    FlowLayout(spacing: 8, lineSpacing: 4) {
                         Text(account.issuerName)
                             .font(.title2.weight(.bold))
+                            .fixedSize()
                         Text(account.programName)
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
+                            .fixedSize()
                         if !account.tierName.isEmpty {
                             Text(account.tierName)
                                 .font(.caption.weight(.semibold))
@@ -246,24 +287,44 @@ struct MileageAccountDetailView: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2)
                                 .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                .fixedSize()
                         }
                     }
-                    HStack(spacing: 10) {
+                    FlowLayout(spacing: 10, lineSpacing: 4) {
                         if !account.memberNumberMasked.isEmpty {
                             Text("卡号 \(account.memberNumberMasked)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
+                                .fixedSize()
                         }
                         Text("\(account.expiryPolicy.displayName)\(account.expiryMonths > 0 ? "（\(account.expiryMonths) 个月）" : "")")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .fixedSize()
                         Text("· 会话：\(account.sessionStatus.displayName)")
                             .font(.caption)
                             .foregroundStyle(account.sessionStatus == .active ? .green : (account.sessionStatus == .expired ? .orange : .secondary))
+                            .fixedSize()
                     }
                 }
-                Spacer()
+                Spacer(minLength: 8)
+                Menu {
+                    Button("编辑账户", systemImage: "pencil") {
+                        showEditAccountSheet = true
+                    }
+                    Divider()
+                    Button("移除该航司", systemImage: "trash", role: .destructive) {
+                        showDeleteAccountConfirm = true
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("账户管理（编辑 / 移除）")
             }
 
             if let tip = account.preset?.keepAliveTip, !tip.isEmpty {
@@ -309,8 +370,8 @@ struct MileageAccountDetailView: View {
                     .foregroundStyle(.secondary)
             }
 
-            let savedCredential = KeychainService.loadAirlineCredential(for: account.issuerName)
-            let hasDirectAPI = savedCredential?.hasDirectAPIEndpoints == true
+            let endpointCount = store.directAPIEndpointCount(for: account.issuerName)
+            let hasDirectAPI = endpointCount > 0
             FlowLayout(spacing: 8) {
                 Button {
                     showWebScraperSheet = true
@@ -333,7 +394,7 @@ struct MileageAccountDetailView: View {
                             } else {
                                 Image(systemName: "bolt.horizontal.circle")
                             }
-                            Text(isRefreshing ? "请求 API 中…" : "直连 API 刷新（\(savedCredential?.endpoints.count ?? 0)接口）")
+                            Text(isRefreshing ? "请求 API 中…" : "直连 API 刷新（\(endpointCount)接口）")
                         }
                     }
                     .buttonStyle(.glass)
@@ -376,10 +437,10 @@ struct MileageAccountDetailView: View {
         let campaigns = store.activeAirlineCampaigns(for: account.issuerName)
         let pendingGain = store.recentAPIMileageGainByAccountID[account.id]
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            FlowLayout(spacing: 8, lineSpacing: 4) {
                 Label("进行中的航司活动（\(campaigns.count)）", systemImage: "airplane.departure")
                     .font(.headline)
-                Spacer()
+                    .fixedSize()
                 Text("支持航段 / 里程达标领里程、航段或现金奖励")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
@@ -435,7 +496,7 @@ struct MileageAccountDetailView: View {
                                 }
                             }
 
-                            HStack(spacing: 8) {
+                            FlowLayout(spacing: 8, lineSpacing: 6) {
                                 if row.progressUnit == .count {
                                     Button {
                                         store.addCampaignProgressDelta(
@@ -448,6 +509,7 @@ struct MileageAccountDetailView: View {
                                     }
                                     .buttonStyle(.glassProminent)
                                     .controlSize(.mini)
+                                    .fixedSize()
                                 }
 
                                 if row.progressUnit == .points, let gain = pendingGain, gain > 0 {
@@ -458,6 +520,7 @@ struct MileageAccountDetailView: View {
                                     }
                                     .buttonStyle(.glassProminent)
                                     .controlSize(.mini)
+                                    .fixedSize()
                                 }
 
                                 Button("查看详情与进度账本") {
@@ -465,8 +528,7 @@ struct MileageAccountDetailView: View {
                                 }
                                 .buttonStyle(.glass)
                                 .controlSize(.mini)
-
-                                Spacer()
+                                .fixedSize()
                             }
                         }
                         .padding(12)
@@ -479,11 +541,24 @@ struct MileageAccountDetailView: View {
 
     private var expiryBatchesCard: some View {
         let effectiveBatches = account.effectiveExpiryBatches()
+        let resolvedBatches = account.batches
+            .filter { $0.isResolved && !$0.isDeleted }
+            .sorted { $0.expireDate < $1.expireDate }
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("分批到期明细")
                     .font(.headline)
                 Spacer()
+                if !resolvedBatches.isEmpty {
+                    Button {
+                        showResolvedBatches.toggle()
+                    } label: {
+                        Text(showResolvedBatches ? "隐藏已处理（\(resolvedBatches.count)）" : "查看已处理（\(resolvedBatches.count)）")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
+                }
                 Button {
                     batchMilesText = ""
                     batchNoteText = ""
@@ -563,6 +638,70 @@ struct MileageAccountDetailView: View {
                         .background(.quaternary.opacity(0.30), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                 }
+            }
+
+            if showResolvedBatches && !resolvedBatches.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("已处理批次（\(resolvedBatches.count)）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(resolvedBatches) { batch in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(batch.expireDate.formatted(date: .abbreviated, time: .omitted))
+                                        .font(.caption.weight(.medium))
+                                        .monospacedDigit()
+                                        .strikethrough()
+                                    Text("已处理")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.green.opacity(0.12), in: Capsule())
+                                    Text(batch.source.displayName)
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                                if !batch.note.isEmpty {
+                                    Text(batch.note)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Text(account.formattedBalance(batch.milesAmount))
+                                .font(.caption.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .strikethrough()
+
+                            Button {
+                                store.setMileageBatchResolved(accountID: account.id, batchID: batch.id, isResolved: false)
+                            } label: {
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color.accentColor)
+                            .help("恢复为待处理")
+
+                            Button {
+                                store.deleteMileageBatch(accountID: account.id, batchID: batch.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.tertiary)
+                            .help("删除该批次")
+                        }
+                        .padding(10)
+                        .background(.quaternary.opacity(0.18), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .opacity(0.75)
+                    }
+                }
+                .padding(.top, 4)
             }
         }
     }
@@ -707,6 +846,8 @@ struct AirlineWebScraperSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var webViewHolder = WebViewHolder()
+    @State private var activeURL: URL?
+    @State private var urlInputText: String = ""
     @State private var currentURLString: String = ""
     @State private var isLoadingPage: Bool = false
     @State private var isExtracting: Bool = false
@@ -718,16 +859,18 @@ struct AirlineWebScraperSheet: View {
             // Top bar
             HStack(spacing: 10) {
                 IssuerBrandBadge(issuerName: account.issuerName, domain: .airline, size: 24)
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text("\(account.issuerName) · \(account.programName)")
                         .font(.headline)
-                    Text(currentURLString.isEmpty ? (account.preset?.portalURLString ?? "") : currentURLString)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                         .lineLimit(1)
+                    TextField("输入航司官网 https:// 登录地址并按回车", text: $urlInputText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .onSubmit {
+                            navigateToInputURL()
+                        }
                 }
-
-                Spacer()
+                .frame(minWidth: 260, maxWidth: .infinity)
 
                 Button {
                     webViewHolder.webView?.goBack()
@@ -736,14 +879,20 @@ struct AirlineWebScraperSheet: View {
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
+                .disabled(activeURL == nil)
 
                 Button {
-                    webViewHolder.webView?.reload()
+                    if activeURL == nil {
+                        navigateToInputURL()
+                    } else {
+                        webViewHolder.webView?.reload()
+                    }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
+                .disabled(activeURL == nil && urlInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 Button {
                     Task { await saveTokenAndSyncAPI() }
@@ -759,7 +908,7 @@ struct AirlineWebScraperSheet: View {
                 }
                 .buttonStyle(.glassProminent)
                 .controlSize(.small)
-                .disabled(isExtracting)
+                .disabled(isExtracting || activeURL == nil)
 
                 Button("关闭") { dismiss() }
                     .buttonStyle(.glass)
@@ -791,27 +940,34 @@ struct AirlineWebScraperSheet: View {
                             )
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(diag, forType: .string)
-                            statusMessage = "已复制实时脱敏接口结构（不含任何 Cookie、Token、余额或个人卡号），可直接发给我适配。"
+                            statusMessage = "已复制实时脱敏接口结构（不含任何 Cookie、Token、余额或个人卡号），可用于接口适配反馈。"
                         } else if let diag = AirlineMileageAPIClient.sanitizedAPIDiagnostic(for: account.issuerName) {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(diag, forType: .string)
-                            statusMessage = "已复制已保存的脱敏接口结构。"
+                            statusMessage = "已复制已保存的脱敏接口结构，可用于接口适配反馈。"
                         }
                     }
                 }
                 .buttonStyle(.borderless)
                 .font(.caption)
                 .foregroundStyle(Color.accentColor)
+                .disabled(activeURL == nil && store.directAPIEndpointCount(for: account.issuerName) == 0)
+
                 Button("清除凭证与 Cookie") {
                     Task {
                         await AirlineWebScraper.clearSession(for: account.issuerName)
                         AirlineWebScraper.clearLastCapturedURL(for: account.id)
                         capturedCredential = nil
+                        store.refreshAirlineCredentialCache()
                         try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .unlinked)
                         if let portal = account.preset?.mileagePageURL ?? account.preset?.portalURL {
+                            activeURL = portal
+                            urlInputText = portal.absoluteString
                             webViewHolder.webView?.load(URLRequest(url: portal))
                         } else {
-                            webViewHolder.webView?.reload()
+                            activeURL = nil
+                            urlInputText = ""
+                            currentURLString = ""
                         }
                         statusMessage = "已清除本机 Keychain 凭证与 Cookie，请重新登录。"
                     }
@@ -826,16 +982,65 @@ struct AirlineWebScraperSheet: View {
 
             Divider()
 
-            AirlineEmbeddedWebView(
-                issuerName: account.issuerName,
-                initialURL: AirlineWebScraper.preferredTargetURL(for: account) ?? URL(string: "https://ffp.airchina.com.cn/")!,
-                holder: webViewHolder,
-                currentURLString: $currentURLString,
-                isLoading: $isLoadingPage
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let initialURL = activeURL {
+                AirlineEmbeddedWebView(
+                    issuerName: account.issuerName,
+                    initialURL: initialURL,
+                    holder: webViewHolder,
+                    currentURLString: $currentURLString,
+                    isLoading: $isLoadingPage
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ContentUnavailableView {
+                    Label("请输入航司官网登录地址", systemImage: "globe")
+                } description: {
+                    Text("自定义航司暂无预设官网链接。请在上方地址栏输入「\(account.issuerName)」官网的 https:// 登录网址并按回车加载，完成登录后即可提取 Token。")
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .frame(minWidth: 920, minHeight: 680)
+        .onAppear {
+            if let preferred = AirlineWebScraper.preferredTargetURL(for: account) {
+                activeURL = preferred
+                urlInputText = preferred.absoluteString
+            } else {
+                activeURL = nil
+                urlInputText = ""
+                statusMessage = "请在上方地址栏输入航司官网的 https:// 登录地址并按回车加载页面。"
+            }
+        }
+        .onChange(of: currentURLString) { _, newValue in
+            if !newValue.isEmpty {
+                urlInputText = newValue
+            }
+        }
+    }
+
+    private func navigateToInputURL() {
+        let trimmed = urlInputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let normalized: String
+        if trimmed.lowercased().hasPrefix("https://") || trimmed.lowercased().hasPrefix("http://") {
+            normalized = trimmed
+        } else {
+            normalized = "https://\(trimmed)"
+        }
+        guard let url = URL(string: normalized),
+              url.scheme?.lowercased() == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            statusMessage = "请输入有效的 https:// 航司官网地址（例如 https://ffp.example.com）。"
+            return
+        }
+        urlInputText = url.absoluteString
+        statusMessage = "正在加载 \(host)，完成登录并进入「我的里程 / 积分」页后点击右上角「完成登录并保存 Token」。"
+        if activeURL == nil {
+            activeURL = url
+        } else {
+            webViewHolder.webView?.load(URLRequest(url: url))
+        }
     }
 
     private func saveTokenAndSyncAPI() async {
@@ -852,18 +1057,20 @@ struct AirlineWebScraperSheet: View {
 
         AirlineWebScraper.saveLastCapturedURL(webView.url, for: account.id)
         try? KeychainService.saveAirlineCredential(cred, for: account.issuerName)
+        store.refreshAirlineCredentialCache()
 
         guard cred.hasDirectAPIEndpoints else {
-            statusMessage = "已保存本机登录凭证（\(cred.cookies.count) 个 Cookie，拦截 \(rawCount) 条请求，暂无已识别的里程接口）。请进入「我的里程」页或点击右侧「复制脱敏接口」发给我适配。"
+            statusMessage = "已保存本机登录凭证（\(cred.cookies.count) 个 Cookie，拦截 \(rawCount) 条请求，暂无已识别的里程接口）。请进入「我的里程」页或点击右侧「复制脱敏接口」用于接口适配反馈。"
             return
         }
 
+        try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .active)
         statusMessage = "已保存 Token 与 \(cred.endpoints.count) 个接口，正在直连 API 拉取最新里程…"
         let synced = await store.silentRefreshMileageAccount(account.id)
         if synced {
             dismiss()
         } else {
-            statusMessage = "已保存 Token（\(cred.cookies.count) Cookie · \(cred.endpoints.count) 接口），但直连 API 未能解析出数据。可点击右侧「复制脱敏接口」发给我精准适配。"
+            statusMessage = "已保存 Token（\(cred.cookies.count) Cookie · \(cred.endpoints.count) 接口），但直连 API 未能解析出数据。可点击右侧「复制脱敏接口」用于接口精准适配反馈。"
         }
     }
 }
@@ -943,7 +1150,88 @@ private struct AirlineEmbeddedWebView: NSViewRepresentable {
     }
 }
 
-// MARK: - Add Airline Account Sheet & Screenshot Import Sheet
+// MARK: - Edit, Add & Screenshot Import Sheets
+
+private struct EditMileageAccountSheet: View {
+    @Bindable var store: DealStore
+    let account: MileageAccount
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var programName: String
+    @State private var unitLabel: String
+    @State private var tierName: String
+    @State private var memberNumberMasked: String
+    @State private var expiryPolicy: MileageExpiryPolicy
+    @State private var expiryMonths: Int
+
+    init(store: DealStore, account: MileageAccount) {
+        self.store = store
+        self.account = account
+        _programName = State(initialValue: account.programName)
+        _unitLabel = State(initialValue: account.unitLabel)
+        _tierName = State(initialValue: account.tierName)
+        _memberNumberMasked = State(initialValue: account.memberNumberMasked)
+        _expiryPolicy = State(initialValue: account.expiryPolicy)
+        _expiryMonths = State(initialValue: account.expiryMonths > 0 ? account.expiryMonths : 36)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                IssuerBrandBadge(issuerName: account.issuerName, domain: .airline, size: 22)
+                Text("编辑「\(account.issuerName)」账户")
+                    .font(.headline)
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            Form {
+                TextField("计划名称（如 凤凰知音 / 东方万里行）", text: $programName)
+                TextField("单位（如 里程 / 积分 / 公里）", text: $unitLabel)
+                TextField("会员等级（如 普卡 / 银卡 / 金卡）", text: $tierName)
+                TextField("脱敏卡号（如 ****8848）", text: $memberNumberMasked)
+
+                Picker("过期规则", selection: $expiryPolicy) {
+                    ForEach(MileageExpiryPolicy.allCases) { p in
+                        Text(p.displayName).tag(p)
+                    }
+                }
+
+                Stepper("有效期 \(expiryMonths) 个月", value: $expiryMonths, in: 6...120, step: 6)
+                    .disabled(expiryPolicy == .never)
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(.glass)
+                Button("保存") {
+                    var updated = account
+                    let cleanProgram = programName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanUnit = unitLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    updated.programName = cleanProgram.isEmpty ? account.programName : cleanProgram
+                    updated.unitLabel = cleanUnit.isEmpty ? "里程" : cleanUnit
+                    updated.tierName = tierName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    updated.memberNumberMasked = memberNumberMasked.trimmingCharacters(in: .whitespacesAndNewlines)
+                    updated.expiryPolicy = expiryPolicy
+                    updated.expiryMonths = expiryPolicy == .never ? 0 : expiryMonths
+                    store.updateMileageAccount(updated)
+                    dismiss()
+                }
+                .buttonStyle(.glassProminent)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 440, height: 370)
+    }
+}
 
 private struct AddMileageAccountSheet: View {
     @Bindable var store: DealStore
@@ -956,8 +1244,24 @@ private struct AddMileageAccountSheet: View {
     @State private var customMonths = 36
     @State private var customBalanceText = ""
 
+    private var allFeaturedFourAdded: Bool {
+        let existingIssuers = Set(store.mileageAccounts.map(\.issuerName))
+        return AirlineMileageCatalog.featuredDomesticFour.allSatisfy { existingIssuers.contains($0.issuerName) }
+    }
+
+    private var parsedCustomBalance: Double? {
+        let trimmed = customBalanceText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return 0 }
+        guard let value = Double(trimmed), value >= 0 else { return nil }
+        return value
+    }
+
+    private var isCustomBalanceInvalid: Bool {
+        parsedCustomBalance == nil
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(spacing: 0) {
             HStack {
                 Text("添加航司里程账户")
                     .font(.headline)
@@ -966,95 +1270,113 @@ private struct AddMileageAccountSheet: View {
                     .buttonStyle(.glass)
                     .controlSize(.small)
             }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
 
-            GroupBox("快速添加常用航司") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Button {
-                        store.seedDomesticFourAirlines()
-                        dismiss()
-                    } label: {
-                        Label("一键添加国内三大航 + 吉祥航空", systemImage: "sparkles")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.glassProminent)
+            Divider()
 
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 8)], spacing: 8) {
-                        ForEach(AirlineMileageCatalog.presets) { preset in
-                            let alreadyAdded = store.mileageAccounts.contains(where: { $0.issuerName == preset.issuerName })
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    GroupBox("快速添加常用航司") {
+                        VStack(alignment: .leading, spacing: 8) {
                             Button {
-                                store.addMileageAccount(from: preset)
+                                store.seedDomesticFourAirlines()
                                 dismiss()
                             } label: {
-                                HStack(spacing: 8) {
-                                    IssuerBrandBadge(issuerName: preset.issuerName, domain: .airline, size: 22)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(preset.issuerName)
-                                            .font(.caption.weight(.semibold))
-                                            .lineLimit(1)
-                                        Text(preset.programName)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
+                                Label(
+                                    allFeaturedFourAdded ? "国内三大航 + 吉祥航空均已添加" : "一键添加国内三大航 + 吉祥航空",
+                                    systemImage: allFeaturedFourAdded ? "checkmark.circle.fill" : "sparkles"
+                                )
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.glassProminent)
+                            .disabled(allFeaturedFourAdded)
+
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 8)], spacing: 8) {
+                                ForEach(AirlineMileageCatalog.presets) { preset in
+                                    let alreadyAdded = store.mileageAccounts.contains(where: { $0.issuerName == preset.issuerName })
+                                    Button {
+                                        store.addMileageAccount(from: preset)
+                                        dismiss()
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            IssuerBrandBadge(issuerName: preset.issuerName, domain: .airline, size: 22)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(preset.issuerName)
+                                                    .font(.caption.weight(.semibold))
+                                                    .lineLimit(1)
+                                                Text(preset.programName)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer(minLength: 2)
+                                            if alreadyAdded {
+                                                Image(systemName: "checkmark.circle.fill")
+                                                    .foregroundStyle(.green)
+                                                    .font(.caption)
+                                            }
+                                        }
+                                        .padding(8)
+                                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                                     }
-                                    Spacer(minLength: 2)
-                                    if alreadyAdded {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(.green)
-                                            .font(.caption)
+                                    .buttonStyle(.plain)
+                                    .disabled(alreadyAdded)
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+
+                    GroupBox("添加其他航司") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                TextField("航司名称（如 新加坡航空）", text: $customIssuer)
+                                TextField("计划名称（如 KrisFlyer）", text: $customProgram)
+                            }
+                            HStack(spacing: 8) {
+                                Picker("过期规则", selection: $customPolicy) {
+                                    ForEach(MileageExpiryPolicy.allCases) { p in
+                                        Text(p.displayName).tag(p)
                                     }
                                 }
-                                .padding(8)
-                                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                                Stepper("\(customMonths) 个月", value: $customMonths, in: 0...120, step: 6)
+                                    .disabled(customPolicy == .never)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(alreadyAdded)
+                            HStack(spacing: 8) {
+                                TextField("单位（里程/积分）", text: $customUnit)
+                                    .frame(width: 110)
+                                TextField("初始余额（可选）", text: $customBalanceText)
+                                Button("添加") {
+                                    guard let initial = parsedCustomBalance else { return }
+                                    store.addCustomMileageAccount(
+                                        issuerName: customIssuer,
+                                        programName: customProgram,
+                                        unitLabel: customUnit,
+                                        policy: customPolicy,
+                                        expiryMonths: customPolicy == .never ? 0 : customMonths,
+                                        initialBalance: initial
+                                    )
+                                    dismiss()
+                                }
+                                .buttonStyle(.glassProminent)
+                                .disabled(customIssuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCustomBalanceInvalid)
+                            }
+                            if isCustomBalanceInvalid {
+                                Text("请输入有效的非负数字作为初始余额")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
                         }
+                        .textFieldStyle(.roundedBorder)
+                        .padding(.top, 4)
                     }
                 }
-                .padding(.top, 4)
-            }
-
-            GroupBox("添加其他航司") {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        TextField("航司名称（如 新加坡航空）", text: $customIssuer)
-                        TextField("计划名称（如 KrisFlyer）", text: $customProgram)
-                    }
-                    HStack(spacing: 8) {
-                        Picker("过期规则", selection: $customPolicy) {
-                            ForEach(MileageExpiryPolicy.allCases) { p in
-                                Text(p.displayName).tag(p)
-                            }
-                        }
-                        Stepper("\(customMonths) 个月", value: $customMonths, in: 0...120, step: 6)
-                            .disabled(customPolicy == .never)
-                    }
-                    HStack(spacing: 8) {
-                        TextField("单位（里程/积分）", text: $customUnit)
-                            .frame(width: 110)
-                        TextField("初始余额（可选）", text: $customBalanceText)
-                        Button("添加") {
-                            let initial = Double(customBalanceText.replacingOccurrences(of: ",", with: "")) ?? 0
-                            store.addCustomMileageAccount(
-                                issuerName: customIssuer,
-                                programName: customProgram,
-                                unitLabel: customUnit,
-                                policy: customPolicy,
-                                expiryMonths: customPolicy == .never ? 0 : customMonths,
-                                initialBalance: max(0, initial)
-                            )
-                            dismiss()
-                        }
-                        .buttonStyle(.glassProminent)
-                        .disabled(customIssuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-                .textFieldStyle(.roundedBorder)
-                .padding(.top, 4)
+                .padding(18)
             }
         }
-        .padding(18)
         .frame(width: 540)
+        .frame(minHeight: 420, idealHeight: 500, maxHeight: 620)
     }
 }
 
@@ -1066,83 +1388,260 @@ private struct MileageSnapshotImportSheet: View {
     @State private var inputText = ""
     @State private var imageURLs: [URL] = []
     @State private var isAnalyzing = false
+    @State private var isDropTargeted = false
+    @State private var parseTask: Task<Void, Never>?
+    @State private var errorMessage: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                IssuerBrandBadge(issuerName: account.issuerName, domain: .airline, size: 22)
-                Text("粘贴截图或文本核对 · \(account.issuerName)")
-                    .font(.headline)
-                Spacer()
-                Button("关闭") { dismiss() }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-            }
-
-            Text("粘贴航司 App「我的里程 / 过期明细」截图，或直接粘贴短信 / 邮件账单文字，本地自动识别可用余额与分批到期时间。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            TextEditor(text: $inputText)
-                .font(.body)
-                .frame(minHeight: 110)
-                .padding(6)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.10)))
-
+        VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Button("粘贴剪贴板图片") {
-                    pasteClipboardImage()
+                IssuerBrandBadge(issuerName: account.issuerName, domain: .airline, size: 22)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("粘贴截图或文本核对")
+                        .font(.headline)
+                    Text("\(account.issuerName) · \(account.programName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
 
-                if !imageURLs.isEmpty {
-                    Text("已附加 \(imageURLs.count) 张截图")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            Divider()
+
+            if isAnalyzing {
+                VStack(spacing: 12) {
+                    ProgressView().controlSize(.large)
+                    Text("正在识别里程余额与分批到期时间…")
+                        .font(.headline)
+                    Button("取消") {
+                        parseTask?.cancel()
+                        parseTask = nil
+                        isAnalyzing = false
+                    }
+                    .buttonStyle(.glass)
+                    .padding(.top, 4)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("粘贴航司 App 里程截图或账单文字")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Button {
+                            pasteFromClipboard()
+                        } label: {
+                            Label("读取剪贴板", systemImage: "doc.on.clipboard")
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
 
-                Spacer()
+                        Button {
+                            chooseImageFiles()
+                        } label: {
+                            Label("选择截图", systemImage: "photo")
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                    }
 
-                Button {
-                    Task {
-                        isAnalyzing = true
-                        defer { isAnalyzing = false }
-                        let res = await store.analyzeAndApplyMileageFromInput(
-                            accountID: account.id,
-                            text: inputText,
-                            imageURLs: imageURLs
-                        )
-                        if res != nil {
-                            dismiss()
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !imageURLs.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(imageURLs, id: \.self) { url in
+                                        ZStack(alignment: .topTrailing) {
+                                            if let img = NSImage(contentsOf: url) {
+                                                Image(nsImage: img)
+                                                    .resizable()
+                                                    .scaledToFill()
+                                                    .frame(width: 84, height: 84)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            }
+                                            Button {
+                                                imageURLs.removeAll(where: { $0 == url })
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .symbolRenderingMode(.palette)
+                                                    .foregroundStyle(.white, .black.opacity(0.65))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .offset(x: 4, y: -4)
+                                        }
+                                        .padding(.top, 4)
+                                        .padding(.trailing, 6)
+                                    }
+                                }
+                            }
+                        }
+
+                        ZStack(alignment: .topLeading) {
+                            if inputText.isEmpty && imageURLs.isEmpty {
+                                Text("例如粘贴“当前可用里程 58,200 公里，2026年12月31日到期 4,500 公里”，或直接拖入航司 App 里程截图…")
+                                    .font(.callout)
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.top, 6)
+                                    .padding(.leading, 4)
+                                    .allowsHitTesting(false)
+                            }
+                            TextEditor(text: $inputText)
+                                .font(.callout)
+                                .scrollContentBackground(.hidden)
+                                .frame(minHeight: imageURLs.isEmpty ? 130 : 70)
                         }
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isAnalyzing { ProgressView().controlSize(.mini) }
-                        Text(isAnalyzing ? "正在识别…" : "识别并更新余额")
+                    .padding(10)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(
+                                isDropTargeted ? Color.accentColor : Color.primary.opacity(0.12),
+                                lineWidth: isDropTargeted ? 2 : 1
+                            )
+                    )
+                    .onDrop(of: [.fileURL, .image, .plainText], isTargeted: $isDropTargeted) { providers in
+                        handleDrop(providers: providers)
+                    }
+
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    Spacer()
+
+                    HStack {
+                        Spacer()
+                        Button("取消") { dismiss() }
+                            .buttonStyle(.glass)
+                        Button("识别并更新余额") {
+                            runMileageParse()
+                        }
+                        .buttonStyle(.glassProminent)
+                        .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && imageURLs.isEmpty)
                     }
                 }
-                .buttonStyle(.glassProminent)
-                .disabled(isAnalyzing || (inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && imageURLs.isEmpty))
+                .padding(20)
             }
         }
-        .padding(18)
-        .frame(width: 480)
+        .frame(width: 480, height: 390)
+        .onAppear {
+            let pasteboard = NSPasteboard.general
+            if let image = NSImage(pasteboard: pasteboard), let url = store.persistTempImage(image) {
+                if !imageURLs.contains(url) { imageURLs.append(url) }
+            }
+        }
+        .onDisappear {
+            parseTask?.cancel()
+            parseTask = nil
+        }
     }
 
-    private func pasteClipboardImage() {
-        let pb = NSPasteboard.general
-        if let img = pb.readObjects(forClasses: [NSImage.self])?.first as? NSImage,
-           let tiff = img.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("mileage-paste-\(UUID().uuidString).jpg")
-            try? data.write(to: url)
-            imageURLs.append(url)
-        } else if let str = pb.string(forType: .string), !str.isEmpty {
-            inputText = str
+    private func runMileageParse() {
+        parseTask?.cancel()
+        isAnalyzing = true
+        errorMessage = nil
+        let text = inputText
+        let urls = imageURLs
+        parseTask = Task {
+            let res = await store.analyzeAndApplyMileageFromInput(
+                accountID: account.id,
+                text: text,
+                imageURLs: urls
+            )
+            guard !Task.isCancelled else { return }
+            isAnalyzing = false
+            parseTask = nil
+            if res != nil {
+                dismiss()
+            } else {
+                errorMessage = "未能从内容中识别出里程余额或到期批次，请补充清晰截图或更完整的账单文字。"
+            }
         }
+    }
+
+    private func pasteFromClipboard() {
+        let pb = NSPasteboard.general
+        var pastedAny = false
+        if let image = NSImage(pasteboard: pb), let url = store.persistTempImage(image) {
+            if !imageURLs.contains(url) { imageURLs.append(url) }
+            pastedAny = true
+        }
+        if let str = pb.string(forType: .string), !str.isEmpty {
+            inputText = inputText.isEmpty ? str : "\(inputText)\n\(str)"
+            pastedAny = true
+        }
+        errorMessage = pastedAny ? nil : "剪贴板中没有可用的图片或文本。"
+    }
+
+    private func chooseImageFiles() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.image]
+        if panel.runModal() == .OK {
+            for url in panel.urls where !imageURLs.contains(url) {
+                imageURLs.append(url)
+            }
+            errorMessage = nil
+        }
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    guard let data = item as? Data,
+                          let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+                    Task { @MainActor in
+                        let ext = url.pathExtension.lowercased()
+                        if ["png", "jpg", "jpeg", "heic", "webp", "tiff", "gif"].contains(ext) {
+                            if !imageURLs.contains(url) { imageURLs.append(url) }
+                            errorMessage = nil
+                        } else if ["txt", "md"].contains(ext), let text = try? String(contentsOf: url, encoding: .utf8) {
+                            inputText = inputText.isEmpty ? text : "\(inputText)\n\(text)"
+                            errorMessage = nil
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in
+                        if let image = NSImage(data: data), let url = store.persistTempImage(image) {
+                            if !imageURLs.contains(url) { imageURLs.append(url) }
+                            errorMessage = nil
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+                    let resolvedText: String?
+                    if let text = item as? String {
+                        resolvedText = text
+                    } else if let data = item as? Data {
+                        resolvedText = String(data: data, encoding: .utf8)
+                    } else {
+                        resolvedText = nil
+                    }
+                    guard let resolvedText, !resolvedText.isEmpty else { return }
+                    Task { @MainActor in
+                        inputText = inputText.isEmpty ? resolvedText : "\(inputText)\n\(resolvedText)"
+                        errorMessage = nil
+                    }
+                }
+            }
+        }
+        return true
     }
 }

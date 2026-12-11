@@ -30,9 +30,9 @@ public enum MileageSyncSource: String, Codable, CaseIterable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .webview: "官网会话抓取"
+        case .webview: "直连 API"
         case .screenshot: "截图识别"
-        case .sms: "官方短信"
+        case .sms: "短信解析"
         case .manual: "手动维护"
         case .derivedRolling: "滚动规则推算"
         }
@@ -346,7 +346,7 @@ public struct DerivedMileageBalance: Equatable, Hashable, Sendable {
         guard activeCheckpointID != nil else {
             return abs(estimatedDelta) < 0.5
                 ? "0 \(unitLabel)"
-                : "短信/手动估算 \(fmt(currentBalance)) \(unitLabel)"
+                : "手动估算 \(fmt(currentBalance)) \(unitLabel)"
         }
         if abs(estimatedDelta) < 0.5 {
             return "已核对 \(fmt(verifiedBalance)) \(unitLabel)"

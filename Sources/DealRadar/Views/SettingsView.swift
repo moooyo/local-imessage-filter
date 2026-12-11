@@ -300,6 +300,11 @@ private struct AIEngineSettingsTab: View {
             apiKeyInput = loaded
             savedAPIKey = loaded
         }
+        .onChange(of: store.settings.aiEngineMode) { _, newValue in
+            if selectedMode != newValue {
+                selectedMode = newValue
+            }
+        }
         .onDisappear {
             if apiKeyInput != savedAPIKey {
                 persistAPIKey(showFeedback: false)
@@ -312,7 +317,7 @@ private struct AIEngineSettingsTab: View {
                     $0.aiEngineMode = .cloudAPI
                 }
             }
-            Button("保持本机 Apple AI", role: .cancel) {
+            Button("取消", role: .cancel) {
                 selectedMode = store.settings.aiEngineMode
             }
         } message: {
@@ -431,6 +436,7 @@ private struct NotificationsAndDataSettingsTab: View {
     @Bindable var store: DealStore
     @State private var showClearExpiredConfirm = false
     @State private var showResetConfirm = false
+    @State private var dbFileSizeBytes: Int64 = 0
 
     private var isSyncing: Bool {
         if case .syncing = store.cloudKitSyncStatus { return true }
@@ -502,7 +508,7 @@ private struct NotificationsAndDataSettingsTab: View {
 
             Section("本地数据管理") {
                 LabeledContent("本地数据库体积") {
-                    Text(ByteCountFormatter.string(fromByteCount: store.repository.fileSizeBytes, countStyle: .file))
+                    Text(ByteCountFormatter.string(fromByteCount: dbFileSizeBytes, countStyle: .file))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
@@ -515,6 +521,7 @@ private struct NotificationsAndDataSettingsTab: View {
                             .foregroundStyle(.secondary)
                         Button("清理孤立缓存") {
                             store.runAttachmentGarbageCollection()
+                            scheduleDBSizeRefresh()
                         }
                         .buttonStyle(.glass)
                         .controlSize(.small)
@@ -538,17 +545,43 @@ private struct NotificationsAndDataSettingsTab: View {
         }
         .formStyle(.grouped)
         .padding()
+        .onAppear {
+            refreshDBSize()
+        }
+        .onChange(of: store.syncHealth) { _, _ in
+            refreshDBSize()
+        }
+        .onChange(of: store.bucketCounts) { _, _ in
+            refreshDBSize()
+        }
         .alert("确认清空所有已过期优惠？", isPresented: $showClearExpiredConfirm) {
-            Button("清空已过期", role: .destructive) { store.clearExpiredDeals() }
+            Button("清空已过期", role: .destructive) {
+                store.clearExpiredDeals()
+                scheduleDBSizeRefresh()
+            }
             Button("取消", role: .cancel) {}
         } message: {
             Text("将删除所有已超过截止时间的优惠条目，并同步清理 iCloud 上的对应记录。")
         }
         .alert("确认重置全部本地数据？", isPresented: $showResetConfirm) {
-            Button("全部清空", role: .destructive) { store.resetAllLocalData() }
+            Button("全部清空", role: .destructive) {
+                store.resetAllLocalData()
+                scheduleDBSizeRefresh()
+            }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将删除本地保存的全部优惠归档与扫描记录，此操作不可撤销（不会影响你的原始短信）。")
+            Text("将删除本地保存的全部优惠归档、扫描记录、我的卡包、航司里程账户与流水，以及本机 Keychain 航司凭证，此操作不可撤销（不会影响你的原始短信）。")
+        }
+    }
+
+    private func refreshDBSize() {
+        dbFileSizeBytes = store.repository.fileSizeBytes
+    }
+
+    private func scheduleDBSizeRefresh() {
+        Task {
+            try? await Task.sleep(for: .milliseconds(350))
+            refreshDBSize()
         }
     }
 
@@ -595,7 +628,7 @@ private struct NotificationsAndDataSettingsTab: View {
                 }
                 store.showToast("已导出至 \(url.lastPathComponent)")
             } catch {
-                store.globalErrorBanner = "导出失败：\(error.localizedDescription)"
+                store.showToast("导出失败：\(error.localizedDescription)", duration: 4.5)
             }
         }
     }

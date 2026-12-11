@@ -19,7 +19,8 @@ final class ShareViewController: UIViewController {
         let rootView = ShareExtensionSheetView(
             activeCampaigns: activeCampaigns,
             onSave: { [weak self] intent, targetCampaignID in
-                self?.persistSharedItems(intent: intent, targetCampaignID: targetCampaignID)
+                guard let self else { return "分享扩展已关闭，请重试。" }
+                return await self.persistSharedItems(intent: intent, targetCampaignID: targetCampaignID)
             },
             onCancel: { [weak self] in
                 self?.extensionContext?.cancelRequest(withError: NSError(domain: "DealRadar.Share", code: 0))
@@ -49,40 +50,48 @@ final class ShareViewController: UIViewController {
         return snapshot.activeCampaignSummaries
     }
 
-    private func persistSharedItems(intent: SharedInboxTask.Intent, targetCampaignID: UUID?) {
+    private func persistSharedItems(
+        intent: SharedInboxTask.Intent,
+        targetCampaignID: UUID?
+    ) async -> String? {
         let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
         let providers = items.flatMap { $0.attachments ?? [] }
 
-        Task {
-            var collectedTexts: [String] = []
-            var collectedImages: [Data] = []
+        var collectedTexts: [String] = []
+        var collectedImages: [Data] = []
 
-            for provider in providers {
-                if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
-                   let data = await loadImageData(from: provider) {
-                    collectedImages.append(data)
-                } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
-                          let url = await loadURL(from: provider) {
-                    collectedTexts.append(url.absoluteString)
-                } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
-                          let str = await loadText(from: provider) {
-                    collectedTexts.append(str)
-                }
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
+               let data = await loadImageData(from: provider) {
+                collectedImages.append(data)
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
+                      let url = await loadURL(from: provider) {
+                collectedTexts.append(url.absoluteString)
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+                      let str = await loadText(from: provider) {
+                collectedTexts.append(str)
             }
+        }
 
-            if let queue = try? SharedInboxQueue(appGroupIdentifier: Self.appGroupIdentifier) {
-                _ = try? queue.enqueue(
-                    intent: intent,
-                    targetCampaignID: targetCampaignID,
-                    text: collectedTexts.joined(separator: "\n"),
-                    sourceNote: "iOS 系统分享",
-                    imageDataList: collectedImages
-                )
-            }
+        let joinedText = collectedTexts.joined(separator: "\n")
+        let hasText = !joinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hasText || !collectedImages.isEmpty else {
+            return "未提取到可保存的图片、链接或文本内容，请重试。"
+        }
 
-            await MainActor.run {
-                self.extensionContext?.completeRequest(returningItems: nil)
-            }
+        do {
+            let queue = try SharedInboxQueue(appGroupIdentifier: Self.appGroupIdentifier)
+            _ = try queue.enqueue(
+                intent: intent,
+                targetCampaignID: targetCampaignID,
+                text: joinedText,
+                sourceNote: "iOS 系统分享",
+                imageDataList: collectedImages
+            )
+            self.extensionContext?.completeRequest(returningItems: nil)
+            return nil
+        } catch {
+            return "存入失败：\(error.localizedDescription)"
         }
     }
 
@@ -113,11 +122,13 @@ final class ShareViewController: UIViewController {
 
 private struct ShareExtensionSheetView: View {
     let activeCampaigns: [WidgetSnapshot.ActiveCampaignSummary]
-    let onSave: (SharedInboxTask.Intent, UUID?) -> Void
+    let onSave: (SharedInboxTask.Intent, UUID?) async -> String?
     let onCancel: () -> Void
 
     @State private var selectedIntent: SharedInboxTask.Intent = .importDeal
     @State private var selectedCampaignID: UUID?
+    @State private var isSaving = false
+    @State private var errorMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -143,21 +154,49 @@ private struct ShareExtensionSheetView: View {
                     }
                 }
             }
+            .disabled(isSaving)
             .navigationTitle("存入 DealRadar")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { onCancel() }
+                        .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("存入") {
-                        let effectiveIntent: SharedInboxTask.Intent = (selectedIntent == .updateCampaignProgress && selectedCampaignID != nil)
-                            ? .updateCampaignProgress
-                            : .importDeal
-                        onSave(effectiveIntent, selectedCampaignID)
+                    if isSaving {
+                        ProgressView()
+                    } else {
+                        Button("存入") {
+                            guard !isSaving else { return }
+                            isSaving = true
+                            let effectiveIntent: SharedInboxTask.Intent = (selectedIntent == .updateCampaignProgress && selectedCampaignID != nil)
+                                ? .updateCampaignProgress
+                                : .importDeal
+                            let targetID: UUID? = effectiveIntent == .updateCampaignProgress ? selectedCampaignID : nil
+                            Task {
+                                if let message = await onSave(effectiveIntent, targetID) {
+                                    isSaving = false
+                                    errorMessage = message
+                                }
+                            }
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(isSaving)
                     }
-                    .fontWeight(.semibold)
                 }
+            }
+            .alert(
+                "无法存入",
+                isPresented: Binding(
+                    get: { errorMessage != nil },
+                    set: { if !$0 { errorMessage = nil } }
+                )
+            ) {
+                Button("好", role: .cancel) {
+                    errorMessage = nil
+                }
+            } message: {
+                Text(errorMessage ?? "")
             }
             .onAppear {
                 selectedCampaignID = activeCampaigns.first?.id

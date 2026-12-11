@@ -63,7 +63,12 @@ struct DealRadarApp: App {
                     }
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
-                .disabled(store.selectedDealID == nil)
+                .disabled(
+                    store.selectedDestination == .mileage
+                        || store.selectedDestination == .scanLog
+                        || store.selectedDestination == .failedLogs
+                        || store.selectedDeal == nil
+                )
 
                 Divider()
 
@@ -83,6 +88,8 @@ struct DealRadarApp: App {
                     .keyboardShortcut("4", modifiers: [.command])
                 Button("全部优惠") { store.selectedDestination = .allDeals }
                     .keyboardShortcut("5", modifiers: [.command])
+                Button("航司里程") { store.selectedDestination = .mileage }
+                    .keyboardShortcut("6", modifiers: [.command])
             }
         }
 
