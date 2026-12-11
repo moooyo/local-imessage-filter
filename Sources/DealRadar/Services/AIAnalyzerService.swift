@@ -9,6 +9,7 @@ public struct DealAnalysisInput: Sendable {
     public var sourceKind: SourceKind
     public var sourceMessageID: String?
     public var userHint: String?
+    public var feedbackExamples: [UserFeedbackExample]
 
     public init(
         sender: String,
@@ -17,7 +18,8 @@ public struct DealAnalysisInput: Sendable {
         receivedAt: Date = Date(),
         sourceKind: SourceKind = .messages,
         sourceMessageID: String? = nil,
-        userHint: String? = nil
+        userHint: String? = nil,
+        feedbackExamples: [UserFeedbackExample] = []
     ) {
         self.sender = sender
         self.text = text
@@ -26,6 +28,7 @@ public struct DealAnalysisInput: Sendable {
         self.sourceKind = sourceKind
         self.sourceMessageID = sourceMessageID
         self.userHint = userHint
+        self.feedbackExamples = feedbackExamples
     }
 }
 
@@ -378,7 +381,12 @@ public final class AIAnalyzerService: Sendable {
         async let qrTask = VisionOCRService.detectQRCodes(from: input.imageURLs)
         let ocrText = await ocrTask
         let detectedQRCodes = await qrTask
-        let instructions = buildInstructions(settings: settings, anchorDate: input.receivedAt, userHint: input.userHint)
+        let instructions = buildInstructions(
+            settings: settings,
+            anchorDate: input.receivedAt,
+            userHint: input.userHint,
+            feedbackExamples: input.feedbackExamples
+        )
 
         switch activeMode {
         case .appleOnDevice:
@@ -431,7 +439,12 @@ public final class AIAnalyzerService: Sendable {
 
         // Single offer (or split not needed): run the full multimodal single-item pipeline directly.
         if segments.count <= 1 {
-            let instructions = buildInstructions(settings: settings, anchorDate: input.receivedAt, userHint: input.userHint)
+            let instructions = buildInstructions(
+            settings: settings,
+            anchorDate: input.receivedAt,
+            userHint: input.userHint,
+            feedbackExamples: input.feedbackExamples
+        )
             let single: DealAnalysisResult
             switch activeMode {
             case .appleOnDevice:
@@ -947,10 +960,13 @@ public final class AIAnalyzerService: Sendable {
         let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 560)
 
         let extracted: AFMDealExtraction
-        if #available(macOS 27.0, *), model.capabilities.contains(.vision), let firstImage = input.imageURLs.first {
+        if #available(macOS 27.0, *), model.capabilities.contains(.vision), !input.imageURLs.isEmpty {
+            let images = Array(input.imageURLs.prefix(3))
             let response = try await session.respond(generating: AFMDealExtraction.self, options: options) {
                 promptBody
-                Attachment(imageURL: firstImage)
+                for imageURL in images {
+                    Attachment(imageURL: imageURL)
+                }
             }
             extracted = response.content
         } else {
@@ -1021,10 +1037,13 @@ public final class AIAnalyzerService: Sendable {
         let promptBody = buildPromptBody(input: input, ocrText: ocrText)
         let session = LanguageModelSession(model: pcc, instructions: instructions)
         let extracted: AFMDealExtraction
-        if let firstImage = input.imageURLs.first {
+        if !input.imageURLs.isEmpty {
+            let images = Array(input.imageURLs.prefix(3))
             let response = try await session.respond(generating: AFMDealExtraction.self) {
                 promptBody
-                Attachment(imageURL: firstImage)
+                for imageURL in images {
+                    Attachment(imageURL: imageURL)
+                }
             }
             extracted = response.content
         } else {
@@ -1335,7 +1354,13 @@ public final class AIAnalyzerService: Sendable {
         let body: [String: Any] = [
             "model": model,
             "max_tokens": maxTokens,
-            "system": systemPrompt,
+            "system": [
+                [
+                    "type": "text",
+                    "text": systemPrompt,
+                    "cache_control": ["type": "ephemeral"]
+                ]
+            ],
             "messages": [
                 ["role": "user", "content": contentBlocks]
             ]
@@ -1438,7 +1463,12 @@ public final class AIAnalyzerService: Sendable {
         return text
     }
 
-    private func buildInstructions(settings: AppSettings, anchorDate: Date, userHint: String?) -> String {
+    private func buildInstructions(
+        settings: AppSettings,
+        anchorDate: Date,
+        userHint: String?,
+        feedbackExamples: [UserFeedbackExample] = []
+    ) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "yyyy-MM-dd (EEEE) HH:mm"
@@ -1472,6 +1502,10 @@ public final class AIAnalyzerService: Sendable {
         if !excluded.isEmpty {
             lines.append("用户明确不看的关键字：\(excluded)。")
         }
+        if !feedbackExamples.isEmpty {
+            let formatted = feedbackExamples.prefix(2).map { $0.formattedLine() }.joined(separator: "\n")
+            lines.append("用户历史相似纠错参考（优先尊重用户口径）：\n\(formatted)")
+        }
         if let hint = userHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
             lines.append("本次重新分析的用户特别提示：\(hint)")
         }
@@ -1503,6 +1537,10 @@ public final class AIAnalyzerService: Sendable {
         var sections: [String] = []
         if !input.sender.isEmpty {
             sections.append("来源/发件人：\(input.sender)")
+        }
+        let grounding = IssuerRegistry.extractGroundingHints(sender: input.sender, text: input.text, ocrText: ocrText)
+        if !grounding.isEmpty {
+            sections.append("确定性前置解析线索（供核对机构与精确链接，勿编造）：\n\(grounding.formattedForPrompt())")
         }
         if !input.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             sections.append("原始文本：\n\(input.text)")
@@ -1545,30 +1583,13 @@ public final class AIAnalyzerService: Sendable {
         settings: AppSettings,
         providerName: String
     ) -> DealAnalysisResult {
-        // Trust the AI's own semantic understanding of who owns the offer and which domain it belongs to.
-        var resolvedDomain = DealDomain.fromModelOutput(domainRaw) ?? .bank
+        // Normalize known institution aliases & regional branches via open-world IssuerRegistry
+        // while preserving unseen real institutions untouched.
+        let modelDomain = DealDomain.fromModelOutput(domainRaw) ?? .bank
         let cleanedIssuer = issuerRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedIssuer = cleanedIssuer.isEmpty ? resolvedDomain.displayName : cleanedIssuer
-
-        // Ensure card-network standalone issuers (Amex / Visa / Mastercard / JCB / UnionPay) stay under `cardNetwork`.
-        let loweredIssuer = resolvedIssuer.lowercased()
-        let isStandaloneCardNetwork = loweredIssuer == "美国运通" || loweredIssuer == "运通" || loweredIssuer == "american express" || loweredIssuer == "amex"
-            || loweredIssuer == "visa" || loweredIssuer == "万事达" || loweredIssuer == "万事达卡" || loweredIssuer == "mastercard"
-            || loweredIssuer == "jcb" || loweredIssuer == "中国银联" || loweredIssuer == "银联"
-        if isStandaloneCardNetwork {
-            resolvedDomain = .cardNetwork
-        }
-
-        // Normalize common issuer shorthand variants (e.g. "银联" -> "中国银联", "深圳农行" -> "中国农业银行").
-        let normalizedIssuer: String = {
-            if resolvedIssuer == "银联" { return "中国银联" }
-            if resolvedIssuer == "运通" { return "美国运通" }
-            if resolvedIssuer.hasSuffix("农行") { return "中国农业银行" }
-            if resolvedIssuer.hasSuffix("中行") && !resolvedIssuer.contains("香港") { return "中国银行" }
-            if resolvedIssuer.hasSuffix("工行") { return "中国工商银行" }
-            if resolvedIssuer.hasSuffix("建行") { return "中国建设银行" }
-            return resolvedIssuer
-        }()
+        let resolved = IssuerRegistry.resolve(rawIssuer: cleanedIssuer, modelDomain: modelDomain)
+        let resolvedDomain = resolved.domain
+        let normalizedIssuer = resolved.issuerName
 
         var effectiveIsDeal = isDeal
         var effectiveReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)

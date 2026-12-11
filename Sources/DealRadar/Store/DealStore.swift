@@ -1268,6 +1268,7 @@ public final class DealStore {
         defer { reanalyzingDealID = nil }
 
         let previous = deal
+        let otherDeals = deals.filter { $0.id != deal.id }
         let input = DealAnalysisInput(
             sender: deal.sender,
             text: deal.rawText,
@@ -1275,7 +1276,8 @@ public final class DealStore {
             receivedAt: deal.discoveredAt,
             sourceKind: deal.sourceKind,
             sourceMessageID: deal.sourceMessageID,
-            userHint: userHint
+            userHint: userHint,
+            feedbackExamples: UserFeedbackMemory.retrieveRelevantExamples(for: deal.rawText, from: otherDeals)
         )
 
         do {
@@ -1530,7 +1532,8 @@ public final class DealStore {
             text: enrichedText,
             imageURLs: persistedURLs,
             receivedAt: Date(),
-            sourceKind: kind
+            sourceKind: kind,
+            feedbackExamples: UserFeedbackMemory.retrieveRelevantExamples(for: enrichedText, from: deals)
         )
 
         do {
@@ -1763,7 +1766,8 @@ public final class DealStore {
             imageURLs: message.attachmentPaths.map { URL(fileURLWithPath: $0) },
             receivedAt: message.date,
             sourceKind: .messages,
-            sourceMessageID: message.sourceMessageID
+            sourceMessageID: message.sourceMessageID,
+            feedbackExamples: UserFeedbackMemory.retrieveRelevantExamples(for: message.text, from: deals)
         )
 
         let result: Result<DealAnalysisResult, Error>

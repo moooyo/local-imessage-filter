@@ -85,7 +85,7 @@ public enum DeduplicationService {
             return .unique
         }
 
-        let candidateIssuer = normalize(candidate.issuerName)
+        let candidateIssuer = normalize(IssuerRegistry.canonicalName(for: candidate.issuerName))
         let candidateCodes = codeTokens(of: candidate)
         let candidateLinks = linkTokens(of: candidate)
 
@@ -109,7 +109,7 @@ public enum DeduplicationService {
                 continue
             }
 
-            let existingIssuer = normalize(existing.issuerName)
+            let existingIssuer = normalize(IssuerRegistry.canonicalName(for: existing.issuerName))
             let sameIssuer = !candidateIssuer.isEmpty && (
                 candidateIssuer == existingIssuer
                 || candidateIssuer.contains(existingIssuer)
@@ -190,7 +190,7 @@ public enum DeduplicationService {
         incomingRawText: String,
         in deals: [DealItem]
     ) -> DealItem? {
-        let targetIssuer = normalize(issuerName)
+        let targetIssuer = normalize(IssuerRegistry.canonicalName(for: issuerName))
         guard !targetIssuer.isEmpty else { return nil }
 
         let probeText = normalize("\(completionHint) \(incomingTitle) \(incomingRawText)")
@@ -198,7 +198,7 @@ public enum DeduplicationService {
 
         var bestMatch: (deal: DealItem, score: Double)?
         for deal in deals where deal.isActiveCampaign {
-            let dealIssuer = normalize(deal.issuerName)
+            let dealIssuer = normalize(IssuerRegistry.canonicalName(for: deal.issuerName))
             let issuerMatches = dealIssuer == targetIssuer
                 || dealIssuer.contains(targetIssuer)
                 || targetIssuer.contains(dealIssuer)
