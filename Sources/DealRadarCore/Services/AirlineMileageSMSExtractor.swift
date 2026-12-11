@@ -191,24 +191,34 @@ public enum AirlineMileageSMSExtractor {
     }
 
     private static func extractDelta(from text: String, nsRange: NSRange) -> Double? {
-        // Deductions (redemptions / expirations)
-        let debitPattern = #"(?:已扣减|已扣除|兑换消耗|消耗|扣减|扣除|使用)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数)"#
-        if let regex = try? NSRegularExpression(pattern: debitPattern),
-           let match = regex.firstMatch(in: text, range: nsRange),
-           let r = Range(match.range(at: 1), in: text),
-           let val = Double(String(text[r]).replacingOccurrences(of: ",", with: "")),
-           val > 0, val <= 10_000_000 {
-            return -val
+        // Deductions (redemptions / expirations): verb-before-amount OR amount-before-verb.
+        let debitPatterns = [
+            #"(?:已扣减|已扣除|兑换消耗|消耗|扣减|扣除|使用)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数)"#,
+            #"(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数)\s*(?:已扣减|已扣除|已消耗)"#
+        ]
+        for pattern in debitPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: text, range: nsRange),
+               let r = Range(match.range(at: 1), in: text),
+               let val = Double(String(text[r]).replacingOccurrences(of: ",", with: "")),
+               val > 0, val <= 10_000_000 {
+                return -val
+            }
         }
 
-        // Credits (flight / partner / credit card transfers)
-        let creditPattern = #"(?:累积|累计入账|入账|到账|新增|获赠|奖励|发放)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数)(?:[^\n]{0,12}(?:已入账|已到账|里程|积分))?"#
-        if let regex = try? NSRegularExpression(pattern: creditPattern),
-           let match = regex.firstMatch(in: text, range: nsRange),
-           let r = Range(match.range(at: 1), in: text),
-           let val = Double(String(text[r]).replacingOccurrences(of: ",", with: "")),
-           val > 0, val <= 10_000_000 {
-            return val
+        // Credits (flight / partner / credit card transfers): verb-before-amount OR amount-before-verb.
+        let creditPatterns = [
+            #"(?:累积|累计入账|入账|到账|新增|获赠|奖励|发放)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数)(?:[^\n]{0,12}(?:已入账|已到账|里程|积分))?"#,
+            #"(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数)\s*(?:已入账|已到账|已累积|已发放)"#
+        ]
+        for pattern in creditPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: text, range: nsRange),
+               let r = Range(match.range(at: 1), in: text),
+               let val = Double(String(text[r]).replacingOccurrences(of: ",", with: "")),
+               val > 0, val <= 10_000_000 {
+                return val
+            }
         }
         return nil
     }
@@ -235,8 +245,9 @@ public enum AirlineMileageSMSExtractor {
             }
         }
 
-        // Pattern B (table / WebView rows): "<YYYY-MM-DD / YYYY-MM / YYYY年M月D日> ... <miles> [公里/里程/积分]"
-        let patternB = #"(\d{4}[-/\.]\d{1,2}(?:[-/\.]\d{1,2})?|\d{4}年\d{1,2}月(?:\d{1,2}[日号])?)\s*(?:到期|过期|失效|清零)?[：:\s\t|]{1,8}(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数)"#
+        // Pattern B (table / WebView rows): require an explicit expiry keyword so flight-credit dates
+        // like "2026年3月15日 1,200公里已入账" never create false expiry batches.
+        let patternB = #"(\d{4}[-/\.]\d{1,2}(?:[-/\.]\d{1,2})?|\d{4}年\d{1,2}月(?:\d{1,2}[日号])?)\s*(?:到期|过期|失效|清零)[：:\s\t|]{0,8}(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数)"#
         if let regexB = try? NSRegularExpression(pattern: patternB) {
             for match in regexB.matches(in: text, range: nsRange) {
                 guard let dateR = Range(match.range(at: 1), in: text),
@@ -282,25 +293,43 @@ public enum AirlineMileageSMSExtractor {
         referenceDate: Date
     ) {
         if let dict = obj as? [String: Any] {
-            // Check if this dictionary itself looks like an expiry batch row (`expireDate` + `miles`/`amount`/`point`).
+            // Check if this dictionary looks like an expiry batch row (`expireDate` + `expireMileage`/`miles`/`points`),
+            // while avoiding mistaking a top-level member summary (`availableBalance` + `levelEndDate`) for an expiry batch.
             var rowDate: Date?
             var rowMiles: Double?
+            var isSummaryBalanceObject = false
             for (k, v) in dict {
                 let lk = k.lowercased()
-                if lk.contains("expire") || lk.contains("invalid") || lk.contains("overdue") || lk.contains("validdate") || lk.contains("enddate") {
-                    if let s = v as? String {
-                        rowDate = rowDate ?? parseExpiryDate(s, referenceDate: referenceDate)
-                    }
-                } else if lk.contains("mile") || lk.contains("point") || lk.contains("score") || lk.contains("integral") || lk.contains("amount") || lk.contains("balance") {
+                let isMileageKey = lk.contains("mile") || lk.contains("point") || lk.contains("score")
+                    || lk.contains("integral") || lk.contains("amount") || lk.contains("balance")
+                let isExplicitExpiryDateKey = (lk.contains("expire") || lk.contains("invalid") || lk.contains("overdue"))
+                    && !isMileageKey
+                    && !lk.contains("tier") && !lk.contains("level") && !lk.contains("card")
+
+                if isMileageKey {
                     if let n = numberValue(from: v), n >= 0, n <= 100_000_000 {
-                        if lk.contains("avail") || lk.contains("usable") || lk.contains("valid") || lk.contains("total") || lk.contains("balance") || lk == "mileage" || lk == "points" {
+                        let isSummaryKey = lk.contains("avail") || lk.contains("usable") || lk.contains("valid")
+                            || lk.contains("total") || lk.contains("balance")
+                        if isSummaryKey {
+                            isSummaryBalanceObject = true
+                            if balance == nil || n > (balance ?? 0) {
+                                balance = n
+                            }
+                        } else if (lk == "mileage" || lk == "points") && !lk.contains("expire") && !lk.contains("overdue") {
                             if balance == nil || n > (balance ?? 0) {
                                 balance = n
                             }
                         }
-                        if rowMiles == nil && n > 0 {
-                            rowMiles = n
+                        // Prefer explicit `expireMileage` / `overduePoints` for batch amount, or generic `mileage`/`points`/`amount`.
+                        if n > 0 && (!isSummaryKey || lk.contains("expire") || lk.contains("overdue")) {
+                            if rowMiles == nil || lk.contains("expire") || lk.contains("overdue") {
+                                rowMiles = n
+                            }
                         }
+                    }
+                } else if isExplicitExpiryDateKey {
+                    if let s = v as? String {
+                        rowDate = rowDate ?? parseExpiryDate(s, referenceDate: referenceDate)
                     }
                 } else if (lk.contains("tier") || lk.contains("level") || lk.contains("grade") || lk.contains("cardtype")) && tierName == nil {
                     if let s = v as? String, !s.isEmpty, s.count <= 16,
@@ -316,7 +345,7 @@ public enum AirlineMileageSMSExtractor {
                     }
                 }
             }
-            if let d = rowDate, let m = rowMiles, m > 0 {
+            if let d = rowDate, let m = rowMiles, m > 0, !isSummaryBalanceObject {
                 batches = mergeBatches(batches, [ParsedMileageExpiryBatch(expireDate: d, milesAmount: m, note: "官网接口抓取")])
             }
             for (_, v) in dict {

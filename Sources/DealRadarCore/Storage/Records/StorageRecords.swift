@@ -1236,6 +1236,7 @@ public struct MileageExpiryBatchRow: DealRadarGRDBRow {
     public var milesAmount: Double
     public var source: String
     public var isResolved: Bool
+    public var isDeleted: Bool
     public var note: String
     public var updatedAt: Date
 
@@ -1246,6 +1247,7 @@ public struct MileageExpiryBatchRow: DealRadarGRDBRow {
         case milesAmount = "miles_amount"
         case source
         case isResolved = "is_resolved"
+        case isDeleted = "is_deleted"
         case note
         case updatedAt = "updated_at"
     }
@@ -1257,6 +1259,7 @@ public struct MileageExpiryBatchRow: DealRadarGRDBRow {
         self.milesAmount = batch.milesAmount
         self.source = batch.source.rawValue
         self.isResolved = batch.isResolved
+        self.isDeleted = batch.isDeleted
         self.note = batch.note
         self.updatedAt = batch.updatedAt
     }

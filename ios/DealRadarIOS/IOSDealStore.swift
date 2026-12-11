@@ -409,6 +409,23 @@ public final class IOSDealStore {
                 notifications.reconcileMileageExpiryReminders(for: updated)
                 showToast("已识别更新：\(updated.formattedBalance())")
             }
+        } else if let delta = snapshot.signedDelta {
+            if let (updated, _) = try? await repository.appendMileageDelta(
+                accountID: accountID,
+                signedDelta: delta,
+                source: .screenshot,
+                note: snapshot.summaryNote,
+                sourceLabel: "iPhone 截图识别变动"
+            ) {
+                if !snapshot.expiringBatches.isEmpty {
+                    for b in snapshot.expiringBatches {
+                        saveMileageExpiryBatch(accountID: accountID, expireDate: b.expireDate, milesAmount: b.milesAmount)
+                    }
+                }
+                notifications.reconcileMileageExpiryReminders(for: updated)
+                let sign = delta >= 0 ? "+" : ""
+                showToast("已识别变动：\(sign)\(updated.formattedBalance(delta))")
+            }
         } else if !snapshot.expiringBatches.isEmpty {
             for b in snapshot.expiringBatches {
                 saveMileageExpiryBatch(accountID: accountID, expireDate: b.expireDate, milesAmount: b.milesAmount)

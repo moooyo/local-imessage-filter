@@ -53,12 +53,22 @@ public final class NotificationService: Sendable {
         center.removeDeliveredNotifications(withIdentifiers: ids)
     }
 
+    /// Cancels scheduled mileage expiry notifications for a deleted or reset mileage account.
+    public func cancelMileageExpiryReminders(for accountID: UUID) {
+        guard isBundledApp else { return }
+        let baseID = "mileage-expiry-\(accountID.uuidString)"
+        let ids = ["\(baseID)-30d", "\(baseID)-7d"]
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+    }
+
     /// Schedules 30-day and 7-day local notifications for the next upcoming expiry batch of an airline mileage account.
     public func reconcileMileageExpiryReminders(for account: MileageAccount, now: Date = Date()) {
         guard isBundledApp else { return }
+        cancelMileageExpiryReminders(for: account.id)
         let center = UNUserNotificationCenter.current()
         let baseID = "mileage-expiry-\(account.id.uuidString)"
-        center.removePendingNotificationRequests(withIdentifiers: ["\(baseID)-30d", "\(baseID)-7d"])
 
         guard !account.isDeleted, let nextBatch = account.nextExpiryBatch(now: now), nextBatch.milesAmount > 0 else {
             return

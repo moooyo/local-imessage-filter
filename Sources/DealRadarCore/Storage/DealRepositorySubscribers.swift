@@ -55,8 +55,10 @@ public enum DealRepositorySubscribers {
 
                 case .mileageAccountsChanged(let ids, _):
                     for id in ids {
-                        if let account = await repository.loadMileageAccount(id: id) {
+                        if let account = await repository.loadMileageAccount(id: id), !account.isDeleted {
                             notifications.reconcileMileageExpiryReminders(for: account)
+                        } else {
+                            notifications.cancelMileageExpiryReminders(for: id)
                         }
                     }
 

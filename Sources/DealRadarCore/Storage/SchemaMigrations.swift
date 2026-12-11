@@ -6,6 +6,7 @@ public enum SchemaMigrations {
     public static let v1MigrationID = "v1_normalized_schema"
     public static let v2MigrationID = "v2_airline_mileage_tracker"
     public static let v3MigrationID = "v3_mileage_sync_state"
+    public static let v4MigrationID = "v4_mileage_batch_tombstones"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -21,6 +22,12 @@ public enum SchemaMigrations {
         }
         migrator.registerMigration(v3MigrationID) { db in
             try db.execute(sql: v3MileageSyncSchemaSQL)
+        }
+        migrator.registerMigration(v4MigrationID) { db in
+            try db.execute(sql: """
+            ALTER TABLE mileage_expiry_batches
+            ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1));
+            """)
         }
         return migrator
     }

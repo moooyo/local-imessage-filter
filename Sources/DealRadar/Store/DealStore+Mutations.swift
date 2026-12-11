@@ -323,6 +323,8 @@ extension DealStore {
         failedScanLogs = []
         failedScanLogsCount = 0
         userCards = []
+        mileageAccounts = []
+        selectedMileageAccountID = nil
         selectedDealID = nil
         selectedLogID = nil
         selectedDestination = .pendingRewards

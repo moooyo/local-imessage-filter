@@ -245,7 +245,7 @@ extension DealStore {
             return nil
         }
         if let balance = snapshot.availableBalance {
-            recordMileageCheckpoint(
+            if let updated = try? await repository.appendMileageCheckpoint(
                 accountID: accountID,
                 balance: balance,
                 asOf: Date(),
@@ -256,7 +256,33 @@ extension DealStore {
                 replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
                 note: snapshot.summaryNote,
                 sourceLabel: imageURLs.isEmpty ? "文本解析" : "截图识别"
-            )
+            ) {
+                notifications.reconcileMileageExpiryReminders(for: updated)
+                showToast("已更新 \(updated.issuerName)：\(updated.formattedBalance())")
+            }
+        } else if let delta = snapshot.signedDelta {
+            if let (updated, _) = try? await repository.appendMileageDelta(
+                accountID: accountID,
+                signedDelta: delta,
+                effectiveAt: Date(),
+                source: imageURLs.isEmpty ? .manual : .screenshot,
+                note: snapshot.summaryNote,
+                sourceLabel: imageURLs.isEmpty ? "文本解析变动" : "截图识别变动"
+            ) {
+                if !snapshot.expiringBatches.isEmpty {
+                    for batch in snapshot.expiringBatches {
+                        saveMileageExpiryBatch(
+                            accountID: accountID,
+                            expireDate: batch.expireDate,
+                            milesAmount: batch.milesAmount,
+                            note: batch.note
+                        )
+                    }
+                }
+                notifications.reconcileMileageExpiryReminders(for: updated)
+                let sign = delta >= 0 ? "+" : ""
+                showToast("已记录 \(updated.issuerName) \(sign)\(updated.formattedBalance(delta))")
+            }
         } else if !snapshot.expiringBatches.isEmpty {
             for batch in snapshot.expiringBatches {
                 saveMileageExpiryBatch(

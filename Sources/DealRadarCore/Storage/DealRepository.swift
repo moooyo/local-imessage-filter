@@ -2103,8 +2103,14 @@ public actor DealRepository {
     }
 
     public func resetAllData() async throws {
-        try await dbPool.write { db in
+        let clearedMileageIDs: [UUID] = try await dbPool.write { db in
+            let mileageIDs = try String.fetchAll(db, sql: "SELECT id FROM mileage_accounts")
+                .compactMap(UUID.init(uuidString:))
             try db.execute(sql: """
+            DELETE FROM mileage_sync_state;
+            DELETE FROM mileage_events;
+            DELETE FROM mileage_expiry_batches;
+            DELETE FROM mileage_accounts;
             DELETE FROM scan_log_attachments;
             DELETE FROM scan_logs;
             DELETE FROM ai_feedback_records;
@@ -2124,11 +2130,14 @@ public actor DealRepository {
             DELETE FROM campaign_rules;
             DELETE FROM deals;
             DELETE FROM attachments;
-            DELETE FROM kv_store WHERE key IN ('last_message_rowid', 'last_transaction_rowid', 'ck_sync_engine_state');
+            DELETE FROM kv_store WHERE key IN ('last_message_rowid', 'last_transaction_rowid', 'ck_sync_engine_state')
+               OR key LIKE 'mileage_sms_seen:%';
             """)
+            return mileageIDs
         }
         _ = try? await attachments.runGarbageCollection(graceInterval: 0)
         broadcast(.dealsSoftDeleted(ids: [], origin: .maintenance))
+        broadcast(.mileageAccountsChanged(ids: clearedMileageIDs, origin: .maintenance))
         broadcast(.scanLogsChanged)
         broadcast(.transactionsChanged)
         broadcast(.walletChanged)

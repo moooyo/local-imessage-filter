@@ -228,6 +228,7 @@ public struct MileageExpiryBatch: Identifiable, Codable, Hashable, Sendable {
     public var milesAmount: Double
     public var source: MileageSyncSource
     public var isResolved: Bool
+    public var isDeleted: Bool
     public var note: String
     public var updatedAt: Date
 
@@ -238,6 +239,7 @@ public struct MileageExpiryBatch: Identifiable, Codable, Hashable, Sendable {
         milesAmount: Double,
         source: MileageSyncSource = .manual,
         isResolved: Bool = false,
+        isDeleted: Bool = false,
         note: String = "",
         updatedAt: Date = Date()
     ) {
@@ -247,8 +249,22 @@ public struct MileageExpiryBatch: Identifiable, Codable, Hashable, Sendable {
         self.milesAmount = max(0, milesAmount)
         self.source = source
         self.isResolved = isResolved
+        self.isDeleted = isDeleted
         self.note = note
         self.updatedAt = CampaignProgressEvent.truncateToWholeSecond(updatedAt)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        accountID = try c.decode(UUID.self, forKey: .accountID)
+        expireDate = try c.decode(Date.self, forKey: .expireDate)
+        milesAmount = try c.decode(Double.self, forKey: .milesAmount)
+        source = try c.decode(MileageSyncSource.self, forKey: .source)
+        isResolved = try c.decode(Bool.self, forKey: .isResolved)
+        isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
+        note = try c.decode(String.self, forKey: .note)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
     }
 
     public func daysUntilExpiry(now: Date = Date()) -> Int {
@@ -305,6 +321,12 @@ public struct MileageEvent: Identifiable, Codable, Hashable, Sendable {
         self.isExcluded = isExcluded
         self.createdAt = CampaignProgressEvent.truncateToWholeSecond(createdAt)
         self.hlcTimestamp = hlcTimestamp
+    }
+
+    /// Deterministic UUID for SMS-derived mileage events so two devices ingesting the same SMS
+    /// produce identical event IDs and never collide on `UNIQUE(account_id, source_message_id)`.
+    public static func deterministicSMSID(accountID: UUID, sourceMessageID: String) -> UUID {
+        CampaignCalendar.deterministicCycleID(dealID: accountID, periodKey: "mileage-sms-\(sourceMessageID)")
     }
 }
 
@@ -395,10 +417,10 @@ public struct MileageAccount: Identifiable, Codable, Hashable, Sendable {
         self.expiryPolicy = expiryPolicy ?? preset?.expiryPolicy ?? .fixedPerBatch
         self.expiryMonths = expiryMonths ?? preset?.expiryMonths ?? 36
         self.verifiedBalance = max(0, verifiedBalance)
-        self.verifiedAsOf = verifiedAsOf
+        self.verifiedAsOf = verifiedAsOf.map(CampaignProgressEvent.truncateToWholeSecond)
         self.estimatedDelta = estimatedDelta
         self.currentBalance = max(0, currentBalance ?? (verifiedBalance + estimatedDelta))
-        self.lastActivityAt = lastActivityAt
+        self.lastActivityAt = lastActivityAt.map(CampaignProgressEvent.truncateToWholeSecond)
         self.lastSyncSource = lastSyncSource
         self.sessionStatus = sessionStatus
         self.notes = notes
@@ -462,43 +484,48 @@ public struct MileageAccount: Identifiable, Codable, Hashable, Sendable {
         return d
     }
 
-    /// Returns active upcoming expiry batches. For `.rollingActivity` programs (e.g., China Eastern / Hainan / Cathay),
-    /// automatically synthesizes a rolling keep-alive deadline batch from `lastActivityAt + expiryMonths` when no explicit
-    /// batches exist and `currentBalance > 0`.
+    /// Returns active upcoming expiry batches (excluding soft-deleted and resolved rows).
+    /// For `.rollingActivity` programs (e.g., China Eastern / Hainan / Cathay), automatically synthesizes
+    /// a rolling keep-alive deadline batch from `lastActivityAt + expiryMonths` whenever no upcoming
+    /// explicit batch exists and `currentBalance > 0`.
     public func effectiveExpiryBatches(now: Date = Date()) -> [MileageExpiryBatch] {
+        let cal = CampaignCalendar.isoCalendar()
+        let startOfToday = cal.startOfDay(for: now)
         let unresolved = batches
-            .filter { !$0.isResolved && $0.milesAmount > 0 }
+            .filter { !$0.isDeleted && !$0.isResolved && $0.milesAmount > 0 }
             .sorted { $0.expireDate < $1.expireDate }
-        if !unresolved.isEmpty {
+        let hasUpcomingExplicit = unresolved.contains { $0.expireDate >= startOfToday }
+        if !unresolved.isEmpty && (expiryPolicy != .rollingActivity || hasUpcomingExplicit) {
             return unresolved
         }
         if expiryPolicy == .rollingActivity,
            currentBalance > 0,
            expiryMonths > 0,
            let anchor = lastActivityAt ?? verifiedAsOf {
-            let cal = CampaignCalendar.isoCalendar()
             if let targetMonth = cal.date(byAdding: .month, value: expiryMonths, to: anchor),
                let monthInterval = cal.dateInterval(of: .month, for: targetMonth) {
                 let endOfTargetMonth = monthInterval.end.addingTimeInterval(-1)
-                return [
-                    MileageExpiryBatch(
-                        id: CampaignCalendar.deterministicCycleID(dealID: id, periodKey: "rolling-\(expiryMonths)m"),
-                        accountID: id,
-                        expireDate: endOfTargetMonth,
-                        milesAmount: currentBalance,
-                        source: .derivedRolling,
-                        isResolved: false,
-                        note: "滚动延期保活截止日（任意变动顺延 \(expiryMonths) 个月）",
-                        updatedAt: now
-                    )
-                ]
+                let rolling = MileageExpiryBatch(
+                    id: CampaignCalendar.deterministicCycleID(dealID: id, periodKey: "rolling-\(expiryMonths)m"),
+                    accountID: id,
+                    expireDate: endOfTargetMonth,
+                    milesAmount: currentBalance,
+                    source: .derivedRolling,
+                    isResolved: false,
+                    note: "滚动延期保活截止日（任意变动顺延 \(expiryMonths) 个月）",
+                    updatedAt: now
+                )
+                return (unresolved + [rolling]).sorted { $0.expireDate < $1.expireDate }
             }
         }
-        return []
+        return unresolved
     }
 
+    /// Returns the earliest unresolved batch expiring today or in the future so stale past batches
+    /// never block upcoming expiry reminders or Widget countdowns.
     public func nextExpiryBatch(now: Date = Date()) -> MileageExpiryBatch? {
-        effectiveExpiryBatches(now: now).first
+        let startOfToday = CampaignCalendar.isoCalendar().startOfDay(for: now)
+        return effectiveExpiryBatches(now: now).first(where: { $0.expireDate >= startOfToday })
     }
 
     public func expiringMiles(withinDays days: Int, now: Date = Date()) -> Double {
@@ -619,7 +646,8 @@ public enum MileageSyncMergeService {
             merged.lastActivityAt = local.lastActivityAt ?? remote.lastActivityAt
         }
 
-        // LWW-Element-Set CRDT merge over immutable `MileageEvent`s keyed by `id`.
+        // LWW-Element-Set CRDT merge over immutable `MileageEvent`s keyed by `id`,
+        // with secondary deduplication by non-empty `sourceMessageID` so concurrent SMS ingestion never violates UNIQUE.
         var eventsByID: [UUID: MileageEvent] = [:]
         for ev in local.events + remote.events {
             if let existing = eventsByID[ev.id] {
@@ -631,18 +659,44 @@ public enum MileageSyncMergeService {
                 eventsByID[ev.id] = ev
             }
         }
-        merged.events = eventsByID.values.sorted { lhs, rhs in
+        var eventsByMsgID: [String: MileageEvent] = [:]
+        var dedupedEvents: [MileageEvent] = []
+        for ev in eventsByID.values {
+            if let msgID = ev.sourceMessageID, !msgID.isEmpty {
+                if let existing = eventsByMsgID[msgID] {
+                    if ev.hlcTimestamp > existing.hlcTimestamp
+                        || (ev.hlcTimestamp == existing.hlcTimestamp && ev.id.uuidString < existing.id.uuidString) {
+                        eventsByMsgID[msgID] = ev
+                    }
+                } else {
+                    eventsByMsgID[msgID] = ev
+                }
+            } else {
+                dedupedEvents.append(ev)
+            }
+        }
+        dedupedEvents.append(contentsOf: eventsByMsgID.values)
+        merged.events = dedupedEvents.sorted { lhs, rhs in
             if lhs.effectiveAt != rhs.effectiveAt { return lhs.effectiveAt > rhs.effectiveAt }
             if lhs.hlcTimestamp != rhs.hlcTimestamp { return lhs.hlcTimestamp > rhs.hlcTimestamp }
             return lhs.id.uuidString < rhs.id.uuidString
         }
 
-        // LWW merge over `MileageExpiryBatch`es keyed by `id` (deterministic per account+day for auto-captured batches).
+        // LWW merge over `MileageExpiryBatch`es keyed by `id` (respecting `isDeleted` tombstones symmetrically).
         var batchesByID: [UUID: MileageExpiryBatch] = [:]
         for batch in local.batches + remote.batches {
             if let existing = batchesByID[batch.id] {
-                if batch.updatedAt > existing.updatedAt
-                    || (batch.updatedAt == existing.updatedAt && (batch.isResolved && !existing.isResolved || batch.milesAmount > existing.milesAmount)) {
+                let candidateWins: Bool
+                if batch.updatedAt != existing.updatedAt {
+                    candidateWins = batch.updatedAt > existing.updatedAt
+                } else if batch.isDeleted != existing.isDeleted {
+                    candidateWins = batch.isDeleted
+                } else if batch.isResolved != existing.isResolved {
+                    candidateWins = batch.isResolved
+                } else {
+                    candidateWins = batch.milesAmount > existing.milesAmount
+                }
+                if candidateWins {
                     batchesByID[batch.id] = batch
                 }
             } else {

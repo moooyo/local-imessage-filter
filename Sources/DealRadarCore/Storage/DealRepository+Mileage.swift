@@ -170,8 +170,9 @@ extension DealRepository {
             if let memberNumberMasked, !memberNumberMasked.isEmpty {
                 account.memberNumberMasked = memberNumberMasked
             }
-            if account.lastActivityAt == nil || (asOf > (account.lastActivityAt ?? .distantPast) && abs(balance - previousVerified) > 0.5) {
-                account.lastActivityAt = asOf
+            let truncatedAsOf = CampaignProgressEvent.truncateToWholeSecond(asOf)
+            if account.lastActivityAt == nil || (truncatedAsOf > (account.lastActivityAt ?? .distantPast) && abs(balance - previousVerified) > 0.5) {
+                account.lastActivityAt = truncatedAsOf
             }
             account.updatedAt = now
             account.hlcTimestamp = hlc.encodedString
@@ -179,9 +180,10 @@ extension DealRepository {
 
             if !expiringBatches.isEmpty {
                 if replaceBatchesFromSameSource {
+                    let softDeleteTime = CampaignProgressEvent.truncateToWholeSecond(now)
                     try db.execute(
-                        sql: "DELETE FROM mileage_expiry_batches WHERE account_id = ? AND source = ? AND is_resolved = 0",
-                        arguments: [accountID.uuidString, source.rawValue]
+                        sql: "UPDATE mileage_expiry_batches SET is_deleted = 1, updated_at = ? WHERE account_id = ? AND source = ? AND is_resolved = 0 AND is_deleted = 0",
+                        arguments: [softDeleteTime.timeIntervalSince1970, accountID.uuidString, source.rawValue]
                     )
                 }
                 for parsed in expiringBatches where parsed.milesAmount > 0 {
@@ -231,7 +233,14 @@ extension DealRepository {
             }
             let now = Date()
             let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+            let eventID: UUID = {
+                if let msgID = sourceMessageID, !msgID.isEmpty {
+                    return MileageEvent.deterministicSMSID(accountID: accountID, sourceMessageID: msgID)
+                }
+                return UUID()
+            }()
             let event = MileageEvent(
+                id: eventID,
                 accountID: accountID,
                 kind: .delta,
                 effectiveAt: effectiveAt,
@@ -246,8 +255,9 @@ extension DealRepository {
             try MileageEventRow(from: event).insert(db)
             account.events.insert(event, at: 0)
             account.recomputeDerivedBalance()
-            if account.lastActivityAt == nil || effectiveAt > (account.lastActivityAt ?? .distantPast) {
-                account.lastActivityAt = effectiveAt
+            let truncatedEffectiveAt = CampaignProgressEvent.truncateToWholeSecond(effectiveAt)
+            if account.lastActivityAt == nil || truncatedEffectiveAt > (account.lastActivityAt ?? .distantPast) {
+                account.lastActivityAt = truncatedEffectiveAt
             }
             account.lastSyncSource = source
             account.updatedAt = now
@@ -297,21 +307,29 @@ extension DealRepository {
                 try MileageAccountRow(from: account).save(db)
             }
 
-            let alreadyExists = try Int.fetchOne(
+            let seenKey = "mileage_sms_seen:\(account.id.uuidString):\(sourceMessageID)"
+            let alreadyEventExists = try Int.fetchOne(
                 db,
                 sql: "SELECT COUNT(*) FROM mileage_events WHERE account_id = ? AND source_message_id = ?",
                 arguments: [account.id.uuidString, sourceMessageID]
             ) ?? 0
-            if alreadyExists > 0 {
+            let alreadySeenExpirySMS = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM kv_store WHERE key = ?",
+                arguments: [seenKey]
+            ) ?? 0
+            if alreadyEventExists > 0 || alreadySeenExpirySMS > 0 {
                 return (account, false)
             }
 
             var mutated = false
             let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
             let compactNote = String(snippet.replacingOccurrences(of: "\n", with: " ").prefix(90))
+            let smsEventID = MileageEvent.deterministicSMSID(accountID: account.id, sourceMessageID: sourceMessageID)
 
             if let balance = snapshot.availableBalance {
                 let cp = MileageEvent(
+                    id: smsEventID,
                     accountID: account.id,
                     kind: .checkpoint,
                     effectiveAt: receivedAt,
@@ -329,6 +347,7 @@ extension DealRepository {
                 mutated = true
             } else if let delta = snapshot.signedDelta {
                 let ev = MileageEvent(
+                    id: smsEventID,
                     accountID: account.id,
                     kind: .delta,
                     effectiveAt: receivedAt,
@@ -347,14 +366,22 @@ extension DealRepository {
 
             if !snapshot.expiringBatches.isEmpty {
                 for parsed in snapshot.expiringBatches where parsed.milesAmount > 0 {
-                    try Self.upsertParsedExpiryBatch(
+                    let batchChanged = try Self.upsertParsedExpiryBatch(
                         parsed,
                         accountID: account.id,
                         source: .sms,
                         now: now,
                         in: db
                     )
-                    mutated = true
+                    if batchChanged {
+                        mutated = true
+                    }
+                }
+                if snapshot.availableBalance == nil && snapshot.signedDelta == nil {
+                    try db.execute(
+                        sql: "INSERT INTO kv_store (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+                        arguments: [seenKey, now.timeIntervalSince1970]
+                    )
                 }
             }
 
@@ -362,8 +389,9 @@ extension DealRepository {
                 if let tier = snapshot.tierName, !tier.isEmpty { account.tierName = tier }
                 if let masked = snapshot.memberNumberMasked, !masked.isEmpty { account.memberNumberMasked = masked }
                 if snapshot.signedDelta != nil || snapshot.availableBalance != nil {
-                    if account.lastActivityAt == nil || receivedAt > (account.lastActivityAt ?? .distantPast) {
-                        account.lastActivityAt = receivedAt
+                    let truncatedReceivedAt = CampaignProgressEvent.truncateToWholeSecond(receivedAt)
+                    if account.lastActivityAt == nil || truncatedReceivedAt > (account.lastActivityAt ?? .distantPast) {
+                        account.lastActivityAt = truncatedReceivedAt
                     }
                 }
                 account.recomputeDerivedBalance()
@@ -444,10 +472,11 @@ extension DealRepository {
         let nodeID = self.nodeID
         try await dbPool.write { db in
             let now = Date()
+            let truncatedNow = CampaignProgressEvent.truncateToWholeSecond(now)
             let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
             try db.execute(
-                sql: "DELETE FROM mileage_expiry_batches WHERE id = ? AND account_id = ?",
-                arguments: [batchID.uuidString, accountID.uuidString]
+                sql: "UPDATE mileage_expiry_batches SET is_deleted = 1, updated_at = ? WHERE id = ? AND account_id = ?",
+                arguments: [truncatedNow.timeIntervalSince1970, batchID.uuidString, accountID.uuidString]
             )
             try db.execute(
                 sql: "UPDATE mileage_accounts SET updated_at = ?, hlc_timestamp = ? WHERE id = ?",
@@ -529,6 +558,10 @@ extension DealRepository {
                 comparableRemote.createdAt = CampaignProgressEvent.truncateToWholeSecond(comparableRemote.createdAt)
                 comparableMerged.updatedAt = CampaignProgressEvent.truncateToWholeSecond(comparableMerged.updatedAt)
                 comparableRemote.updatedAt = CampaignProgressEvent.truncateToWholeSecond(comparableRemote.updatedAt)
+                comparableMerged.verifiedAsOf = comparableMerged.verifiedAsOf.map(CampaignProgressEvent.truncateToWholeSecond)
+                comparableRemote.verifiedAsOf = comparableRemote.verifiedAsOf.map(CampaignProgressEvent.truncateToWholeSecond)
+                comparableMerged.lastActivityAt = comparableMerged.lastActivityAt.map(CampaignProgressEvent.truncateToWholeSecond)
+                comparableRemote.lastActivityAt = comparableRemote.lastActivityAt.map(CampaignProgressEvent.truncateToWholeSecond)
                 needsPushBack = (comparableMerged != comparableRemote)
             } else {
                 merged = remote
@@ -540,8 +573,30 @@ extension DealRepository {
             }
 
             try MileageAccountRow(from: merged).save(db)
+            // Remove any losing legacy duplicate rows sharing `source_message_id` before saving merged events
+            // so `UNIQUE(account_id, source_message_id)` never throws during cross-device SMS convergence.
+            let winningEventIDs = Set(merged.events.map(\.id.uuidString))
             for ev in merged.events {
+                if let msgID = ev.sourceMessageID, !msgID.isEmpty {
+                    try db.execute(
+                        sql: "DELETE FROM mileage_events WHERE account_id = ? AND source_message_id = ? AND id != ?",
+                        arguments: [merged.id.uuidString, msgID, ev.id.uuidString]
+                    )
+                }
                 try MileageEventRow(from: ev).save(db)
+            }
+            if !winningEventIDs.isEmpty {
+                let existingIDs = try String.fetchAll(
+                    db,
+                    sql: "SELECT id FROM mileage_events WHERE account_id = ?",
+                    arguments: [merged.id.uuidString]
+                )
+                for id in existingIDs where !winningEventIDs.contains(id) {
+                    try db.execute(
+                        sql: "DELETE FROM mileage_events WHERE id = ?",
+                        arguments: [id]
+                    )
+                }
             }
             for batch in merged.batches {
                 try MileageExpiryBatchRow(from: batch).save(db)
@@ -572,17 +627,27 @@ extension DealRepository {
         )
     }
 
+    @discardableResult
     private static func upsertParsedExpiryBatch(
         _ parsed: ParsedMileageExpiryBatch,
         accountID: UUID,
         source: MileageSyncSource,
         now: Date,
         in db: Database
-    ) throws {
+    ) throws -> Bool {
         let cal = CampaignCalendar.isoCalendar()
         let comps = cal.dateComponents([.year, .month, .day], from: parsed.expireDate)
         let dayKey = String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
         let batchID = CampaignCalendar.deterministicCycleID(dealID: accountID, periodKey: "mileage-exp-\(dayKey)")
+        if let existing = try MileageExpiryBatchRow
+            .filter(MileageExpiryBatchRow.CodingKeys.id == batchID.uuidString)
+            .fetchOne(db),
+           !existing.isDeleted,
+           existing.isResolved,
+           abs(existing.milesAmount - parsed.milesAmount) < 0.5 {
+            // Preserve user's resolved decision when the exact same expiry batch is re-scanned.
+            return false
+        }
         let batch = MileageExpiryBatch(
             id: batchID,
             accountID: accountID,
@@ -590,10 +655,12 @@ extension DealRepository {
             milesAmount: parsed.milesAmount,
             source: source,
             isResolved: false,
+            isDeleted: false,
             note: parsed.note,
             updatedAt: now
         )
         try MileageExpiryBatchRow(from: batch).save(db)
+        return true
     }
 
     internal static func fetchMileageAccounts(in db: Database, includeDeleted: Bool = false) throws -> [MileageAccount] {
@@ -631,6 +698,7 @@ extension DealRepository {
                 milesAmount: $0.milesAmount,
                 source: MileageSyncSource(rawValue: $0.source) ?? .manual,
                 isResolved: $0.isResolved,
+                isDeleted: $0.isDeleted,
                 note: $0.note,
                 updatedAt: $0.updatedAt
             )

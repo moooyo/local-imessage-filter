@@ -251,4 +251,161 @@ struct DealRadarPhase3CMileageTests {
         let restored = try #require(WidgetSnapshotStore.read(from: snapURL))
         #expect(restored == snapshot)
     }
+
+    @Test("Cross-device duplicate SMS ingestion converges without UNIQUE collision and expiry-only SMS stays idempotent")
+    func crossDeviceSMSDedupAndExpiryIdempotency() async throws {
+        let (repoA, dirA) = try makeTempRepository(label: "mileage-sms-a")
+        let (repoB, dirB) = try makeTempRepository(label: "mileage-sms-b")
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+
+        let now = Date(timeIntervalSince1970: 1_786_000_123.456) // intentionally sub-second
+        let creditSMS = "【中国国航】您的凤凰知音账户于2026年08月15日 1,200公里已入账，感谢乘坐国航航班。"
+        let creditSnap = try #require(AirlineMileageSMSExtractor.extractFromSMS(sender: "95583", text: creditSMS, receivedAt: now))
+        // Finding #5: flight credit date MUST NOT produce a false expiry batch!
+        #expect(creditSnap.signedDelta == 1200)
+        #expect(creditSnap.expiringBatches.isEmpty)
+
+        // Both devices independently ingest the exact same SMS (same sourceMessageID).
+        let resA = try #require(await repoA.ingestAirlineMileageSMS(snapshot: creditSnap, sourceMessageID: "sms-ca-1001", receivedAt: now, snippet: creditSMS))
+        let resB = try #require(await repoB.ingestAirlineMileageSMS(snapshot: creditSnap, sourceMessageID: "sms-ca-1001", receivedAt: now, snippet: creditSMS))
+        #expect(resA.account.events.first?.id == resB.account.events.first?.id)
+
+        // CloudKit encode/decode round-trip (ISO-8601 truncates sub-seconds) MUST NOT throw UNIQUE error or loop needsPushBack.
+        let encoded = try MileageRecordCodec.encode(account: resA.account, existingSystemFields: nil)
+        let decoded = try MileageRecordCodec.decode(record: encoded)
+        let (mergedB, needsPushBack) = try await repoB.applyRemoteMileageAccount(decoded)
+        #expect(mergedB.events.count == 1)
+        #expect(abs(mergedB.currentBalance - 1200) < 0.001)
+        // Re-applying identical remote record should never trigger spurious push-back from sub-second `lastActivityAt`.
+        let encodedB = try MileageRecordCodec.encode(account: mergedB, existingSystemFields: nil)
+        let decodedB = try MileageRecordCodec.decode(record: encodedB)
+        let (_, pushBackAgain) = try await repoB.applyRemoteMileageAccount(decodedB)
+        #expect(pushBackAgain == false)
+        _ = needsPushBack
+
+        // Finding #2: expiry-only SMS is idempotent and never resurrects a resolved batch.
+        let expirySMS = "【中国国航】温馨提示：您有 2,500公里里程将于2027年12月31日到期，请及时兑换使用。"
+        let expirySnap = try #require(AirlineMileageSMSExtractor.extractFromSMS(sender: "95583", text: expirySMS, receivedAt: now))
+        #expect(expirySnap.availableBalance == nil && expirySnap.signedDelta == nil)
+        #expect(expirySnap.expiringBatches.count == 1)
+
+        let firstIngest = try #require(await repoA.ingestAirlineMileageSMS(snapshot: expirySnap, sourceMessageID: "sms-ca-exp-1", receivedAt: now, snippet: expirySMS))
+        #expect(firstIngest.didMutate == true)
+        let batchID = try #require(firstIngest.account.batches.first?.id)
+
+        // User marks batch resolved, then re-scans the same expiry-only SMS.
+        try await repoA.setMileageExpiryBatchResolved(batchID: batchID, accountID: firstIngest.account.id, isResolved: true)
+        try await repoA.markMileageAccountsSynced(ids: [firstIngest.account.id])
+
+        let secondIngest = try #require(await repoA.ingestAirlineMileageSMS(snapshot: expirySnap, sourceMessageID: "sms-ca-exp-1", receivedAt: now, snippet: expirySMS))
+        #expect(secondIngest.didMutate == false)
+        #expect(secondIngest.account.batches.first(where: { $0.id == batchID })?.isResolved == true)
+        #expect(try await repoA.loadDirtyMileageAccountIDs().isEmpty)
+    }
+
+    @Test("Deleted expiry batch tombstone syncs cleanly and resetAllData clears all mileage tables")
+    func batchTombstoneSyncAndResetAllData() async throws {
+        let (repoA, dirA) = try makeTempRepository(label: "mileage-tomb-a")
+        let (repoB, dirB) = try makeTempRepository(label: "mileage-tomb-b")
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+
+        let seededA = try await repoA.seedPresetMileageAccounts([AirlineMileageCatalog.featuredDomesticFour[2]]) // China Southern
+        let accountID = try #require(seededA.first?.id)
+        let baseDate = Date(timeIntervalSince1970: 1_786_000_000)
+
+        let withBatch = try await repoA.appendMileageCheckpoint(
+            accountID: accountID,
+            balance: 30_000,
+            asOf: baseDate,
+            source: .manual,
+            expiringBatches: [
+                ParsedMileageExpiryBatch(expireDate: baseDate.addingTimeInterval(60 * 86_400), milesAmount: 4000, note: "测试批次")
+            ]
+        )
+        let batchID = try #require(withBatch.batches.first?.id)
+
+        // Sync initial batch to device B.
+        let initialRemote = try MileageRecordCodec.decode(record: try MileageRecordCodec.encode(account: withBatch, existingSystemFields: nil))
+        let (syncedB, _) = try await repoB.applyRemoteMileageAccount(initialRemote)
+        #expect(syncedB.effectiveExpiryBatches(now: baseDate).count == 1)
+
+        // Delete batch on device A (writes soft-delete tombstone with newer updatedAt) and sync to B.
+        try await Task.sleep(for: .seconds(1.1))
+        try await repoA.deleteMileageExpiryBatch(batchID: batchID, accountID: accountID)
+        let afterDeleteA = try #require(await repoA.loadMileageAccount(id: accountID))
+        #expect(afterDeleteA.effectiveExpiryBatches(now: baseDate).isEmpty)
+        #expect(afterDeleteA.batches.first(where: { $0.id == batchID })?.isDeleted == true)
+
+        let deleteRemote = try MileageRecordCodec.decode(record: try MileageRecordCodec.encode(account: afterDeleteA, existingSystemFields: nil))
+        let (afterSyncB, _) = try await repoB.applyRemoteMileageAccount(deleteRemote)
+        #expect(afterSyncB.effectiveExpiryBatches(now: baseDate).isEmpty)
+
+        // Finding #4: resetAllData clears all mileage accounts and sync state.
+        try await repoA.resetAllData()
+        #expect(try await repoA.loadMileageAccounts(includeDeleted: true).isEmpty)
+        #expect(try await repoA.loadDirtyMileageAccountIDs().isEmpty)
+    }
+
+    @Test("WebView JSON key dispatch and nextExpiryBatch skipping stale past batches")
+    func webViewJSONAndPastBatchSkip() throws {
+        let now = Date(timeIntervalSince1970: 1_786_000_000)
+        // Finding #6: top-level summary with `levelEndDate` must NOT create a bogus expiry batch,
+        // while a dedicated expiry row with `expireDate` + `expireMileage` MUST be parsed.
+        let jsonBlob = """
+        {
+          "memberSummary": {
+            "availableMileage": 56000,
+            "tierName": "白金卡",
+            "levelEndDate": "2027-03-31"
+          },
+          "expiryList": [
+            { "expireDate": "2026-12-31", "expireMileage": 3200 }
+          ]
+        }
+        """
+        let snap = AirlineMileageSMSExtractor.parseTextSnapshot(
+            "",
+            interceptedJSONBlobs: [jsonBlob],
+            defaultIssuer: "中国东方航空",
+            referenceDate: now
+        )
+        #expect(snap.availableBalance == 56_000)
+        #expect(snap.tierName == "白金卡")
+        #expect(snap.expiringBatches.count == 1)
+        #expect(snap.expiringBatches.first?.milesAmount == 3200)
+
+        // Finding #8: past unresolved batch must not mask a future batch in `nextExpiryBatch(now:)`.
+        let accountID = UUID()
+        let pastBatch = MileageExpiryBatch(
+            accountID: accountID,
+            expireDate: now.addingTimeInterval(-10 * 86_400),
+            milesAmount: 500,
+            source: .manual
+        )
+        let futureBatch = MileageExpiryBatch(
+            accountID: accountID,
+            expireDate: now.addingTimeInterval(25 * 86_400),
+            milesAmount: 2800,
+            source: .manual
+        )
+        let account = MileageAccount(
+            id: accountID,
+            issuerName: "中国国航",
+            programName: "凤凰知音",
+            expiryPolicy: .fixedPerBatch,
+            expiryMonths: 36,
+            verifiedBalance: 20_000,
+            currentBalance: 20_000,
+            batches: [pastBatch, futureBatch]
+        )
+        let next = try #require(account.nextExpiryBatch(now: now))
+        #expect(next.id == futureBatch.id)
+        #expect(next.milesAmount == 2800)
+    }
 }
