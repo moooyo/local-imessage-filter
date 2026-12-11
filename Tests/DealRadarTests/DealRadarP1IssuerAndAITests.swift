@@ -187,5 +187,30 @@ struct DealRadarP1IssuerAndAITests {
             targetValue: 20,
             tiersCount: 0
         ) == true)
+
+        // 5. Shortcode/signature grounding overrides unmentioned hallucinated bank issuer.
+        let bocomHints = IssuerRegistry.extractGroundingHints(
+            sender: "95559",
+            text: "【交通银行】最红星期五每周福利！每周五单笔消费满100元享5%返现。",
+            ocrText: ""
+        )
+        let groundedBOCOM = AIAnalyzerService.groundedCanonicalIssuer(
+            hints: bocomHints,
+            sourceWithSender: "95559\n【交通银行】最红星期五每周福利！",
+            currentIssuer: "中国农业银行",
+            currentDomain: .bank
+        )
+        #expect(groundedBOCOM?.issuerName == "交通银行")
+
+        // 6. Deterministic campaign target fallback recovers omitted count targets and multi-tier top targets.
+        let countFallback = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(
+            from: "【中国工商银行】每月使用工行信用卡微信支付满5笔（单笔满18元），即可领取30元微信立减金。"
+        ))
+        #expect(countFallback.unit == .count && countFallback.targetValue == 5)
+
+        let multiTierFallback = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(
+            from: "累计消费满5000元赠20元刷卡金，满20000元赠88元刷卡金。"
+        ))
+        #expect(multiTierFallback.unit == .cny && multiTierFallback.targetValue == 20_000 && multiTierFallback.isMultiTierMax == true)
     }
 }

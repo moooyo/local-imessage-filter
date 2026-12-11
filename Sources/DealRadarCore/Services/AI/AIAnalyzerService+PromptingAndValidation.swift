@@ -150,11 +150,24 @@ extension AIAnalyzerService {
         let modelDomain = DealDomain.fromModelOutput(domainRaw) ?? .bank
         let cleanedIssuer = issuerRaw.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolved = IssuerRegistry.resolve(rawIssuer: cleanedIssuer, modelDomain: modelDomain)
-        let resolvedDomain = resolved.domain
+        var resolvedDomain = resolved.domain
         var normalizedIssuer = resolved.issuerName
 
-        // Correct small-model card-network misattribution (e.g., English "Visa" SMS emitted as "美国运通").
+        // Deterministic issuer grounding: if an official SMS shortcode or recognized 【signature】 proves
+        // the real institution while the small model hallucinated an unmentioned institution, override it.
         let sourceWithSender = "\(input.sender)\n\(input.text)\n\(ocrText)"
+        let groundingHints = IssuerRegistry.extractGroundingHints(sender: input.sender, text: input.text, ocrText: ocrText)
+        if let grounded = Self.groundedCanonicalIssuer(
+            hints: groundingHints,
+            sourceWithSender: sourceWithSender,
+            currentIssuer: normalizedIssuer,
+            currentDomain: resolvedDomain
+        ) {
+            normalizedIssuer = grounded.issuerName
+            resolvedDomain = grounded.domain
+        }
+
+        // Correct small-model card-network misattribution (e.g., English "Visa" SMS emitted as "美国运通").
         if resolvedDomain == .cardNetwork,
            let groundedNetwork = Self.groundedCardNetworkIssuer(in: sourceWithSender, currentIssuer: normalizedIssuer) {
             normalizedIssuer = groundedNetwork
@@ -339,7 +352,19 @@ extension AIAnalyzerService {
 
             var unit = ProgressUnit.fromModelOutput(progressUnitRaw)
             let cleanTarget = max(0, targetValue)
-            let effectiveTarget = cleanTarget > 0 ? cleanTarget : (parsedTiers.map(\.targetValue).max() ?? 0)
+            let maxTierTarget = parsedTiers.map(\.targetValue).max() ?? 0
+            var effectiveTarget = max(cleanTarget, maxTierTarget)
+
+            // Deterministic fallback when small on-device models omit `targetValue` (0/-1) or pick a lower tier
+            // despite explicit spend/count thresholds in the raw message (e.g., "满5笔", "满5000元...满20000元").
+            if let fallback = Self.extractDeterministicCampaignTarget(from: combinedSource) {
+                if effectiveTarget <= 0 {
+                    effectiveTarget = fallback.targetValue
+                    unit = fallback.unit
+                } else if fallback.unit == unit && fallback.targetValue > effectiveTarget && fallback.isMultiTierMax {
+                    effectiveTarget = fallback.targetValue
+                }
+            }
             // Detect mileage/points accumulation targets (e.g., "刷卡累计1500里程获赠500里程") so they show as miles/points rather than ¥.
             let isMilesOrPointsTarget = combinedSource.range(
                 of: #"(累计|满|达|刷卡)\s*\d[\d,\.]*\s*(里程|积分|积点)"#,
@@ -625,6 +650,93 @@ extension AIAnalyzerService {
                 return date
             }
         }
+        return nil
+    }
+
+    /// Corrects small-model institution hallucinations (e.g., `95559` + `【交通银行】` emitted as `中国农业银行`)
+    /// when deterministic shortcode/signature grounding identifies a known institution and the model's emitted
+    /// institution does not appear in the message text at all.
+    public static func groundedCanonicalIssuer(
+        hints: MessageGroundingHints,
+        sourceWithSender: String,
+        currentIssuer: String,
+        currentDomain: DealDomain
+    ) -> (issuerName: String, domain: DealDomain)? {
+        // Resolve the strongest deterministic institution candidate (official shortcode first, then 【signature】).
+        let candidate: (issuerName: String, domain: DealDomain)? = {
+            if let senderIssuer = hints.senderIssuer {
+                return (senderIssuer.canonicalName, senderIssuer.domain)
+            }
+            for sig in hints.bracketSignatures {
+                let resolved = IssuerRegistry.resolve(rawIssuer: sig, modelDomain: currentDomain)
+                if IssuerRegistry.allIssuers.contains(where: { $0.canonicalName == resolved.issuerName }) {
+                    return resolved
+                }
+            }
+            return nil
+        }()
+
+        guard let grounded = candidate, grounded.issuerName != currentIssuer else {
+            return nil
+        }
+
+        // If the model's emitted issuer actually appears in the message (e.g., co-branded or partner-delivered perk),
+        // trust the model's attribution. Otherwise, override with the deterministic grounded institution.
+        let loweredSource = sourceWithSender.lowercased()
+        let currentEntry = IssuerRegistry.allIssuers.first(where: { $0.canonicalName == currentIssuer })
+        let currentAliases = ([currentIssuer] + (currentEntry?.aliases ?? [])).filter { $0.count >= 2 }
+        let currentMentioned = currentAliases.contains { loweredSource.contains($0.lowercased()) }
+        return currentMentioned ? nil : grounded
+    }
+
+    /// Extracts an explicit numeric campaign target from source text when small on-device models omit
+    /// `targetValue` or under-report the top tier of a multi-tier spend campaign.
+    public static func extractDeterministicCampaignTarget(
+        from text: String
+    ) -> (unit: ProgressUnit, targetValue: Double, isMultiTierMax: Bool)? {
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+
+        // 1. Explicit transaction/flight/check-in count target (e.g., "微信支付满5笔", "乘坐航班满2次", "飞满4个航段").
+        if let countRegex = try? NSRegularExpression(
+            pattern: #"(?:累计|支付|消费|刷卡|交易|乘坐|飞行|打卡|签到|达标|满|达)\s*(\d{1,3})\s*(?:笔|次|个?航段)"#
+        ),
+        let match = countRegex.firstMatch(in: text, range: nsRange),
+        let numRange = Range(match.range(at: 1), in: text),
+        let countVal = Double(text[numRange]),
+        countVal > 0 {
+            return (.count, countVal, false)
+        }
+
+        // 2. Explicit spend-amount thresholds (e.g., "满5000元赠20元...满20000元赠88元", "spend $500 USD").
+        if let spendRegex = try? NSRegularExpression(
+            pattern: #"(?:累计|单笔)?(?:消费|刷卡|支付)?\s*(?:满|达)\s*(\d[\d,]*(?:\.\d+)?)\s*(万)?\s*(元|人民币|RMB|CNY|美元|USD)"#,
+            options: [.caseInsensitive]
+        ) {
+            var cnyValues: [Double] = []
+            var usdValues: [Double] = []
+            for match in spendRegex.matches(in: text, range: nsRange) {
+                guard let numRange = Range(match.range(at: 1), in: text),
+                      let unitRange = Range(match.range(at: 3), in: text) else { continue }
+                let rawNum = String(text[numRange]).replacingOccurrences(of: ",", with: "")
+                guard var val = Double(rawNum), val > 0 else { continue }
+                if match.range(at: 2).location != NSNotFound {
+                    val *= 10_000
+                }
+                let unitStr = String(text[unitRange]).lowercased()
+                if unitStr.contains("usd") || unitStr.contains("美元") {
+                    usdValues.append(val)
+                } else {
+                    cnyValues.append(val)
+                }
+            }
+            if let maxUSD = usdValues.max() {
+                return (.usd, maxUSD, usdValues.count >= 2)
+            }
+            if let maxCNY = cnyValues.max() {
+                return (.cny, maxCNY, cnyValues.count >= 2)
+            }
+        }
+
         return nil
     }
 
