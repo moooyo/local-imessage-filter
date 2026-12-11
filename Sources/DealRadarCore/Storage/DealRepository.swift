@@ -556,26 +556,15 @@ public actor DealRepository {
             )
             try evRow.insert(db)
 
-            // Transition pending transaction matches <= checkpoint asOf to 'superseded' atomically.
-            try db.execute(
-                sql: """
-                UPDATE transaction_matches
-                SET status = 'superseded', updated_at = ?
-                WHERE deal_id = ?
-                  AND period_key = ?
-                  AND status = 'pendingConfirm'
-                  AND matched_at <= ?
-                """,
-                arguments: [
-                    now.timeIntervalSince1970,
-                    dealID.uuidString,
-                    details.periodKey,
-                    checkpoint.effectiveAt.timeIntervalSince1970
-                ]
-            )
-
             details.progressEvents.insert(checkpoint, at: 0)
             let derived = details.recomputeDerivedProgress()
+            try Self.reconcilePendingTransactionMatchesCutoff(
+                in: db,
+                dealID: dealID,
+                periodKey: details.periodKey,
+                activeCutoff: derived.verifiedAsOf,
+                now: now
+            )
             let currentStage = deal.campaignLifecycle ?? .inProgress
             let reached = forceCompleted || derived.reachedTarget
             let nextStage: CampaignLifecycle
@@ -647,6 +636,15 @@ public actor DealRepository {
             details.progressEvents[evIdx].isExcluded = isExcluded
             details.progressEvents[evIdx].hlcTimestamp = hlc.encodedString
             let derived = details.recomputeDerivedProgress()
+            if details.progressEvents[evIdx].kind == .checkpoint {
+                try Self.reconcilePendingTransactionMatchesCutoff(
+                    in: db,
+                    dealID: dealID,
+                    periodKey: details.periodKey,
+                    activeCutoff: derived.verifiedAsOf,
+                    now: now
+                )
+            }
             let nextStage = CampaignProgressLedger.reconcileCampaignLifecycle(
                 current: deal.campaignLifecycle ?? .inProgress,
                 derived: derived
@@ -700,6 +698,13 @@ public actor DealRepository {
             }
 
             let derived = details.recomputeDerivedProgress()
+            try Self.reconcilePendingTransactionMatchesCutoff(
+                in: db,
+                dealID: dealID,
+                periodKey: details.periodKey,
+                activeCutoff: derived.verifiedAsOf,
+                now: now
+            )
             let nextStage = CampaignProgressLedger.reconcileCampaignLifecycle(
                 current: deal.campaignLifecycle ?? .inProgress,
                 derived: derived
@@ -721,6 +726,55 @@ public actor DealRepository {
         }
         broadcast(.progressUpdated(dealID: dealID, derived: result.1, origin: .localUser))
         return result
+    }
+
+    /// Synchronizes `pendingConfirm` <-> `superseded` transaction matches against the active checkpoint cutoff.
+    /// Moving a cutoff earlier (e.g., T+1 bank settlement lag) reopens post-cutoff matches for confirmation;
+    /// moving it later or adding a newer checkpoint supersedes matches covered by the snapshot.
+    private static func reconcilePendingTransactionMatchesCutoff(
+        in db: Database,
+        dealID: UUID,
+        periodKey: String,
+        activeCutoff: Date?,
+        now: Date
+    ) throws {
+        let nowEpoch = now.timeIntervalSince1970
+        if let cutoff = activeCutoff {
+            let cutoffEpoch = cutoff.timeIntervalSince1970
+            try db.execute(
+                sql: """
+                UPDATE transaction_matches
+                SET status = 'superseded', updated_at = ?
+                WHERE deal_id = ?
+                  AND period_key = ?
+                  AND status = 'pendingConfirm'
+                  AND matched_at <= ?
+                """,
+                arguments: [nowEpoch, dealID.uuidString, periodKey, cutoffEpoch]
+            )
+            try db.execute(
+                sql: """
+                UPDATE transaction_matches
+                SET status = 'pendingConfirm', updated_at = ?
+                WHERE deal_id = ?
+                  AND period_key = ?
+                  AND status = 'superseded'
+                  AND matched_at > ?
+                """,
+                arguments: [nowEpoch, dealID.uuidString, periodKey, cutoffEpoch]
+            )
+        } else {
+            try db.execute(
+                sql: """
+                UPDATE transaction_matches
+                SET status = 'pendingConfirm', updated_at = ?
+                WHERE deal_id = ?
+                  AND period_key = ?
+                  AND status = 'superseded'
+                """,
+                arguments: [nowEpoch, dealID.uuidString, periodKey]
+            )
+        }
     }
 
     @discardableResult

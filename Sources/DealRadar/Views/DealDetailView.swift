@@ -10,6 +10,9 @@ struct DealDetailView: View {
     @State private var showOCRText = false
     @State private var showAssociatedSources = false
     @State private var showProgressHistory = false
+    @State private var showAllPeriodEvents = false
+    @State private var editingCutoffEventID: UUID?
+    @State private var cutoffPickerDate: Date = Date()
     @State private var showAutoMatchRulesEditor = false
     @State private var ruleCardLast4Text = ""
     @State private var ruleMinAmountText = ""
@@ -394,14 +397,34 @@ struct DealDetailView: View {
                             .foregroundStyle(fraction >= 1.0 ? .green : Color.accentColor)
                     }
 
-                    ProgressView(value: fraction)
-                        .progressViewStyle(.linear)
-                        .tint(fraction >= 1.0 ? .green : .accentColor)
+                    dualSegmentProgressBar(derived: derived, totalFraction: fraction)
 
                     if !campaign.progressEvents.isEmpty {
-                        Text(derived.formattedBreakdown(unit: campaign.progressUnit))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text(derived.formattedBreakdown(unit: campaign.progressUnit))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let asOf = derived.verifiedAsOf {
+                                Text("· 截至 \(asOf.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Spacer()
+                            if derived.activeCheckpointID != nil && derived.estimatedDelta > 0.005 {
+                                HStack(spacing: 6) {
+                                    HStack(spacing: 3) {
+                                        Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                                        Text("已核对")
+                                    }
+                                    HStack(spacing: 3) {
+                                        Circle().fill(Color.orange.opacity(0.85)).frame(width: 6, height: 6)
+                                        Text("估算增量")
+                                    }
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 } else {
                     HStack(spacing: 8) {
@@ -583,10 +606,31 @@ struct DealDetailView: View {
                 }
 
                 if !campaign.progressEvents.isEmpty {
+                    let currentPeriodEvents = campaign.progressEvents.filter { $0.periodKey == campaign.periodKey }
+                    let hasOtherPeriods = currentPeriodEvents.count < campaign.progressEvents.count
+                    let visibleEvents = (showAllPeriodEvents || !hasOtherPeriods) ? campaign.progressEvents : currentPeriodEvents
+
                     DisclosureGroup(isExpanded: $showProgressHistory) {
                         VStack(alignment: .leading, spacing: 6) {
-                            ForEach(campaign.progressEvents) { item in
+                            if hasOtherPeriods {
+                                HStack {
+                                    Text("当前周期：\(campaign.periodKey)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button(showAllPeriodEvents ? "仅看本期（\(currentPeriodEvents.count)）" : "显示全部周期（\(campaign.progressEvents.count)）") {
+                                        showAllPeriodEvents.toggle()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(Color.accentColor)
+                                }
+                                .padding(.bottom, 2)
+                            }
+
+                            ForEach(visibleEvents) { item in
                                 let isSuperseded = derived.supersededDeltaIDs.contains(item.id)
+                                let isActiveCheckpoint = derived.activeCheckpointID == item.id
                                 HStack(spacing: 8) {
                                     Text(item.sourceLabel)
                                         .font(.caption2.weight(.medium))
@@ -594,6 +638,13 @@ struct DealDetailView: View {
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(Color.secondary.opacity(0.12), in: Capsule())
+
+                                    if showAllPeriodEvents && item.periodKey != campaign.periodKey {
+                                        Text(item.periodKey)
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                            .monospacedDigit()
+                                    }
 
                                     if item.kind == .checkpoint, let value = item.authoritativeValue {
                                         Text("核对 \(campaign.progressUnit.format(value))")
@@ -609,7 +660,14 @@ struct DealDetailView: View {
                                             .strikethrough(item.isExcluded)
                                     }
 
-                                    if isSuperseded {
+                                    if isActiveCheckpoint {
+                                        Text("当前基准")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                    } else if isSuperseded {
                                         Text("已包含于对账快照")
                                             .font(.caption2)
                                             .foregroundStyle(.tertiary)
@@ -630,6 +688,28 @@ struct DealDetailView: View {
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
 
+                                    if item.kind == .checkpoint && !item.isExcluded {
+                                        Button {
+                                            cutoffPickerDate = item.asOf ?? item.effectiveAt
+                                            editingCutoffEventID = item.id
+                                        } label: {
+                                            Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                                                .font(.caption2)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .foregroundStyle(.secondary)
+                                        .help("调整此对账快照的截止时间（如银行 T+1 滞后统计至昨日 23:59）")
+                                        .popover(
+                                            isPresented: Binding(
+                                                get: { editingCutoffEventID == item.id },
+                                                set: { if !$0 { editingCutoffEventID = nil } }
+                                            ),
+                                            arrowEdge: .trailing
+                                        ) {
+                                            checkpointCutoffPopover(event: item, timezoneID: campaign.timezoneID)
+                                        }
+                                    }
+
                                     Button {
                                         store.setCampaignProgressEventExcluded(
                                             deal.id,
@@ -649,7 +729,7 @@ struct DealDetailView: View {
                         }
                         .padding(.top, 6)
                     } label: {
-                        Text("进度事件账本（\(campaign.progressEvents.count)）")
+                        Text("进度事件账本（\(currentPeriodEvents.count)\(hasOtherPeriods ? " / 全部 \(campaign.progressEvents.count)" : "")）")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                     }
@@ -716,6 +796,96 @@ struct DealDetailView: View {
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
             )
         }
+    }
+
+    @ViewBuilder
+    private func dualSegmentProgressBar(derived: DerivedCampaignProgress, totalFraction: Double) -> some View {
+        GeometryReader { proxy in
+            let width = max(0, proxy.size.width)
+            let target = max(derived.effectiveTarget, 0.0001)
+            let clampedTotal = min(1.0, max(0.0, totalFraction))
+            let hasCheckpoint = derived.activeCheckpointID != nil
+            let verifiedFraction = hasCheckpoint
+                ? min(clampedTotal, max(0.0, derived.verifiedValue / target))
+                : 0.0
+            let estimatedFraction = max(0.0, clampedTotal - verifiedFraction)
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.16))
+
+                if clampedTotal >= 1.0 {
+                    Capsule()
+                        .fill(Color.green)
+                        .frame(width: width)
+                } else {
+                    HStack(spacing: 0) {
+                        if verifiedFraction > 0 {
+                            Rectangle()
+                                .fill(Color.accentColor)
+                                .frame(width: width * verifiedFraction)
+                        }
+                        if estimatedFraction > 0 {
+                            Rectangle()
+                                .fill(hasCheckpoint ? Color.orange.opacity(0.85) : Color.accentColor.opacity(0.75))
+                                .frame(width: width * estimatedFraction)
+                        }
+                    }
+                    .clipShape(Capsule())
+                }
+            }
+        }
+        .frame(height: 8)
+    }
+
+    private func checkpointCutoffPopover(event: CampaignProgressEvent, timezoneID: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("调整对账快照截止时间")
+                .font(.headline)
+
+            Text("银行 App 进度常存在 T+1/T+2 统计延迟。将截止时间回调至统计日 23:59 后，之后的消费短信将自动累加。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 6) {
+                Button("昨日 23:59 (T+1)") {
+                    let t1 = CampaignCalendar.endOfDay(daysAgo: 1, timeZoneID: timezoneID)
+                    store.replaceCampaignCheckpointCutoff(deal.id, checkpointEventID: event.id, newAsOf: t1)
+                    editingCutoffEventID = nil
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+
+                Button("前日 23:59 (T+2)") {
+                    let t2 = CampaignCalendar.endOfDay(daysAgo: 2, timeZoneID: timezoneID)
+                    store.replaceCampaignCheckpointCutoff(deal.id, checkpointEventID: event.id, newAsOf: t2)
+                    editingCutoffEventID = nil
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+            }
+
+            DatePicker("自定义截止时间", selection: $cutoffPickerDate, displayedComponents: [.date, .hourAndMinute])
+                .font(.caption)
+
+            HStack {
+                Spacer()
+                Button("取消") {
+                    editingCutoffEventID = nil
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+
+                Button("应用") {
+                    store.replaceCampaignCheckpointCutoff(deal.id, checkpointEventID: event.id, newAsOf: cutoffPickerDate)
+                    editingCutoffEventID = nil
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 310)
     }
 
     private func nextPeriodPopover(campaign: CampaignDetails) -> some View {

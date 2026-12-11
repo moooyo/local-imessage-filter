@@ -367,6 +367,68 @@ public final class IOSDealStore {
         showToast("活动进度已同步")
     }
 
+    public func markCampaignTargetReached(_ dealID: UUID, target: Double) {
+        Task { [repository] in
+            _ = try? await repository.appendProgressCheckpoint(
+                dealID: dealID,
+                authoritativeValue: max(target, 1),
+                asOf: Date(),
+                origin: .manualCheckpoint,
+                note: "手动标记已达标",
+                sourceLabel: "iPhone 一键达标",
+                forceCompleted: true
+            )
+        }
+        showToast("已达标，进度已推进至「待发奖」")
+    }
+
+    public func setCampaignProgressEventExcluded(_ dealID: UUID, eventID: UUID, isExcluded: Bool) {
+        Task { [repository] in
+            _ = try? await repository.setProgressEventExcluded(
+                dealID: dealID,
+                eventID: eventID,
+                isExcluded: isExcluded
+            )
+        }
+        showToast(isExcluded ? "已排除此条记录并重算进度" : "已恢复计入此条记录")
+    }
+
+    public func replaceCampaignCheckpointCutoff(_ dealID: UUID, checkpointEventID: UUID, newAsOf: Date) {
+        Task { [weak self, repository] in
+            if let (_, derived, _) = try? await repository.replaceCheckpointCutoff(
+                dealID: dealID,
+                oldEventID: checkpointEventID,
+                newAsOf: newAsOf
+            ) {
+                self?.showToast(derived.reachedTarget ? "已调整对账截止时间，进度已达标" : "已调整对账截止时间并重算进度")
+            }
+        }
+    }
+
+    public func advanceCampaignToNextPeriod(
+        _ dealID: UUID,
+        earnedValueCNY: Double? = nil,
+        earnedSummary: String = "",
+        note: String = ""
+    ) {
+        Task { [repository] in
+            _ = try? await repository.advanceCampaignToNextPeriod(
+                dealID: dealID,
+                earnedValueCNY: earnedValueCNY,
+                earnedSummary: earnedSummary,
+                note: note
+            )
+        }
+        showToast("已归档本期并开启下一期")
+    }
+
+    public func deleteCampaignCycleRecord(_ dealID: UUID, cycleID: UUID) {
+        Task { [repository] in
+            _ = try? await repository.deleteCampaignCycle(dealID: dealID, cycleID: cycleID)
+        }
+        showToast("已删除该期归档记录")
+    }
+
     /// Parses a bank App progress screenshot from Photos on-device or offloads to Mac when enabled.
     public func updateCampaignProgressFromImageData(_ dealID: UUID, imageData: Data) async {
         guard let campaign = await repository.loadDeal(id: dealID) else { return }

@@ -229,6 +229,20 @@ public enum CampaignCalendar {
         isoCalendar(timeZoneID: timeZoneID).startOfDay(for: date)
     }
 
+    /// Returns 23:59:59 (`daysAgo` calendar days before `referenceDate`) in `timeZoneID`.
+    /// Used for T+1 ("昨日 23:59") and T+2 ("前日 23:59") bank settlement checkpoint cutoffs.
+    public static func endOfDay(
+        daysAgo: Int,
+        from referenceDate: Date = Date(),
+        timeZoneID: String = defaultTimeZoneID
+    ) -> Date {
+        let cal = isoCalendar(timeZoneID: timeZoneID)
+        let todayStart = cal.startOfDay(for: referenceDate)
+        let clampedOffset = max(0, daysAgo)
+        let targetNextDayStart = cal.date(byAdding: .day, value: 1 - clampedOffset, to: todayStart) ?? todayStart
+        return targetNextDayStart.addingTimeInterval(-1)
+    }
+
     /// Structured ISO period keys (`"2026-12" > "2026-11"`) always outrank `"once"`.
     public static func isPeriodKeyNewer(_ candidate: String, than existing: String) -> Bool {
         let candIsISO = candidate.first?.isNumber == true

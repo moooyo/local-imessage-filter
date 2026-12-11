@@ -159,6 +159,18 @@ extension DealStore {
         showToast(isExcluded ? "已排除此条记录并重算进度" : "已恢复计入此条记录")
     }
 
+    public func replaceCampaignCheckpointCutoff(_ dealID: UUID, checkpointEventID: UUID, newAsOf: Date) {
+        Task { [weak self, repository] in
+            if let (_, derived, _) = try? await repository.replaceCheckpointCutoff(
+                dealID: dealID,
+                oldEventID: checkpointEventID,
+                newAsOf: newAsOf
+            ) {
+                self?.showToast(derived.reachedTarget ? "已调整对账截止时间，进度已达标" : "已调整对账截止时间并重算进度")
+            }
+        }
+    }
+
     public func advanceCampaignToNextPeriod(
         _ dealID: UUID,
         earnedValueCNY: Double? = nil,

@@ -30,7 +30,13 @@ struct ContentView: View {
             set: { if !$0 { selectedDealID = nil } }
         )) {
             if let dealID = selectedDealID {
-                DealDetailSheet(store: store, dealID: dealID)
+                DealDetailSheet(
+                    store: store,
+                    dealID: dealID,
+                    onSelectDeal: { nextID in
+                        selectedDealID = nextID
+                    }
+                )
             }
         }
         .onChange(of: selectedDealID) { _, newID in
