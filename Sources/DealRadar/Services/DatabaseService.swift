@@ -134,6 +134,21 @@ public final class DatabaseService: @unchecked Sendable {
             FOREIGN KEY (deal_id) REFERENCES deals(id) ON DELETE CASCADE
         );
         """)
+        try execute("""
+        CREATE TABLE IF NOT EXISTS deal_campaign_cycles (
+            id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            period_key TEXT NOT NULL,
+            completed_at REAL NOT NULL,
+            final_value REAL NOT NULL,
+            target_value REAL NOT NULL,
+            stage_at_close TEXT NOT NULL,
+            earned_value_cny REAL,
+            earned_summary TEXT NOT NULL,
+            note TEXT NOT NULL,
+            FOREIGN KEY (deal_id) REFERENCES deals(id) ON DELETE CASCADE
+        );
+        """)
 
         // Native SQLite FTS5 trigram index for fast CJK + ASCII substring full-text search.
         try execute("""
@@ -156,6 +171,7 @@ public final class DatabaseService: @unchecked Sendable {
         try execute("CREATE INDEX IF NOT EXISTS idx_action_entries_deal ON deal_action_entries(deal_id);")
         try execute("CREATE INDEX IF NOT EXISTS idx_action_entries_value ON deal_action_entries(value);")
         try execute("CREATE INDEX IF NOT EXISTS idx_progress_entries_deal ON deal_progress_entries(deal_id, timestamp DESC);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_campaign_cycles_deal ON deal_campaign_cycles(deal_id, completed_at DESC);")
         try execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON scan_logs(timestamp DESC);")
         try execute("CREATE INDEX IF NOT EXISTS idx_logs_outcome_ts ON scan_logs(outcome, timestamp DESC);")
 
@@ -408,6 +424,7 @@ public final class DatabaseService: @unchecked Sendable {
 
             try syncActionEntriesSync(for: deal)
             try syncProgressEntriesSync(for: deal)
+            try syncCampaignCyclesSync(for: deal)
             try syncFTSSync(for: deal)
 
             if manageTransaction {
@@ -476,6 +493,43 @@ public final class DatabaseService: @unchecked Sendable {
             }
             bindText(stmt, index: 6, value: entry.note)
             bindText(stmt, index: 7, value: entry.sourceLabel)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
+    private func syncCampaignCyclesSync(for deal: DealItem) throws {
+        let dealID = deal.id.uuidString
+        try deleteByDealIDSync(table: "deal_campaign_cycles", dealID: dealID)
+        guard let cycles = deal.campaign?.completedCycles, !cycles.isEmpty else { return }
+
+        let sql = """
+        INSERT INTO deal_campaign_cycles (
+            id, deal_id, period_key, completed_at, final_value, target_value,
+            stage_at_close, earned_value_cny, earned_summary, note
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+        defer { sqlite3_finalize(stmt) }
+
+        for cycle in cycles {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            bindText(stmt, index: 1, value: cycle.id.uuidString)
+            bindText(stmt, index: 2, value: dealID)
+            bindText(stmt, index: 3, value: cycle.periodKey)
+            sqlite3_bind_double(stmt, 4, cycle.completedAt.timeIntervalSince1970)
+            sqlite3_bind_double(stmt, 5, cycle.finalValue)
+            sqlite3_bind_double(stmt, 6, cycle.targetValue)
+            bindText(stmt, index: 7, value: cycle.stageAtClose.rawValue)
+            if let earned = cycle.earnedValueCNY {
+                sqlite3_bind_double(stmt, 8, earned)
+            } else {
+                sqlite3_bind_null(stmt, 8)
+            }
+            bindText(stmt, index: 9, value: cycle.earnedSummary)
+            bindText(stmt, index: 10, value: cycle.note)
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
         }
     }
@@ -755,6 +809,7 @@ public final class DatabaseService: @unchecked Sendable {
                 try execute("DELETE FROM deals_fts;")
                 try execute("DELETE FROM deal_action_entries;")
                 try execute("DELETE FROM deal_progress_entries;")
+                try execute("DELETE FROM deal_campaign_cycles;")
                 try execute("DELETE FROM deals;")
                 try execute("DELETE FROM scan_logs;")
                 try execute("DELETE FROM kv_store WHERE key = 'last_message_rowid';")
@@ -790,6 +845,11 @@ public final class DatabaseService: @unchecked Sendable {
                 }
                 if !c.payoutTiming.isEmpty {
                     lines.append("- **发放说明**: \(c.payoutTiming)")
+                }
+                if !c.completedCycles.isEmpty {
+                    let earnedTotal = c.totalRecordedEarningsCNY
+                    let earnedSuffix = earnedTotal > 0 ? String(format: "，累计收益 ¥%.2f", earnedTotal) : ""
+                    lines.append("- **历史周期**: 已归档 \(c.completedCycles.count) 期\(earnedSuffix)")
                 }
             }
             if !deal.benefitSummary.isEmpty {

@@ -153,6 +153,7 @@ public enum DealIngestionPipeline {
                     newCampaign.stage = existingCampaign.stage
                     newCampaign.progressHistory = existingCampaign.progressHistory
                     newCampaign.linkedRewardDealIDs = existingCampaign.linkedRewardDealIDs
+                    newCampaign.completedCycles = existingCampaign.completedCycles
                     updated.campaign = newCampaign
                 }
                 deals[idx] = updated

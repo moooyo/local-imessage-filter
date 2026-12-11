@@ -475,18 +475,58 @@ public final class DealStore {
         try? database.upsertDeal(deals[idx])
     }
 
-    public func advanceCampaignToNextPeriod(_ dealID: UUID) {
+    public var totalRecordedEarningsCNY: Double {
+        deals.compactMap { $0.campaign?.totalRecordedEarningsCNY }.reduce(0, +)
+    }
+
+    public var completedCyclesCount: Int {
+        deals.compactMap { $0.campaign?.completedCycles.count }.reduce(0, +)
+    }
+
+    public func advanceCampaignToNextPeriod(
+        _ dealID: UUID,
+        earnedValueCNY: Double? = nil,
+        earnedSummary: String = "",
+        note: String = ""
+    ) {
         guard let idx = deals.firstIndex(where: { $0.id == dealID }),
               var details = deals[idx].campaign else { return }
+
+        // Archive the finished period into the campaign's cycle ledger before resetting progress.
+        let summaryText = earnedSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSummary = summaryText.isEmpty ? details.rewardDescription : summaryText
+        let cycleRecord = CampaignCycleRecord(
+            periodKey: details.periodKey,
+            completedAt: Date(),
+            finalValue: details.currentValue,
+            targetValue: details.effectiveTarget,
+            stageAtClose: details.stage,
+            earnedValueCNY: earnedValueCNY.flatMap { $0 > 0 ? $0 : nil },
+            earnedSummary: effectiveSummary,
+            note: note.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        details.completedCycles.insert(cycleRecord, at: 0)
+
         details.currentValue = 0
         details.stage = .inProgress
         details.periodKey = details.recurrence.currentPeriodKey(date: Date())
-        details.progressHistory.insert(ProgressEntry(valueAfter: 0, note: "开启新周期 \(details.periodKey)", sourceLabel: "周期重置"), at: 0)
+        details.progressHistory.insert(
+            ProgressEntry(valueAfter: 0, note: "已归档 \(cycleRecord.periodKey)，开启新周期 \(details.periodKey)", sourceLabel: "周期重置"),
+            at: 0
+        )
         deals[idx].campaign = details
         deals[idx].status = .unused
         deals[idx].userEdited = true
         try? database.upsertDeal(deals[idx])
-        showToast("已开启新一期进度追踪")
+        showToast("已归档上期记录并开启新一期追踪")
+    }
+
+    public func deleteCampaignCycleRecord(_ dealID: UUID, cycleID: UUID) {
+        guard let idx = deals.firstIndex(where: { $0.id == dealID }),
+              var details = deals[idx].campaign else { return }
+        details.completedCycles.removeAll(where: { $0.id == cycleID })
+        deals[idx].campaign = details
+        try? database.upsertDeal(deals[idx])
     }
 
     /// Way 1: Parse a pasted screenshot or text from a Bank/Payment/Airline App to update campaign progress.
@@ -1286,6 +1326,7 @@ public final class DealStore {
                     mergedCampaign.stage = existing.stage
                     mergedCampaign.progressHistory = existing.progressHistory
                     mergedCampaign.linkedRewardDealIDs = existing.linkedRewardDealIDs
+                    mergedCampaign.completedCycles = existing.completedCycles
                 }
                 updated.campaign = mergedCampaign
             } else {

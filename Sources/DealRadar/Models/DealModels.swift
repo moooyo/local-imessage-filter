@@ -229,6 +229,40 @@ public struct ProgressEntry: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+public struct CampaignCycleRecord: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var periodKey: String
+    public var completedAt: Date
+    public var finalValue: Double
+    public var targetValue: Double
+    public var stageAtClose: CampaignStage
+    public var earnedValueCNY: Double?
+    public var earnedSummary: String
+    public var note: String
+
+    public init(
+        id: UUID = UUID(),
+        periodKey: String,
+        completedAt: Date = Date(),
+        finalValue: Double,
+        targetValue: Double,
+        stageAtClose: CampaignStage,
+        earnedValueCNY: Double? = nil,
+        earnedSummary: String = "",
+        note: String = ""
+    ) {
+        self.id = id
+        self.periodKey = periodKey
+        self.completedAt = completedAt
+        self.finalValue = finalValue
+        self.targetValue = targetValue
+        self.stageAtClose = stageAtClose
+        self.earnedValueCNY = earnedValueCNY
+        self.earnedSummary = earnedSummary
+        self.note = note
+    }
+}
+
 public struct CampaignDetails: Codable, Hashable, Sendable {
     public var recurrence: CampaignRecurrence
     public var recurrenceNote: String
@@ -243,6 +277,7 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
     public var periodKey: String
     public var progressHistory: [ProgressEntry]
     public var linkedRewardDealIDs: [UUID]
+    public var completedCycles: [CampaignCycleRecord]
 
     public init(
         recurrence: CampaignRecurrence = .oneTime,
@@ -257,7 +292,8 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
         expectedPayoutDate: Date? = nil,
         periodKey: String = "",
         progressHistory: [ProgressEntry] = [],
-        linkedRewardDealIDs: [UUID] = []
+        linkedRewardDealIDs: [UUID] = [],
+        completedCycles: [CampaignCycleRecord] = []
     ) {
         self.recurrence = recurrence
         self.recurrenceNote = recurrenceNote
@@ -272,6 +308,29 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
         self.periodKey = periodKey.isEmpty ? recurrence.currentPeriodKey() : periodKey
         self.progressHistory = progressHistory
         self.linkedRewardDealIDs = linkedRewardDealIDs
+        self.completedCycles = completedCycles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        recurrence = try c.decode(CampaignRecurrence.self, forKey: .recurrence)
+        recurrenceNote = try c.decode(String.self, forKey: .recurrenceNote)
+        stage = try c.decode(CampaignStage.self, forKey: .stage)
+        progressUnit = try c.decode(ProgressUnit.self, forKey: .progressUnit)
+        currentValue = try c.decode(Double.self, forKey: .currentValue)
+        targetValue = try c.decode(Double.self, forKey: .targetValue)
+        tiers = try c.decode([CampaignTier].self, forKey: .tiers)
+        rewardDescription = try c.decode(String.self, forKey: .rewardDescription)
+        payoutTiming = try c.decode(String.self, forKey: .payoutTiming)
+        expectedPayoutDate = try c.decodeIfPresent(Date.self, forKey: .expectedPayoutDate)
+        periodKey = try c.decode(String.self, forKey: .periodKey)
+        progressHistory = try c.decode([ProgressEntry].self, forKey: .progressHistory)
+        linkedRewardDealIDs = try c.decode([UUID].self, forKey: .linkedRewardDealIDs)
+        completedCycles = try c.decodeIfPresent([CampaignCycleRecord].self, forKey: .completedCycles) ?? []
+    }
+
+    public var totalRecordedEarningsCNY: Double {
+        completedCycles.compactMap(\.earnedValueCNY).reduce(0, +)
     }
 
     public var effectiveTarget: Double {

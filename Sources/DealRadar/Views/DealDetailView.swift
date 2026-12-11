@@ -10,6 +10,11 @@ struct DealDetailView: View {
     @State private var showOCRText = false
     @State private var showAssociatedSources = false
     @State private var showProgressHistory = false
+    @State private var showCompletedCycles = false
+    @State private var showNextPeriodPopover = false
+    @State private var cycleEarnedAmountText = ""
+    @State private var cycleEarnedSummaryText = ""
+    @State private var cycleNoteText = ""
     @State private var selectedSnippet = ""
     @State private var copiedEntryID: UUID?
     @State private var qrPopoverEntryID: UUID?
@@ -293,12 +298,18 @@ struct DealDetailView: View {
                 Spacer()
                 if campaign.recurrence != .oneTime {
                     Button {
-                        store.advanceCampaignToNextPeriod(deal.id)
+                        cycleEarnedAmountText = ""
+                        cycleEarnedSummaryText = campaign.rewardDescription
+                        cycleNoteText = ""
+                        showNextPeriodPopover = true
                     } label: {
-                        Label("开启下一期", systemImage: "arrow.trianglehead.2.clockwise")
+                        Label("归档并开启下一期", systemImage: "arrow.trianglehead.2.clockwise")
                     }
                     .buttonStyle(.glass)
                     .controlSize(.small)
+                    .popover(isPresented: $showNextPeriodPopover, arrowEdge: .bottom) {
+                        nextPeriodPopover(campaign: campaign)
+                    }
                 }
             }
 
@@ -472,6 +483,60 @@ struct DealDetailView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+
+                if !campaign.completedCycles.isEmpty {
+                    DisclosureGroup(isExpanded: $showCompletedCycles) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(campaign.completedCycles) { cycle in
+                                HStack(spacing: 8) {
+                                    Text(cycle.periodKey)
+                                        .font(.caption2.weight(.semibold))
+                                        .monospacedDigit()
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+
+                                    Text(cycle.stageAtClose.displayName)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+
+                                    if let earned = cycle.earnedValueCNY, earned > 0 {
+                                        Text(String(format: "+¥%.0f", earned))
+                                            .font(.caption.weight(.semibold))
+                                            .monospacedDigit()
+                                            .foregroundStyle(.green)
+                                    }
+
+                                    if !cycle.earnedSummary.isEmpty {
+                                        Text(cycle.earnedSummary)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer()
+
+                                    Button {
+                                        store.deleteCampaignCycleRecord(deal.id, cycleID: cycle.id)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption2)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(.tertiary)
+                                    .help("删除此期归档记录")
+                                }
+                            }
+                        }
+                        .padding(.top, 6)
+                    } label: {
+                        let totalEarned = campaign.totalRecordedEarningsCNY
+                        let earnedTag = totalEarned > 0 ? String(format: " · 累计收益 ¥%.0f", totalEarned) : ""
+                        Text("往期周期与收益账本（\(campaign.completedCycles.count) 期\(earnedTag)）")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             .padding(14)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -480,6 +545,50 @@ struct DealDetailView: View {
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
             )
         }
+    }
+
+    private func nextPeriodPopover(campaign: CampaignDetails) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("归档本期（\(campaign.periodKey)）并开启下一期")
+                .font(.headline)
+
+            Text("可选填写本期实际到手的现金/立减金价值，自动计入历史收益账本。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            TextField("本期实得金额（¥，可选）", text: $cycleEarnedAmountText)
+                .textFieldStyle(.roundedBorder)
+
+            TextField("实得奖励说明（如 50元立减金 / 500里程）", text: $cycleEarnedSummaryText)
+                .textFieldStyle(.roundedBorder)
+
+            TextField("备注（可选）", text: $cycleNoteText)
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Spacer()
+                Button("取消") {
+                    showNextPeriodPopover = false
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+
+                Button("归档并重置") {
+                    let parsed = Double(cycleEarnedAmountText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces))
+                    store.advanceCampaignToNextPeriod(
+                        deal.id,
+                        earnedValueCNY: parsed,
+                        earnedSummary: cycleEarnedSummaryText,
+                        note: cycleNoteText
+                    )
+                    showNextPeriodPopover = false
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 290)
     }
 
     private func manualProgressPopover(campaign: CampaignDetails) -> some View {

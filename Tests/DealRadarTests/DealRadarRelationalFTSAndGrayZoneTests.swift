@@ -190,4 +190,61 @@ struct DealRadarRelationalFTSAndGrayZoneTests {
         )
         #expect(DeduplicationService.findGrayZoneCandidates(for: voucherB, in: [voucherA]).isEmpty)
     }
+
+    @Test("CampaignCycleRecord archives completed periods, tracks cumulative earnings, and exports to Markdown")
+    @MainActor
+    func campaignCycleLedgerAndPersistence() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-cycle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let db = try DatabaseService(databaseURL: tempDir.appendingPathComponent("cycles.sqlite"))
+        let store = DealStore(database: db)
+
+        let campaign = DealItem(
+            offerKind: .campaign,
+            campaign: CampaignDetails(
+                recurrence: .monthly,
+                stage: .completed,
+                progressUnit: .cny,
+                currentValue: 20_000,
+                targetValue: 20_000,
+                rewardDescription: "50元微信立减金",
+                periodKey: "2026-11"
+            ),
+            issuerName: "兴业银行",
+            domain: .bank,
+            title: "兴业月月刷达标礼",
+            benefitSummary: "满2万返50",
+            status: .used
+        )
+        store.saveEditedDeal(campaign)
+
+        store.advanceCampaignToNextPeriod(
+            campaign.id,
+            earnedValueCNY: 50,
+            earnedSummary: "50元微信立减金已到账",
+            note: "11月达标"
+        )
+
+        let updated = try #require(store.deals.first(where: { $0.id == campaign.id }))
+        #expect(updated.status == .unused)
+        #expect(updated.campaign?.currentValue == 0)
+        #expect(updated.campaign?.stage == .inProgress)
+        #expect(updated.campaign?.completedCycles.count == 1)
+        #expect(updated.campaign?.completedCycles.first?.periodKey == "2026-11")
+        #expect(updated.campaign?.completedCycles.first?.earnedValueCNY == 50)
+        #expect(store.totalRecordedEarningsCNY == 50)
+        #expect(store.completedCyclesCount == 1)
+
+        // Reload from SQLite to verify full round-trip persistence.
+        let reloaded = try db.loadAllDeals()
+        #expect(reloaded.first?.campaign?.completedCycles.count == 1)
+        #expect(reloaded.first?.campaign?.totalRecordedEarningsCNY == 50)
+
+        let markdown = db.exportDealsMarkdown(reloaded)
+        #expect(markdown.contains("已归档 1 期"))
+        #expect(markdown.contains("¥50.00"))
+    }
 }
