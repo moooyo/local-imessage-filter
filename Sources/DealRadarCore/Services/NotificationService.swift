@@ -52,4 +52,32 @@ public final class NotificationService: Sendable {
         center.removePendingNotificationRequests(withIdentifiers: ids)
         center.removeDeliveredNotifications(withIdentifiers: ids)
     }
+
+    /// Schedules 30-day and 7-day local notifications for the next upcoming expiry batch of an airline mileage account.
+    public func reconcileMileageExpiryReminders(for account: MileageAccount, now: Date = Date()) {
+        guard isBundledApp else { return }
+        let center = UNUserNotificationCenter.current()
+        let baseID = "mileage-expiry-\(account.id.uuidString)"
+        center.removePendingNotificationRequests(withIdentifiers: ["\(baseID)-30d", "\(baseID)-7d"])
+
+        guard !account.isDeleted, let nextBatch = account.nextExpiryBatch(now: now), nextBatch.milesAmount > 0 else {
+            return
+        }
+        let amountStr = account.formattedBalance(nextBatch.milesAmount)
+        let expiryStr = nextBatch.expireDate.formatted(date: .abbreviated, time: .omitted)
+
+        for leadDays in [30, 7] {
+            let triggerDate = nextBatch.expireDate.addingTimeInterval(-Double(leadDays) * 86_400)
+            guard triggerDate > now else { continue }
+            let content = UNMutableNotificationContent()
+            content.title = "航司里程即将过期 · \(account.issuerName)"
+            content.body = account.expiryPolicy == .rollingActivity
+                ? "\(account.programName) \(amountStr) 将于 \(expiryStr) 过期，任意变动即可顺延 \(account.expiryMonths) 个月"
+                : "\(account.programName) 有 \(amountStr) 将于 \(expiryStr) 过期（剩余 \(leadDays) 天）"
+            content.sound = .default
+            let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: triggerDate)
+            let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
+            center.add(UNNotificationRequest(identifier: "\(baseID)-\(leadDays)d", content: content, trigger: trigger))
+        }
+    }
 }

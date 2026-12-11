@@ -1,0 +1,556 @@
+import Foundation
+
+// MARK: - Airline Mileage Expiry Policy & Sync Enums
+
+public enum MileageExpiryPolicy: String, Codable, CaseIterable, Identifiable, Sendable {
+    /// Each earned batch expires independently after `expiryMonths` months (e.g., Air China 36m, China Southern 36m, Juneyao 36m).
+    case fixedPerBatch = "fixed_per_batch"
+    /// Any qualifying earn/burn activity extends the entire account balance by `expiryMonths` months (e.g., China Eastern 36m, Hainan 24m, Cathay 18m).
+    case rollingActivity = "rolling_activity"
+    /// Miles never expire.
+    case never = "never"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .fixedPerBatch: "逐笔固定到期"
+        case .rollingActivity: "活跃滚动延期"
+        case .never: "永久有效"
+        }
+    }
+}
+
+public enum MileageSyncSource: String, Codable, CaseIterable, Sendable {
+    case webview = "webview"
+    case screenshot = "screenshot"
+    case sms = "sms"
+    case manual = "manual"
+    case derivedRolling = "derived_rolling"
+
+    public var displayName: String {
+        switch self {
+        case .webview: "官网会话抓取"
+        case .screenshot: "截图识别"
+        case .sms: "官方短信"
+        case .manual: "手动维护"
+        case .derivedRolling: "滚动规则推算"
+        }
+    }
+}
+
+public enum MileageSessionStatus: String, Codable, CaseIterable, Sendable {
+    case unlinked = "unlinked"
+    case active = "active"
+    case expired = "expired"
+
+    public var displayName: String {
+        switch self {
+        case .unlinked: "未登录官网"
+        case .active: "会话有效"
+        case .expired: "会话已过期"
+        }
+    }
+}
+
+// MARK: - Built-in Airline Program Catalog
+
+public struct AirlineMileageProgramPreset: Identifiable, Hashable, Sendable {
+    public var id: String { issuerName }
+    public let issuerName: String
+    public let programName: String
+    public let unitLabel: String
+    public let expiryPolicy: MileageExpiryPolicy
+    public let expiryMonths: Int
+    public let portalURLString: String
+    public let mileagePageURLString: String
+    public let keepAliveTip: String
+    public let smsShortcodes: [String]
+    /// Keywords used to match intercepted XHR/Fetch URLs or JSON payloads inside WebView.
+    public let apiMatchHints: [String]
+
+    public var portalURL: URL? { URL(string: portalURLString) }
+    public var mileagePageURL: URL? { URL(string: mileagePageURLString) }
+
+    public init(
+        issuerName: String,
+        programName: String,
+        unitLabel: String = "里程",
+        expiryPolicy: MileageExpiryPolicy,
+        expiryMonths: Int,
+        portalURLString: String,
+        mileagePageURLString: String,
+        keepAliveTip: String,
+        smsShortcodes: [String] = [],
+        apiMatchHints: [String] = []
+    ) {
+        self.issuerName = issuerName
+        self.programName = programName
+        self.unitLabel = unitLabel
+        self.expiryPolicy = expiryPolicy
+        self.expiryMonths = expiryMonths
+        self.portalURLString = portalURLString
+        self.mileagePageURLString = mileagePageURLString
+        self.keepAliveTip = keepAliveTip
+        self.smsShortcodes = smsShortcodes
+        self.apiMatchHints = apiMatchHints
+    }
+}
+
+public enum AirlineMileageCatalog {
+    /// Featured presets prioritized for Chinese Big 3 + Juneyao Airlines, plus common partners.
+    public static let presets: [AirlineMileageProgramPreset] = [
+        AirlineMileageProgramPreset(
+            issuerName: "中国国航",
+            programName: "凤凰知音",
+            unitLabel: "公里",
+            expiryPolicy: .fixedPerBatch,
+            expiryMonths: 36,
+            portalURLString: "https://ffp.airchina.com.cn/",
+            mileagePageURLString: "https://ffp.airchina.com.cn/app/account/mileage",
+            keepAliveTip: "自入账当月起满 36 个自然月月底清零；白金卡期间免过期。临期可兑换机票、升舱或知音商城礼品。",
+            smsShortcodes: ["95583"],
+            apiMatchHints: ["mileage", "phoenix", "ffp", "account", "expire", "point"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "中国东方航空",
+            programName: "东方万里行",
+            unitLabel: "积分",
+            expiryPolicy: .rollingActivity,
+            expiryMonths: 36,
+            portalURLString: "https://easternmiles.ceair.com/",
+            mileagePageURLString: "https://easternmiles.ceair.com/mpf/account/point",
+            keepAliveTip: "2021年9月后入账积分为 36 个月滚动有效：任意一次乘机、信用卡转分或小额商城兑换即可全额续期 36 个月。",
+            smsShortcodes: ["95530"],
+            apiMatchHints: ["point", "mile", "member", "easternmiles", "expire", "balance"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "中国南方航空",
+            programName: "明珠俱乐部",
+            unitLabel: "公里",
+            expiryPolicy: .fixedPerBatch,
+            expiryMonths: 36,
+            portalURLString: "https://skypearl.csair.com/",
+            mileagePageURLString: "https://skypearl.csair.com/skypearl/cn/myAccount.html",
+            keepAliveTip: "自入账当月起满 36 个月月底失效；明珠金/铂金卡期间免过期，普卡/银卡到期前可付费延期或提前兑换。",
+            smsShortcodes: ["95539"],
+            apiMatchHints: ["skypearl", "mileage", "account", "expire", "balance", "csair"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "吉祥航空",
+            programName: "吉祥航空会员",
+            unitLabel: "积分",
+            expiryPolicy: .fixedPerBatch,
+            expiryMonths: 36,
+            portalURLString: "https://www.juneyaoair.com/",
+            mileagePageURLString: "https://www.juneyaoair.com/pages/Member/member_center.aspx",
+            keepAliveTip: "积分自入账当月起第 36 个自然月月底失效，1 积分可抵 1 元机票款，临期购票时直接抵扣最划算。",
+            smsShortcodes: ["95520"],
+            apiMatchHints: ["member", "point", "score", "integral", "juneyao", "expire"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "海南航空",
+            programName: "金鹏俱乐部",
+            unitLabel: "积分",
+            expiryPolicy: .rollingActivity,
+            expiryMonths: 24,
+            portalURLString: "https://ffp.hnair.com/",
+            mileagePageURLString: "https://ffp.hnair.com/",
+            keepAliveTip: "24 个月滚动有效：任意一次消费积分变动即可全额顺延 24 个月。",
+            smsShortcodes: ["95339"],
+            apiMatchHints: ["ffp", "point", "mile", "expire"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "厦门航空",
+            programName: "白鹭俱乐部",
+            unitLabel: "积分",
+            expiryPolicy: .fixedPerBatch,
+            expiryMonths: 36,
+            portalURLString: "https://ffp.xiamenair.com/",
+            mileagePageURLString: "https://ffp.xiamenair.com/",
+            keepAliveTip: "积分自入账之日起第 36 个自然月月底失效，可在厦航 App 兑换免票或升舱。",
+            smsShortcodes: ["95557"],
+            apiMatchHints: ["egret", "point", "mile", "expire"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "国泰航空",
+            programName: "亚洲万里通",
+            unitLabel: "里数",
+            expiryPolicy: .rollingActivity,
+            expiryMonths: 18,
+            portalURLString: "https://www.cathaypacific.com/cx/sc_CN/membership/my-account.html",
+            mileagePageURLString: "https://www.cathaypacific.com/cx/sc_CN/membership/my-account.html",
+            keepAliveTip: "18 个月滚动有效：每 18 个月有任意一次里数赚取或兑换（如信用卡转分、购物）即可全额续期 18 个月。",
+            smsShortcodes: [],
+            apiMatchHints: ["asiamiles", "cathay", "miles", "balance", "expiry"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "全日空",
+            programName: "ANA Mileage Club",
+            unitLabel: "里程",
+            expiryPolicy: .fixedPerBatch,
+            expiryMonths: 36,
+            portalURLString: "https://www.ana.co.jp/zh/cn/amc/",
+            mileagePageURLString: "https://www.ana.co.jp/zh/cn/amc/",
+            keepAliveTip: "固定 36 个月（入账后第 36 个月月底）失效。",
+            smsShortcodes: [],
+            apiMatchHints: ["amc", "mileage", "expire", "balance"]
+        )
+    ]
+
+    /// The user's four primary domestic airlines: Air China, China Eastern, China Southern, Juneyao Airlines.
+    public static var featuredDomesticFour: [AirlineMileageProgramPreset] {
+        let names = ["中国国航", "中国东方航空", "中国南方航空", "吉祥航空"]
+        return names.compactMap { preset(for: $0) }
+    }
+
+    public static func preset(for issuerName: String) -> AirlineMileageProgramPreset? {
+        let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
+        return presets.first { $0.issuerName == canonical }
+    }
+}
+
+// MARK: - Core Mileage Entities
+
+public struct MileageExpiryBatch: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var accountID: UUID
+    public var expireDate: Date
+    public var milesAmount: Double
+    public var source: MileageSyncSource
+    public var isResolved: Bool
+    public var note: String
+    public var updatedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        accountID: UUID,
+        expireDate: Date,
+        milesAmount: Double,
+        source: MileageSyncSource = .manual,
+        isResolved: Bool = false,
+        note: String = "",
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.accountID = accountID
+        self.expireDate = CampaignProgressEvent.truncateToWholeSecond(expireDate)
+        self.milesAmount = max(0, milesAmount)
+        self.source = source
+        self.isResolved = isResolved
+        self.note = note
+        self.updatedAt = CampaignProgressEvent.truncateToWholeSecond(updatedAt)
+    }
+
+    public func daysUntilExpiry(now: Date = Date()) -> Int {
+        let cal = CampaignCalendar.isoCalendar()
+        let startNow = cal.startOfDay(for: now)
+        let startExp = cal.startOfDay(for: expireDate)
+        return cal.dateComponents([.day], from: startNow, to: startExp).day ?? 0
+    }
+}
+
+public struct MileageEvent: Identifiable, Codable, Hashable, Sendable {
+    public let id: UUID
+    public let accountID: UUID
+    public let kind: ProgressEventKind
+    public let effectiveAt: Date
+    public let asOf: Date?
+    public let signedDelta: Double?
+    public let authoritativeValue: Double?
+    public let source: MileageSyncSource
+    public let sourceMessageID: String?
+    public let sourceLabel: String
+    public let note: String
+    public var isExcluded: Bool
+    public let createdAt: Date
+    public var hlcTimestamp: String
+
+    public init(
+        id: UUID = UUID(),
+        accountID: UUID,
+        kind: ProgressEventKind,
+        effectiveAt: Date = Date(),
+        asOf: Date? = nil,
+        signedDelta: Double? = nil,
+        authoritativeValue: Double? = nil,
+        source: MileageSyncSource,
+        sourceMessageID: String? = nil,
+        sourceLabel: String = "",
+        note: String = "",
+        isExcluded: Bool = false,
+        createdAt: Date = Date(),
+        hlcTimestamp: String
+    ) {
+        self.id = id
+        self.accountID = accountID
+        self.kind = kind
+        self.effectiveAt = CampaignProgressEvent.truncateToWholeSecond(effectiveAt)
+        self.asOf = asOf.map(CampaignProgressEvent.truncateToWholeSecond)
+        self.signedDelta = signedDelta
+        self.authoritativeValue = authoritativeValue.map { max(0, $0) }
+        self.source = source
+        self.sourceMessageID = sourceMessageID
+        self.sourceLabel = sourceLabel.isEmpty ? source.displayName : sourceLabel
+        self.note = note
+        self.isExcluded = isExcluded
+        self.createdAt = CampaignProgressEvent.truncateToWholeSecond(createdAt)
+        self.hlcTimestamp = hlcTimestamp
+    }
+}
+
+public struct DerivedMileageBalance: Equatable, Hashable, Sendable {
+    public let verifiedBalance: Double
+    public let verifiedAsOf: Date?
+    public let estimatedDelta: Double
+    public let currentBalance: Double
+    public let activeCheckpointID: UUID?
+    public let supersededDeltaIDs: Set<UUID>
+
+    public func formattedBreakdown(unitLabel: String) -> String {
+        let fmt: (Double) -> String = { val in
+            let rounded = val.rounded()
+            return NumberFormatter.localizedString(from: NSNumber(value: rounded), number: .decimal)
+        }
+        guard activeCheckpointID != nil else {
+            return abs(estimatedDelta) < 0.5
+                ? "0 \(unitLabel)"
+                : "短信/手动估算 \(fmt(currentBalance)) \(unitLabel)"
+        }
+        if abs(estimatedDelta) < 0.5 {
+            return "已核对 \(fmt(verifiedBalance)) \(unitLabel)"
+        }
+        let sign = estimatedDelta > 0 ? "+" : "-"
+        return "已核对 \(fmt(verifiedBalance)) \(sign) 估算 \(fmt(abs(estimatedDelta))) \(unitLabel)"
+    }
+}
+
+public struct MileageAccount: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var issuerName: String
+    public var programName: String
+    public var unitLabel: String
+    public var memberNumberMasked: String
+    public var tierName: String
+    public var expiryPolicy: MileageExpiryPolicy
+    public var expiryMonths: Int
+    public var verifiedBalance: Double
+    public var verifiedAsOf: Date?
+    public var estimatedDelta: Double
+    public var currentBalance: Double
+    public var lastActivityAt: Date?
+    public var lastSyncSource: MileageSyncSource
+    public var sessionStatus: MileageSessionStatus
+    public var notes: String
+    public var batches: [MileageExpiryBatch]
+    public var events: [MileageEvent]
+    public var createdAt: Date
+    public var updatedAt: Date
+    public var hlcTimestamp: String?
+    public var isDeleted: Bool
+
+    public init(
+        id: UUID = UUID(),
+        issuerName: String,
+        programName: String? = nil,
+        unitLabel: String? = nil,
+        memberNumberMasked: String = "",
+        tierName: String = "",
+        expiryPolicy: MileageExpiryPolicy? = nil,
+        expiryMonths: Int? = nil,
+        verifiedBalance: Double = 0,
+        verifiedAsOf: Date? = nil,
+        estimatedDelta: Double = 0,
+        currentBalance: Double? = nil,
+        lastActivityAt: Date? = nil,
+        lastSyncSource: MileageSyncSource = .manual,
+        sessionStatus: MileageSessionStatus = .unlinked,
+        notes: String = "",
+        batches: [MileageExpiryBatch] = [],
+        events: [MileageEvent] = [],
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        hlcTimestamp: String? = nil,
+        isDeleted: Bool = false
+    ) {
+        let preset = AirlineMileageCatalog.preset(for: issuerName)
+        let resolvedCanonical = preset?.issuerName
+            ?? IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName
+            ?? issuerName
+        self.id = id
+        self.issuerName = resolvedCanonical
+        self.programName = programName ?? preset?.programName ?? "\(resolvedCanonical)常旅客"
+        self.unitLabel = unitLabel ?? preset?.unitLabel ?? "里程"
+        self.memberNumberMasked = memberNumberMasked
+        self.tierName = tierName
+        self.expiryPolicy = expiryPolicy ?? preset?.expiryPolicy ?? .fixedPerBatch
+        self.expiryMonths = expiryMonths ?? preset?.expiryMonths ?? 36
+        self.verifiedBalance = max(0, verifiedBalance)
+        self.verifiedAsOf = verifiedAsOf
+        self.estimatedDelta = estimatedDelta
+        self.currentBalance = max(0, currentBalance ?? (verifiedBalance + estimatedDelta))
+        self.lastActivityAt = lastActivityAt
+        self.lastSyncSource = lastSyncSource
+        self.sessionStatus = sessionStatus
+        self.notes = notes
+        self.batches = batches
+        self.events = events
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.hlcTimestamp = hlcTimestamp
+        self.isDeleted = isDeleted
+    }
+
+    public var preset: AirlineMileageProgramPreset? {
+        AirlineMileageCatalog.preset(for: issuerName)
+    }
+
+    /// Pure deterministic balance derivation matching `CampaignProgressLedger.derive` semantics.
+    public var derivedBalance: DerivedMileageBalance {
+        let activeEvents = events.filter { !$0.isExcluded }
+        let latestCheckpoint = activeEvents
+            .filter { $0.kind == .checkpoint && $0.asOf != nil && $0.authoritativeValue != nil }
+            .max { lhs, rhs in
+                let la = lhs.asOf ?? .distantPast
+                let ra = rhs.asOf ?? .distantPast
+                if la != ra { return la < ra }
+                if lhs.hlcTimestamp != rhs.hlcTimestamp {
+                    return lhs.hlcTimestamp < rhs.hlcTimestamp
+                }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+
+        let verified = max(0, latestCheckpoint?.authoritativeValue ?? 0)
+        let verifiedAt = latestCheckpoint?.asOf
+        var superseded = Set<UUID>()
+        var deltaSum: Double = 0
+        for ev in activeEvents where ev.kind == .delta {
+            guard let d = ev.signedDelta else { continue }
+            if let cutoff = verifiedAt, ev.effectiveAt <= cutoff {
+                superseded.insert(ev.id)
+            } else {
+                deltaSum += d
+            }
+        }
+        let total = max(0, verified + deltaSum)
+        return DerivedMileageBalance(
+            verifiedBalance: verified,
+            verifiedAsOf: verifiedAt,
+            estimatedDelta: deltaSum,
+            currentBalance: total,
+            activeCheckpointID: latestCheckpoint?.id,
+            supersededDeltaIDs: superseded
+        )
+    }
+
+    @discardableResult
+    public mutating func recomputeDerivedBalance() -> DerivedMileageBalance {
+        let d = derivedBalance
+        verifiedBalance = d.verifiedBalance
+        verifiedAsOf = d.verifiedAsOf
+        estimatedDelta = d.estimatedDelta
+        currentBalance = d.currentBalance
+        return d
+    }
+
+    /// Returns active upcoming expiry batches. For `.rollingActivity` programs (e.g., China Eastern / Hainan / Cathay),
+    /// automatically synthesizes a rolling keep-alive deadline batch from `lastActivityAt + expiryMonths` when no explicit
+    /// batches exist and `currentBalance > 0`.
+    public func effectiveExpiryBatches(now: Date = Date()) -> [MileageExpiryBatch] {
+        let unresolved = batches
+            .filter { !$0.isResolved && $0.milesAmount > 0 }
+            .sorted { $0.expireDate < $1.expireDate }
+        if !unresolved.isEmpty {
+            return unresolved
+        }
+        if expiryPolicy == .rollingActivity,
+           currentBalance > 0,
+           expiryMonths > 0,
+           let anchor = lastActivityAt ?? verifiedAsOf {
+            let cal = CampaignCalendar.isoCalendar()
+            if let targetMonth = cal.date(byAdding: .month, value: expiryMonths, to: anchor),
+               let monthInterval = cal.dateInterval(of: .month, for: targetMonth) {
+                let endOfTargetMonth = monthInterval.end.addingTimeInterval(-1)
+                return [
+                    MileageExpiryBatch(
+                        id: CampaignCalendar.deterministicCycleID(dealID: id, periodKey: "rolling-\(expiryMonths)m"),
+                        accountID: id,
+                        expireDate: endOfTargetMonth,
+                        milesAmount: currentBalance,
+                        source: .derivedRolling,
+                        isResolved: false,
+                        note: "滚动延期保活截止日（任意变动顺延 \(expiryMonths) 个月）",
+                        updatedAt: now
+                    )
+                ]
+            }
+        }
+        return []
+    }
+
+    public func nextExpiryBatch(now: Date = Date()) -> MileageExpiryBatch? {
+        effectiveExpiryBatches(now: now).first
+    }
+
+    public func expiringMiles(withinDays days: Int, now: Date = Date()) -> Double {
+        let cutoff = now.addingTimeInterval(Double(days) * 86_400)
+        return effectiveExpiryBatches(now: now)
+            .filter { $0.expireDate >= now.addingTimeInterval(-86_400) && $0.expireDate <= cutoff }
+            .reduce(0) { $0 + $1.milesAmount }
+    }
+
+    public func formattedBalance(_ value: Double? = nil) -> String {
+        let v = (value ?? currentBalance).rounded()
+        let formatted = NumberFormatter.localizedString(from: NSNumber(value: v), number: .decimal)
+        return "\(formatted) \(unitLabel)"
+    }
+}
+
+// MARK: - Parsed Snapshot (Shared by Deterministic Text/JSON Parser & AI Vision)
+
+public struct ParsedMileageExpiryBatch: Codable, Hashable, Sendable {
+    public var expireDate: Date
+    public var milesAmount: Double
+    public var note: String
+
+    public init(expireDate: Date, milesAmount: Double, note: String = "") {
+        self.expireDate = expireDate
+        self.milesAmount = max(0, milesAmount)
+        self.note = note
+    }
+}
+
+public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
+    public var issuerName: String?
+    public var programName: String?
+    public var tierName: String?
+    public var memberNumberMasked: String?
+    public var availableBalance: Double?
+    public var signedDelta: Double?
+    public var expiringBatches: [ParsedMileageExpiryBatch]
+    public var summaryNote: String
+
+    public init(
+        issuerName: String? = nil,
+        programName: String? = nil,
+        tierName: String? = nil,
+        memberNumberMasked: String? = nil,
+        availableBalance: Double? = nil,
+        signedDelta: Double? = nil,
+        expiringBatches: [ParsedMileageExpiryBatch] = [],
+        summaryNote: String = ""
+    ) {
+        self.issuerName = issuerName
+        self.programName = programName
+        self.tierName = tierName
+        self.memberNumberMasked = memberNumberMasked
+        self.availableBalance = availableBalance
+        self.signedDelta = signedDelta
+        self.expiringBatches = expiringBatches
+        self.summaryNote = summaryNote
+    }
+
+    public var hasUsefulData: Bool {
+        availableBalance != nil || signedDelta != nil || !expiringBatches.isEmpty
+    }
+}

@@ -42,6 +42,11 @@ private struct SidebarListView: View {
                 Label("全部优惠", systemImage: "square.grid.2x2")
                     .lineLimit(1)
                     .tag(SidebarDestination.allDeals)
+
+                Label("航司里程", systemImage: "airplane.circle")
+                    .lineLimit(1)
+                    .badge(store.mileageExpiringSoonAccountCount)
+                    .tag(SidebarDestination.mileage)
             }
 
             if !store.dynamicBankTabs.isEmpty {

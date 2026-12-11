@@ -7,6 +7,7 @@ import UIKit
 enum IOSMainTab: Hashable {
     case rewards
     case campaigns
+    case mileage
     case sync
 }
 
@@ -26,6 +27,11 @@ struct ContentView: View {
                 ActiveCampaignsTab(store: store, selectedDealID: $selectedDealID)
             }
             .badge(store.bucketCounts.activeCampaigns)
+
+            Tab("里程", systemImage: "airplane.circle", value: IOSMainTab.mileage) {
+                IOSMileageTab(store: store)
+            }
+            .badge(store.mileageExpiringSoonAccountCount)
 
             Tab("同步", systemImage: "icloud", value: IOSMainTab.sync) {
                 SyncAndImportTab(store: store, selectedDealID: $selectedDealID)

@@ -104,7 +104,7 @@ public actor DealRepository {
         }
     }
 
-    private static func tickHLC(
+    internal static func tickHLC(
         in db: Database,
         nodeID: String,
         remoteHint: HybridLogicalClock? = nil,

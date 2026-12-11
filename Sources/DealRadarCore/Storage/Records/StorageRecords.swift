@@ -1153,3 +1153,164 @@ public struct ScanLogAttachmentRow: DealRadarGRDBRow {
         self.sortOrder = sortOrder
     }
 }
+
+// MARK: - 18. Airline Mileage Accounts, Expiry Batches & Events
+
+public struct MileageAccountRow: DealRadarGRDBRow {
+    public static let databaseTableName = "mileage_accounts"
+
+    public var id: UUID
+    public var issuerName: String
+    public var programName: String
+    public var unitLabel: String
+    public var memberNumberMasked: String
+    public var tierName: String
+    public var expiryPolicy: String
+    public var expiryMonths: Int
+    public var verifiedBalance: Double
+    public var verifiedAsOf: Date?
+    public var estimatedDelta: Double
+    public var currentBalance: Double
+    public var lastActivityAt: Date?
+    public var lastSyncSource: String
+    public var sessionStatus: String
+    public var notes: String
+    public var createdAt: Date
+    public var updatedAt: Date
+    public var hlcTimestamp: String?
+    public var isDeleted: Bool
+
+    public enum CodingKeys: String, CodingKey, ColumnExpression {
+        case id
+        case issuerName = "issuer_name"
+        case programName = "program_name"
+        case unitLabel = "unit_label"
+        case memberNumberMasked = "member_number_masked"
+        case tierName = "tier_name"
+        case expiryPolicy = "expiry_policy"
+        case expiryMonths = "expiry_months"
+        case verifiedBalance = "verified_balance"
+        case verifiedAsOf = "verified_as_of"
+        case estimatedDelta = "estimated_delta"
+        case currentBalance = "current_balance"
+        case lastActivityAt = "last_activity_at"
+        case lastSyncSource = "last_sync_source"
+        case sessionStatus = "session_status"
+        case notes
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case hlcTimestamp = "hlc_timestamp"
+        case isDeleted = "is_deleted"
+    }
+
+    public init(from account: MileageAccount) {
+        self.id = account.id
+        self.issuerName = account.issuerName
+        self.programName = account.programName
+        self.unitLabel = account.unitLabel
+        self.memberNumberMasked = account.memberNumberMasked
+        self.tierName = account.tierName
+        self.expiryPolicy = account.expiryPolicy.rawValue
+        self.expiryMonths = account.expiryMonths
+        self.verifiedBalance = account.verifiedBalance
+        self.verifiedAsOf = account.verifiedAsOf
+        self.estimatedDelta = account.estimatedDelta
+        self.currentBalance = account.currentBalance
+        self.lastActivityAt = account.lastActivityAt
+        self.lastSyncSource = account.lastSyncSource.rawValue
+        self.sessionStatus = account.sessionStatus.rawValue
+        self.notes = account.notes
+        self.createdAt = account.createdAt
+        self.updatedAt = account.updatedAt
+        self.hlcTimestamp = account.hlcTimestamp
+        self.isDeleted = account.isDeleted
+    }
+}
+
+public struct MileageExpiryBatchRow: DealRadarGRDBRow {
+    public static let databaseTableName = "mileage_expiry_batches"
+
+    public var id: UUID
+    public var accountID: UUID
+    public var expireDate: Date
+    public var milesAmount: Double
+    public var source: String
+    public var isResolved: Bool
+    public var note: String
+    public var updatedAt: Date
+
+    public enum CodingKeys: String, CodingKey, ColumnExpression {
+        case id
+        case accountID = "account_id"
+        case expireDate = "expire_date"
+        case milesAmount = "miles_amount"
+        case source
+        case isResolved = "is_resolved"
+        case note
+        case updatedAt = "updated_at"
+    }
+
+    public init(from batch: MileageExpiryBatch) {
+        self.id = batch.id
+        self.accountID = batch.accountID
+        self.expireDate = batch.expireDate
+        self.milesAmount = batch.milesAmount
+        self.source = batch.source.rawValue
+        self.isResolved = batch.isResolved
+        self.note = batch.note
+        self.updatedAt = batch.updatedAt
+    }
+}
+
+public struct MileageEventRow: DealRadarGRDBRow {
+    public static let databaseTableName = "mileage_events"
+
+    public var id: UUID
+    public var accountID: UUID
+    public var kind: String
+    public var effectiveAt: Date
+    public var asOf: Date?
+    public var signedDelta: Double?
+    public var authoritativeValue: Double?
+    public var source: String
+    public var sourceMessageID: String?
+    public var sourceLabel: String
+    public var note: String
+    public var isExcluded: Bool
+    public var createdAt: Date
+    public var hlcTimestamp: String
+
+    public enum CodingKeys: String, CodingKey, ColumnExpression {
+        case id
+        case accountID = "account_id"
+        case kind
+        case effectiveAt = "effective_at"
+        case asOf = "as_of"
+        case signedDelta = "signed_delta"
+        case authoritativeValue = "authoritative_value"
+        case source
+        case sourceMessageID = "source_message_id"
+        case sourceLabel = "source_label"
+        case note
+        case isExcluded = "is_excluded"
+        case createdAt = "created_at"
+        case hlcTimestamp = "hlc_timestamp"
+    }
+
+    public init(from event: MileageEvent) {
+        self.id = event.id
+        self.accountID = event.accountID
+        self.kind = event.kind.rawValue
+        self.effectiveAt = event.effectiveAt
+        self.asOf = event.asOf
+        self.signedDelta = event.signedDelta
+        self.authoritativeValue = event.authoritativeValue
+        self.source = event.source.rawValue
+        self.sourceMessageID = event.sourceMessageID
+        self.sourceLabel = event.sourceLabel
+        self.note = event.note
+        self.isExcluded = event.isExcluded
+        self.createdAt = event.createdAt
+        self.hlcTimestamp = event.hlcTimestamp
+    }
+}

@@ -37,6 +37,9 @@ public final class DealStore {
     public var pendingTransactionMatchProjections: [PendingTransactionMatchProjection] = []
     public var earningsSummary: CampaignEarningsSummary = .zero
     public var syncHealth: SyncHealthProjection = .empty
+    public var mileageAccounts: [MileageAccount] = []
+    public var selectedMileageAccountID: UUID?
+    public var refreshingMileageAccountID: UUID?
 
     public var scanLogs: [ScanLogEntry] = []
     public var failedScanLogs: [ScanLogEntry] = []
@@ -137,6 +140,7 @@ public final class DealStore {
     private var pendingMatchesObservationTask: Task<Void, Never>?
     private var earningsObservationTask: Task<Void, Never>?
     private var syncHealthObservationTask: Task<Void, Never>?
+    private var mileageObservationTask: Task<Void, Never>?
     private var cloudKitStartTask: Task<Void, Never>?
     private var dayChangedObserver: NSObjectProtocol?
 
@@ -252,6 +256,23 @@ public final class DealStore {
                 for try await health in repository.observeSyncHealth() {
                     if Task.isCancelled { break }
                     self?.syncHealth = health
+                }
+            } catch {}
+        }
+
+        mileageObservationTask?.cancel()
+        mileageObservationTask = Task { [weak self, repository] in
+            do {
+                for try await accounts in repository.observeMileageAccounts() {
+                    if Task.isCancelled { break }
+                    guard let self else { break }
+                    self.mileageAccounts = accounts
+                    if let sel = self.selectedMileageAccountID,
+                       !accounts.contains(where: { $0.id == sel }) {
+                        self.selectedMileageAccountID = accounts.first?.id
+                    } else if self.selectedMileageAccountID == nil {
+                        self.selectedMileageAccountID = accounts.first?.id
+                    }
                 }
             } catch {}
         }
@@ -479,7 +500,7 @@ public final class DealStore {
             selectedLogID = failedScanLogs.first?.id
             return
         }
-        guard selectedDestination != .scanLog else { return }
+        guard selectedDestination != .scanLog && selectedDestination != .mileage else { return }
         if let selectedDealID, dealSummaries.contains(where: { $0.id == selectedDealID }) {
             return
         }
@@ -547,7 +568,7 @@ public final class DealStore {
         switch selectedDestination {
         case .allDeals, .issuer, .expiringSoon, .expired, .completed:
             return true
-        case .pendingRewards, .activeCampaigns, .scanLog, .failedLogs:
+        case .pendingRewards, .activeCampaigns, .scanLog, .failedLogs, .mileage:
             return false
         }
     }

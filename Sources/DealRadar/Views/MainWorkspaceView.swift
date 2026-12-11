@@ -70,7 +70,9 @@ private struct ContentColumnView: View {
 
     var body: some View {
         Group {
-            if store.selectedDestination == .failedLogs {
+            if store.selectedDestination == .mileage {
+                MileageListView(store: store)
+            } else if store.selectedDestination == .failedLogs {
                 ScanLogListView(store: store, failedOnly: true)
             } else if store.selectedDestination == .scanLog {
                 ScanLogListView(store: store, failedOnly: false)
@@ -87,7 +89,23 @@ private struct DetailColumnView: View {
     @Bindable var store: DealStore
 
     var body: some View {
-        if store.selectedDestination == .scanLog || store.selectedDestination == .failedLogs {
+        if store.selectedDestination == .mileage {
+            if let account = store.selectedMileageAccount {
+                MileageAccountDetailView(store: store, account: account)
+                    .id(account.id)
+            } else {
+                ContentUnavailableView {
+                    Label("尚未添加航司里程账户", systemImage: "airplane.circle")
+                } description: {
+                    Text("一键添加国内三大航 + 吉祥航空，即可通过官网会话抓取、官方短信和 App 截图统一追踪余额与过期明细。")
+                } actions: {
+                    Button("一键添加三大航 + 吉祥") {
+                        store.seedDomesticFourAirlines()
+                    }
+                    .buttonStyle(.glassProminent)
+                }
+            }
+        } else if store.selectedDestination == .scanLog || store.selectedDestination == .failedLogs {
             let sourceLogs = store.selectedDestination == .failedLogs ? store.failedScanLogs : store.scanLogs
             if let logID = store.selectedLogID,
                let entry = sourceLogs.first(where: { $0.id == logID }) ?? store.scanLogs.first(where: { $0.id == logID }) {

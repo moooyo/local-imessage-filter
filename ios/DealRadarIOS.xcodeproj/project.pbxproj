@@ -19,6 +19,7 @@
 		C50E73A83C56F88FC7E8B667 /* DealRadarWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2DFFB2A4CDF1E4D0C325A52 /* DealRadarWidgets.swift */; };
 		D173FA06AEA994E3A33E34FA /* DealRadarWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = FD2C4C01D13D842DA59FA564 /* DealRadarWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		D4A8846A0EEFE5F39F6ACCE2 /* DealDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C102B4B2352465D8C4E19A03 /* DealDetailSheet.swift */; };
+		E8BCFE909B329418335B86DA /* MileageDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13610B969C2FE572B710CA1B /* MileageDetailSheet.swift */; };
 		FEC4DFC55CCCCB645327D120 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A66556B8DAFF6BBBF79C3394 /* ShareViewController.swift */; };
 /* End PBXBuildFile section */
 
@@ -57,6 +58,7 @@
 /* Begin PBXFileReference section */
 		020F61022A23A5CA2F871FC8 /* DealRadarWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DealRadarWidgets.entitlements; sourceTree = "<group>"; };
 		0CD5DD2AED58F69A206E5419 /* local-imessage-filter */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "local-imessage-filter"; path = ..; sourceTree = SOURCE_ROOT; };
+		13610B969C2FE572B710CA1B /* MileageDetailSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MileageDetailSheet.swift; sourceTree = "<group>"; };
 		141C2310C2FD8CFF2CF0FD25 /* IOSDealStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSDealStore.swift; sourceTree = "<group>"; };
 		4C14F2B795ECA216DEB34E53 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		5CC3A3744DB2FDD927D105F7 /* DealRadarShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DealRadarShareExtension.entitlements; sourceTree = "<group>"; };
@@ -143,6 +145,7 @@
 				8E20E67BEF48153D2635AFB6 /* DealRadarIOSApp.swift */,
 				DFF91ECE8AFDDBE1F97926CD /* Info.plist */,
 				141C2310C2FD8CFF2CF0FD25 /* IOSDealStore.swift */,
+				13610B969C2FE572B710CA1B /* MileageDetailSheet.swift */,
 			);
 			path = DealRadarIOS;
 			sourceTree = "<group>";
@@ -294,6 +297,7 @@
 				D4A8846A0EEFE5F39F6ACCE2 /* DealDetailSheet.swift in Sources */,
 				26A62937B9BCE72EC53B7159 /* DealRadarIOSApp.swift in Sources */,
 				719DCD4684D8CE1019E536A2 /* IOSDealStore.swift in Sources */,
+				E8BCFE909B329418335B86DA /* MileageDetailSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

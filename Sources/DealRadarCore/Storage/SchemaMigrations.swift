@@ -4,6 +4,7 @@ import GRDB
 /// Normalized relational schema migrations and FTS5 query builders for DealRadar's GRDB storage layer.
 public enum SchemaMigrations {
     public static let v1MigrationID = "v1_normalized_schema"
+    public static let v2MigrationID = "v2_airline_mileage_tracker"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -13,6 +14,9 @@ public enum SchemaMigrations {
 
         migrator.registerMigration(v1MigrationID) { db in
             try db.execute(sql: v1SchemaSQL)
+        }
+        migrator.registerMigration(v2MigrationID) { db in
+            try db.execute(sql: v2MileageSchemaSQL)
         }
         return migrator
     }
@@ -550,5 +554,77 @@ public enum SchemaMigrations {
     CREATE INDEX idx_scan_logs_outcome_ts   ON scan_logs(outcome, timestamp DESC);
     CREATE INDEX idx_scan_logs_source_msg   ON scan_logs(source_message_id) WHERE source_message_id IS NOT NULL;
     CREATE INDEX idx_scan_log_att_sha       ON scan_log_attachments(attachment_sha256);
+    """
+
+    public static let v2MileageSchemaSQL = """
+    -- ========================================================================
+    -- 18. Airline Frequent-Flyer Mileage Accounts, Expiry Batches & Events
+    -- ========================================================================
+    CREATE TABLE mileage_accounts (
+        id                   TEXT PRIMARY KEY,
+        issuer_name          TEXT NOT NULL,
+        program_name         TEXT NOT NULL,
+        unit_label           TEXT NOT NULL DEFAULT '里程',
+        member_number_masked TEXT NOT NULL DEFAULT '',
+        tier_name            TEXT NOT NULL DEFAULT '',
+        expiry_policy        TEXT NOT NULL DEFAULT 'fixed_per_batch'
+                             CHECK (expiry_policy IN ('fixed_per_batch', 'rolling_activity', 'never')),
+        expiry_months        INTEGER NOT NULL DEFAULT 36 CHECK (expiry_months >= 0),
+        verified_balance     REAL NOT NULL DEFAULT 0 CHECK (verified_balance >= 0),
+        verified_as_of       REAL,
+        estimated_delta      REAL NOT NULL DEFAULT 0,
+        current_balance      REAL NOT NULL DEFAULT 0 CHECK (current_balance >= 0),
+        last_activity_at     REAL,
+        last_sync_source     TEXT NOT NULL DEFAULT 'manual'
+                             CHECK (last_sync_source IN ('webview', 'screenshot', 'sms', 'manual', 'derived_rolling')),
+        session_status       TEXT NOT NULL DEFAULT 'unlinked'
+                             CHECK (session_status IN ('unlinked', 'active', 'expired')),
+        notes                TEXT NOT NULL DEFAULT '',
+        created_at           REAL NOT NULL,
+        updated_at           REAL NOT NULL,
+        hlc_timestamp        TEXT,
+        is_deleted           INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1))
+    );
+
+    CREATE TABLE mileage_expiry_batches (
+        id                   TEXT PRIMARY KEY,
+        account_id           TEXT NOT NULL REFERENCES mileage_accounts(id) ON DELETE CASCADE,
+        expire_date          REAL NOT NULL,
+        miles_amount         REAL NOT NULL CHECK (miles_amount >= 0),
+        source               TEXT NOT NULL DEFAULT 'manual'
+                             CHECK (source IN ('webview', 'screenshot', 'sms', 'manual', 'derived_rolling')),
+        is_resolved          INTEGER NOT NULL DEFAULT 0 CHECK (is_resolved IN (0, 1)),
+        note                 TEXT NOT NULL DEFAULT '',
+        updated_at           REAL NOT NULL
+    );
+
+    CREATE TABLE mileage_events (
+        id                   TEXT PRIMARY KEY,
+        account_id           TEXT NOT NULL REFERENCES mileage_accounts(id) ON DELETE CASCADE,
+        kind                 TEXT NOT NULL CHECK (kind IN ('checkpoint', 'delta')),
+        effective_at         REAL NOT NULL,
+        as_of                REAL,
+        signed_delta         REAL,
+        authoritative_value  REAL,
+        source               TEXT NOT NULL DEFAULT 'manual'
+                             CHECK (source IN ('webview', 'screenshot', 'sms', 'manual', 'derived_rolling')),
+        source_message_id    TEXT,
+        source_label         TEXT NOT NULL DEFAULT '',
+        note                 TEXT NOT NULL DEFAULT '',
+        is_excluded          INTEGER NOT NULL DEFAULT 0 CHECK (is_excluded IN (0, 1)),
+        created_at           REAL NOT NULL,
+        hlc_timestamp        TEXT NOT NULL,
+        CHECK (
+            (kind = 'checkpoint' AND as_of IS NOT NULL AND authoritative_value IS NOT NULL AND authoritative_value >= 0 AND signed_delta IS NULL)
+            OR
+            (kind = 'delta' AND signed_delta IS NOT NULL AND as_of IS NULL AND authoritative_value IS NULL)
+        )
+    );
+
+    CREATE INDEX idx_mileage_accounts_active   ON mileage_accounts(is_deleted, issuer_name);
+    CREATE INDEX idx_mileage_batches_account   ON mileage_expiry_batches(account_id, is_resolved, expire_date ASC);
+    CREATE INDEX idx_mileage_events_account    ON mileage_events(account_id, effective_at DESC);
+    CREATE UNIQUE INDEX idx_mileage_events_msg ON mileage_events(account_id, source_message_id)
+        WHERE source_message_id IS NOT NULL;
     """
 }

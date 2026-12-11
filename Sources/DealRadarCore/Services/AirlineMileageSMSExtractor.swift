@@ -1,0 +1,404 @@
+import Foundation
+
+/// Deterministic (<1ms) local extractor for airline frequent-flyer SMS notifications
+/// (flight mileage credits, redemption deductions, balance summaries, and mileage expiry alerts)
+/// AND structured WebView / App screenshot text/JSON mileage snapshots.
+public enum AirlineMileageSMSExtractor {
+
+    /// Parses an incoming official airline SMS into a `ParsedMileageSnapshot` if it reports
+    /// a flight credit, redemption deduction, current balance, or upcoming mileage expiration.
+    /// Returns `nil` for non-airline messages, OTPs, flight-status alerts, or promotional ads without mileage figures.
+    public static func extractFromSMS(
+        sender: String,
+        text: String,
+        receivedAt: Date = Date()
+    ) -> ParsedMileageSnapshot? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Reject OTPs / verification codes immediately.
+        if trimmed.range(of: #"(验证码|动态码|校验码|动态密码|OTP)"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return nil
+        }
+
+        // Must be grounded to a known airline via official SMS shortcode OR explicit airline/program mention.
+        let hints = IssuerRegistry.extractGroundingHints(sender: sender, text: trimmed, ocrText: "")
+        guard let airlineIssuer = resolveAirlineIssuer(hints: hints, text: trimmed) else {
+            return nil
+        }
+
+        // Must mention mileage / frequent flyer points cues.
+        let hasMileageCue = trimmed.range(
+            of: #"(里程|公里|积分|里数|凤凰知音|东方万里行|明珠|金鹏|白鹭|亚洲万里通)"#,
+            options: .regularExpression
+        ) != nil
+        guard hasMileageCue else { return nil }
+
+        // Reject pure promotional campaigns ("报名并乘坐满3次额外赠送3000积分" -> belongs to Deal campaigns, NOT already-posted balance).
+        let isFutureCampaignAd = trimmed.range(
+            of: #"(报名|挑战赛|即日起至|活动期间|累计[^\n]{0,10}满\s*\d|飞满\s*\d|满\s*\d+\s*次[^\n]{0,10}(赠|送))"#,
+            options: .regularExpression
+        ) != nil
+        let isAlreadyPostedOrExpiry = trimmed.range(
+            of: #"(已入账|已到账|已累积|已为您累积|已扣减|已扣除|当前可用|可用里程|可用积分|账户余额|里程余额|积分余额|即将到期|将于[^\n]{0,20}(到期|过期|失效|清零))"#,
+            options: .regularExpression
+        ) != nil
+        if isFutureCampaignAd && !isAlreadyPostedOrExpiry {
+            return nil
+        }
+        guard isAlreadyPostedOrExpiry else { return nil }
+
+        var snapshot = parseTextSnapshot(trimmed, defaultIssuer: airlineIssuer, referenceDate: receivedAt)
+        snapshot.issuerName = airlineIssuer
+        if snapshot.programName == nil {
+            snapshot.programName = AirlineMileageCatalog.preset(for: airlineIssuer)?.programName
+        }
+        return snapshot.hasUsefulData ? snapshot : nil
+    }
+
+    /// Parses arbitrary mileage page text (from macOS WebView `document.body.innerText`, Vision OCR,
+    /// or SMS) and optional intercepted JSON blobs into a unified `ParsedMileageSnapshot`.
+    public static func parseTextSnapshot(
+        _ rawText: String,
+        interceptedJSONBlobs: [String] = [],
+        defaultIssuer: String? = nil,
+        referenceDate: Date = Date()
+    ) -> ParsedMileageSnapshot {
+        var balance: Double?
+        var delta: Double?
+        var batches: [ParsedMileageExpiryBatch] = []
+        var tierName: String?
+        var memberMasked: String?
+
+        // 1. Try structured JSON payloads captured from WebView XHR/Fetch first (highest accuracy).
+        for blob in interceptedJSONBlobs {
+            if let jsonData = blob.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: jsonData) {
+                extractFromJSONObject(
+                    obj,
+                    balance: &balance,
+                    batches: &batches,
+                    tierName: &tierName,
+                    memberMasked: &memberMasked,
+                    referenceDate: referenceDate
+                )
+            }
+        }
+
+        // 2. Parse visible text deterministically (fills missing fields or parses SMS/OCR directly).
+        let text = rawText.replacingOccurrences(of: "\r\n", with: "\n")
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+
+        if balance == nil {
+            balance = extractBalance(from: text, nsRange: nsRange)
+        }
+        if delta == nil {
+            delta = extractDelta(from: text, nsRange: nsRange)
+        }
+        let textBatches = extractExpiryBatches(from: text, nsRange: nsRange, referenceDate: referenceDate)
+        if !textBatches.isEmpty {
+            batches = mergeBatches(batches, textBatches)
+        }
+        if tierName == nil {
+            tierName = extractTierName(from: text, nsRange: nsRange)
+        }
+        if memberMasked == nil {
+            memberMasked = extractMaskedMemberNumber(from: text, nsRange: nsRange)
+        }
+
+        let resolvedIssuer = defaultIssuer ?? resolveAirlineIssuer(
+            hints: IssuerRegistry.extractGroundingHints(sender: "", text: text, ocrText: ""),
+            text: text
+        )
+
+        var summaryParts: [String] = []
+        if let balance {
+            summaryParts.append("余额 \(Int(balance.rounded()))")
+        }
+        if let delta {
+            let sign = delta >= 0 ? "+" : "-"
+            summaryParts.append("\(sign)\(Int(abs(delta).rounded()))")
+        }
+        if !batches.isEmpty {
+            summaryParts.append("\(batches.count) 批到期明细")
+        }
+
+        return ParsedMileageSnapshot(
+            issuerName: resolvedIssuer,
+            programName: resolvedIssuer.flatMap { AirlineMileageCatalog.preset(for: $0)?.programName },
+            tierName: tierName,
+            memberNumberMasked: memberMasked,
+            availableBalance: balance,
+            signedDelta: delta,
+            expiringBatches: batches,
+            summaryNote: summaryParts.joined(separator: " · ")
+        )
+    }
+
+    // MARK: - Private Deterministic Parsers
+
+    private static func resolveAirlineIssuer(hints: MessageGroundingHints, text: String) -> String? {
+        if let senderIssuer = hints.senderIssuer, senderIssuer.domain == .airline {
+            return senderIssuer.canonicalName
+        }
+        for sig in hints.bracketSignatures {
+            if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: sig), known.domain == .airline {
+                return known.canonicalName
+            }
+        }
+        let programMap: [(cue: String, issuer: String)] = [
+            ("凤凰知音", "中国国航"),
+            ("国航", "中国国航"),
+            ("东方万里行", "中国东方航空"),
+            ("东航", "中国东方航空"),
+            ("明珠俱乐部", "中国南方航空"),
+            ("明珠会员", "中国南方航空"),
+            ("南航", "中国南方航空"),
+            ("吉祥航空", "吉祥航空"),
+            ("如意俱乐部", "吉祥航空"),
+            ("金鹏俱乐部", "海南航空"),
+            ("金鹏会员", "海南航空"),
+            ("海航", "海南航空"),
+            ("白鹭俱乐部", "厦门航空"),
+            ("白鹭会员", "厦门航空"),
+            ("厦航", "厦门航空"),
+            ("亚洲万里通", "国泰航空"),
+            ("国泰", "国泰航空"),
+            ("全日空", "全日空")
+        ]
+        for pair in programMap where text.contains(pair.cue) {
+            return pair.issuer
+        }
+        return nil
+    }
+
+    private static func extractBalance(from text: String, nsRange: NSRange) -> Double? {
+        let patterns = [
+            #"(?:当前可用|可用里程|可用积分|可用里数|有效里程|有效积分|当前里程|当前积分|里程余额|积分余额|账户里程|账户积分|可用消费积分|消费积分余额|总里程|总积分)[：:\s]*(?:为)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数|点|分)?"#,
+            #"(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数)\s*(?:可用|有效)"#
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+            if let match = regex.firstMatch(in: text, range: nsRange),
+               let r = Range(match.range(at: 1), in: text) {
+                let raw = String(text[r]).replacingOccurrences(of: ",", with: "")
+                if let val = Double(raw), val.isFinite, val >= 0, val <= 100_000_000 {
+                    return val
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractDelta(from text: String, nsRange: NSRange) -> Double? {
+        // Deductions (redemptions / expirations)
+        let debitPattern = #"(?:已扣减|已扣除|兑换消耗|消耗|扣减|扣除|使用)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数)"#
+        if let regex = try? NSRegularExpression(pattern: debitPattern),
+           let match = regex.firstMatch(in: text, range: nsRange),
+           let r = Range(match.range(at: 1), in: text),
+           let val = Double(String(text[r]).replacingOccurrences(of: ",", with: "")),
+           val > 0, val <= 10_000_000 {
+            return -val
+        }
+
+        // Credits (flight / partner / credit card transfers)
+        let creditPattern = #"(?:累积|累计入账|入账|到账|新增|获赠|奖励|发放)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数)(?:[^\n]{0,12}(?:已入账|已到账|里程|积分))?"#
+        if let regex = try? NSRegularExpression(pattern: creditPattern),
+           let match = regex.firstMatch(in: text, range: nsRange),
+           let r = Range(match.range(at: 1), in: text),
+           let val = Double(String(text[r]).replacingOccurrences(of: ",", with: "")),
+           val > 0, val <= 10_000_000 {
+            return val
+        }
+        return nil
+    }
+
+    private static func extractExpiryBatches(
+        from text: String,
+        nsRange: NSRange,
+        referenceDate: Date
+    ) -> [ParsedMileageExpiryBatch] {
+        var found: [ParsedMileageExpiryBatch] = []
+
+        // Pattern A: "<miles> [公里/里程/积分] 将于/将在 <YYYY-MM-DD / YYYY年M月D日 / YYYY年M月> 到期/过期/失效/清零"
+        let patternA = #"(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数|点)?[^\n，,。；;]{0,14}(?:将于|将在|于)\s*(\d{4}[-/\.]\d{1,2}(?:[-/\.]\d{1,2})?|\d{4}年\d{1,2}月(?:\d{1,2}[日号])?)\s*(?:前|底)?\s*(?:到期|过期|失效|清零)"#
+        if let regexA = try? NSRegularExpression(pattern: patternA) {
+            for match in regexA.matches(in: text, range: nsRange) {
+                guard let milesR = Range(match.range(at: 1), in: text),
+                      let dateR = Range(match.range(at: 2), in: text),
+                      let miles = Double(String(text[milesR]).replacingOccurrences(of: ",", with: "")),
+                      miles > 0, miles <= 100_000_000,
+                      let date = parseExpiryDate(String(text[dateR]), referenceDate: referenceDate) else {
+                    continue
+                }
+                found.append(ParsedMileageExpiryBatch(expireDate: date, milesAmount: miles, note: "自动提取到期批次"))
+            }
+        }
+
+        // Pattern B (table / WebView rows): "<YYYY-MM-DD / YYYY-MM / YYYY年M月D日> ... <miles> [公里/里程/积分]"
+        let patternB = #"(\d{4}[-/\.]\d{1,2}(?:[-/\.]\d{1,2})?|\d{4}年\d{1,2}月(?:\d{1,2}[日号])?)\s*(?:到期|过期|失效|清零)?[：:\s\t|]{1,8}(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|里数)"#
+        if let regexB = try? NSRegularExpression(pattern: patternB) {
+            for match in regexB.matches(in: text, range: nsRange) {
+                guard let dateR = Range(match.range(at: 1), in: text),
+                      let milesR = Range(match.range(at: 2), in: text),
+                      let miles = Double(String(text[milesR]).replacingOccurrences(of: ",", with: "")),
+                      miles > 0, miles <= 100_000_000,
+                      let date = parseExpiryDate(String(text[dateR]), referenceDate: referenceDate) else {
+                    continue
+                }
+                found.append(ParsedMileageExpiryBatch(expireDate: date, milesAmount: miles, note: "自动提取到期批次"))
+            }
+        }
+
+        return mergeBatches([], found)
+    }
+
+    private static func extractTierName(from text: String, nsRange: NSRange) -> String? {
+        let pattern = #"(终身白金卡|白金卡|黑金卡|金卡|银卡|普卡|翡翠卡|贵宾会员|尊享会员)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: nsRange),
+              let r = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[r])
+    }
+
+    private static func extractMaskedMemberNumber(from text: String, nsRange: NSRange) -> String? {
+        let pattern = #"(?:卡号|会员号|知音卡号|万里行卡号|明珠卡号)[：:\s]*(?:[A-Z]{0,2}[\d\*]{4,14}(\d{4}))"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: text, range: nsRange),
+              let r = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return "****\(text[r])"
+    }
+
+    private static func extractFromJSONObject(
+        _ obj: Any,
+        balance: inout Double?,
+        batches: inout [ParsedMileageExpiryBatch],
+        tierName: inout String?,
+        memberMasked: inout String?,
+        referenceDate: Date
+    ) {
+        if let dict = obj as? [String: Any] {
+            // Check if this dictionary itself looks like an expiry batch row (`expireDate` + `miles`/`amount`/`point`).
+            var rowDate: Date?
+            var rowMiles: Double?
+            for (k, v) in dict {
+                let lk = k.lowercased()
+                if lk.contains("expire") || lk.contains("invalid") || lk.contains("overdue") || lk.contains("validdate") || lk.contains("enddate") {
+                    if let s = v as? String {
+                        rowDate = rowDate ?? parseExpiryDate(s, referenceDate: referenceDate)
+                    }
+                } else if lk.contains("mile") || lk.contains("point") || lk.contains("score") || lk.contains("integral") || lk.contains("amount") || lk.contains("balance") {
+                    if let n = numberValue(from: v), n >= 0, n <= 100_000_000 {
+                        if lk.contains("avail") || lk.contains("usable") || lk.contains("valid") || lk.contains("total") || lk.contains("balance") || lk == "mileage" || lk == "points" {
+                            if balance == nil || n > (balance ?? 0) {
+                                balance = n
+                            }
+                        }
+                        if rowMiles == nil && n > 0 {
+                            rowMiles = n
+                        }
+                    }
+                } else if (lk.contains("tier") || lk.contains("level") || lk.contains("grade") || lk.contains("cardtype")) && tierName == nil {
+                    if let s = v as? String, !s.isEmpty, s.count <= 16,
+                       s.range(of: #"(卡|金|银|白金|普|vip|gold|silver|platinum)"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                        tierName = s
+                    }
+                } else if (lk.contains("cardno") || lk.contains("memberno") || lk.contains("ffpno")) && memberMasked == nil {
+                    if let s = v as? String {
+                        let digits = s.filter(\.isNumber)
+                        if digits.count >= 4 {
+                            memberMasked = "****\(digits.suffix(4))"
+                        }
+                    }
+                }
+            }
+            if let d = rowDate, let m = rowMiles, m > 0 {
+                batches = mergeBatches(batches, [ParsedMileageExpiryBatch(expireDate: d, milesAmount: m, note: "官网接口抓取")])
+            }
+            for (_, v) in dict {
+                extractFromJSONObject(v, balance: &balance, batches: &batches, tierName: &tierName, memberMasked: &memberMasked, referenceDate: referenceDate)
+            }
+        } else if let arr = obj as? [Any] {
+            for item in arr {
+                extractFromJSONObject(item, balance: &balance, batches: &batches, tierName: &tierName, memberMasked: &memberMasked, referenceDate: referenceDate)
+            }
+        }
+    }
+
+    private static func numberValue(from value: Any) -> Double? {
+        if let d = value as? Double { return d }
+        if let i = value as? Int { return Double(i) }
+        if let n = value as? NSNumber { return n.doubleValue }
+        if let s = value as? String {
+            let cleaned = s.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return Double(cleaned)
+        }
+        return nil
+    }
+
+    public static func parseExpiryDate(_ raw: String, referenceDate: Date = Date()) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let cal = CampaignCalendar.isoCalendar()
+
+        // Full date: YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD / YYYY年M月D日
+        let fullPatterns = [
+            #"^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})$"#,
+            #"^(\d{4})年(\d{1,2})月(\d{1,2})[日号]?$"#
+        ]
+        for p in fullPatterns {
+            if let regex = try? NSRegularExpression(pattern: p),
+               let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+               let yR = Range(m.range(at: 1), in: trimmed),
+               let mR = Range(m.range(at: 2), in: trimmed),
+               let dR = Range(m.range(at: 3), in: trimmed),
+               let y = Int(trimmed[yR]), let mo = Int(trimmed[mR]), let d = Int(trimmed[dR]),
+               (2020...2045).contains(y), (1...12).contains(mo), (1...31).contains(d) {
+                return cal.date(from: DateComponents(year: y, month: mo, day: d, hour: 23, minute: 59, second: 59))
+            }
+        }
+
+        // Year-month only: YYYY-MM / YYYY年M月 -> end of that month
+        let ymPatterns = [
+            #"^(\d{4})[-/\.](\d{1,2})$"#,
+            #"^(\d{4})年(\d{1,2})月$"#
+        ]
+        for p in ymPatterns {
+            if let regex = try? NSRegularExpression(pattern: p),
+               let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+               let yR = Range(m.range(at: 1), in: trimmed),
+               let mR = Range(m.range(at: 2), in: trimmed),
+               let y = Int(trimmed[yR]), let mo = Int(trimmed[mR]),
+               (2020...2045).contains(y), (1...12).contains(mo),
+               let firstDay = cal.date(from: DateComponents(year: y, month: mo, day: 1)),
+               let interval = cal.dateInterval(of: .month, for: firstDay) {
+                return interval.end.addingTimeInterval(-1)
+            }
+        }
+        return nil
+    }
+
+    private static func mergeBatches(
+        _ lhs: [ParsedMileageExpiryBatch],
+        _ rhs: [ParsedMileageExpiryBatch]
+    ) -> [ParsedMileageExpiryBatch] {
+        let cal = CampaignCalendar.isoCalendar()
+        var byDayKey: [String: ParsedMileageExpiryBatch] = [:]
+        for batch in lhs + rhs {
+            let comps = cal.dateComponents([.year, .month, .day], from: batch.expireDate)
+            let key = String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+            if let existing = byDayKey[key] {
+                if batch.milesAmount > existing.milesAmount {
+                    byDayKey[key] = batch
+                }
+            } else {
+                byDayKey[key] = batch
+            }
+        }
+        return byDayKey.values.sorted { $0.expireDate < $1.expireDate }
+    }
+}

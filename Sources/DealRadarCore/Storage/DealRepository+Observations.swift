@@ -131,7 +131,7 @@ extension DealRepository {
         return makeStream(from: observation)
     }
 
-    private nonisolated func makeStream<T: Sendable>(
+    internal nonisolated func makeStream<T: Sendable>(
         from observation: ValueObservation<ValueReducers.Fetch<T>>
     ) -> AsyncThrowingStream<T, Error> {
         let pool = self.dbPool
@@ -210,7 +210,7 @@ extension DealRepository {
         query: DealListQuery,
         now: Date
     ) throws -> [DealSummaryRow] {
-        if query.destination == .scanLog || query.destination == .failedLogs {
+        if query.destination == .scanLog || query.destination == .failedLogs || query.destination == .mileage {
             return []
         }
 
@@ -249,7 +249,7 @@ extension DealRepository {
             params["issuerName"] = name
         case .expired:
             whereClauses.append(expiredExpr)
-        case .scanLog, .failedLogs:
+        case .scanLog, .failedLogs, .mileage:
             return []
         }
 

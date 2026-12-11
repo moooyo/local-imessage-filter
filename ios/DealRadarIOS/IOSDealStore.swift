@@ -19,6 +19,7 @@ public final class IOSDealStore {
     public var bucketCounts: SidebarBucketCounts = .zero
     public var earningsSummary: CampaignEarningsSummary = .zero
     public var syncHealth: SyncHealthProjection = .empty
+    public var mileageAccounts: [MileageAccount] = []
     public var inspectedDealID: UUID?
     public var inspectedDealDetail: DealDetailProjection?
     public var isLoadingInspectedDeal: Bool = false
@@ -64,6 +65,7 @@ public final class IOSDealStore {
     private var bucketObservationTask: Task<Void, Never>?
     private var earningsObservationTask: Task<Void, Never>?
     private var syncHealthObservationTask: Task<Void, Never>?
+    private var mileageObservationTask: Task<Void, Never>?
     private var inspectedDetailTask: Task<Void, Never>?
     private var startupTask: Task<Void, Never>?
     private var dayChangedObserver: NSObjectProtocol?
@@ -158,6 +160,16 @@ public final class IOSDealStore {
                 for try await health in repository.observeSyncHealth() {
                     if Task.isCancelled { break }
                     self?.syncHealth = health
+                }
+            } catch {}
+        }
+
+        mileageObservationTask?.cancel()
+        mileageObservationTask = Task { [weak self, repository] in
+            do {
+                for try await accounts in repository.observeMileageAccounts() {
+                    if Task.isCancelled { break }
+                    self?.mileageAccounts = accounts
                 }
             } catch {}
         }
@@ -267,6 +279,141 @@ public final class IOSDealStore {
 
     public var totalDealsCount: Int {
         bucketCounts.allDeals + bucketCounts.expired
+    }
+
+    public var totalTrackedMiles: Double {
+        mileageAccounts.reduce(0) { $0 + $1.currentBalance }
+    }
+
+    public var totalMilesExpiringWithin90Days: Double {
+        let now = Date()
+        return mileageAccounts.reduce(0) { $0 + $1.expiringMiles(withinDays: 90, now: now) }
+    }
+
+    public var mileageExpiringSoonAccountCount: Int {
+        let now = Date()
+        return mileageAccounts.filter { $0.expiringMiles(withinDays: 60, now: now) > 0 }.count
+    }
+
+    public func seedDomesticFourAirlines() {
+        Task { [weak self, repository] in
+            let created = (try? await repository.seedPresetMileageAccounts(AirlineMileageCatalog.featuredDomesticFour)) ?? []
+            self?.showToast(created.isEmpty ? "三大航 + 吉祥航空已在列表中" : "已添加 \(created.count) 家航司里程账户")
+        }
+    }
+
+    public func addMileageAccount(from preset: AirlineMileageProgramPreset) {
+        Task { [weak self, repository] in
+            _ = try? await repository.seedPresetMileageAccounts([preset])
+            self?.showToast("已添加「\(preset.issuerName)」")
+        }
+    }
+
+    public func deleteMileageAccount(_ accountID: UUID) {
+        Task { [weak self, repository] in
+            try? await repository.softDeleteMileageAccount(id: accountID)
+            self?.showToast("已移除航司账户")
+        }
+    }
+
+    public func recordMileageCheckpoint(accountID: UUID, balance: Double, note: String = "") {
+        Task { [weak self, repository, notifications] in
+            if let updated = try? await repository.appendMileageCheckpoint(
+                accountID: accountID,
+                balance: balance,
+                source: .manual,
+                note: note,
+                sourceLabel: "iPhone 校准"
+            ) {
+                notifications.reconcileMileageExpiryReminders(for: updated)
+                self?.showToast("余额已更新：\(updated.formattedBalance())")
+            }
+        }
+    }
+
+    public func addMileageDelta(accountID: UUID, signedDelta: Double, note: String = "") {
+        Task { [weak self, repository, notifications] in
+            if let (updated, _) = try? await repository.appendMileageDelta(
+                accountID: accountID,
+                signedDelta: signedDelta,
+                source: .manual,
+                note: note,
+                sourceLabel: "iPhone 记账"
+            ) {
+                notifications.reconcileMileageExpiryReminders(for: updated)
+                self?.showToast("当前余额：\(updated.formattedBalance())")
+            }
+        }
+    }
+
+    public func saveMileageExpiryBatch(accountID: UUID, expireDate: Date, milesAmount: Double) {
+        Task { [weak self, repository, notifications] in
+            let batch = MileageExpiryBatch(accountID: accountID, expireDate: expireDate, milesAmount: milesAmount, source: .manual)
+            try? await repository.upsertMileageExpiryBatch(batch)
+            if let updated = await repository.loadMileageAccount(id: accountID) {
+                notifications.reconcileMileageExpiryReminders(for: updated)
+            }
+            self?.showToast("已添加过期批次")
+        }
+    }
+
+    public func setMileageBatchResolved(accountID: UUID, batchID: UUID, isResolved: Bool) {
+        Task { [weak self, repository, notifications] in
+            try? await repository.setMileageExpiryBatchResolved(batchID: batchID, accountID: accountID, isResolved: isResolved)
+            if let updated = await repository.loadMileageAccount(id: accountID) {
+                notifications.reconcileMileageExpiryReminders(for: updated)
+            }
+            self?.showToast(isResolved ? "已标为已处理" : "已恢复")
+        }
+    }
+
+    public func deleteMileageBatch(accountID: UUID, batchID: UUID) {
+        Task { [weak self, repository, notifications] in
+            try? await repository.deleteMileageExpiryBatch(batchID: batchID, accountID: accountID)
+            if let updated = await repository.loadMileageAccount(id: accountID) {
+                notifications.reconcileMileageExpiryReminders(for: updated)
+            }
+            self?.showToast("已删除该批次")
+        }
+    }
+
+    public func updateMileageFromPhotoData(accountID: UUID, imageData: Data) async {
+        guard let account = await repository.loadMileageAccount(id: accountID),
+              let stored = try? await repository.attachments.ingestImageData(imageData) else {
+            showToast("读取截图失败")
+            return
+        }
+        let settings = await repository.loadSettings()
+        let snapshot = await aiAnalyzer.analyzeMileageSnapshot(
+            account: account,
+            text: "",
+            imageURLs: [stored.fileURL],
+            settings: settings
+        )
+        guard snapshot.hasUsefulData else {
+            showToast("未能从截图中识别里程余额或到期批次")
+            return
+        }
+        if let balance = snapshot.availableBalance {
+            if let updated = try? await repository.appendMileageCheckpoint(
+                accountID: accountID,
+                balance: balance,
+                source: .screenshot,
+                tierName: snapshot.tierName,
+                memberNumberMasked: snapshot.memberNumberMasked,
+                expiringBatches: snapshot.expiringBatches,
+                replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
+                note: snapshot.summaryNote,
+                sourceLabel: "iPhone 截图识别"
+            ) {
+                notifications.reconcileMileageExpiryReminders(for: updated)
+                showToast("已识别更新：\(updated.formattedBalance())")
+            }
+        } else if !snapshot.expiringBatches.isEmpty {
+            for b in snapshot.expiringBatches {
+                saveMileageExpiryBatch(accountID: accountID, expireDate: b.expireDate, milesAmount: b.milesAmount)
+            }
+        }
     }
 
     public func retryFailedOutboxTasks() async {
