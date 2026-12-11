@@ -305,6 +305,7 @@ struct DealRadarWidgetView: View {
 struct DealRadarWidgetBundle: WidgetBundle {
     var body: some Widget {
         DealRadarSummaryWidget()
+        DealRadarMileageWidget()
     }
 }
 
@@ -318,5 +319,274 @@ struct DealRadarSummaryWidget: Widget {
         .configurationDisplayName("DealRadar 优惠雷达")
         .description("随时查看待领奖励、临期提醒与进行中活动进度。")
         .supportedFamilies([.systemSmall, .systemMedium, .accessoryCircular, .accessoryRectangular])
+    }
+}
+
+// MARK: - Airline Mileage Widget
+
+struct DealRadarMileageEntry: TimelineEntry {
+    let date: Date
+    let totalTrackedMiles: Double
+    let expiringWithin90Days: Double
+    let accounts: [WidgetSnapshot.MileageAccountSummary]
+
+    var mileageURL: URL {
+        URL(string: "dealradar://mileage")!
+    }
+
+    static let placeholder = DealRadarMileageEntry(
+        date: Date(),
+        totalTrackedMiles: 86_500,
+        expiringWithin90Days: 3_200,
+        accounts: [
+            WidgetSnapshot.MileageAccountSummary(
+                id: UUID(),
+                issuerName: "中国国航",
+                programName: "凤凰知音",
+                unitLabel: "公里",
+                balance: 38_200,
+                nextExpiryDays: 45,
+                nextExpiryMiles: 3_200
+            ),
+            WidgetSnapshot.MileageAccountSummary(
+                id: UUID(),
+                issuerName: "中国东方航空",
+                programName: "东方万里行",
+                unitLabel: "积分",
+                balance: 24_800,
+                nextExpiryDays: 260,
+                nextExpiryMiles: 24_800
+            ),
+            WidgetSnapshot.MileageAccountSummary(
+                id: UUID(),
+                issuerName: "中国南方航空",
+                programName: "明珠俱乐部",
+                unitLabel: "公里",
+                balance: 18_500,
+                nextExpiryDays: nil,
+                nextExpiryMiles: nil
+            ),
+            WidgetSnapshot.MileageAccountSummary(
+                id: UUID(),
+                issuerName: "吉祥航空",
+                programName: "吉祥航空会员",
+                unitLabel: "积分",
+                balance: 5_000,
+                nextExpiryDays: nil,
+                nextExpiryMiles: nil
+            )
+        ]
+    )
+}
+
+struct DealRadarMileageProvider: TimelineProvider {
+    private static let appGroupIdentifier = "group.com.dealradar.shared"
+
+    func placeholder(in context: Context) -> DealRadarMileageEntry {
+        .placeholder
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (DealRadarMileageEntry) -> Void) {
+        completion(loadLiveEntry() ?? .placeholder)
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<DealRadarMileageEntry>) -> Void) {
+        let entry = loadLiveEntry() ?? DealRadarMileageEntry(
+            date: Date(),
+            totalTrackedMiles: 0,
+            expiringWithin90Days: 0,
+            accounts: []
+        )
+        let nextRefresh = Calendar.current.date(byAdding: .hour, value: 1, to: Date()) ?? Date().addingTimeInterval(3600)
+        completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
+    }
+
+    private func loadLiveEntry() -> DealRadarMileageEntry? {
+        guard let snapshotURL = WidgetSnapshotStore.snapshotURL(appGroupIdentifier: Self.appGroupIdentifier),
+              let snapshot = WidgetSnapshotStore.read(from: snapshotURL) else {
+            return nil
+        }
+        return DealRadarMileageEntry(
+            date: snapshot.generatedAt,
+            totalTrackedMiles: snapshot.totalTrackedMiles,
+            expiringWithin90Days: snapshot.mileageExpiringWithin90Days,
+            accounts: snapshot.topMileageAccounts
+        )
+    }
+}
+
+struct DealRadarMileageWidgetView: View {
+    @Environment(\.widgetFamily) private var family
+    let entry: DealRadarMileageEntry
+
+    private func formatNumber(_ val: Double) -> String {
+        NumberFormatter.localizedString(from: NSNumber(value: val.rounded()), number: .decimal)
+    }
+
+    var body: some View {
+        switch family {
+        case .accessoryRectangular:
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Image(systemName: "airplane.circle.fill")
+                    Text("航司里程")
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Text(formatNumber(entry.totalTrackedMiles))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+                .font(.caption2.weight(.semibold))
+
+                if let urgent = entry.accounts.first(where: { ($0.nextExpiryDays ?? Int.max) <= 90 }),
+                   let days = urgent.nextExpiryDays,
+                   let miles = urgent.nextExpiryMiles {
+                    Text("\(urgent.issuerName) \(days <= 0 ? "已到期" : "\(days)天后过期")")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    Text("\(formatNumber(miles)) \(urgent.unitLabel)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                } else if let top = entry.accounts.first {
+                    Text(top.issuerName)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    Text("\(formatNumber(top.balance)) \(top.unitLabel)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                } else {
+                    Text("点击添加常旅客账户")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .containerBackground(.clear, for: .widget)
+            .widgetURL(entry.mileageURL)
+
+        case .systemSmall:
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 4) {
+                    Label("航司里程", systemImage: "airplane.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 2)
+                    if entry.expiringWithin90Days > 0 {
+                        Text("临期")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
+                }
+                Text(formatNumber(entry.totalTrackedMiles))
+                    .font(.title2.bold())
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+
+                Spacer(minLength: 2)
+
+                if entry.accounts.isEmpty {
+                    Text("添加三大航 + 吉祥追踪余额与过期")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                } else {
+                    ForEach(entry.accounts.prefix(2)) { acc in
+                        HStack(spacing: 4) {
+                            IssuerBrandBadge(issuerName: acc.issuerName, domain: .airline, size: 14)
+                            Text(acc.issuerName)
+                                .font(.caption2)
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Text(formatNumber(acc.balance))
+                                .font(.caption2.weight(.semibold))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .containerBackground(.fill.tertiary, for: .widget)
+            .widgetURL(entry.mileageURL)
+
+        default:
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Label("航司里程账本", systemImage: "airplane.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    if entry.expiringWithin90Days > 0 {
+                        Text("90天内到期 \(formatNumber(entry.expiringWithin90Days))")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    } else {
+                        Text("总计 \(formatNumber(entry.totalTrackedMiles))")
+                            .font(.caption.weight(.bold))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                }
+
+                if entry.accounts.isEmpty {
+                    Spacer()
+                    Text("尚未追踪航司里程，点击添加国航 / 东航 / 南航 / 吉祥")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                } else {
+                    let cols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+                    LazyVGrid(columns: cols, alignment: .leading, spacing: 8) {
+                        ForEach(entry.accounts.prefix(4)) { acc in
+                            HStack(spacing: 6) {
+                                IssuerBrandBadge(issuerName: acc.issuerName, domain: .airline, size: 20)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(acc.issuerName)
+                                        .font(.caption2.weight(.semibold))
+                                        .lineLimit(1)
+                                    HStack(spacing: 3) {
+                                        Text(formatNumber(acc.balance))
+                                            .font(.caption.weight(.bold))
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                        if let days = acc.nextExpiryDays, days <= 90 {
+                                            Text(days <= 0 ? "到期" : "\(days)天")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(days <= 30 ? .red : .orange)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .containerBackground(.fill.tertiary, for: .widget)
+            .widgetURL(entry.mileageURL)
+        }
+    }
+}
+
+struct DealRadarMileageWidget: Widget {
+    let kind = "DealRadarMileageWidget"
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind, provider: DealRadarMileageProvider()) { entry in
+            DealRadarMileageWidgetView(entry: entry)
+        }
+        .configurationDisplayName("航司里程追踪")
+        .description("展示国航、东航、南航、吉祥等航司可用里程与临期倒计时。")
+        .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular])
     }
 }

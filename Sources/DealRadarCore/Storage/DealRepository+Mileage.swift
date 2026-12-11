@@ -12,9 +12,9 @@ extension DealRepository {
         return makeStream(from: observation)
     }
 
-    public func loadMileageAccounts() async throws -> [MileageAccount] {
+    public func loadMileageAccounts(includeDeleted: Bool = false) async throws -> [MileageAccount] {
         try await dbPool.read { db in
-            try Self.fetchMileageAccounts(in: db)
+            try Self.fetchMileageAccounts(in: db, includeDeleted: includeDeleted)
         }
     }
 
@@ -36,22 +36,25 @@ extension DealRepository {
         }
     }
 
-    // MARK: - Writes & Seeding
+    // MARK: - Writes & Seeding (Mark Sync Dirty & Broadcast Post-Commit)
 
-    /// Idempotently creates accounts for any preset airlines not yet tracked by the user.
+    /// Idempotently creates accounts for any preset airlines not yet tracked by the user,
+    /// using deterministic UUIDs so independent Mac + iPhone seeding converges to identical CloudKit records.
     @discardableResult
     public func seedPresetMileageAccounts(_ presets: [AirlineMileageProgramPreset]) async throws -> [MileageAccount] {
         let nodeID = self.nodeID
-        return try await dbPool.write { db in
+        let created: [MileageAccount] = try await dbPool.write { db in
             let now = Date()
-            var created: [MileageAccount] = []
+            var out: [MileageAccount] = []
             for preset in presets {
-                let exists = try MileageAccountRow
+                let existsActive = try MileageAccountRow
                     .filter(MileageAccountRow.CodingKeys.isDeleted == false && MileageAccountRow.CodingKeys.issuerName == preset.issuerName)
                     .fetchCount(db) > 0
-                if exists { continue }
+                if existsActive { continue }
                 let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+                let deterministicID = AirlineMileageCatalog.deterministicAccountID(for: preset.issuerName)
                 let account = MileageAccount(
+                    id: deterministicID,
                     issuerName: preset.issuerName,
                     programName: preset.programName,
                     unitLabel: preset.unitLabel,
@@ -59,30 +62,43 @@ extension DealRepository {
                     expiryMonths: preset.expiryMonths,
                     createdAt: now,
                     updatedAt: now,
-                    hlcTimestamp: hlc.encodedString
+                    hlcTimestamp: hlc.encodedString,
+                    isDeleted: false
                 )
                 try MileageAccountRow(from: account).save(db)
-                created.append(account)
+                try Self.markMileageDirty(accountID: account.id, dirty: true, in: db)
+                out.append(account)
             }
-            return created
+            return out
         }
+        if !created.isEmpty {
+            broadcast(.mileageAccountsChanged(ids: created.map(\.id), origin: .localUser))
+        }
+        return created
     }
 
     @discardableResult
     public func upsertMileageAccount(_ account: MileageAccount) async throws -> MileageAccount {
         let nodeID = self.nodeID
-        return try await dbPool.write { db in
+        let saved: MileageAccount = try await dbPool.write { db in
             let now = Date()
             let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
             var copy = account
             copy.updatedAt = now
             copy.hlcTimestamp = hlc.encodedString
             try MileageAccountRow(from: copy).save(db)
+            try Self.markMileageDirty(accountID: copy.id, dirty: true, in: db)
             return try Self.hydrateMileageAccount(id: copy.id, in: db) ?? copy
         }
+        broadcast(.mileageAccountsChanged(ids: [saved.id], origin: .localUser))
+        return saved
     }
 
-    public func softDeleteMileageAccount(id: UUID) async throws {
+    public func softDeleteMileageAccount(
+        id: UUID,
+        markSyncDirty: Bool = true,
+        origin: ChangeOrigin = .localUser
+    ) async throws {
         let nodeID = self.nodeID
         try await dbPool.write { db in
             let now = Date()
@@ -91,9 +107,12 @@ extension DealRepository {
                 sql: "UPDATE mileage_accounts SET is_deleted = 1, updated_at = ?, hlc_timestamp = ? WHERE id = ?",
                 arguments: [now.timeIntervalSince1970, hlc.encodedString, id.uuidString]
             )
+            try Self.markMileageDirty(accountID: id, dirty: markSyncDirty, in: db)
         }
+        broadcast(.mileageAccountsChanged(ids: [id], origin: origin))
     }
 
+    /// Strictly machine-local WebKit session status update (never marks CloudKit dirty).
     public func updateMileageSessionStatus(accountID: UUID, status: MileageSessionStatus) async throws {
         try await dbPool.write { db in
             try db.execute(
@@ -119,7 +138,7 @@ extension DealRepository {
         sourceLabel: String = ""
     ) async throws -> MileageAccount {
         let nodeID = self.nodeID
-        return try await dbPool.write { db in
+        let updated: MileageAccount = try await dbPool.write { db in
             guard var account = try Self.hydrateMileageAccount(id: accountID, in: db) else {
                 throw DealRepositoryError.dealNotFound(accountID)
             }
@@ -138,6 +157,7 @@ extension DealRepository {
                 hlcTimestamp: hlc.encodedString
             )
             try MileageEventRow(from: event).insert(db)
+            let previousVerified = account.verifiedBalance
             account.events.insert(event, at: 0)
             account.recomputeDerivedBalance()
             account.lastSyncSource = source
@@ -150,10 +170,8 @@ extension DealRepository {
             if let memberNumberMasked, !memberNumberMasked.isEmpty {
                 account.memberNumberMasked = memberNumberMasked
             }
-            if account.lastActivityAt == nil || asOf > (account.lastActivityAt ?? .distantPast) {
-                if balance != account.verifiedBalance || account.lastActivityAt == nil {
-                    account.lastActivityAt = asOf
-                }
+            if account.lastActivityAt == nil || (asOf > (account.lastActivityAt ?? .distantPast) && abs(balance - previousVerified) > 0.5) {
+                account.lastActivityAt = asOf
             }
             account.updatedAt = now
             account.hlcTimestamp = hlc.encodedString
@@ -177,8 +195,11 @@ extension DealRepository {
                 }
             }
 
+            try Self.markMileageDirty(accountID: accountID, dirty: true, in: db)
             return try Self.hydrateMileageAccount(id: accountID, in: db) ?? account
         }
+        broadcast(.mileageAccountsChanged(ids: [accountID], origin: .localUser))
+        return updated
     }
 
     /// Appends a signed mileage delta (e.g., flight credit SMS, redemption deduction, manual earn/burn).
@@ -194,7 +215,7 @@ extension DealRepository {
         sourceLabel: String = ""
     ) async throws -> (account: MileageAccount, inserted: Bool) {
         let nodeID = self.nodeID
-        return try await dbPool.write { db in
+        let outcome: (account: MileageAccount, inserted: Bool) = try await dbPool.write { db in
             guard var account = try Self.hydrateMileageAccount(id: accountID, in: db) else {
                 throw DealRepositoryError.dealNotFound(accountID)
             }
@@ -232,13 +253,18 @@ extension DealRepository {
             account.updatedAt = now
             account.hlcTimestamp = hlc.encodedString
             try MileageAccountRow(from: account).save(db)
+            try Self.markMileageDirty(accountID: accountID, dirty: true, in: db)
             let hydrated = try Self.hydrateMileageAccount(id: accountID, in: db) ?? account
             return (hydrated, true)
         }
+        if outcome.inserted {
+            broadcast(.mileageAccountsChanged(ids: [accountID], origin: source == .sms ? .localIngestion : .localUser))
+        }
+        return outcome
     }
 
     /// Ingests a parsed airline SMS snapshot into the matching account (creating the preset account automatically
-    /// if it's a recognized airline), idempotently by `sourceMessageID`.
+    /// with a deterministic UUID if it's a recognized airline), idempotently by `sourceMessageID`.
     @discardableResult
     public func ingestAirlineMileageSMS(
         snapshot: ParsedMileageSnapshot,
@@ -248,9 +274,8 @@ extension DealRepository {
     ) async throws -> (account: MileageAccount, didMutate: Bool)? {
         guard let issuerName = snapshot.issuerName, snapshot.hasUsefulData else { return nil }
         let nodeID = self.nodeID
-        return try await dbPool.write { db in
+        let outcome: (account: MileageAccount, didMutate: Bool) = try await dbPool.write { db in
             let now = Date()
-            // Ensure account exists.
             var account: MileageAccount
             if let existingRow = try MileageAccountRow
                 .filter(MileageAccountRow.CodingKeys.isDeleted == false && MileageAccountRow.CodingKeys.issuerName == issuerName)
@@ -259,6 +284,7 @@ extension DealRepository {
             } else {
                 let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
                 account = MileageAccount(
+                    id: AirlineMileageCatalog.deterministicAccountID(for: issuerName),
                     issuerName: issuerName,
                     programName: snapshot.programName,
                     memberNumberMasked: snapshot.memberNumberMasked ?? "",
@@ -271,7 +297,6 @@ extension DealRepository {
                 try MileageAccountRow(from: account).save(db)
             }
 
-            // Idempotency check by source_message_id.
             let alreadyExists = try Int.fetchOne(
                 db,
                 sql: "SELECT COUNT(*) FROM mileage_events WHERE account_id = ? AND source_message_id = ?",
@@ -346,17 +371,22 @@ extension DealRepository {
                 account.updatedAt = now
                 account.hlcTimestamp = hlc.encodedString
                 try MileageAccountRow(from: account).save(db)
+                try Self.markMileageDirty(accountID: account.id, dirty: true, in: db)
             }
 
             let finalAccount = try Self.hydrateMileageAccount(id: account.id, in: db) ?? account
             return (finalAccount, mutated)
         }
+        if outcome.didMutate {
+            broadcast(.mileageAccountsChanged(ids: [outcome.account.id], origin: .localIngestion))
+        }
+        return outcome
     }
 
     @discardableResult
     public func setMileageEventExcluded(accountID: UUID, eventID: UUID, isExcluded: Bool) async throws -> MileageAccount {
         let nodeID = self.nodeID
-        return try await dbPool.write { db in
+        let updated: MileageAccount = try await dbPool.write { db in
             let now = Date()
             let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
             try db.execute(
@@ -370,48 +400,177 @@ extension DealRepository {
             account.updatedAt = now
             account.hlcTimestamp = hlc.encodedString
             try MileageAccountRow(from: account).save(db)
+            try Self.markMileageDirty(accountID: accountID, dirty: true, in: db)
             return account
         }
+        broadcast(.mileageAccountsChanged(ids: [accountID], origin: .localUser))
+        return updated
     }
 
     public func upsertMileageExpiryBatch(_ batch: MileageExpiryBatch) async throws {
+        let nodeID = self.nodeID
         try await dbPool.write { db in
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
             try MileageExpiryBatchRow(from: batch).save(db)
             try db.execute(
-                sql: "UPDATE mileage_accounts SET updated_at = ? WHERE id = ?",
-                arguments: [Date().timeIntervalSince1970, batch.accountID.uuidString]
+                sql: "UPDATE mileage_accounts SET updated_at = ?, hlc_timestamp = ? WHERE id = ?",
+                arguments: [now.timeIntervalSince1970, hlc.encodedString, batch.accountID.uuidString]
             )
+            try Self.markMileageDirty(accountID: batch.accountID, dirty: true, in: db)
         }
+        broadcast(.mileageAccountsChanged(ids: [batch.accountID], origin: .localUser))
     }
 
     public func setMileageExpiryBatchResolved(batchID: UUID, accountID: UUID, isResolved: Bool) async throws {
+        let nodeID = self.nodeID
         try await dbPool.write { db in
-            let now = Date().timeIntervalSince1970
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
             try db.execute(
                 sql: "UPDATE mileage_expiry_batches SET is_resolved = ?, updated_at = ? WHERE id = ? AND account_id = ?",
-                arguments: [isResolved ? 1 : 0, now, batchID.uuidString, accountID.uuidString]
+                arguments: [isResolved ? 1 : 0, now.timeIntervalSince1970, batchID.uuidString, accountID.uuidString]
             )
             try db.execute(
-                sql: "UPDATE mileage_accounts SET updated_at = ? WHERE id = ?",
-                arguments: [now, accountID.uuidString]
+                sql: "UPDATE mileage_accounts SET updated_at = ?, hlc_timestamp = ? WHERE id = ?",
+                arguments: [now.timeIntervalSince1970, hlc.encodedString, accountID.uuidString]
             )
+            try Self.markMileageDirty(accountID: accountID, dirty: true, in: db)
         }
+        broadcast(.mileageAccountsChanged(ids: [accountID], origin: .localUser))
     }
 
     public func deleteMileageExpiryBatch(batchID: UUID, accountID: UUID) async throws {
+        let nodeID = self.nodeID
         try await dbPool.write { db in
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
             try db.execute(
                 sql: "DELETE FROM mileage_expiry_batches WHERE id = ? AND account_id = ?",
                 arguments: [batchID.uuidString, accountID.uuidString]
             )
             try db.execute(
-                sql: "UPDATE mileage_accounts SET updated_at = ? WHERE id = ?",
-                arguments: [Date().timeIntervalSince1970, accountID.uuidString]
+                sql: "UPDATE mileage_accounts SET updated_at = ?, hlc_timestamp = ? WHERE id = ?",
+                arguments: [now.timeIntervalSince1970, hlc.encodedString, accountID.uuidString]
+            )
+            try Self.markMileageDirty(accountID: accountID, dirty: true, in: db)
+        }
+        broadcast(.mileageAccountsChanged(ids: [accountID], origin: .localUser))
+    }
+
+    // MARK: - CloudKit Sync Integration
+
+    public func loadDirtyMileageAccountIDs() async throws -> [UUID] {
+        try await dbPool.read { db in
+            try String.fetchAll(db, sql: "SELECT account_id FROM mileage_sync_state WHERE sync_dirty = 1")
+                .compactMap(UUID.init(uuidString:))
+        }
+    }
+
+    public func markMileageAccountsSynced(ids: [UUID]) async throws {
+        guard !ids.isEmpty else { return }
+        try await dbPool.write { db in
+            for id in ids {
+                try db.execute(
+                    sql: "UPDATE mileage_sync_state SET sync_dirty = 0 WHERE account_id = ?",
+                    arguments: [id.uuidString]
+                )
+            }
+        }
+    }
+
+    public func saveMileageCloudKitSystemFields(_ data: Data, for accountID: UUID) async throws {
+        try await dbPool.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO mileage_sync_state (account_id, sync_dirty, ck_system_fields)
+                VALUES (?, 0, ?)
+                ON CONFLICT(account_id) DO UPDATE SET ck_system_fields = excluded.ck_system_fields
+                """,
+                arguments: [accountID.uuidString, data]
             )
         }
     }
 
+    public func loadMileageCloudKitSystemFields(for accountID: UUID) async -> Data? {
+        try? await dbPool.read { db in
+            try Data.fetchOne(
+                db,
+                sql: "SELECT ck_system_fields FROM mileage_sync_state WHERE account_id = ?",
+                arguments: [accountID.uuidString]
+            )
+        }
+    }
+
+    /// Applies a remote CloudKit `MileageAccount` via CRDT merge without triggering a push-back loop
+    /// unless the merged state differs from the remote record. Preserves strictly local `sessionStatus`.
+    @discardableResult
+    public func applyRemoteMileageAccount(
+        _ remote: MileageAccount,
+        systemFields: Data? = nil
+    ) async throws -> (merged: MileageAccount, needsPushBack: Bool) {
+        let nodeID = self.nodeID
+        let outcome: (merged: MileageAccount, needsPushBack: Bool) = try await dbPool.write { db in
+            let now = Date()
+            if let remoteHLC = remote.hlcTimestamp.flatMap(HybridLogicalClock.parse) {
+                _ = try Self.tickHLC(in: db, nodeID: nodeID, remoteHint: remoteHLC, now: now)
+            }
+
+            let local = try Self.hydrateMileageAccount(id: remote.id, in: db)
+            var merged: MileageAccount
+            let needsPushBack: Bool
+            if let local {
+                merged = MileageSyncMergeService.merge(local: local, remote: remote)
+                var comparableMerged = merged
+                var comparableRemote = remote
+                comparableMerged.sessionStatus = .unlinked
+                comparableRemote.sessionStatus = .unlinked
+                comparableMerged.createdAt = CampaignProgressEvent.truncateToWholeSecond(comparableMerged.createdAt)
+                comparableRemote.createdAt = CampaignProgressEvent.truncateToWholeSecond(comparableRemote.createdAt)
+                comparableMerged.updatedAt = CampaignProgressEvent.truncateToWholeSecond(comparableMerged.updatedAt)
+                comparableRemote.updatedAt = CampaignProgressEvent.truncateToWholeSecond(comparableRemote.updatedAt)
+                needsPushBack = (comparableMerged != comparableRemote)
+            } else {
+                merged = remote
+                merged.sessionStatus = .unlinked
+                if !merged.events.isEmpty {
+                    merged.recomputeDerivedBalance()
+                }
+                needsPushBack = false
+            }
+
+            try MileageAccountRow(from: merged).save(db)
+            for ev in merged.events {
+                try MileageEventRow(from: ev).save(db)
+            }
+            for batch in merged.batches {
+                try MileageExpiryBatchRow(from: batch).save(db)
+            }
+            try Self.markMileageDirty(accountID: merged.id, dirty: needsPushBack, in: db)
+            if let systemFields {
+                try db.execute(
+                    sql: "UPDATE mileage_sync_state SET ck_system_fields = ? WHERE account_id = ?",
+                    arguments: [systemFields, merged.id.uuidString]
+                )
+            }
+            let hydrated = try Self.hydrateMileageAccount(id: merged.id, in: db) ?? merged
+            return (hydrated, needsPushBack)
+        }
+        broadcast(.mileageAccountsChanged(ids: [outcome.merged.id], origin: .remoteSync))
+        return outcome
+    }
+
     // MARK: - Internal Hydration Helpers
+
+    private static func markMileageDirty(accountID: UUID, dirty: Bool, in db: Database) throws {
+        try db.execute(
+            sql: """
+            INSERT INTO mileage_sync_state (account_id, sync_dirty) VALUES (?, ?)
+            ON CONFLICT(account_id) DO UPDATE SET sync_dirty = excluded.sync_dirty
+            """,
+            arguments: [accountID.uuidString, dirty ? 1 : 0]
+        )
+    }
 
     private static func upsertParsedExpiryBatch(
         _ parsed: ParsedMileageExpiryBatch,
@@ -423,7 +582,6 @@ extension DealRepository {
         let cal = CampaignCalendar.isoCalendar()
         let comps = cal.dateComponents([.year, .month, .day], from: parsed.expireDate)
         let dayKey = String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
-        // Deterministic UUID per (accountID, expireDay) so repeated WebView/SMS refreshes update in place without duplicates!
         let batchID = CampaignCalendar.deterministicCycleID(dealID: accountID, periodKey: "mileage-exp-\(dayKey)")
         let batch = MileageExpiryBatch(
             id: batchID,
@@ -438,11 +596,16 @@ extension DealRepository {
         try MileageExpiryBatchRow(from: batch).save(db)
     }
 
-    internal static func fetchMileageAccounts(in db: Database) throws -> [MileageAccount] {
-        let rows = try MileageAccountRow
-            .filter(MileageAccountRow.CodingKeys.isDeleted == false)
-            .order(MileageAccountRow.CodingKeys.createdAt.asc)
-            .fetchAll(db)
+    internal static func fetchMileageAccounts(in db: Database, includeDeleted: Bool = false) throws -> [MileageAccount] {
+        let rows: [MileageAccountRow]
+        if includeDeleted {
+            rows = try MileageAccountRow.order(MileageAccountRow.CodingKeys.createdAt.asc).fetchAll(db)
+        } else {
+            rows = try MileageAccountRow
+                .filter(MileageAccountRow.CodingKeys.isDeleted == false)
+                .order(MileageAccountRow.CodingKeys.createdAt.asc)
+                .fetchAll(db)
+        }
         return try rows.map { try hydrateMileageAccount(row: $0, in: db) }
     }
 

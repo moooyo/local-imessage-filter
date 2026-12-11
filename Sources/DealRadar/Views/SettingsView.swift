@@ -480,10 +480,10 @@ private struct NotificationsAndDataSettingsTab: View {
                 }
 
                 LabeledContent("待同步本地变更") {
-                    Text(store.syncHealth.dirtyDealsCount == 0 ? "全部已同步" : "\(store.syncHealth.dirtyDealsCount) 条待上传")
+                    Text(store.syncHealth.totalDirtyCount == 0 ? "全部已同步" : "\(store.syncHealth.totalDirtyCount) 条待上传")
                         .font(.caption)
                         .monospacedDigit()
-                        .foregroundStyle(store.syncHealth.dirtyDealsCount == 0 ? .secondary : Color.accentColor)
+                        .foregroundStyle(store.syncHealth.totalDirtyCount == 0 ? .secondary : Color.accentColor)
                 }
 
                 if store.syncHealth.activeOutboxCount > 0 {

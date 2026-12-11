@@ -18,6 +18,34 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         }
     }
 
+    public struct MileageAccountSummary: Identifiable, Codable, Equatable, Sendable {
+        public var id: UUID
+        public var issuerName: String
+        public var programName: String
+        public var unitLabel: String
+        public var balance: Double
+        public var nextExpiryDays: Int?
+        public var nextExpiryMiles: Double?
+
+        public init(
+            id: UUID,
+            issuerName: String,
+            programName: String,
+            unitLabel: String,
+            balance: Double,
+            nextExpiryDays: Int? = nil,
+            nextExpiryMiles: Double? = nil
+        ) {
+            self.id = id
+            self.issuerName = issuerName
+            self.programName = programName
+            self.unitLabel = unitLabel
+            self.balance = balance
+            self.nextExpiryDays = nextExpiryDays
+            self.nextExpiryMiles = nextExpiryMiles
+        }
+    }
+
     public var generatedAt: Date
     public var pendingRewardsCount: Int
     public var expiringSoonCount: Int
@@ -28,6 +56,9 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
     public var topCampaignFraction: Double
     public var topCampaignProgressText: String?
     public var activeCampaignSummaries: [ActiveCampaignSummary]
+    public var totalTrackedMiles: Double
+    public var mileageExpiringWithin90Days: Double
+    public var topMileageAccounts: [MileageAccountSummary]
 
     public init(
         generatedAt: Date = Date(),
@@ -39,7 +70,10 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         topCampaignTitle: String? = nil,
         topCampaignFraction: Double = 0,
         topCampaignProgressText: String? = nil,
-        activeCampaignSummaries: [ActiveCampaignSummary] = []
+        activeCampaignSummaries: [ActiveCampaignSummary] = [],
+        totalTrackedMiles: Double = 0,
+        mileageExpiringWithin90Days: Double = 0,
+        topMileageAccounts: [MileageAccountSummary] = []
     ) {
         self.generatedAt = generatedAt
         self.pendingRewardsCount = pendingRewardsCount
@@ -51,6 +85,9 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         self.topCampaignFraction = topCampaignFraction
         self.topCampaignProgressText = topCampaignProgressText
         self.activeCampaignSummaries = activeCampaignSummaries
+        self.totalTrackedMiles = totalTrackedMiles
+        self.mileageExpiringWithin90Days = mileageExpiringWithin90Days
+        self.topMileageAccounts = topMileageAccounts
     }
 
     public init(from decoder: Decoder) throws {
@@ -65,6 +102,9 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         topCampaignFraction = try c.decodeIfPresent(Double.self, forKey: .topCampaignFraction) ?? 0
         topCampaignProgressText = try c.decodeIfPresent(String.self, forKey: .topCampaignProgressText)
         activeCampaignSummaries = try c.decodeIfPresent([ActiveCampaignSummary].self, forKey: .activeCampaignSummaries) ?? []
+        totalTrackedMiles = try c.decodeIfPresent(Double.self, forKey: .totalTrackedMiles) ?? 0
+        mileageExpiringWithin90Days = try c.decodeIfPresent(Double.self, forKey: .mileageExpiringWithin90Days) ?? 0
+        topMileageAccounts = try c.decodeIfPresent([MileageAccountSummary].self, forKey: .topMileageAccounts) ?? []
     }
 
     public static let empty = WidgetSnapshot(
@@ -74,8 +114,12 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
 }
 
 public enum WidgetSnapshotStore {
-    /// Builds a compact `WidgetSnapshot` from the current active deals array.
-    public static func buildSnapshot(from deals: [DealItem], now: Date = Date()) -> WidgetSnapshot {
+    /// Builds a compact `WidgetSnapshot` from the current active deals and airline mileage accounts.
+    public static func buildSnapshot(
+        from deals: [DealItem],
+        mileageAccounts: [MileageAccount] = [],
+        now: Date = Date()
+    ) -> WidgetSnapshot {
         let pendingRewards = deals
             .filter(\.isPendingReward)
             .sorted { lhs, rhs in
@@ -98,6 +142,28 @@ public enum WidgetSnapshotStore {
             WidgetSnapshot.ActiveCampaignSummary(id: $0.id, issuerName: $0.issuerName, title: $0.title)
         }
 
+        let activeMileage = mileageAccounts.filter { !$0.isDeleted }
+        let totalMiles = activeMileage.reduce(0) { $0 + $1.currentBalance }
+        let expiring90 = activeMileage.reduce(0) { $0 + $1.expiringMiles(withinDays: 90, now: now) }
+        let sortedMileage = activeMileage.sorted { lhs, rhs in
+            let lDays = lhs.nextExpiryBatch(now: now)?.daysUntilExpiry(now: now) ?? Int.max
+            let rDays = rhs.nextExpiryBatch(now: now)?.daysUntilExpiry(now: now) ?? Int.max
+            if lDays != rDays { return lDays < rDays }
+            return lhs.currentBalance > rhs.currentBalance
+        }
+        let mileageSummaries = sortedMileage.prefix(4).map { acc in
+            let next = acc.nextExpiryBatch(now: now)
+            return WidgetSnapshot.MileageAccountSummary(
+                id: acc.id,
+                issuerName: acc.issuerName,
+                programName: acc.programName,
+                unitLabel: acc.unitLabel,
+                balance: acc.currentBalance,
+                nextExpiryDays: next?.daysUntilExpiry(now: now),
+                nextExpiryMiles: next?.milesAmount
+            )
+        }
+
         return WidgetSnapshot(
             generatedAt: now,
             pendingRewardsCount: pendingRewards.count,
@@ -108,7 +174,10 @@ public enum WidgetSnapshotStore {
             topCampaignTitle: topCampaign?.title,
             topCampaignFraction: topCampaign?.campaignProgressFraction ?? 0,
             topCampaignProgressText: topCampaign?.campaignProgressSummaryText,
-            activeCampaignSummaries: Array(summaries)
+            activeCampaignSummaries: Array(summaries),
+            totalTrackedMiles: totalMiles,
+            mileageExpiringWithin90Days: expiring90,
+            topMileageAccounts: Array(mileageSummaries)
         )
     }
 

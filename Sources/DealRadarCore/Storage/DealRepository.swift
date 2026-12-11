@@ -82,7 +82,7 @@ public actor DealRepository {
         }
     }
 
-    private nonisolated func broadcast(_ change: RepositoryChange) {
+    internal nonisolated func broadcast(_ change: RepositoryChange) {
         let active = continuationsLock.withLock { Array(changeContinuations.values) }
         for continuation in active {
             continuation.yield(change)

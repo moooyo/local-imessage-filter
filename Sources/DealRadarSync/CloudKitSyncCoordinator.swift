@@ -114,6 +114,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
 
         attachRepositorySubscriber()
         await enqueueLocalDirtyDeals()
+        await enqueueLocalDirtyMileageAccounts()
         await enqueuePendingOutboundInboxTasks()
     }
 
@@ -147,6 +148,10 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                         if origin != .remoteSync {
                             await self.enqueueLocalDirtyDeals()
                         }
+                    case .mileageAccountsChanged(_, let origin):
+                        if origin != .remoteSync {
+                            await self.enqueueLocalDirtyMileageAccounts()
+                        }
                     case .outboxEnqueued:
                         await self.enqueuePendingOutboundInboxTasks()
                     default:
@@ -163,6 +168,16 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         guard let dirtyIDs = try? await repository.loadDirtyDealIDs(), !dirtyIDs.isEmpty else { return }
         let changes: [CKSyncEngine.PendingRecordZoneChange] = dirtyIDs.map {
             .saveRecord(DealRecordCodec.recordID(for: $0))
+        }
+        engine.state.add(pendingRecordZoneChanges: changes)
+    }
+
+    /// Registers all locally dirty airline mileage accounts with `CKSyncEngine`.
+    public func enqueueLocalDirtyMileageAccounts() async {
+        guard let engine = stateLock.withLock({ _syncEngine }) else { return }
+        guard let dirtyIDs = try? await repository.loadDirtyMileageAccountIDs(), !dirtyIDs.isEmpty else { return }
+        let changes: [CKSyncEngine.PendingRecordZoneChange] = dirtyIDs.map {
+            .saveRecord(MileageRecordCodec.recordID(for: $0))
         }
         engine.state.add(pendingRecordZoneChanges: changes)
     }
@@ -258,6 +273,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         }
         updateStatus(.syncing)
         await enqueueLocalDirtyDeals()
+        await enqueueLocalDirtyMileageAccounts()
         await enqueuePendingOutboundInboxTasks()
         do {
             try await engine.fetchChanges()
@@ -291,6 +307,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
             switch accountChange.changeType {
             case .signIn:
                 await enqueueLocalDirtyDeals()
+                await enqueueLocalDirtyMileageAccounts()
                 await enqueuePendingOutboundInboxTasks()
             case .signOut, .switchAccounts:
                 updateStatus(.unavailable("iCloud 账号已切换或退出登录"))
@@ -301,6 +318,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         case .fetchedRecordZoneChanges(let fetched):
             var appliedDeals: [DealItem] = []
             var pushBackDealIDs: [UUID] = []
+            var pushBackMileageIDs: [UUID] = []
             var fetchedInboxTasks: [RemoteInboxTask] = []
             for modification in fetched.modifications {
                 let record = modification.record
@@ -322,6 +340,15 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                     } catch {
                         continue
                     }
+                } else if record.recordType == MileageRecordCodec.recordType {
+                    if let remoteAccount = try? MileageRecordCodec.decode(record: record),
+                       let (merged, needsPushBack) = try? await repository.applyRemoteMileageAccount(
+                           remoteAccount,
+                           systemFields: MileageRecordCodec.encodeSystemFields(of: record)
+                       ),
+                       needsPushBack {
+                        pushBackMileageIDs.append(merged.id)
+                    }
                 } else if record.recordType == RemoteInboxCodec.recordType {
                     if let task = try? await RemoteInboxCodec.decode(
                         record: record,
@@ -338,13 +365,22 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                         markSyncDirty: false,
                         origin: .remoteSync
                     )
+                } else if let accountID = MileageRecordCodec.accountID(from: deletion.recordID) {
+                    try? await repository.softDeleteMileageAccount(
+                        id: accountID,
+                        markSyncDirty: false,
+                        origin: .remoteSync
+                    )
                 }
             }
-            if !pushBackDealIDs.isEmpty {
-                let changes: [CKSyncEngine.PendingRecordZoneChange] = pushBackDealIDs.map {
-                    .saveRecord(DealRecordCodec.recordID(for: $0))
-                }
-                syncEngine.state.add(pendingRecordZoneChanges: changes)
+            var pushBackChanges: [CKSyncEngine.PendingRecordZoneChange] = pushBackDealIDs.map {
+                .saveRecord(DealRecordCodec.recordID(for: $0))
+            }
+            pushBackChanges.append(contentsOf: pushBackMileageIDs.map {
+                .saveRecord(MileageRecordCodec.recordID(for: $0))
+            })
+            if !pushBackChanges.isEmpty {
+                syncEngine.state.add(pendingRecordZoneChanges: pushBackChanges)
             }
             if !appliedDeals.isEmpty {
                 if let mergeDirectives = try? await repository.applyCrossDeviceDedup(), !mergeDirectives.isEmpty {
@@ -360,6 +396,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
 
         case .sentRecordZoneChanges(let sent):
             var syncedIDs: [UUID] = []
+            var syncedMileageIDs: [UUID] = []
             for savedRecord in sent.savedRecords {
                 if let dealID = DealRecordCodec.dealID(from: savedRecord.recordID) {
                     try? await repository.saveCloudKitSystemFields(
@@ -370,6 +407,12 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                         try? await repository.saveSyncedImageManifest(manifest, for: dealID)
                     }
                     syncedIDs.append(dealID)
+                } else if let accountID = MileageRecordCodec.accountID(from: savedRecord.recordID) {
+                    try? await repository.saveMileageCloudKitSystemFields(
+                        MileageRecordCodec.encodeSystemFields(of: savedRecord),
+                        for: accountID
+                    )
+                    syncedMileageIDs.append(accountID)
                 } else if let inboxTaskID = RemoteInboxCodec.taskID(from: savedRecord.recordID) {
                     try? await repository.deleteOutboxTask(id: inboxTaskID)
                 }
@@ -377,8 +420,11 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
             if !syncedIDs.isEmpty {
                 try? await repository.markDealsSynced(ids: syncedIDs)
             }
+            if !syncedMileageIDs.isEmpty {
+                try? await repository.markMileageAccountsSynced(ids: syncedMileageIDs)
+            }
 
-            // Resolve concurrent `serverRecordChanged` conflicts deterministically via `SyncMergeService`,
+            // Resolve concurrent `serverRecordChanged` conflicts deterministically via CRDT merge,
             // and persist failure details on durable `outbox_tasks` so iPhone offload errors are visible & retryable.
             var retryChanges: [CKSyncEngine.PendingRecordZoneChange] = []
             var resolvedDeals: [DealItem] = []
@@ -390,6 +436,17 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                         incrementRetry: true,
                         lastError: failed.error.localizedDescription
                     )
+                    continue
+                }
+                if failed.error.code == .serverRecordChanged,
+                   let serverRecord = failed.error.serverRecord,
+                   MileageRecordCodec.accountID(from: serverRecord.recordID) != nil,
+                   let remoteAccount = try? MileageRecordCodec.decode(record: serverRecord) {
+                    _ = try? await repository.applyRemoteMileageAccount(
+                        remoteAccount,
+                        systemFields: MileageRecordCodec.encodeSystemFields(of: serverRecord)
+                    )
+                    retryChanges.append(.saveRecord(serverRecord.recordID))
                     continue
                 }
                 guard failed.error.code == .serverRecordChanged,
@@ -466,6 +523,14 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                     syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
                     return nil
                 }
+            }
+            if let accountID = MileageRecordCodec.accountID(from: recordID) {
+                guard let account = await self.repository.loadMileageAccount(id: accountID) else {
+                    syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+                    return nil
+                }
+                let sysFields = await self.repository.loadMileageCloudKitSystemFields(for: accountID)
+                return try? MileageRecordCodec.encode(account: account, existingSystemFields: sysFields)
             }
             guard let dealID = DealRecordCodec.dealID(from: recordID),
                   let deal = await self.repository.loadDeal(id: dealID) else {

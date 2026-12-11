@@ -5,6 +5,7 @@ import GRDB
 public enum SchemaMigrations {
     public static let v1MigrationID = "v1_normalized_schema"
     public static let v2MigrationID = "v2_airline_mileage_tracker"
+    public static let v3MigrationID = "v3_mileage_sync_state"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -17,6 +18,9 @@ public enum SchemaMigrations {
         }
         migrator.registerMigration(v2MigrationID) { db in
             try db.execute(sql: v2MileageSchemaSQL)
+        }
+        migrator.registerMigration(v3MigrationID) { db in
+            try db.execute(sql: v3MileageSyncSchemaSQL)
         }
         return migrator
     }
@@ -626,5 +630,18 @@ public enum SchemaMigrations {
     CREATE INDEX idx_mileage_events_account    ON mileage_events(account_id, effective_at DESC);
     CREATE UNIQUE INDEX idx_mileage_events_msg ON mileage_events(account_id, source_message_id)
         WHERE source_message_id IS NOT NULL;
+    """
+
+    public static let v3MileageSyncSchemaSQL = """
+    -- ========================================================================
+    -- 19. CloudKit Sync State for Airline Mileage Accounts
+    -- ========================================================================
+    CREATE TABLE mileage_sync_state (
+        account_id          TEXT PRIMARY KEY REFERENCES mileage_accounts(id) ON DELETE CASCADE,
+        sync_dirty          INTEGER NOT NULL DEFAULT 1 CHECK (sync_dirty IN (0, 1)),
+        ck_system_fields    BLOB
+    );
+
+    CREATE INDEX idx_mileage_sync_dirty ON mileage_sync_state(sync_dirty) WHERE sync_dirty = 1;
     """
 }

@@ -1,4 +1,5 @@
 import DealRadarCore
+import DealRadarSync
 import Foundation
 import Testing
 
@@ -166,5 +167,88 @@ struct DealRadarPhase3CMileageTests {
         var stream = repo.observeMileageAccounts().makeAsyncIterator()
         let observed = try #require(try await stream.next())
         #expect(observed.count == 4)
+    }
+
+    @Test("MileageRecordCodec E2EE round-trip, CRDT merge commutativity, local sessionStatus preservation, and WidgetSnapshot mileage summaries")
+    func testMileageCloudKitSyncCodecCRDTAndWidgetSnapshot() async throws {
+        let (macRepo, macDir) = try makeTempRepository(label: "mac-sync")
+        let (iosRepo, iosDir) = try makeTempRepository(label: "ios-sync")
+        defer {
+            try? FileManager.default.removeItem(at: macDir)
+            try? FileManager.default.removeItem(at: iosDir)
+        }
+
+        // 1. Both Mac and iPhone independently seed Air China -> MUST share identical deterministic UUID!
+        let macSeeded = try await macRepo.seedPresetMileageAccounts([AirlineMileageCatalog.featuredDomesticFour[0]])
+        let iosSeeded = try await iosRepo.seedPresetMileageAccounts([AirlineMileageCatalog.featuredDomesticFour[0]])
+        #expect(macSeeded.first?.id == iosSeeded.first?.id)
+        let accountID = try #require(macSeeded.first?.id)
+
+        let now = Date(timeIntervalSince1970: 1_786_000_000)
+        // Mac scrapes WebView checkpoint (sessionStatus = .active) + 1 expiring batch in 40 days.
+        let macUpdated = try await macRepo.appendMileageCheckpoint(
+            accountID: accountID,
+            balance: 42_000,
+            asOf: now,
+            source: .webview,
+            tierName: "金卡",
+            memberNumberMasked: "****8848",
+            expiringBatches: [
+                ParsedMileageExpiryBatch(expireDate: now.addingTimeInterval(40 * 86_400), milesAmount: 3500, note: "年底到期")
+            ],
+            note: "官网抓取"
+        )
+        #expect(macUpdated.sessionStatus == .active)
+        #expect(try await macRepo.loadDirtyMileageAccountIDs() == [accountID])
+
+        // 2. Encode to E2EE CKRecord -> verify plaintext payload is absent and local sessionStatus is stripped!
+        let ckRecord = try MileageRecordCodec.encode(account: macUpdated, existingSystemFields: nil)
+        #expect(ckRecord.encryptedValues["encryptedMileageJSON"] != nil)
+        #expect(ckRecord["payloadJSON"] == nil)
+        let decoded = try MileageRecordCodec.decode(record: ckRecord)
+        #expect(decoded.sessionStatus == .unlinked)
+        #expect(abs(decoded.currentBalance - 42_000) < 0.001)
+        #expect(decoded.batches.count == 1)
+
+        // 3. iPhone adds an offline flight delta (+1,200) after checkpoint time, then applies Mac's remote record.
+        _ = try await iosRepo.appendMileageDelta(
+            accountID: accountID,
+            signedDelta: 1200,
+            effectiveAt: now.addingTimeInterval(3600),
+            source: .manual,
+            note: "iPhone 记一笔"
+        )
+        let (mergedOnIOS, needsPushBack) = try await iosRepo.applyRemoteMileageAccount(
+            decoded,
+            systemFields: MileageRecordCodec.encodeSystemFields(of: ckRecord)
+        )
+        #expect(needsPushBack == true) // iPhone had offline delta, so merged differs from Mac's remote record!
+        #expect(abs(mergedOnIOS.verifiedBalance - 42_000) < 0.001)
+        #expect(abs(mergedOnIOS.estimatedDelta - 1200) < 0.001)
+        #expect(abs(mergedOnIOS.currentBalance - 43_200) < 0.001)
+        #expect(mergedOnIOS.sessionStatus == .unlinked)
+        #expect(mergedOnIOS.batches.count == 1)
+
+        // Applying merged back to Mac preserves Mac's `.active` local sessionStatus AND converges balance to 43,200!
+        let pushBackRecord = try MileageRecordCodec.encode(account: mergedOnIOS, existingSystemFields: nil)
+        let pushBackDecoded = try MileageRecordCodec.decode(record: pushBackRecord)
+        let (mergedOnMac, macNeedsPushBack) = try await macRepo.applyRemoteMileageAccount(pushBackDecoded)
+        #expect(macNeedsPushBack == false)
+        #expect(mergedOnMac.sessionStatus == .active)
+        #expect(abs(mergedOnMac.currentBalance - 43_200) < 0.001)
+        #expect(try await macRepo.loadDirtyMileageAccountIDs().isEmpty)
+
+        // 4. WidgetSnapshot includes mileage totals, 90-day expiring count, and top accounts, and round-trips JSON.
+        let snapshot = WidgetSnapshotStore.buildSnapshot(from: [], mileageAccounts: [mergedOnIOS], now: now)
+        #expect(abs(snapshot.totalTrackedMiles - 43_200) < 0.001)
+        #expect(abs(snapshot.mileageExpiringWithin90Days - 3500) < 0.001)
+        #expect(snapshot.topMileageAccounts.count == 1)
+        #expect(snapshot.topMileageAccounts[0].issuerName == "中国国航")
+        #expect(snapshot.topMileageAccounts[0].nextExpiryDays == 40)
+
+        let snapURL = iosDir.appendingPathComponent("widget-snapshot.json")
+        try WidgetSnapshotStore.write(snapshot, to: snapURL)
+        let restored = try #require(WidgetSnapshotStore.read(from: snapURL))
+        #expect(restored == snapshot)
     }
 }

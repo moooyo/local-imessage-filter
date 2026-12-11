@@ -16,6 +16,7 @@ public enum RepositoryChange: Sendable {
     case dealsUpserted(ids: [UUID], origin: ChangeOrigin)
     case dealsSoftDeleted(ids: [UUID], origin: ChangeOrigin)
     case progressUpdated(dealID: UUID, derived: DerivedCampaignProgress, origin: ChangeOrigin)
+    case mileageAccountsChanged(ids: [UUID], origin: ChangeOrigin)
     case outboxEnqueued(taskID: UUID)
     case outboxUpdated(taskID: UUID, state: OutboxTaskState)
     case transactionsChanged
@@ -315,10 +316,12 @@ public struct CampaignEarningsSummary: Equatable, Hashable, Sendable {
 /// Real-time observability snapshot for CloudKit sync queue, durable outbox tasks, and local attachment storage.
 public struct SyncHealthProjection: Equatable, Hashable, Sendable {
     public let dirtyDealsCount: Int
+    public let dirtyMileageCount: Int
     public let outboxTasks: [OutboxTaskRecord]
     public let attachmentCount: Int
     public let attachmentBytes: Int64
 
+    public var totalDirtyCount: Int { dirtyDealsCount + dirtyMileageCount }
     public var activeOutboxCount: Int { outboxTasks.count }
     public var pendingOutboxCount: Int {
         outboxTasks.filter { $0.state == .queued || $0.state == .uploading }.count
@@ -329,6 +332,7 @@ public struct SyncHealthProjection: Equatable, Hashable, Sendable {
 
     public static let empty = SyncHealthProjection(
         dirtyDealsCount: 0,
+        dirtyMileageCount: 0,
         outboxTasks: [],
         attachmentCount: 0,
         attachmentBytes: 0
@@ -336,11 +340,13 @@ public struct SyncHealthProjection: Equatable, Hashable, Sendable {
 
     public init(
         dirtyDealsCount: Int,
+        dirtyMileageCount: Int = 0,
         outboxTasks: [OutboxTaskRecord],
         attachmentCount: Int,
         attachmentBytes: Int64
     ) {
         self.dirtyDealsCount = dirtyDealsCount
+        self.dirtyMileageCount = dirtyMileageCount
         self.outboxTasks = outboxTasks
         self.attachmentCount = attachmentCount
         self.attachmentBytes = attachmentBytes

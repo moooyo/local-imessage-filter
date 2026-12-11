@@ -514,6 +514,10 @@ extension DealRepository {
             db,
             sql: "SELECT COUNT(*) FROM deal_sync_state WHERE sync_dirty = 1"
         ) ?? 0
+        let dirtyMileageCount = try Int.fetchOne(
+            db,
+            sql: "SELECT COUNT(*) FROM mileage_sync_state WHERE sync_dirty = 1"
+        ) ?? 0
 
         let outboxRows = try OutboxTaskRow.order(OutboxTaskRow.CodingKeys.createdAt.asc).fetchAll(db)
         let outboxAttRows = try OutboxTaskAttachmentRow.order(OutboxTaskAttachmentRow.CodingKeys.sortOrder.asc).fetchAll(db)
@@ -543,6 +547,7 @@ extension DealRepository {
 
         return SyncHealthProjection(
             dirtyDealsCount: dirtyCount,
+            dirtyMileageCount: dirtyMileageCount,
             outboxTasks: outboxTasks,
             attachmentCount: attachmentCount,
             attachmentBytes: attachmentBytes

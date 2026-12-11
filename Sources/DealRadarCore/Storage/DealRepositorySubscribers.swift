@@ -53,6 +53,13 @@ public enum DealRepositorySubscribers {
                         }
                     }
 
+                case .mileageAccountsChanged(let ids, _):
+                    for id in ids {
+                        if let account = await repository.loadMileageAccount(id: id) {
+                            notifications.reconcileMileageExpiryReminders(for: account)
+                        }
+                    }
+
                 default:
                     break
                 }
@@ -75,7 +82,7 @@ public enum DealRepositorySubscribers {
             for await change in stream {
                 if Task.isCancelled { break }
                 switch change {
-                case .dealsUpserted, .dealsSoftDeleted, .progressUpdated:
+                case .dealsUpserted, .dealsSoftDeleted, .progressUpdated, .mileageAccountsChanged:
                     pendingTask?.cancel()
                     pendingTask = Task {
                         if debounceNanoseconds > 0 {
@@ -83,7 +90,8 @@ public enum DealRepositorySubscribers {
                         }
                         guard !Task.isCancelled else { return }
                         if let deals = try? await repository.loadAllDeals() {
-                            let snapshot = WidgetSnapshotStore.buildSnapshot(from: deals)
+                            let mileage = (try? await repository.loadMileageAccounts()) ?? []
+                            let snapshot = WidgetSnapshotStore.buildSnapshot(from: deals, mileageAccounts: mileage)
                             try? WidgetSnapshotStore.write(snapshot, to: snapshotURL)
                             onSnapshotWritten?()
                         }

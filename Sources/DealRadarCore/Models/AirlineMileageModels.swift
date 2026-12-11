@@ -208,6 +208,15 @@ public enum AirlineMileageCatalog {
         let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
         return presets.first { $0.issuerName == canonical }
     }
+
+    private static let presetAccountNamespace = UUID(uuidString: "7B1E4C90-2A3F-4F81-9E5A-112233445566")!
+
+    /// Deterministic UUID for any canonical airline so independent Mac + iPhone preset creation
+    /// converges cleanly onto the same CloudKit record without duplicate accounts.
+    public static func deterministicAccountID(for issuerName: String) -> UUID {
+        let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
+        return CampaignCalendar.deterministicCycleID(dealID: presetAccountNamespace, periodKey: "mileage-\(canonical)")
+    }
 }
 
 // MARK: - Core Mileage Entities
@@ -552,5 +561,99 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
 
     public var hasUsefulData: Bool {
         availableBalance != nil || signedDelta != nil || !expiringBatches.isEmpty
+    }
+}
+
+// MARK: - CRDT Merge Service for Cross-Device Mileage Sync
+
+public enum MileageSyncMergeService {
+    /// Commutative, associative, idempotent merge of two `MileageAccount` replicas sharing `id`.
+    /// Preserves local device's `sessionStatus` (WebKit cookies are strictly machine-local).
+    public static func merge(local: MileageAccount, remote: MileageAccount) -> MileageAccount {
+        let localHLC = local.hlcTimestamp ?? ""
+        let remoteHLC = remote.hlcTimestamp ?? ""
+        let cmp: ComparisonResult
+        if localHLC != remoteHLC {
+            cmp = localHLC < remoteHLC ? .orderedAscending : .orderedDescending
+        } else if local.updatedAt != remote.updatedAt {
+            cmp = local.updatedAt < remote.updatedAt ? .orderedAscending : .orderedDescending
+        } else {
+            cmp = .orderedSame
+        }
+
+        let preferRemote: Bool
+        if cmp == .orderedAscending {
+            preferRemote = true
+        } else if cmp == .orderedDescending {
+            preferRemote = false
+        } else {
+            let lKey = "\(local.programName)|\(local.tierName)|\(local.notes)"
+            let rKey = "\(remote.programName)|\(remote.tierName)|\(remote.notes)"
+            preferRemote = rKey > lKey
+        }
+
+        var merged = preferRemote ? remote : local
+        let other = preferRemote ? local : remote
+
+        // Keep strictly local WebKit cookie status.
+        merged.sessionStatus = local.sessionStatus
+        merged.createdAt = min(local.createdAt, remote.createdAt)
+        merged.updatedAt = max(local.updatedAt, remote.updatedAt)
+        merged.hlcTimestamp = (localHLC >= remoteHLC ? local.hlcTimestamp : remote.hlcTimestamp) ?? local.hlcTimestamp ?? remote.hlcTimestamp
+
+        if local.isDeleted && remote.isDeleted {
+            merged.isDeleted = true
+        } else if local.isDeleted || remote.isDeleted {
+            // Tombstone wins unless the live replica has a strictly newer HLC/timestamp.
+            let deletedSideIsRemote = remote.isDeleted
+            let liveIsStrictlyNewer = deletedSideIsRemote ? (cmp == .orderedDescending) : (cmp == .orderedAscending)
+            merged.isDeleted = !liveIsStrictlyNewer
+        }
+
+        // Preserve non-empty metadata across devices.
+        if merged.tierName.isEmpty && !other.tierName.isEmpty { merged.tierName = other.tierName }
+        if merged.memberNumberMasked.isEmpty && !other.memberNumberMasked.isEmpty { merged.memberNumberMasked = other.memberNumberMasked }
+        if let la = local.lastActivityAt, let ra = remote.lastActivityAt {
+            merged.lastActivityAt = max(la, ra)
+        } else {
+            merged.lastActivityAt = local.lastActivityAt ?? remote.lastActivityAt
+        }
+
+        // LWW-Element-Set CRDT merge over immutable `MileageEvent`s keyed by `id`.
+        var eventsByID: [UUID: MileageEvent] = [:]
+        for ev in local.events + remote.events {
+            if let existing = eventsByID[ev.id] {
+                if ev.hlcTimestamp > existing.hlcTimestamp
+                    || (ev.hlcTimestamp == existing.hlcTimestamp && ev.isExcluded && !existing.isExcluded) {
+                    eventsByID[ev.id] = ev
+                }
+            } else {
+                eventsByID[ev.id] = ev
+            }
+        }
+        merged.events = eventsByID.values.sorted { lhs, rhs in
+            if lhs.effectiveAt != rhs.effectiveAt { return lhs.effectiveAt > rhs.effectiveAt }
+            if lhs.hlcTimestamp != rhs.hlcTimestamp { return lhs.hlcTimestamp > rhs.hlcTimestamp }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+
+        // LWW merge over `MileageExpiryBatch`es keyed by `id` (deterministic per account+day for auto-captured batches).
+        var batchesByID: [UUID: MileageExpiryBatch] = [:]
+        for batch in local.batches + remote.batches {
+            if let existing = batchesByID[batch.id] {
+                if batch.updatedAt > existing.updatedAt
+                    || (batch.updatedAt == existing.updatedAt && (batch.isResolved && !existing.isResolved || batch.milesAmount > existing.milesAmount)) {
+                    batchesByID[batch.id] = batch
+                }
+            } else {
+                batchesByID[batch.id] = batch
+            }
+        }
+        merged.batches = batchesByID.values.sorted { $0.expireDate < $1.expireDate }
+
+        if !merged.events.isEmpty {
+            merged.recomputeDerivedBalance()
+        }
+        return merged
     }
 }

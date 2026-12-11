@@ -80,6 +80,9 @@ struct ContentView: View {
         case "campaigns":
             selectedDealID = nil
             selectedTab = .campaigns
+        case "mileage":
+            selectedDealID = nil
+            selectedTab = .mileage
         case "deal":
             let rawID = url.pathComponents.dropFirst().first ?? ""
             if let uuid = UUID(uuidString: rawID) {
@@ -438,7 +441,7 @@ private struct SyncAndImportTab: View {
                     LabeledContent("同步状态", value: syncStatusLabel)
                     LabeledContent(
                         "待同步本地变更",
-                        value: store.syncHealth.dirtyDealsCount == 0 ? "全部已同步" : "\(store.syncHealth.dirtyDealsCount) 条"
+                        value: store.syncHealth.totalDirtyCount == 0 ? "全部已同步" : "\(store.syncHealth.totalDirtyCount) 条"
                     )
                     LabeledContent("等待 Mac 后台识别", value: "\(store.pendingMacOffloadCount) 条")
                     LabeledContent("已归档优惠总数", value: "\(store.totalDealsCount)")
