@@ -25,18 +25,22 @@ open dist/DealRadar.app
 
 ## Architecture Overview
 
-- `Sources/DealRadar/Models/` — Core models covering **Campaigns vs. Rewards** (`OfferKind`, `CampaignDetails`, `CampaignRecurrence`, `CampaignStage`, `ProgressUnit`, `CampaignTier`, `ProgressEntry`), target domains (`DealDomain`: Banks / Card Networks / Payment Platforms / Airlines), `ActionEntry` (codes, passphrases, links, QR/poster images, concise participation guide), `ScanLogEntry`, `AppSettings`, and dynamic `SidebarDestination`.
-- `Sources/DealRadar/Services/`:
-  - `MessagesReaderService` — Read-only SQLite WAL reader for `~/Library/Messages/chat.db` covering all incoming messages (including unknown senders and spam/junk) with `attributedBody` typedstream extraction, attachment resolution, and directory monitoring.
-  - `AIAnalyzerService` — First-principles AI-first full-text attribution and hybrid pipeline: **direct Stage-2 full extraction** (skipping Stage-1 triage) for live incoming messages and manual imports to guarantee 100% recall even on 3B on-device models; **dense 6-item / ≤1,200-char batch triage** (~216 ms/msg, per-item guardrail fallback) for on-device Apple AI historical backfills; **compact `hits` batch triage** (configurable 1–24 items/batch, up to 32 concurrent workers over a dedicated `URLSession` with `httpMaximumConnectionsPerHost = 32`) for Cloud and LAN OpenAI-compatible APIs; Stage-2 `messageType` chain-of-thought filtering + structured Campaign/Reward extraction (with small-model reward guard, automatic unescaped-quote JSON repair, exponential-backoff retries, and HTTP 502/text-only fallback); and **screenshot/text campaign progress parsing** (`analyzeProgressUpdate`). Supports on-device Apple Intelligence (`FoundationModels`), Apple Private Cloud Compute, and user-configured Cloud/LAN APIs (OpenAI-compatible, Anthropic, Google Gemini).
-  - `VisionOCRService` — Local `VNRecognizeTextRequest` OCR, `VNDetectBarcodesRequest` QR decoding for posters/screenshots, and native `CIQRCodeGenerator` QR rendering for links (displayed inline on single-link detail cards and via popover on multi-link cards).
-  - `URLMetadataService` — Two-tier native URL metadata resolver for bare-link manual imports (fast HTTP `<title>` / OpenGraph parser + offscreen `WKWebView` JS render fallback + opaque App deep-link wrapper detection).
-  - `DeduplicationService` — Anti-hallucination substring verification, short-URL tagging, distinct-voucher-safe deduplication, and automatic active-campaign completion matching (`findMatchingActiveCampaign`).
-  - `DatabaseService`, `KeychainService`, & `NotificationService` — Local SQLite WAL archive (`PRAGMA synchronous = NORMAL` + transactional batch log writes + full-table resumable scan indexing), JSON/Markdown export, macOS Keychain API key storage, and automatic reminder cancellation on completion/redemption.
-- `Sources/DealRadar/Store/` — `@Observable` `DealStore` coordinating auto-monitoring, decoupled unified Stage-1/Stage-2 concurrent batch rescan (2-way dense batch on-device; configurable 1–32 concurrency × 1–24 items/batch for Cloud/LAN APIs; up to 500,000 all-time messages), progress tracking & auto-completion, undoable delete, `SMAppService` Launch at Login, and quick paste/drop import.
-- `Sources/DealRadar/Views/` — Standard Apple macOS 26/27 SwiftUI Liquid Glass views (`NavigationSplitView` at root with isolated column/overlay/menu-bar observers, `MenuBarExtra`, `Settings`, `QuickImportSheet`, `RescanSheet`, `ScanLogView`, `OnboardingView`).
+- `Sources/DealRadarCore/` — Shared cross-platform domain library (macOS + iOS):
+  - `Models/` — Core models covering **Campaigns vs. Rewards** (`OfferKind`, `CampaignDetails`, `CampaignRecurrence`, `CampaignStage`, `ProgressUnit`, `CampaignTier`, `ProgressEntry`, `CampaignCycleRecord`), target domains (`DealDomain`), `ActionEntry`, `ScanLogEntry`, `AppSettings`, and local-only transaction auto-progress models (`UserCard`, `TransactionEvent`, `CampaignAutoMatchRules`, `TransactionMatchRecord`).
+  - `Services/AI/` — Modularized AI analysis pipeline (`AIAnalysisTypes`, `AIAnalyzerService`, `+AppleFM`, `+CloudAPI`, `+PromptingAndValidation`) supporting on-device Apple Intelligence (`FoundationModels`), Apple Private Cloud Compute, and Cloud/LAN APIs (OpenAI-compatible, Anthropic with prompt caching, Google Gemini).
+  - `Services/` — `DatabaseService` (SQLite WAL + FTS5 trigram + SQL-pushed summary/sidebar queries + local wallet/transaction tables), `DealIngestionPipeline`, `DeduplicationService`, `CrossDeviceDedupService`, `HybridLogicalClock`, `SyncMergeService`, `IssuerRegistry`, `UserFeedbackMemory`, `VisionOCRService`, `URLMetadataService`, `WidgetSnapshotStore`, `TransactionExtractorService`, `TransactionCampaignMatcher`, `KeychainService`, & `NotificationService`.
+- `Sources/DealRadarSync/` — Private-database CloudKit sync layer (`CloudKitSyncCoordinator`, `DealRecordCodec` v2 with `encryptedValues` & manifest diffing, `RemoteInboxCodec`, `SharedInboxQueue`).
+- `Sources/DealRadarEval/` — Offline AI evaluation harness CLI (`validate`, `sanitize`, `run`, `diff`) backed by `EvalFixtures/golden_v1.jsonl`.
+- `Sources/DealRadar/` — Native macOS SwiftUI Liquid Glass app:
+  - `Services/MessagesReaderService.swift` — Read-only SQLite WAL reader for `~/Library/Messages/chat.db` with `attributedBody` extraction, batched attachment loading, and directory monitoring.
+  - `Store/` — Modularized `@Observable @MainActor` `DealStore` (`DealStore`, `+Mutations`, `+Scanning`, `+ImportAndRescan`).
+  - `Views/` — Standard Apple macOS 26/27 SwiftUI Liquid Glass views (`NavigationSplitView`, `MenuBarExtra`, `Settings`, `QuickImportSheet`, `RescanSheet`, `ScanLogView`, `OnboardingView`).
+- `ios/` — Native iOS companion app (`DealRadarIOS`), Share Extension (`DealRadarShareExtension`), and lightweight snapshot-driven WidgetKit extension (`DealRadarWidgets`).
 
 ## Documents
 
 - [Product Requirements & Technical Architecture](docs/PRD_AND_ARCHITECTURE.md)
 - [UI Design Specification (MVP v0.1)](docs/UI_DESIGN_SPEC.md)
+- [AI Offline Evaluation Harness Design](docs/AI_EVAL_HARNESS_DESIGN.md)
+- [Sync & Storage Refactor Design](docs/SYNC_AND_STORAGE_REFACTOR_DESIGN.md)
+- [Transaction Auto-Progress Design](docs/TRANSACTION_AUTO_PROGRESS_DESIGN.md)

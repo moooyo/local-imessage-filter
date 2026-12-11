@@ -1,0 +1,589 @@
+import Foundation
+
+extension AIAnalyzerService {
+    // MARK: - Prompting
+
+    func buildTriageInstructions(settings: AppSettings) -> String {
+        let enabled = settings.enabledDomains.map { domain -> String in
+            switch domain {
+            case .bank: "各大商业银行（信用卡与借记卡）"
+            case .cardNetwork: "国际与国内卡组织（美国运通/Visa/万事达/JCB/中国银联）"
+            case .payment: "各类支付平台与支付渠道（微信支付/支付宝/抖音支付/云闪付/京东支付/美团支付/Apple Pay/华为支付/数字人民币等）"
+            case .airline: "各大航空公司"
+            }
+        }.joined(separator: "、")
+
+        var text = """
+        你是个人权益与优惠雷达的第一阶段【宽松初筛器】，请基于用户本质价值做第一性原理判断，不要局限于固定词汇表：
+        只要短信通知用户【\(enabled)】或其官方合作权益服务商（例如龙腾出行/空港易行等代发的银行贵宾厅或礼遇）提供了一项用户可主动领取、兑换、报名、抽奖、消费达标获取或直接享受的真实福利、礼遇、回馈、省钱机会，或航司里程/银行积分即将到期兑换提醒（无论形式是立减、返现、券码、免息分期/净赚返现分期、多倍积分、里程到期提醒、贵宾厅、体检/洁牙/接送机/观演等高端礼遇、实物/红包兑换，或任何未列举过的新玩法），都必须判定 true。
+        仅明确排除（判定 false）：验证码、登录/动账/转账/余额/还款/约定还款/账单提醒、临时或固定提额通知/邀请、一切办新卡或升级卡推销（哪怕附赠办卡礼）、仅利息/手续费打折（如分期3折/5折、透支转账手续费5折）或借钱/贷款/乐分易/首期免息借贷推销、仅消耗用户自有积分的常规积分抵现/积分抵扣/积分当钱花或高积分换普通日用品（如4800积分兑大米/牙膏，无额外立减或返现补贴）、保险/理财推销、纯“已报名成功”回执、无需任何操作的自动入账通知、无具体银行/航司官方署名的“积分清零/积分到期换商品”钓鱼诈骗短信（如【品兑好货】【用户通知】等陌生短链），以及与上述四类无关的酒店/票务/铁路/商品/快递/打车/政务/运营商广告（如希尔顿、淘票票、12306、中国电信）。
+        原则：初筛宁宽勿严，拿不准或疑似目标机构相关权益一律判 true 交给下一阶段细审。
+        """
+        if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            text += "\n用户偏好：\(settings.userPreferencePrompt)"
+        }
+        let excluded = settings.excludedKeywords.filter { !$0.isEmpty }.joined(separator: "、")
+        if !excluded.isEmpty {
+            text += "\n排除关键字：\(excluded)"
+        }
+        return text
+    }
+
+    func buildInstructions(
+        settings: AppSettings,
+        anchorDate: Date,
+        userHint: String?,
+        feedbackExamples: [UserFeedbackExample] = []
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd (EEEE) HH:mm"
+
+        let enabledLabels = settings.enabledDomains.map { domain -> String in
+            switch domain {
+            case .bank: "各大商业银行（招行/建行/工行/中行/农行/交行/中信/平安/广发/浦发/兴业/光大/民生/邮储/汇丰等，分行归并至总行名如“中国农业银行”）"
+            case .cardNetwork: "卡组织（美国运通/Visa/万事达/JCB/中国银联官方直接发起的活动与礼遇）"
+            case .payment: "各类支付渠道（微信支付、支付宝、抖音支付、云闪付、京东支付、美团支付、Apple Pay、华为支付、数字人民币等所有支付平台）"
+            case .airline: "各大航空公司（国航/南航/东航/海航/厦航/深航/川航/国泰/全日空等）"
+            }
+        }.joined(separator: "；")
+
+        let excluded = settings.excludedKeywords.filter { !$0.isEmpty }.joined(separator: "、")
+
+        var lines: [String] = [
+            "你是一个运行在 Mac 上的个人权益与优惠筛选助手。请完整阅读整条消息（及图片），基于第一性原理自主思考判断：这是谁提供的权益、用户能否通过行动获得真实价值、以及它属于活动还是奖励。",
+            "基准时间：\(formatter.string(from: anchorDate))。仅当原文明确出现活动截止日期、月份（如“8月查看账单”“12月消费满100”“(12月)”“本月”“月底”均取该月最后一天 23:59）、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对有效期（如“今晚”“明天”“本周末”）时，才换算填写 startTime / expireTime；注意手机顶部状态栏时间（如 20:47）或消息发布时间（如消息详情下方 2026/12/10 20:10）不是活动截止时间，若未写明截止日期则 expireTime 必须返回空字符串，严禁填入基准时间或自行编造月底。",
+            "【第一性原理价值判断（勿局限于枚举词表）】关注机构范围：\(enabledLabels)，以及由上述机构出资、经第三方权益服务商代发给持卡人/会员的专属权益（例如龙腾出行代发的银行信用卡机场贵宾厅券码）。只要消息满足两条本质标准：① 属于上述机构或其合作方给予用户的真实好处或防过期权益提醒（含现金/立减/返现/券码/多倍积分/航司里程即将到期兑换提醒/机场贵宾厅/体检洁牙/接送机/观演门票/实物或红包兑换/任何新型礼遇）；② 用户需要主动报名、刷卡达标、点击领取、凭码兑换、预约使用或及时兑换以防过期浪费——一律判定 messageType = actionable_deal 且 isDeal = true。",
+            "【净增量价值原则（分期、透支、贷款与积分消费）】判断任何金融/积分活动，核心看用户是否获得额外的净新增收益：① 分期/贷款/透支类：如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“透支转账手续费5折”“查分期资格”“乐分易预授信”）或“借钱首期免息”诱导借贷，用户依然要付息或背债，一律判 card_or_limit_ad 且 isDeal = false；仅真正商城 0 息免息分期或免息叠加满减/净赚返现才判 true。② 积分/里程消费类：银行诱导消耗自有积分按常规比例抵扣消费（如“积分抵现金”“积分抵现/积分抵扣最高10%/20元”“1000积分抵1元”“积分当钱花”）或商城常规高积分换大米/牙膏等日用品，银行未额外补贴、用户无净增量收益，一律判 other_noise 且 isDeal = false；但如果附带**额外加赠/加送**（如积分兑里程加赠50%、积分抵现再送红包/立减金）、额外多赚积分（双倍/10倍积分、达标赠里程）、极低象征积分撬动高补贴（如6积分兑乘车券享10笔返现）或明确即将过期清零提醒（里程/积分到期提醒），必须保留判 true。",
+            "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款/开通约定还款提醒、临时或固定额度提升通知/邀请、一切推销办新卡或升级白金卡（哪怕附赠“办卡领50元立减金/免年费”也一律排除）、仅利息/手续费打折仍需付费的分期/透支转账/借贷推销、保险推销（如苏惠保/车险）、纯理财/基金广告、纯“已成功报名”回执、已经自动入账且无需用户再领取/兑换/防过期的返现通知、缺少具体银行/航司官方署名的“积分即将清除/积分到期换购商品”钓鱼诈骗短信（如【品兑好货】【用户通知】等诱导点击陌生短链），以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信等，除非由银行/卡组织/支付平台/航司直接发起）。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
+            "【区分活动与奖励】判断标准只有一个——领奖/享权益前是否还需要去完成消费或任务：凡是要求“先去累计消费满X元/满X笔/消费达标/指定日消费后返现、加赠积分或抽奖”的一律填 campaign，且 targetValue 填门槛数值（如 20000），满X元单位必须是 cny；凡是“已经达标/已满足活动条件，现在直接点击领券/抢兑/查看权益”（如“您已满足运通超然5万/12万档条件，点击领券”“一拍一Pay已达标点击查看”“农行无限次贵宾厅已达标”“兴业券码”“里程即将到期兑换提醒”）或“直接点击领取/立减/抽奖”无需再去刷卡累计的，一律填 reward。",
+            "【活动周期与进度单位】仅当原文明确写明长期多期循环（如“每月”“月月刷”“月月达标”“每周四”“每日”）时才填 monthly/weekly/daily；若原文只针对单个具体月份或当月（如“8月查看账单”“12月消费满100元”“本月已达标次月可抽”），一律填 one_time 并把 expireTime 设为该月月底。若原文未写具体消费金额或笔数门槛，progressUnit 必须填 checklist 且 targetValue 填 0；查看账单/打卡/笔数类目标填 count 或 checklist，严禁把 1 次操作填成 cny。",
+            "【归属思考】根据全文语义判断权益真正的出资/发起机构并填为标准机构名（issuerName），地方分行统一归并至总行（如“深圳农行”填“中国农业银行”）。特别注意：在微信转发的小程序卡片或银行 App 截图中，卡片底部的机构署名与图标（例如底部署名“中国农业银行”，即使标题开头写了“京东支付内购惠”）才是真正发起活动的机构（中国农业银行/银行），不要误归为标题中提到的支付渠道。大类严格四选一：① 商业银行发起的活动归“银行”（包括该银行针对旗下运通/Visa卡或京东支付/支付宝等渠道发起的活动，如农行发起的京东支付满5000返20仍归“中国农业银行/银行”）；② 美国运通/Visa/万事达/JCB/中国银联等卡组织自身官方发起的活动单列归“卡组织”（如【美国运通】一拍一PAY挑战赛归“美国运通/卡组织”）；③ 由支付渠道自身发起的活动（微信支付/支付宝/抖音支付/云闪付/京东支付/美团支付/Apple Pay/数字人民币等）归“支付平台”；④ 航空公司归“航司”。若由第三方权益商代发银行权益（如【龙腾出行】发给“农业银行Visa持卡人”的贵宾厅券码），归属为真正的出资银行（中国农业银行/银行）。",
+            "【入口区分】URL 链接只放进 links，不要重复放进 codesAndPassphrases；links 和 codesAndPassphrases 必须逐字来自原文或 OCR，严禁编造 example.com 等占位链接，严禁把银行英文 Logo（如 BANK OF CHINA）填进优惠码。"
+        ]
+
+        if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("用户补充偏好：\(settings.userPreferencePrompt)")
+        }
+        if !excluded.isEmpty {
+            lines.append("用户明确不看的关键字：\(excluded)。")
+        }
+        if !feedbackExamples.isEmpty {
+            let formatted = feedbackExamples.prefix(2).map { $0.formattedLine() }.joined(separator: "\n")
+            lines.append("用户历史相似纠错参考（优先尊重用户口径）：\n\(formatted)")
+        }
+        if let hint = userHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+            lines.append("本次重新分析的用户特别提示：\(hint)")
+        }
+        lines.append("全程使用简体中文输出。")
+        return lines.joined(separator: "\n")
+    }
+
+    /// Truncates long OCR transcripts while preserving both the head (titles/issuer) and tail (deadlines/signatures),
+    /// preventing long promotional posters from overflowing the 8,192-token on-device context window.
+    public static func truncateOCRText(_ ocrText: String, maxChars: Int) -> String {
+        let trimmed = ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard maxChars > 0, trimmed.count > maxChars else { return trimmed }
+        let marker = "\n…[中间内容已省略]…\n"
+        let budget = max(0, maxChars - marker.count)
+        let headCount = Int(Double(budget) * 0.65)
+        let tailCount = max(0, budget - headCount)
+        let head = trimmed.prefix(headCount)
+        let tail = tailCount > 0 ? trimmed.suffix(tailCount) : ""
+        return "\(head)\(marker)\(tail)"
+    }
+
+    func buildPromptBody(input: DealAnalysisInput, ocrText: String, maxOCRChars: Int = 6000) -> String {
+        var sections: [String] = []
+        if !input.sender.isEmpty {
+            sections.append("来源/发件人：\(input.sender)")
+        }
+        let grounding = IssuerRegistry.extractGroundingHints(sender: input.sender, text: input.text, ocrText: ocrText)
+        if !grounding.isEmpty {
+            sections.append("确定性前置解析线索（供核对机构与精确链接，勿编造）：\n\(grounding.formattedForPrompt())")
+        }
+        if !input.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("原始文本：\n\(input.text)")
+        }
+        let boundedOCR = Self.truncateOCRText(ocrText, maxChars: maxOCRChars)
+        if !boundedOCR.isEmpty {
+            sections.append("图片本地 OCR 识别文字（用于精确核对优惠码、链接和小字细节）：\n\(boundedOCR)")
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    // MARK: - Post-Validation & Hallucination Guardrails
+
+    func finalizeResult(
+        isDeal: Bool,
+        offerKindRaw: String,
+        recurrenceRaw: String,
+        recurrenceNote: String,
+        progressUnitRaw: String,
+        targetValue: Double,
+        tiersSummary: [String],
+        rewardDescription: String,
+        payoutTiming: String,
+        isCompletionNotice: Bool,
+        completedCampaignHint: String,
+        confidence: Double,
+        reason: String,
+        domainRaw: String,
+        issuerRaw: String,
+        title: String,
+        benefitSummary: String,
+        conditions: [String],
+        startTimeRaw: String,
+        expireTimeRaw: String,
+        rawTimeText: String,
+        codes: [String],
+        links: [String],
+        participationGuide: String,
+        detectedQRCodes: [DetectedQRCode],
+        input: DealAnalysisInput,
+        ocrText: String,
+        settings: AppSettings,
+        providerName: String
+    ) -> DealAnalysisResult {
+        // Normalize known institution aliases & regional branches via open-world IssuerRegistry
+        // while preserving unseen real institutions untouched.
+        let modelDomain = DealDomain.fromModelOutput(domainRaw) ?? .bank
+        let cleanedIssuer = issuerRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = IssuerRegistry.resolve(rawIssuer: cleanedIssuer, modelDomain: modelDomain)
+        let resolvedDomain = resolved.domain
+        let normalizedIssuer = resolved.issuerName
+
+        var effectiveIsDeal = isDeal
+        var effectiveReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Reject anonymous/generic issuer placeholders (common in phishing "积分清零" SMS without a real bank/airline signature).
+        if effectiveIsDeal && Self.isGenericOrSuspiciousIssuer(cleanedIssuer) {
+            effectiveIsDeal = false
+            effectiveReason = "缺少明确的目标机构署名，已拦截疑似非官方或钓鱼短信"
+        }
+
+        // Prevent retail/pharmacy/delivery SMS (e.g., 【京东买药】【美团外卖】【抖音商城】) from being hallucinated as a payment platform.
+        let combinedSourceForGuard = "\(input.text)\n\(ocrText)"
+        if effectiveIsDeal && resolvedDomain == .payment && Self.isUnbackedRetailPaymentAttribution(issuer: normalizedIssuer, sourceText: combinedSourceForGuard) {
+            effectiveIsDeal = false
+            effectiveReason = "原文为普通零售/商品促销而非支付渠道优惠"
+        }
+
+        // Reject routine points-burn promos (e.g. "积分抵现/积分抵扣", "4800积分兑大米") that offer no net incremental subsidy.
+        if effectiveIsDeal && Self.isRoutinePointsBurnPromo(sourceText: combinedSourceForGuard) {
+            effectiveIsDeal = false
+            effectiveReason = "常规消耗自有积分抵现或兑换普通商品，无额外净增量补贴"
+        }
+
+        // Enforce domain scope configured by the user.
+        if effectiveIsDeal && !settings.enabledDomains.contains(resolvedDomain) {
+            effectiveIsDeal = false
+            effectiveReason = "所属类别「\(resolvedDomain.displayName)」当前未开启关注"
+        }
+
+        let normalizedLinks = links
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0.contains(".") && !Self.isPlaceholderURL($0) }
+        let linkSet = Set(normalizedLinks.map { $0.lowercased() })
+
+        var rawEntries: [ActionEntry] = []
+        for code in codes.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).filter({ !$0.isEmpty }) {
+            let lowered = code.lowercased()
+            // Prevent URLs, URL path fragments, or OCR English brand logos (e.g., "BAXK OF CHEXA") from becoming coupon codes.
+            if lowered.hasPrefix("http://")
+                || lowered.hasPrefix("https://")
+                || linkSet.contains(lowered)
+                || normalizedLinks.contains(where: { $0.lowercased().contains(lowered) })
+                || Self.isLikelyBrandOrNoiseCode(code) {
+                continue
+            }
+            let isPassphrase = code.contains("#") || code.contains("￥") || code.contains("¥") || code.count > 16
+            rawEntries.append(ActionEntry(
+                kind: isPassphrase ? .passphrase : .couponCode,
+                label: isPassphrase ? "口令" : "优惠码",
+                value: code
+            ))
+        }
+        for link in normalizedLinks {
+            rawEntries.append(ActionEntry(
+                kind: .link,
+                label: "活动链接",
+                value: link
+            ))
+        }
+
+        // Surface embedded QR codes and poster/instruction images directly inside Redemption Entries.
+        var imagesCoveredByQR = Set<String>()
+        for qr in detectedQRCodes {
+            imagesCoveredByQR.insert(qr.imagePath)
+            rawEntries.append(ActionEntry(
+                kind: .qrCode,
+                label: "海报二维码",
+                value: qr.payload,
+                isShortURL: DeduplicationService.isShortURL(qr.payload),
+                verifiedInSource: true,
+                imagePath: qr.imagePath
+            ))
+        }
+        for imageURL in input.imageURLs where !imagesCoveredByQR.contains(imageURL.path) {
+            rawEntries.append(ActionEntry(
+                kind: .qrCode,
+                label: "活动海报 / 扫码图",
+                value: "",
+                isShortURL: false,
+                verifiedInSource: true,
+                imagePath: imageURL.path
+            ))
+        }
+
+        let cleanedGuide = participationGuide.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedGuide.isEmpty {
+            rawEntries.append(ActionEntry(
+                kind: .steps,
+                label: "参与方式",
+                value: cleanedGuide
+            ))
+        }
+
+        var verification = DeduplicationService.verifyActionEntries(rawEntries, sourceText: input.text, ocrText: ocrText)
+        // On screenshot/image imports with no real URL in text/OCR, drop hallucinated unverified links outright.
+        if !input.imageURLs.isEmpty {
+            let filtered = verification.entries.filter { entry in
+                if entry.kind == .link && !entry.verifiedInSource {
+                    return false
+                }
+                return true
+            }
+            let stillHasUnverified = filtered.contains { ($0.kind == .link || $0.kind == .couponCode || $0.kind == .passphrase) && !$0.verifiedInSource }
+            verification = (filtered, stillHasUnverified)
+        }
+        let combinedSource = "\(input.text)\n\(ocrText)"
+        let sourceHasExplicitTime = Self.containsExplicitTimeExpression(in: combinedSource)
+        let sourceHasDeadlineCue = input.imageURLs.isEmpty
+            ? sourceHasExplicitTime
+            : Self.containsExplicitDeadlineOrMonthCue(in: combinedSource)
+        var parsedStart = sourceHasExplicitTime ? Self.parseDateString(startTimeRaw) : nil
+        let parsedExpire = sourceHasDeadlineCue ? Self.parseDateString(expireTimeRaw) : nil
+        // Never display a start time equal to or after the expiration time (common 3B artifact on "12月31日前").
+        if let start = parsedStart, let expire = parsedExpire, start >= expire {
+            parsedStart = nil
+        }
+        let effectiveRawTime = sourceHasDeadlineCue ? rawTimeText.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let clampedConfidence = min(1.0, max(0.0, confidence))
+        let needsReview = effectiveIsDeal && (
+            clampedConfidence < 0.72
+            || verification.hasUnverifiedCodeOrLink
+            || (parsedExpire == nil && verification.entries.isEmpty)
+        )
+
+        var resolvedOfferKind = OfferKind.fromModelOutput(offerKindRaw)
+        let parsedTiers = Self.parseTiers(from: tiersSummary)
+        let hasDirectRedeemCode = verification.entries.contains { $0.kind == .couponCode || $0.kind == .passphrase }
+        if effectiveIsDeal && resolvedOfferKind == .campaign {
+            if Self.shouldNormalizeCampaignToReward(
+                sourceText: combinedSource,
+                hasDirectRedeemCode: hasDirectRedeemCode,
+                isCompletionNotice: isCompletionNotice,
+                targetValue: max(0, targetValue),
+                tiersCount: parsedTiers.count
+            ) {
+                resolvedOfferKind = .reward
+            }
+        } else if effectiveIsDeal && resolvedOfferKind == .reward && !hasDirectRedeemCode && !isCompletionNotice {
+            // Promote enrollment-gated spend-progression screenshots (e.g. "消费进阶" + "点击报名") to Campaign.
+            let isSpendEnrollmentCampaign = combinedSource.contains("报名")
+                && (combinedSource.contains("消费进阶") || combinedSource.contains("累计消费") || combinedSource.contains("消费达标") || combinedSource.contains("刷卡达标"))
+            if isSpendEnrollmentCampaign {
+                resolvedOfferKind = .campaign
+            }
+        }
+
+        let campaignDetails: CampaignDetails?
+        if effectiveIsDeal && resolvedOfferKind == .campaign {
+            var recurrence = CampaignRecurrence.fromModelOutput(recurrenceRaw)
+            let hasExplicitRecurringCue = combinedSource.contains("每月")
+                || combinedSource.contains("月月")
+                || combinedSource.contains("每周")
+                || combinedSource.contains("每日")
+                || combinedSource.contains("每天")
+                || combinedSource.contains("每期")
+                || combinedSource.contains("每周")
+            let hasSingleMonthCue = combinedSource.contains("本月")
+                || combinedSource.contains("当月")
+                || combinedSource.range(of: #"(?<!每)\d{1,2}月(?!底前.*每月)"#, options: .regularExpression) != nil
+            if recurrence == .monthly && !hasExplicitRecurringCue && hasSingleMonthCue {
+                recurrence = .oneTime
+            }
+
+            var unit = ProgressUnit.fromModelOutput(progressUnitRaw)
+            let cleanTarget = max(0, targetValue)
+            let effectiveTarget = cleanTarget > 0 ? cleanTarget : (parsedTiers.map(\.targetValue).max() ?? 0)
+            // Detect mileage/points accumulation targets (e.g., "刷卡累计1500里程获赠500里程") so they show as miles/points rather than ¥.
+            let isMilesOrPointsTarget = combinedSource.range(
+                of: #"(累计|满|达|刷卡)\s*\d[\d,\.]*\s*(里程|积分|积点)"#,
+                options: .regularExpression
+            ) != nil
+            let hasMoneySpendTarget = combinedSource.range(
+                of: #"(累计|消费|单笔|实付)?\s*(满|达)\s*\d[\d,\.]*\s*(万|千)?\s*(元|美元|USD)"#,
+                options: .regularExpression
+            ) != nil
+            if effectiveTarget > 0 && isMilesOrPointsTarget && !hasMoneySpendTarget {
+                unit = .points
+            }
+            // Sanity correction: bank spend targets like 1500 / 5000 / 30000 are currency amounts, not transaction counts.
+            if unit == .count && effectiveTarget >= 200 {
+                unit = .cny
+            }
+            // Sanity correction: small action/bill-view counts (e.g., target=1 for "查看账单") are counts, not ¥1.
+            let hasSmallMoneyCue = combinedSource.range(of: #"(满|达|实付|消费)\s*[1-5](\.\d+)?\s*元|[1-5]元购"#, options: .regularExpression) != nil
+            let hasActionCountCue = combinedSource.contains("查看账单")
+                || combinedSource.contains("打卡")
+                || combinedSource.contains("签到")
+                || combinedSource.contains("登录")
+                || combinedSource.range(of: #"\d+\s*[笔次]"#, options: .regularExpression) != nil
+            if unit == .cny && effectiveTarget > 0 && effectiveTarget <= 5 && hasActionCountCue && !hasSmallMoneyCue {
+                unit = .count
+            }
+            // Campaigns with no numeric threshold should display as checklist rather than "¥0 / ¥0".
+            let resolvedUnit: ProgressUnit
+            if effectiveTarget <= 0 && parsedTiers.isEmpty && (unit == .cny || unit == .usd) {
+                resolvedUnit = .checklist
+            } else if effectiveTarget > 0 && unit == .checklist {
+                resolvedUnit = .cny
+            } else {
+                resolvedUnit = unit
+            }
+
+            let cleanedReward = rewardDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            let initialStage: CampaignStage = (combinedSource.contains("报名") && !isCompletionNotice) ? .pendingEnrollment : .inProgress
+
+            campaignDetails = CampaignDetails(
+                recurrence: recurrence,
+                recurrenceNote: recurrence == .oneTime ? "" : recurrenceNote.trimmingCharacters(in: .whitespacesAndNewlines),
+                stage: initialStage,
+                progressUnit: resolvedUnit,
+                currentValue: 0,
+                targetValue: effectiveTarget,
+                tiers: parsedTiers,
+                rewardDescription: cleanedReward.isEmpty ? benefitSummary.trimmingCharacters(in: .whitespacesAndNewlines) : cleanedReward,
+                payoutTiming: payoutTiming.trimmingCharacters(in: .whitespacesAndNewlines),
+                periodKey: recurrence.currentPeriodKey(date: input.receivedAt)
+            )
+        } else {
+            campaignDetails = nil
+        }
+
+        return DealAnalysisResult(
+            isDeal: effectiveIsDeal,
+            offerKind: resolvedOfferKind,
+            campaignDetails: campaignDetails,
+            isCompletionNotice: isCompletionNotice,
+            completedCampaignHint: completedCampaignHint.trimmingCharacters(in: .whitespacesAndNewlines),
+            confidence: clampedConfidence,
+            reason: effectiveReason,
+            issuerName: normalizedIssuer,
+            domain: resolvedDomain,
+            title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+            benefitSummary: benefitSummary.trimmingCharacters(in: .whitespacesAndNewlines),
+            conditions: conditions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+            startTime: parsedStart,
+            expireTime: parsedExpire,
+            rawTimeText: effectiveRawTime,
+            actionEntries: verification.entries,
+            needsReview: needsReview,
+            ocrText: ocrText,
+            providerName: providerName
+        )
+    }
+
+    // MARK: - Deterministic Guardrail Predicates & Parsers
+
+    /// Rejects routine points-burn marketing (e.g., "积分抵现金/积分抵扣", "4800积分兑大米/牙膏") that asks the user
+    /// to spend their own points without extra bank subsidy, while preserving bonus-point campaigns, expiry alerts,
+    /// symbolic-cost rebates (e.g., "6积分兑乘车券享返现"), and premium travel/health perks.
+    public static func isRoutinePointsBurnPromo(sourceText: String) -> Bool {
+        let hasNetPositiveOrUrgentCue = sourceText.range(
+            of: #"(加赠|加送|额外送|额外赠|再送|再赠|多送|额外返|双倍积分|多倍积分|\d+倍积分|赠\d*里程|送里程|即将到期|到期提醒|零点到期|满\d+元?立减|立减金|刷卡金|返现|免费兑换|贵宾厅|接送机|体检|洁牙|洗牙|机票优惠券)"#,
+            options: .regularExpression
+        ) != nil
+        if hasNetPositiveOrUrgentCue {
+            return false
+        }
+
+        // 1. Standard points-for-cash offset promos ("积分抵现", "积分抵现金", "积分抵扣", "积分当钱花").
+        let isPointsOffset = sourceText.range(
+            of: #"(积分抵现金|积分抵现|积分抵扣|积分当钱花|1000积分抵1元)"#,
+            options: .regularExpression
+        ) != nil
+        if isPointsOffset {
+            return true
+        }
+
+        // 2. High-points mall exchange for everyday groceries/goods (e.g., "4800积分兑大米/牙膏").
+        let isHighPointsGoodsExchange = sourceText.range(
+            of: #"\d{3,}\s*积分\s*(?:可)?兑(?:换)?[^\n]{0,20}(大米|牙膏|纸巾|洗衣液|食用油|粮油|日用)"#,
+            options: .regularExpression
+        ) != nil
+        return isHighPointsGoodsExchange
+    }
+
+    /// Prevents retail/pharmacy/delivery ads (e.g. 【京东买药】【抖音商城】【美团外卖】) from being misattributed to
+    /// an affiliated payment channel (京东支付/抖音支付/美团支付) when the message contains no payment-channel mention.
+    public static func isUnbackedRetailPaymentAttribution(issuer: String, sourceText: String) -> Bool {
+        let retailPaymentChannels = ["京东支付", "美团支付", "抖音支付"]
+        guard retailPaymentChannels.contains(issuer) else { return false }
+        if sourceText.contains(issuer) { return false }
+        let hasPaymentContext = sourceText.range(
+            of: #"(支付|付款|买单|立减金|刷卡金|银行卡|信用卡|借记卡|绑卡|收银台)"#,
+            options: .regularExpression
+        ) != nil
+        return !hasPaymentContext
+    }
+
+    /// Rejects missing or generic non-institution issuer names typical of fake "积分清零" phishing SMS.
+    public static func isGenericOrSuspiciousIssuer(_ rawIssuer: String) -> Bool {
+        let compact = rawIssuer
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+            .lowercased()
+        guard !compact.isEmpty else { return true }
+        let blocked: Set<String> = [
+            "银行", "信用卡", "卡组织", "支付平台", "航司", "航空公司",
+            "用户通知", "系统通知", "扣除提示", "余额变动", "积分通知",
+            "品兑好货", "积分商城", "未知", "未知机构", "未注明机构", "其他"
+        ]
+        return blocked.contains(compact)
+    }
+
+    /// Deterministic guard correcting small-model (3B) over-classification of instant vouchers/earned perks as campaigns.
+    public static func shouldNormalizeCampaignToReward(
+        sourceText: String,
+        hasDirectRedeemCode: Bool,
+        isCompletionNotice: Bool,
+        targetValue: Double,
+        tiersCount: Int
+    ) -> Bool {
+        // 1. Any message delivering a concrete coupon code / passphrase is directly redeemable.
+        if hasDirectRedeemCode {
+            return true
+        }
+
+        // 2. Check whether the text asks the user to complete a future spend/enrollment task.
+        let requiresFutureTask = sourceText.range(
+            of: #"(报名后|点击.*报名|消费进阶|累计消费满|消费满\s*\d+|单笔满\s*\d+|满\s*\d+.*返|满\s*\d+.*减|达标后|笔笔返|每[周月日]消费|每周[一二三四五六日天]|月月刷|月月达标|挑战赛|缴存即可)"#,
+            options: .regularExpression
+        ) != nil
+
+        // 3. Already-earned / delivered / expiring perks and instant one-click redemptions -> Reward.
+        let alreadyEarnedOrInstant = isCompletionNotice || sourceText.range(
+            of: #"(已达标|已满足.*条件|优惠券到账|已到账|可享无限次|尚未使用|待领取|待使用|里程将在.*到期|积分.*到期|1分起购|0元购|老客回馈.*红包|积分兑|积分抵现|积分抵扣)"#,
+            options: .regularExpression
+        ) != nil
+        if alreadyEarnedOrInstant && !requiresFutureTask {
+            return true
+        }
+
+        // 4. Zero-threshold, non-tiered items without any enrollment/spend/recurring cues are instant rewards.
+        if targetValue <= 0 && tiersCount == 0 && !requiresFutureTask && !sourceText.contains("报名") {
+            return true
+        }
+
+        return false
+    }
+
+    public static func parseTiers(from rawList: [String]) -> [CampaignTier] {
+        var tiers: [CampaignTier] = []
+        for raw in rawList {
+            let normalized = raw.replacingOccurrences(of: "：", with: ":")
+            let parts = normalized.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let numStr = String(parts[0]).replacingOccurrences(of: ",", with: "")
+                .components(separatedBy: CharacterSet(charactersIn: "0123456789.").inverted)
+                .joined()
+            if let value = Double(numStr), value > 0 {
+                let reward = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !reward.isEmpty {
+                    tiers.append(CampaignTier(targetValue: value, rewardDescription: reward))
+                }
+            }
+        }
+        return tiers.sorted { $0.targetValue < $1.targetValue }
+    }
+
+    public static func isPlaceholderURL(_ raw: String) -> Bool {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let placeholderHosts = ["example.com", "example.org", "example.net", "your-link.com", "placeholder.com", "xxx.com"]
+        return placeholderHosts.contains { low.contains($0) }
+    }
+
+    /// Rejects OCR brand logo phrases (e.g., "BAXK OF CHEXA") and plain Chinese discount prose (e.g., "返20元")
+    /// that small multimodal models occasionally misclassify as coupon codes.
+    public static func isLikelyBrandOrNoiseCode(_ code: String) -> Bool {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasPassphraseSymbol = trimmed.contains("#") || trimmed.contains("￥") || trimmed.contains("¥")
+        if hasPassphraseSymbol {
+            return false
+        }
+        // Plain Chinese benefit phrases like "返20元" or "立减5元" are not coupon codes.
+        let hasChinese = trimmed.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+        if hasChinese {
+            return true
+        }
+        if trimmed.contains(" ") {
+            let hasDigit = trimmed.rangeOfCharacter(from: .decimalDigits) != nil
+            if !hasDigit {
+                let stripped = trimmed.replacingOccurrences(of: " ", with: "")
+                let asciiLetters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                if !stripped.isEmpty && stripped.unicodeScalars.allSatisfy({ asciiLetters.contains($0) }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Checks whether screenshot OCR text actually states a deadline or active month (not merely a bare message header
+    /// publish timestamp like "2026/12/10 20:10" or phone status-bar clock "20:47").
+    public static func containsExplicitDeadlineOrMonthCue(in text: String) -> Bool {
+        let pattern = #"(\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|(至|到|截止|[-~])\s*\d{1,2}\.\d{1,2}|\d{4}\.\d{1,2}\.\d{1,2}|[（(]\d{1,2}月[）)]|(?<!每)\d{1,2}月(底|份|内|通过|消费|活动|截止|有效|前)|有效期|截止|前[可领下兑报名]|内有效|本月|月底|今日|今晚|明天|明日|周[一二三四五六日天]|星期[一二三四五六日天]|\d+天内|\d+小时内)"#
+        return text.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// Checks whether the raw source text actually mentions a date, deadline, or relative time cue,
+    /// preventing small on-device models from echoing the anchor timestamp as a fake expiration date.
+    public static func containsExplicitTimeExpression(in text: String) -> Bool {
+        let pattern = #"(\d{4}[-/\.年]\d{1,2}|\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|(至|到|截止|[-~])\s*\d{1,2}\.\d{1,2}|(?<!每)\d{1,2}月(底|份|内|通过|消费|活动|截止|有效|前)|有效期为?\d{1,2}月|\d{1,2}:\d{2}|今天|今日|今晚|明天|明日|明晚|后天|本周|本周末|本月|月底|下周|下月|周[一二三四五六日天]|星期[一二三四五六日天]|截止|有效期|有效|前[可领下兑]|内有效|\d+天内|\d+小时内)"#
+        return text.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    public static func parseDateString(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let iso = ISO8601DateFormatter()
+        if let date = iso.date(from: trimmed) { return date }
+
+        let formats = [
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd HH:mm",
+            "yyyy/MM/dd HH:mm",
+            "yyyy.MM.dd HH:mm",
+            "yyyy-MM-dd",
+            "yyyy/MM/dd",
+            "yyyy.MM.dd"
+        ]
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        for format in formats {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: trimmed) {
+                if format == "yyyy-MM-dd" || format == "yyyy/MM/dd" || format == "yyyy.MM.dd" {
+                    return Calendar.current.date(bySettingHour: 23, minute: 59, second: 0, of: date) ?? date
+                }
+                return date
+            }
+        }
+        return nil
+    }
+}
