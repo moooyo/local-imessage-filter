@@ -7,6 +7,18 @@ public enum DuplicateMatch: Sendable {
     case similarDeal(DealItem)
 }
 
+public struct GrayZoneCandidate: Sendable {
+    public let existing: DealItem
+    public let titleSimilarity: Double
+    public let benefitSimilarity: Double
+
+    public init(existing: DealItem, titleSimilarity: Double, benefitSimilarity: Double) {
+        self.existing = existing
+        self.titleSimilarity = titleSimilarity
+        self.benefitSimilarity = benefitSimilarity
+    }
+}
+
 public enum DeduplicationService {
     private static let shortURLHosts: Set<String> = [
         "t.cn", "dpurl.cn", "u.jd.com", "3.cn", "m.tb.cn", "e.tb.cn",
@@ -139,6 +151,65 @@ public enum DeduplicationService {
         }
 
         return .unique
+    }
+
+    /// Finds active same-issuer deals that fall into the semantic gray zone (too dissimilar for automatic
+    /// Jaccard merge, yet plausibly the same offer described differently across SMS vs. WeChat poster).
+    /// Distinct coupon codes and non-overlapping expiry periods are strictly excluded.
+    public static func findGrayZoneCandidates(
+        for candidate: DealItem,
+        in existingDeals: [DealItem],
+        limit: Int = 2
+    ) -> [GrayZoneCandidate] {
+        guard candidate.status != .expired, limit > 0 else { return [] }
+        let candidateIssuer = normalize(IssuerRegistry.canonicalName(for: candidate.issuerName))
+        guard !candidateIssuer.isEmpty else { return [] }
+
+        let candidateCodes = codeTokens(of: candidate)
+        let candidateTitle = normalize(candidate.title)
+        let candidateBenefit = normalize(candidate.benefitSummary)
+
+        var matches: [GrayZoneCandidate] = []
+        for existing in existingDeals where existing.status != .expired && existing.id != candidate.id {
+            let existingCodes = codeTokens(of: existing)
+            if !candidateCodes.isEmpty && !existingCodes.isEmpty && candidateCodes.isDisjoint(with: existingCodes) {
+                continue
+            }
+            if let candExp = candidate.expireTime, candExp < existing.discoveredAt {
+                continue
+            }
+            if let existExp = existing.expireTime, existExp < candidate.discoveredAt {
+                continue
+            }
+
+            let existingIssuer = normalize(IssuerRegistry.canonicalName(for: existing.issuerName))
+            let sameIssuer = candidateIssuer == existingIssuer
+                || candidateIssuer.contains(existingIssuer)
+                || existingIssuer.contains(candidateIssuer)
+            guard sameIssuer else { continue }
+
+            let closeExpiry = areExpiryWindowsClose(candidate.expireTime, existing.expireTime)
+            guard closeExpiry else { continue }
+
+            let bothExplicitCloseExpiry: Bool = {
+                guard let a = candidate.expireTime, let b = existing.expireTime else { return false }
+                return abs(a.timeIntervalSince(b)) <= 3 * 24 * 3600
+            }()
+            let withinWindow = bothExplicitCloseExpiry
+                || abs(candidate.discoveredAt.timeIntervalSince(existing.discoveredAt)) <= 21 * 24 * 3600
+            guard withinWindow else { continue }
+
+            let titleSim = jaccardBigrams(candidateTitle, normalize(existing.title))
+            let benefitSim = jaccardBigrams(candidateBenefit, normalize(existing.benefitSummary))
+
+            // Gray zone: below deterministic auto-merge (0.55) yet sharing meaningful title or benefit overlap.
+            if (titleSim >= 0.18 && titleSim < 0.55) || (benefitSim >= 0.30 && titleSim < 0.55) {
+                matches.append(GrayZoneCandidate(existing: existing, titleSimilarity: titleSim, benefitSimilarity: benefitSim))
+            }
+        }
+
+        matches.sort { max($0.titleSimilarity, $0.benefitSimilarity) > max($1.titleSimilarity, $1.benefitSimilarity) }
+        return Array(matches.prefix(limit))
     }
 
     /// Merges a newly detected duplicate into an existing deal without overwriting user edits.

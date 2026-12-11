@@ -127,6 +127,123 @@ private struct AFMDenseBatchTriage {
 }
 
 @Generable
+private struct AFMDuplicateVerdict {
+    @Guide(description: "这两条记录是否描述同一个机构发起的同一个优惠活动或同一份权益（允许短信与微信海报措辞不同，但不同月份期次、不同档位或不同券码必须为 false）")
+    var isSameOffer: Bool
+}
+
+@Generable
+private struct AFMIntentAndKind {
+    @Guide(description: "先思考消息意图，六选一：actionable_deal（银行/卡组织/支付平台/航司发起的真实优惠、返现、满减、免息或净赚返现分期、立减金券码、贵宾厅或积分里程礼遇）、card_or_limit_ad（办新卡、升级卡、提额、仅利息或手续费打折的分期/贷款）、enrollment_receipt（纯已报名回执）、auto_credited_notice（无需操作的自动入账通知）、insurance_or_wealth（保险/理财/基金推广）、other_noise（验证码、动账/账单提醒、常规积分抵现、钓鱼短信、或非目标机构商品广告）")
+    var messageType: String
+
+    @Guide(description: "一句话简述判定理由")
+    var reason: String
+
+    @Guide(description: "仅当 messageType 为 actionable_deal 时为 true，其余一律为 false")
+    var isDeal: Bool
+
+    @Guide(description: "判定置信度 0.0 到 1.0")
+    var confidence: Double
+
+    @Guide(description: "所属大类四选一：银行、卡组织、支付平台、航司；非目标优惠留空")
+    var domain: String
+
+    @Guide(description: "规范发起机构名（如招商银行、中国农业银行、美国运通、微信支付、中国国航）；非目标优惠留空")
+    var issuerName: String
+
+    @Guide(description: "二选一：需先累计消费满X元/满X笔/报名刷卡达标后才发奖填 campaign；已达标直接领券/凭码兑换/到期提醒/直接立减填 reward；非目标优惠留空")
+    var offerKind: String
+}
+
+@Generable
+private struct AFMRewardExtraction {
+    @Guide(description: "精炼奖励标题（突出立减/返现/券码或权益核心价值）")
+    var title: String
+
+    @Guide(description: "一句话核心优惠力度摘要")
+    var benefitSummary: String
+
+    @Guide(description: "门槛与使用限制条件列表，无则空数组")
+    var conditions: [String]
+
+    @Guide(description: "仅原文明确写出开始/开抢时间时填 YYYY-MM-DD HH:mm 或 YYYY-MM-DD；无则空字符串")
+    var startTime: String
+
+    @Guide(description: "仅原文明确写出截止日期、月份或相对有效期时填 YYYY-MM-DD HH:mm 或 YYYY-MM-DD；无则空字符串，严禁填基准时间")
+    var expireTime: String
+
+    @Guide(description: "原文时间描述片段，无则空字符串")
+    var rawTimeText: String
+
+    @Guide(description: "仅填原文纯优惠码、兑换码或口令（不填URL，不填银行英文Logo），无则空数组")
+    var codesAndPassphrases: [String]
+
+    @Guide(description: "原文或图片中出现的精确活动/领取 URL（严禁编造），无则空数组")
+    var links: [String]
+
+    @Guide(description: "若该消息宣布某项活动已达标并可领奖，填 true，否则 false")
+    var isCompletionNotice: Bool
+
+    @Guide(description: "isCompletionNotice 为 true 时填写达成的原活动简称，否则留空")
+    var completedCampaignHint: String
+
+    @Guide(description: "一句话简明领取/使用入口（不要分步编号，已有明确链接/券码可留空）")
+    var participationGuide: String
+}
+
+@Generable
+private struct AFMCampaignExtraction {
+    @Guide(description: "精炼活动标题（突出活动名与核心奖励）")
+    var title: String
+
+    @Guide(description: "一句话活动力度摘要")
+    var benefitSummary: String
+
+    @Guide(description: "参与门槛与限制条件列表，无则空数组")
+    var conditions: [String]
+
+    @Guide(description: "仅原文明确写出活动开始时间时填 YYYY-MM-DD HH:mm 或 YYYY-MM-DD；无则空字符串")
+    var startTime: String
+
+    @Guide(description: "仅原文明确写出截止日期、月份或日期区间时填结束日 YYYY-MM-DD HH:mm 或 YYYY-MM-DD；无则空字符串，严禁填基准时间")
+    var expireTime: String
+
+    @Guide(description: "原文时间描述片段，无则空字符串")
+    var rawTimeText: String
+
+    @Guide(description: "周期四选一：one_time（一次性/单月）、daily（每日）、weekly（每周）、monthly（每月/月月刷）")
+    var recurrence: String
+
+    @Guide(description: "周期补充说明（如每周三、每月限1次），无则留空")
+    var recurrenceNote: String
+
+    @Guide(description: "任务门槛单位五选一：cny（满X元人民币）、usd（满X美元）、count（满X笔/次）、points（累计X里程/积分）、checklist（无具体数值门槛）")
+    var progressUnit: String
+
+    @Guide(description: "需要消费达标的任务门槛数值（如满20000元填 20000，满3笔填 3）。严禁填入奖励金额；无数值门槛填 0")
+    var targetValue: Double
+
+    @Guide(description: "存在多档位时填“数值:奖励”数组（如 [\"5000:10元刷卡金\", \"20000:50元刷卡金\"]）；无则空数组")
+    var tiersSummary: [String]
+
+    @Guide(description: "达标后的奖励内容（如 50元刷卡金、800元机票券）")
+    var rewardDescription: String
+
+    @Guide(description: "奖励发放时间或领取规则（如 次月15日前入账），无则留空")
+    var payoutTiming: String
+
+    @Guide(description: "原文或图片中的精确报名/活动 URL（严禁编造），无则空数组")
+    var links: [String]
+
+    @Guide(description: "原文纯口令或优惠码（不填URL），无则空数组")
+    var codesAndPassphrases: [String]
+
+    @Guide(description: "一句话简明报名/参与路径（不要分步编号）")
+    var participationGuide: String
+}
+
+@Generable
 private struct AFMDealExtraction {
     @Guide(description: "先思考消息意图，六选一：actionable_deal（银行/卡组织、各类支付平台、或航司发起的真实优惠/返现/满减/免息分期或净赚返现分期/立减金券码/贵宾厅或积分里程礼遇）、card_or_limit_ad（办新卡、升级白金卡、临时/固定额度提升邀请、仅利息或手续费打折但用户仍需付费的现金分期/账单分期/贷款备用金）、enrollment_receipt（纯“已成功报名/无需重复报名”回执）、auto_credited_notice（已触发返现并提示“预计X日内自动入账”）、insurance_or_wealth（保险如苏惠保/车险、理财、基金推广）、other_noise（验证码、普通消费/账单/还款通知、或非银行/卡组织/支付平台/航司的普通商品/运营商广告）")
     var messageType: String
@@ -955,62 +1072,212 @@ public final class AIAnalyzerService: Sendable {
             }
         }
 
-        // Stage 2: Full structured extraction only for hit deals (or multimodal image / hinted re-analysis).
+        // Stage 2A: Lightweight intent, issuer & offerKind routing pass.
+        // Short-circuits immediately on non-actionable noise (~75% fewer output tokens on rejected ads)
+        // and routes real deals to a dedicated Reward or Campaign schema to eliminate cross-field bleed.
         let session = LanguageModelSession(model: model, instructions: instructions)
-        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 560)
+        let routeOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 160)
 
-        let extracted: AFMDealExtraction
+        let routed: AFMIntentAndKind
         if #available(macOS 27.0, *), model.capabilities.contains(.vision), !input.imageURLs.isEmpty {
             let images = Array(input.imageURLs.prefix(3))
-            let response = try await session.respond(generating: AFMDealExtraction.self, options: options) {
+            let response = try await session.respond(generating: AFMIntentAndKind.self, options: routeOptions) {
                 promptBody
                 for imageURL in images {
                     Attachment(imageURL: imageURL)
                 }
             }
-            extracted = response.content
+            routed = response.content
         } else {
-            let response = try await session.respond(to: promptBody, generating: AFMDealExtraction.self, options: options)
-            extracted = response.content
+            let response = try await session.respond(to: promptBody, generating: AFMIntentAndKind.self, options: routeOptions)
+            routed = response.content
         }
 
         let nonActionableTypes: Set<String> = [
             "card_or_limit_ad", "card_apply_ad", "enrollment_receipt",
             "auto_credited_notice", "insurance_or_wealth", "other_noise"
         ]
-        let extractedIsDeal = extracted.isDeal && !nonActionableTypes.contains(extracted.messageType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        let routedIsDeal = routed.isDeal && !nonActionableTypes.contains(routed.messageType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 
-        return finalizeResult(
-            isDeal: extractedIsDeal,
-            offerKindRaw: extracted.offerKind,
-            recurrenceRaw: extracted.recurrence,
-            recurrenceNote: extracted.recurrenceNote,
-            progressUnitRaw: extracted.progressUnit,
-            targetValue: extracted.targetValue,
-            tiersSummary: extracted.tiersSummary,
-            rewardDescription: extracted.rewardDescription,
-            payoutTiming: extracted.payoutTiming,
-            isCompletionNotice: extracted.isCompletionNotice,
-            completedCampaignHint: extracted.completedCampaignHint,
-            confidence: extracted.confidence,
-            reason: extracted.reason,
-            domainRaw: extracted.domain,
-            issuerRaw: extracted.issuerName,
-            title: extracted.title,
-            benefitSummary: extracted.benefitSummary,
-            conditions: extracted.conditions,
-            startTimeRaw: extracted.startTime,
-            expireTimeRaw: extracted.expireTime,
-            rawTimeText: extracted.rawTimeText,
-            codes: extracted.codesAndPassphrases,
-            links: extracted.links,
-            participationGuide: extracted.participationGuide,
-            detectedQRCodes: detectedQRCodes,
-            input: input,
-            ocrText: ocrText,
-            settings: settings,
-            providerName: providerLabel
-        )
+        if !routedIsDeal {
+            return finalizeResult(
+                isDeal: false,
+                offerKindRaw: routed.offerKind,
+                recurrenceRaw: "",
+                recurrenceNote: "",
+                progressUnitRaw: "",
+                targetValue: 0,
+                tiersSummary: [],
+                rewardDescription: "",
+                payoutTiming: "",
+                isCompletionNotice: false,
+                completedCampaignHint: "",
+                confidence: routed.confidence,
+                reason: routed.reason,
+                domainRaw: routed.domain,
+                issuerRaw: routed.issuerName,
+                title: "",
+                benefitSummary: "",
+                conditions: [],
+                startTimeRaw: "",
+                expireTimeRaw: "",
+                rawTimeText: "",
+                codes: [],
+                links: [],
+                participationGuide: "",
+                detectedQRCodes: detectedQRCodes,
+                input: input,
+                ocrText: ocrText,
+                settings: settings,
+                providerName: providerLabel
+            )
+        }
+
+        // Stage 2B: Reuse the prefilled KV-cached session to extract only the fields belonging to the routed kind.
+        let resolvedKind = OfferKind.fromModelOutput(routed.offerKind)
+        if resolvedKind == .campaign {
+            let campaignOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 420)
+            let details = try await session.respond(
+                to: "请基于上述原文与图片，提取该【消费/任务达标活动（campaign）】的完整结构化字段。严禁将奖励金额填入 targetValue。",
+                generating: AFMCampaignExtraction.self,
+                options: campaignOptions
+            ).content
+
+            return finalizeResult(
+                isDeal: true,
+                offerKindRaw: "campaign",
+                recurrenceRaw: details.recurrence,
+                recurrenceNote: details.recurrenceNote,
+                progressUnitRaw: details.progressUnit,
+                targetValue: details.targetValue,
+                tiersSummary: details.tiersSummary,
+                rewardDescription: details.rewardDescription,
+                payoutTiming: details.payoutTiming,
+                isCompletionNotice: false,
+                completedCampaignHint: "",
+                confidence: routed.confidence,
+                reason: routed.reason,
+                domainRaw: routed.domain,
+                issuerRaw: routed.issuerName,
+                title: details.title,
+                benefitSummary: details.benefitSummary,
+                conditions: details.conditions,
+                startTimeRaw: details.startTime,
+                expireTimeRaw: details.expireTime,
+                rawTimeText: details.rawTimeText,
+                codes: details.codesAndPassphrases,
+                links: details.links,
+                participationGuide: details.participationGuide,
+                detectedQRCodes: detectedQRCodes,
+                input: input,
+                ocrText: ocrText,
+                settings: settings,
+                providerName: providerLabel
+            )
+        } else {
+            let rewardOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 320)
+            let details = try await session.respond(
+                to: "请基于上述原文与图片，提取该【即时奖励/券码/礼遇（reward）】的结构化字段。",
+                generating: AFMRewardExtraction.self,
+                options: rewardOptions
+            ).content
+
+            return finalizeResult(
+                isDeal: true,
+                offerKindRaw: "reward",
+                recurrenceRaw: "",
+                recurrenceNote: "",
+                progressUnitRaw: "",
+                targetValue: 0,
+                tiersSummary: [],
+                rewardDescription: "",
+                payoutTiming: "",
+                isCompletionNotice: details.isCompletionNotice,
+                completedCampaignHint: details.completedCampaignHint,
+                confidence: routed.confidence,
+                reason: routed.reason,
+                domainRaw: routed.domain,
+                issuerRaw: routed.issuerName,
+                title: details.title,
+                benefitSummary: details.benefitSummary,
+                conditions: details.conditions,
+                startTimeRaw: details.startTime,
+                expireTimeRaw: details.expireTime,
+                rawTimeText: details.rawTimeText,
+                codes: details.codesAndPassphrases,
+                links: details.links,
+                participationGuide: details.participationGuide,
+                detectedQRCodes: detectedQRCodes,
+                input: input,
+                ocrText: ocrText,
+                settings: settings,
+                providerName: providerLabel
+            )
+        }
+    }
+
+    /// Lightweight gray-zone LLM deduplication judge for same-issuer offers whose wording differs
+    /// across channels (e.g., bank SMS vs. WeChat forwarded poster). Safely defaults to `false` on errors.
+    public func judgeSameOffer(
+        candidate: DealItem,
+        existing: DealItem,
+        settings: AppSettings
+    ) async -> Bool {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let expA = existing.expireTime.map { formatter.string(from: $0) } ?? "未注明"
+        let expB = candidate.expireTime.map { formatter.string(from: $0) } ?? "未注明"
+
+        let instructions = """
+        你是优惠活动去重裁判。请判断下面两条来自同一机构的记录是否描述【同一个优惠活动或同一份权益】。
+        - 同一活动在短信与微信海报中措辞不同 → true
+        - 不同月份期次、不同消费档位、不同券码或明显不同的福利内容 → false
+        拿不准时宁可判 false（保留两条）。
+        """
+        let prompt = """
+        记录 A（已有）：
+        - 机构：\(existing.issuerName)
+        - 标题：\(existing.title)
+        - 力度：\(existing.benefitSummary)
+        - 截止：\(expA)
+        - 摘要：\(String(existing.rawText.prefix(160)))
+
+        记录 B（新发现）：
+        - 机构：\(candidate.issuerName)
+        - 标题：\(candidate.title)
+        - 力度：\(candidate.benefitSummary)
+        - 截止：\(expB)
+        - 摘要：\(String(candidate.rawText.prefix(160)))
+        """
+
+        do {
+            switch settings.aiEngineMode {
+            case .appleOnDevice, .applePCC:
+                let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+                guard model.isAvailable else { return false }
+                let session = LanguageModelSession(model: model, instructions: instructions)
+                let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 24)
+                let verdict = try await session.respond(to: prompt, generating: AFMDuplicateVerdict.self, options: options).content
+                return verdict.isSameOffer
+            case .cloudAPI:
+                let apiKey = KeychainService.loadAPIKey(for: settings.cloudProvider)
+                if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
+                    return false
+                }
+                struct VerdictJSON: Decodable { let isSameOffer: Bool }
+                let raw = try await invokeCloudProvider(
+                    settings: settings,
+                    apiKey: apiKey,
+                    systemPrompt: "\(instructions)\n严格只返回合法 JSON：{\"isSameOffer\": true} 或 {\"isSameOffer\": false}",
+                    userText: prompt,
+                    imageURLs: [],
+                    maxTokens: 32
+                )
+                return try decodeJSONWithQuoteRepair(VerdictJSON.self, from: raw).isSameOffer
+            }
+        } catch {
+            return false
+        }
     }
 
     // MARK: - Apple Private Cloud Compute (macOS 27+)

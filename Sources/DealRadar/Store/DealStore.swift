@@ -267,16 +267,10 @@ public final class DealStore {
             result = result.filter { $0.sourceKind == sourceFilter }
         }
 
-        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedQuery.isEmpty {
-            result = result.filter { deal in
-                deal.issuerName.lowercased().contains(trimmedQuery)
-                || deal.title.lowercased().contains(trimmedQuery)
-                || deal.benefitSummary.lowercased().contains(trimmedQuery)
-                || deal.rawText.lowercased().contains(trimmedQuery)
-                || (deal.campaign?.rewardDescription.lowercased().contains(trimmedQuery) ?? false)
-                || deal.actionEntries.contains(where: { $0.value.lowercased().contains(trimmedQuery) })
-            }
+            let ftsMatches = database.searchDealIDs(query: trimmedQuery)
+            result = result.filter { ftsMatches.contains($0.id) }
         }
 
         switch sortOrder {
@@ -1559,6 +1553,15 @@ public final class DealStore {
             }
 
             if validResults.count == 1, let result = validResults.first {
+                let candidatePreview = DealIngestionPipeline.buildDealItem(from: result, input: input, persistedImagePaths: persistedPaths)
+                if case .unique = DeduplicationService.findDuplicate(for: candidatePreview, in: deals) {
+                    let grayZone = DeduplicationService.findGrayZoneCandidates(for: candidatePreview, in: deals)
+                    for item in grayZone {
+                        if await aiAnalyzer.judgeSameOffer(candidate: candidatePreview, existing: item.existing, settings: settings) {
+                            return .duplicate(existing: item.existing, candidate: candidatePreview)
+                        }
+                    }
+                }
                 let ingested = DealIngestionPipeline.ingest(
                     result: result,
                     input: input,
@@ -1772,7 +1775,36 @@ public final class DealStore {
 
         let result: Result<DealAnalysisResult, Error>
         do {
-            result = .success(try await aiAnalyzer.analyze(input: input, settings: settings))
+            let analyzed = try await aiAnalyzer.analyze(input: input, settings: settings)
+            // Gray-zone cross-source deduplication refinement for live incoming messages.
+            if analyzed.isDeal {
+                let preview = DealIngestionPipeline.buildDealItem(from: analyzed, input: input, persistedImagePaths: message.attachmentPaths)
+                if case .unique = DeduplicationService.findDuplicate(for: preview, in: deals) {
+                    let grayZone = DeduplicationService.findGrayZoneCandidates(for: preview, in: deals)
+                    for item in grayZone {
+                        if await aiAnalyzer.judgeSameOffer(candidate: preview, existing: item.existing, settings: settings),
+                           let idx = deals.firstIndex(where: { $0.id == item.existing.id }) {
+                            var merged = DeduplicationService.merge(incoming: preview, into: deals[idx])
+                            if merged.status == .unused && !merged.isDone && merged.isExpiredOrStale() {
+                                merged.status = .expired
+                            }
+                            deals[idx] = merged
+                            try? database.upsertDeal(merged)
+                            recordLog(
+                                for: input,
+                                persistedPaths: message.attachmentPaths,
+                                outcome: .archived,
+                                reason: "灰区语义判重已合并到：\(item.existing.title)",
+                                errorMessage: nil,
+                                providerName: analyzed.providerName,
+                                linkedDealID: item.existing.id
+                            )
+                            return .analyzedNoDeal
+                        }
+                    }
+                }
+            }
+            result = .success(analyzed)
         } catch {
             result = .failure(error)
         }

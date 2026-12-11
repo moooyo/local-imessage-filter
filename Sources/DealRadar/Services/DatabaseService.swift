@@ -58,20 +58,17 @@ public final class DatabaseService: @unchecked Sendable {
         self.db = handle
         try execute("PRAGMA journal_mode = WAL;")
         try execute("PRAGMA synchronous = NORMAL;")
+        try execute("PRAGMA foreign_keys = ON;")
         try execute("PRAGMA busy_timeout = 3000;")
     }
 
-    private static let currentSchemaVersion = 2
+    private static let currentSchemaVersion = 3
 
     private func migrate() throws {
         try execute("""
-        CREATE TABLE IF NOT EXISTS deals (
-            id TEXT PRIMARY KEY,
-            discovered_at REAL NOT NULL,
-            status TEXT NOT NULL,
-            source_message_id TEXT,
-            content_hash TEXT,
-            payload BLOB NOT NULL
+        CREATE TABLE IF NOT EXISTS kv_store (
+            key TEXT PRIMARY KEY,
+            value BLOB NOT NULL
         );
         """)
         try execute("""
@@ -85,21 +82,118 @@ public final class DatabaseService: @unchecked Sendable {
         );
         """)
         try execute("""
-        CREATE TABLE IF NOT EXISTS kv_store (
-            key TEXT PRIMARY KEY,
-            value BLOB NOT NULL
+        CREATE TABLE IF NOT EXISTS deals (
+            id TEXT PRIMARY KEY,
+            discovered_at REAL NOT NULL,
+            status TEXT NOT NULL,
+            source_message_id TEXT,
+            content_hash TEXT,
+            payload BLOB NOT NULL
         );
         """)
-        try execute("CREATE INDEX IF NOT EXISTS idx_deals_discovered ON deals(discovered_at DESC);")
-        try execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON scan_logs(timestamp DESC);")
 
-        // Reset stale pre-release dev rows when the DealItem schema version changes.
-        let storedVersion = loadKVSync(key: "schema_version").flatMap { String(data: $0, encoding: .utf8) }.flatMap(Int.init) ?? 1
+        let storedVersion = loadKVSync(key: "schema_version")
+            .flatMap { String(data: $0, encoding: .utf8) }
+            .flatMap(Int.init) ?? 1
+
+        // Ensure relational columns exist on `deals` (additive migration preserves existing local data).
+        try ensureColumnExists(table: "deals", column: "offer_kind", definition: "TEXT NOT NULL DEFAULT 'reward'")
+        try ensureColumnExists(table: "deals", column: "domain", definition: "TEXT NOT NULL DEFAULT 'bank'")
+        try ensureColumnExists(table: "deals", column: "issuer_name", definition: "TEXT NOT NULL DEFAULT ''")
+        try ensureColumnExists(table: "deals", column: "title", definition: "TEXT NOT NULL DEFAULT ''")
+        try ensureColumnExists(table: "deals", column: "benefit_summary", definition: "TEXT NOT NULL DEFAULT ''")
+        try ensureColumnExists(table: "deals", column: "campaign_stage", definition: "TEXT")
+        try ensureColumnExists(table: "deals", column: "expire_time", definition: "REAL")
+        try ensureColumnExists(table: "deals", column: "updated_at", definition: "REAL NOT NULL DEFAULT 0")
+        try ensureColumnExists(table: "deals", column: "user_edited", definition: "INTEGER NOT NULL DEFAULT 0")
+        try ensureColumnExists(table: "deals", column: "source_kind", definition: "TEXT NOT NULL DEFAULT 'messages'")
+
+        // Relational child tables for indexed lookup by voucher code / link / campaign progress history.
+        try execute("""
+        CREATE TABLE IF NOT EXISTS deal_action_entries (
+            id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            label TEXT NOT NULL,
+            value TEXT NOT NULL,
+            is_short_url INTEGER NOT NULL DEFAULT 0,
+            verified_in_source INTEGER NOT NULL DEFAULT 1,
+            image_path TEXT,
+            FOREIGN KEY (deal_id) REFERENCES deals(id) ON DELETE CASCADE
+        );
+        """)
+        try execute("""
+        CREATE TABLE IF NOT EXISTS deal_progress_entries (
+            id TEXT PRIMARY KEY,
+            deal_id TEXT NOT NULL,
+            timestamp REAL NOT NULL,
+            value_after REAL NOT NULL,
+            delta REAL,
+            note TEXT NOT NULL,
+            source_label TEXT NOT NULL,
+            FOREIGN KEY (deal_id) REFERENCES deals(id) ON DELETE CASCADE
+        );
+        """)
+
+        // Native SQLite FTS5 trigram index for fast CJK + ASCII substring full-text search.
+        try execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS deals_fts USING fts5(
+            deal_id UNINDEXED,
+            issuer_name,
+            title,
+            benefit_summary,
+            raw_text,
+            action_values,
+            tokenize='trigram'
+        );
+        """)
+
+        try execute("CREATE INDEX IF NOT EXISTS idx_deals_discovered ON deals(discovered_at DESC);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_deals_domain_issuer ON deals(domain, issuer_name, status);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_deals_status_expire ON deals(status, expire_time);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_deals_source_msg ON deals(source_message_id);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_deals_content_hash ON deals(content_hash);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_action_entries_deal ON deal_action_entries(deal_id);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_action_entries_value ON deal_action_entries(value);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_progress_entries_deal ON deal_progress_entries(deal_id, timestamp DESC);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON scan_logs(timestamp DESC);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_logs_outcome_ts ON scan_logs(outcome, timestamp DESC);")
+
         if storedVersion < Self.currentSchemaVersion {
-            try execute("DELETE FROM deals;")
-            try execute("DELETE FROM scan_logs;")
-            try execute("DELETE FROM kv_store WHERE key = 'last_message_rowid';")
+            // Backfill relational columns, child tables, and FTS5 index from existing deal payloads.
+            let existingDeals = try loadAllDealsSync()
+            if !existingDeals.isEmpty {
+                try execute("BEGIN IMMEDIATE;")
+                do {
+                    for deal in existingDeals {
+                        try upsertDealSync(deal, manageTransaction: false)
+                    }
+                    try execute("COMMIT;")
+                } catch {
+                    try? execute("ROLLBACK;")
+                    throw error
+                }
+            }
             try saveKVSync(key: "schema_version", value: Data("\(Self.currentSchemaVersion)".utf8))
+        }
+    }
+
+    private func ensureColumnExists(table: String, column: String, definition: String) throws {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK else {
+            throw lastError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var exists = false
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let cStr = sqlite3_column_text(stmt, 1), String(cString: cStr) == column {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            try execute("ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
         }
     }
 
@@ -116,12 +210,70 @@ public final class DatabaseService: @unchecked Sendable {
 
     public func loadAllDeals() throws -> [DealItem] {
         try queue.sync {
-            let sql = "SELECT payload FROM deals ORDER BY discovered_at DESC;"
+            try loadAllDealsSync()
+        }
+    }
+
+    private func loadAllDealsSync() throws -> [DealItem] {
+        let sql = "SELECT payload FROM deals ORDER BY discovered_at DESC;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var items: [DealItem] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let bytes = sqlite3_column_blob(stmt, 0) {
+                let count = Int(sqlite3_column_bytes(stmt, 0))
+                let data = Data(bytes: bytes, count: count)
+                if let decoded = try? decoder.decode(DealItem.self, from: data) {
+                    items.append(decoded)
+                }
+            }
+        }
+        return items
+    }
+
+    /// Relational SQL query filtering directly on indexed columns without decoding unrelated rows.
+    public func queryDeals(
+        domain: DealDomain? = nil,
+        issuerName: String? = nil,
+        status: DealStatus? = nil,
+        offerKind: OfferKind? = nil
+    ) throws -> [DealItem] {
+        try queue.sync {
+            var clauses: [String] = []
+            var bindings: [String] = []
+
+            if let domain {
+                clauses.append("domain = ?")
+                bindings.append(domain.rawValue)
+            }
+            if let issuerName {
+                clauses.append("issuer_name = ?")
+                bindings.append(issuerName)
+            }
+            if let status {
+                clauses.append("status = ?")
+                bindings.append(status.rawValue)
+            }
+            if let offerKind {
+                clauses.append("offer_kind = ?")
+                bindings.append(offerKind.rawValue)
+            }
+
+            let whereSQL = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
+            let sql = "SELECT payload FROM deals \(whereSQL) ORDER BY discovered_at DESC;"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
                 throw lastError()
             }
             defer { sqlite3_finalize(stmt) }
+
+            for (idx, value) in bindings.enumerated() {
+                bindText(stmt, index: Int32(idx + 1), value: value)
+            }
 
             var items: [DealItem] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
@@ -137,15 +289,87 @@ public final class DatabaseService: @unchecked Sendable {
         }
     }
 
+    /// Full-text search across issuer, title, benefit summary, raw text, and action entries using FTS5 trigram.
+    /// Automatically handles 1–2 character CJK/ASCII queries via `LIKE` fallback since trigram requires >=3 chars.
+    public func searchDealIDs(query: String) -> Set<UUID> {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        return queue.sync {
+            let tokens = trimmed
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+            guard !tokens.isEmpty else { return [] }
+
+            let canUseTrigram = tokens.allSatisfy { $0.count >= 3 }
+            var stmt: OpaquePointer?
+
+            if canUseTrigram {
+                let ftsExpr = tokens
+                    .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }
+                    .joined(separator: " AND ")
+                let sql = "SELECT deal_id FROM deals_fts WHERE deals_fts MATCH ?1;"
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+                bindText(stmt, index: 1, value: ftsExpr)
+            } else {
+                // Short 1–2 char query (e.g. "招行", "50"): scan FTS text columns with LIKE.
+                let pattern = "%\(trimmed)%"
+                let sql = """
+                SELECT deal_id FROM deals_fts
+                WHERE issuer_name LIKE ?1
+                   OR title LIKE ?1
+                   OR benefit_summary LIKE ?1
+                   OR raw_text LIKE ?1
+                   OR action_values LIKE ?1;
+                """
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+                bindText(stmt, index: 1, value: pattern)
+            }
+
+            defer { sqlite3_finalize(stmt) }
+            var ids = Set<UUID>()
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let cStr = sqlite3_column_text(stmt, 0),
+                   let uuid = UUID(uuidString: String(cString: cStr)) {
+                    ids.insert(uuid)
+                }
+            }
+            return ids
+        }
+    }
+
     public func upsertDeal(_ deal: DealItem) throws {
         try queue.sync {
+            try upsertDealSync(deal, manageTransaction: true)
+        }
+    }
+
+    private func upsertDealSync(_ deal: DealItem, manageTransaction: Bool) throws {
+        if manageTransaction {
+            try execute("BEGIN IMMEDIATE;")
+        }
+        do {
             let data = try encoder.encode(deal)
             let sql = """
-            INSERT INTO deals (id, discovered_at, status, source_message_id, content_hash, payload)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO deals (
+                id, offer_kind, domain, issuer_name, title, benefit_summary,
+                status, campaign_stage, expire_time, discovered_at, updated_at,
+                user_edited, source_kind, source_message_id, content_hash, payload
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
             ON CONFLICT(id) DO UPDATE SET
-                discovered_at = excluded.discovered_at,
+                offer_kind = excluded.offer_kind,
+                domain = excluded.domain,
+                issuer_name = excluded.issuer_name,
+                title = excluded.title,
+                benefit_summary = excluded.benefit_summary,
                 status = excluded.status,
+                campaign_stage = excluded.campaign_stage,
+                expire_time = excluded.expire_time,
+                discovered_at = excluded.discovered_at,
+                updated_at = excluded.updated_at,
+                user_edited = excluded.user_edited,
+                source_kind = excluded.source_kind,
                 source_message_id = excluded.source_message_id,
                 content_hash = excluded.content_hash,
                 payload = excluded.payload;
@@ -156,39 +380,178 @@ public final class DatabaseService: @unchecked Sendable {
             }
             defer { sqlite3_finalize(stmt) }
 
-            bindText(stmt, index: 1, value: deal.id.uuidString)
-            sqlite3_bind_double(stmt, 2, deal.discoveredAt.timeIntervalSince1970)
-            bindText(stmt, index: 3, value: deal.status.rawValue)
-            bindOptionalText(stmt, index: 4, value: deal.sourceMessageID)
-            bindText(stmt, index: 5, value: deal.contentHash)
-            bindBlob(stmt, index: 6, data: data)
+            let dealID = deal.id.uuidString
+            bindText(stmt, index: 1, value: dealID)
+            bindText(stmt, index: 2, value: deal.offerKind.rawValue)
+            bindText(stmt, index: 3, value: deal.domain.rawValue)
+            bindText(stmt, index: 4, value: deal.issuerName)
+            bindText(stmt, index: 5, value: deal.title)
+            bindText(stmt, index: 6, value: deal.benefitSummary)
+            bindText(stmt, index: 7, value: deal.status.rawValue)
+            bindOptionalText(stmt, index: 8, value: deal.campaign?.stage.rawValue)
+            if let expireTime = deal.expireTime {
+                sqlite3_bind_double(stmt, 9, expireTime.timeIntervalSince1970)
+            } else {
+                sqlite3_bind_null(stmt, 9)
+            }
+            sqlite3_bind_double(stmt, 10, deal.discoveredAt.timeIntervalSince1970)
+            sqlite3_bind_double(stmt, 11, Date().timeIntervalSince1970)
+            sqlite3_bind_int(stmt, 12, deal.userEdited ? 1 : 0)
+            bindText(stmt, index: 13, value: deal.sourceKind.rawValue)
+            bindOptionalText(stmt, index: 14, value: deal.sourceMessageID)
+            bindText(stmt, index: 15, value: deal.contentHash)
+            bindBlob(stmt, index: 16, data: data)
 
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw lastError()
             }
+
+            try syncActionEntriesSync(for: deal)
+            try syncProgressEntriesSync(for: deal)
+            try syncFTSSync(for: deal)
+
+            if manageTransaction {
+                try execute("COMMIT;")
+            }
+        } catch {
+            if manageTransaction {
+                try? execute("ROLLBACK;")
+            }
+            throw error
         }
+    }
+
+    private func syncActionEntriesSync(for deal: DealItem) throws {
+        let dealID = deal.id.uuidString
+        try deleteByDealIDSync(table: "deal_action_entries", dealID: dealID)
+        guard !deal.actionEntries.isEmpty else { return }
+
+        let sql = """
+        INSERT INTO deal_action_entries (id, deal_id, kind, label, value, is_short_url, verified_in_source, image_path)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+        defer { sqlite3_finalize(stmt) }
+
+        for entry in deal.actionEntries {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            bindText(stmt, index: 1, value: entry.id.uuidString)
+            bindText(stmt, index: 2, value: dealID)
+            bindText(stmt, index: 3, value: entry.kind.rawValue)
+            bindText(stmt, index: 4, value: entry.label)
+            bindText(stmt, index: 5, value: entry.value)
+            sqlite3_bind_int(stmt, 6, entry.isShortURL ? 1 : 0)
+            sqlite3_bind_int(stmt, 7, entry.verifiedInSource ? 1 : 0)
+            bindOptionalText(stmt, index: 8, value: entry.imagePath)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
+    private func syncProgressEntriesSync(for deal: DealItem) throws {
+        let dealID = deal.id.uuidString
+        try deleteByDealIDSync(table: "deal_progress_entries", dealID: dealID)
+        guard let history = deal.campaign?.progressHistory, !history.isEmpty else { return }
+
+        let sql = """
+        INSERT INTO deal_progress_entries (id, deal_id, timestamp, value_after, delta, note, source_label)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+        defer { sqlite3_finalize(stmt) }
+
+        for entry in history {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            bindText(stmt, index: 1, value: entry.id.uuidString)
+            bindText(stmt, index: 2, value: dealID)
+            sqlite3_bind_double(stmt, 3, entry.timestamp.timeIntervalSince1970)
+            sqlite3_bind_double(stmt, 4, entry.valueAfter)
+            if let delta = entry.delta {
+                sqlite3_bind_double(stmt, 5, delta)
+            } else {
+                sqlite3_bind_null(stmt, 5)
+            }
+            bindText(stmt, index: 6, value: entry.note)
+            bindText(stmt, index: 7, value: entry.sourceLabel)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
+    private func syncFTSSync(for deal: DealItem) throws {
+        let dealID = deal.id.uuidString
+        try deleteByDealIDSync(table: "deals_fts", dealID: dealID)
+
+        let sql = """
+        INSERT INTO deals_fts (deal_id, issuer_name, title, benefit_summary, raw_text, action_values)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+        defer { sqlite3_finalize(stmt) }
+
+        let benefitPlusReward = [deal.benefitSummary, deal.campaign?.rewardDescription ?? ""]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let actionValues = deal.actionEntries.map(\.value).filter { !$0.isEmpty }.joined(separator: " ")
+
+        bindText(stmt, index: 1, value: dealID)
+        bindText(stmt, index: 2, value: deal.issuerName)
+        bindText(stmt, index: 3, value: deal.title)
+        bindText(stmt, index: 4, value: benefitPlusReward)
+        bindText(stmt, index: 5, value: deal.rawText)
+        bindText(stmt, index: 6, value: actionValues)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+    }
+
+    private func deleteByDealIDSync(table: String, dealID: String) throws {
+        let sql = "DELETE FROM \(table) WHERE deal_id = ?1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: dealID)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
     }
 
     public func deleteDeal(id: UUID) throws {
         try queue.sync {
-            let sql = "DELETE FROM deals WHERE id = ?1;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                throw lastError()
-            }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, index: 1, value: id.uuidString)
-            guard sqlite3_step(stmt) == SQLITE_DONE else {
-                throw lastError()
+            try execute("BEGIN IMMEDIATE;")
+            do {
+                let dealID = id.uuidString
+                try deleteByDealIDSync(table: "deals_fts", dealID: dealID)
+                let sql = "DELETE FROM deals WHERE id = ?1;"
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                    throw lastError()
+                }
+                defer { sqlite3_finalize(stmt) }
+                bindText(stmt, index: 1, value: dealID)
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    throw lastError()
+                }
+                try execute("COMMIT;")
+            } catch {
+                try? execute("ROLLBACK;")
+                throw error
             }
         }
     }
 
     public func deleteExpiredDeals() throws -> Int {
         try queue.sync {
-            let sql = "DELETE FROM deals WHERE status = 'expired';"
-            try execute(sql)
-            return Int(sqlite3_changes(db))
+            try execute("BEGIN IMMEDIATE;")
+            do {
+                try execute("DELETE FROM deals_fts WHERE deal_id IN (SELECT id FROM deals WHERE status = 'expired');")
+                try execute("DELETE FROM deals WHERE status = 'expired';")
+                let removed = Int(sqlite3_changes(db))
+                try execute("COMMIT;")
+                return removed
+            } catch {
+                try? execute("ROLLBACK;")
+                throw error
+            }
         }
     }
 
@@ -387,9 +750,19 @@ public final class DatabaseService: @unchecked Sendable {
 
     public func resetAllData() throws {
         try queue.sync {
-            try execute("DELETE FROM deals;")
-            try execute("DELETE FROM scan_logs;")
-            try execute("DELETE FROM kv_store WHERE key = 'last_message_rowid';")
+            try execute("BEGIN IMMEDIATE;")
+            do {
+                try execute("DELETE FROM deals_fts;")
+                try execute("DELETE FROM deal_action_entries;")
+                try execute("DELETE FROM deal_progress_entries;")
+                try execute("DELETE FROM deals;")
+                try execute("DELETE FROM scan_logs;")
+                try execute("DELETE FROM kv_store WHERE key = 'last_message_rowid';")
+                try execute("COMMIT;")
+            } catch {
+                try? execute("ROLLBACK;")
+                throw error
+            }
         }
     }
 
