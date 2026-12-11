@@ -1466,15 +1466,25 @@ public actor DealRepository {
         }
     }
 
+    /// Loads ALL known `source_message_id`s and `content_hash`es across active deals, soft-deleted deal tombstones,
+    /// and merged `associated_sources` so merged or user-deleted deals are never re-analyzed or resurrected.
     public func loadDealDeduplicationKeys() async -> (messageIDs: Set<String>, contentHashes: Set<String>) {
         (try? await dbPool.read { db in
             let msgIDs = try String.fetchAll(
                 db,
-                sql: "SELECT source_message_id FROM deals WHERE is_deleted = 0 AND source_message_id IS NOT NULL"
+                sql: """
+                SELECT source_message_id FROM deals WHERE source_message_id IS NOT NULL
+                UNION
+                SELECT source_message_id FROM associated_sources WHERE source_message_id IS NOT NULL
+                """
             )
             let hashes = try String.fetchAll(
                 db,
-                sql: "SELECT content_hash FROM deals WHERE is_deleted = 0 AND content_hash != ''"
+                sql: """
+                SELECT content_hash FROM deals WHERE content_hash != ''
+                UNION
+                SELECT content_hash FROM associated_sources WHERE content_hash != ''
+                """
             )
             return (Set(msgIDs), Set(hashes))
         }) ?? ([], [])
@@ -1485,16 +1495,28 @@ public actor DealRepository {
             if let sourceMessageID, !sourceMessageID.isEmpty {
                 let exists = try Bool.fetchOne(
                     db,
-                    sql: "SELECT EXISTS(SELECT 1 FROM deals WHERE is_deleted = 0 AND source_message_id = ?)",
-                    arguments: [sourceMessageID]
+                    sql: """
+                    SELECT EXISTS(
+                        SELECT 1 FROM deals WHERE source_message_id = ?
+                        UNION ALL
+                        SELECT 1 FROM associated_sources WHERE source_message_id = ?
+                    )
+                    """,
+                    arguments: [sourceMessageID, sourceMessageID]
                 ) ?? false
                 if exists { return true }
             }
             if !contentHash.isEmpty {
                 let exists = try Bool.fetchOne(
                     db,
-                    sql: "SELECT EXISTS(SELECT 1 FROM deals WHERE is_deleted = 0 AND content_hash = ?)",
-                    arguments: [contentHash]
+                    sql: """
+                    SELECT EXISTS(
+                        SELECT 1 FROM deals WHERE content_hash = ?
+                        UNION ALL
+                        SELECT 1 FROM associated_sources WHERE content_hash = ?
+                    )
+                    """,
+                    arguments: [contentHash, contentHash]
                 ) ?? false
                 if exists { return true }
             }
@@ -1859,6 +1881,20 @@ public actor DealRepository {
     // MARK: - Scan Logs (Normalized + Attachment Ref-Counted)
 
     public func upsertScanLog(_ entry: ScanLogEntry) async throws {
+        try await upsertScanLogs([entry])
+    }
+
+    /// Upserts a failed `ScanLogEntry` while collapsing any prior `.failed` row for the same `sourceMessageID`
+    /// so automatic watcher retries never flood `scan_logs` with duplicate failure rows.
+    public func upsertDeduplicatedFailedScanLog(_ entry: ScanLogEntry) async throws {
+        if let msgID = entry.sourceMessageID, !msgID.isEmpty, entry.outcome == .failed {
+            try await dbPool.write { db in
+                try db.execute(
+                    sql: "DELETE FROM scan_logs WHERE outcome = 'failed' AND source_message_id = ? AND id != ?",
+                    arguments: [msgID, entry.id.uuidString]
+                )
+            }
+        }
         try await upsertScanLogs([entry])
     }
 

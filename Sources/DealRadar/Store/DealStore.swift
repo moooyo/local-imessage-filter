@@ -160,6 +160,8 @@ public final class DealStore {
     private var airlineCampaignsObservationTask: Task<Void, Never>?
     private var cloudKitStartTask: Task<Void, Never>?
     var weChatWatcherTask: Task<Void, Never>?
+    var weChatWatcherGeneration: UInt64 = 0
+    var weChatAutoRetryCounts: [String: Int] = [:]
     private var dayChangedObserver: NSObjectProtocol?
 
     public init(
@@ -199,6 +201,8 @@ public final class DealStore {
                 self.refreshWeChatAccounts()
                 if syncedConfig.monitoringEnabled && syncedConfig.hasValidDBKey && !syncedConfig.monitoredTargets.isEmpty && self.permissionStatus == .authorized {
                     self.startWeChatMonitoring(initialGapLookback: true)
+                } else {
+                    self.stopWeChatMonitoring()
                 }
             }
         }

@@ -7,7 +7,13 @@ public enum KeychainService {
     private static let weChatConfigServiceName = "com.dealradar.wechat.config"
     private static let weChatConfigAccountKey = "singleton"
 
-    // MARK: - WeChat Decryption Keys & Monitored Targets (Local Keychain + E2EE CloudKit Mirror)
+    // MARK: - WeChat Decryption Keys & Monitored Targets (Device-Local Keychain + Explicit CloudKit E2EE Mirror)
+
+    public enum WeChatKeychainLoadResult: Sendable {
+        case loaded(WeChatSyncConfig)
+        case notFound
+        case failed(OSStatus)
+    }
 
     public static func saveWeChatConfig(_ config: WeChatSyncConfig) throws {
         let encoder = JSONEncoder()
@@ -23,7 +29,7 @@ public enum KeychainService {
 
         var addQuery = query
         addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
         let status = SecItemAdd(addQuery as CFDictionary, nil)
         guard status == errSecSuccess else {
@@ -33,7 +39,7 @@ public enum KeychainService {
         }
     }
 
-    public static func loadWeChatConfig() -> WeChatSyncConfig? {
+    public static func loadWeChatConfigResult() -> WeChatKeychainLoadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: weChatConfigServiceName,
@@ -43,12 +49,25 @@ public enum KeychainService {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound {
+            return .notFound
+        }
         guard status == errSecSuccess, let data = result as? Data else {
-            return nil
+            return .failed(status)
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(WeChatSyncConfig.self, from: data)
+        guard let decoded = try? decoder.decode(WeChatSyncConfig.self, from: data) else {
+            return .failed(errSecDecode)
+        }
+        return .loaded(decoded)
+    }
+
+    public static func loadWeChatConfig() -> WeChatSyncConfig? {
+        if case .loaded(let config) = loadWeChatConfigResult() {
+            return config
+        }
+        return nil
     }
 
     public static func deleteWeChatConfig() {

@@ -19,6 +19,7 @@ public enum RescanSourceScope: String, CaseIterable, Identifiable, Sendable {
 }
 
 extension DealStore {
+    private static let maxAutomaticWeChatRetries = 3
 
     // MARK: - WeChat Config, Account Discovery & Connection Testing
 
@@ -43,6 +44,7 @@ extension DealStore {
             do {
                 let saved = try await repository.saveWeChatConfig(updated, markSyncDirty: true, origin: .localUser)
                 self.weChatConfig = saved
+                self.weChatAutoRetryCounts.removeAll()
                 self.refreshWeChatAccounts()
                 if saved.monitoringEnabled && saved.hasValidDBKey && !saved.monitoredTargets.isEmpty && self.permissionStatus == .authorized {
                     self.startWeChatMonitoring(initialGapLookback: true)
@@ -64,8 +66,9 @@ extension DealStore {
         defer { isLoadingWeChatSessions = false }
         do {
             let summary = try await weChatReader.testConnection(config: draftConfig)
-            let rawKey = try WeChatSQLCipherDecryptor.parseRawKey(hex: draftConfig.dbKeyHex)
             let account = try WeChatDatabaseReader.resolveAccount(config: draftConfig)
+            let creds = draftConfig.credentials(for: account.id)
+            let rawKey = try WeChatSQLCipherDecryptor.parseRawKey(hex: creds.dbKeyHex)
             let sessions = try await weChatReader.loadSessionsAndContacts(account: account, rawKey: rawKey)
             weChatSessions = sessions
             return .success(summary)
@@ -76,8 +79,9 @@ extension DealStore {
 
     public func previewWeChatMessages(for session: WeChatSessionSummary, config: WeChatSyncConfig) async -> Result<[WeChatDecodedMessage], Error> {
         do {
-            let rawKey = try WeChatSQLCipherDecryptor.parseRawKey(hex: config.dbKeyHex)
             let account = try WeChatDatabaseReader.resolveAccount(config: config)
+            let creds = config.credentials(for: account.id)
+            let rawKey = try WeChatSQLCipherDecryptor.parseRawKey(hex: creds.dbKeyHex)
             let target = WeChatMonitoredTarget(
                 username: session.username,
                 displayName: session.displayName,
@@ -100,11 +104,12 @@ extension DealStore {
         Task { [weak self, weChatReader] in
             await weChatReader.clearDecryptedCache()
             WeChatSQLCipherDecryptor.clearKeyCache()
-            self?.showToast("已清理微信解密缓存，下次同步时将重新解密")
+            self?.weChatAutoRetryCounts.removeAll()
+            self?.showToast("已清理微信密钥与临时图片缓存")
         }
     }
 
-    // MARK: - Live Gap-Resilient WeChat Watcher
+    // MARK: - Live Gap-Resilient WeChat Watcher (Off-MainActor Stat + Exponential Backoff)
 
     public func startWeChatMonitoring(initialGapLookback: Bool = false) {
         stopWeChatMonitoring()
@@ -115,13 +120,24 @@ extension DealStore {
             return
         }
 
+        weChatWatcherGeneration &+= 1
+        let myGen = weChatWatcherGeneration
+
         weChatWatcherTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.weChatWatcherGeneration == myGen {
+                    self.weChatWatcherTask = nil
+                }
+            }
+
             var lastFingerprint = ""
             var wasWeChatRunning = Self.isWeChatProcessRunning()
             var pendingGapLookback = initialGapLookback
+            var consecutiveFailures = 0
+            let backoffSeconds: [Int] = [5, 15, 60, 300, 900]
 
-            while !Task.isCancelled {
+            while !Task.isCancelled && self.weChatWatcherGeneration == myGen {
                 guard self.weChatConfig.monitoringEnabled,
                       self.weChatConfig.hasValidDBKey,
                       !self.weChatConfig.monitoredTargets.isEmpty else {
@@ -135,45 +151,51 @@ extension DealStore {
                 }
                 wasWeChatRunning = isRunningNow
 
-                let currentFingerprint: String = {
-                    guard let account = try? WeChatDatabaseReader.resolveAccount(config: self.weChatConfig) else {
-                        return ""
-                    }
-                    return WeChatDatabaseReader.computeDirectoryChangeFingerprint(dbStorageURL: account.dbStorageURL)
-                }()
+                // Run POSIX `stat()` fingerprinting off `@MainActor` inside `weChatReader`.
+                let currentFingerprint = await self.weChatReader.computeChangeFingerprint(config: self.weChatConfig)
 
+                var sleepDelay = 5
                 if pendingGapLookback || (!currentFingerprint.isEmpty && currentFingerprint != lastFingerprint) {
                     let triggerLookback = pendingGapLookback
                     let result = await self.pollWeChatIncremental(forceGapLookback: triggerLookback, notifyUser: true)
-                    // Only clear lookback flag & advance fingerprint when the poll actually ran cleanly!
                     if result.succeeded {
+                        consecutiveFailures = 0
                         pendingGapLookback = false
-                        if !currentFingerprint.isEmpty {
+                        // Keep fingerprint stale while recent images are still downloading so we re-check in 5s!
+                        if !result.hasPendingImages && !currentFingerprint.isEmpty {
                             lastFingerprint = currentFingerprint
                         }
+                    } else {
+                        consecutiveFailures += 1
+                        let idx = min(consecutiveFailures, backoffSeconds.count - 1)
+                        sleepDelay = backoffSeconds[idx]
                     }
                 }
 
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.sleep(for: .seconds(sleepDelay))
             }
         }
     }
 
     public func stopWeChatMonitoring() {
+        weChatWatcherGeneration &+= 1
         weChatWatcherTask?.cancel()
         weChatWatcherTask = nil
     }
 
     /// Runs a single gap-resilient incremental sync cycle across all monitored WeChat groups and subscriptions.
-    /// Advances per-talker cursors strictly up to contiguous successfully processed messages (never past cancelled or failed items).
+    /// Advances per-talker cursors strictly in `sortSeq ASC` order up to contiguous successfully processed messages.
     @discardableResult
-    public func pollWeChatIncremental(forceGapLookback: Bool = false, notifyUser: Bool = true) async -> (processed: Int, foundDeals: Int, succeeded: Bool) {
+    public func pollWeChatIncremental(
+        forceGapLookback: Bool = false,
+        notifyUser: Bool = true
+    ) async -> (processed: Int, foundDeals: Int, succeeded: Bool, hasPendingImages: Bool) {
         guard !isWeChatPollingNow,
               scanProgress == nil,
               permissionStatus == .authorized,
               weChatConfig.hasValidDBKey,
               !weChatConfig.monitoredTargets.isEmpty else {
-            return (0, 0, false)
+            return (0, 0, false, false)
         }
 
         isWeChatPollingNow = true
@@ -185,8 +207,9 @@ extension DealStore {
                 reader: weChatReader,
                 repository: repository,
                 forceGapLookback: forceGapLookback,
-                decodeImages: true
+                decodeImages: false
             )
+            let resolvedAccount = batch.account ?? (try? WeChatDatabaseReader.resolveAccount(config: weChatConfig))
 
             var foundDeals = 0
             var processedCount = 0
@@ -194,58 +217,88 @@ extension DealStore {
             var safeCursorsByTalker: [String: WeChatSyncCursor] = [:]
             var wasCancelled = false
 
-            for msg in batch.newMessages {
+            // Group messages by talker and process strictly in `sortSeq ASC` order so contiguous cursor tracking is exact!
+            let byTalker = Dictionary(grouping: batch.newMessages, by: \.talker)
+            let orderedTalkers = byTalker.keys.sorted()
+
+            for talker in orderedTalkers {
                 if Task.isCancelled {
                     wasCancelled = true
                     break
                 }
-                let outcome = await processDecodedWeChatMessage(msg, rescanMode: .unscannedAndFailed, notifyUser: notifyUser)
-                processedCount += 1
-                switch outcome {
-                case .foundDeal:
-                    foundDeals += 1
-                    globalErrorBanner = nil
-                case .failed:
-                    failedTalkers.insert(msg.talker)
-                case .skipped, .analyzedNoDeal:
-                    break
+                let talkerMessages = (byTalker[talker] ?? []).sorted { lhs, rhs in
+                    if lhs.sortSeq != rhs.sortSeq { return lhs.sortSeq < rhs.sortSeq }
+                    return lhs.sourceMessageID < rhs.sourceMessageID
                 }
 
-                // Only advance cursor monotonically while this talker has had zero failures in this batch.
-                if !failedTalkers.contains(msg.talker) {
-                    let ts = Int64(msg.createTime.timeIntervalSince1970)
-                    if let existing = safeCursorsByTalker[msg.talker] {
-                        safeCursorsByTalker[msg.talker] = WeChatSyncCursor(
-                            accountID: batch.accountID,
-                            talker: msg.talker,
-                            lastSortSeq: max(existing.lastSortSeq, msg.sortSeq),
-                            lastCreateTime: max(existing.lastCreateTime, ts),
-                            lastServerID: max(existing.lastServerID, msg.serverID),
-                            updatedAt: Date()
-                        )
-                    } else {
-                        safeCursorsByTalker[msg.talker] = WeChatSyncCursor(
-                            accountID: batch.accountID,
-                            talker: msg.talker,
-                            lastSortSeq: msg.sortSeq,
-                            lastCreateTime: ts,
-                            lastServerID: msg.serverID,
-                            updatedAt: Date()
-                        )
+                for msg in talkerMessages {
+                    if Task.isCancelled {
+                        wasCancelled = true
+                        break
+                    }
+                    // Cap automatic retries for persistently failing messages so we never spin in a retry storm.
+                    let priorFailures = weChatAutoRetryCounts[msg.sourceMessageID] ?? 0
+                    if priorFailures >= Self.maxAutomaticWeChatRetries {
+                        continue
+                    }
+
+                    let outcome = await processDecodedWeChatMessage(
+                        msg,
+                        account: resolvedAccount,
+                        rescanMode: .unscannedAndFailed,
+                        notifyUser: notifyUser,
+                        deduplicateFailedLog: true
+                    )
+                    processedCount += 1
+                    switch outcome {
+                    case .foundDeal(let count):
+                        foundDeals += count
+                        globalErrorBanner = nil
+                        weChatAutoRetryCounts.removeValue(forKey: msg.sourceMessageID)
+                    case .failed:
+                        let nextFail = priorFailures + 1
+                        weChatAutoRetryCounts[msg.sourceMessageID] = nextFail
+                        if nextFail < Self.maxAutomaticWeChatRetries {
+                            failedTalkers.insert(msg.talker)
+                        }
+                    case .skipped, .analyzedNoDeal:
+                        weChatAutoRetryCounts.removeValue(forKey: msg.sourceMessageID)
+                    }
+
+                    if !failedTalkers.contains(msg.talker) {
+                        let ts = Int64(msg.createTime.timeIntervalSince1970)
+                        if let existing = safeCursorsByTalker[msg.talker] {
+                            safeCursorsByTalker[msg.talker] = WeChatSyncCursor(
+                                accountID: batch.accountID,
+                                talker: msg.talker,
+                                lastSortSeq: max(existing.lastSortSeq, msg.sortSeq),
+                                lastCreateTime: max(existing.lastCreateTime, ts),
+                                lastServerID: max(existing.lastServerID, msg.serverID),
+                                updatedAt: Date()
+                            )
+                        } else {
+                            safeCursorsByTalker[msg.talker] = WeChatSyncCursor(
+                                accountID: batch.accountID,
+                                talker: msg.talker,
+                                lastSortSeq: msg.sortSeq,
+                                lastCreateTime: ts,
+                                lastServerID: msg.serverID,
+                                updatedAt: Date()
+                            )
+                        }
                     }
                 }
             }
 
-            // For talkers with zero new messages (or all processed cleanly without cancellation/failure),
-            // advance their precomputed cursors so `updatedAt` refreshes cleanly.
+            let existingCursors = (try? await repository.loadWeChatCursors(accountID: batch.accountID)) ?? [:]
             var finalCursorsToAdvance: [WeChatSyncCursor] = []
             for precomputed in batch.cursorsToAdvance {
-                if failedTalkers.contains(precomputed.talker) {
-                    if let safe = safeCursorsByTalker[precomputed.talker] {
-                        finalCursorsToAdvance.append(safe)
-                    }
-                } else if wasCancelled {
-                    if let safe = safeCursorsByTalker[precomputed.talker] {
+                if failedTalkers.contains(precomputed.talker) || wasCancelled {
+                    if var safe = safeCursorsByTalker[precomputed.talker] {
+                        // Preserve existing `updatedAt` so next tick keeps gap awareness!
+                        if let prev = existingCursors[precomputed.talker] {
+                            safe.updatedAt = prev.updatedAt
+                        }
                         finalCursorsToAdvance.append(safe)
                     }
                 } else {
@@ -261,7 +314,11 @@ extension DealStore {
             if !batch.initializedTalkers.isEmpty && processedCount == 0 {
                 lastWeChatSyncSummary = "已初始化 \(batch.initializedTalkers.count) 个会话水位线"
             } else if !failedTalkers.isEmpty {
-                lastWeChatSyncSummary = "同步 \(processedCount) 条（部分失败，将自动重试）"
+                lastWeChatSyncSummary = "同步 \(processedCount) 条（部分失败，退避后自动重试）"
+            } else if batch.hasPendingImages {
+                lastWeChatSyncSummary = foundDeals > 0
+                    ? "同步 \(processedCount) 条，新增 \(foundDeals) 条优惠（等待图片下载完成…）"
+                    : "检测到新图片消息，等待微信下载完成后分析…"
             } else if foundDeals > 0 {
                 lastWeChatSyncSummary = "同步 \(processedCount) 条，新增 \(foundDeals) 条优惠"
             } else if processedCount > 0 {
@@ -269,14 +326,14 @@ extension DealStore {
             } else {
                 lastWeChatSyncSummary = batch.ranGapLookback ? "空档回看完成，无遗漏新消息" : "已是最新"
             }
-            return (processedCount, foundDeals, cleanCompletion)
+            return (processedCount, foundDeals, cleanCompletion, batch.hasPendingImages)
         } catch {
             lastWeChatSyncSummary = "同步失败：\(error.localizedDescription)"
-            return (0, 0, false)
+            return (0, 0, false, false)
         }
     }
 
-    // MARK: - Historical WeChat Replay (Single-Source or Combined with Messages)
+    // MARK: - Historical WeChat Replay (Dense Batch Triage + Concurrent Pool)
 
     public func startCombinedRescan(
         from startDate: Date,
@@ -312,15 +369,15 @@ extension DealStore {
         batchScanTask = Task { [weak self] in
             guard let self else { return }
             do {
-                scanProgress = ScanProgress(total: 0, completed: 0, newlyFound: 0, isPaused: false, statusLabel: "正在解密并读取微信历史消息…")
+                scanProgress = ScanProgress(total: 0, completed: 0, newlyFound: 0, isPaused: false, statusLabel: "正在按页只读扫描微信历史消息…")
                 globalErrorBanner = nil
 
-                let (accountID, allMessages) = try await WeChatGapResilientSyncService.fetchReplayMessages(
+                let (account, accountID, allMessages) = try await WeChatGapResilientSyncService.fetchReplayMessages(
                     config: weChatConfig,
                     from: startDate,
                     to: endDate,
                     reader: weChatReader,
-                    decodeImages: true
+                    decodeImages: false
                 )
                 if Task.isCancelled {
                     scanProgress = nil
@@ -334,6 +391,7 @@ extension DealStore {
 
                 let (foundCount, skippedCount, failedCount) = await runWeChatReplayPipeline(
                     messages: allMessages,
+                    account: account,
                     accountID: accountID,
                     mode: mode
                 )
@@ -357,14 +415,13 @@ extension DealStore {
             globalErrorBanner = "未获得「完全磁盘访问权限」，无法读取信息与微信数据。"
             return
         }
-        // Run Messages scan first, then chain WeChat replay seamlessly if configured.
         batchScanTask?.cancel()
         batchScanTask = Task { [weak self] in
             guard let self else { return }
-            // Step 1: Messages
             do {
                 scanProgress = ScanProgress(total: 0, completed: 0, newlyFound: 0, isPaused: false, statusLabel: "正在读取信息与微信历史…")
                 let smsMessages = (try? await messagesReader.fetchMessagesAsync(from: startDate, to: endDate, limit: 500_000)) ?? []
+                var wxAccount: WeChatAccountCandidate?
                 var wxAccountID = weChatConfig.accountID
                 var wxMessages: [WeChatDecodedMessage] = []
                 if weChatConfig.hasValidDBKey && !weChatConfig.monitoredTargets.isEmpty {
@@ -373,8 +430,9 @@ extension DealStore {
                         from: startDate,
                         to: endDate,
                         reader: weChatReader,
-                        decodeImages: true
+                        decodeImages: false
                     )
+                    wxAccount = wxResult.account
                     wxAccountID = wxResult.accountID
                     wxMessages = wxResult.messages
                 }
@@ -415,6 +473,7 @@ extension DealStore {
                 if !Task.isCancelled && !wxMessages.isEmpty {
                     let (wxFound, wxSkipped, wxFailed) = await runWeChatReplayPipeline(
                         messages: wxMessages,
+                        account: wxAccount,
                         accountID: wxAccountID,
                         mode: mode,
                         progressBaseCompleted: smsMessages.count,
@@ -438,6 +497,7 @@ extension DealStore {
 
     private func runWeChatReplayPipeline(
         messages: [WeChatDecodedMessage],
+        account: WeChatAccountCandidate?,
         accountID: String,
         mode: RescanMode,
         progressBaseCompleted: Int = 0,
@@ -450,19 +510,120 @@ extension DealStore {
             completed: progressBaseCompleted,
             newlyFound: progressBaseFound,
             isPaused: false,
-            statusLabel: "正在分析微信消息"
+            statusLabel: "正在筛选微信消息"
         )
 
-        var found = 0
+        // Pre-filter already processed messages in a single DB query before calling Stage-1 triage!
+        let dealKeys = await repository.loadDealDeduplicationKeys()
+        let logKeys = await repository.loadProcessedNonFailedKeys()
+        var pendingMessages: [WeChatDecodedMessage] = []
         var skipped = 0
+        var completed = 0
+
+        for msg in messages {
+            let msgID = msg.sourceMessageID
+            let textHash = msg.imageMD5 == nil
+                ? DeduplicationService.contentHash(text: msg.canonicalContentForHash, imagePaths: [])
+                : ""
+            let inDeals = dealKeys.messageIDs.contains(msgID) || (!textHash.isEmpty && dealKeys.contentHashes.contains(textHash))
+            let inLogs = logKeys.messageIDs.contains(msgID) || (!textHash.isEmpty && logKeys.contentHashes.contains(textHash))
+            let shouldSkip: Bool = switch mode {
+            case .unscannedAndFailed: inDeals || inLogs
+            case .includeNotDeals: inDeals
+            case .full: false
+            }
+            if shouldSkip {
+                skipped += 1
+                completed += 1
+            } else {
+                pendingMessages.append(msg)
+            }
+        }
+        scanProgress?.completed = progressBaseCompleted + completed
+
+        // Dense Stage-1 batch triage (20 text-only messages per LLM call!) cuts replay cost & latency by ~15x!
+        var candidatesForDeepAnalysis: [WeChatDecodedMessage] = []
+        let textOnlyBatch = pendingMessages.filter { $0.imageMD5 == nil }
+        let imageMessages = pendingMessages.filter { $0.imageMD5 != nil }
+        candidatesForDeepAnalysis.append(contentsOf: imageMessages)
+
+        if !textOnlyBatch.isEmpty && settings.aiEngineMode != .applePCC {
+            scanProgress?.statusLabel = "正在批量快筛 \(textOnlyBatch.count) 条微信文本消息…"
+            let chunkSize = settings.aiEngineMode == .cloudAPI ? 20 : 8
+            var idx = 0
+            while idx < textOnlyBatch.count {
+                if Task.isCancelled { break }
+                while scanProgress?.isPaused == true {
+                    if Task.isCancelled { break }
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+                if Task.isCancelled { break }
+
+                let end = min(idx + chunkSize, textOnlyBatch.count)
+                let slice = Array(textOnlyBatch[idx..<end])
+                let items = slice.map { (sender: $0.talkerDisplayName, text: $0.formattedForAI) }
+                let verdicts: [Result<Bool, Error>] = switch settings.aiEngineMode {
+                case .cloudAPI:
+                    await aiAnalyzer.triageChunkWithCloudAPI(items: items, settings: settings)
+                case .appleOnDevice:
+                    await aiAnalyzer.triageChunkWithAppleOnDevice(items: items, settings: settings)
+                case .applePCC:
+                    items.map { _ in .success(true) }
+                }
+
+                var rejectedLogs: [ScanLogEntry] = []
+                for (offset, msg) in slice.enumerated() {
+                    let verdict = offset < verdicts.count ? verdicts[offset] : .success(true)
+                    if case .success(false) = verdict {
+                        completed += 1
+                        let hash = DeduplicationService.contentHash(text: msg.canonicalContentForHash, imagePaths: [])
+                        rejectedLogs.append(ScanLogEntry(
+                            timestamp: Date(),
+                            messageDate: msg.createTime,
+                            sourceKind: .wechat,
+                            sender: msg.talkerDisplayName,
+                            sourceMessageID: msg.sourceMessageID,
+                            contentHash: hash,
+                            snippet: String(msg.formattedForAI.prefix(120)),
+                            rawText: msg.formattedForAI,
+                            imageFilePaths: [],
+                            outcome: .notDeal,
+                            aiReason: "阶段一批量快筛判定非目标优惠",
+                            errorMessage: nil,
+                            providerName: activeEngineLabel,
+                            linkedDealID: nil
+                        ))
+                    } else {
+                        candidatesForDeepAnalysis.append(msg)
+                    }
+                }
+                if !rejectedLogs.isEmpty {
+                    try? await repository.upsertScanLogs(rejectedLogs)
+                }
+                scanProgress?.completed = progressBaseCompleted + completed
+                idx = end
+            }
+        } else {
+            candidatesForDeepAnalysis.append(contentsOf: textOnlyBatch)
+        }
+
+        // Deep Stage-2 analysis (with multi-offer splitting & direct awaited log writes).
+        candidatesForDeepAnalysis.sort { lhs, rhs in
+            if lhs.talker == rhs.talker && lhs.sortSeq != rhs.sortSeq {
+                return lhs.sortSeq < rhs.sortSeq
+            }
+            if lhs.createTime != rhs.createTime { return lhs.createTime < rhs.createTime }
+            return lhs.sourceMessageID < rhs.sourceMessageID
+        }
+
+        scanProgress?.statusLabel = "正在深度提取 \(candidatesForDeepAnalysis.count) 条候选微信优惠…"
+        var found = 0
         var failed = 0
         var failedTalkers = Set<String>()
         var maxCursorsByTalker: [String: WeChatSyncCursor] = [:]
-        // Only advance cursors for talkers that ALREADY have an initialized cursor so replaying an older historical
-        // date range never poisons a brand-new talker with a stale past cursor!
         let existingCursorTalkers = Set(((try? await repository.loadWeChatCursors(accountID: accountID)) ?? [:]).keys)
 
-        for (idx, msg) in messages.enumerated() {
+        for msg in candidatesForDeepAnalysis {
             if Task.isCancelled { break }
             while scanProgress?.isPaused == true {
                 if Task.isCancelled { break }
@@ -470,10 +631,18 @@ extension DealStore {
             }
             if Task.isCancelled { break }
 
-            let outcome = await processDecodedWeChatMessage(msg, rescanMode: mode, notifyUser: false)
+            let outcome = await processDecodedWeChatMessage(
+                msg,
+                account: account,
+                rescanMode: mode,
+                notifyUser: false,
+                skipStage1AlreadyPassed: (msg.imageMD5 == nil && settings.aiEngineMode != .applePCC),
+                deduplicateFailedLog: true
+            )
+            completed += 1
             switch outcome {
-            case .foundDeal:
-                found += 1
+            case .foundDeal(let count):
+                found += count
                 if selectedDealID == nil { syncSelectionWithFilteredList() }
             case .skipped:
                 skipped += 1
@@ -507,21 +676,20 @@ extension DealStore {
                 }
             }
 
-            scanProgress?.completed = progressBaseCompleted + idx + 1
+            scanProgress?.completed = min(total, progressBaseCompleted + completed)
             scanProgress?.newlyFound = progressBaseFound + found
         }
 
-        // Advance cursors monotonically (never regresses existing newer watermarks).
         if !maxCursorsByTalker.isEmpty {
             try? await repository.advanceWeChatCursors(Array(maxCursorsByTalker.values))
         }
         return (found, skipped, failed)
     }
 
-    // MARK: - Unified WeChat Message Ingestion & Cross-Source Deduplication
+    // MARK: - Unified WeChat Message Ingestion, Multi-Offer Splitting & Cross-Source Dedup
 
     private enum WeChatProcessOutcome {
-        case foundDeal
+        case foundDeal(Int)
         case skipped
         case analyzedNoDeal
         case failed
@@ -529,30 +697,54 @@ extension DealStore {
 
     private func processDecodedWeChatMessage(
         _ msg: WeChatDecodedMessage,
+        account: WeChatAccountCandidate?,
         rescanMode: RescanMode,
-        notifyUser: Bool
+        notifyUser: Bool,
+        skipStage1AlreadyPassed: Bool = false,
+        deduplicateFailedLog: Bool = true
     ) async -> WeChatProcessOutcome {
-        // Persist decoded WeChat image into content-addressed `AttachmentStore` FIRST so identical posters
-        // forwarded across multiple WeChat groups produce the exact same SHA-256 & `contentHash`!
-        var persistedImagePaths: [String] = []
-        if let rawPath = msg.decodedImagePath,
-           let imgData = try? Data(contentsOf: URL(fileURLWithPath: rawPath)),
-           let stored = try? await repository.attachments.ingestImageData(imgData) {
-            persistedImagePaths = [stored.fileURL.path]
-        }
-
-        let aiText = msg.formattedForAI
-        let contentHash = DeduplicationService.contentHash(text: aiText, imagePaths: persistedImagePaths)
-        let alreadyInDeals = await repository.hasDealMatching(sourceMessageID: msg.sourceMessageID, contentHash: contentHash)
+        // 1. Check `sourceMessageID` idempotency BEFORE decoding `.dat` images (avoids wasting CPU/disk on duplicates).
         let processedKeys = await repository.loadProcessedNonFailedKeys()
-        let alreadyInLogs = processedKeys.messageIDs.contains(msg.sourceMessageID) || processedKeys.contentHashes.contains(contentHash)
-
-        let shouldSkip: Bool = switch rescanMode {
-        case .unscannedAndFailed: alreadyInDeals || alreadyInLogs
-        case .includeNotDeals: alreadyInDeals
+        let alreadyInDealsByID = await repository.hasDealMatching(sourceMessageID: msg.sourceMessageID, contentHash: "")
+        let alreadyInLogsByID = processedKeys.messageIDs.contains(msg.sourceMessageID)
+        let shouldSkipByID: Bool = switch rescanMode {
+        case .unscannedAndFailed: alreadyInDealsByID || alreadyInLogsByID
+        case .includeNotDeals: alreadyInDealsByID
         case .full: false
         }
-        if shouldSkip {
+        if shouldSkipByID {
+            return .skipped
+        }
+
+        // 2. Decode `.dat` image directly into memory and ingest into content-addressed `AttachmentStore`
+        //    (ZERO temporary plaintext image files left on disk!).
+        var persistedImagePaths: [String] = []
+        if msg.imageMD5 != nil {
+            let imgData: Data?
+            if let existingPath = msg.decodedImagePath {
+                imgData = try? Data(contentsOf: URL(fileURLWithPath: existingPath))
+                try? FileManager.default.removeItem(atPath: existingPath)
+            } else if let account {
+                imgData = await weChatReader.decodeImageData(for: msg, account: account, config: weChatConfig)
+            } else {
+                imgData = nil
+            }
+            if let imgData, let stored = try? await repository.attachments.ingestImageData(imgData) {
+                persistedImagePaths = [stored.fileURL.path]
+            }
+        }
+
+        // 3. Talker-agnostic canonical `contentHash` so identical posters/articles forwarded across groups hit Level-1 dedup!
+        let aiText = msg.formattedForAI
+        let contentHash = DeduplicationService.contentHash(text: msg.canonicalContentForHash, imagePaths: persistedImagePaths)
+        let alreadyInDealsByHash = await repository.hasDealMatching(sourceMessageID: nil, contentHash: contentHash)
+        let alreadyInLogsByHash = processedKeys.contentHashes.contains(contentHash)
+        let shouldSkipByHash: Bool = switch rescanMode {
+        case .unscannedAndFailed: alreadyInDealsByHash || alreadyInLogsByHash
+        case .includeNotDeals: alreadyInDealsByHash
+        case .full: false
+        }
+        if shouldSkipByHash {
             return .skipped
         }
 
@@ -567,8 +759,8 @@ extension DealStore {
         )
 
         do {
-            // Fast Stage-1 text triage when there is no image attachment (cuts cost on chatty WeChat groups!).
-            if persistedImagePaths.isEmpty {
+            // Fast Stage-1 text triage when there is no image attachment and batch triage hasn't already passed it.
+            if persistedImagePaths.isEmpty && !skipStage1AlreadyPassed {
                 let triageVerdict: Result<Bool, Error> = switch settings.aiEngineMode {
                 case .appleOnDevice:
                     (await aiAnalyzer.triageChunkWithAppleOnDevice(items: [(sender: msg.talkerDisplayName, text: aiText)], settings: settings)).first ?? .success(true)
@@ -578,102 +770,163 @@ extension DealStore {
                     .success(true)
                 }
                 if case .success(false) = triageVerdict {
-                    recordLog(
-                        for: input,
+                    await persistWeChatScanLog(
+                        input: input,
+                        contentHash: contentHash,
                         persistedPaths: persistedImagePaths,
                         outcome: .notDeal,
                         reason: "阶段一快筛判定非目标优惠",
                         errorMessage: nil,
                         providerName: activeEngineLabel,
                         linkedDealID: nil,
-                        updateMemoryList: selectedDestination == .scanLog
+                        deduplicateFailed: false
                     )
                     return .analyzedNoDeal
                 }
             }
 
-            let analyzed = try await aiAnalyzer.analyze(input: input, settings: settings, skipStage1Triage: true)
-            guard analyzed.isDeal else {
-                recordLog(
-                    for: input,
+            // Use multi-offer extraction for long group summaries, subscription articles, or image posters!
+            let useMultiOffer = !persistedImagePaths.isEmpty || aiText.count >= 120
+            let results: [DealAnalysisResult]
+            if useMultiOffer {
+                results = try await aiAnalyzer.analyzeMultiple(input: input, settings: settings)
+            } else {
+                results = [try await aiAnalyzer.analyze(input: input, settings: settings, skipStage1Triage: true)]
+            }
+
+            let positiveDeals = results.filter(\.isDeal)
+            guard !positiveDeals.isEmpty else {
+                let first = results.first
+                await persistWeChatScanLog(
+                    input: input,
+                    contentHash: contentHash,
                     persistedPaths: persistedImagePaths,
                     outcome: .notDeal,
-                    reason: analyzed.reason,
+                    reason: first?.reason ?? "非目标银行/航司优惠",
                     errorMessage: nil,
-                    providerName: analyzed.providerName,
+                    providerName: first?.providerName ?? activeEngineLabel,
                     linkedDealID: nil,
-                    updateMemoryList: selectedDestination == .scanLog
+                    deduplicateFailed: false
                 )
                 return .analyzedNoDeal
             }
 
-            // Full 3-level cross-source deduplication (WeChat <-> SMS <-> Manual Paste/Screenshot):
-            // Level 1: exact messageID/contentHash; Level 2: canonical URL (mp.weixin.qq.com) / campaign target / title similarity;
-            // Level 3: AI semantic gray-zone judge for differently phrased descriptions of the same offer!
+            // Full 3-level cross-source deduplication per extracted offer (WeChat <-> SMS <-> Manual).
             var activeDeals = (try? await repository.loadAllDeals()) ?? []
-            let preview = DealIngestionPipeline.buildDealItem(
-                from: analyzed,
-                input: input,
-                persistedImagePaths: persistedImagePaths,
-                contentHashOverride: contentHash
-            )
+            var insertedCount = 0
+            var firstLinkedID: UUID?
+            var logReasons: [String] = []
 
-            if case .unique = DeduplicationService.findDuplicate(for: preview, in: activeDeals) {
-                let grayZone = DeduplicationService.findGrayZoneCandidates(for: preview, in: activeDeals)
-                for candidate in grayZone {
-                    if await aiAnalyzer.judgeSameOffer(candidate: preview, existing: candidate.existing, settings: settings) {
-                        let merged = DeduplicationService.merge(incoming: preview, into: candidate.existing)
-                        _ = try? await repository.upsertLocalDeal(merged, origin: .localIngestion)
-                        recordLog(
-                            for: input,
-                            persistedPaths: persistedImagePaths,
-                            outcome: .archived,
-                            reason: "跨源语义判重已合并到：\(candidate.existing.title)",
-                            errorMessage: nil,
-                            providerName: analyzed.providerName,
-                            linkedDealID: candidate.existing.id,
-                            updateMemoryList: selectedDestination == .scanLog
-                        )
-                        return .analyzedNoDeal
+            for (offerIdx, analyzed) in positiveDeals.enumerated() {
+                let itemMsgID = positiveDeals.count > 1 ? "\(msg.sourceMessageID)#\(offerIdx)" : msg.sourceMessageID
+                let itemHash = positiveDeals.count > 1 ? "\(contentHash)#\(offerIdx)" : contentHash
+                var itemInput = input
+                itemInput.sourceMessageID = itemMsgID
+
+                let preview = DealIngestionPipeline.buildDealItem(
+                    from: analyzed,
+                    input: itemInput,
+                    persistedImagePaths: persistedImagePaths,
+                    contentHashOverride: itemHash
+                )
+
+                var mergedViaSemanticJudge = false
+                if case .unique = DeduplicationService.findDuplicate(for: preview, in: activeDeals) {
+                    let grayZone = DeduplicationService.findGrayZoneCandidates(for: preview, in: activeDeals)
+                    for candidate in grayZone {
+                        if await aiAnalyzer.judgeSameOffer(candidate: preview, existing: candidate.existing, settings: settings) {
+                            let merged = DeduplicationService.merge(incoming: preview, into: candidate.existing)
+                            _ = try? await repository.upsertLocalDeal(merged, origin: .localIngestion)
+                            if let existingIdx = activeDeals.firstIndex(where: { $0.id == candidate.existing.id }) {
+                                activeDeals[existingIdx] = merged
+                            }
+                            firstLinkedID = firstLinkedID ?? candidate.existing.id
+                            logReasons.append("跨源语义判重合并：\(candidate.existing.title)")
+                            mergedViaSemanticJudge = true
+                            break
+                        }
                     }
+                }
+                if mergedViaSemanticJudge { continue }
+
+                let ingested = DealIngestionPipeline.ingest(
+                    result: analyzed,
+                    input: itemInput,
+                    persistedImagePaths: persistedImagePaths,
+                    deals: &activeDeals,
+                    duplicateHandling: .autoMerge,
+                    notifyUser: notifyUser
+                )
+                await applyIngestionSideEffects(ingested, notifyUser: notifyUser)
+                firstLinkedID = firstLinkedID ?? ingested.linkedDealID
+                logReasons.append(ingested.logReason)
+                if case .inserted = ingested.action {
+                    insertedCount += 1
                 }
             }
 
-            let ingested = DealIngestionPipeline.ingest(
-                result: analyzed,
+            await persistWeChatScanLog(
                 input: input,
-                persistedImagePaths: persistedImagePaths,
-                deals: &activeDeals,
-                duplicateHandling: .autoMerge,
-                notifyUser: notifyUser
-            )
-            await applyIngestionSideEffects(ingested, notifyUser: notifyUser)
-            recordLog(
-                for: input,
+                contentHash: contentHash,
                 persistedPaths: persistedImagePaths,
                 outcome: .archived,
-                reason: ingested.logReason,
+                reason: logReasons.joined(separator: "；"),
                 errorMessage: nil,
-                providerName: analyzed.providerName,
-                linkedDealID: ingested.linkedDealID,
-                updateMemoryList: selectedDestination == .scanLog
+                providerName: positiveDeals.first?.providerName ?? activeEngineLabel,
+                linkedDealID: firstLinkedID,
+                deduplicateFailed: false
             )
-            if case .inserted = ingested.action {
-                return .foundDeal
-            }
-            return .analyzedNoDeal
+            return insertedCount > 0 ? .foundDeal(insertedCount) : .analyzedNoDeal
         } catch {
-            recordLog(
-                for: input,
+            await persistWeChatScanLog(
+                input: input,
+                contentHash: contentHash,
                 persistedPaths: persistedImagePaths,
                 outcome: .failed,
                 reason: "",
                 errorMessage: error.localizedDescription,
                 providerName: activeEngineLabel,
                 linkedDealID: nil,
-                updateMemoryList: selectedDestination == .scanLog
+                deduplicateFailed: deduplicateFailedLog
             )
             return .failed
+        }
+    }
+
+    private func persistWeChatScanLog(
+        input: DealAnalysisInput,
+        contentHash: String,
+        persistedPaths: [String],
+        outcome: ScanOutcome,
+        reason: String,
+        errorMessage: String?,
+        providerName: String,
+        linkedDealID: UUID?,
+        deduplicateFailed: Bool
+    ) async {
+        let entry = ScanLogEntry(
+            timestamp: Date(),
+            messageDate: input.receivedAt,
+            sourceKind: .wechat,
+            sender: input.sender,
+            sourceMessageID: input.sourceMessageID,
+            contentHash: contentHash,
+            snippet: String(input.text.prefix(120)),
+            rawText: input.text,
+            imageFilePaths: persistedPaths,
+            outcome: outcome,
+            aiReason: reason,
+            errorMessage: errorMessage,
+            providerName: providerName,
+            linkedDealID: linkedDealID
+        )
+        if deduplicateFailed && outcome == .failed {
+            try? await repository.upsertDeduplicatedFailedScanLog(entry)
+        } else {
+            try? await repository.upsertScanLog(entry)
+        }
+        if selectedDestination == .scanLog {
+            await reloadScanLogsFromDisk()
         }
     }
 

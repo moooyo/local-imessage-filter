@@ -132,7 +132,10 @@ public enum WeChatImageDecoder {
         }
         var votes: [UInt8: Int] = [:]
         var inspected = 0
+        var visitedEntries = 0
         for case let fileURL as URL in enumerator {
+            visitedEntries += 1
+            if visitedEntries > 200 { break }
             guard fileURL.lastPathComponent.hasSuffix("_t.dat") else { continue }
             guard let data = try? Data(contentsOf: fileURL), data.count >= 16 else { continue }
             let secondLast = data[data.count - 2]
@@ -240,9 +243,11 @@ public enum WeChatImageDecoder {
         var output = Data(capacity: payload.count)
 
         // 1. AES-128-ECB section (always adds a 16-byte PKCS7 padding block).
-        let alignedAESSize = (aesSize / 16 + 1) * 16
+        let alignedAESSize = aesSize > 0 ? (aesSize / 16 + 1) * 16 : 0
+        let safeXorSize = max(0, xorSize)
+        guard alignedAESSize + safeXorSize <= payload.count else { return nil }
+
         if aesSize > 0 {
-            guard alignedAESSize <= payload.count else { return nil }
             let cipherSlice = payload.subdata(in: 0..<alignedAESSize)
             guard let decryptedAES = aes128ECBDecryptPKCS7(cipherSlice, key: aesKey) else {
                 return nil
@@ -251,17 +256,16 @@ public enum WeChatImageDecoder {
         }
 
         // 2. Unencrypted middle section.
-        let rawStart = aesSize > 0 ? alignedAESSize : 0
-        let rawEnd = max(rawStart, payload.count - max(0, xorSize))
-        if rawStart < rawEnd && rawEnd <= payload.count {
+        let rawStart = alignedAESSize
+        let rawEnd = payload.count - safeXorSize
+        if rawStart < rawEnd {
             output.append(payload.subdata(in: rawStart..<rawEnd))
         }
 
         // 3. XOR tail section.
-        if xorSize > 0 && xorSize <= payload.count {
-            let tailStart = payload.count - xorSize
-            var xored = Data(capacity: xorSize)
-            for idx in tailStart..<payload.count {
+        if safeXorSize > 0 {
+            var xored = Data(capacity: safeXorSize)
+            for idx in rawEnd..<payload.count {
                 xored.append(payload[idx] ^ xorKey)
             }
             output.append(xored)

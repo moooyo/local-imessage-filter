@@ -104,9 +104,12 @@ public enum DeduplicationService {
         in existingDeals: [DealItem],
         now: Date = Date()
     ) -> DuplicateMatch {
-        // Level 1: exact message ID or content hash match.
+        // Level 1: exact message ID (including merged `associatedSources`) or content hash match.
         if let msgID = candidate.sourceMessageID,
-           let match = existingDeals.first(where: { $0.sourceMessageID == msgID }) {
+           let match = existingDeals.first(where: {
+               $0.sourceMessageID == msgID
+                   || $0.associatedSources.contains(where: { $0.sourceMessageID == msgID })
+           }) {
             return .exactMessage(match)
         }
         if !candidate.contentHash.isEmpty,
@@ -162,13 +165,15 @@ public enum DeduplicationService {
                 || abs(candidate.discoveredAt.timeIntervalSince(existing.discoveredAt)) <= 14 * 24 * 3600
 
             // Shared canonical link check (including canonicalized WeChat `mp.weixin.qq.com` article URLs!).
-            // Require issuer agreement so multi-bank roundup articles never merge distinct banks' deals.
+            // Require issuer agreement AND meaningful title/benefit overlap so multi-offer roundup articles
+            // from the same bank never falsely merge unrelated offers.
             let existingLinks = linkTokens(of: existing)
             let sharedLinks = candidateLinks.intersection(existingLinks)
             let sharedWeChatArticle = sharedLinks.contains { $0.hasPrefix("mp.weixin.qq.com/s") }
+            let benefitSimilarity = jaccardBigrams(normalize(candidate.benefitSummary), normalize(existing.benefitSummary))
             if sharedWeChatArticle
                 && (sameIssuer || candidateIssuer.isEmpty || existingIssuer.isEmpty)
-                && (titleSimilarity >= 0.25 || candidate.offerKind == existing.offerKind)
+                && (titleSimilarity >= 0.25 || benefitSimilarity >= 0.35)
                 && closeExpiry && withinTimeWindow {
                 return .similarDeal(existing)
             }

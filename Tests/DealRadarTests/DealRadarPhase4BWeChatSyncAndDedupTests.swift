@@ -388,4 +388,173 @@ struct DealRadarPhase4BWeChatSyncAndDedupTests {
         #expect(repeatBatch.newMessages.isEmpty)
         #expect(repeatBatch.skippedAlreadyProcessed >= 2)
     }
+
+    @Test("Multi-Mac per-account keys coexist, image-download race holds cursor, and associated_sources/tombstones/canonicalHash prevent duplicate re-ingestion")
+    func testMultiMacKeysImageGraceAndCrossSourceDedupHardening() async throws {
+        // 1. Multi-Mac per-account key merge preserves BOTH Mac A and Mac B installation keys!
+        let t1 = Date(timeIntervalSince1970: 1_786_000_000)
+        let t2 = Date(timeIntervalSince1970: 1_786_000_120)
+        let keyA = String(repeating: "1a", count: 32)
+        let keyB = String(repeating: "2b", count: 32)
+        let macA = WeChatSyncConfig(
+            accountID: "wxid_user_1111",
+            dbKeyHex: keyA,
+            monitoringEnabled: true,
+            monitoredTargets: [WeChatMonitoredTarget(username: "g1@chatroom", displayName: "群1", category: .group)],
+            updatedAt: t1,
+            hlcTimestamp: HybridLogicalClock(physicalMs: 1_786_000_000_000, logical: 0, nodeID: "MAC-A").encodedString
+        )
+        let macB = WeChatSyncConfig(
+            accountID: "wxid_user_2222",
+            dbKeyHex: keyB,
+            monitoringEnabled: true,
+            monitoredTargets: [
+                WeChatMonitoredTarget(username: "g1@chatroom", displayName: "群1", category: .group),
+                WeChatMonitoredTarget(username: "gh_cmb", displayName: "招行", category: .subscription)
+            ],
+            updatedAt: t2,
+            hlcTimestamp: HybridLogicalClock(physicalMs: 1_786_000_120_000, logical: 0, nodeID: "MAC-B").encodedString
+        )
+        let mergedOnA = WeChatConfigMergeService.merge(local: macA, remote: macB)
+        #expect(mergedOnA.accountID == "wxid_user_1111")
+        #expect(mergedOnA.dbKeyHex == keyA)
+        #expect(mergedOnA.credentials(for: "wxid_user_1111").dbKeyHex == keyA)
+        #expect(mergedOnA.credentials(for: "wxid_user_2222").dbKeyHex == keyB)
+        #expect(mergedOnA.monitoredTargets.count == 2)
+
+        // 2. Talker-agnostic canonicalContentForHash produces identical hash for same promo forwarded to 2 groups!
+        let msgG1 = WeChatDecodedMessage(
+            sourceMessageID: "wx:g1@chatroom:101", talker: "g1@chatroom", talkerDisplayName: "羊毛群A",
+            talkerCategory: .group, sortSeq: 1, serverID: 101, createTime: t1, msgType: 1,
+            textContent: "招行满3000返50立减金 https://mp.weixin.qq.com/s?__biz=1&mid=2&idx=1"
+        )
+        let msgG2 = WeChatDecodedMessage(
+            sourceMessageID: "wx:g2@chatroom:202", talker: "g2@chatroom", talkerDisplayName: "卡友群B",
+            talkerCategory: .group, sortSeq: 5, serverID: 202, createTime: t2, msgType: 1,
+            textContent: "招行满3000返50立减金 https://mp.weixin.qq.com/s?__biz=1&mid=2&idx=1"
+        )
+        #expect(
+            DeduplicationService.contentHash(text: msgG1.canonicalContentForHash, imagePaths: [])
+            == DeduplicationService.contentHash(text: msgG2.canonicalContentForHash, imagePaths: [])
+        )
+
+        // 3. Same-bank roundup article sharing a `mp.weixin.qq.com` URL with unrelated offers MUST NOT falsely merge!
+        let roundupURL = "https://mp.weixin.qq.com/s?__biz=MzA1&mid=9001&idx=1"
+        let exp = t1.addingTimeInterval(14 * 86_400)
+        let offer1 = DealItem(
+            offerKind: .reward, issuerName: "招商银行", domain: .bank,
+            title: "招行周三五折美食券", benefitSummary: "满100减50餐饮代金券", expireTime: exp,
+            actionEntries: [ActionEntry(kind: .link, label: "链接", value: roundupURL)],
+            sourceKind: .wechat, discoveredAt: t1
+        )
+        let offer2 = DealItem(
+            offerKind: .reward, issuerName: "招商银行", domain: .bank,
+            title: "招行十元风暴行李箱兑换资格", benefitSummary: "集满100只喵兑换双肩包", expireTime: exp,
+            actionEntries: [ActionEntry(kind: .link, label: "链接", value: roundupURL)],
+            sourceKind: .wechat, discoveredAt: t1
+        )
+        if case .unique = DeduplicationService.findDuplicate(for: offer2, in: [offer1], now: t1) {
+            // Expected!
+        } else {
+            Issue.record("Two unrelated offers from the same bank in one roundup article must not merge")
+        }
+
+        // 4. `associated_sources` and soft-deleted deal tombstones MUST both appear in `loadDealDeduplicationKeys()` & `hasDealMatching()`.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("wx-hardening-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let repo = try DealRepository(container: DatabaseContainer(databaseURL: tmpDir.appendingPathComponent("test.sqlite")))
+
+        let deal = DealItem(
+            offerKind: .reward, issuerName: "招商银行", domain: .bank,
+            title: "招行30元立减金", benefitSummary: "30元微信立减金",
+            sourceKind: .messages, sourceMessageID: "sms:primary:1", contentHash: "hash_primary",
+            associatedSources: [
+                AssociatedSource(sourceKind: .wechat, sender: "羊毛群", sourceMessageID: "wx:g1@chatroom:555", rawText: "招行30元立减金")
+            ]
+        )
+        try await repo.upsertLocalDeal(deal)
+        #expect(await repo.hasDealMatching(sourceMessageID: "wx:g1@chatroom:555", contentHash: "") == true)
+        #expect(await repo.loadDealDeduplicationKeys().messageIDs.contains("wx:g1@chatroom:555") == true)
+
+        // Soft-delete deal -> tombstone MUST still block re-ingestion!
+        try await repo.softDeleteDeals(ids: [deal.id])
+        #expect(await repo.hasDealMatching(sourceMessageID: "sms:primary:1", contentHash: "") == true)
+        #expect(await repo.hasDealMatching(sourceMessageID: "wx:g1@chatroom:555", contentHash: "") == true)
+
+        // 5. Image-download race grace window holds cursor when recent (<90s) image `.dat` is missing, then advances once `.dat` lands!
+        let accountDir = tmpDir.appendingPathComponent("xwechat_files/wxid_img_race_9999", isDirectory: true)
+        let dbStorage = accountDir.appendingPathComponent("db_storage", isDirectory: true)
+        try FileManager.default.createDirectory(at: dbStorage.appendingPathComponent("contact"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dbStorage.appendingPathComponent("message"), withIntermediateDirectories: true)
+        let rawKeyHex = String(repeating: "3c", count: 32)
+        let rawKey = try WeChatSQLCipherDecryptor.parseRawKey(hex: rawKeyHex)
+        let groupID = "88888@chatroom"
+        let groupTable = "Msg_\(WeChatImageDecoder.md5Hex(groupID))"
+        let baseUnix: Int64 = 1_786_500_000
+        let imgMD5 = "0123456789abcdef0123456789abcdef"
+
+        // Build protobuf `packed_info_data` with Field 3 -> Field 4 = imgMD5.
+        var field4 = Data([0x22, UInt8(imgMD5.utf8.count)])
+        field4.append(contentsOf: imgMD5.utf8)
+        var packed = Data([0x1A, UInt8(field4.count)])
+        packed.append(field4)
+
+        try writeEncryptedWeChatDB(to: dbStorage.appendingPathComponent("contact/contact.db"), rawKey: rawKey, saltSeed: 11) { db in
+            try db.execute(sql: "CREATE TABLE contact (username TEXT PRIMARY KEY, remark TEXT, nick_name TEXT, alias TEXT, verify_flag INTEGER);")
+            try db.execute(sql: "INSERT INTO contact VALUES ('\(groupID)', '海报群', '', '', 0);")
+        }
+        try writeEncryptedWeChatDB(to: dbStorage.appendingPathComponent("message/message_0.db"), rawKey: rawKey, saltSeed: 12) { db in
+            try db.execute(sql: "CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);")
+            try db.execute(sql: "INSERT INTO Name2Id VALUES (1, 'wxid_u1');")
+            try db.execute(sql: "CREATE TABLE [\(groupTable)] (sort_seq INTEGER, server_id INTEGER, local_type INTEGER, real_sender_id INTEGER, create_time INTEGER, message_content BLOB, compress_content BLOB, WCDB_CT_message_content INTEGER, packed_info_data BLOB);")
+            try db.execute(sql: "INSERT INTO [\(groupTable)] VALUES (10, 1, 1, 1, \(baseUnix - 600), 'wxid_u1:\n旧消息', NULL, 0, NULL);")
+        }
+
+        let reader = WeChatDatabaseReader(cacheRootURL: tmpDir.appendingPathComponent("cache"))
+        let cfg = WeChatSyncConfig(
+            accountID: "wxid_img_race_9999",
+            customDataDirectoryPath: tmpDir.appendingPathComponent("xwechat_files").path,
+            dbKeyHex: rawKeyHex,
+            monitoringEnabled: true,
+            monitoredTargets: [WeChatMonitoredTarget(username: groupID, displayName: "海报群", category: .group)]
+        )
+        // Initialize baseline at sort_seq = 10.
+        _ = try await WeChatGapResilientSyncService.fetchIncrementalBatch(
+            config: cfg, reader: reader, repository: repo,
+            now: Date(timeIntervalSince1970: TimeInterval(baseUnix))
+        )
+
+        // Now an image message (sort_seq = 20, msgType = 3) arrives 10s ago, BEFORE its `.dat` file is written to disk!
+        try writeEncryptedWeChatDB(to: dbStorage.appendingPathComponent("message/message_0.db"), rawKey: rawKey, saltSeed: 13) { db in
+            try db.execute(sql: "CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);")
+            try db.execute(sql: "INSERT INTO Name2Id VALUES (1, 'wxid_u1');")
+            try db.execute(sql: "CREATE TABLE [\(groupTable)] (sort_seq INTEGER, server_id INTEGER, local_type INTEGER, real_sender_id INTEGER, create_time INTEGER, message_content BLOB, compress_content BLOB, WCDB_CT_message_content INTEGER, packed_info_data BLOB);")
+            try db.execute(sql: "INSERT INTO [\(groupTable)] VALUES (10, 1, 1, 1, \(baseUnix - 600), 'wxid_u1:\n旧消息', NULL, 0, NULL);")
+            try db.execute(sql: "INSERT INTO [\(groupTable)] VALUES (20, 2, 3, 1, \(baseUnix + 10), '', NULL, 0, ?);", arguments: [packed])
+        }
+
+        let pendingBatch = try await WeChatGapResilientSyncService.fetchIncrementalBatch(
+            config: cfg, reader: reader, repository: repo,
+            now: Date(timeIntervalSince1970: TimeInterval(baseUnix + 20))
+        )
+        #expect(pendingBatch.hasPendingImages == true)
+        #expect(pendingBatch.newMessages.isEmpty)
+        #expect(pendingBatch.cursorsToAdvance.first?.lastSortSeq == 10)
+
+        // Now WeChat finishes downloading `<md5>.dat` -> next poll picks it up cleanly and advances cursor to 20!
+        let imgDir = accountDir.appendingPathComponent("msg/attach/\(WeChatImageDecoder.md5Hex(groupID))/2026-12/Img", isDirectory: true)
+        try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+        let fakeJpg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9])
+        try fakeJpg.write(to: imgDir.appendingPathComponent("\(imgMD5).dat"))
+
+        let readyBatch = try await WeChatGapResilientSyncService.fetchIncrementalBatch(
+            config: cfg, reader: reader, repository: repo,
+            now: Date(timeIntervalSince1970: TimeInterval(baseUnix + 25))
+        )
+        #expect(readyBatch.hasPendingImages == false)
+        #expect(readyBatch.newMessages.count == 1)
+        #expect(readyBatch.newMessages[0].serverID == 2)
+        #expect(readyBatch.cursorsToAdvance.first?.lastSortSeq == 20)
+    }
 }

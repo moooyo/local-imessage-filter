@@ -1,32 +1,33 @@
 import Foundation
 
 public struct WeChatIncrementalSyncBatch: Sendable {
+    public let account: WeChatAccountCandidate?
     public let accountID: String
     public let newMessages: [WeChatDecodedMessage]
     public let cursorsToAdvance: [WeChatSyncCursor]
     public let initializedTalkers: [String]
     public let ranGapLookback: Bool
     public let skippedAlreadyProcessed: Int
+    /// True when one or more recent (`< 90s`) image messages do not yet have a downloaded `.dat` file on disk
+    /// and are holding their talker's cursor so the watcher will re-poll until WeChat finishes downloading them.
+    public let hasPendingImages: Bool
 }
 
 /// Gap-resilient WeChat incremental synchronization & historical replay coordinator.
 ///
-/// Handles all real-world gap scenarios cleanly:
-/// 1. **WeChat exits and logs back in later (bulk out-of-order offline sync)**:
-///    - Scans all shards (`message_<N>.db` + `biz_message*.db`) directly for monitored whitelist talkers
-///      using `sort_seq > last_sort_seq` (no brittle `SessionTable.sort_timestamp` diffing, no 1,000-row cap).
-///    - On startup, WeChat restart/re-login, or after any idle gap (`> gapTriggerIdleSeconds`), runs a
-///      safety lookback window (`gapLookbackSeconds`, default 72h) by `create_time` to recover any offline
-///      messages inserted out-of-order across shards.
-/// 2. **DealRadar exits and restarts days later**:
-///    - Persisted per-talker cursors in GRDB `wechat_sync_cursors` survive restarts, and startup forces
-///      one gap-safety lookback pass automatically.
-/// 3. **Exact idempotency**:
-///    - Filters all candidates against `deals` (`source_message_id`) and non-failed `scan_logs` before
-///      returning `newMessages`, guaranteeing zero duplicate AI runs and zero missed deals.
+/// Architecture highlights:
+/// 1. **Single-pass VFS reads**: opens `contact.db` once and each message shard once per poll via `WeChatSQLCipherVFS`
+///    (zero plaintext `.db` copies on disk).
+/// 2. **WeChat & DealRadar gap recovery**: monotonic `sort_seq` catch-up + 72-hour gap-safety overlap lookback
+///    clamped to `baselineCreateTime` so pre-monitoring chat history is never dumped into AI.
+/// 3. **Image-download race protection**: holds a talker's cursor strictly below any recent (`< 90s`) image message
+///    whose `.dat` file has not finished downloading yet, preventing silent dropped posters.
+/// 4. **Exact cross-source idempotency**: checks `deals` (including tombstones), `associated_sources`, and
+///    non-failed `scan_logs` before queuing AI work.
 public enum WeChatGapResilientSyncService {
     public static let defaultGapLookbackSeconds: TimeInterval = 72 * 3600
     public static let defaultGapTriggerIdleSeconds: TimeInterval = 120
+    public static let imageDownloadGraceSeconds: TimeInterval = 90
 
     public static func fetchIncrementalBatch(
         config: WeChatSyncConfig,
@@ -35,29 +36,31 @@ public enum WeChatGapResilientSyncService {
         forceGapLookback: Bool = false,
         gapLookbackSeconds: TimeInterval = defaultGapLookbackSeconds,
         gapTriggerIdleSeconds: TimeInterval = defaultGapTriggerIdleSeconds,
-        decodeImages: Bool = true,
+        decodeImages: Bool = false,
         now: Date = Date()
     ) async throws -> WeChatIncrementalSyncBatch {
-        guard config.hasValidDBKey else {
+        let account = try WeChatDatabaseReader.resolveAccount(config: config)
+        let creds = config.credentials(for: account.id)
+        guard creds.hasValidDBKey else {
             throw WeChatReaderError.missingDatabaseKey
         }
         guard !config.monitoredTargets.isEmpty else {
             return WeChatIncrementalSyncBatch(
-                accountID: config.accountID,
+                account: account,
+                accountID: account.id,
                 newMessages: [],
                 cursorsToAdvance: [],
                 initializedTalkers: [],
                 ranGapLookback: false,
-                skippedAlreadyProcessed: 0
+                skippedAlreadyProcessed: 0,
+                hasPendingImages: false
             )
         }
 
-        let rawKey = try WeChatSQLCipherDecryptor.parseRawKey(hex: config.dbKeyHex)
-        let account = try WeChatDatabaseReader.resolveAccount(config: config)
+        let rawKey = try WeChatSQLCipherDecryptor.parseRawKey(hex: creds.dbKeyHex)
         let existingCursors = try await repository.loadWeChatCursors(accountID: account.id)
 
-        // 1. Initialize baseline cursors for any newly checked talker so years of old history (and pre-monitoring
-        //    messages inside the 72h lookback window!) are NEVER dumped into AI.
+        // 1. Initialize baseline cursors for newly monitored talkers.
         let uninitialized = config.monitoredTargets.filter { existingCursors[$0.username] == nil }
         var initializedTalkers: [String] = []
         if !uninitialized.isEmpty {
@@ -85,42 +88,22 @@ public enum WeChatGapResilientSyncService {
         let activeTargets = config.monitoredTargets.filter { existingCursors[$0.username] != nil }
         guard !activeTargets.isEmpty else {
             return WeChatIncrementalSyncBatch(
+                account: account,
                 accountID: account.id,
                 newMessages: [],
                 cursorsToAdvance: [],
                 initializedTalkers: initializedTalkers,
                 ranGapLookback: false,
-                skippedAlreadyProcessed: 0
+                skippedAlreadyProcessed: 0,
+                hasPendingImages: false
             )
         }
 
-        // Load existing idempotency keys from DealRadar's GRDB indexes once per sync cycle.
-        let dealKeys = await repository.loadDealDeduplicationKeys()
-        let logKeys = await repository.loadProcessedNonFailedKeys()
-        let knownMessageIDs = dealKeys.messageIDs.union(logKeys.messageIDs)
-
-        var unseenByID: [String: WeChatDecodedMessage] = [:]
-        var cursorsToAdvance: [WeChatSyncCursor] = []
+        // 2. Build single-pass batch queries across all active targets.
+        var queries: [WeChatDatabaseReader.TargetIncrementalQuery] = []
         var ranLookback = false
-        var skippedCount = 0
-
         for target in activeTargets {
             guard let cursor = existingCursors[target.username] else { continue }
-            var candidates: [WeChatDecodedMessage] = []
-
-            // Phase A: strict monotonic sort_seq catch-up across ALL shards.
-            let afterMsgs = try await reader.fetchMessagesAfter(
-                target: target,
-                afterSortSeq: cursor.lastSortSeq,
-                account: account,
-                config: config,
-                rawKey: rawKey,
-                decodeImages: decodeImages
-            )
-            candidates.append(contentsOf: afterMsgs)
-
-            // Phase B: gap-safety lookback window when recovering from restart, WeChat re-login, or idle gap.
-            // Clamped by `baselineCreateTime` so lookback NEVER pulls pre-monitoring history!
             let idleGap = now.timeIntervalSince(cursor.updatedAt)
             if forceGapLookback || idleGap >= gapTriggerIdleSeconds {
                 ranLookback = true
@@ -131,27 +114,90 @@ public enum WeChatGapResilientSyncService {
                 let clampedStart = cursor.baselineCreateTime > 0
                     ? max(TimeInterval(cursor.baselineCreateTime), rawLookbackStart)
                     : rawLookbackStart
-                let lookbackStart = Date(timeIntervalSince1970: clampedStart)
-                let lookbackMsgs = try await reader.fetchMessagesInTimeRange(
+                let fromUnix = Int64(floor(clampedStart))
+                let toUnix = Int64(ceil(now.timeIntervalSince1970 + 300))
+                queries.append(WeChatDatabaseReader.TargetIncrementalQuery(
                     target: target,
-                    from: lookbackStart,
-                    to: now.addingTimeInterval(300), // slight clock skew headroom
-                    account: account,
-                    config: config,
-                    rawKey: rawKey,
-                    decodeImages: decodeImages
-                )
-                candidates.append(contentsOf: lookbackMsgs)
+                    afterSortSeq: cursor.lastSortSeq,
+                    lookbackFromUnix: fromUnix,
+                    lookbackToUnix: toUnix
+                ))
+            } else {
+                queries.append(WeChatDatabaseReader.TargetIncrementalQuery(
+                    target: target,
+                    afterSortSeq: cursor.lastSortSeq
+                ))
+            }
+        }
+
+        // Single-pass VFS read: opens contact.db once and each shard once!
+        let messagesByTalker = try await reader.fetchBatchIncremental(
+            queries: queries,
+            account: account,
+            config: config,
+            rawKey: rawKey,
+            decodeImages: decodeImages
+        )
+
+        // 3. Filter against deals (including tombstones & associated_sources) and non-failed scan_logs.
+        let dealKeys = await repository.loadDealDeduplicationKeys()
+        let logKeys = await repository.loadProcessedNonFailedKeys()
+        let knownMessageIDs = dealKeys.messageIDs.union(logKeys.messageIDs)
+
+        var unseenByID: [String: WeChatDecodedMessage] = [:]
+        var cursorsToAdvance: [WeChatSyncCursor] = []
+        var skippedCount = 0
+        var hasPendingImages = false
+
+        for target in activeTargets {
+            guard let cursor = existingCursors[target.username] else { continue }
+            let candidates = (messagesByTalker[target.username] ?? []).sorted { lhs, rhs in
+                if lhs.sortSeq != rhs.sortSeq { return lhs.sortSeq < rhs.sortSeq }
+                return lhs.sourceMessageID < rhs.sourceMessageID
             }
 
             var maxSeq = cursor.lastSortSeq
             var maxCreate = cursor.lastCreateTime
             var maxSrv = cursor.lastServerID
+            var blockedByPendingImage = false
 
             for msg in candidates {
-                maxSeq = max(maxSeq, msg.sortSeq)
-                maxCreate = max(maxCreate, Int64(msg.createTime.timeIntervalSince1970))
-                maxSrv = max(maxSrv, msg.serverID)
+                let isImageMessage = (msg.msgType == 3 && msg.imageMD5 != nil)
+                let imageReady: Bool
+                if isImageMessage {
+                    if msg.decodedImagePath != nil {
+                        imageReady = true
+                    } else {
+                        imageReady = await reader.hasDownloadedImageFile(for: msg, account: account)
+                    }
+                } else {
+                    imageReady = true
+                }
+
+                // Image-download race grace window: if WeChat wrote the DB row before the `.dat` file finished
+                // downloading (< 90s old), hold this talker's cursor here and retry on the next tick!
+                if isImageMessage && !imageReady && !knownMessageIDs.contains(msg.sourceMessageID) {
+                    let age = now.timeIntervalSince(msg.createTime)
+                    if age < imageDownloadGraceSeconds {
+                        blockedByPendingImage = true
+                        hasPendingImages = true
+                        continue
+                    } else {
+                        // Grace expired with no local `.dat` — skip cleanly rather than spinning forever.
+                        if !blockedByPendingImage {
+                            maxSeq = max(maxSeq, msg.sortSeq)
+                            maxCreate = max(maxCreate, Int64(msg.createTime.timeIntervalSince1970))
+                            maxSrv = max(maxSrv, msg.serverID)
+                        }
+                        continue
+                    }
+                }
+
+                if !blockedByPendingImage {
+                    maxSeq = max(maxSeq, msg.sortSeq)
+                    maxCreate = max(maxCreate, Int64(msg.createTime.timeIntervalSince1970))
+                    maxSrv = max(maxSrv, msg.serverID)
+                }
 
                 guard msg.hasAnalyzableContent else { continue }
                 if knownMessageIDs.contains(msg.sourceMessageID) {
@@ -161,68 +207,76 @@ public enum WeChatGapResilientSyncService {
                 unseenByID[msg.sourceMessageID] = msg
             }
 
+            // Only advance precomputed cursor up to before any pending image.
             cursorsToAdvance.append(WeChatSyncCursor(
                 accountID: account.id,
                 talker: target.username,
                 lastSortSeq: maxSeq,
                 lastCreateTime: maxCreate,
                 lastServerID: maxSrv,
-                updatedAt: now
+                baselineCreateTime: cursor.baselineCreateTime,
+                updatedAt: blockedByPendingImage ? cursor.updatedAt : now
             ))
         }
 
+        // Preserve strict `sortSeq ASC` order per talker so contiguous cursor advancement never leaps over failures!
         let sortedNew = unseenByID.values.sorted { lhs, rhs in
+            if lhs.talker == rhs.talker && lhs.sortSeq != rhs.sortSeq {
+                return lhs.sortSeq < rhs.sortSeq
+            }
             if lhs.createTime != rhs.createTime { return lhs.createTime < rhs.createTime }
             if lhs.sortSeq != rhs.sortSeq { return lhs.sortSeq < rhs.sortSeq }
             return lhs.sourceMessageID < rhs.sourceMessageID
         }
 
         return WeChatIncrementalSyncBatch(
+            account: account,
             accountID: account.id,
             newMessages: sortedNew,
             cursorsToAdvance: cursorsToAdvance,
             initializedTalkers: initializedTalkers,
             ranGapLookback: ranLookback,
-            skippedAlreadyProcessed: skippedCount
+            skippedAlreadyProcessed: skippedCount,
+            hasPendingImages: hasPendingImages
         )
     }
 
-    /// Fetches all analyzable messages within `[from, to]` for all monitored WeChat targets (historical replay).
+    /// Fetches all analyzable messages within `[from, to]` for all monitored WeChat targets in a single shard pass.
     public static func fetchReplayMessages(
         config: WeChatSyncConfig,
         from startDate: Date,
         to endDate: Date,
         reader: WeChatDatabaseReader,
-        decodeImages: Bool = true
-    ) async throws -> (accountID: String, messages: [WeChatDecodedMessage]) {
-        guard config.hasValidDBKey else {
+        decodeImages: Bool = false
+    ) async throws -> (account: WeChatAccountCandidate, accountID: String, messages: [WeChatDecodedMessage]) {
+        let account = try WeChatDatabaseReader.resolveAccount(config: config)
+        let creds = config.credentials(for: account.id)
+        guard creds.hasValidDBKey else {
             throw WeChatReaderError.missingDatabaseKey
         }
         guard !config.monitoredTargets.isEmpty else {
-            return (config.accountID, [])
+            return (account, account.id, [])
         }
-        let rawKey = try WeChatSQLCipherDecryptor.parseRawKey(hex: config.dbKeyHex)
-        let account = try WeChatDatabaseReader.resolveAccount(config: config)
+        let rawKey = try WeChatSQLCipherDecryptor.parseRawKey(hex: creds.dbKeyHex)
 
-        var byID: [String: WeChatDecodedMessage] = [:]
-        for target in config.monitoredTargets {
-            let msgs = try await reader.fetchMessagesInTimeRange(
-                target: target,
-                from: startDate,
-                to: endDate,
-                account: account,
-                config: config,
-                rawKey: rawKey,
-                decodeImages: decodeImages
-            )
-            for msg in msgs where msg.hasAnalyzableContent {
-                byID[msg.sourceMessageID] = msg
+        let rawMessages = try await reader.fetchBatchInTimeRange(
+            targets: config.monitoredTargets,
+            from: startDate,
+            to: endDate,
+            account: account,
+            config: config,
+            rawKey: rawKey,
+            decodeImages: decodeImages
+        )
+        let analyzable = rawMessages
+            .filter(\.hasAnalyzableContent)
+            .sorted { lhs, rhs in
+                if lhs.talker == rhs.talker && lhs.sortSeq != rhs.sortSeq {
+                    return lhs.sortSeq < rhs.sortSeq
+                }
+                if lhs.createTime != rhs.createTime { return lhs.createTime < rhs.createTime }
+                return lhs.sourceMessageID < rhs.sourceMessageID
             }
-        }
-        let sorted = byID.values.sorted { lhs, rhs in
-            if lhs.createTime != rhs.createTime { return lhs.createTime < rhs.createTime }
-            return lhs.sourceMessageID < rhs.sourceMessageID
-        }
-        return (account.id, sorted)
+        return (account, account.id, analyzable)
     }
 }

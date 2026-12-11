@@ -324,5 +324,144 @@ struct DealRadarPhase4AWeChatDecoderTests {
         #expect(after100.count == 1)
         #expect(after100[0].serverID == 5002)
         #expect(after100[0].textContent == "招行周三5折券快领")
+
+        // Verify ZERO plaintext `.db` files were ever written to `cacheDir`!
+        let decryptedDBDir = cacheDir.appendingPathComponent("DecryptedDBs")
+        #expect(!FileManager.default.fileExists(atPath: decryptedDBDir.path))
+    }
+
+    @Test("WeChatSQLCipherVFS opens real WAL-mode (2,2) encrypted DBs with cumulative WAL checksums and zero plaintext disk files, and XML decoder handles attributed/self-closing tags & numeric entities")
+    func testWALModeZeroPlaintextVFSAndXMLHardening() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("wx-vfs-wal-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let rawKeyHex = String(repeating: "7c", count: 32)
+        let rawKey = try WeChatSQLCipherDecryptor.parseRawKey(hex: rawKeyHex)
+        let salt = Data((0..<16).map { UInt8(($0 * 11 + 5) & 0xFF) })
+        let keys = try WeChatSQLCipherDecryptor.deriveKeys(rawKey: rawKey, salt: salt)
+
+        // Create a real SQLite DB in WAL mode (`PRAGMA journal_mode = WAL` -> Page 0 bytes 18..19 == (2, 2))!
+        let plainV1URL = tmpDir.appendingPathComponent("plain_wal_v1.db")
+        let plainV2URL = tmpDir.appendingPathComponent("plain_wal_v2.db")
+        func makeWALReserveDB(at url: URL, rows: [(Int, String)]) throws -> Data {
+            let queue = try DatabaseQueue(path: url.path)
+            try queue.writeWithoutTransaction { db in
+                try db.execute(sql: "PRAGMA page_size = 4096;")
+                var reserve: Int32 = 80
+                _ = sqlite3_file_control(db.sqliteConnection, "main", SQLITE_FCNTL_RESERVE_BYTES, &reserve)
+                try db.execute(sql: "VACUUM;")
+                try db.execute(sql: "PRAGMA journal_mode = WAL;")
+                try db.execute(sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL);")
+                for (id, body) in rows {
+                    try db.execute(sql: "INSERT INTO items (id, body) VALUES (?, ?);", arguments: [id, body])
+                }
+                try db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE);")
+            }
+            return try Data(contentsOf: url)
+        }
+
+        let v1Plain = try makeWALReserveDB(at: plainV1URL, rows: [(1, "base_row")])
+        let v2Plain = try makeWALReserveDB(at: plainV2URL, rows: [(1, "base_row"), (2, "wal_committed_row")])
+        // Confirm real WAL-mode header bytes (2, 2) exist on the plaintext source before encryption!
+        #expect(v1Plain[18] == 2 && v1Plain[19] == 2)
+        #expect(v2Plain[18] == 2 && v2Plain[19] == 2)
+
+        func encryptFullDB(_ plain: Data) throws -> Data {
+            var out = Data()
+            let count = plain.count / 4096
+            for i in 0..<count {
+                let page = plain.subdata(in: (i * 4096)..<((i + 1) * 4096))
+                let iv = Data((0..<16).map { UInt8((i * 13 + $0 * 7 + 3) & 0xFF) })
+                let enc = try WeChatSQLCipherDecryptor.encryptPage(page, pageIndex: i, salt: salt, keys: keys, iv: iv)
+                out.append(enc)
+            }
+            return out
+        }
+
+        let encDBURL = tmpDir.appendingPathComponent("live_wechat.db")
+        let encV1 = try encryptFullDB(v1Plain)
+        let encV2 = try encryptFullDB(v2Plain)
+        try encV1.write(to: encDBURL)
+
+        // Build an authentic SQLite WAL file with valid cumulative `walChecksumBytes` for all modified pages of v2,
+        // PLUS a trailing corrupted frame (bad checksum) that MUST be stopped at cleanly!
+        var wal = Data()
+        func appendBE(_ v: UInt32, to d: inout Data) {
+            var be = v.bigEndian
+            withUnsafeBytes(of: &be) { d.append(contentsOf: $0) }
+        }
+        let walSalt1: UInt32 = 0x11223344
+        let walSalt2: UInt32 = 0x55667788
+        var walHeader = Data()
+        appendBE(0x377F_0683, to: &walHeader) // BE checksum magic
+        appendBE(3007000, to: &walHeader)
+        appendBE(4096, to: &walHeader)
+        appendBE(1, to: &walHeader)
+        appendBE(walSalt1, to: &walHeader)
+        appendBE(walSalt2, to: &walHeader)
+        let hdrCk = WeChatSQLCipherDecryptor.walChecksumBytes(walHeader, initial: (0, 0), bigEndian: true)
+        appendBE(hdrCk.0, to: &walHeader)
+        appendBE(hdrCk.1, to: &walHeader)
+        wal.append(walHeader)
+
+        var runningCk = hdrCk
+        let totalV2Pages = encV2.count / 4096
+        for i in 0..<totalV2Pages {
+            let page = encV2.subdata(in: (i * 4096)..<((i + 1) * 4096))
+            let isLast = (i == totalV2Pages - 1)
+            var frameHdrPrefix = Data()
+            appendBE(UInt32(i + 1), to: &frameHdrPrefix)
+            appendBE(isLast ? UInt32(totalV2Pages) : 0, to: &frameHdrPrefix)
+            runningCk = WeChatSQLCipherDecryptor.walChecksumBytes(frameHdrPrefix, initial: runningCk, bigEndian: true)
+            runningCk = WeChatSQLCipherDecryptor.walChecksumBytes(page, initial: runningCk, bigEndian: true)
+
+            wal.append(frameHdrPrefix)
+            appendBE(walSalt1, to: &wal)
+            appendBE(walSalt2, to: &wal)
+            appendBE(runningCk.0, to: &wal)
+            appendBE(runningCk.1, to: &wal)
+            wal.append(page)
+        }
+        // Append a torn/corrupted trailing frame (wrong checksum) with `commitSize = 1` — VFS MUST stop before it!
+        var badFrameHdr = Data()
+        appendBE(1, to: &badFrameHdr)
+        appendBE(1, to: &badFrameHdr)
+        wal.append(badFrameHdr)
+        appendBE(walSalt1, to: &wal)
+        appendBE(walSalt2, to: &wal)
+        appendBE(0xDEAD_BEEF, to: &wal)
+        appendBE(0xCAFE_BABE, to: &wal)
+        wal.append(Data(repeating: 0xAA, count: 4096))
+
+        let encWALURL = URL(fileURLWithPath: encDBURL.path + "-wal")
+        try wal.write(to: encWALURL)
+
+        // Open directly via zero-plaintext `WeChatReadOnlySQLite` (`WeChatSQLCipherVFS`)!
+        let vfsDB = try WeChatReadOnlySQLite(sourceDBURL: encDBURL, rawKey: rawKey)
+        let rows = try vfsDB.query("SELECT id, body FROM items ORDER BY id ASC")
+        #expect(rows.count == 2)
+        #expect(rows[0].string("body") == "base_row")
+        #expect(rows[1].string("body") == "wal_committed_row")
+
+        // Verify XML parser handles attributed tags, self-closing empty tags, `&amp;lt;`, and numeric entities!
+        let trickyXML = """
+        <msg><appmsg appid="wx123"><title/><mmreader><category type="20"><item>
+        <title><![CDATA[招商银行&#39;专享&#x26;立减]]></title>
+        <digest>表达式 &amp;lt;100元&amp;gt;</digest>
+        <url>https://mp.weixin.qq.com/s?__biz=MzA&amp;mid=1&amp;idx=1</url>
+        </item></category></mmreader></appmsg></msg>
+        """
+        let subLocalType = Int64(bitPattern: (UInt64(5) << 32) | UInt64(49))
+        let decoded = WeChatMessageDecoder.decodeRow(
+            talker: "gh_cmb", talkerDisplayName: "招行订阅号", talkerCategory: .subscription,
+            sortSeq: 1, serverID: 99, localType: subLocalType, senderFromName2Id: "gh_cmb",
+            createTimeUnix: 1_786_000_000, messageContentData: Data(trickyXML.utf8),
+            compressContentData: nil, wcdbCT: nil, packedInfoData: nil
+        )
+        #expect(decoded.count == 1)
+        #expect(decoded[0].title == "招商银行'专享&立减")
+        #expect(decoded[0].summary == "表达式 &lt;100元&gt;")
+        #expect(decoded[0].cardURL == "https://mp.weixin.qq.com/s?__biz=MzA&mid=1&idx=1")
     }
 }

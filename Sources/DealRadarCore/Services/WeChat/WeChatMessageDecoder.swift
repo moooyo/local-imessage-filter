@@ -328,31 +328,52 @@ public enum WeChatMessageDecoder {
         return articles
     }
 
-    /// Extracts raw inner XML of a structural container tag without CDATA stripping or entity unescaping.
+    /// Extracts raw inner XML of a structural container tag, supporting XML attributes (e.g. `<category type="20">`)
+    /// and treating self-closing empty tags (e.g. `<title/>`) as nil rather than matching a later nested tag.
     public static func extractRawTag(_ tag: String, in xml: String) -> String? {
-        let openToken = "<\(tag)>"
-        let closeToken = "</\(tag)>"
-        guard let startRange = xml.range(of: openToken),
-              let endRange = xml.range(of: closeToken, range: startRange.upperBound..<xml.endIndex) else {
+        let pattern = "<\(NSRegularExpression.escapedPattern(for: tag))(?:\\s[^>]*)?(/?)>"
+        guard let openRegex = try? NSRegularExpression(pattern: pattern),
+              let openMatch = openRegex.firstMatch(in: xml, range: NSRange(xml.startIndex..<xml.endIndex, in: xml)),
+              let fullOpenRange = Range(openMatch.range, in: xml) else {
             return nil
         }
-        let raw = String(xml[startRange.upperBound..<endRange.lowerBound])
+        // Self-closing tag like `<title/>` -> explicitly empty!
+        if let slashRange = Range(openMatch.range(at: 1), in: xml), !xml[slashRange].isEmpty {
+            return nil
+        }
+        let closeToken = "</\(tag)>"
+        guard let endRange = xml.range(of: closeToken, range: fullOpenRange.upperBound..<xml.endIndex) else {
+            return nil
+        }
+        let raw = String(xml[fullOpenRange.upperBound..<endRange.lowerBound])
         return raw.isEmpty ? nil : raw
     }
 
     /// Extracts all raw inner XML blocks for a repeated structural container tag (e.g. `<item>`).
     public static func extractAllRawTags(_ tag: String, in xml: String) -> [String] {
-        let openToken = "<\(tag)>"
+        let pattern = "<\(NSRegularExpression.escapedPattern(for: tag))(?:\\s[^>]*)?(/?)>"
+        guard let openRegex = try? NSRegularExpression(pattern: pattern) else { return [] }
         let closeToken = "</\(tag)>"
         var results: [String] = []
         var cursor = xml.startIndex
-        while let start = xml.range(of: openToken, range: cursor..<xml.endIndex),
-              let end = xml.range(of: closeToken, range: start.upperBound..<xml.endIndex) {
-            let raw = String(xml[start.upperBound..<end.lowerBound])
+        while cursor < xml.endIndex {
+            let nsSearch = NSRange(cursor..<xml.endIndex, in: xml)
+            guard let openMatch = openRegex.firstMatch(in: xml, range: nsSearch),
+                  let fullOpenRange = Range(openMatch.range, in: xml) else {
+                break
+            }
+            if let slashRange = Range(openMatch.range(at: 1), in: xml), !xml[slashRange].isEmpty {
+                cursor = fullOpenRange.upperBound
+                continue
+            }
+            guard let endRange = xml.range(of: closeToken, range: fullOpenRange.upperBound..<xml.endIndex) else {
+                break
+            }
+            let raw = String(xml[fullOpenRange.upperBound..<endRange.lowerBound])
             if !raw.isEmpty {
                 results.append(raw)
             }
-            cursor = end.upperBound
+            cursor = endRange.upperBound
         }
         return results
     }
@@ -380,12 +401,30 @@ public enum WeChatMessageDecoder {
     }
 
     private static func unescapeXML(_ raw: String) -> String {
-        raw
-            .replacingOccurrences(of: "&amp;", with: "&")
+        var result = raw
+        // Decode numeric entities (`&#39;`, `&#x26;`, `&#10;`) before named entities.
+        if result.contains("&#"),
+           let numRegex = try? NSRegularExpression(pattern: #"&#(x[0-9A-Fa-f]+|\d+);"#) {
+            let matches = numRegex.matches(in: result, range: NSRange(result.startIndex..<result.endIndex, in: result))
+            for match in matches.reversed() {
+                guard let fullR = Range(match.range, in: result),
+                      let valR = Range(match.range(at: 1), in: result) else { continue }
+                let token = String(result[valR])
+                let scalarVal: UInt32? = token.hasPrefix("x") || token.hasPrefix("X")
+                    ? UInt32(token.dropFirst(), radix: 16)
+                    : UInt32(token, radix: 10)
+                if let scalarVal, let scalar = UnicodeScalar(scalarVal) {
+                    result.replaceSubrange(fullR, with: String(Character(scalar)))
+                }
+            }
+        }
+        // Replace `&amp;` LAST so double-escaped `&amp;lt;` becomes `&lt;` instead of `<`.
+        return result
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
     }
 
     // MARK: - Minimal Protobuf Wire Reader (for `packed_info_data` Image MD5)

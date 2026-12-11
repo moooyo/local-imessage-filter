@@ -97,18 +97,46 @@ public struct WeChatAccountCandidate: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Per-WeChat-installation decryption credentials keyed by `accountID` (the `xwechat_files/<account>` directory name,
+/// whose 4-char hash suffix is unique per Mac installation so Mac A and Mac B never clobber each other's SQLCipher keys).
+public struct WeChatAccountCredentials: Codable, Equatable, Sendable {
+    public var dbKeyHex: String
+    public var imageV2Key: String
+    public var imageXorKeyHex: String
+    public var updatedAt: Date
+
+    public init(
+        dbKeyHex: String = "",
+        imageV2Key: String = "",
+        imageXorKeyHex: String = "",
+        updatedAt: Date = Date()
+    ) {
+        self.dbKeyHex = dbKeyHex
+        self.imageV2Key = imageV2Key
+        self.imageXorKeyHex = imageXorKeyHex
+        self.updatedAt = CampaignProgressEvent.truncateToWholeSecond(updatedAt)
+    }
+
+    public var hasValidDBKey: Bool {
+        let cleaned = dbKeyHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.count == 64 && cleaned.allSatisfy(\.isHexDigit)
+    }
+}
+
 /// User-supplied WeChat decryption credentials and monitored target whitelist.
-/// Stored both locally in Keychain AND end-to-end encrypted in the user's private CloudKit zone
-/// (`encryptedValues["encryptedWeChatConfigJSON"]`) so keys and selections survive reinstalls and sync across Macs.
+/// Stored locally in device-local Keychain (`ThisDeviceOnly`) AND end-to-end encrypted in the user's private
+/// CloudKit zone (`encryptedValues["encryptedWeChatConfigJSON"]`) across macOS devices only.
 public struct WeChatSyncConfig: Codable, Equatable, Sendable {
     public var accountID: String
     public var customDataDirectoryPath: String
-    /// 64-character hex SQLCipher raw database key (32 raw bytes).
+    /// Active account's 64-character hex SQLCipher raw database key (32 raw bytes).
     public var dbKeyHex: String
-    /// Optional V2 image AES-128 key: either 16 ASCII characters (e.g. MD5 prefix) or 32 hex characters.
+    /// Active account's optional V2 image AES-128 key (16 ASCII chars or 32 hex chars).
     public var imageV2Key: String
-    /// Optional 2-character hex XOR key (1 byte); leave empty for automatic thumbnail voting.
+    /// Active account's optional 2-character hex XOR key (1 byte).
     public var imageXorKeyHex: String
+    /// Per-account credentials map so multiple Macs (distinct `xwechat_files/<account>` suffixes) coexist without clobbering.
+    public var credentialsByAccountID: [String: WeChatAccountCredentials]
     public var monitoringEnabled: Bool
     public var monitoredTargets: [WeChatMonitoredTarget]
     public var updatedAt: Date
@@ -120,6 +148,7 @@ public struct WeChatSyncConfig: Codable, Equatable, Sendable {
         dbKeyHex: String = "",
         imageV2Key: String = "",
         imageXorKeyHex: String = "",
+        credentialsByAccountID: [String: WeChatAccountCredentials] = [:],
         monitoringEnabled: Bool = false,
         monitoredTargets: [WeChatMonitoredTarget] = [],
         updatedAt: Date = Date(),
@@ -130,19 +159,100 @@ public struct WeChatSyncConfig: Codable, Equatable, Sendable {
         self.dbKeyHex = dbKeyHex
         self.imageV2Key = imageV2Key
         self.imageXorKeyHex = imageXorKeyHex
+        var creds = credentialsByAccountID
+        let trimmedAccount = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedAccount.isEmpty && creds[trimmedAccount] == nil && (!dbKeyHex.isEmpty || !imageV2Key.isEmpty || !imageXorKeyHex.isEmpty) {
+            creds[trimmedAccount] = WeChatAccountCredentials(
+                dbKeyHex: dbKeyHex,
+                imageV2Key: imageV2Key,
+                imageXorKeyHex: imageXorKeyHex,
+                updatedAt: updatedAt
+            )
+        }
+        self.credentialsByAccountID = creds
         self.monitoringEnabled = monitoringEnabled
         self.monitoredTargets = monitoredTargets
         self.updatedAt = CampaignProgressEvent.truncateToWholeSecond(updatedAt)
         self.hlcTimestamp = hlcTimestamp
     }
 
+    /// Resolves credentials for a specific local `accountID`.
+    /// When `targetAccountID` matches the active `accountID` (or `accountID` is empty), live top-level
+    /// editor fields (`dbKeyHex`, `imageV2Key`, `imageXorKeyHex`) take precedence so in-flight edits
+    /// (e.g. clicking "Test Key" before saving) are always tested directly.
+    public func credentials(for targetAccountID: String? = nil) -> WeChatAccountCredentials {
+        let activeKey = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedKey = (targetAccountID ?? activeKey).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !requestedKey.isEmpty && requestedKey != activeKey,
+           let specific = credentialsByAccountID[requestedKey] {
+            return specific
+        }
+        if !dbKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !imageV2Key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !imageXorKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return WeChatAccountCredentials(
+                dbKeyHex: dbKeyHex,
+                imageV2Key: imageV2Key,
+                imageXorKeyHex: imageXorKeyHex,
+                updatedAt: updatedAt
+            )
+        }
+        if !requestedKey.isEmpty, let specific = credentialsByAccountID[requestedKey] {
+            return specific
+        }
+        return WeChatAccountCredentials(
+            dbKeyHex: dbKeyHex,
+            imageV2Key: imageV2Key,
+            imageXorKeyHex: imageXorKeyHex,
+            updatedAt: updatedAt
+        )
+    }
+
+    /// Synchronizes top-level key fields into `credentialsByAccountID[accountID]` before saving.
+    public mutating func syncActiveCredentialsIntoMap(now: Date = Date()) {
+        let trimmedAccount = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAccount.isEmpty else { return }
+        credentialsByAccountID[trimmedAccount] = WeChatAccountCredentials(
+            dbKeyHex: dbKeyHex,
+            imageV2Key: imageV2Key,
+            imageXorKeyHex: imageXorKeyHex,
+            updatedAt: now
+        )
+    }
+
+    /// Loads `credentialsByAccountID[newAccountID]` (if present) into top-level editor fields when switching accounts.
+    public mutating func applyCredentialsForAccount(_ newAccountID: String) {
+        accountID = newAccountID
+        if let creds = credentialsByAccountID[newAccountID] {
+            dbKeyHex = creds.dbKeyHex
+            imageV2Key = creds.imageV2Key
+            imageXorKeyHex = creds.imageXorKeyHex
+        }
+    }
+
     public var hasValidDBKey: Bool {
+        let creds = credentials(for: accountID)
+        if creds.hasValidDBKey { return true }
         let cleaned = dbKeyHex.trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.count == 64 && cleaned.allSatisfy(\.isHexDigit)
     }
 
+    public func hasValidDBKey(for targetAccountID: String) -> Bool {
+        credentials(for: targetAccountID).hasValidDBKey
+    }
+
     public var monitoredUsernames: Set<String> {
         Set(monitoredTargets.map(\.username))
+    }
+
+    /// Returns a copy with all secret key material scrubbed (safe for non-Keychain metadata storage).
+    public func strippingSecrets() -> WeChatSyncConfig {
+        var copy = self
+        copy.dbKeyHex = ""
+        copy.imageV2Key = ""
+        copy.imageXorKeyHex = ""
+        copy.credentialsByAccountID = [:]
+        return copy
     }
 }
 
@@ -245,7 +355,7 @@ public struct WeChatDecodedMessage: Identifiable, Hashable, Sendable {
         self.decodedImagePath = decodedImagePath
     }
 
-    /// Formats the decoded message cleanly for DealRadar's AI analyzer & deduplication pipeline.
+    /// Formats the decoded message cleanly for DealRadar's AI analyzer (includes source context).
     public var formattedForAI: String {
         var parts: [String] = []
         let sourceTag: String = switch talkerCategory {
@@ -276,8 +386,20 @@ public struct WeChatDecodedMessage: Identifiable, Hashable, Sendable {
         return parts.joined(separator: "\n")
     }
 
+    /// Talker-agnostic canonical payload used for Level-1 `contentHash` deduplication so identical
+    /// posters, cards, or promotional messages forwarded across multiple groups hash identically.
+    public var canonicalContentForHash: String {
+        var parts: [String] = []
+        if !title.isEmpty { parts.append(title) }
+        if !summary.isEmpty && summary != title { parts.append(summary) }
+        if !textContent.isEmpty && textContent != title && textContent != summary { parts.append(textContent) }
+        if let quoted = quotedSummary, !quoted.isEmpty { parts.append(quoted) }
+        if let url = cardURL, !url.isEmpty { parts.append(url) }
+        return parts.joined(separator: "\n")
+    }
+
     public var hasAnalyzableContent: Bool {
-        if decodedImagePath != nil { return true }
+        if decodedImagePath != nil || imageMD5 != nil { return true }
         let meaningful = [title, summary, textContent, cardURL ?? ""]
             .joined()
             .trimmingCharacters(in: .whitespacesAndNewlines)

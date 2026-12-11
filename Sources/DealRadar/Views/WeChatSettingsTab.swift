@@ -108,7 +108,10 @@ struct WeChatSettingsTab: View {
                             .font(.callout)
                             .foregroundStyle(.orange)
                     } else {
-                        Picker("微信账号", selection: $draftConfig.accountID) {
+                        Picker("微信账号", selection: Binding(
+                            get: { draftConfig.accountID },
+                            set: { newAcc in draftConfig.applyCredentialsForAccount(newAcc) }
+                        )) {
                             ForEach(store.weChatAccountCandidates) { acc in
                                 Text("\(acc.baseWxid)\(acc.isMostRecent ? "（最近活跃）" : "")")
                                     .tag(acc.id)
@@ -198,7 +201,7 @@ struct WeChatSettingsTab: View {
 
                     Spacer()
 
-                    Button("清理缓存") {
+                    Button("清理密钥/图片缓存") {
                         store.clearWeChatLocalCache()
                     }
                     .buttonStyle(.borderless)

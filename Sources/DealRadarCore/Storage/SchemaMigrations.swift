@@ -9,6 +9,7 @@ public enum SchemaMigrations {
     public static let v4MigrationID = "v4_mileage_batch_tombstones"
     public static let v5MigrationID = "v5_wechat_source_and_cursors"
     public static let v6MigrationID = "v6_wechat_cursor_baseline"
+    public static let v7MigrationID = "v7_wechat_cursor_baseline_backfill"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -38,6 +39,13 @@ public enum SchemaMigrations {
             try db.execute(sql: """
             ALTER TABLE wechat_sync_cursors
             ADD COLUMN baseline_create_time INTEGER NOT NULL DEFAULT 0;
+            """)
+        }
+        migrator.registerMigration(v7MigrationID) { db in
+            try db.execute(sql: """
+            UPDATE wechat_sync_cursors
+            SET baseline_create_time = last_create_time
+            WHERE baseline_create_time = 0 AND last_create_time > 0;
             """)
         }
         return migrator

@@ -2,9 +2,10 @@ import Foundation
 import GRDB
 
 public enum WeChatConfigMergeService {
-    /// Deterministic LWW merge between local and remote `WeChatSyncConfig` (keys + monitored targets).
-    /// An uninitialized device (`hlcTimestamp == nil`) always yields to a configured peer, whereas a newer
-    /// HLC edit (including intentionally clearing an optional image key or unchecking the last group) wins cleanly.
+    /// Deterministic LWW merge between local and remote `WeChatSyncConfig`.
+    /// - Monitored targets & monitoring toggle follow HLC LWW (`hlcTimestamp == nil` yields to configured peer).
+    /// - `credentialsByAccountID` is merged **per accountID** via LWW (`updatedAt`) so multiple Macs with distinct
+    ///   `xwechat_files/<account>` installation suffixes preserve their own SQLCipher keys without clobbering each other!
     public static func merge(local: WeChatSyncConfig, remote: WeChatSyncConfig) -> WeChatSyncConfig {
         let localHLC = local.hlcTimestamp.flatMap(HybridLogicalClock.parse)
         let remoteHLC = remote.hlcTimestamp.flatMap(HybridLogicalClock.parse)
@@ -27,7 +28,48 @@ public enum WeChatConfigMergeService {
         }
 
         var merged = remoteWins ? remote : local
-        // Keep machine-local custom data directory path local to each Mac.
+
+        // Merge per-account credentials map union-style (per-account LWW) so Mac A & Mac B keys coexist!
+        var combinedCreds = local.credentialsByAccountID
+        if !local.accountID.isEmpty, combinedCreds[local.accountID] == nil,
+           (!local.dbKeyHex.isEmpty || !local.imageV2Key.isEmpty || !local.imageXorKeyHex.isEmpty) {
+            combinedCreds[local.accountID] = WeChatAccountCredentials(
+                dbKeyHex: local.dbKeyHex,
+                imageV2Key: local.imageV2Key,
+                imageXorKeyHex: local.imageXorKeyHex,
+                updatedAt: local.updatedAt
+            )
+        }
+        var remoteCreds = remote.credentialsByAccountID
+        if !remote.accountID.isEmpty, remoteCreds[remote.accountID] == nil,
+           (!remote.dbKeyHex.isEmpty || !remote.imageV2Key.isEmpty || !remote.imageXorKeyHex.isEmpty) {
+            remoteCreds[remote.accountID] = WeChatAccountCredentials(
+                dbKeyHex: remote.dbKeyHex,
+                imageV2Key: remote.imageV2Key,
+                imageXorKeyHex: remote.imageXorKeyHex,
+                updatedAt: remote.updatedAt
+            )
+        }
+        for (accID, rCred) in remoteCreds {
+            if let lCred = combinedCreds[accID] {
+                if rCred.updatedAt > lCred.updatedAt || (rCred.updatedAt == lCred.updatedAt && remoteWins) {
+                    combinedCreds[accID] = rCred
+                }
+            } else {
+                combinedCreds[accID] = rCred
+            }
+        }
+        merged.credentialsByAccountID = combinedCreds
+
+        // Preserve this Mac's active local accountID & custom path if already chosen locally.
+        if !local.accountID.isEmpty {
+            merged.accountID = local.accountID
+            if let localAccCreds = combinedCreds[local.accountID] {
+                merged.dbKeyHex = localAccCreds.dbKeyHex
+                merged.imageV2Key = localAccCreds.imageV2Key
+                merged.imageXorKeyHex = localAccCreds.imageXorKeyHex
+            }
+        }
         if !local.customDataDirectoryPath.isEmpty {
             merged.customDataDirectoryPath = local.customDataDirectoryPath
         }
@@ -66,7 +108,6 @@ extension DealRepository {
         }
     }
 
-    /// Monotonically advances a talker's sync watermark (never regresses `last_sort_seq`, `last_create_time`, or `baseline_create_time`).
     public func advanceWeChatCursor(_ cursor: WeChatSyncCursor) async throws {
         try await advanceWeChatCursors([cursor])
     }
@@ -113,10 +154,8 @@ extension DealRepository {
         }
     }
 
-    // MARK: - WeChat Config Persistence (Local Keychain + Local Backup + CloudKit E2EE Sync State)
+    // MARK: - WeChat Config Persistence (Strict Device-Local Keychain + Scrubbed Metadata + E2EE CloudKit Sync)
 
-    /// Loads `WeChatSyncConfig`. In production (`useKeychain: true`), decryption keys live strictly in Keychain
-    /// while non-secret metadata (monitored targets, local custom path) is mirrored in `kv_store` with keys stripped.
     public func loadWeChatConfig(useKeychain: Bool = true) async -> WeChatSyncConfig {
         let fromDB: WeChatSyncConfig? = try? await dbPool.read { db in
             guard let data = try Data.fetchOne(
@@ -131,7 +170,7 @@ extension DealRepository {
             return try? decoder.decode(WeChatSyncConfig.self, from: data)
         }
         if useKeychain {
-            if var fromKeychain = KeychainService.loadWeChatConfig() {
+            if case .loaded(var fromKeychain) = KeychainService.loadWeChatConfigResult() {
                 if fromKeychain.customDataDirectoryPath.isEmpty, let dbPath = fromDB?.customDataDirectoryPath, !dbPath.isEmpty {
                     fromKeychain.customDataDirectoryPath = dbPath
                 }
@@ -141,9 +180,26 @@ extension DealRepository {
         return fromDB ?? WeChatSyncConfig()
     }
 
-    /// Persists `WeChatSyncConfig`: when `useKeychain == true`, secrets (`dbKeyHex`, `imageV2Key`, `imageXorKeyHex`)
-    /// are stored EXCLUSIVELY in Keychain (never written in plaintext to `dealradar.sqlite`), while non-secret
-    /// metadata is written to `kv_store` and CloudKit E2EE sync is marked dirty.
+    /// Loads `WeChatSyncConfig` strictly for CloudKit upload. Returns `nil` when Keychain access fails so
+    /// a temporarily locked Keychain can NEVER upload empty scrubbed keys and overwrite the user's cloud backup!
+    public func loadWeChatConfigForSyncUpload(useKeychain: Bool = true) async -> WeChatSyncConfig? {
+        if useKeychain {
+            switch KeychainService.loadWeChatConfigResult() {
+            case .loaded(let config):
+                return config
+            case .failed:
+                return nil
+            case .notFound:
+                let fromDB = await loadWeChatConfig(useKeychain: false)
+                return fromDB.hlcTimestamp != nil ? fromDB : nil
+            }
+        }
+        return await loadWeChatConfig(useKeychain: false)
+    }
+
+    /// Persists `WeChatSyncConfig`: writes Keychain FIRST when `useKeychain == true` (throwing on failure so
+    /// `kv_store` and `sync_dirty = 1` are never committed without durable secret storage), strips ALL secrets
+    /// before writing metadata to SQLite, and marks CloudKit E2EE sync dirty.
     @discardableResult
     public func saveWeChatConfig(
         _ config: WeChatSyncConfig,
@@ -152,21 +208,25 @@ extension DealRepository {
         useKeychain: Bool = true
     ) async throws -> WeChatSyncConfig {
         let nodeID = self.nodeID
-        let saved: WeChatSyncConfig = try await dbPool.write { db in
-            let now = Date()
-            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
-            var copy = config
-            copy.monitoredTargets = copy.monitoredTargets.sorted { $0.username < $1.username }
-            copy.updatedAt = CampaignProgressEvent.truncateToWholeSecond(now)
-            copy.hlcTimestamp = hlc.encodedString
+        let now = Date()
+        var prepared = config
+        prepared.monitoredTargets = prepared.monitoredTargets.sorted { $0.username < $1.username }
+        prepared.updatedAt = CampaignProgressEvent.truncateToWholeSecond(now)
+        prepared.syncActiveCredentialsIntoMap(now: prepared.updatedAt)
 
-            // Strip secrets before persisting metadata to unencrypted SQLite when Keychain is active.
-            var dbSafeCopy = copy
-            if useKeychain {
-                dbSafeCopy.dbKeyHex = ""
-                dbSafeCopy.imageV2Key = ""
-                dbSafeCopy.imageXorKeyHex = ""
-            }
+        // Generate the next HLC inside DB write only after Keychain write succeeds cleanly.
+        let hlc = try await dbPool.write { db in
+            try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+        }
+        prepared.hlcTimestamp = hlc.encodedString
+        let saved = prepared
+
+        if useKeychain {
+            try KeychainService.saveWeChatConfig(saved)
+        }
+
+        try await dbPool.write { db in
+            let dbSafeCopy = useKeychain ? saved.strippingSecrets() : saved
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(dbSafeCopy)
@@ -181,10 +241,6 @@ extension DealRepository {
                 """,
                 arguments: [Self.weChatSyncSingletonID, markSyncDirty ? 1 : 0, now.timeIntervalSince1970]
             )
-            return copy
-        }
-        if useKeychain {
-            try? KeychainService.saveWeChatConfig(saved)
         }
         broadcast(.weChatConfigChanged(origin: origin))
         return saved
@@ -232,7 +288,7 @@ extension DealRepository {
         }
     }
 
-    /// Applies an encrypted remote CloudKit `WeChatSyncConfig` via LWW merge without looping push-backs.
+    /// Applies an encrypted remote CloudKit `WeChatSyncConfig` via deterministic per-account LWW merge.
     @discardableResult
     public func applyRemoteWeChatConfig(
         _ remote: WeChatSyncConfig,
@@ -240,26 +296,45 @@ extension DealRepository {
         useKeychain: Bool = true
     ) async throws -> (merged: WeChatSyncConfig, needsPushBack: Bool) {
         let local = await loadWeChatConfig(useKeychain: useKeychain)
+        let merged = WeChatConfigMergeService.merge(local: local, remote: remote)
+
+        // Compare cloud-shared fields (ignoring machine-local custom path & active Mac account pointer).
+        var compMerged = merged
+        var compRemote = remote
+        compMerged.customDataDirectoryPath = ""
+        compRemote.customDataDirectoryPath = ""
+        compMerged.accountID = ""
+        compRemote.accountID = ""
+        compMerged.dbKeyHex = ""
+        compRemote.dbKeyHex = ""
+        compMerged.imageV2Key = ""
+        compRemote.imageV2Key = ""
+        compMerged.imageXorKeyHex = ""
+        compRemote.imageXorKeyHex = ""
+        compRemote.monitoredTargets = compRemote.monitoredTargets.sorted { $0.username < $1.username }
+        // Also normalize legacy top-level creds into map for fair comparison.
+        if !remote.accountID.isEmpty, compRemote.credentialsByAccountID[remote.accountID] == nil,
+           (!remote.dbKeyHex.isEmpty || !remote.imageV2Key.isEmpty || !remote.imageXorKeyHex.isEmpty) {
+            compRemote.credentialsByAccountID[remote.accountID] = WeChatAccountCredentials(
+                dbKeyHex: remote.dbKeyHex,
+                imageV2Key: remote.imageV2Key,
+                imageXorKeyHex: remote.imageXorKeyHex,
+                updatedAt: remote.updatedAt
+            )
+        }
+        let needsPushBack = (compMerged != compRemote)
+
+        if useKeychain {
+            try KeychainService.saveWeChatConfig(merged)
+        }
+
         let nodeID = self.nodeID
-        let outcome: (merged: WeChatSyncConfig, needsPushBack: Bool) = try await dbPool.write { db in
+        try await dbPool.write { db in
             let now = Date()
             if let remoteHLC = remote.hlcTimestamp.flatMap(HybridLogicalClock.parse) {
                 _ = try Self.tickHLC(in: db, nodeID: nodeID, remoteHint: remoteHLC, now: now)
             }
-            let merged = WeChatConfigMergeService.merge(local: local, remote: remote)
-            var compMerged = merged
-            var compRemote = remote
-            compMerged.customDataDirectoryPath = ""
-            compRemote.customDataDirectoryPath = ""
-            compRemote.monitoredTargets = compRemote.monitoredTargets.sorted { $0.username < $1.username }
-            let needsPushBack = (compMerged != compRemote)
-
-            var dbSafeMerged = merged
-            if useKeychain {
-                dbSafeMerged.dbKeyHex = ""
-                dbSafeMerged.imageV2Key = ""
-                dbSafeMerged.imageXorKeyHex = ""
-            }
+            let dbSafeMerged = useKeychain ? merged.strippingSecrets() : merged
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(dbSafeMerged)
@@ -278,12 +353,8 @@ extension DealRepository {
                 """,
                 arguments: [Self.weChatSyncSingletonID, needsPushBack ? 1 : 0, systemFields, now.timeIntervalSince1970]
             )
-            return (merged, needsPushBack)
-        }
-        if useKeychain {
-            try? KeychainService.saveWeChatConfig(outcome.merged)
         }
         broadcast(.weChatConfigChanged(origin: .remoteSync))
-        return outcome
+        return (merged, needsPushBack)
     }
 }

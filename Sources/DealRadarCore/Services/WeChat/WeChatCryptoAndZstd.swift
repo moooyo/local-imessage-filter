@@ -272,7 +272,42 @@ public enum WeChatSQLCipherDecryptor {
         }
         output.append(plaintext)
         output.append(page.subdata(in: ivOffset..<pageSize)) // Preserve 80B reserve bytes
+        // Patch WAL journal-mode header bytes (18..19) from (2,2) -> (1,1) so decrypted read-only snapshots
+        // never trigger SQLite WAL/SHM recovery probes against missing sidecar files.
+        if pageIndex == 0 && output.count >= 20 {
+            output[18] = 1
+            output[19] = 1
+        }
         return output
+    }
+
+    /// Standard SQLite WAL cumulative checksum (`walChecksumBytes`), supporting both LE (`0x377F0682`)
+    /// and BE (`0x377F0683`) WAL header magic variants.
+    public static func walChecksumBytes(
+        _ data: Data,
+        initial: (UInt32, UInt32),
+        bigEndian: Bool
+    ) -> (UInt32, UInt32) {
+        var s0 = initial.0
+        var s1 = initial.1
+        let count = data.count - (data.count % 8)
+        var offset = 0
+        while offset < count {
+            let base = data.startIndex + offset
+            let w0: UInt32
+            let w1: UInt32
+            if bigEndian {
+                w0 = (UInt32(data[base]) << 24) | (UInt32(data[base + 1]) << 16) | (UInt32(data[base + 2]) << 8) | UInt32(data[base + 3])
+                w1 = (UInt32(data[base + 4]) << 24) | (UInt32(data[base + 5]) << 16) | (UInt32(data[base + 6]) << 8) | UInt32(data[base + 7])
+            } else {
+                w0 = UInt32(data[base]) | (UInt32(data[base + 1]) << 8) | (UInt32(data[base + 2]) << 16) | (UInt32(data[base + 3]) << 24)
+                w1 = UInt32(data[base + 4]) | (UInt32(data[base + 5]) << 8) | (UInt32(data[base + 6]) << 16) | (UInt32(data[base + 7]) << 24)
+            }
+            s0 = s0 &+ w0 &+ s1
+            s1 = s1 &+ w1 &+ s0
+            offset += 8
+        }
+        return (s0, s1)
     }
 
     /// Encrypts a plaintext 4096-byte SQLite page into SQLCipher 4 format (used by unit tests for real round-trip verification).
@@ -409,24 +444,45 @@ public enum WeChatSQLCipherDecryptor {
         guard magic == walMagicLE || magic == walMagicBE else {
             throw WeChatDecryptError.invalidWALHeader
         }
+        let isBigEndianChecksum = (magic == walMagicBE)
         let walSalt1 = readUInt32BE(walData, at: 16)
         let walSalt2 = readUInt32BE(walData, at: 20)
+        let storedHeaderCksum1 = readUInt32BE(walData, at: 24)
+        let storedHeaderCksum2 = readUInt32BE(walData, at: 28)
+        let headerCksum = walChecksumBytes(walData.prefix(24), initial: (0, 0), bigEndian: isBigEndianChecksum)
+        let enforceChecksums = (headerCksum.0 == storedHeaderCksum1 && headerCksum.1 == storedHeaderCksum2)
+        var runningCksum = headerCksum
 
         let totalFrames = (walData.count - walHeaderSize) / walFrameSize
         guard totalFrames > 0 else { return 0 }
 
-        // Phase 1: locate the last committed transaction boundary (`commitSize > 0`) with matching WAL salts.
+        // Phase 1: locate the last valid committed transaction boundary, breaking immediately on the first invalid frame.
         var lastCommitIndex: Int?
+        var lastCommitDBPages: UInt32 = 0
         for idx in 0..<totalFrames {
             let offset = walHeaderSize + idx * walFrameSize
             let pageNumber = readUInt32BE(walData, at: offset)
             let commitSize = readUInt32BE(walData, at: offset + 4)
             let frameSalt1 = readUInt32BE(walData, at: offset + 8)
             let frameSalt2 = readUInt32BE(walData, at: offset + 12)
-            let isValid = pageNumber > 0 && pageNumber <= 1_000_000
-                && frameSalt1 == walSalt1 && frameSalt2 == walSalt2
-            if isValid && commitSize > 0 {
+            let storedCksum1 = readUInt32BE(walData, at: offset + 16)
+            let storedCksum2 = readUInt32BE(walData, at: offset + 20)
+            guard pageNumber > 0 && pageNumber <= 2_000_000
+                && frameSalt1 == walSalt1 && frameSalt2 == walSalt2 else {
+                break
+            }
+            if enforceChecksums {
+                let pageOffset = offset + walFrameHeaderSize
+                let afterHeader = walChecksumBytes(walData.subdata(in: offset..<(offset + 8)), initial: runningCksum, bigEndian: isBigEndianChecksum)
+                let afterPage = walChecksumBytes(walData.subdata(in: pageOffset..<(pageOffset + pageSize)), initial: afterHeader, bigEndian: isBigEndianChecksum)
+                guard afterPage.0 == storedCksum1 && afterPage.1 == storedCksum2 else {
+                    break
+                }
+                runningCksum = afterPage
+            }
+            if commitSize > 0 {
                 lastCommitIndex = idx
+                lastCommitDBPages = commitSize
             }
         }
         guard let commitBoundary = lastCommitIndex else {
@@ -435,7 +491,7 @@ public enum WeChatSQLCipherDecryptor {
 
         let keys = try deriveKeys(rawKey: rawKey, salt: dbSalt)
 
-        // Phase 2: copy decrypted DB to tmp, apply all valid frames up to `commitBoundary`, then atomically replace.
+        // Phase 2: copy decrypted DB to tmp, apply all valid frames up to `commitBoundary`, truncate if shrunk, then atomically replace.
         let tmpURL = decryptedDBURL.appendingPathExtension("wal-tmp-\(UUID().uuidString)")
         try FileManager.default.copyItem(at: decryptedDBURL, to: tmpURL)
         var succeeded = false
@@ -450,12 +506,6 @@ public enum WeChatSQLCipherDecryptor {
         for idx in 0...commitBoundary {
             let offset = walHeaderSize + idx * walFrameSize
             let pageNumber = readUInt32BE(walData, at: offset)
-            let frameSalt1 = readUInt32BE(walData, at: offset + 8)
-            let frameSalt2 = readUInt32BE(walData, at: offset + 12)
-            guard pageNumber > 0 && pageNumber <= 1_000_000
-                && frameSalt1 == walSalt1 && frameSalt2 == walSalt2 else {
-                continue
-            }
             let pageOffset = offset + walFrameHeaderSize
             let encryptedPage = walData.subdata(in: pageOffset..<(pageOffset + pageSize))
             if encryptedPage.allSatisfy({ $0 == 0 }) {
@@ -466,6 +516,9 @@ public enum WeChatSQLCipherDecryptor {
             try handle.seek(toOffset: UInt64(pageIndex) * UInt64(pageSize))
             try handle.write(contentsOf: decryptedPage)
             applied += 1
+        }
+        if lastCommitDBPages > 0 {
+            try handle.truncate(atOffset: UInt64(lastCommitDBPages) * UInt64(pageSize))
         }
         try handle.synchronize()
         try handle.close()
