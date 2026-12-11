@@ -6,6 +6,18 @@ import Foundation
 public struct WidgetSnapshot: Codable, Equatable, Sendable {
     public static let defaultFilename = "widget-snapshot.json"
 
+    public struct ActiveCampaignSummary: Identifiable, Codable, Equatable, Sendable {
+        public var id: UUID
+        public var issuerName: String
+        public var title: String
+
+        public init(id: UUID, issuerName: String, title: String) {
+            self.id = id
+            self.issuerName = issuerName
+            self.title = title
+        }
+    }
+
     public var generatedAt: Date
     public var pendingRewardsCount: Int
     public var expiringSoonCount: Int
@@ -15,6 +27,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
     public var topCampaignTitle: String?
     public var topCampaignFraction: Double
     public var topCampaignProgressText: String?
+    public var activeCampaignSummaries: [ActiveCampaignSummary]
 
     public init(
         generatedAt: Date = Date(),
@@ -25,7 +38,8 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         topCampaignIssuer: String? = nil,
         topCampaignTitle: String? = nil,
         topCampaignFraction: Double = 0,
-        topCampaignProgressText: String? = nil
+        topCampaignProgressText: String? = nil,
+        activeCampaignSummaries: [ActiveCampaignSummary] = []
     ) {
         self.generatedAt = generatedAt
         self.pendingRewardsCount = pendingRewardsCount
@@ -36,6 +50,21 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         self.topCampaignTitle = topCampaignTitle
         self.topCampaignFraction = topCampaignFraction
         self.topCampaignProgressText = topCampaignProgressText
+        self.activeCampaignSummaries = activeCampaignSummaries
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        generatedAt = try c.decode(Date.self, forKey: .generatedAt)
+        pendingRewardsCount = try c.decode(Int.self, forKey: .pendingRewardsCount)
+        expiringSoonCount = try c.decode(Int.self, forKey: .expiringSoonCount)
+        topRewardIssuer = try c.decodeIfPresent(String.self, forKey: .topRewardIssuer)
+        topRewardTitle = try c.decodeIfPresent(String.self, forKey: .topRewardTitle)
+        topCampaignIssuer = try c.decodeIfPresent(String.self, forKey: .topCampaignIssuer)
+        topCampaignTitle = try c.decodeIfPresent(String.self, forKey: .topCampaignTitle)
+        topCampaignFraction = try c.decodeIfPresent(Double.self, forKey: .topCampaignFraction) ?? 0
+        topCampaignProgressText = try c.decodeIfPresent(String.self, forKey: .topCampaignProgressText)
+        activeCampaignSummaries = try c.decodeIfPresent([ActiveCampaignSummary].self, forKey: .activeCampaignSummaries) ?? []
     }
 
     public static let empty = WidgetSnapshot(
@@ -65,6 +94,10 @@ public enum WidgetSnapshotStore {
         let topReward = pendingRewards.first
         let topCampaign = activeCampaigns.first
 
+        let summaries = activeCampaigns.prefix(20).map {
+            WidgetSnapshot.ActiveCampaignSummary(id: $0.id, issuerName: $0.issuerName, title: $0.title)
+        }
+
         return WidgetSnapshot(
             generatedAt: now,
             pendingRewardsCount: pendingRewards.count,
@@ -74,7 +107,8 @@ public enum WidgetSnapshotStore {
             topCampaignIssuer: topCampaign?.issuerName,
             topCampaignTitle: topCampaign?.title,
             topCampaignFraction: topCampaign?.campaign?.progressFraction ?? 0,
-            topCampaignProgressText: topCampaign?.campaign?.progressSummaryText
+            topCampaignProgressText: topCampaign?.campaign?.progressSummaryText,
+            activeCampaignSummaries: Array(summaries)
         )
     }
 

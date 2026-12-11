@@ -317,6 +317,8 @@ struct DealRadarSyncTests {
         #expect(snapshot.topRewardIssuer == "招商银行")
         #expect(snapshot.topCampaignTitle == "月月刷消费礼")
         #expect(snapshot.topCampaignFraction == 0.6)
+        #expect(snapshot.activeCampaignSummaries.count == 1)
+        #expect(snapshot.activeCampaignSummaries.first?.id == campaign.id)
 
         let url = tempRoot.appendingPathComponent(WidgetSnapshot.defaultFilename)
         try WidgetSnapshotStore.write(snapshot, to: url)
@@ -324,6 +326,7 @@ struct DealRadarSyncTests {
         #expect(loaded.pendingRewardsCount == snapshot.pendingRewardsCount)
         #expect(loaded.topRewardTitle == snapshot.topRewardTitle)
         #expect(loaded.topCampaignProgressText == snapshot.topCampaignProgressText)
+        #expect(loaded.activeCampaignSummaries == snapshot.activeCampaignSummaries)
     }
 
     @Test("DatabaseService.purgeOrphanedAttachments removes unreferenced files while keeping active and outbox images")

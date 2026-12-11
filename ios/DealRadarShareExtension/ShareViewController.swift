@@ -39,17 +39,14 @@ final class ShareViewController: UIViewController {
         hosting.didMove(toParent: self)
     }
 
-    private func loadActiveCampaigns() -> [DealItem] {
-        guard let groupDir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupIdentifier) else {
+    /// Reads lightweight active campaign summaries from the shared read-only JSON snapshot
+    /// instead of opening a read-write SQLite connection inside the memory-constrained Share Extension.
+    private func loadActiveCampaigns() -> [WidgetSnapshot.ActiveCampaignSummary] {
+        guard let url = WidgetSnapshotStore.snapshotURL(appGroupIdentifier: Self.appGroupIdentifier),
+              let snapshot = WidgetSnapshotStore.read(from: url) else {
             return []
         }
-        let dbURL = groupDir.appendingPathComponent("dealradar.sqlite")
-        guard FileManager.default.fileExists(atPath: dbURL.path),
-              let db = try? DatabaseService(databaseURL: dbURL),
-              let all = try? db.loadAllDeals() else {
-            return []
-        }
-        return all.filter(\.isActiveCampaign)
+        return snapshot.activeCampaignSummaries
     }
 
     private func persistSharedItems(intent: SharedInboxTask.Intent, targetCampaignID: UUID?) {
@@ -115,7 +112,7 @@ final class ShareViewController: UIViewController {
 }
 
 private struct ShareExtensionSheetView: View {
-    let activeCampaigns: [DealItem]
+    let activeCampaigns: [WidgetSnapshot.ActiveCampaignSummary]
     let onSave: (SharedInboxTask.Intent, UUID?) -> Void
     let onCancel: () -> Void
 
