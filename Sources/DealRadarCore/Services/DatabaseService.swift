@@ -62,7 +62,7 @@ public final class DatabaseService: @unchecked Sendable {
         try execute("PRAGMA busy_timeout = 3000;")
     }
 
-    private static let currentSchemaVersion = 4
+    private static let currentSchemaVersion = 5
 
     private func migrate() throws {
         try execute("""
@@ -108,6 +108,7 @@ public final class DatabaseService: @unchecked Sendable {
         try ensureColumnExists(table: "deals", column: "is_deleted", definition: "INTEGER NOT NULL DEFAULT 0")
         try ensureColumnExists(table: "deals", column: "deleted_at", definition: "REAL")
         try ensureColumnExists(table: "deals", column: "sync_dirty", definition: "INTEGER NOT NULL DEFAULT 1")
+        try ensureColumnExists(table: "deals", column: "ck_system_fields", definition: "BLOB")
         try ensureColumnExists(table: "deals", column: "user_edited", definition: "INTEGER NOT NULL DEFAULT 0")
         try ensureColumnExists(table: "deals", column: "source_kind", definition: "TEXT NOT NULL DEFAULT 'messages'")
 
@@ -696,6 +697,46 @@ public final class DatabaseService: @unchecked Sendable {
             sqlite3_bind_double(stmt, 1, cutoff.timeIntervalSince1970)
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
             return Int(sqlite3_changes(db))
+        }
+    }
+
+    /// Loads a single deal by UUID (including soft-deleted tombstones) for CloudKit sync operations.
+    public func loadDeal(id: UUID) -> DealItem? {
+        queue.sync {
+            loadDealByIDSync(id.uuidString)
+        }
+    }
+
+    /// Saves archived CloudKit `CKRecord` system fields (`recordChangeTag`, etc.) for accurate conflict detection.
+    public func saveCloudKitSystemFields(_ data: Data?, for dealID: UUID) throws {
+        try queue.sync {
+            let sql = "UPDATE deals SET ck_system_fields = ?1 WHERE id = ?2;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            if let data {
+                bindBlob(stmt, index: 1, data: data)
+            } else {
+                sqlite3_bind_null(stmt, 1)
+            }
+            bindText(stmt, index: 2, value: dealID.uuidString)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
+    /// Loads archived CloudKit `CKRecord` system fields for a deal, if previously synced.
+    public func loadCloudKitSystemFields(for dealID: UUID) -> Data? {
+        queue.sync {
+            let sql = "SELECT ck_system_fields FROM deals WHERE id = ?1 LIMIT 1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: dealID.uuidString)
+            guard sqlite3_step(stmt) == SQLITE_ROW, let bytes = sqlite3_column_blob(stmt, 0) else {
+                return nil
+            }
+            let count = Int(sqlite3_column_bytes(stmt, 0))
+            return Data(bytes: bytes, count: count)
         }
     }
 
