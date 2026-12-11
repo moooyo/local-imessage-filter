@@ -412,4 +412,54 @@ struct DealRadarP1IssuerAndAITests {
             #expect(!encoded.base64.isEmpty)
         }
     }
+
+    @Test("Deterministic multi-tier extraction, general points-burn guard, English enroll-and-spend campaigns, and numeric noise code guard")
+    func deterministicMultiTierPointsBurnAndEnglishCampaignGuards() throws {
+        // 1. General high-points mall goods exchange rejected regardless of physical item noun,
+        //    while bonus/discount/mileage/symbolic-cost offers remain protected.
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【中国银行】中行积分商城上新！使用68000信用卡积分即可兑换不锈钢保温杯一个，或120000积分兑换电热水壶。"
+        ) == true)
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【浦发银行】信用卡积分商城好礼换购：55000积分可兑换手持挂烫机一台。"
+        ) == true)
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【交通银行】暑期积分兑里程加赠50%，最高加赠10000里程。"
+        ) == false)
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【招商银行】限时半价积分兑换星巴克代金券，2000积分享优惠兑。"
+        ) == false)
+
+        // 2. Deterministic multi-tier extraction preserves 万 scaling and verbatim reward descriptions.
+        let wanTiers = AIAnalyzerService.extractDeterministicCampaignTiers(
+            from: "【广发银行】超级发发发进阶礼：即日起至2026年9月30日，累计消费满1万元赠30元刷卡金，满2万元赠88元刷卡金。"
+        )
+        #expect(wanTiers.count == 2)
+        #expect(wanTiers[0].targetValue == 10_000 && wanTiers[0].rewardDescription == "30元刷卡金")
+        #expect(wanTiers[1].targetValue == 20_000 && wanTiers[1].rewardDescription == "88元刷卡金")
+
+        let numericTiers = AIAnalyzerService.extractDeterministicCampaignTiers(
+            from: "累计消费满5000元赠20元刷卡金，满20000元赠88元刷卡金，次月15日前入账。"
+        )
+        #expect(numericTiers.count == 2)
+        #expect(numericTiers[0].targetValue == 5_000 && numericTiers[0].rewardDescription == "20元刷卡金")
+        #expect(numericTiers[1].targetValue == 20_000 && numericTiers[1].rewardDescription == "88元刷卡金")
+
+        // 3. English enroll-and-spend campaign target & offerKind preservation.
+        let amexText = "American Express Travel Offer: Enroll and spend $800 USD on airlines or hotels by 2026-11-30 to receive a $40 USD statement credit."
+        let engTarget = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(from: amexText))
+        #expect(engTarget.unit == .usd && engTarget.targetValue == 800)
+        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+            sourceText: amexText,
+            hasDirectRedeemCode: false,
+            isCompletionNotice: false,
+            targetValue: 0,
+            tiersCount: 0
+        ) == false)
+
+        // 4. Bare short numeric tokens (amounts/years/card last-4) are rejected as coupon codes.
+        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("5", sourceText: "5元无门槛立减券") == true)
+        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("2026", sourceText: "截止2026年8月30日") == true)
+        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("YSF2026A", sourceText: "优惠码 YSF2026A") == false)
+    }
 }

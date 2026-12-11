@@ -382,8 +382,14 @@ extension AIAnalyzerService {
         var verification = DeduplicationService.verifyActionEntries(rawEntries, sourceText: input.text, ocrText: ocrText)
         // Drop hallucinated unverified links outright across both text and image imports so fabricated URLs
         // (e.g. `https://weixin.weixin.com`) are never presented as clickable redemption links.
+        // On pure-text messages (zero OCR uncertainty), also drop unverified coupon codes / passphrases.
         let filteredEntries = verification.entries.filter { entry in
             if entry.kind == .link && !entry.verifiedInSource {
+                return false
+            }
+            if input.imageURLs.isEmpty
+                && (entry.kind == .couponCode || entry.kind == .passphrase)
+                && !entry.verifiedInSource {
                 return false
             }
             return true
@@ -427,7 +433,23 @@ extension AIAnalyzerService {
         let effectiveIsCompletionNotice = isCompletionNotice && Self.hasExplicitCompletionNoticeCue(in: combinedSource)
 
         var resolvedOfferKind = OfferKind.fromModelOutput(offerKindRaw)
-        let parsedTiers = Self.parseTiers(from: tiersSummary)
+        let modelTiers = Self.parseTiers(from: tiersSummary)
+        let deterministicTiers = Self.extractDeterministicCampaignTiers(from: combinedSource)
+        let parsedTiers: [CampaignTier] = {
+            guard deterministicTiers.count >= 2 else { return modelTiers }
+            let modelTargets = modelTiers.map { Int($0.targetValue.rounded()) }
+            let detTargets = deterministicTiers.map { Int($0.targetValue.rounded()) }
+            if modelTargets != detTargets {
+                return deterministicTiers
+            }
+            // Targets match: prefer whichever reward description is richer (retains concrete amount + noun).
+            return zip(modelTiers, deterministicTiers).map { modelTier, detTier in
+                let chosenReward = detTier.rewardDescription.count >= modelTier.rewardDescription.count
+                    ? detTier.rewardDescription
+                    : modelTier.rewardDescription
+                return CampaignTier(targetValue: detTier.targetValue, rewardDescription: chosenReward)
+            }
+        }()
         let hasDirectRedeemCode = verification.entries.contains { $0.kind == .couponCode || $0.kind == .passphrase }
         if effectiveIsDeal && resolvedOfferKind == .campaign {
             if Self.shouldNormalizeCampaignToReward(
@@ -440,14 +462,19 @@ extension AIAnalyzerService {
                 resolvedOfferKind = .reward
             }
         } else if effectiveIsDeal && resolvedOfferKind == .reward && !hasDirectRedeemCode && !effectiveIsCompletionNotice {
-            // Promote enrollment-gated spend-progression, flight-count, and mileage-accumulation tasks to Campaign.
+            // Promote enrollment-gated spend-progression, English enroll-and-spend, flight-count,
+            // and mileage-accumulation tasks to Campaign.
             let isSpendEnrollmentCampaign = combinedSource.contains("报名")
                 && (combinedSource.contains("消费进阶") || combinedSource.contains("累计消费") || combinedSource.contains("消费达标") || combinedSource.contains("刷卡达标"))
+            let isEnglishSpendEnrollmentCampaign = combinedSource.range(
+                of: #"(?:\b(?:enroll|register)\b[^\n]{0,40}\bspend\b[^\n]{0,20}(?:\$|USD|US\$|¥|CNY|RMB)?\s*\d|\bspend\s+(?:at\s+least\s+)?(?:\$|USD|US\$|¥|CNY|RMB)\s*\d[\d,]*(?:\.\d+)?[^\n]{0,100}\b(?:statement\s+credit|cash\s*back|bonus\s+(?:points|miles)|credit)\b)"#,
+                options: [.regularExpression, .caseInsensitive]
+            ) != nil
             let isFlightOrMileageAccumulationCampaign = combinedSource.range(
                 of: #"(?:(?:报名[^\n]{0,12})?(?:乘坐|搭乘|飞行)[^\n]{0,16}(?:满|达)\s*\d+\s*(?:次|个?航段)|飞满\s*\d+\s*(?:次|个?航段)|刷卡累计\s*\d[\d,\.]*\s*(?:里程|积分))"#,
                 options: .regularExpression
             ) != nil
-            if isSpendEnrollmentCampaign || isFlightOrMileageAccumulationCampaign {
+            if isSpendEnrollmentCampaign || isEnglishSpendEnrollmentCampaign || isFlightOrMileageAccumulationCampaign {
                 resolvedOfferKind = .campaign
             }
         }
@@ -529,10 +556,14 @@ extension AIAnalyzerService {
             let cleanedReward = rewardDescription.trimmingCharacters(in: .whitespacesAndNewlines)
             let effectiveRewardDescription: String = {
                 if !cleanedReward.isEmpty {
-                    // When a multi-tier campaign's summary omits concrete figures while the top tier states them,
-                    // prefer the top tier's concrete reward so users see the actual payout amount.
-                    let hasDigit = cleanedReward.rangeOfCharacter(from: .decimalDigits) != nil
-                    if !hasDigit, let topTierReward = parsedTiers.last?.rewardDescription, !topTierReward.isEmpty {
+                    // When a multi-tier campaign's summary omits a concrete reward figure (note: calendar dates
+                    // like "次月15日前" contain digits that are NOT reward amounts!), prefer the top tier's
+                    // concrete reward so users see the actual payout figure.
+                    let hasRewardAmountCue = cleanedReward.range(
+                        of: #"(?:\$|¥|USD\s*|US\$\s*)?\d+(?:\.\d+)?\s*(?:元|美元|USD|%|折|里程|积分|积点|倍|张|份|次)"#,
+                        options: [.regularExpression, .caseInsensitive]
+                    ) != nil
+                    if !hasRewardAmountCue, let topTierReward = parsedTiers.last?.rewardDescription, !topTierReward.isEmpty {
                         return topTierReward
                     }
                     return cleanedReward
@@ -555,7 +586,9 @@ extension AIAnalyzerService {
                 }
                 return ""
             }()
-            suggestedCampaignLifecycle = (combinedSource.contains("报名") && !effectiveIsCompletionNotice) ? .pendingEnrollment : .inProgress
+            let requiresEnrollment = combinedSource.contains("报名")
+                || combinedSource.range(of: #"\benroll\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+            suggestedCampaignLifecycle = (requiresEnrollment && !effectiveIsCompletionNotice) ? .pendingEnrollment : .inProgress
 
             let inferredRules = TransactionCampaignMatcher.inferDefaultRules(
                 from: combinedSource,
@@ -610,7 +643,7 @@ extension AIAnalyzerService {
     /// symbolic-cost rebates (e.g., "6积分兑乘车券享返现"), and premium travel/health perks.
     public static func isRoutinePointsBurnPromo(sourceText: String) -> Bool {
         let hasNetPositiveOrUrgentCue = sourceText.range(
-            of: #"(加赠|加送|额外送|额外赠|再送|再赠|多送|额外返|双倍积分|多倍积分|\d+倍积分|赠\d*里程|送里程|即将到期|到期提醒|零点到期|满\d+元?立减|立减金|刷卡金|返现|免费兑换|贵宾厅|接送机|体检|洁牙|洗牙|机票优惠券)"#,
+            of: #"(加赠|加送|额外送|额外赠|再送|再赠|多送|额外返|双倍积分|多倍积分|\d+倍积分|赠\d*里程|送里程|兑里程|兑换[^\n]{0,10}里程|即将到期|到期提醒|零点到期|满\d+元?立减|立减金|立减券|代金券|优惠券|刷卡金|返现|免费兑换|半价|\d+(?:\.\d+)?折|特惠兑|优惠兑|贵宾厅|接送机|体检|洁牙|洗牙|机票优惠券)"#,
             options: .regularExpression
         ) != nil
         if hasNetPositiveOrUrgentCue {
@@ -626,9 +659,10 @@ extension AIAnalyzerService {
             return true
         }
 
-        // 2. High-points mall exchange for everyday groceries/goods (e.g., "4800积分兑大米/牙膏").
+        // 2. General high-points (>= 1,000 points or N万 points) routine mall goods exchange without
+        // any bonus/discount/cash-subsidy/premium-perk cue (covers all physical catalog items, not just groceries).
         let isHighPointsGoodsExchange = sourceText.range(
-            of: #"\d{3,}\s*积分\s*(?:可)?兑(?:换)?[^\n]{0,20}(大米|牙膏|纸巾|洗衣液|食用油|粮油|日用)"#,
+            of: #"(?:\d[\d,]{3,}|\d{1,3}(?:\.\d+)?万)\s*(?:信用卡|银行|消费|账户|个人)?积分\s*(?:即可|可|就能)?(?:兑换|兑|换购)"#,
             options: .regularExpression
         ) != nil
         return isHighPointsGoodsExchange
@@ -700,10 +734,10 @@ extension AIAnalyzerService {
             return true
         }
 
-        // 2. Check whether the text asks the user to complete a future spend/enrollment task.
+        // 2. Check whether the text asks the user to complete a future spend/enrollment task (Chinese & English).
         let requiresFutureTask = sourceText.range(
-            of: #"(报名后|点击.*报名|消费进阶|累计消费满|消费满\s*\d+|单笔满\s*\d+|满\s*\d+.*返|满\s*\d+.*减|达标后|笔笔返|每[周月日]消费|每周[一二三四五六日天]|月月刷|月月达标|挑战赛|缴存即可)"#,
-            options: .regularExpression
+            of: #"(报名后|点击.*报名|消费进阶|累计消费满|消费满\s*\d+|单笔满\s*\d+|满\s*\d+.*返|满\s*\d+.*减|达标后|笔笔返|每[周月日]消费|每周[一二三四五六日天]|月月刷|月月达标|挑战赛|缴存即可|\benroll\b|\bregister\s+and\s+spend\b|\bspend\s+(?:at\s+least\s+)?(?:\$|USD|US\$|¥|CNY|RMB)?\s*\d|\bstatement\s+credit\b)"#,
+            options: [.regularExpression, .caseInsensitive]
         ) != nil
 
         // 3. Already-earned / delivered / expiring perks and instant one-click redemptions -> Reward.
@@ -746,6 +780,50 @@ extension AIAnalyzerService {
             }
         }
         return tiers.sorted { $0.targetValue < $1.targetValue }
+    }
+
+    /// Deterministically extracts explicit multi-tier threshold->reward clauses from source text
+    /// (e.g., "满5000元赠20元刷卡金，满20000元赠88元刷卡金" or "满1万元赠30元刷卡金，满2万元赠88元刷卡金"),
+    /// protecting against small-model `万` unit drops or omitted/hallucinated tiers.
+    /// Returns a non-empty array only when at least 2 distinct tiers are explicitly present.
+    public static func extractDeterministicCampaignTiers(from text: String) -> [CampaignTier] {
+        guard !text.isEmpty,
+              let regex = try? NSRegularExpression(
+                  pattern: #"(?:累计|单笔)?(?:消费|刷卡|支付)?\s*(?:满|达)\s*(\d[\d,]*(?:\.\d+)?)\s*(万|千)?\s*(?:元|人民币|RMB|CNY|美元|USD|笔|次)\s*(?:即可|可)?\s*(?:获赠|赠送|赠|送|返现|返|享|领|领取|得|立减)\s*([^\n，,。；;]{2,24})"#,
+                  options: [.caseInsensitive]
+              ) else {
+            return []
+        }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        var byTarget: [Int: CampaignTier] = [:]
+        for match in regex.matches(in: text, range: nsRange) {
+            guard let numRange = Range(match.range(at: 1), in: text),
+                  let rewardRange = Range(match.range(at: 3), in: text) else { continue }
+            let rawNum = String(text[numRange]).replacingOccurrences(of: ",", with: "")
+            guard var val = Double(rawNum), val > 0 else { continue }
+            if match.range(at: 2).location != NSNotFound,
+               let multRange = Range(match.range(at: 2), in: text) {
+                let mult = String(text[multRange])
+                if mult == "万" {
+                    val *= 10_000
+                } else if mult == "千" {
+                    val *= 1_000
+                }
+            }
+            let reward = String(text[rewardRange])
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "！!。，,；;")))
+            guard !reward.isEmpty else { continue }
+            let key = Int(val.rounded())
+            if let existing = byTarget[key] {
+                if reward.count > existing.rewardDescription.count {
+                    byTarget[key] = CampaignTier(targetValue: val, rewardDescription: reward)
+                }
+            } else {
+                byTarget[key] = CampaignTier(targetValue: val, rewardDescription: reward)
+            }
+        }
+        guard byTarget.count >= 2 else { return [] }
+        return byTarget.values.sorted { $0.targetValue < $1.targetValue }
     }
 
     public static func isPlaceholderURL(_ raw: String) -> Bool {
@@ -806,6 +884,11 @@ extension AIAnalyzerService {
                 return false
             }
             // Otherwise reject plain Chinese benefit phrases like "返20元" or "立减5元".
+            return true
+        }
+        // Reject bare short numeric tokens (< 6 digits like "5", "88", "2026", "8848") that represent
+        // amounts, years, or card last-4 rather than real redemption codes.
+        if trimmed.count < 6 && trimmed.unicodeScalars.allSatisfy({ $0 >= "0" && $0 <= "9" }) {
             return true
         }
         if trimmed.contains(" ") {
@@ -1025,6 +1108,34 @@ extension AIAnalyzerService {
                     usdValues.append(val)
                 } else {
                     cnyValues.append(val)
+                }
+            }
+            if let maxUSD = usdValues.max() {
+                return (.usd, maxUSD, usdValues.count >= 2)
+            }
+            if let maxCNY = cnyValues.max() {
+                return (.cny, maxCNY, cnyValues.count >= 2)
+            }
+        }
+
+        // 2b. English spend-amount thresholds (e.g., "spend $800 USD", "spend USD 500", "spend ¥3,000").
+        if let engSpendRegex = try? NSRegularExpression(
+            pattern: #"(?:spend|purchase|charge)\s+(?:at\s+least\s+)?(\$|USD\s*|US\$\s*|¥|CNY\s*|RMB\s*)(\d[\d,]*(?:\.\d+)?)\s*(USD|CNY|RMB)?"#,
+            options: [.caseInsensitive]
+        ) {
+            var usdValues: [Double] = []
+            var cnyValues: [Double] = []
+            for match in engSpendRegex.matches(in: cleanedText, range: nsRange) {
+                guard let currRange = Range(match.range(at: 1), in: cleanedText),
+                      let numRange = Range(match.range(at: 2), in: cleanedText) else { continue }
+                let rawNum = String(cleanedText[numRange]).replacingOccurrences(of: ",", with: "")
+                guard let val = Double(rawNum), val > 0 else { continue }
+                let currPrefix = String(cleanedText[currRange]).lowercased()
+                let currSuffix = (match.range(at: 3).location != NSNotFound ? Range(match.range(at: 3), in: cleanedText).map { String(cleanedText[$0]).lowercased() } : nil) ?? ""
+                if currPrefix.contains("¥") || currPrefix.contains("cny") || currPrefix.contains("rmb") || currSuffix.contains("cny") || currSuffix.contains("rmb") {
+                    cnyValues.append(val)
+                } else {
+                    usdValues.append(val)
                 }
             }
             if let maxUSD = usdValues.max() {
