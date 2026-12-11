@@ -98,7 +98,7 @@ struct OnboardingView: View {
                 featureRow(
                     icon: "doc.on.clipboard",
                     title: "随时粘贴文字或海报截图",
-                    detail: "微信群、小红书、浏览器看到的优惠，按 ⌘V 或拖入即可自动结构化入库。"
+                    detail: "微信群、小红书、浏览器看到的优惠，按 ⌘⇧V 或拖入即可自动结构化入库。"
                 )
                 featureRow(
                     icon: "apple.intelligence",

@@ -314,20 +314,36 @@ struct DealDetailView: View {
                 .pickerStyle(.segmented)
                 .controlSize(.small)
 
-                HStack(alignment: .firstTextBaseline) {
-                    Text(campaign.progressSummaryText)
-                        .font(.title3.weight(.semibold))
-                        .monospacedDigit()
-                    Spacer()
-                    Text("\(Int(campaign.progressFraction * 100))%")
-                        .font(.callout.weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(campaign.progressFraction >= 1.0 ? .green : Color.accentColor)
-                }
+                let hasNumericProgress = campaign.progressUnit != .checklist && campaign.effectiveTarget > 0
 
-                ProgressView(value: campaign.progressFraction)
-                    .progressViewStyle(.linear)
-                    .tint(campaign.progressFraction >= 1.0 ? .green : .accentColor)
+                if hasNumericProgress {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(campaign.progressSummaryText)
+                            .font(.title3.weight(.semibold))
+                            .monospacedDigit()
+                        Spacer()
+                        Text("\(Int(campaign.progressFraction * 100))%")
+                            .font(.callout.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(campaign.progressFraction >= 1.0 ? .green : Color.accentColor)
+                    }
+
+                    ProgressView(value: campaign.progressFraction)
+                        .progressViewStyle(.linear)
+                        .tint(campaign.progressFraction >= 1.0 ? .green : .accentColor)
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: campaign.stage == .completed ? "checkmark.circle.fill" : "checklist")
+                            .foregroundStyle(campaign.stage == .completed ? .green : Color.accentColor)
+                        Text(
+                            campaign.stage == .completed
+                                ? "本活动已完成"
+                                : "无固定金额门槛，可直接切换上方阶段，或粘贴银行 App 截图自动识别具体门槛与进度。"
+                        )
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    }
+                }
 
                 if !campaign.tiers.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -364,18 +380,20 @@ struct DealDetailView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button {
-                        progressInputMode = 0
-                        progressNumberText = campaign.currentValue > 0 ? formatPlainNumber(campaign.currentValue) : ""
-                        progressNoteText = ""
-                        showManualProgressPopover = true
-                    } label: {
-                        Label("直接改 / 记一笔", systemImage: "plus.forwardslash.minus")
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-                    .popover(isPresented: $showManualProgressPopover, arrowEdge: .bottom) {
-                        manualProgressPopover(campaign: campaign)
+                    if hasNumericProgress {
+                        Button {
+                            progressInputMode = 0
+                            progressNumberText = campaign.currentValue > 0 ? formatPlainNumber(campaign.currentValue) : ""
+                            progressNoteText = ""
+                            showManualProgressPopover = true
+                        } label: {
+                            Label("直接改 / 记一笔", systemImage: "plus.forwardslash.minus")
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .popover(isPresented: $showManualProgressPopover, arrowEdge: .bottom) {
+                            manualProgressPopover(campaign: campaign)
+                        }
                     }
 
                     Button {
@@ -998,7 +1016,7 @@ struct DealDetailView: View {
                     }
 
                     SelectableTextView(text: displayedText, selectedSnippet: $selectedSnippet)
-                        .frame(minHeight: 84, maxHeight: 200)
+                        .frame(minHeight: 56, maxHeight: 200)
                         .padding(10)
                         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(

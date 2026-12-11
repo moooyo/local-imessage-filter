@@ -52,9 +52,36 @@ struct DealRadarApp: App {
 
                 Divider()
 
+                Button("标为已使用 / 已完成") {
+                    if let deal = store.selectedDeal {
+                        if deal.isDone {
+                            store.updateDealStatus(deal.id, status: .unused)
+                        } else {
+                            store.markDealAsUsed(deal.id)
+                        }
+                    }
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(store.selectedDealID == nil)
+
+                Divider()
+
                 Button("查看首次引导…") {
                     store.showOnboardingSheet = true
                 }
+            }
+
+            CommandMenu("视图") {
+                Button("待领奖励") { store.selectedDestination = .pendingRewards }
+                    .keyboardShortcut("1", modifiers: [.command])
+                Button("进行中活动") { store.selectedDestination = .activeCampaigns }
+                    .keyboardShortcut("2", modifiers: [.command])
+                Button("即将过期") { store.selectedDestination = .expiringSoon }
+                    .keyboardShortcut("3", modifiers: [.command])
+                Button("已完成 / 已使用") { store.selectedDestination = .completed }
+                    .keyboardShortcut("4", modifiers: [.command])
+                Button("全部优惠") { store.selectedDestination = .allDeals }
+                    .keyboardShortcut("5", modifiers: [.command])
             }
         }
 

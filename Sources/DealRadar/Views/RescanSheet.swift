@@ -36,7 +36,7 @@ struct RescanSheet: View {
                             Text(range.displayName).tag(range)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
 
                     if selectedRange == .custom {
                         DatePicker("开始时间", selection: $customStartDate, displayedComponents: [.date, .hourAndMinute])
@@ -110,13 +110,23 @@ struct RescanSheet: View {
     }
 
     private var estimatedDurationText: String {
-        // Rough estimate with 2-stage triage + 3-way concurrency (~0.6s/msg average in typical inbox).
-        let seconds = max(1, Int(Double(estimatedCount) * 0.6))
+        let secondsPerMsg: Double = switch store.settings.aiEngineMode {
+        case .appleOnDevice:
+            // Dense 6-item batch triage + 2-way concurrency (~0.25s/msg average).
+            0.25
+        case .applePCC:
+            0.60
+        case .cloudAPI:
+            // Scaled by configured concurrency & batch size (~0.08s/msg at 16-20x LAN concurrency).
+            max(0.05, 1.5 / Double(max(1, store.settings.clampedCloudConcurrency)))
+        }
+        let seconds = max(1, Int(Double(estimatedCount) * secondsPerMsg))
+        let engineName = store.activeEngineLabel
         if seconds < 60 {
-            return "本机 Apple AI 预计耗时约 \(seconds) 秒，可随时暂停或后台继续使用。"
+            return "\(engineName)预计耗时约 \(seconds) 秒，可随时暂停或后台继续使用。"
         }
         let minutes = Int(ceil(Double(seconds) / 60.0))
-        return "本机 Apple AI 预计耗时约 \(minutes) 分钟，支持随时暂停/取消，已扫记录会自动断点保存。"
+        return "\(engineName)预计耗时约 \(minutes) 分钟，支持随时暂停/取消，已扫记录会自动断点保存。"
     }
 
     private var resolvedDateRange: (Date, Date) {

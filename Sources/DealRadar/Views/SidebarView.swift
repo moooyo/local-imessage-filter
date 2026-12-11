@@ -90,10 +90,15 @@ private struct SidebarListView: View {
 
             Section("管理") {
                 if store.failedScanLogsCount > 0 || store.selectedDestination == .failedLogs {
-                    Label("识别失败", systemImage: "exclamationmark.triangle")
-                        .lineLimit(1)
-                        .badge(store.failedScanLogsCount)
-                        .tag(SidebarDestination.failedLogs)
+                    Label {
+                        Text("识别失败")
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    .lineLimit(1)
+                    .badge(store.failedScanLogsCount)
+                    .tag(SidebarDestination.failedLogs)
                 }
 
                 Label("扫描记录", systemImage: "doc.text.magnifyingglass")
@@ -123,6 +128,9 @@ private struct SidebarFooterView: View {
 
     var body: some View {
         VStack(spacing: 8) {
+            Divider()
+                .opacity(0.6)
+
             if let progress = store.scanProgress {
                 ScanProgressCard(
                     progress: progress,
