@@ -516,4 +516,24 @@ struct DealRadarCoreTests {
         #expect(URLMetadataService.isMostlyBareURL("https://wx.abchina.com/webank/main-view/openTagForZHSes?id=abc") == true)
         #expect(URLMetadataService.isMostlyBareURL("【中国农业银行】满100减30活动，点击 https://go.abchina.com/k/Adh 报名") == false)
     }
+
+    @Test("Retail ads like 京东买药 or 抖音商城 are not misattributed to payment platforms")
+    func retailPaymentGuard() {
+        #expect(AIAnalyzerService.isUnbackedRetailPaymentAttribution(
+            issuer: "京东支付",
+            sourceText: "【京东买药】双12好价补贴来袭！诺和忻司美格鲁肽片7mg×3盒，到手价228元/盒"
+        ) == true)
+        #expect(AIAnalyzerService.isUnbackedRetailPaymentAttribution(
+            issuer: "京东支付",
+            sourceText: "【京东支付】买单领权益！您通过农行卡*5312支付26.89元，天天领红包"
+        ) == false)
+        #expect(AIAnalyzerService.isUnbackedRetailPaymentAttribution(
+            issuer: "抖音支付",
+            sourceText: "【抖音商城】双12羽绒服限时直降200元，速抢"
+        ) == true)
+        #expect(AIAnalyzerService.isUnbackedRetailPaymentAttribution(
+            issuer: "抖音支付",
+            sourceText: "【抖音支付】绑卡消费满100元立减10元"
+        ) == false)
+    }
 }

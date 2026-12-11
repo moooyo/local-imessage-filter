@@ -1554,6 +1554,13 @@ public final class AIAnalyzerService: Sendable {
             effectiveReason = "缺少明确的目标机构署名，已拦截疑似非官方或钓鱼短信"
         }
 
+        // Prevent retail/pharmacy/delivery SMS (e.g., 【京东买药】【美团外卖】【抖音商城】) from being hallucinated as a payment platform.
+        let combinedSourceForGuard = "\(input.text)\n\(ocrText)"
+        if effectiveIsDeal && resolvedDomain == .payment && Self.isUnbackedRetailPaymentAttribution(issuer: normalizedIssuer, sourceText: combinedSourceForGuard) {
+            effectiveIsDeal = false
+            effectiveReason = "原文为普通零售/商品促销而非支付渠道优惠"
+        }
+
         // Enforce domain scope configured by the user.
         if effectiveIsDeal && !settings.enabledDomains.contains(resolvedDomain) {
             effectiveIsDeal = false
@@ -1853,6 +1860,19 @@ public final class AIAnalyzerService: Sendable {
                 ocrText: ocrText
             )
         }
+    }
+
+    /// Prevents retail/pharmacy/delivery ads (e.g. 【京东买药】【抖音商城】【美团外卖】) from being misattributed to
+    /// an affiliated payment channel (京东支付/抖音支付/美团支付) when the message contains no payment-channel mention.
+    public static func isUnbackedRetailPaymentAttribution(issuer: String, sourceText: String) -> Bool {
+        let retailPaymentChannels = ["京东支付", "美团支付", "抖音支付"]
+        guard retailPaymentChannels.contains(issuer) else { return false }
+        if sourceText.contains(issuer) { return false }
+        let hasPaymentContext = sourceText.range(
+            of: #"(支付|付款|买单|立减金|刷卡金|银行卡|信用卡|借记卡|绑卡|收银台)"#,
+            options: .regularExpression
+        ) != nil
+        return !hasPaymentContext
     }
 
     /// Rejects missing or generic non-institution issuer names typical of fake "积分清零" phishing SMS.
