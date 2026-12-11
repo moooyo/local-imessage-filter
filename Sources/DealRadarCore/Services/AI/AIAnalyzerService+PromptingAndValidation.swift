@@ -273,6 +273,19 @@ extension AIAnalyzerService {
             effectiveReason = "缺少明确的目标机构署名，已拦截疑似非官方或钓鱼短信"
         }
 
+        // Reject hallucinated institution attributions on pure-text messages (no poster logos) when neither
+        // an official SMS shortcode nor any mention of the institution/its aliases appears in the sender or text
+        // (e.g., anonymous phishing SMS like `【权益中心提醒】` where a small model guesses a real bank name).
+        if effectiveIsDeal && input.imageURLs.isEmpty
+            && Self.isUngroundedIssuerHallucination(
+                issuer: normalizedIssuer,
+                hints: groundingHints,
+                sourceWithSender: sourceWithSender
+            ) {
+            effectiveIsDeal = false
+            effectiveReason = "原文与发件号均未出现「\(normalizedIssuer)」署名，已拦截疑似匿名或钓鱼短信"
+        }
+
         // Prevent retail/pharmacy/delivery SMS (e.g., 【京东买药】【美团外卖】【抖音商城】) from being hallucinated as a payment platform.
         let combinedSourceForGuard = "\(input.text)\n\(ocrText)"
         if effectiveIsDeal && resolvedDomain == .payment && Self.isUnbackedRetailPaymentAttribution(issuer: normalizedIssuer, sourceText: combinedSourceForGuard) {
@@ -723,6 +736,52 @@ extension AIAnalyzerService {
             }
         }
         return false
+    }
+
+    /// Detects LLM-hallucinated institution names on pure-text messages that carry no official SMS shortcode
+    /// and no mention of the institution (or any of its known aliases/apps) anywhere in sender or text.
+    /// Open-world unseen real institutions still pass as long as their name (or brand stem) appears in source.
+    public static func isUngroundedIssuerHallucination(
+        issuer: String,
+        hints: MessageGroundingHints,
+        sourceWithSender: String
+    ) -> Bool {
+        if let senderIssuer = hints.senderIssuer, senderIssuer.canonicalName == issuer {
+            return false
+        }
+        let lowered = sourceWithSender.lowercased()
+        let compactLowered = lowered.replacingOccurrences(of: " ", with: "")
+
+        if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: issuer) {
+            var cues = [known.canonicalName] + known.aliases
+            for suffix in ["信用卡", "银行", "航空", "支付"] where known.canonicalName.hasSuffix(suffix) {
+                let stem = String(known.canonicalName.dropLast(suffix.count))
+                if stem.count >= 2 && stem != "中国" {
+                    cues.append(stem)
+                }
+            }
+            for cue in cues {
+                let c = cue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard c.count >= 2 else { continue }
+                if lowered.contains(c) || compactLowered.contains(c.replacingOccurrences(of: " ", with: "")) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        let clean = issuer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard clean.count >= 2 else { return true }
+        if lowered.contains(clean) || compactLowered.contains(clean.replacingOccurrences(of: " ", with: "")) {
+            return false
+        }
+        for suffix in ["信用卡", "银行", "航空", "airlines", "airways", "bank"] where clean.hasSuffix(suffix) {
+            let stem = String(clean.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+            if stem.count >= 2 && stem != "中国" && lowered.contains(stem) {
+                return false
+            }
+        }
+        return true
     }
 
     /// Deterministic guard correcting small-model (3B) over-classification of instant vouchers/earned perks as campaigns.

@@ -495,5 +495,43 @@ struct DealRadarP1IssuerAndAITests {
         #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
             sourceText: "【中国银行】积分抵现金，消费积分抵扣立享优惠，更有海量优惠券"
         ) == true)
+
+        // 6. Ungrounded issuer hallucination guard blocks anonymous phishing SMS even when a small model guesses a real bank,
+        //    while accepting official SMS shortcodes, alias/app mentions, and open-world unseen banks present in text.
+        let phishText = "【权益中心提醒】您的24500积分将于今日24点过期清零，请尽快点击 https://t.invalid/r/fake888 兑换智能手表！"
+        let phishHints = IssuerRegistry.extractGroundingHints(sender: "106900005544", text: phishText, ocrText: "")
+        #expect(AIAnalyzerService.isUngroundedIssuerHallucination(
+            issuer: "中国银行",
+            hints: phishHints,
+            sourceWithSender: "106900005544\n\(phishText)"
+        ) == true)
+        #expect(AIAnalyzerService.isUngroundedIssuerHallucination(
+            issuer: "招商银行",
+            hints: phishHints,
+            sourceWithSender: "106900005544\n\(phishText)"
+        ) == true)
+
+        // Official SMS shortcode grounds issuer even without bank name in text.
+        let shortcodeHints = IssuerRegistry.extractGroundingHints(sender: "1069095555001", text: "您有一张20元立减金待领取", ocrText: "")
+        #expect(AIAnalyzerService.isUngroundedIssuerHallucination(
+            issuer: "招商银行",
+            hints: shortcodeHints,
+            sourceWithSender: "1069095555001\n您有一张20元立减金待领取"
+        ) == false)
+
+        // App alias ("掌上生活") and open-world unseen bank ("南京银行") in text are grounded.
+        let appHints = IssuerRegistry.extractGroundingHints(sender: "manual", text: "登录掌上生活App领20元刷卡金", ocrText: "")
+        #expect(AIAnalyzerService.isUngroundedIssuerHallucination(
+            issuer: "招商银行",
+            hints: appHints,
+            sourceWithSender: "manual\n登录掌上生活App领20元刷卡金"
+        ) == false)
+
+        let unseenHints = IssuerRegistry.extractGroundingHints(sender: "manual", text: "【南京银行】信用卡消费满500返20元", ocrText: "")
+        #expect(AIAnalyzerService.isUngroundedIssuerHallucination(
+            issuer: "南京银行",
+            hints: unseenHints,
+            sourceWithSender: "manual\n【南京银行】信用卡消费满500返20元"
+        ) == false)
     }
 }
