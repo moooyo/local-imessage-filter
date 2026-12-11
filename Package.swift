@@ -19,8 +19,18 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CZstdDecompress",
+            path: "Sources/CZstdDecompress",
+            exclude: ["LICENSE"],
+            publicHeadersPath: "include",
+            cSettings: [
+                .define("ZSTD_DISABLE_ASM", to: "1")
+            ]
+        ),
+        .target(
             name: "DealRadarCore",
             dependencies: [
+                "CZstdDecompress",
                 .product(name: "GRDB", package: "GRDB.swift")
             ],
             path: "Sources/DealRadarCore",
