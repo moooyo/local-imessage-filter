@@ -35,7 +35,7 @@ An audit of the existing persistence and store layer reveals six root problems t
 ### 1.3 Non-Goals (Deferred or Explicitly Excluded)
 
 - **No legacy schema compatibility code:** Because DealRadar is pre-release, Phase 1 does **not** maintain `deals_legacy_v5`, dual-write migration bridges, or deprecated `DealStatus`/`DatabaseService` shims. Opening an incompatible prototype SQLite file archives it to `dealradar.pre-grdb.bak.sqlite` and initializes a clean v1 GRDB database.
-- **No CloudKit `encryptedValues` v2 codec rewrite or post-sync semantic dedup changes in Phase 1:** Those remain in Phase 2 (`DealRecordCodec` v2 / `RemoteInboxCodec` v2). Phase 1 updates `CloudKitSyncCoordinator` only to read/write through `DealRepository` and subscribe to `RepositoryChange`.
+- **CloudKit codec scope:** `DealRecordCodec` and `RemoteInboxCodec` already completed v2 `encryptedValues` encryption in Phase 0. Phase 1B upgrades `DealRecordCodec` to schema v3 (dropping legacy v1 plaintext compatibility and encoding `DealLifecycle` + `CampaignProgressEvent` directly), while Phase 1C updates `CloudKitSyncCoordinator` to read/write through `DealRepository` and subscribe to `RepositoryChange`.
 - **No AI prompt/extraction pipeline redesign or UI visual overhaul:** Existing views bind to the new `DealSummaryRow` / `DealDetailProjection` types with minimal view diff.
 
 ### 1.4 Target Phase 1 Architecture
@@ -95,8 +95,8 @@ erDiagram
     deals ||--o{ ai_feedback_records : "0:N corrections"
     deals ||--|| deals_fts : "external-content fts_rowid"
 
-    attachments ||--o{ deal_attachments : "RESTRICT"
-    attachments ||--o{ action_entries : "RESTRICT"
+    attachments ||--o{ deal_attachments : "GC-checked"
+    attachments ||--o{ action_entries : "RESTRICT (NULL on soft-delete)"
     attachments ||--o{ outbox_task_attachments : "RESTRICT"
     attachments ||--o{ scan_log_attachments : "RESTRICT"
 
@@ -193,14 +193,11 @@ Because expiration is a pure function of `(lifecycle_state, expire_time, discove
 
 ### 2.3 Complete SQLite DDL (`v1_normalized_schema`)
 
-Every table is created inside GRDB's `DatabaseMigrator` migration `"v1_normalized_schema"`. Connection pragmas configured on every `DatabasePool` connection:
-
-```sql
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
-```
+Every table is created inside GRDB's `DatabaseMigrator` migration `"v1_normalized_schema"`. GRDB 7 `DatabasePool` configuration:
+- WAL mode and `PRAGMA foreign_keys = ON` are managed natively by GRDB `DatabasePool` (never run `PRAGMA journal_mode = WAL` inside `prepareDatabase` on read-only reader connections).
+- Configure `config.busyMode = .timeout(5.0)` and `config.observesSuspensionNotifications = true` (on iOS).
+- Inside `config.prepareDatabase`, apply `PRAGMA synchronous = NORMAL` **only** when `!db.configuration.readonly`.
+- **Strict Upsert Rule (Zero `INSERT OR REPLACE`):** Because `deals` uses `fts_rowid INTEGER PRIMARY KEY` with `id TEXT UNIQUE` and 10 child tables reference `deals(id) ON DELETE CASCADE`, **never** use `INSERT OR REPLACE` (`ConflictResolution.replace`) on `deals` (which deletes and recreates the row, wiping child tables and mutating `fts_rowid`). All updates to `deals` must use explicit `exists` + `UPDATE` or `ON CONFLICT(id) DO UPDATE`.
 
 #### Core Tables
 
@@ -262,7 +259,6 @@ CREATE TABLE deals (
     content_hash        TEXT NOT NULL DEFAULT '',
     raw_text            TEXT NOT NULL DEFAULT '',
     ocr_text            TEXT NOT NULL DEFAULT '',
-    parent_deal_id      TEXT REFERENCES deals(id) ON DELETE SET NULL,
     discovered_at       REAL NOT NULL,
     updated_at          REAL NOT NULL,
     hlc_timestamp       TEXT NOT NULL,
@@ -414,11 +410,11 @@ CREATE TABLE deal_links (
 );
 
 -- ============================================================================
--- 11. Deal Attachments (ref-counted join to content-addressed attachments)
+-- 11. Deal Attachments (CRDT-tombstoned join; GC verifies active refs atomically in dbPool.write)
 -- ============================================================================
 CREATE TABLE deal_attachments (
     deal_id             TEXT NOT NULL REFERENCES deals(id) ON DELETE CASCADE,
-    attachment_sha256   TEXT NOT NULL REFERENCES attachments(sha256) ON DELETE RESTRICT,
+    attachment_sha256   TEXT NOT NULL,
     sort_order          INTEGER NOT NULL DEFAULT 0,
     is_deleted          INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1)),
     hlc_timestamp       TEXT NOT NULL,
@@ -430,7 +426,6 @@ CREATE TABLE deal_attachments (
 -- ============================================================================
 CREATE TABLE outbox_tasks (
     id                  TEXT PRIMARY KEY,
-    task_kind           TEXT NOT NULL CHECK (task_kind IN ('remote_inbox_upload', 'remote_inbox_delete')),
     intent              TEXT NOT NULL CHECK (intent IN ('importDeal', 'updateCampaignProgress')),
     target_campaign_id  TEXT,
     raw_text            TEXT NOT NULL DEFAULT '',
@@ -450,14 +445,13 @@ CREATE TABLE outbox_task_attachments (
 );
 
 -- ============================================================================
--- 13. Per-Deal CloudKit Sync Metadata & Field-Group HLC Clocks
+-- 13. Per-Deal CloudKit Sync Metadata
 -- ============================================================================
 CREATE TABLE deal_sync_state (
     deal_id                 TEXT PRIMARY KEY REFERENCES deals(id) ON DELETE CASCADE,
     sync_dirty              INTEGER NOT NULL DEFAULT 1 CHECK (sync_dirty IN (0, 1)),
     ck_system_fields        BLOB,
     last_synced_manifest    TEXT,                          -- Canonical JSON sorted [sha256]
-    field_clocks_json       TEXT NOT NULL DEFAULT '{}',    -- Map<FieldGroup, HLCTimestamp>
     dedup_checked_hlc       TEXT
 );
 
@@ -676,6 +670,7 @@ CREATE INDEX idx_action_entries_key     ON action_entries(normalized_key) WHERE 
 CREATE INDEX idx_action_entries_att     ON action_entries(attachment_sha256) WHERE attachment_sha256 IS NOT NULL;
 CREATE INDEX idx_sources_deal           ON associated_sources(deal_id, received_at DESC);
 CREATE INDEX idx_sources_msg            ON associated_sources(source_message_id) WHERE source_message_id IS NOT NULL;
+CREATE INDEX idx_deal_links_reward      ON deal_links(reward_deal_id);
 CREATE INDEX idx_deal_att_sha           ON deal_attachments(attachment_sha256, is_deleted);
 
 -- Sync, outbox & GC
@@ -757,6 +752,12 @@ public struct CampaignProgressEvent: Identifiable, Codable, Hashable, Sendable {
     /// HLC timestamp of the latest state transition (creation or `isExcluded` toggle).
     public var hlcTimestamp: String
 
+    /// Truncate timestamps to whole seconds so in-memory, SQLite, and ISO-8601 CloudKit
+    /// payloads compare identically across devices (preventing sub-second checkpoint/delta cutoff drift).
+    public static func truncateToWholeSecond(_ date: Date) -> Date {
+        Date(timeIntervalSince1970: floor(date.timeIntervalSince1970))
+    }
+
     public static func checkpoint(
         id: UUID = UUID(),
         dealID: UUID,
@@ -769,13 +770,14 @@ public struct CampaignProgressEvent: Identifiable, Codable, Hashable, Sendable {
         createdAt: Date = Date(),
         hlcTimestamp: String
     ) -> CampaignProgressEvent {
-        CampaignProgressEvent(
+        let normalizedAsOf = truncateToWholeSecond(asOf)
+        return CampaignProgressEvent(
             id: id,
             dealID: dealID,
             periodKey: periodKey,
             kind: .checkpoint,
-            effectiveAt: asOf,
-            asOf: asOf,
+            effectiveAt: normalizedAsOf,
+            asOf: normalizedAsOf,
             signedDelta: nil,
             authoritativeValue: max(0, authoritativeValue),
             origin: origin,
@@ -783,7 +785,7 @@ public struct CampaignProgressEvent: Identifiable, Codable, Hashable, Sendable {
             note: note,
             sourceLabel: sourceLabel,
             isExcluded: false,
-            createdAt: createdAt,
+            createdAt: truncateToWholeSecond(createdAt),
             hlcTimestamp: hlcTimestamp
         )
     }
@@ -806,7 +808,7 @@ public struct CampaignProgressEvent: Identifiable, Codable, Hashable, Sendable {
             dealID: dealID,
             periodKey: periodKey,
             kind: .delta,
-            effectiveAt: effectiveAt,
+            effectiveAt: truncateToWholeSecond(effectiveAt),
             asOf: nil,
             signedDelta: signedDelta,
             authoritativeValue: nil,
@@ -815,7 +817,7 @@ public struct CampaignProgressEvent: Identifiable, Codable, Hashable, Sendable {
             note: note,
             sourceLabel: sourceLabel,
             isExcluded: false,
-            createdAt: createdAt,
+            createdAt: truncateToWholeSecond(createdAt),
             hlcTimestamp: hlcTimestamp
         )
     }
@@ -1011,7 +1013,9 @@ flowchart LR
    - `derive()` ignores all `.delta` events where `effectiveAt <= T_cp` (`D1`, `D2` enter `supersededDeltaIDs` and render dimmed in the history drawer as `"已包含于 08/07 对账快照"`).
    - Within the same transaction, `DealRepository` transitions any pending transaction matches for `(dealID, periodKey)` with `matched_at <= T_cp` from `'pendingConfirm'` to `'superseded'` so the user is not asked to confirm SMS transactions already reflected in the screenshot.
    - Any delta arriving with `effectiveAt > T_cp` (`D3: +¥120`) adds cleanly on top: UI displays `"银行核对 ¥1,250 + 短信估算 ¥120"` (`currentValue = ¥1,370`).
-2. **Bank Settlement Lag Handling:** Because some bank Apps lag real-time spend by several hours, the screenshot confirmation sheet defaults `asOf` to the OCR-parsed statement timestamp (if present) or screenshot capture time, and offers an optional toggle `"不含今日未入账交易"` that sets `asOf` to `startOfDay(Asia/Shanghai)` so today's SMS deltas remain in `estimatedDelta`.
+2. **Bank Settlement Lag Handling & Post-Hoc Cutoff Adjustment:** Because some bank Apps lag real-time spend by several hours, the screenshot confirmation sheet defaults `asOf` to the OCR-parsed statement timestamp (if present) or screenshot capture time, and offers an optional toggle `"不含今日未入账交易"` that sets `asOf` to `startOfDay(Asia/Shanghai)` so today's SMS deltas remain in `estimatedDelta`. If the user later adjusts a checkpoint's cutoff time, `DealRepository.replaceCheckpointCutoff(dealID:oldEventID:newAsOf:)` atomically marks the old checkpoint `isExcluded = true` and appends a replacement checkpoint with `newAsOf` inside one write transaction, keeping individual events immutable while giving clean UX.
+3. **Cross-Month Completion Notices:** Bank completion SMS ("恭喜您在月月刷活动已达标") frequently arrive on days 1–7 of the following month after lazy rollover has already advanced `active_period_key`. When a completion notice targets a recurring campaign whose current period has `currentValue == 0` within the first 7 days of the new period and the immediately preceding `campaign_cycles` row closed as `in_progress` or `awaiting_payout`, `DealRepository` updates that prior `campaign_cycles` row to `completed` (and links the reward in `deal_links`) rather than prematurely completing the new period.
+4. **Cross-Device Dedup Ledger Migration:** When `CrossDeviceDedupService` merges a duplicate loser campaign into the canonical winner, all `campaign_progress_events` and `campaign_cycles` belonging to the loser are re-parented to the winner's `deal_id` and merged via `CampaignProgressLedger.mergeEventSets` before soft-deleting the loser.
 
 #### (c) Refunds, Reversals & Downward Manual Corrections Across CloudKit Sync
 - **Refund/Reversal:** Mac ingests a refund SMS and appends `E_refund = .delta(signedDelta: -400, effectiveAt: T_ref, origin: .transactionReversalDelta)`. Local `derive()` yields `¥600`. When syncing with iPhone (which still holds `¥1,000`), iPhone merges `{E_spend} ∪ {E_spend, E_refund}` and runs `derive()` → `¥600`. No `max()` clobbering ever occurs.
@@ -1211,10 +1215,11 @@ public actor DealRepository {
 }
 ```
 
-**Transactional HLC & Post-Commit Guarantee:**
-1. Every write executes inside `try await dbPool.write { db in ... }`.
-2. Inside the transaction, `tickHLC(in: db)` advances `lastHLC` and persists `kv_store["hlc_last"]` atomically with the deal mutation — if the transaction rolls back, `lastHLC` is reloaded from `kv_store` so memory and disk never diverge.
-3. `broadcast(change)` runs **only after** `dbPool.write` returns cleanly, guaranteeing subscribers never observe uncommitted or rolled-back writes.
+**Transactional HLC, Ledger Protection & Post-Commit Guarantee:**
+1. Every write executes inside `try await dbPool.write { db in ... }` and never uses `INSERT OR REPLACE` on `deals`.
+2. `upsertLocalDeal` updates deal metadata, `campaign_rules` rule fields (target/recurrence/tiers/auto-match rules), and `action_entries`, but **never overwrites `campaign_progress_events` or `campaign_cycles`** — progress mutations must go through dedicated ledger methods (`appendProgressDelta`, `appendProgressCheckpoint`, `setProgressEventExcluded`, `replaceCheckpointCutoff`) and remote sync must go through `applyRemoteDeal` (`mergeEventSets`).
+3. Inside the transaction, `tickHLC(in: db)` advances `lastHLC` and persists `kv_store["hlc_last"]` atomically with the deal mutation — if the transaction rolls back, `lastHLC` is reloaded from `kv_store` so memory and disk never diverge.
+4. `broadcast(change)` runs **only after** `dbPool.write` returns cleanly, guaranteeing subscribers never observe uncommitted or rolled-back writes. Batch ingestion emits a single `.dealsUpserted(ids: batchIDs, origin:)` event rather than N individual events.
 
 ### 4.2 Automatic Post-Commit Subscribers (Zero Missed Side Effects)
 
@@ -1222,7 +1227,7 @@ At app startup (shared helper `DealRepositorySubscribers.attach(...)`), three li
 
 | Subscriber | Platforms | Triggered By | Action |
 | :--- | :--- | :--- | :--- |
-| **`CloudKitSyncCoordinator`** | macOS & iOS | `.dealsUpserted(ids, origin)` / `.dealsSoftDeleted(ids, origin)` / `.progressUpdated(id, _, origin)` where `origin != .remoteSync`; `.outboxEnqueued` | Calls `engine.state.add(pendingRecordZoneChanges:)` for the exact affected `recordID`s (no full dirty-table scan needed on every single edit) and uploads durable `outbox_tasks`. |
+| **`CloudKitSyncCoordinator`** | macOS & iOS | `.dealsUpserted(ids, origin)` / `.dealsSoftDeleted(ids, origin)` / `.progressUpdated(id, _, origin)` where `origin != .remoteSync`; `.outboxEnqueued` | Treats `RepositoryChange` as a wake-up signal and drains `SELECT deal_id FROM deal_sync_state WHERE sync_dirty = 1` into `engine.state.add(pendingRecordZoneChanges:)` (so even if the 256-item stream buffer ever drops an event during a bulk scan, zero dirty records are ever missed), plus uploads durable `outbox_tasks`. |
 | **`WidgetSnapshotSubscriber`** | iOS | `.dealsUpserted`, `.dealsSoftDeleted`, `.progressUpdated` | Debounces 250ms, runs a fast SQL projection (`SELECT` top pending reward, top active campaign, expiring-within-48h count, active campaign list), atomically writes `group.com.dealradar.shared/widget-snapshot.json`, and calls `WidgetCenter.shared.reloadAllTimelines()`. |
 | **`NotificationSubscriber`** | macOS & iOS | `.dealsUpserted`, `.dealsSoftDeleted`, `.progressUpdated`, `.settingsChanged` | Queries affected deals' `lifecycle_state` + `expire_time` and cancels reminders for completed/redeemed/ignored/deleted deals or reschedules for actionable deals. |
 
@@ -1285,11 +1290,17 @@ public struct SidebarBucketCounts: Equatable, Hashable, Sendable {
     public let pendingTransactionMatches: Int
 }
 
+public struct PendingTransactionMatchProjection: Equatable, Hashable, Identifiable, Sendable {
+    public var id: UUID { match.id }
+    public let match: TransactionMatchRecord
+    public let transaction: TransactionEvent?
+}
+
 public struct DealDetailProjection: Equatable, Hashable, Sendable {
     public let deal: DealItem
     public let derivedProgress: DerivedCampaignProgress?
     public let progressEvents: [CampaignProgressEvent]   // Active + excluded (for audit drawer)
-    public let pendingMatches: [(match: TransactionMatchRecord, transaction: TransactionEvent?)]
+    public let pendingMatches: [PendingTransactionMatchProjection]
     public let attachmentURLs: [URL]
 }
 ```
@@ -1304,30 +1315,38 @@ public struct DealListQuery: Equatable, Hashable, Sendable {
     public var sourceFilter: SourceKind? = nil
     public var offerKindFilter: OfferKind? = nil
     public var hideCompletedInOverview: Bool = false
-    public var referenceNow: Date = Date()
 }
 
 extension DealRepository {
     /// SQL-pushed list stream; joins `deals_fts` in-SQL when `searchQuery.count >= 3`.
-    public nonisolated func observeDealSummaries(query: DealListQuery) -> AsyncThrowingStream<[DealSummaryRow], Error>
+    /// Evaluates `nowProvider()` inside each GRDB observation fetch so midnight expiry never freezes.
+    public nonisolated func observeDealSummaries(
+        query: DealListQuery,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) -> AsyncThrowingStream<[DealSummaryRow], Error>
 
     /// Single `GROUP BY domain, issuer_name` query for dynamic sidebar issuer tabs.
-    public nonisolated func observeSidebarIssuerCounts(referenceNow: Date) -> AsyncThrowingStream<[SidebarIssuerCount], Error>
+    public nonisolated func observeSidebarIssuerCounts(
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) -> AsyncThrowingStream<[SidebarIssuerCount], Error>
 
     /// Single conditional-SUM query for all sidebar badge counts.
-    public nonisolated func observeBucketCounts(referenceNow: Date) -> AsyncThrowingStream<SidebarBucketCounts, Error>
+    public nonisolated func observeBucketCounts(
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) -> AsyncThrowingStream<SidebarBucketCounts, Error>
 
     /// Full hydration for ONLY the currently inspected deal.
     public nonisolated func observeDealDetail(id: UUID) -> AsyncThrowingStream<DealDetailProjection?, Error>
 
     /// Reactive queue for pending transaction confirmations.
-    public nonisolated func observePendingTransactionMatches() -> AsyncThrowingStream<[(TransactionMatchRecord, TransactionEvent?)], Error>
+    public nonisolated func observePendingTransactionMatches() -> AsyncThrowingStream<[PendingTransactionMatchProjection], Error>
 }
 ```
 
 **GRDB Observation Configuration:**
 - Uses `.trackingConstantRegion` for fixed-table queries (`observeSidebarIssuerCounts`, `observeBucketCounts`) to minimize change-tracking overhead, and standard `.tracking` for parameterized `observeDealSummaries` / `observeDealDetail`.
 - Debounces `searchQuery` input by 120ms in the view model before restarting `observeDealSummaries(query:)`, ensuring smooth typing on both Mac and iPhone without ever running FTS5 on `@MainActor`.
+- Platform stores listen to `NSCalendarDayChanged` (and foreground wake) to restart time-sensitive observations so midnight expirations refresh automatically with zero DB writes.
 
 ### 4.4 Thinning macOS `DealStore` and iOS `IOSDealStore`
 
@@ -1420,7 +1439,7 @@ Implemented purely with `ImageIO` (`CGImageSource` + `CGImageDestination`) insid
 
 ### 5.3 Ref-Counted Garbage Collection & Reference Preservation
 
-Every referencing column carries `FOREIGN KEY (attachment_sha256) REFERENCES attachments(sha256) ON DELETE RESTRICT`, turning SQLite itself into the final safety net against dangling pointers.
+`outbox_task_attachments`, `scan_log_attachments`, and active `action_entries` carry `FOREIGN KEY (attachment_sha256) REFERENCES attachments(sha256) ON DELETE RESTRICT` (soft-deleting an `action_entries` row clears `attachment_sha256 = NULL` so the tombstone never blocks GC). `deal_attachments` retains CRDT tombstones (`is_deleted = 1`) without a `RESTRICT` FK so soft-deleted deal images can be reclaimed after the 24h grace window while live references are atomically protected inside GRDB's serialized `dbPool.write` transaction.
 
 **Protected Reference Sources (All Four Checked):**
 1. **`deal_attachments`:** Preserves attachments for all live deals (`is_deleted = 0`) **and** soft-deleted deals still within their 30-day tombstone window (`deal_attachments.is_deleted = 0`). Once a deal is hard-deleted after 30-day tombstone purge, `ON DELETE CASCADE` drops its `deal_attachments` rows, freeing its images for GC.
@@ -1485,6 +1504,8 @@ Phase 1 ships as three tightly scoped, independently reviewable and testable PRs
   - Add `CampaignCalendar` (ISO-8601 `Asia/Shanghai` period key computation).
   - Add `CampaignProgressLedger.derive(...)` and `CampaignProgressLedger.mergeEventSets(...)`.
   - Update `SyncMergeService` to use `DealLifecycle` (with `restoreEpoch` + period-scoped campaign rank) and `CampaignProgressLedger` event-set union instead of `max(currentValue)`.
+  - Upgrade `DealRecordCodec` to schema v3 (encoding `DealLifecycle` + `CampaignProgressEvent` inside `encryptedValues` and removing legacy v1 plaintext compatibility).
+  - Update `CrossDeviceDedupService` to re-parent and merge loser `campaign_progress_events` and `campaign_cycles` onto the canonical winner.
   - Update `TransactionCampaignMatcher` to emit `.delta` events and handle `.superseded` status on checkpoint reconciliation.
 - **Tests:** `ProgressLedgerCRDTTests`, `CampaignRolloverTests`, `DealLifecycleTests`, updated `SyncMergeServiceTests`.
 - **Exit Criteria:** 100% pass rate on randomized property-based CRDT convergence, screenshot reconciliation, refund/downward correction, exclusion/re-inclusion, and cross-timezone ISO-8601 rollover tests.

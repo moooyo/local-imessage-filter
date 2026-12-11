@@ -14,9 +14,15 @@ let package = Package(
         .executable(name: "DealRadar", targets: ["DealRadar"]),
         .executable(name: "DealRadarEval", targets: ["DealRadarEval"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.4.0")
+    ],
     targets: [
         .target(
             name: "DealRadarCore",
+            dependencies: [
+                .product(name: "GRDB", package: "GRDB.swift")
+            ],
             path: "Sources/DealRadarCore",
             linkerSettings: [
                 .linkedLibrary("sqlite3")
