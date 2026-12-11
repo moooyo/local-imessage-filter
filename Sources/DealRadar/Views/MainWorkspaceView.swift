@@ -16,7 +16,6 @@ struct MainWorkspaceView: View {
             DetailColumnView(store: store)
         }
         .navigationSplitViewStyle(.balanced)
-        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .overlay {
             DropOverlayView(isVisible: isDropOverlayVisible)
         }
