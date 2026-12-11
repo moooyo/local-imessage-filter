@@ -96,6 +96,7 @@ struct DealListView: View {
                     Picker("信息来源", selection: $store.sourceFilter) {
                         Text("全部来源").tag(SourceKind?.none)
                         Text("信息").tag(SourceKind?.some(.messages))
+                        Text("微信").tag(SourceKind?.some(.wechat))
                         Text("粘贴文本").tag(SourceKind?.some(.manualPaste))
                         Text("粘贴图片").tag(SourceKind?.some(.manualImage))
                         Text("划词摘录").tag(SourceKind?.some(.snippetRescan))

@@ -211,21 +211,26 @@ struct MenuBarPopoverView: View {
 
             HStack {
                 Button {
-                    Task { await store.pollNewMessages(force: true) }
+                    Task {
+                        await store.pollNewMessages(force: true)
+                        if store.weChatConfig.hasValidDBKey && !store.weChatConfig.monitoredTargets.isEmpty {
+                            await store.pollWeChatIncremental(forceGapLookback: true, notifyUser: true)
+                        }
+                    }
                 } label: {
                     HStack(spacing: 5) {
-                        if store.isManualPollingNow || store.scanProgress != nil {
+                        if store.isManualPollingNow || store.isWeChatPollingNow || store.scanProgress != nil {
                             ProgressView()
                                 .controlSize(.mini)
                         } else {
                             Image(systemName: "arrow.clockwise")
                         }
-                        Text(store.isManualPollingNow || store.scanProgress != nil ? "扫描中…" : "立即扫描")
+                        Text(store.isManualPollingNow || store.isWeChatPollingNow || store.scanProgress != nil ? "扫描中…" : "立即扫描")
                     }
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
-                .disabled(store.permissionStatus != .authorized || store.scanProgress != nil || store.isManualPollingNow)
+                .disabled(store.permissionStatus != .authorized || store.scanProgress != nil || store.isManualPollingNow || store.isWeChatPollingNow)
 
                 Spacer()
 

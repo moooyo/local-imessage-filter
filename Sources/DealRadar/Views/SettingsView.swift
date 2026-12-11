@@ -14,6 +14,11 @@ struct SettingsView: View {
                     Label("信息来源", systemImage: "message")
                 }
 
+            WeChatSettingsTab(store: store)
+                .tabItem {
+                    Label("微信监听", systemImage: "ellipsis.message")
+                }
+
             AIEngineSettingsTab(store: store)
                 .tabItem {
                     Label("AI 引擎", systemImage: "sparkles")
@@ -34,7 +39,7 @@ struct SettingsView: View {
                     Label("通知与数据", systemImage: "bell.badge")
                 }
         }
-        .frame(width: 660, height: 500)
+        .frame(width: 720, height: 580)
         .overlay(alignment: .bottom) {
             Group {
                 if let toast = store.toast {

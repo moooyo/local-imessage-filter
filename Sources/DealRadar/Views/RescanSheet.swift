@@ -4,11 +4,25 @@ struct RescanSheet: View {
     @Bindable var store: DealStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var selectedScope: RescanSourceScope = .messages
     @State private var selectedRange: RescanTimeRange = .last7Days
     @State private var customStartDate: Date = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
     @State private var customEndDate: Date = Date()
     @State private var selectedMode: RescanMode = .includeNotDeals
     @State private var estimatedCount: Int = 0
+
+    private var isWeChatReady: Bool {
+        store.weChatConfig.hasValidDBKey && !store.weChatConfig.monitoredTargets.isEmpty
+    }
+
+    private var canStartScan: Bool {
+        guard store.permissionStatus == .authorized, store.scanProgress == nil else { return false }
+        switch selectedScope {
+        case .messages: return estimatedCount > 0
+        case .wechat: return isWeChatReady
+        case .both: return estimatedCount > 0 || isWeChatReady
+        }
+    }
 
     var body: some View {
         let now = Date()
@@ -27,7 +41,14 @@ struct RescanSheet: View {
 
             Form {
                 Section("信息来源") {
-                    LabeledContent("macOS 信息") {
+                    Picker("扫描渠道", selection: $selectedScope) {
+                        ForEach(RescanSourceScope.allCases) { scope in
+                            Text(scope.displayName).tag(scope)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    LabeledContent("完全磁盘访问") {
                         HStack(spacing: 8) {
                             Text(store.permissionStatus == .authorized ? "已授权" : "未授权")
                                 .foregroundStyle(store.permissionStatus == .authorized ? .green : .orange)
@@ -44,6 +65,20 @@ struct RescanSheet: View {
                                 }
                                 .buttonStyle(.glass)
                                 .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    if selectedScope != .messages {
+                        LabeledContent("微信监听配置") {
+                            if isWeChatReady {
+                                Text("已配置密钥 · \(store.weChatConfig.monitoredTargets.count) 个已选群/订阅号")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            } else {
+                                Text("请先在「设置 → 微信监听」填写密钥并勾选群/订阅号")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
                             }
                         }
                     }
@@ -91,11 +126,17 @@ struct RescanSheet: View {
                 Section {
                     VStack(alignment: .leading, spacing: 5) {
                         if store.permissionStatus != .authorized {
-                            Text("授予「完全磁盘访问权限」后可统计并扫描历史信息")
+                            Text("授予「完全磁盘访问权限」后可统计并扫描历史信息与微信消息")
                                 .font(.callout.weight(.medium))
                                 .foregroundStyle(.secondary)
+                        } else if selectedScope == .wechat {
+                            Text(isWeChatReady
+                                ? "将回放 \(store.weChatConfig.monitoredTargets.count) 个已选微信群 / 订阅号在所选时间内的消息（自动跨源去重）"
+                                : "请先在「设置 → 微信监听」配置密钥并勾选监听会话")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(isWeChatReady ? Color.primary : Color.orange)
                         } else {
-                            Text("所选时间内约有 \(estimatedCount) 条收到的信息")
+                            Text("所选时间内约有 \(estimatedCount) 条收到的信息\(selectedScope == .both && isWeChatReady ? " + \(store.weChatConfig.monitoredTargets.count) 个微信会话" : "")")
                                 .font(.callout.weight(.medium))
                                 .monospacedDigit()
                             if estimatedCount > 0 {
@@ -138,11 +179,11 @@ struct RescanSheet: View {
                     .buttonStyle(.glass)
                 Button("开始扫描") {
                     let (start, end) = resolvedDateRange
-                    store.startManualRescan(from: start, to: end, mode: selectedMode)
+                    store.startCombinedRescan(from: start, to: end, mode: selectedMode, scope: selectedScope)
                     dismiss()
                 }
                 .buttonStyle(.glassProminent)
-                .disabled(store.permissionStatus != .authorized || store.scanProgress != nil || estimatedCount == 0)
+                .disabled(!canStartScan)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)

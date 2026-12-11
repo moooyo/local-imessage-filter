@@ -43,6 +43,16 @@ public final class DealStore {
     public var directAPIEndpointCountByIssuer: [String: Int] = [:]
     public var selectedMileageAccountID: UUID?
     public var refreshingMileageAccountID: UUID?
+
+    // MARK: - WeChat Local Monitoring & Target Picker State
+
+    public var weChatConfig: WeChatSyncConfig = WeChatSyncConfig()
+    public var weChatAccountCandidates: [WeChatAccountCandidate] = []
+    public var weChatSessions: [WeChatSessionSummary] = []
+    public var isLoadingWeChatSessions: Bool = false
+    public var isWeChatPollingNow: Bool = false
+    public var lastWeChatSyncAt: Date?
+    public var lastWeChatSyncSummary: String?
     public var isManualPollingNow: Bool = false
     public var lastManualPollSummary: String?
 
@@ -128,6 +138,7 @@ public final class DealStore {
 
     public let repository: DealRepository
     public let messagesReader: MessagesReaderService
+    public let weChatReader: WeChatDatabaseReader = WeChatDatabaseReader()
     public let aiAnalyzer: AIAnalyzerService
     public let notifications: NotificationService
     public let syncCoordinator: CloudKitSyncCoordinator
@@ -148,6 +159,7 @@ public final class DealStore {
     private var mileageObservationTask: Task<Void, Never>?
     private var airlineCampaignsObservationTask: Task<Void, Never>?
     private var cloudKitStartTask: Task<Void, Never>?
+    var weChatWatcherTask: Task<Void, Never>?
     private var dayChangedObserver: NSObjectProtocol?
 
     public init(
@@ -178,6 +190,16 @@ public final class DealStore {
         self.syncCoordinator.onRemoteInboxTasksFetched = { [weak self] tasks in
             Task { @MainActor [weak self] in
                 await self?.processRemoteInboxTasksFromPhone(tasks)
+            }
+        }
+        self.syncCoordinator.onRemoteWeChatConfigApplied = { [weak self] syncedConfig in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.weChatConfig = syncedConfig
+                self.refreshWeChatAccounts()
+                if syncedConfig.monitoringEnabled && syncedConfig.hasValidDBKey && !syncedConfig.monitoredTargets.isEmpty && self.permissionStatus == .authorized {
+                    self.startWeChatMonitoring(initialGapLookback: true)
+                }
             }
         }
 
@@ -231,6 +253,7 @@ public final class DealStore {
             _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
             await self.reloadScanLogsFromDisk()
             await self.reloadTransactionState()
+            await self.loadWeChatInitialState()
         }
     }
 

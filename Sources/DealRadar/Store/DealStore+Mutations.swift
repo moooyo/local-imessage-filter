@@ -339,8 +339,15 @@ extension DealStore {
         selectedLogID = nil
         selectedDestination = .pendingRewards
         KeychainService.deleteAllAirlineCredentials()
+        KeychainService.deleteWeChatConfig()
+        stopWeChatMonitoring()
+        weChatConfig = WeChatSyncConfig()
+        weChatSessions = []
+        lastWeChatSyncAt = nil
+        lastWeChatSyncSummary = nil
         refreshAirlineCredentialCache()
-        Task { [repository] in
+        Task { [repository, weChatReader] in
+            await weChatReader.clearDecryptedCache()
             try? await repository.resetAllData()
         }
         showToast("已清空全部本地数据")
