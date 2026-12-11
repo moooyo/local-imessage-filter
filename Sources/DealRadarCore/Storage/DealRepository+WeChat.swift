@@ -3,42 +3,30 @@ import GRDB
 
 public enum WeChatConfigMergeService {
     /// Deterministic LWW merge between local and remote `WeChatSyncConfig` (keys + monitored targets).
-    /// When the winning side has an empty key while the peer has a valid key, preserves the non-empty key
-    /// so partially initialized devices never wipe synced credentials.
+    /// An uninitialized device (`hlcTimestamp == nil`) always yields to a configured peer, whereas a newer
+    /// HLC edit (including intentionally clearing an optional image key or unchecking the last group) wins cleanly.
     public static func merge(local: WeChatSyncConfig, remote: WeChatSyncConfig) -> WeChatSyncConfig {
-        let localConfigured = local.hasValidDBKey || !local.monitoredTargets.isEmpty
-        let remoteConfigured = remote.hasValidDBKey || !remote.monitoredTargets.isEmpty
+        let localHLC = local.hlcTimestamp.flatMap(HybridLogicalClock.parse)
+        let remoteHLC = remote.hlcTimestamp.flatMap(HybridLogicalClock.parse)
+        let localHasPersistedState = (localHLC != nil) && (local.hasValidDBKey || !local.monitoredTargets.isEmpty)
+        let remoteHasPersistedState = (remoteHLC != nil) && (remote.hasValidDBKey || !remote.monitoredTargets.isEmpty)
 
         let remoteWins: Bool
-        if remoteConfigured != localConfigured {
-            // A configured peer always beats an unconfigured/freshly initialized device (even if local only set a path).
-            remoteWins = remoteConfigured
+        if localHLC == nil && remoteHLC != nil {
+            remoteWins = true
+        } else if remoteHLC == nil && localHLC != nil {
+            remoteWins = false
+        } else if let lh = localHLC, let rh = remoteHLC, lh != rh {
+            remoteWins = rh > lh
+        } else if remote.updatedAt != local.updatedAt {
+            remoteWins = remote.updatedAt > local.updatedAt
+        } else if remoteHasPersistedState != localHasPersistedState {
+            remoteWins = remoteHasPersistedState
         } else {
-            let localHLC = local.hlcTimestamp.flatMap(HybridLogicalClock.parse)
-            let remoteHLC = remote.hlcTimestamp.flatMap(HybridLogicalClock.parse)
-            if let lh = localHLC, let rh = remoteHLC, lh != rh {
-                remoteWins = rh > lh
-            } else if remote.updatedAt != local.updatedAt {
-                remoteWins = remote.updatedAt > local.updatedAt
-            } else {
-                remoteWins = remote.monitoredTargets.count > local.monitoredTargets.count
-            }
+            remoteWins = remote.monitoredTargets.count > local.monitoredTargets.count
         }
 
         var merged = remoteWins ? remote : local
-        let loser = remoteWins ? local : remote
-        if merged.dbKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !loser.dbKeyHex.isEmpty {
-            merged.dbKeyHex = loser.dbKeyHex
-        }
-        if merged.imageV2Key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !loser.imageV2Key.isEmpty {
-            merged.imageV2Key = loser.imageV2Key
-        }
-        if merged.imageXorKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !loser.imageXorKeyHex.isEmpty {
-            merged.imageXorKeyHex = loser.imageXorKeyHex
-        }
-        if merged.monitoredTargets.isEmpty && !loser.monitoredTargets.isEmpty {
-            merged.monitoredTargets = loser.monitoredTargets
-        }
         // Keep machine-local custom data directory path local to each Mac.
         if !local.customDataDirectoryPath.isEmpty {
             merged.customDataDirectoryPath = local.customDataDirectoryPath
@@ -58,7 +46,7 @@ extension DealRepository {
         try await dbPool.read { db in
             let rows = try Row.fetchAll(
                 db,
-                sql: "SELECT account_id, talker, last_sort_seq, last_create_time, last_server_id, updated_at FROM wechat_sync_cursors WHERE account_id = ?",
+                sql: "SELECT account_id, talker, last_sort_seq, last_create_time, last_server_id, baseline_create_time, updated_at FROM wechat_sync_cursors WHERE account_id = ?",
                 arguments: [accountID]
             )
             var out: [String: WeChatSyncCursor] = [:]
@@ -70,6 +58,7 @@ extension DealRepository {
                     lastSortSeq: row["last_sort_seq"] ?? 0,
                     lastCreateTime: row["last_create_time"] ?? 0,
                     lastServerID: row["last_server_id"] ?? 0,
+                    baselineCreateTime: row["baseline_create_time"] ?? 0,
                     updatedAt: Date(timeIntervalSince1970: row["updated_at"] ?? 0)
                 )
             }
@@ -77,29 +66,9 @@ extension DealRepository {
         }
     }
 
-    /// Monotonically advances a talker's sync watermark (never regresses `last_sort_seq` or `last_create_time`).
+    /// Monotonically advances a talker's sync watermark (never regresses `last_sort_seq`, `last_create_time`, or `baseline_create_time`).
     public func advanceWeChatCursor(_ cursor: WeChatSyncCursor) async throws {
-        try await dbPool.write { db in
-            try db.execute(
-                sql: """
-                INSERT INTO wechat_sync_cursors (account_id, talker, last_sort_seq, last_create_time, last_server_id, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(account_id, talker) DO UPDATE SET
-                    last_sort_seq    = MAX(wechat_sync_cursors.last_sort_seq, excluded.last_sort_seq),
-                    last_create_time = MAX(wechat_sync_cursors.last_create_time, excluded.last_create_time),
-                    last_server_id   = MAX(wechat_sync_cursors.last_server_id, excluded.last_server_id),
-                    updated_at       = excluded.updated_at
-                """,
-                arguments: [
-                    cursor.accountID,
-                    cursor.talker,
-                    cursor.lastSortSeq,
-                    cursor.lastCreateTime,
-                    cursor.lastServerID,
-                    cursor.updatedAt.timeIntervalSince1970
-                ]
-            )
-        }
+        try await advanceWeChatCursors([cursor])
     }
 
     public func advanceWeChatCursors(_ cursors: [WeChatSyncCursor]) async throws {
@@ -108,13 +77,17 @@ extension DealRepository {
             for cursor in cursors {
                 try db.execute(
                     sql: """
-                    INSERT INTO wechat_sync_cursors (account_id, talker, last_sort_seq, last_create_time, last_server_id, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO wechat_sync_cursors (account_id, talker, last_sort_seq, last_create_time, last_server_id, baseline_create_time, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(account_id, talker) DO UPDATE SET
-                        last_sort_seq    = MAX(wechat_sync_cursors.last_sort_seq, excluded.last_sort_seq),
-                        last_create_time = MAX(wechat_sync_cursors.last_create_time, excluded.last_create_time),
-                        last_server_id   = MAX(wechat_sync_cursors.last_server_id, excluded.last_server_id),
-                        updated_at       = excluded.updated_at
+                        last_sort_seq        = MAX(wechat_sync_cursors.last_sort_seq, excluded.last_sort_seq),
+                        last_create_time     = MAX(wechat_sync_cursors.last_create_time, excluded.last_create_time),
+                        last_server_id       = MAX(wechat_sync_cursors.last_server_id, excluded.last_server_id),
+                        baseline_create_time = CASE
+                            WHEN wechat_sync_cursors.baseline_create_time > 0 THEN wechat_sync_cursors.baseline_create_time
+                            ELSE excluded.baseline_create_time
+                        END,
+                        updated_at           = excluded.updated_at
                     """,
                     arguments: [
                         cursor.accountID,
@@ -122,6 +95,7 @@ extension DealRepository {
                         cursor.lastSortSeq,
                         cursor.lastCreateTime,
                         cursor.lastServerID,
+                        cursor.baselineCreateTime,
                         cursor.updatedAt.timeIntervalSince1970
                     ]
                 )
@@ -141,11 +115,9 @@ extension DealRepository {
 
     // MARK: - WeChat Config Persistence (Local Keychain + Local Backup + CloudKit E2EE Sync State)
 
-    /// Loads `WeChatSyncConfig`, preferring local Keychain and falling back to local DB backup when needed.
+    /// Loads `WeChatSyncConfig`. In production (`useKeychain: true`), decryption keys live strictly in Keychain
+    /// while non-secret metadata (monitored targets, local custom path) is mirrored in `kv_store` with keys stripped.
     public func loadWeChatConfig(useKeychain: Bool = true) async -> WeChatSyncConfig {
-        if useKeychain, let fromKeychain = KeychainService.loadWeChatConfig() {
-            return fromKeychain
-        }
         let fromDB: WeChatSyncConfig? = try? await dbPool.read { db in
             guard let data = try Data.fetchOne(
                 db,
@@ -158,10 +130,20 @@ extension DealRepository {
             decoder.dateDecodingStrategy = .iso8601
             return try? decoder.decode(WeChatSyncConfig.self, from: data)
         }
+        if useKeychain {
+            if var fromKeychain = KeychainService.loadWeChatConfig() {
+                if fromKeychain.customDataDirectoryPath.isEmpty, let dbPath = fromDB?.customDataDirectoryPath, !dbPath.isEmpty {
+                    fromKeychain.customDataDirectoryPath = dbPath
+                }
+                return fromKeychain
+            }
+        }
         return fromDB ?? WeChatSyncConfig()
     }
 
-    /// Persists `WeChatSyncConfig` locally (Keychain + local DB backup) and marks CloudKit E2EE sync dirty.
+    /// Persists `WeChatSyncConfig`: when `useKeychain == true`, secrets (`dbKeyHex`, `imageV2Key`, `imageXorKeyHex`)
+    /// are stored EXCLUSIVELY in Keychain (never written in plaintext to `dealradar.sqlite`), while non-secret
+    /// metadata is written to `kv_store` and CloudKit E2EE sync is marked dirty.
     @discardableResult
     public func saveWeChatConfig(
         _ config: WeChatSyncConfig,
@@ -178,9 +160,16 @@ extension DealRepository {
             copy.updatedAt = CampaignProgressEvent.truncateToWholeSecond(now)
             copy.hlcTimestamp = hlc.encodedString
 
+            // Strip secrets before persisting metadata to unencrypted SQLite when Keychain is active.
+            var dbSafeCopy = copy
+            if useKeychain {
+                dbSafeCopy.dbKeyHex = ""
+                dbSafeCopy.imageV2Key = ""
+                dbSafeCopy.imageXorKeyHex = ""
+            }
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(copy)
+            let data = try encoder.encode(dbSafeCopy)
             try db.execute(
                 sql: "INSERT INTO kv_store (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 arguments: [Self.weChatConfigKVKey, data, now.timeIntervalSince1970]
@@ -265,9 +254,15 @@ extension DealRepository {
             compRemote.monitoredTargets = compRemote.monitoredTargets.sorted { $0.username < $1.username }
             let needsPushBack = (compMerged != compRemote)
 
+            var dbSafeMerged = merged
+            if useKeychain {
+                dbSafeMerged.dbKeyHex = ""
+                dbSafeMerged.imageV2Key = ""
+                dbSafeMerged.imageXorKeyHex = ""
+            }
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(merged)
+            let data = try encoder.encode(dbSafeMerged)
             try db.execute(
                 sql: "INSERT INTO kv_store (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 arguments: [Self.weChatConfigKVKey, data, now.timeIntervalSince1970]

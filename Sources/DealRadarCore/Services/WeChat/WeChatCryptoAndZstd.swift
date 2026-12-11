@@ -24,10 +24,16 @@ public enum WeChatZstd {
             return ZSTD_getFrameContentSize(base, rawBuf.count)
         }
 
-        // Fast path when Zstd frame declares exact uncompressed content size.
+        // Reject frames explicitly declaring a decompressed size above the safety cap before streaming.
         if knownSize != ZSTD_CONTENTSIZE_UNKNOWN
             && knownSize != ZSTD_CONTENTSIZE_ERROR
-            && knownSize <= UInt64(maxOutputBytes) {
+            && knownSize > UInt64(maxOutputBytes) {
+            return nil
+        }
+
+        // Fast path when Zstd frame declares exact uncompressed content size.
+        if knownSize != ZSTD_CONTENTSIZE_UNKNOWN
+            && knownSize != ZSTD_CONTENTSIZE_ERROR {
             let targetCount = Int(knownSize)
             if targetCount == 0 { return Data() }
             var output = Data(count: targetCount)
@@ -44,7 +50,7 @@ public enum WeChatZstd {
             return nil
         }
 
-        // Streaming path for frames with unknown content size.
+        // Streaming path for frames with unknown content size: drain buffered output until `rc == 0`.
         guard let dstream = ZSTD_createDStream() else { return nil }
         defer { ZSTD_freeDStream(dstream) }
 
@@ -58,7 +64,7 @@ public enum WeChatZstd {
         let ok: Bool = data.withUnsafeBytes { srcBuf in
             guard let srcBase = srcBuf.baseAddress else { return false }
             var inBuffer = ZSTD_inBuffer(src: srcBase, size: srcBuf.count, pos: 0)
-            while inBuffer.pos < inBuffer.size {
+            while true {
                 var produced = 0
                 let rc: Int = outChunk.withUnsafeMutableBytes { outRaw in
                     var outBuffer = ZSTD_outBuffer(dst: outRaw.baseAddress, size: chunkSize, pos: 0)
@@ -72,10 +78,13 @@ public enum WeChatZstd {
                     accumulated.append(contentsOf: outChunk[0..<produced])
                 }
                 if rc == 0 {
-                    break
+                    return true
+                }
+                // Truncated/incomplete frame: no remaining input and decoder produced no buffered bytes.
+                if inBuffer.pos >= inBuffer.size && produced == 0 {
+                    return false
                 }
             }
-            return true
         }
         return ok ? accumulated : nil
     }
@@ -392,7 +401,8 @@ public enum WeChatSQLCipherDecryptor {
         dbSalt: Data,
         rawKey: Data
     ) throws -> Int {
-        let walData = try Data(contentsOf: walURL, options: .mappedIfSafe)
+        // Always copy WAL bytes into heap memory (NEVER mmap a live SQLite `-wal` file that WeChat can truncate mid-read!).
+        let walData = try Data(contentsOf: walURL)
         guard walData.count >= walHeaderSize else { return 0 }
 
         let magic = readUInt32BE(walData, at: 0)

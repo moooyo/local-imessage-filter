@@ -8,6 +8,7 @@ public enum SchemaMigrations {
     public static let v3MigrationID = "v3_mileage_sync_state"
     public static let v4MigrationID = "v4_mileage_batch_tombstones"
     public static let v5MigrationID = "v5_wechat_source_and_cursors"
+    public static let v6MigrationID = "v6_wechat_cursor_baseline"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -32,6 +33,12 @@ public enum SchemaMigrations {
         }
         migrator.registerMigration(v5MigrationID, foreignKeyChecks: .deferred) { db in
             try db.execute(sql: v5WeChatSchemaSQL)
+        }
+        migrator.registerMigration(v6MigrationID) { db in
+            try db.execute(sql: """
+            ALTER TABLE wechat_sync_cursors
+            ADD COLUMN baseline_create_time INTEGER NOT NULL DEFAULT 0;
+            """)
         }
         return migrator
     }

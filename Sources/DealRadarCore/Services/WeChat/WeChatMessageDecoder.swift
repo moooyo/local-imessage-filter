@@ -173,7 +173,8 @@ public enum WeChatMessageDecoder {
         // 1. Subscription / Official Account multi-article push (`<mmreader><category><item>...`).
         let mmArticles = extractMMReaderArticles(from: xmlPayload)
         if !mmArticles.isEmpty {
-            let publisher = extractTag("name", in: extractTag("publisher", in: xmlPayload) ?? "")
+            let publisherBlock = extractRawTag("publisher", in: xmlPayload) ?? ""
+            let publisher = extractTag("name", in: publisherBlock)
                 ?? extractTag("sourcedisplayname", in: xmlPayload)
                 ?? talkerDisplayName
             return mmArticles.enumerated().map { idx, article in
@@ -198,9 +199,10 @@ public enum WeChatMessageDecoder {
         }
 
         // 2. Quote / reply (`subType == 57`): combine reply text + quoted message/card context.
+        // Use `extractRawTag` on `<refermsg>` so escaped inner `<content>` is NOT prematurely unescaped before tag slicing.
         if subType == 57 {
             let replyText = extractTag("title", in: xmlPayload) ?? ""
-            let referBlock = extractTag("refermsg", in: xmlPayload) ?? ""
+            let referBlock = extractRawTag("refermsg", in: xmlPayload) ?? ""
             let referDisplay = extractTag("displayname", in: referBlock) ?? ""
             let referRawContent = extractTag("content", in: referBlock) ?? ""
             let referSummary: String = {
@@ -273,10 +275,10 @@ public enum WeChatMessageDecoder {
         let title = extractTag("title", in: xmlPayload) ?? ""
         let des = extractTag("des", in: xmlPayload) ?? ""
         let url = extractTag("url", in: xmlPayload)
-        let weappBlock = extractTag("weappinfo", in: xmlPayload)
+        let weappBlock = extractRawTag("weappinfo", in: xmlPayload)
         let sourceApp = extractTag("sourcedisplayname", in: xmlPayload)
             ?? (weappBlock.flatMap { extractTag("sourcedisplayname", in: $0) })
-            ?? (weappBlock.flatMap { extractTag("weappiconurl", in: $0) == nil ? nil : extractTag("username", in: $0) })
+            ?? (weappBlock.flatMap { extractRawTag("weappiconurl", in: $0) == nil ? nil : extractTag("username", in: $0) })
 
         guard !title.isEmpty || !des.isEmpty || (url != nil && !(url?.isEmpty ?? true)) else {
             return []
@@ -312,9 +314,9 @@ public enum WeChatMessageDecoder {
     }
 
     public static func extractMMReaderArticles(from xml: String) -> [MMReaderArticle] {
-        guard let mmreader = extractTag("mmreader", in: xml) else { return [] }
-        let scope = extractTag("category", in: mmreader) ?? mmreader
-        let items = extractAllTags("item", in: scope)
+        guard let mmreader = extractRawTag("mmreader", in: xml) else { return [] }
+        let scope = extractRawTag("category", in: mmreader) ?? mmreader
+        let items = extractAllRawTags("item", in: scope)
         var articles: [MMReaderArticle] = []
         for item in items {
             let title = extractTag("title", in: item) ?? ""
@@ -326,18 +328,20 @@ public enum WeChatMessageDecoder {
         return articles
     }
 
-    public static func extractTag(_ tag: String, in xml: String) -> String? {
+    /// Extracts raw inner XML of a structural container tag without CDATA stripping or entity unescaping.
+    public static func extractRawTag(_ tag: String, in xml: String) -> String? {
         let openToken = "<\(tag)>"
         let closeToken = "</\(tag)>"
-        guard let startRange = xml.range(of: openToken) else { return nil }
-        guard let endRange = xml.range(of: closeToken, range: startRange.upperBound..<xml.endIndex) else { return nil }
+        guard let startRange = xml.range(of: openToken),
+              let endRange = xml.range(of: closeToken, range: startRange.upperBound..<xml.endIndex) else {
+            return nil
+        }
         let raw = String(xml[startRange.upperBound..<endRange.lowerBound])
-        let cleaned = unescapeXML(stripCDATA(raw)).trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.isEmpty || cleaned.lowercased() == "null" { return nil }
-        return cleaned
+        return raw.isEmpty ? nil : raw
     }
 
-    public static func extractAllTags(_ tag: String, in xml: String) -> [String] {
+    /// Extracts all raw inner XML blocks for a repeated structural container tag (e.g. `<item>`).
+    public static func extractAllRawTags(_ tag: String, in xml: String) -> [String] {
         let openToken = "<\(tag)>"
         let closeToken = "</\(tag)>"
         var results: [String] = []
@@ -345,13 +349,26 @@ public enum WeChatMessageDecoder {
         while let start = xml.range(of: openToken, range: cursor..<xml.endIndex),
               let end = xml.range(of: closeToken, range: start.upperBound..<xml.endIndex) {
             let raw = String(xml[start.upperBound..<end.lowerBound])
-            let cleaned = unescapeXML(stripCDATA(raw)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleaned.isEmpty && cleaned.lowercased() != "null" {
-                results.append(cleaned)
+            if !raw.isEmpty {
+                results.append(raw)
             }
             cursor = end.upperBound
         }
         return results
+    }
+
+    public static func extractTag(_ tag: String, in xml: String) -> String? {
+        guard let raw = extractRawTag(tag, in: xml) else { return nil }
+        let cleaned = unescapeXML(stripCDATA(raw)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned.lowercased() == "null" { return nil }
+        return cleaned
+    }
+
+    public static func extractAllTags(_ tag: String, in xml: String) -> [String] {
+        extractAllRawTags(tag, in: xml).compactMap { raw in
+            let cleaned = unescapeXML(stripCDATA(raw)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (!cleaned.isEmpty && cleaned.lowercased() != "null") ? cleaned : nil
+        }
     }
 
     private static func stripCDATA(_ raw: String) -> String {

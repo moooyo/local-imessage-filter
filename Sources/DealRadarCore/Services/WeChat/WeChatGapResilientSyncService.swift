@@ -56,19 +56,24 @@ public enum WeChatGapResilientSyncService {
         let account = try WeChatDatabaseReader.resolveAccount(config: config)
         let existingCursors = try await repository.loadWeChatCursors(accountID: account.id)
 
-        // 1. Initialize baseline cursors for any newly checked talker so years of old history aren't dumped into AI.
+        // 1. Initialize baseline cursors for any newly checked talker so years of old history (and pre-monitoring
+        //    messages inside the 72h lookback window!) are NEVER dumped into AI.
         let uninitialized = config.monitoredTargets.filter { existingCursors[$0.username] == nil }
         var initializedTalkers: [String] = []
         if !uninitialized.isEmpty {
             let maxMap = try await reader.fetchMaxCursors(for: uninitialized, account: account, rawKey: rawKey)
             var baselines: [WeChatSyncCursor] = []
+            let nowUnix = Int64(now.timeIntervalSince1970)
             for target in uninitialized {
-                let cursor = maxMap[target.username] ?? WeChatSyncCursor(
+                let discovered = maxMap[target.username]
+                let baselineFloor = max((discovered?.lastCreateTime ?? 0) + 1, nowUnix)
+                let cursor = WeChatSyncCursor(
                     accountID: account.id,
                     talker: target.username,
-                    lastSortSeq: 0,
-                    lastCreateTime: Int64(now.timeIntervalSince1970),
-                    lastServerID: 0,
+                    lastSortSeq: discovered?.lastSortSeq ?? 0,
+                    lastCreateTime: discovered?.lastCreateTime ?? nowUnix,
+                    lastServerID: discovered?.lastServerID ?? 0,
+                    baselineCreateTime: baselineFloor,
                     updatedAt: now
                 )
                 baselines.append(cursor)
@@ -115,13 +120,18 @@ public enum WeChatGapResilientSyncService {
             candidates.append(contentsOf: afterMsgs)
 
             // Phase B: gap-safety lookback window when recovering from restart, WeChat re-login, or idle gap.
+            // Clamped by `baselineCreateTime` so lookback NEVER pulls pre-monitoring history!
             let idleGap = now.timeIntervalSince(cursor.updatedAt)
             if forceGapLookback || idleGap >= gapTriggerIdleSeconds {
                 ranLookback = true
                 let anchorSeconds = cursor.lastCreateTime > 0
                     ? TimeInterval(cursor.lastCreateTime)
                     : now.timeIntervalSince1970
-                let lookbackStart = Date(timeIntervalSince1970: max(0, anchorSeconds - gapLookbackSeconds))
+                let rawLookbackStart = max(0, anchorSeconds - gapLookbackSeconds)
+                let clampedStart = cursor.baselineCreateTime > 0
+                    ? max(TimeInterval(cursor.baselineCreateTime), rawLookbackStart)
+                    : rawLookbackStart
+                let lookbackStart = Date(timeIntervalSince1970: clampedStart)
                 let lookbackMsgs = try await reader.fetchMessagesInTimeRange(
                     target: target,
                     from: lookbackStart,

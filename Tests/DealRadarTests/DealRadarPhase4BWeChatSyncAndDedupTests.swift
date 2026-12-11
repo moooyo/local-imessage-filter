@@ -130,11 +130,27 @@ struct DealRadarPhase4BWeChatSyncAndDedupTests {
         #expect(decoded.customDataDirectoryPath.isEmpty) // machine-local path stripped!
         #expect(decoded.monitoredTargets.count == 2)
 
-        // Apply on Device B (which has a local-only custom path) -> preserves local path and converges cleanly.
-        _ = try await repoB.saveWeChatConfig(WeChatSyncConfig(customDataDirectoryPath: "/Volumes/MacB/wx"), useKeychain: false)
+        // Apply on Device B (which has a local-only custom path and nil HLC) -> preserves local path and converges cleanly.
+        let uninitializedLocalB = WeChatSyncConfig(customDataDirectoryPath: "/Volumes/MacB/wx")
+        let mergedWithUninitialized = WeChatConfigMergeService.merge(local: uninitializedLocalB, remote: decoded)
+        #expect(mergedWithUninitialized.dbKeyHex == dbKey)
+        #expect(mergedWithUninitialized.customDataDirectoryPath == "/Volumes/MacB/wx")
+        #expect(mergedWithUninitialized.monitoredTargets.count == 2)
+
+        // Newer HLC intentionally clearing optional image keys and monitored targets MUST NOT be resurrected by older peer!
+        var clearedNewer = savedA
+        clearedNewer.imageV2Key = ""
+        clearedNewer.imageXorKeyHex = ""
+        clearedNewer.monitoredTargets = []
+        let savedCleared = try await repoA.saveWeChatConfig(clearedNewer, useKeychain: false)
+        let afterClearMerge = WeChatConfigMergeService.merge(local: savedA, remote: savedCleared)
+        #expect(afterClearMerge.imageV2Key.isEmpty)
+        #expect(afterClearMerge.imageXorKeyHex.isEmpty)
+        #expect(afterClearMerge.monitoredTargets.isEmpty)
+
+        // Ensure applying remote config with `useKeychain: false` works identically in repoB.
         let (mergedB, _) = try await repoB.applyRemoteWeChatConfig(decoded, useKeychain: false)
         #expect(mergedB.dbKeyHex == dbKey)
-        #expect(mergedB.customDataDirectoryPath == "/Volumes/MacB/wx")
         #expect(mergedB.monitoredTargets.count == 2)
     }
 
@@ -275,7 +291,8 @@ struct DealRadarPhase4BWeChatSyncAndDedupTests {
         #expect(initBatch.newMessages.isEmpty)
 
         // Step 2: Simulate WeChat exiting & logging back in later:
-        // - An out-of-order offline message with lower sort_seq=950 (within 72h create_time!) is backfilled in message_0.db
+        // - A pre-monitoring message (baseUnix - 1800, BEFORE baselineCreateTime!) MUST NOT be dumped by 72h lookback!
+        // - A post-monitoring out-of-order offline message (baseUnix + 120, lower sort_seq=950) MUST be recovered!
         // - A brand-new rotated shard `message_1.db` appears with sort_seq=2000!
         try await Task.sleep(for: .milliseconds(50))
         try writeEncryptedWeChatDB(to: dbStorage.appendingPathComponent("message/message_0.db"), rawKey: rawKey, saltSeed: 4) { db in
@@ -283,7 +300,8 @@ struct DealRadarPhase4BWeChatSyncAndDedupTests {
             try db.execute(sql: "INSERT INTO Name2Id VALUES (1, 'wxid_u1');")
             try db.execute(sql: "CREATE TABLE [\(groupTable)] (sort_seq INTEGER, server_id INTEGER, local_type INTEGER, real_sender_id INTEGER, create_time INTEGER, message_content BLOB, compress_content BLOB, WCDB_CT_message_content INTEGER, packed_info_data BLOB);")
             try db.execute(sql: "INSERT INTO [\(groupTable)] VALUES (1000, 10001, 1, 1, \(baseUnix - 10_000), 'wxid_u1:\n很早之前的历史消息', NULL, 0, NULL);")
-            try db.execute(sql: "INSERT INTO [\(groupTable)] VALUES (950, 10002, 1, 1, \(baseUnix - 1800), 'wxid_u1:\n微信重连补拉的离线消息：国航飞满4航段赠5000里程', NULL, 0, NULL);")
+            try db.execute(sql: "INSERT INTO [\(groupTable)] VALUES (900, 10099, 1, 1, \(baseUnix - 1800), 'wxid_u1:\n开启监听前的旧消息，不应被72h回看误抓', NULL, 0, NULL);")
+            try db.execute(sql: "INSERT INTO [\(groupTable)] VALUES (950, 10002, 1, 1, \(baseUnix + 120), 'wxid_u1:\n微信重连补拉的离线消息：国航飞满4航段赠5000里程', NULL, 0, NULL);")
         }
         try writeEncryptedWeChatDB(to: dbStorage.appendingPathComponent("message/message_1.db"), rawKey: rawKey, saltSeed: 5) { db in
             try db.execute(sql: "CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);")
@@ -291,16 +309,6 @@ struct DealRadarPhase4BWeChatSyncAndDedupTests {
             try db.execute(sql: "CREATE TABLE [\(groupTable)] (sort_seq INTEGER, server_id INTEGER, local_type INTEGER, real_sender_id INTEGER, create_time INTEGER, message_content BLOB, compress_content BLOB, WCDB_CT_message_content INTEGER, packed_info_data BLOB);")
             try db.execute(sql: "INSERT INTO [\(groupTable)] VALUES (2000, 10003, 1, 1, \(baseUnix + 600), 'wxid_u1:\n新分片消息：东航积分加赠50%', NULL, 0, NULL);")
         }
-
-        // Simulate DealRadar having already recorded `10001` as processed, then recovering after an idle gap (forceGapLookback).
-        try await repo.upsertScanLog(ScanLogEntry(
-            sourceKind: .wechat,
-            sender: "常旅客群",
-            sourceMessageID: "wx:\(groupTalker):10001",
-            snippet: "旧消息",
-            rawText: "旧消息",
-            outcome: .notDeal
-        ))
 
         let gapBatch = try await WeChatGapResilientSyncService.fetchIncrementalBatch(
             config: config,
@@ -311,6 +319,51 @@ struct DealRadarPhase4BWeChatSyncAndDedupTests {
         )
         #expect(gapBatch.ranGapLookback == true)
         #expect(Set(gapBatch.newMessages.map(\.serverID)) == Set([10002, 10003]))
+        #expect(!gapBatch.newMessages.contains(where: { $0.serverID == 10099 }))
+
+        // Wrong key on already-cached DB MUST fail `testConnection` (cache bound to key hash!).
+        var wrongConfig = config
+        wrongConfig.dbKeyHex = String(repeating: "ee", count: 32)
+        var wrongKeyFailed = false
+        do {
+            _ = try await reader.testConnection(config: wrongConfig)
+        } catch {
+            wrongKeyFailed = true
+        }
+        #expect(wrongKeyFailed == true)
+
+        // Multi-bank roundup article sharing the same `mp.weixin.qq.com` URL MUST NOT merge different banks!
+        let roundupURL = "https://mp.weixin.qq.com/s?__biz=MzA5&mid=5000&idx=1"
+        let nowDate = Date(timeIntervalSince1970: TimeInterval(baseUnix))
+        let expDate = nowDate.addingTimeInterval(15 * 86_400)
+        let cmbDeal = DealItem(
+            offerKind: .reward, issuerName: "招商银行", domain: .bank,
+            title: "招行周三5折券", benefitSummary: "5折美食券", expireTime: expDate,
+            actionEntries: [ActionEntry(kind: .link, label: "链接", value: roundupURL)],
+            sourceKind: .wechat, discoveredAt: nowDate
+        )
+        let ccbDeal = DealItem(
+            offerKind: .reward, issuerName: "中国建设银行", domain: .bank,
+            title: "建行龙卡立减20元", benefitSummary: "满100减20", expireTime: expDate,
+            actionEntries: [ActionEntry(kind: .link, label: "链接", value: roundupURL)],
+            sourceKind: .wechat, discoveredAt: nowDate
+        )
+        if case .unique = DeduplicationService.findDuplicate(for: ccbDeal, in: [cmbDeal], now: nowDate) {
+            // Expected!
+        } else {
+            Issue.record("Distinct banks sharing a roundup WeChat article URL must not merge")
+        }
+
+        // Nested escaped `</content>` inside quote `<refermsg>` MUST NOT truncate before outer `</content>`.
+        let nestedQuoteXML = "<msg><appmsg><title>回复</title><refermsg><displayname>Alice</displayname><type>1</type><content>前段 &lt;/content&gt; 后段保留</content></refermsg></appmsg></msg>"
+        let qType = Int64(bitPattern: (UInt64(57) << 32) | UInt64(49))
+        let decodedQuote = WeChatMessageDecoder.decodeRow(
+            talker: "123@chatroom", talkerDisplayName: "群", talkerCategory: .group,
+            sortSeq: 1, serverID: 1, localType: qType, senderFromName2Id: "wxid_a",
+            createTimeUnix: baseUnix, messageContentData: Data(nestedQuoteXML.utf8),
+            compressContentData: nil, wcdbCT: nil, packedInfoData: nil
+        )
+        #expect(decodedQuote.first?.quotedSummary?.contains("后段保留") == true)
 
         // Record those two as processed and advance cursors -> next sync MUST return 0 new messages!
         for msg in gapBatch.newMessages {

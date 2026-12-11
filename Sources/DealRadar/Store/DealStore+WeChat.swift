@@ -35,9 +35,6 @@ extension DealStore {
         weChatAccountCandidates = WeChatDatabaseReader.discoverAccounts(
             customRootPath: weChatConfig.customDataDirectoryPath
         )
-        if weChatConfig.accountID.isEmpty, let first = weChatAccountCandidates.first {
-            weChatConfig.accountID = first.id
-        }
     }
 
     public func saveWeChatConfig(_ updated: WeChatSyncConfig, showSavedToast: Bool = true) {
@@ -147,9 +144,14 @@ extension DealStore {
 
                 if pendingGapLookback || (!currentFingerprint.isEmpty && currentFingerprint != lastFingerprint) {
                     let triggerLookback = pendingGapLookback
-                    pendingGapLookback = false
-                    lastFingerprint = currentFingerprint
-                    await self.pollWeChatIncremental(forceGapLookback: triggerLookback, notifyUser: true)
+                    let result = await self.pollWeChatIncremental(forceGapLookback: triggerLookback, notifyUser: true)
+                    // Only clear lookback flag & advance fingerprint when the poll actually ran cleanly!
+                    if result.succeeded {
+                        pendingGapLookback = false
+                        if !currentFingerprint.isEmpty {
+                            lastFingerprint = currentFingerprint
+                        }
+                    }
                 }
 
                 try? await Task.sleep(for: .seconds(5))
@@ -163,14 +165,15 @@ extension DealStore {
     }
 
     /// Runs a single gap-resilient incremental sync cycle across all monitored WeChat groups and subscriptions.
+    /// Advances per-talker cursors strictly up to contiguous successfully processed messages (never past cancelled or failed items).
     @discardableResult
-    public func pollWeChatIncremental(forceGapLookback: Bool = false, notifyUser: Bool = true) async -> (processed: Int, foundDeals: Int) {
+    public func pollWeChatIncremental(forceGapLookback: Bool = false, notifyUser: Bool = true) async -> (processed: Int, foundDeals: Int, succeeded: Bool) {
         guard !isWeChatPollingNow,
               scanProgress == nil,
               permissionStatus == .authorized,
               weChatConfig.hasValidDBKey,
               !weChatConfig.monitoredTargets.isEmpty else {
-            return (0, 0)
+            return (0, 0, false)
         }
 
         isWeChatPollingNow = true
@@ -187,24 +190,78 @@ extension DealStore {
 
             var foundDeals = 0
             var processedCount = 0
+            var failedTalkers = Set<String>()
+            var safeCursorsByTalker: [String: WeChatSyncCursor] = [:]
+            var wasCancelled = false
 
             for msg in batch.newMessages {
-                if Task.isCancelled { break }
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break
+                }
                 let outcome = await processDecodedWeChatMessage(msg, rescanMode: .unscannedAndFailed, notifyUser: notifyUser)
                 processedCount += 1
-                if case .foundDeal = outcome {
+                switch outcome {
+                case .foundDeal:
                     foundDeals += 1
                     globalErrorBanner = nil
+                case .failed:
+                    failedTalkers.insert(msg.talker)
+                case .skipped, .analyzedNoDeal:
+                    break
+                }
+
+                // Only advance cursor monotonically while this talker has had zero failures in this batch.
+                if !failedTalkers.contains(msg.talker) {
+                    let ts = Int64(msg.createTime.timeIntervalSince1970)
+                    if let existing = safeCursorsByTalker[msg.talker] {
+                        safeCursorsByTalker[msg.talker] = WeChatSyncCursor(
+                            accountID: batch.accountID,
+                            talker: msg.talker,
+                            lastSortSeq: max(existing.lastSortSeq, msg.sortSeq),
+                            lastCreateTime: max(existing.lastCreateTime, ts),
+                            lastServerID: max(existing.lastServerID, msg.serverID),
+                            updatedAt: Date()
+                        )
+                    } else {
+                        safeCursorsByTalker[msg.talker] = WeChatSyncCursor(
+                            accountID: batch.accountID,
+                            talker: msg.talker,
+                            lastSortSeq: msg.sortSeq,
+                            lastCreateTime: ts,
+                            lastServerID: msg.serverID,
+                            updatedAt: Date()
+                        )
+                    }
                 }
             }
 
-            if !batch.cursorsToAdvance.isEmpty {
-                try? await repository.advanceWeChatCursors(batch.cursorsToAdvance)
+            // For talkers with zero new messages (or all processed cleanly without cancellation/failure),
+            // advance their precomputed cursors so `updatedAt` refreshes cleanly.
+            var finalCursorsToAdvance: [WeChatSyncCursor] = []
+            for precomputed in batch.cursorsToAdvance {
+                if failedTalkers.contains(precomputed.talker) {
+                    if let safe = safeCursorsByTalker[precomputed.talker] {
+                        finalCursorsToAdvance.append(safe)
+                    }
+                } else if wasCancelled {
+                    if let safe = safeCursorsByTalker[precomputed.talker] {
+                        finalCursorsToAdvance.append(safe)
+                    }
+                } else {
+                    finalCursorsToAdvance.append(precomputed)
+                }
+            }
+            if !finalCursorsToAdvance.isEmpty {
+                try? await repository.advanceWeChatCursors(finalCursorsToAdvance)
             }
 
             lastWeChatSyncAt = Date()
+            let cleanCompletion = !wasCancelled && failedTalkers.isEmpty
             if !batch.initializedTalkers.isEmpty && processedCount == 0 {
                 lastWeChatSyncSummary = "已初始化 \(batch.initializedTalkers.count) 个会话水位线"
+            } else if !failedTalkers.isEmpty {
+                lastWeChatSyncSummary = "同步 \(processedCount) 条（部分失败，将自动重试）"
             } else if foundDeals > 0 {
                 lastWeChatSyncSummary = "同步 \(processedCount) 条，新增 \(foundDeals) 条优惠"
             } else if processedCount > 0 {
@@ -212,10 +269,10 @@ extension DealStore {
             } else {
                 lastWeChatSyncSummary = batch.ranGapLookback ? "空档回看完成，无遗漏新消息" : "已是最新"
             }
-            return (processedCount, foundDeals)
+            return (processedCount, foundDeals, cleanCompletion)
         } catch {
             lastWeChatSyncSummary = "同步失败：\(error.localizedDescription)"
-            return (0, 0)
+            return (0, 0, false)
         }
     }
 
@@ -399,7 +456,11 @@ extension DealStore {
         var found = 0
         var skipped = 0
         var failed = 0
+        var failedTalkers = Set<String>()
         var maxCursorsByTalker: [String: WeChatSyncCursor] = [:]
+        // Only advance cursors for talkers that ALREADY have an initialized cursor so replaying an older historical
+        // date range never poisons a brand-new talker with a stale past cursor!
+        let existingCursorTalkers = Set(((try? await repository.loadWeChatCursors(accountID: accountID)) ?? [:]).keys)
 
         for (idx, msg) in messages.enumerated() {
             if Task.isCancelled { break }
@@ -418,29 +479,32 @@ extension DealStore {
                 skipped += 1
             case .failed:
                 failed += 1
+                failedTalkers.insert(msg.talker)
             case .analyzedNoDeal:
                 break
             }
 
-            let ts = Int64(msg.createTime.timeIntervalSince1970)
-            if let existing = maxCursorsByTalker[msg.talker] {
-                maxCursorsByTalker[msg.talker] = WeChatSyncCursor(
-                    accountID: accountID,
-                    talker: msg.talker,
-                    lastSortSeq: max(existing.lastSortSeq, msg.sortSeq),
-                    lastCreateTime: max(existing.lastCreateTime, ts),
-                    lastServerID: max(existing.lastServerID, msg.serverID),
-                    updatedAt: Date()
-                )
-            } else {
-                maxCursorsByTalker[msg.talker] = WeChatSyncCursor(
-                    accountID: accountID,
-                    talker: msg.talker,
-                    lastSortSeq: msg.sortSeq,
-                    lastCreateTime: ts,
-                    lastServerID: msg.serverID,
-                    updatedAt: Date()
-                )
+            if existingCursorTalkers.contains(msg.talker) && !failedTalkers.contains(msg.talker) {
+                let ts = Int64(msg.createTime.timeIntervalSince1970)
+                if let existing = maxCursorsByTalker[msg.talker] {
+                    maxCursorsByTalker[msg.talker] = WeChatSyncCursor(
+                        accountID: accountID,
+                        talker: msg.talker,
+                        lastSortSeq: max(existing.lastSortSeq, msg.sortSeq),
+                        lastCreateTime: max(existing.lastCreateTime, ts),
+                        lastServerID: max(existing.lastServerID, msg.serverID),
+                        updatedAt: Date()
+                    )
+                } else {
+                    maxCursorsByTalker[msg.talker] = WeChatSyncCursor(
+                        accountID: accountID,
+                        talker: msg.talker,
+                        lastSortSeq: msg.sortSeq,
+                        lastCreateTime: ts,
+                        lastServerID: msg.serverID,
+                        updatedAt: Date()
+                    )
+                }
             }
 
             scanProgress?.completed = progressBaseCompleted + idx + 1

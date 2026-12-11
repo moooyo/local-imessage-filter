@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import GRDB
 
@@ -136,15 +137,18 @@ public actor WeChatDatabaseReader {
             .appendingPathComponent(accountID, isDirectory: true)
             .appendingPathComponent(relativeCachePath)
         let dbMTimeSidecar = dstURL.appendingPathExtension("mtime")
+        let keyHashSidecar = dstURL.appendingPathExtension("keyhash")
         let walMTimeSidecar = dstURL.appendingPathExtension("wal_mtime")
         let walFailedSidecar = dstURL.appendingPathExtension("wal_failed")
         let saltSidecar = dstURL.appendingPathExtension("salt")
 
         let currentDBMTime = Self.fileMTimeNanos(sourceDBURL) ?? 0
+        let currentKeyHash = SHA256.hash(data: rawKey).map { String(format: "%02x", $0) }.joined()
         let cachedDBMTime = (try? String(contentsOf: dbMTimeSidecar, encoding: .utf8)).flatMap(Int64.init)
+        let cachedKeyHash = try? String(contentsOf: keyHashSidecar, encoding: .utf8)
         var dbSalt: Data?
 
-        if !fm.fileExists(atPath: dstURL.path) || cachedDBMTime != currentDBMTime {
+        if !fm.fileExists(atPath: dstURL.path) || cachedDBMTime != currentDBMTime || cachedKeyHash != currentKeyHash {
             do {
                 let salt = try WeChatSQLCipherDecryptor.decryptDatabaseFile(
                     sourceURL: sourceDBURL,
@@ -158,6 +162,7 @@ public actor WeChatDatabaseReader {
                 try? fm.removeItem(at: saltSidecar)
             }
             try? String(currentDBMTime).write(to: dbMTimeSidecar, atomically: true, encoding: .utf8)
+            try? currentKeyHash.write(to: keyHashSidecar, atomically: true, encoding: .utf8)
             try? fm.removeItem(at: walMTimeSidecar)
             try? fm.removeItem(at: walFailedSidecar)
         } else {
@@ -560,18 +565,20 @@ public actor WeChatDatabaseReader {
         return shards
     }
 
+    /// Propagates decryption/I/O errors cleanly so wrong keys or locked shards never silently
+    /// corrupt baseline cursors to `0` or skip messages in hot shards.
     private func decryptedMessageShards(account: WeChatAccountCandidate, rawKey: Data) throws -> [URL] {
         let shards = discoverMessageShards(dbStorageURL: account.dbStorageURL)
         var urls: [URL] = []
+        urls.reserveCapacity(shards.count)
         for shard in shards {
-            if let decrypted = try? ensureDecryptedDatabase(
+            let decrypted = try ensureDecryptedDatabase(
                 sourceDBURL: shard.sourceURL,
                 accountID: account.id,
                 relativeCachePath: shard.relativePath,
                 rawKey: rawKey
-            ) {
-                urls.append(decrypted)
-            }
+            )
+            urls.append(decrypted)
         }
         return urls
     }
@@ -790,12 +797,17 @@ public actor WeChatDatabaseReader {
                 let talkerAttachDir = account.directoryURL
                     .appendingPathComponent("msg/attach", isDirectory: true)
                     .appendingPathComponent(WeChatImageDecoder.md5Hex(msg.talker), isDirectory: true)
-                let detected = WeChatImageDecoder.detectXorKey(in: talkerAttachDir)
-                cachedXorKeyByAccount[account.id] = detected
-                return detected
+                let accountAttachDir = account.directoryURL.appendingPathComponent("msg/attach", isDirectory: true)
+                if let detected = WeChatImageDecoder.detectXorKey(in: talkerAttachDir)
+                    ?? WeChatImageDecoder.detectXorKey(in: accountAttachDir) {
+                    cachedXorKeyByAccount[account.id] = detected
+                    return detected
+                }
+                // Transient fallback without poisoning `cachedXorKeyByAccount`.
+                return WeChatImageDecoder.defaultXorKey
             }()
 
-            guard let rawDat = try? Data(contentsOf: datURL, options: .mappedIfSafe),
+            guard let rawDat = try? Data(contentsOf: datURL),
                   let decoded = WeChatImageDecoder.decodeDat(rawDat, v2AESKey: v2Key, xorKey: xorKey),
                   decoded.format != .wxgf && decoded.format != .unknown else {
                 return msg

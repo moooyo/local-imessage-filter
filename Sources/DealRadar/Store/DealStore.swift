@@ -512,6 +512,18 @@ public final class DealStore {
         } else {
             messagesReader.stopMonitoring()
         }
+
+        refreshWeChatAccounts()
+        if permissionStatus == .authorized
+            && weChatConfig.monitoringEnabled
+            && weChatConfig.hasValidDBKey
+            && !weChatConfig.monitoredTargets.isEmpty {
+            if weChatWatcherTask == nil {
+                startWeChatMonitoring(initialGapLookback: true)
+            }
+        } else {
+            stopWeChatMonitoring()
+        }
     }
 
     public func setLaunchAtLogin(_ enabled: Bool) {

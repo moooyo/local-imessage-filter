@@ -120,20 +120,21 @@ public enum WeChatImageDecoder {
     }
 
     /// Votes on the trailing 2 JPEG EOI bytes (`FF D9`) across `*_t.dat` thumbnails to detect the account's 1-byte XOR key.
-    public static func detectXorKey(in talkerAttachDirectory: URL) -> UInt8 {
+    /// Returns `nil` when no JPEG thumbnails were available so callers don't cache a fallback default as verified.
+    public static func detectXorKey(in directory: URL) -> UInt8? {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
-            at: talkerAttachDirectory,
+            at: directory,
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return defaultXorKey
+            return nil
         }
         var votes: [UInt8: Int] = [:]
         var inspected = 0
         for case let fileURL as URL in enumerator {
             guard fileURL.lastPathComponent.hasSuffix("_t.dat") else { continue }
-            guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe), data.count >= 16 else { continue }
+            guard let data = try? Data(contentsOf: fileURL), data.count >= 16 else { continue }
             let secondLast = data[data.count - 2]
             let last = data[data.count - 1]
             let candidate = secondLast ^ 0xFF
@@ -143,7 +144,7 @@ public enum WeChatImageDecoder {
             inspected += 1
             if inspected >= 40 { break }
         }
-        return votes.max(by: { $0.value < $1.value })?.key ?? defaultXorKey
+        return votes.max(by: { $0.value < $1.value })?.key
     }
 
     /// Locates the highest-resolution `.dat` file on disk for `(talker, md5)` inside `msg/attach/<md5(talker)>/*/Img/`.

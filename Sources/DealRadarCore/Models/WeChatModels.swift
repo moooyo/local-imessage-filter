@@ -154,6 +154,9 @@ public struct WeChatSyncCursor: Codable, Hashable, Sendable {
     public var lastSortSeq: Int64
     public var lastCreateTime: Int64
     public var lastServerID: Int64
+    /// Floor Unix timestamp established when monitoring was first enabled on this talker,
+    /// preventing 72-hour gap lookbacks from pulling pre-monitoring chat history into AI.
+    public var baselineCreateTime: Int64
     public var updatedAt: Date
 
     public init(
@@ -162,6 +165,7 @@ public struct WeChatSyncCursor: Codable, Hashable, Sendable {
         lastSortSeq: Int64 = 0,
         lastCreateTime: Int64 = 0,
         lastServerID: Int64 = 0,
+        baselineCreateTime: Int64 = 0,
         updatedAt: Date = Date()
     ) {
         self.accountID = accountID
@@ -169,6 +173,7 @@ public struct WeChatSyncCursor: Codable, Hashable, Sendable {
         self.lastSortSeq = lastSortSeq
         self.lastCreateTime = lastCreateTime
         self.lastServerID = lastServerID
+        self.baselineCreateTime = baselineCreateTime
         self.updatedAt = updatedAt
     }
 }

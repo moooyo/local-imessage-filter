@@ -291,6 +291,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         updateStatus(.syncing)
         await enqueueLocalDirtyDeals()
         await enqueueLocalDirtyMileageAccounts()
+        await enqueueLocalDirtyWeChatConfig()
         await enqueuePendingOutboundInboxTasks()
         do {
             try await engine.fetchChanges()
@@ -477,13 +478,15 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                    let serverRecord = failed.error.serverRecord,
                    WeChatConfigRecordCodec.isWeChatConfigRecordID(serverRecord.recordID),
                    let remoteConfig = try? WeChatConfigRecordCodec.decode(record: serverRecord) {
-                    if let (merged, _) = try? await repository.applyRemoteWeChatConfig(
+                    if let (merged, needsPushBack) = try? await repository.applyRemoteWeChatConfig(
                         remoteConfig,
                         systemFields: WeChatConfigRecordCodec.encodeSystemFields(of: serverRecord)
                     ) {
                         onRemoteWeChatConfigApplied?(merged)
+                        if needsPushBack {
+                            retryChanges.append(.saveRecord(serverRecord.recordID))
+                        }
                     }
-                    retryChanges.append(.saveRecord(serverRecord.recordID))
                     continue
                 }
                 if failed.error.code == .serverRecordChanged,

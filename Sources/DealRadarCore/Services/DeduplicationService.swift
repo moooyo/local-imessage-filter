@@ -162,10 +162,14 @@ public enum DeduplicationService {
                 || abs(candidate.discoveredAt.timeIntervalSince(existing.discoveredAt)) <= 14 * 24 * 3600
 
             // Shared canonical link check (including canonicalized WeChat `mp.weixin.qq.com` article URLs!).
+            // Require issuer agreement so multi-bank roundup articles never merge distinct banks' deals.
             let existingLinks = linkTokens(of: existing)
             let sharedLinks = candidateLinks.intersection(existingLinks)
             let sharedWeChatArticle = sharedLinks.contains { $0.hasPrefix("mp.weixin.qq.com/s") }
-            if sharedWeChatArticle && closeExpiry && withinTimeWindow {
+            if sharedWeChatArticle
+                && (sameIssuer || candidateIssuer.isEmpty || existingIssuer.isEmpty)
+                && (titleSimilarity >= 0.25 || candidate.offerKind == existing.offerKind)
+                && closeExpiry && withinTimeWindow {
                 return .similarDeal(existing)
             }
             if !sharedLinks.isEmpty && (sameIssuer || candidateIssuer.isEmpty) && titleSimilarity >= 0.45 && closeExpiry && withinTimeWindow {
