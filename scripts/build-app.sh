@@ -18,6 +18,14 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
+# Copy SwiftPM resource bundles (e.g., DealRadar_DealRadarCore.bundle) into Contents/Resources/,
+# which is Bundle.main.resourceURL checked first by SwiftPM's generated Bundle.module accessor.
+for RESOURCE_BUNDLE in "$ROOT_DIR/.build/$BUILD_CONFIG"/*.bundle; do
+    if [[ -d "$RESOURCE_BUNDLE" ]]; then
+        cp -R "$RESOURCE_BUNDLE" "$APP_BUNDLE/Contents/Resources/"
+    fi
+done
+
 cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

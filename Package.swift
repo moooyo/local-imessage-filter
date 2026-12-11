@@ -24,6 +24,9 @@ let package = Package(
                 .product(name: "GRDB", package: "GRDB.swift")
             ],
             path: "Sources/DealRadarCore",
+            resources: [
+                .copy("Resources/IssuerLogos")
+            ],
             linkerSettings: [
                 .linkedLibrary("sqlite3")
             ]
