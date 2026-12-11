@@ -24,12 +24,17 @@ struct SettingsView: View {
                     Label("关注偏好", systemImage: "slider.horizontal.3")
                 }
 
+            WalletSettingsTab(store: store)
+                .tabItem {
+                    Label("我的卡包", systemImage: "creditcard")
+                }
+
             NotificationsAndDataSettingsTab(store: store)
                 .tabItem {
                     Label("通知与数据", systemImage: "bell.badge")
                 }
         }
-        .frame(width: 620, height: 480)
+        .frame(width: 660, height: 500)
     }
 }
 
@@ -492,5 +497,104 @@ private struct NotificationsAndDataSettingsTab: View {
         } catch {
             store.globalErrorBanner = "导出失败：\(error.localizedDescription)"
         }
+    }
+}
+
+private struct WalletSettingsTab: View {
+    @Bindable var store: DealStore
+
+    @State private var issuerInput: String = ""
+    @State private var last4Input: String = ""
+    @State private var cardKind: CardKind = .credit
+    @State private var networkInput: String = "银联"
+    @State private var productNameInput: String = ""
+
+    private let networkOptions = ["银联", "Visa", "Mastercard", "美国运通", "JCB", "其他"]
+
+    var body: some View {
+        Form {
+            Section("本地卡包（用于动账进度区分多卡与卡组织）") {
+                Text("卡片信息与动账短信仅保存在本机 SQLite 中，永不发送至云端 AI，也永不同步至 iCloud。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if store.userCards.isEmpty {
+                    Text("尚未登记卡片。添加常用卡尾号后，动账短信可精准匹配对应银行与卡组织活动。")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    ForEach(store.userCards) { card in
+                        HStack(spacing: 10) {
+                            Image(systemName: "creditcard.fill")
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(card.issuerName) · *\(card.cardLast4)\(card.productName.isEmpty ? "" : "（\(card.productName)）")")
+                                    .font(.callout.weight(.medium))
+                                Text([card.cardKind.displayName, card.network].compactMap { $0 }.joined(separator: " · "))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                store.deleteUserCard(card.id)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .help("移除此卡片")
+                        }
+                    }
+                }
+            }
+
+            Section("添加新卡片") {
+                HStack(spacing: 8) {
+                    TextField("发卡银行（如 招商银行）", text: $issuerInput)
+                    TextField("尾号 4 位", text: $last4Input)
+                        .frame(width: 90)
+                }
+                HStack(spacing: 8) {
+                    Picker("卡种", selection: $cardKind) {
+                        Text("信用卡").tag(CardKind.credit)
+                        Text("借记卡").tag(CardKind.debit)
+                    }
+                    .frame(width: 160)
+
+                    Picker("卡组织", selection: $networkInput) {
+                        ForEach(networkOptions, id: \.self) { net in
+                            Text(net).tag(net)
+                        }
+                    }
+                    .frame(width: 170)
+
+                    TextField("备注（如 经典白）", text: $productNameInput)
+                }
+
+                HStack {
+                    Spacer()
+                    Button("添加卡片") {
+                        let cleanLast4 = last4Input.filter(\.isNumber)
+                        let cleanIssuer = issuerInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !cleanIssuer.isEmpty, cleanLast4.count == 4 else { return }
+                        let card = UserCard(
+                            issuerName: cleanIssuer,
+                            cardLast4: cleanLast4,
+                            cardKind: cardKind,
+                            network: networkInput == "其他" ? nil : networkInput,
+                            productName: productNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        )
+                        store.saveUserCard(card)
+                        issuerInput = ""
+                        last4Input = ""
+                        productNameInput = ""
+                    }
+                    .buttonStyle(.glassProminent)
+                    .disabled(issuerInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || last4Input.filter(\.isNumber).count != 4)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
     }
 }

@@ -172,10 +172,14 @@ public struct TransactionEvent: Identifiable, Codable, Hashable, Sendable {
 
 public struct CampaignAutoMatchRules: Codable, Hashable, Sendable {
     public var enabled: Bool
+    public var autoApply: Bool
+    public var requiresManualConfirm: Bool
     public var allowedCardLast4s: Set<String>
     public var allowedCardKinds: Set<CardKind>
     public var allowedNetworks: Set<String>
     public var allowedChannels: Set<PaymentChannel>
+    /// Gregorian calendar weekdays (`1 = Sun, 2 = Mon, ..., 6 = Fri, 7 = Sat`). Empty means any day.
+    public var allowedWeekdays: Set<Int>
     public var requiredCurrency: String?
     public var minSingleAmount: Double?
     public var maxSingleAmount: Double?
@@ -184,10 +188,13 @@ public struct CampaignAutoMatchRules: Codable, Hashable, Sendable {
 
     public init(
         enabled: Bool = true,
+        autoApply: Bool = false,
+        requiresManualConfirm: Bool = false,
         allowedCardLast4s: Set<String> = [],
         allowedCardKinds: Set<CardKind> = [],
         allowedNetworks: Set<String> = [],
         allowedChannels: Set<PaymentChannel> = [],
+        allowedWeekdays: Set<Int> = [],
         requiredCurrency: String? = nil,
         minSingleAmount: Double? = nil,
         maxSingleAmount: Double? = nil,
@@ -195,10 +202,13 @@ public struct CampaignAutoMatchRules: Codable, Hashable, Sendable {
         maxCountPerDay: Int? = nil
     ) {
         self.enabled = enabled
+        self.autoApply = autoApply
+        self.requiresManualConfirm = requiresManualConfirm
         self.allowedCardLast4s = allowedCardLast4s
         self.allowedCardKinds = allowedCardKinds
         self.allowedNetworks = allowedNetworks
         self.allowedChannels = allowedChannels
+        self.allowedWeekdays = allowedWeekdays
         self.requiredCurrency = requiredCurrency
         self.minSingleAmount = minSingleAmount
         self.maxSingleAmount = maxSingleAmount
@@ -209,15 +219,54 @@ public struct CampaignAutoMatchRules: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        autoApply = try c.decodeIfPresent(Bool.self, forKey: .autoApply) ?? false
+        requiresManualConfirm = try c.decodeIfPresent(Bool.self, forKey: .requiresManualConfirm) ?? false
         allowedCardLast4s = try c.decodeIfPresent(Set<String>.self, forKey: .allowedCardLast4s) ?? []
         allowedCardKinds = try c.decodeIfPresent(Set<CardKind>.self, forKey: .allowedCardKinds) ?? []
         allowedNetworks = try c.decodeIfPresent(Set<String>.self, forKey: .allowedNetworks) ?? []
         allowedChannels = try c.decodeIfPresent(Set<PaymentChannel>.self, forKey: .allowedChannels) ?? []
+        allowedWeekdays = try c.decodeIfPresent(Set<Int>.self, forKey: .allowedWeekdays) ?? []
         requiredCurrency = try c.decodeIfPresent(String.self, forKey: .requiredCurrency)
         minSingleAmount = try c.decodeIfPresent(Double.self, forKey: .minSingleAmount)
         maxSingleAmount = try c.decodeIfPresent(Double.self, forKey: .maxSingleAmount)
         excludedMerchantKeywords = try c.decodeIfPresent([String].self, forKey: .excludedMerchantKeywords) ?? []
         maxCountPerDay = try c.decodeIfPresent(Int.self, forKey: .maxCountPerDay)
+    }
+
+    /// Concise human-readable tags describing the active transaction matching rules for UI badges.
+    public var summaryTags: [String] {
+        guard enabled else { return ["已关闭动账匹配"] }
+        var tags: [String] = []
+        if !allowedCardLast4s.isEmpty {
+            let sorted = allowedCardLast4s.sorted().map { "*\($0)" }.joined(separator: "/")
+            tags.append("卡 \(sorted)")
+        }
+        if !allowedCardKinds.isEmpty {
+            tags.append(allowedCardKinds.map(\.displayName).sorted().joined(separator: "/"))
+        }
+        if !allowedChannels.isEmpty {
+            tags.append(allowedChannels.map(\.displayName).sorted().joined(separator: "/"))
+        }
+        if !allowedWeekdays.isEmpty {
+            let names = [1: "周日", 2: "周一", 3: "周二", 4: "周三", 5: "周四", 6: "周五", 7: "周六"]
+            let label = allowedWeekdays.sorted().compactMap { names[$0] }.joined(separator: "/")
+            if !label.isEmpty { tags.append(label) }
+        }
+        if let min = minSingleAmount, min > 0 {
+            let fmt = min.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f", min) : String(format: "%.2f", min)
+            tags.append("单笔≥\(requiredCurrency == "USD" ? "$" : "¥")\(fmt)")
+        }
+        if let cap = maxCountPerDay, cap > 0 {
+            tags.append("每日限\(cap)笔")
+        }
+        if requiresManualConfirm {
+            tags.append("限指定商户·需确认")
+        } else if autoApply {
+            tags.append("自动入账")
+        } else {
+            tags.append("待确认入账")
+        }
+        return tags
     }
 }
 

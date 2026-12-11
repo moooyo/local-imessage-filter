@@ -665,4 +665,78 @@ struct DealRadarTransactionAutoProgressTests {
         )
         #expect(nextDayProposals.count == 1)
     }
+
+    @Test("Infers default CampaignAutoMatchRules and enforces weekday & restricted-merchant manual-confirm guards")
+    func inferredRulesWeekdayAndManualConfirmGuard() {
+        // 1. Friday + restricted merchant supermarket promo -> allowedWeekdays=[6], minSingleAmount=100, requiresManualConfirm=true.
+        let fridayRules = TransactionCampaignMatcher.inferDefaultRules(
+            from: "【交通银行】最红星期五每周福利！每周五在指定超市加油单笔消费满100元享5%返现，每日限1笔。",
+            progressUnit: .cny
+        )
+        #expect(fridayRules.allowedWeekdays == [6])
+        #expect(fridayRules.minSingleAmount == 100)
+        #expect(fridayRules.maxCountPerDay == 1)
+        #expect(fridayRules.requiresManualConfirm == true)
+        #expect(fridayRules.autoApply == false)
+
+        // 2. WeChat Pay credit card spend-count promo without restricted merchant -> requiresManualConfirm=false.
+        let icbcRules = TransactionCampaignMatcher.inferDefaultRules(
+            from: "【中国工商银行】每月使用工行信用卡微信支付满5笔（单笔满18元），即可领取30元微信立减金。",
+            progressUnit: .count
+        )
+        #expect(icbcRules.allowedChannels == [.wechatPay])
+        #expect(icbcRules.allowedCardKinds == [.credit])
+        #expect(icbcRules.minSingleAmount == 18)
+        #expect(icbcRules.requiresManualConfirm == false)
+
+        // 3. Enforce allowedWeekdays + requiresManualConfirm even under `.autoApply` mode.
+        let fridayDate = makeDate(year: 2026, month: 4, day: 10, hour: 15, minute: 0) // 2026-04-10 is Friday
+        let thursdayDate = makeDate(year: 2026, month: 4, day: 9, hour: 15, minute: 0) // 2026-04-09 is Thursday
+        let periodKey = CampaignRecurrence.weekly.currentPeriodKey(date: fridayDate)
+
+        let fridayDeal = DealItem(
+            offerKind: .campaign,
+            campaign: CampaignDetails(
+                recurrence: .weekly,
+                stage: .inProgress,
+                progressUnit: .cny,
+                currentValue: 0,
+                targetValue: 100,
+                periodKey: periodKey,
+                autoMatchRules: fridayRules
+            ),
+            issuerName: "交通银行",
+            domain: .bank,
+            title: "交行最红星期五",
+            discoveredAt: thursdayDate
+        )
+
+        let thursdayTxn = TransactionExtractorService.extract(
+            sender: "95559",
+            text: "【交通银行】您尾号3344信用卡04月09日15:00在沃尔玛消费120.00元。",
+            receivedAt: thursdayDate,
+            sourceMessageID: "msg:thu-1"
+        )!
+        // Thursday transaction rejected by Friday weekday rule.
+        #expect(TransactionCampaignMatcher.match(
+            transaction: thursdayTxn,
+            against: [fridayDeal],
+            mode: .autoApply
+        ).isEmpty)
+
+        let fridayTxn = TransactionExtractorService.extract(
+            sender: "95559",
+            text: "【交通银行】您尾号3344信用卡04月10日15:00在沃尔玛消费120.00元。",
+            receivedAt: fridayDate,
+            sourceMessageID: "msg:fri-1"
+        )!
+        // Friday transaction matches, but restricted-merchant guard forces `.pendingConfirm` even in `.autoApply` mode!
+        let fridayProposals = TransactionCampaignMatcher.match(
+            transaction: fridayTxn,
+            against: [fridayDeal],
+            mode: .autoApply
+        )
+        #expect(fridayProposals.count == 1)
+        #expect(fridayProposals[0].recommendedStatus == .pendingConfirm)
+    }
 }

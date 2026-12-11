@@ -1508,6 +1508,17 @@ public final class DatabaseService: @unchecked Sendable {
         }
     }
 
+    public func deleteUserCard(id: UUID) throws {
+        try queue.sync {
+            let sql = "DELETE FROM user_cards WHERE id = ?1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: id.uuidString)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
     /// Persists a locally extracted `TransactionEvent` idempotently (ignores duplicate `source_message_id`).
     @discardableResult
     public func insertTransactionEventIfNew(_ event: TransactionEvent) throws -> Bool {

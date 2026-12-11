@@ -44,6 +44,8 @@ extension DealStore {
             var maxRowID = cursor
             for message in newMessages {
                 maxRowID = max(maxRowID, message.rowID)
+                // Strictly local (<1ms) transaction progress check runs non-exclusively alongside offer scanning.
+                _ = ingestTransactionFromMessage(message)
                 let outcome = await processIncomingMessage(message, rescanMode: .unscannedAndFailed, notifyUser: true)
                 if case .foundDeal = outcome {
                     globalErrorBanner = nil

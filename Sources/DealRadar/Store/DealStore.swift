@@ -20,6 +20,9 @@ public final class DealStore {
     public var failedScanLogs: [ScanLogEntry] = []
     public var failedScanLogsCount: Int = 0
     public var settings: AppSettings = AppSettings()
+    public var userCards: [UserCard] = []
+    public var pendingTransactionMatches: [TransactionMatchRecord] = []
+    public var recentTransactionsByID: [UUID: TransactionEvent] = [:]
 
     public var selectedDestination: SidebarDestination = .pendingRewards {
         didSet {
@@ -112,6 +115,7 @@ public final class DealStore {
         settings = database.loadSettings()
         deals = (try? database.loadAllDeals()) ?? []
         reloadScanLogsFromDisk()
+        reloadTransactionState()
         refreshExpiredStatuses()
         refreshSystemStatus()
 

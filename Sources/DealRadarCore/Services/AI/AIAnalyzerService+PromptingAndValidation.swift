@@ -409,6 +409,12 @@ extension AIAnalyzerService {
             let cleanedReward = rewardDescription.trimmingCharacters(in: .whitespacesAndNewlines)
             let initialStage: CampaignStage = (combinedSource.contains("报名") && !effectiveIsCompletionNotice) ? .pendingEnrollment : .inProgress
 
+            let inferredRules = TransactionCampaignMatcher.inferDefaultRules(
+                from: combinedSource,
+                conditions: conditions,
+                progressUnit: resolvedUnit
+            )
+
             campaignDetails = CampaignDetails(
                 recurrence: recurrence,
                 recurrenceNote: recurrence == .oneTime ? "" : recurrenceNote.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -419,7 +425,8 @@ extension AIAnalyzerService {
                 tiers: parsedTiers,
                 rewardDescription: cleanedReward.isEmpty ? benefitSummary.trimmingCharacters(in: .whitespacesAndNewlines) : cleanedReward,
                 payoutTiming: payoutTiming.trimmingCharacters(in: .whitespacesAndNewlines),
-                periodKey: recurrence.currentPeriodKey(date: input.receivedAt)
+                periodKey: recurrence.currentPeriodKey(date: input.receivedAt),
+                autoMatchRules: inferredRules
             )
         } else {
             campaignDetails = nil

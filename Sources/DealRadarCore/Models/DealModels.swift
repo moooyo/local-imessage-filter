@@ -296,6 +296,7 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
     public var progressHistory: [ProgressEntry]
     public var linkedRewardDealIDs: [UUID]
     public var completedCycles: [CampaignCycleRecord]
+    public var autoMatchRules: CampaignAutoMatchRules?
 
     public init(
         recurrence: CampaignRecurrence = .oneTime,
@@ -311,7 +312,8 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
         periodKey: String = "",
         progressHistory: [ProgressEntry] = [],
         linkedRewardDealIDs: [UUID] = [],
-        completedCycles: [CampaignCycleRecord] = []
+        completedCycles: [CampaignCycleRecord] = [],
+        autoMatchRules: CampaignAutoMatchRules? = nil
     ) {
         self.recurrence = recurrence
         self.recurrenceNote = recurrenceNote
@@ -327,6 +329,7 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
         self.progressHistory = progressHistory
         self.linkedRewardDealIDs = linkedRewardDealIDs
         self.completedCycles = completedCycles
+        self.autoMatchRules = autoMatchRules
     }
 
     public init(from decoder: Decoder) throws {
@@ -345,6 +348,7 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
         progressHistory = try c.decode([ProgressEntry].self, forKey: .progressHistory)
         linkedRewardDealIDs = try c.decode([UUID].self, forKey: .linkedRewardDealIDs)
         completedCycles = try c.decodeIfPresent([CampaignCycleRecord].self, forKey: .completedCycles) ?? []
+        autoMatchRules = try c.decodeIfPresent(CampaignAutoMatchRules.self, forKey: .autoMatchRules)
     }
 
     public var totalRecordedEarningsCNY: Double {

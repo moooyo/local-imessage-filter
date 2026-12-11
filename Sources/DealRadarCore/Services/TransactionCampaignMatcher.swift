@@ -55,7 +55,7 @@ public enum TransactionCampaignMatcher {
                 continue
             }
 
-            let rules = rulesByDealID[deal.id] ?? CampaignAutoMatchRules()
+            let rules = rulesByDealID[deal.id] ?? campaign.autoMatchRules ?? CampaignAutoMatchRules()
             guard rules.enabled else { continue }
 
             // Active date & recurrence period window check.
@@ -68,6 +68,14 @@ public enum TransactionCampaignMatcher {
             let eventPeriodKey = campaign.recurrence.currentPeriodKey(date: transaction.transactionTime)
             guard !campaign.periodKey.isEmpty, eventPeriodKey == campaign.periodKey else {
                 continue
+            }
+
+            // Weekday filter (e.g. Friday-only / Wednesday-only recurring campaigns).
+            if !rules.allowedWeekdays.isEmpty {
+                let weekday = calendar.component(.weekday, from: transaction.transactionTime)
+                guard rules.allowedWeekdays.contains(weekday) else {
+                    continue
+                }
             }
 
             // Issuer / payment-channel / card-network alignment (enables multi-campaign fan-out).
@@ -193,9 +201,14 @@ public enum TransactionCampaignMatcher {
 
             let deltaValue = transaction.direction.isNegative ? -magnitude : magnitude
 
-            // Determine recommended status according to AutoProgressMode and confidence / refund safeguards.
+            // Determine recommended status according to AutoProgressMode, per-campaign rules, and safety guards.
             let recommendedStatus: TransactionMatchStatus = {
-                guard mode == .autoApply && transaction.confidence >= 0.90 else {
+                // Restricted-merchant / MCC-gated campaigns ALWAYS require explicit user confirmation.
+                if rules.requiresManualConfirm {
+                    return .pendingConfirm
+                }
+                let allowAutoApply = (mode == .autoApply || rules.autoApply)
+                guard allowAutoApply && transaction.confidence >= 0.90 else {
                     return .pendingConfirm
                 }
                 if transaction.direction.isNegative {
@@ -275,7 +288,8 @@ public enum TransactionCampaignMatcher {
             valueAfter: updatedValue,
             delta: proposal.deltaValue,
             note: noteParts.joined(separator: " · "),
-            sourceLabel: sourceLabel
+            sourceLabel: sourceLabel,
+            transactionEventID: proposal.transaction.id
         )
 
         campaign.progressHistory.insert(entry, at: 0)
@@ -283,6 +297,141 @@ public enum TransactionCampaignMatcher {
         deal.updatedAt = Date()
 
         return entry
+    }
+
+    /// Applies a confirmed `TransactionMatchRecord` (or negative revert delta) to a campaign deal.
+    @discardableResult
+    public static func applyDelta(
+        deltaValue: Double,
+        unit: ProgressUnit,
+        timestamp: Date = Date(),
+        note: String,
+        sourceLabel: String,
+        transactionEventID: UUID?,
+        to deal: inout DealItem
+    ) -> ProgressEntry {
+        var campaign = deal.campaign ?? CampaignDetails(progressUnit: unit)
+        let updatedValue = max(0, campaign.currentValue + deltaValue)
+        campaign.currentValue = updatedValue
+
+        let target = campaign.effectiveTarget
+        if target > 0 {
+            if deltaValue > 0, updatedValue >= target, campaign.stage == .inProgress {
+                campaign.stage = .awaitingPayout
+            } else if deltaValue < 0, updatedValue < target, campaign.stage == .awaitingPayout {
+                campaign.stage = .inProgress
+            }
+        }
+
+        let entry = ProgressEntry(
+            timestamp: timestamp,
+            valueAfter: updatedValue,
+            delta: deltaValue,
+            note: note,
+            sourceLabel: sourceLabel,
+            transactionEventID: transactionEventID
+        )
+        campaign.progressHistory.insert(entry, at: 0)
+        deal.campaign = campaign
+        deal.updatedAt = Date()
+        return entry
+    }
+
+    /// Deterministically pre-populates `CampaignAutoMatchRules` from raw campaign text & extracted conditions
+    /// (weekdays, payment channels, card kind, currency, min single-txn amount, and merchant-restriction guard).
+    public static func inferDefaultRules(
+        from sourceText: String,
+        conditions: [String] = [],
+        progressUnit: ProgressUnit
+    ) -> CampaignAutoMatchRules {
+        let combined = ([sourceText] + conditions).joined(separator: "\n")
+        var rules = CampaignAutoMatchRules(enabled: true, autoApply: false, requiresManualConfirm: false)
+
+        // 1. Weekday constraints (Gregorian: 1=Sun, 2=Mon, ..., 6=Fri, 7=Sat).
+        let weekdayMap: [(cues: [String], day: Int)] = [
+            (["每周日", "周日", "星期日", "星期天"], 1),
+            (["每周一", "周一", "星期一"], 2),
+            (["每周二", "周二", "星期二"], 3),
+            (["每周三", "周三", "星期三"], 4),
+            (["每周四", "周四", "星期四"], 5),
+            (["每周五", "周五", "星期五"], 6),
+            (["每周六", "周六", "星期六"], 7)
+        ]
+        for entry in weekdayMap where entry.cues.contains(where: { combined.contains($0) }) {
+            rules.allowedWeekdays.insert(entry.day)
+        }
+        if combined.contains("周末") {
+            rules.allowedWeekdays.insert(1)
+            rules.allowedWeekdays.insert(7)
+        }
+
+        // 2. Payment channel constraints (only when explicitly required as spend channel).
+        if combined.range(of: #"(微信支付|使用微信|微信快捷|微信消费)"#, options: .regularExpression) != nil {
+            rules.allowedChannels.insert(.wechatPay)
+        }
+        if combined.range(of: #"(支付宝支付|使用支付宝|支付宝快捷|支付宝消费)"#, options: .regularExpression) != nil {
+            rules.allowedChannels.insert(.alipay)
+        }
+        if combined.range(of: #"(云闪付|银联二维码|银联闪付)"#, options: .regularExpression) != nil {
+            rules.allowedChannels.insert(.unionPay)
+        }
+        if combined.range(of: #"(Apple\s*Pay|苹果支付)"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            rules.allowedChannels.insert(.applePay)
+        }
+
+        // 3. Card kind constraints.
+        let mentionsCredit = combined.contains("信用卡") || combined.contains("贷记卡")
+        let mentionsDebit = combined.contains("借记卡") || combined.contains("储蓄卡")
+        if mentionsCredit && !mentionsDebit {
+            rules.allowedCardKinds.insert(.credit)
+        } else if mentionsDebit && !mentionsCredit {
+            rules.allowedCardKinds.insert(.debit)
+        }
+
+        // 4. Currency constraints.
+        if progressUnit == .usd || combined.contains("美元") || combined.contains("USD") || combined.contains("境外") {
+            if progressUnit == .usd {
+                rules.requiredCurrency = "USD"
+            }
+        }
+
+        // 5. Minimum single-transaction amount (e.g., "单笔满18元", "单笔消费满100元").
+        if let regex = try? NSRegularExpression(
+            pattern: #"单笔(?:消费|支付|交易|实付)?(?:满|达|不低于|≥|>=)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:元|美元|USD)?"#,
+            options: [.caseInsensitive]
+        ) {
+            let range = NSRange(combined.startIndex..<combined.endIndex, in: combined)
+            if let match = regex.firstMatch(in: combined, range: range),
+               let numRange = Range(match.range(at: 1), in: combined) {
+                let numStr = String(combined[numRange]).replacingOccurrences(of: ",", with: "")
+                if let val = Double(numStr), val > 0 {
+                    rules.minSingleAmount = val
+                }
+            }
+        }
+
+        // 6. Daily count cap (e.g., "每日限1笔", "每天最多计2笔").
+        if let regex = try? NSRegularExpression(
+            pattern: #"每[日天](?:最多|限|仅限|至多)(?:计|享|参与)?\s*(\d{1,2})\s*[笔次]"#
+        ) {
+            let range = NSRange(combined.startIndex..<combined.endIndex, in: combined)
+            if let match = regex.firstMatch(in: combined, range: range),
+               let numRange = Range(match.range(at: 1), in: combined),
+               let cap = Int(combined[numRange]), cap > 0 {
+                rules.maxCountPerDay = cap
+            }
+        }
+
+        // 7. Restricted merchant / MCC whitelist cue -> force manual confirmation so SMS never over-counts.
+        let hasRestrictedMerchantCue = combined.range(
+            of: #"(指定商户|指定超市|指定加油|指定门店|指定餐饮|指定商圈|指定渠道|指定线上|指定线下|合作商户|活动商户|精选商户|部分商户)"#,
+            options: .regularExpression
+        ) != nil
+        if hasRestrictedMerchantCue {
+            rules.requiresManualConfirm = true
+        }
+
+        return rules
     }
 
     // MARK: - Helpers

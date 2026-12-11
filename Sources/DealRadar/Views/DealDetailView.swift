@@ -10,6 +10,9 @@ struct DealDetailView: View {
     @State private var showOCRText = false
     @State private var showAssociatedSources = false
     @State private var showProgressHistory = false
+    @State private var showAutoMatchRulesEditor = false
+    @State private var ruleCardLast4Text = ""
+    @State private var ruleMinAmountText = ""
     @State private var showCompletedCycles = false
     @State private var showNextPeriodPopover = false
     @State private var cycleEarnedAmountText = ""
@@ -314,6 +317,54 @@ struct DealDetailView: View {
             }
 
             VStack(alignment: .leading, spacing: 12) {
+                let pendingTxns = store.pendingMatches(for: deal.id)
+                if !pendingTxns.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("待确认动账（\(pendingTxns.count)）", systemImage: "creditcard.and.123")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        ForEach(pendingTxns, id: \.match.id) { item in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    let txn = item.transaction
+                                    let deltaText = item.match.deltaValue >= 0
+                                        ? "+\(item.match.unit.format(item.match.deltaValue))"
+                                        : "-\(item.match.unit.format(abs(item.match.deltaValue)))"
+                                    Text("\(deltaText) · \(txn?.issuerName ?? deal.issuerName)\(txn?.cardLast4.map { " *\($0)" } ?? "")")
+                                        .font(.caption.weight(.semibold))
+                                        .monospacedDigit()
+                                    if let txn {
+                                        let detail = [
+                                            txn.channel != .unknown ? txn.channel.displayName : nil,
+                                            txn.merchantName
+                                        ].compactMap { $0 }.joined(separator: " · ")
+                                        if !detail.isEmpty {
+                                            Text(detail)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                                Spacer()
+                                Button("入账") {
+                                    store.confirmTransactionMatch(item.match.id)
+                                }
+                                .buttonStyle(.glassProminent)
+                                .controlSize(.mini)
+                                Button("忽略") {
+                                    store.rejectTransactionMatch(item.match.id)
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+
                 Picker("活动阶段", selection: Binding(
                     get: { campaign.stage },
                     set: { store.updateCampaignStage(deal.id, stage: $0) }
@@ -433,6 +484,88 @@ struct DealDetailView: View {
                     }
 
                     Spacer()
+                }
+
+                if hasNumericProgress {
+                    let rules = campaign.autoMatchRules ?? CampaignAutoMatchRules()
+                    DisclosureGroup(isExpanded: $showAutoMatchRulesEditor) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Toggle("启用本活动动账短信匹配（仅本地解析）", isOn: Binding(
+                                get: { rules.enabled },
+                                set: { newVal in
+                                    var updated = rules
+                                    updated.enabled = newVal
+                                    store.updateCampaignAutoMatchRules(deal.id, rules: updated)
+                                }
+                            ))
+                            .font(.caption)
+
+                            if rules.enabled {
+                                Toggle(
+                                    rules.requiresManualConfirm
+                                        ? "静默自动入账（已锁定：本活动限指定商户，需人工确认）"
+                                        : "静默自动入账（适用于不限商户的普适消费活动）",
+                                    isOn: Binding(
+                                        get: { rules.autoApply && !rules.requiresManualConfirm },
+                                        set: { newVal in
+                                            var updated = rules
+                                            updated.autoApply = newVal
+                                            store.updateCampaignAutoMatchRules(deal.id, rules: updated)
+                                        }
+                                    )
+                                )
+                                .disabled(rules.requiresManualConfirm)
+                                .font(.caption)
+
+                                HStack(spacing: 8) {
+                                    TextField("限定卡尾号（逗号分隔，如 8848）", text: $ruleCardLast4Text)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                    TextField("单笔最低金额", text: $ruleMinAmountText)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                        .frame(width: 110)
+                                    Button("应用") {
+                                        var updated = rules
+                                        let cards = ruleCardLast4Text
+                                            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == " " })
+                                            .map { String($0).filter(\.isNumber) }
+                                            .filter { $0.count == 4 }
+                                        updated.allowedCardLast4s = Set(cards)
+                                        if let minVal = Double(ruleMinAmountText.trimmingCharacters(in: .whitespaces)), minVal > 0 {
+                                            updated.minSingleAmount = minVal
+                                        } else {
+                                            updated.minSingleAmount = nil
+                                        }
+                                        store.updateCampaignAutoMatchRules(deal.id, rules: updated)
+                                    }
+                                    .buttonStyle(.glass)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                        .padding(.top, 6)
+                        .onAppear {
+                            ruleCardLast4Text = rules.allowedCardLast4s.sorted().joined(separator: ",")
+                            ruleMinAmountText = rules.minSingleAmount.map { formatPlainNumber($0) } ?? ""
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "creditcard.viewfinder")
+                                .font(.caption)
+                            Text("动账规则")
+                                .font(.caption.weight(.medium))
+                            ForEach(rules.summaryTags.prefix(4), id: \.self) { tag in
+                                Text(tag)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.secondary.opacity(0.10), in: Capsule())
+                            }
+                        }
+                        .foregroundStyle(.secondary)
+                    }
                 }
 
                 if !campaign.progressHistory.isEmpty {
