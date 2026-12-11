@@ -536,6 +536,9 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
     public var imageFilePaths: [String]
     public var ocrText: String
     public var discoveredAt: Date
+    public var updatedAt: Date
+    public var isDeleted: Bool
+    public var deletedAt: Date?
     public var userEdited: Bool
     public var associatedSources: [AssociatedSource]
     public var parentDealID: UUID?
@@ -566,6 +569,9 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         imageFilePaths: [String] = [],
         ocrText: String = "",
         discoveredAt: Date = Date(),
+        updatedAt: Date? = nil,
+        isDeleted: Bool = false,
+        deletedAt: Date? = nil,
         userEdited: Bool = false,
         associatedSources: [AssociatedSource] = [],
         parentDealID: UUID? = nil
@@ -595,9 +601,47 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         self.imageFilePaths = imageFilePaths
         self.ocrText = ocrText
         self.discoveredAt = discoveredAt
+        self.updatedAt = updatedAt ?? discoveredAt
+        self.isDeleted = isDeleted
+        self.deletedAt = deletedAt
         self.userEdited = userEdited
         self.associatedSources = associatedSources
         self.parentDealID = parentDealID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        offerKind = try c.decode(OfferKind.self, forKey: .offerKind)
+        campaign = try c.decodeIfPresent(CampaignDetails.self, forKey: .campaign)
+        issuerName = try c.decode(String.self, forKey: .issuerName)
+        domain = try c.decode(DealDomain.self, forKey: .domain)
+        title = try c.decode(String.self, forKey: .title)
+        benefitSummary = try c.decode(String.self, forKey: .benefitSummary)
+        conditions = try c.decode([String].self, forKey: .conditions)
+        startTime = try c.decodeIfPresent(Date.self, forKey: .startTime)
+        expireTime = try c.decodeIfPresent(Date.self, forKey: .expireTime)
+        rawTimeText = try c.decode(String.self, forKey: .rawTimeText)
+        actionEntries = try c.decode([ActionEntry].self, forKey: .actionEntries)
+        confidence = try c.decode(Double.self, forKey: .confidence)
+        needsReview = try c.decode(Bool.self, forKey: .needsReview)
+        aiReason = try c.decode(String.self, forKey: .aiReason)
+        status = try c.decode(DealStatus.self, forKey: .status)
+        isRead = try c.decode(Bool.self, forKey: .isRead)
+        sourceKind = try c.decode(SourceKind.self, forKey: .sourceKind)
+        sender = try c.decode(String.self, forKey: .sender)
+        sourceMessageID = try c.decodeIfPresent(String.self, forKey: .sourceMessageID)
+        contentHash = try c.decode(String.self, forKey: .contentHash)
+        rawText = try c.decode(String.self, forKey: .rawText)
+        imageFilePaths = try c.decode([String].self, forKey: .imageFilePaths)
+        ocrText = try c.decode(String.self, forKey: .ocrText)
+        discoveredAt = try c.decode(Date.self, forKey: .discoveredAt)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? discoveredAt
+        isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
+        deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
+        userEdited = try c.decode(Bool.self, forKey: .userEdited)
+        associatedSources = try c.decode([AssociatedSource].self, forKey: .associatedSources)
+        parentDealID = try c.decodeIfPresent(UUID.self, forKey: .parentDealID)
     }
 
     public static let staleUndatedAgeDays: TimeInterval = 30

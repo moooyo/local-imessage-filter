@@ -62,7 +62,7 @@ public final class DatabaseService: @unchecked Sendable {
         try execute("PRAGMA busy_timeout = 3000;")
     }
 
-    private static let currentSchemaVersion = 3
+    private static let currentSchemaVersion = 4
 
     private func migrate() throws {
         try execute("""
@@ -105,6 +105,9 @@ public final class DatabaseService: @unchecked Sendable {
         try ensureColumnExists(table: "deals", column: "campaign_stage", definition: "TEXT")
         try ensureColumnExists(table: "deals", column: "expire_time", definition: "REAL")
         try ensureColumnExists(table: "deals", column: "updated_at", definition: "REAL NOT NULL DEFAULT 0")
+        try ensureColumnExists(table: "deals", column: "is_deleted", definition: "INTEGER NOT NULL DEFAULT 0")
+        try ensureColumnExists(table: "deals", column: "deleted_at", definition: "REAL")
+        try ensureColumnExists(table: "deals", column: "sync_dirty", definition: "INTEGER NOT NULL DEFAULT 1")
         try ensureColumnExists(table: "deals", column: "user_edited", definition: "INTEGER NOT NULL DEFAULT 0")
         try ensureColumnExists(table: "deals", column: "source_kind", definition: "TEXT NOT NULL DEFAULT 'messages'")
 
@@ -168,6 +171,7 @@ public final class DatabaseService: @unchecked Sendable {
         try execute("CREATE INDEX IF NOT EXISTS idx_deals_status_expire ON deals(status, expire_time);")
         try execute("CREATE INDEX IF NOT EXISTS idx_deals_source_msg ON deals(source_message_id);")
         try execute("CREATE INDEX IF NOT EXISTS idx_deals_content_hash ON deals(content_hash);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_deals_sync ON deals(is_deleted, sync_dirty, updated_at DESC);")
         try execute("CREATE INDEX IF NOT EXISTS idx_action_entries_deal ON deal_action_entries(deal_id);")
         try execute("CREATE INDEX IF NOT EXISTS idx_action_entries_value ON deal_action_entries(value);")
         try execute("CREATE INDEX IF NOT EXISTS idx_progress_entries_deal ON deal_progress_entries(deal_id, timestamp DESC);")
@@ -230,8 +234,10 @@ public final class DatabaseService: @unchecked Sendable {
         }
     }
 
-    private func loadAllDealsSync() throws -> [DealItem] {
-        let sql = "SELECT payload FROM deals ORDER BY discovered_at DESC;"
+    private func loadAllDealsSync(includeDeleted: Bool = false) throws -> [DealItem] {
+        let sql = includeDeleted
+            ? "SELECT payload FROM deals ORDER BY discovered_at DESC;"
+            : "SELECT payload FROM deals WHERE is_deleted = 0 ORDER BY discovered_at DESC;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw lastError()
@@ -256,10 +262,11 @@ public final class DatabaseService: @unchecked Sendable {
         domain: DealDomain? = nil,
         issuerName: String? = nil,
         status: DealStatus? = nil,
-        offerKind: OfferKind? = nil
+        offerKind: OfferKind? = nil,
+        includeDeleted: Bool = false
     ) throws -> [DealItem] {
         try queue.sync {
-            var clauses: [String] = []
+            var clauses: [String] = includeDeleted ? [] : ["is_deleted = 0"]
             var bindings: [String] = []
 
             if let domain {
@@ -354,25 +361,30 @@ public final class DatabaseService: @unchecked Sendable {
         }
     }
 
-    public func upsertDeal(_ deal: DealItem) throws {
+    public func upsertDeal(_ deal: DealItem, markSyncDirty: Bool = true) throws {
         try queue.sync {
-            try upsertDealSync(deal, manageTransaction: true)
+            try upsertDealSync(deal, manageTransaction: true, markSyncDirty: markSyncDirty)
         }
     }
 
-    private func upsertDealSync(_ deal: DealItem, manageTransaction: Bool) throws {
+    private func upsertDealSync(_ deal: DealItem, manageTransaction: Bool, markSyncDirty: Bool = true) throws {
         if manageTransaction {
             try execute("BEGIN IMMEDIATE;")
         }
         do {
-            let data = try encoder.encode(deal)
+            var normalized = deal
+            if markSyncDirty {
+                normalized.updatedAt = max(normalized.updatedAt, Date())
+            }
+            let data = try encoder.encode(normalized)
             let sql = """
             INSERT INTO deals (
                 id, offer_kind, domain, issuer_name, title, benefit_summary,
                 status, campaign_stage, expire_time, discovered_at, updated_at,
+                is_deleted, deleted_at, sync_dirty,
                 user_edited, source_kind, source_message_id, content_hash, payload
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             ON CONFLICT(id) DO UPDATE SET
                 offer_kind = excluded.offer_kind,
                 domain = excluded.domain,
@@ -384,6 +396,9 @@ public final class DatabaseService: @unchecked Sendable {
                 expire_time = excluded.expire_time,
                 discovered_at = excluded.discovered_at,
                 updated_at = excluded.updated_at,
+                is_deleted = excluded.is_deleted,
+                deleted_at = excluded.deleted_at,
+                sync_dirty = excluded.sync_dirty,
                 user_edited = excluded.user_edited,
                 source_kind = excluded.source_kind,
                 source_message_id = excluded.source_message_id,
@@ -396,36 +411,47 @@ public final class DatabaseService: @unchecked Sendable {
             }
             defer { sqlite3_finalize(stmt) }
 
-            let dealID = deal.id.uuidString
+            let dealID = normalized.id.uuidString
             bindText(stmt, index: 1, value: dealID)
-            bindText(stmt, index: 2, value: deal.offerKind.rawValue)
-            bindText(stmt, index: 3, value: deal.domain.rawValue)
-            bindText(stmt, index: 4, value: deal.issuerName)
-            bindText(stmt, index: 5, value: deal.title)
-            bindText(stmt, index: 6, value: deal.benefitSummary)
-            bindText(stmt, index: 7, value: deal.status.rawValue)
-            bindOptionalText(stmt, index: 8, value: deal.campaign?.stage.rawValue)
-            if let expireTime = deal.expireTime {
+            bindText(stmt, index: 2, value: normalized.offerKind.rawValue)
+            bindText(stmt, index: 3, value: normalized.domain.rawValue)
+            bindText(stmt, index: 4, value: normalized.issuerName)
+            bindText(stmt, index: 5, value: normalized.title)
+            bindText(stmt, index: 6, value: normalized.benefitSummary)
+            bindText(stmt, index: 7, value: normalized.status.rawValue)
+            bindOptionalText(stmt, index: 8, value: normalized.campaign?.stage.rawValue)
+            if let expireTime = normalized.expireTime {
                 sqlite3_bind_double(stmt, 9, expireTime.timeIntervalSince1970)
             } else {
                 sqlite3_bind_null(stmt, 9)
             }
-            sqlite3_bind_double(stmt, 10, deal.discoveredAt.timeIntervalSince1970)
-            sqlite3_bind_double(stmt, 11, Date().timeIntervalSince1970)
-            sqlite3_bind_int(stmt, 12, deal.userEdited ? 1 : 0)
-            bindText(stmt, index: 13, value: deal.sourceKind.rawValue)
-            bindOptionalText(stmt, index: 14, value: deal.sourceMessageID)
-            bindText(stmt, index: 15, value: deal.contentHash)
-            bindBlob(stmt, index: 16, data: data)
+            sqlite3_bind_double(stmt, 10, normalized.discoveredAt.timeIntervalSince1970)
+            sqlite3_bind_double(stmt, 11, normalized.updatedAt.timeIntervalSince1970)
+            sqlite3_bind_int(stmt, 12, normalized.isDeleted ? 1 : 0)
+            if let deletedAt = normalized.deletedAt {
+                sqlite3_bind_double(stmt, 13, deletedAt.timeIntervalSince1970)
+            } else {
+                sqlite3_bind_null(stmt, 13)
+            }
+            sqlite3_bind_int(stmt, 14, markSyncDirty ? 1 : 0)
+            sqlite3_bind_int(stmt, 15, normalized.userEdited ? 1 : 0)
+            bindText(stmt, index: 16, value: normalized.sourceKind.rawValue)
+            bindOptionalText(stmt, index: 17, value: normalized.sourceMessageID)
+            bindText(stmt, index: 18, value: normalized.contentHash)
+            bindBlob(stmt, index: 19, data: data)
 
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw lastError()
             }
 
-            try syncActionEntriesSync(for: deal)
-            try syncProgressEntriesSync(for: deal)
-            try syncCampaignCyclesSync(for: deal)
-            try syncFTSSync(for: deal)
+            try syncActionEntriesSync(for: normalized)
+            try syncProgressEntriesSync(for: normalized)
+            try syncCampaignCyclesSync(for: normalized)
+            if normalized.isDeleted {
+                try deleteByDealIDSync(table: "deals_fts", dealID: dealID)
+            } else {
+                try syncFTSSync(for: normalized)
+            }
 
             if manageTransaction {
                 try execute("COMMIT;")
@@ -569,21 +595,20 @@ public final class DatabaseService: @unchecked Sendable {
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
     }
 
-    public func deleteDeal(id: UUID) throws {
+    /// Soft-deletes a deal as a sync tombstone so deletions propagate across Mac & iPhone via CloudKit,
+    /// while immediately hiding it from normal queries and FTS5 search.
+    public func deleteDeal(id: UUID, deletedAt: Date = Date()) throws {
         try queue.sync {
             try execute("BEGIN IMMEDIATE;")
             do {
                 let dealID = id.uuidString
-                try deleteByDealIDSync(table: "deals_fts", dealID: dealID)
-                let sql = "DELETE FROM deals WHERE id = ?1;"
-                var stmt: OpaquePointer?
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                    throw lastError()
-                }
-                defer { sqlite3_finalize(stmt) }
-                bindText(stmt, index: 1, value: dealID)
-                guard sqlite3_step(stmt) == SQLITE_DONE else {
-                    throw lastError()
+                if var existing = loadDealByIDSync(dealID) {
+                    existing.isDeleted = true
+                    existing.deletedAt = deletedAt
+                    existing.updatedAt = max(existing.updatedAt, deletedAt)
+                    try upsertDealSync(existing, manageTransaction: false, markSyncDirty: true)
+                } else {
+                    try deleteByDealIDSync(table: "deals_fts", dealID: dealID)
                 }
                 try execute("COMMIT;")
             } catch {
@@ -593,15 +618,135 @@ public final class DatabaseService: @unchecked Sendable {
         }
     }
 
+    /// Returns all deals (including soft-deleted tombstones) pending upload to CloudKit.
+    public func loadDirtyDeals() throws -> [DealItem] {
+        try queue.sync {
+            let sql = "SELECT payload FROM deals WHERE sync_dirty = 1 ORDER BY updated_at ASC;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw lastError()
+            }
+            defer { sqlite3_finalize(stmt) }
+            var items: [DealItem] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let bytes = sqlite3_column_blob(stmt, 0) {
+                    let count = Int(sqlite3_column_bytes(stmt, 0))
+                    let data = Data(bytes: bytes, count: count)
+                    if let decoded = try? decoder.decode(DealItem.self, from: data) {
+                        items.append(decoded)
+                    }
+                }
+            }
+            return items
+        }
+    }
+
+    /// Marks deals as synced after CloudKit confirms persistence.
+    public func markDealsSynced(ids: [UUID]) throws {
+        guard !ids.isEmpty else { return }
+        try queue.sync {
+            try execute("BEGIN IMMEDIATE;")
+            do {
+                let sql = "UPDATE deals SET sync_dirty = 0 WHERE id = ?1;"
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+                defer { sqlite3_finalize(stmt) }
+                for id in ids {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    bindText(stmt, index: 1, value: id.uuidString)
+                    guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+                }
+                try execute("COMMIT;")
+            } catch {
+                try? execute("ROLLBACK;")
+                throw error
+            }
+        }
+    }
+
+    /// Merges an incoming remote deal using `SyncMergeService` and persists it without re-marking it dirty
+    /// unless local changes were preserved that the remote side hasn't seen yet.
+    @discardableResult
+    public func applyRemoteDeal(_ remote: DealItem) throws -> DealItem {
+        try queue.sync {
+            let dealID = remote.id.uuidString
+            let resolved: DealItem
+            let needsPushBack: Bool
+            if let local = loadDealByIDSync(dealID) {
+                resolved = SyncMergeService.merge(local: local, remote: remote)
+                needsPushBack = (resolved != remote)
+            } else {
+                resolved = remote
+                needsPushBack = false
+            }
+            try upsertDealSync(resolved, manageTransaction: true, markSyncDirty: needsPushBack)
+            return resolved
+        }
+    }
+
+    /// Physically purges already-synced tombstones older than `cutoff` to keep local SQLite compact.
+    @discardableResult
+    public func purgeSyncedTombstones(olderThan cutoff: Date) throws -> Int {
+        try queue.sync {
+            let sql = "DELETE FROM deals WHERE is_deleted = 1 AND sync_dirty = 0 AND COALESCE(deleted_at, updated_at) < ?1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_double(stmt, 1, cutoff.timeIntervalSince1970)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+            return Int(sqlite3_changes(db))
+        }
+    }
+
+    /// Saves/loads serialized `CKSyncEngine.State` bytes in `kv_store`.
+    public func saveSyncEngineState(_ data: Data) throws {
+        try saveKV(key: "ck_sync_engine_state", value: data)
+    }
+
+    public func loadSyncEngineState() -> Data? {
+        loadKV(key: "ck_sync_engine_state")
+    }
+
+    private func loadDealByIDSync(_ idString: String) -> DealItem? {
+        let sql = "SELECT payload FROM deals WHERE id = ?1 LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: idString)
+        guard sqlite3_step(stmt) == SQLITE_ROW, let bytes = sqlite3_column_blob(stmt, 0) else {
+            return nil
+        }
+        let count = Int(sqlite3_column_bytes(stmt, 0))
+        return try? decoder.decode(DealItem.self, from: Data(bytes: bytes, count: count))
+    }
+
     public func deleteExpiredDeals() throws -> Int {
         try queue.sync {
             try execute("BEGIN IMMEDIATE;")
             do {
-                try execute("DELETE FROM deals_fts WHERE deal_id IN (SELECT id FROM deals WHERE status = 'expired');")
-                try execute("DELETE FROM deals WHERE status = 'expired';")
-                let removed = Int(sqlite3_changes(db))
+                let now = Date()
+                let sql = "SELECT id FROM deals WHERE status = 'expired' AND is_deleted = 0;"
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+                var expiredIDs: [String] = []
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let cStr = sqlite3_column_text(stmt, 0) {
+                        expiredIDs.append(String(cString: cStr))
+                    }
+                }
+                sqlite3_finalize(stmt)
+
+                for dealID in expiredIDs {
+                    if var existing = loadDealByIDSync(dealID) {
+                        existing.isDeleted = true
+                        existing.deletedAt = now
+                        existing.updatedAt = max(existing.updatedAt, now)
+                        try upsertDealSync(existing, manageTransaction: false, markSyncDirty: true)
+                    }
+                }
                 try execute("COMMIT;")
-                return removed
+                return expiredIDs.count
             } catch {
                 try? execute("ROLLBACK;")
                 throw error
