@@ -1421,7 +1421,7 @@ public final class AIAnalyzerService: Sendable {
         var text = """
         你是个人权益与优惠雷达的第一阶段【宽松初筛器】，请基于用户本质价值做第一性原理判断，不要局限于固定词汇表：
         只要短信通知用户【\(enabled)】或其官方合作权益服务商（例如龙腾出行/空港易行等代发的银行贵宾厅或礼遇）提供了一项用户可主动领取、兑换、报名、抽奖、消费达标获取或直接享受的真实福利、礼遇、回馈、省钱机会，或航司里程/银行积分即将到期兑换提醒（无论形式是立减、返现、券码、免息分期/净赚返现分期、多倍积分、里程到期提醒、贵宾厅、体检/洁牙/接送机/观演等高端礼遇、实物/红包兑换，或任何未列举过的新玩法），都必须判定 true。
-        仅明确排除（判定 false）：验证码、登录/动账/转账/余额/还款/约定还款/账单提醒、临时或固定提额通知/邀请、一切办新卡或升级卡推销（哪怕附赠办卡礼）、仅利息/手续费打折（如分期3折/5折、透支转账手续费5折）或借钱/贷款/乐分易/首期免息借贷推销、保险/理财推销、纯“已报名成功”回执、无需任何操作的自动入账通知、无具体银行/航司官方署名的“积分清零/积分到期换商品”钓鱼诈骗短信（如【品兑好货】【用户通知】等陌生短链），以及与上述四类无关的酒店/票务/铁路/商品/快递/打车/政务/运营商广告（如希尔顿、淘票票、12306、中国电信）。
+        仅明确排除（判定 false）：验证码、登录/动账/转账/余额/还款/约定还款/账单提醒、临时或固定提额通知/邀请、一切办新卡或升级卡推销（哪怕附赠办卡礼）、仅利息/手续费打折（如分期3折/5折、透支转账手续费5折）或借钱/贷款/乐分易/首期免息借贷推销、仅消耗用户自有积分的常规积分抵现/积分抵扣/积分当钱花或高积分换普通日用品（如4800积分兑大米/牙膏，无额外立减或返现补贴）、保险/理财推销、纯“已报名成功”回执、无需任何操作的自动入账通知、无具体银行/航司官方署名的“积分清零/积分到期换商品”钓鱼诈骗短信（如【品兑好货】【用户通知】等陌生短链），以及与上述四类无关的酒店/票务/铁路/商品/快递/打车/政务/运营商广告（如希尔顿、淘票票、12306、中国电信）。
         原则：初筛宁宽勿严，拿不准或疑似目标机构相关权益一律判 true 交给下一阶段细审。
         """
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1454,7 +1454,7 @@ public final class AIAnalyzerService: Sendable {
             "你是一个运行在 Mac 上的个人权益与优惠筛选助手。请完整阅读整条消息（及图片），基于第一性原理自主思考判断：这是谁提供的权益、用户能否通过行动获得真实价值、以及它属于活动还是奖励。",
             "基准时间：\(formatter.string(from: anchorDate))。仅当原文明确出现活动截止日期、月份（如“8月查看账单”“12月消费满100”“(12月)”“本月”“月底”均取该月最后一天 23:59）、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对有效期（如“今晚”“明天”“本周末”）时，才换算填写 startTime / expireTime；注意手机顶部状态栏时间（如 20:47）或消息发布时间（如消息详情下方 2026/12/10 20:10）不是活动截止时间，若未写明截止日期则 expireTime 必须返回空字符串，严禁填入基准时间或自行编造月底。",
             "【第一性原理价值判断（勿局限于枚举词表）】关注机构范围：\(enabledLabels)，以及由上述机构出资、经第三方权益服务商代发给持卡人/会员的专属权益（例如龙腾出行代发的银行信用卡机场贵宾厅券码）。只要消息满足两条本质标准：① 属于上述机构或其合作方给予用户的真实好处或防过期权益提醒（含现金/立减/返现/券码/多倍积分/航司里程即将到期兑换提醒/机场贵宾厅/体检洁牙/接送机/观演门票/实物或红包兑换/任何新型礼遇）；② 用户需要主动报名、刷卡达标、点击领取、凭码兑换、预约使用或及时兑换以防过期浪费——一律判定 messageType = actionable_deal 且 isDeal = true。",
-            "【分期、透支与贷款净收益原则】遇到分期、透支转账或贷款类短信时，务必核算用户是否真能白赚/免成本：① 如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“透支转账手续费5折”“分期利息减免券”“查分期资格”“乐分易预授信”等），或者“借钱首期免息”这类诱导借贷广告，一律属于垃圾推销，判 card_or_limit_ad 且 isDeal = false；② 如果是真正商城 0 息免息分期（0息/0手续费），或者免息叠加满减/红包，或者返现/满减净收益明显让用户稳赚的，才判 actionable_deal 且 isDeal = true。",
+            "【净增量价值原则（分期、透支、贷款与积分消费）】判断任何金融/积分活动，核心看用户是否获得额外的净新增收益：① 分期/贷款/透支类：如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“透支转账手续费5折”“查分期资格”“乐分易预授信”）或“借钱首期免息”诱导借贷，用户依然要付息或背债，一律判 card_or_limit_ad 且 isDeal = false；仅真正商城 0 息免息分期或免息叠加满减/净赚返现才判 true。② 积分/里程消费类：银行诱导消耗自有积分按常规比例抵扣消费（如“积分抵现金”“积分抵现/积分抵扣最高10%/20元”“1000积分抵1元”“积分当钱花”）或商城常规高积分换大米/牙膏等日用品，银行未额外补贴、用户无净增量收益，一律判 other_noise 且 isDeal = false；但额外多赚积分（双倍/10倍积分、达标赠里程）、极低象征积分撬动高补贴（如6积分兑乘车券享10笔返现）或明确即将过期清零提醒（里程/积分到期提醒），必须保留判 true。",
             "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款/开通约定还款提醒、临时或固定额度提升通知/邀请、一切推销办新卡或升级白金卡（哪怕附赠“办卡领50元立减金/免年费”也一律排除）、仅利息/手续费打折仍需付费的分期/透支转账/借贷推销、保险推销（如苏惠保/车险）、纯理财/基金广告、纯“已成功报名”回执、已经自动入账且无需用户再领取/兑换/防过期的返现通知、缺少具体银行/航司官方署名的“积分即将清除/积分到期换购商品”钓鱼诈骗短信（如【品兑好货】【用户通知】等诱导点击陌生短链），以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信等，除非由银行/卡组织/支付平台/航司直接发起）。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
             "【区分活动与奖励】判断标准只有一个——领奖/享权益前是否还需要去完成消费或任务：凡是要求“先去累计消费满X元/满X笔/消费达标/指定日消费后返现、加赠积分或抽奖”的一律填 campaign，且 targetValue 填门槛数值（如 20000），满X元单位必须是 cny；凡是“已经达标/已满足活动条件，现在直接点击领券/抢兑/查看权益”（如“您已满足运通超然5万/12万档条件，点击领券”“一拍一Pay已达标点击查看”“农行无限次贵宾厅已达标”“兴业券码”“里程即将到期兑换提醒”）或“直接点击领取/立减/抽奖”无需再去刷卡累计的，一律填 reward。",
             "【活动周期与进度单位】仅当原文明确写明长期多期循环（如“每月”“月月刷”“月月达标”“每周四”“每日”）时才填 monthly/weekly/daily；若原文只针对单个具体月份或当月（如“8月查看账单”“12月消费满100元”“本月已达标次月可抽”），一律填 one_time 并把 expireTime 设为该月月底。若原文未写具体消费金额或笔数门槛，progressUnit 必须填 checklist 且 targetValue 填 0；查看账单/打卡/笔数类目标填 count 或 checklist，严禁把 1 次操作填成 cny。",
@@ -1561,6 +1561,12 @@ public final class AIAnalyzerService: Sendable {
             effectiveReason = "原文为普通零售/商品促销而非支付渠道优惠"
         }
 
+        // Reject routine points-burn promos (e.g. "积分抵现/积分抵扣", "4800积分兑大米") that offer no net incremental subsidy.
+        if effectiveIsDeal && Self.isRoutinePointsBurnPromo(sourceText: combinedSourceForGuard) {
+            effectiveIsDeal = false
+            effectiveReason = "常规消耗自有积分抵现或兑换普通商品，无额外净增量补贴"
+        }
+
         // Enforce domain scope configured by the user.
         if effectiveIsDeal && !settings.enabledDomains.contains(resolvedDomain) {
             effectiveIsDeal = false
@@ -1648,8 +1654,12 @@ public final class AIAnalyzerService: Sendable {
         let sourceHasDeadlineCue = input.imageURLs.isEmpty
             ? sourceHasExplicitTime
             : Self.containsExplicitDeadlineOrMonthCue(in: combinedSource)
-        let parsedStart = sourceHasExplicitTime ? Self.parseDateString(startTimeRaw) : nil
+        var parsedStart = sourceHasExplicitTime ? Self.parseDateString(startTimeRaw) : nil
         let parsedExpire = sourceHasDeadlineCue ? Self.parseDateString(expireTimeRaw) : nil
+        // Never display a start time equal to or after the expiration time (common 3B artifact on "12月31日前").
+        if let start = parsedStart, let expire = parsedExpire, start >= expire {
+            parsedStart = nil
+        }
         let effectiveRawTime = sourceHasDeadlineCue ? rawTimeText.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         let clampedConfidence = min(1.0, max(0.0, confidence))
         let needsReview = effectiveIsDeal && (
@@ -1860,6 +1870,35 @@ public final class AIAnalyzerService: Sendable {
                 ocrText: ocrText
             )
         }
+    }
+
+    /// Rejects routine points-burn marketing (e.g., "积分抵现金/积分抵扣", "4800积分兑大米/牙膏") that asks the user
+    /// to spend their own points without extra bank subsidy, while preserving bonus-point campaigns, expiry alerts,
+    /// symbolic-cost rebates (e.g., "6积分兑乘车券享返现"), and premium travel/health perks.
+    public static func isRoutinePointsBurnPromo(sourceText: String) -> Bool {
+        let hasNetPositiveOrUrgentCue = sourceText.range(
+            of: #"(双倍积分|多倍积分|\d+倍积分|赠\d*里程|送里程|即将到期|到期提醒|零点到期|满\d+元?立减|立减金|刷卡金|返现|免费兑换|贵宾厅|接送机|体检|洁牙|洗牙|机票优惠券)"#,
+            options: .regularExpression
+        ) != nil
+        if hasNetPositiveOrUrgentCue {
+            return false
+        }
+
+        // 1. Standard points-for-cash offset promos ("积分抵现", "积分抵现金", "积分抵扣", "积分当钱花").
+        let isPointsOffset = sourceText.range(
+            of: #"(积分抵现金|积分抵现|积分抵扣|积分当钱花|1000积分抵1元)"#,
+            options: .regularExpression
+        ) != nil
+        if isPointsOffset {
+            return true
+        }
+
+        // 2. High-points mall exchange for everyday groceries/goods (e.g., "4800积分兑大米/牙膏").
+        let isHighPointsGoodsExchange = sourceText.range(
+            of: #"\d{3,}\s*积分\s*(?:可)?兑(?:换)?[^\n]{0,20}(大米|牙膏|纸巾|洗衣液|食用油|粮油|日用)"#,
+            options: .regularExpression
+        ) != nil
+        return isHighPointsGoodsExchange
     }
 
     /// Prevents retail/pharmacy/delivery ads (e.g. 【京东买药】【抖音商城】【美团外卖】) from being misattributed to

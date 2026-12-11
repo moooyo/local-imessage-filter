@@ -536,4 +536,26 @@ struct DealRadarCoreTests {
             sourceText: "【抖音支付】绑卡消费满100元立减10元"
         ) == false)
     }
+
+    @Test("Routine points-burn promos are rejected while bonus points, expiry alerts, and symbolic-cost rebates stay")
+    func routinePointsBurnGuard() {
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【中国农业银行】农行积分抵现金！12月31日前在12306、麦当劳付款，单笔最高抵扣10%，最高抵扣10元"
+        ) == true)
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【中国农业银行】观影优惠来袭！12月31日前用农行信用卡在掌银猫眼购票可享积分抵扣，最高可抵100元"
+        ) == true)
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【东方航空】尊敬的会员，您可用4800积分兑金龙鱼御品生态东北大米10斤"
+        ) == true)
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【中国农业银行】6积分兑换乘车券，乘车满1元享0.5-1元刷卡金返现，每人最多10笔"
+        ) == false)
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【中国农业银行】美团农行日，每周四通过美团支付-农行信用卡付款享2倍积分"
+        ) == false)
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【南航】您尾号7382的会员卡有500里程将在2027-02-01零点到期"
+        ) == false)
+    }
 }
