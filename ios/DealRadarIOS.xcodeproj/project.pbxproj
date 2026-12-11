@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		000902ADFB132486FE83CABA /* DealRadarCore in Frameworks */ = {isa = PBXBuildFile; productRef = 84D6B39265F145B53FADAFF1 /* DealRadarCore */; };
 		03ABCA2B7FF24ABEB780D866 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF1CE4ABF06E185D3B5297A2 /* ContentView.swift */; };
 		073A58F04FFDB8F69F6765EF /* DealRadarCore in Frameworks */ = {isa = PBXBuildFile; productRef = 35707036BB5AD9E356DE89E9 /* DealRadarCore */; };
 		1578122782A58C63E2FA7F02 /* DealRadarSync in Frameworks */ = {isa = PBXBuildFile; productRef = A57C117F2988E62D04203C15 /* DealRadarSync */; };
@@ -15,6 +16,8 @@
 		434E67D5B84D1FA9B9949624 /* DealRadarSync in Frameworks */ = {isa = PBXBuildFile; productRef = 7A77AA7E828678787E3F419A /* DealRadarSync */; };
 		719DCD4684D8CE1019E536A2 /* IOSDealStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 141C2310C2FD8CFF2CF0FD25 /* IOSDealStore.swift */; };
 		762974D4B487A6C199FA6907 /* DealRadarCore in Frameworks */ = {isa = PBXBuildFile; productRef = 5F331CE1FC1E346DDA7C6946 /* DealRadarCore */; };
+		C50E73A83C56F88FC7E8B667 /* DealRadarWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2DFFB2A4CDF1E4D0C325A52 /* DealRadarWidgets.swift */; };
+		D173FA06AEA994E3A33E34FA /* DealRadarWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = FD2C4C01D13D842DA59FA564 /* DealRadarWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		D4A8846A0EEFE5F39F6ACCE2 /* DealDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C102B4B2352465D8C4E19A03 /* DealDetailSheet.swift */; };
 		FEC4DFC55CCCCB645327D120 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A66556B8DAFF6BBBF79C3394 /* ShareViewController.swift */; };
 /* End PBXBuildFile section */
@@ -27,6 +30,13 @@
 			remoteGlobalIDString = 2A41F39B9CE4D3D5173EE9F8;
 			remoteInfo = DealRadarShareExtension;
 		};
+		1301E1AE457241D708761FF7 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 6A9FF107DB87331B51E6EF8F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A2C77620ADF7F88C423B6E98;
+			remoteInfo = DealRadarWidgets;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -37,6 +47,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				3821FDF53CE4B9A684CDD21E /* DealRadarShareExtension.appex in Embed Foundation Extensions */,
+				D173FA06AEA994E3A33E34FA /* DealRadarWidgets.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -44,21 +55,33 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		020F61022A23A5CA2F871FC8 /* DealRadarWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DealRadarWidgets.entitlements; sourceTree = "<group>"; };
 		0CD5DD2AED58F69A206E5419 /* local-imessage-filter */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "local-imessage-filter"; path = ..; sourceTree = SOURCE_ROOT; };
 		141C2310C2FD8CFF2CF0FD25 /* IOSDealStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSDealStore.swift; sourceTree = "<group>"; };
 		4C14F2B795ECA216DEB34E53 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		5CC3A3744DB2FDD927D105F7 /* DealRadarShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DealRadarShareExtension.entitlements; sourceTree = "<group>"; };
 		61020475A14F554917612007 /* DealRadarIOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = DealRadarIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		8E20E67BEF48153D2635AFB6 /* DealRadarIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DealRadarIOSApp.swift; sourceTree = "<group>"; };
+		A2DFFB2A4CDF1E4D0C325A52 /* DealRadarWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DealRadarWidgets.swift; sourceTree = "<group>"; };
 		A66556B8DAFF6BBBF79C3394 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		C102B4B2352465D8C4E19A03 /* DealDetailSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DealDetailSheet.swift; sourceTree = "<group>"; };
 		CA1FFF365384A2CC4A3F0C72 /* DealRadarIOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DealRadarIOS.entitlements; sourceTree = "<group>"; };
 		DFF91ECE8AFDDBE1F97926CD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		E7E49938FD341E8DA22622F4 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		E91AF0EE6E6B3C8DE96F276B /* DealRadarShareExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = DealRadarShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		EF1CE4ABF06E185D3B5297A2 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		FD2C4C01D13D842DA59FA564 /* DealRadarWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = DealRadarWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		0FA9276A2D0C9A524B62E5F8 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				000902ADFB132486FE83CABA /* DealRadarCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		434B296B460E373AF0A96BF9 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -80,11 +103,22 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		1BAA9826EA49C679B53AF770 /* DealRadarWidgets */ = {
+			isa = PBXGroup;
+			children = (
+				020F61022A23A5CA2F871FC8 /* DealRadarWidgets.entitlements */,
+				A2DFFB2A4CDF1E4D0C325A52 /* DealRadarWidgets.swift */,
+				E7E49938FD341E8DA22622F4 /* Info.plist */,
+			);
+			path = DealRadarWidgets;
+			sourceTree = "<group>";
+		};
 		5FC1A62875AC9CFEBF1493D2 = {
 			isa = PBXGroup;
 			children = (
 				A512F1CDA575448A6EFEEFC3 /* DealRadarIOS */,
 				82981E128E42EE124478762D /* DealRadarShareExtension */,
+				1BAA9826EA49C679B53AF770 /* DealRadarWidgets */,
 				DEA791D86A8731BF3FE306A9 /* Packages */,
 				EB24A7FFFC32051A7716122D /* Products */,
 			);
@@ -126,6 +160,7 @@
 			children = (
 				61020475A14F554917612007 /* DealRadarIOS.app */,
 				E91AF0EE6E6B3C8DE96F276B /* DealRadarShareExtension.appex */,
+				FD2C4C01D13D842DA59FA564 /* DealRadarWidgets.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -153,6 +188,25 @@
 			productReference = E91AF0EE6E6B3C8DE96F276B /* DealRadarShareExtension.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		A2C77620ADF7F88C423B6E98 /* DealRadarWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B1C5DF7B25BDE0CE2482E189 /* Build configuration list for PBXNativeTarget "DealRadarWidgets" */;
+			buildPhases = (
+				0B55FC4A70D710DF7B673467 /* Sources */,
+				0FA9276A2D0C9A524B62E5F8 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DealRadarWidgets;
+			packageProductDependencies = (
+				84D6B39265F145B53FADAFF1 /* DealRadarCore */,
+			);
+			productName = DealRadarWidgets;
+			productReference = FD2C4C01D13D842DA59FA564 /* DealRadarWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		C85864B28722765A2D3C0F97 /* DealRadarIOS */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = D9FE71AEC1C437272F18C214 /* Build configuration list for PBXNativeTarget "DealRadarIOS" */;
@@ -165,6 +219,7 @@
 			);
 			dependencies = (
 				ED5C8B003B2A6CDA0434C460 /* PBXTargetDependency */,
+				1B5AF7FF3AE3EC58AF893238 /* PBXTargetDependency */,
 			);
 			name = DealRadarIOS;
 			packageProductDependencies = (
@@ -185,6 +240,10 @@
 				LastUpgradeCheck = 2720;
 				TargetAttributes = {
 					2A41F39B9CE4D3D5173EE9F8 = {
+						DevelopmentTeam = F7RUXB86VY;
+						ProvisioningStyle = Automatic;
+					};
+					A2C77620ADF7F88C423B6E98 = {
 						DevelopmentTeam = F7RUXB86VY;
 						ProvisioningStyle = Automatic;
 					};
@@ -213,11 +272,20 @@
 			targets = (
 				C85864B28722765A2D3C0F97 /* DealRadarIOS */,
 				2A41F39B9CE4D3D5173EE9F8 /* DealRadarShareExtension */,
+				A2C77620ADF7F88C423B6E98 /* DealRadarWidgets */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXSourcesBuildPhase section */
+		0B55FC4A70D710DF7B673467 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C50E73A83C56F88FC7E8B667 /* DealRadarWidgets.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		6FF1CA545FC49286FFE1FF1B /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -240,6 +308,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		1B5AF7FF3AE3EC58AF893238 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A2C77620ADF7F88C423B6E98 /* DealRadarWidgets */;
+			targetProxy = 1301E1AE457241D708761FF7 /* PBXContainerItemProxy */;
+		};
 		ED5C8B003B2A6CDA0434C460 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 2A41F39B9CE4D3D5173EE9F8 /* DealRadarShareExtension */;
@@ -307,6 +380,23 @@
 				SWIFT_VERSION = 6.0;
 			};
 			name = Release;
+		};
+		5A6E61B7CB90B56E2721EC06 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = DealRadarWidgets/DealRadarWidgets.entitlements;
+				INFOPLIST_FILE = DealRadarWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dealradar.ios.widgets;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
 		};
 		78722307F73A8D6F750A1E31 /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -447,6 +537,23 @@
 			};
 			name = Release;
 		};
+		F81C0A62FD136101630723E7 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = DealRadarWidgets/DealRadarWidgets.entitlements;
+				INFOPLIST_FILE = DealRadarWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dealradar.ios.widgets;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -464,6 +571,15 @@
 			buildConfigurations = (
 				ABF8B7C9D53D0500F43221FC /* Debug */,
 				AC55CC2A1E57A7155D235709 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		B1C5DF7B25BDE0CE2482E189 /* Build configuration list for PBXNativeTarget "DealRadarWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5A6E61B7CB90B56E2721EC06 /* Debug */,
+				F81C0A62FD136101630723E7 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
@@ -498,6 +614,10 @@
 		7A77AA7E828678787E3F419A /* DealRadarSync */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = DealRadarSync;
+		};
+		84D6B39265F145B53FADAFF1 /* DealRadarCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DealRadarCore;
 		};
 		A57C117F2988E62D04203C15 /* DealRadarSync */ = {
 			isa = XCSwiftPackageProductDependency;

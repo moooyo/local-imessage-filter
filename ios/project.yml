@@ -45,6 +45,7 @@ targets:
       - package: DealRadarPackage
         product: DealRadarSync
       - target: DealRadarShareExtension
+      - target: DealRadarWidgets
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.dealradar.ios
@@ -81,4 +82,28 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.dealradar.ios.share
+        APPLICATION_EXTENSION_API_ONLY: YES
+
+  DealRadarWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: DealRadarWidgets
+    entitlements:
+      path: DealRadarWidgets/DealRadarWidgets.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.dealradar.shared
+    info:
+      path: DealRadarWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: "DealRadar 小组件"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    dependencies:
+      - package: DealRadarPackage
+        product: DealRadarCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dealradar.ios.widgets
         APPLICATION_EXTENSION_API_ONLY: YES

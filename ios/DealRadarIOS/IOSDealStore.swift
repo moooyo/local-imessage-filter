@@ -3,6 +3,7 @@ import DealRadarSync
 import Foundation
 import Observation
 import UIKit
+import WidgetKit
 
 @Observable
 @MainActor
@@ -64,6 +65,7 @@ public final class IOSDealStore {
 
     public func reloadDeals() {
         deals = (try? database.loadAllDeals()) ?? []
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     public func onAppActive() async {
