@@ -64,6 +64,7 @@ public final class IOSDealStore {
     private var earningsObservationTask: Task<Void, Never>?
     private var syncHealthObservationTask: Task<Void, Never>?
     private var inspectedDetailTask: Task<Void, Never>?
+    private var startupTask: Task<Void, Never>?
     private var dayChangedObserver: NSObjectProtocol?
 
     public init(repository: DealRepository? = nil) {
@@ -130,7 +131,7 @@ public final class IOSDealStore {
         startPersistentObservations()
         startTimeSensitiveObservations()
 
-        Task { [weak self] in
+        self.startupTask = Task { [weak self] in
             guard let self else { return }
             _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
             try? await self.syncCoordinator.start()
@@ -287,7 +288,7 @@ public final class IOSDealStore {
     public func runAttachmentGarbageCollection() {
         Task { [weak self, repository] in
             do {
-                let report = try await repository.attachments.runGarbageCollection(graceInterval: 0)
+                let report = try await repository.attachments.runGarbageCollection(graceInterval: 60)
                 let cleaned = report.deletedFileCount + report.deletedOrphanFileCount
                 if cleaned > 0 || report.deletedRowCount > 0 {
                     self?.showToast("已清理 \(cleaned) 个孤立附件")
@@ -301,6 +302,7 @@ public final class IOSDealStore {
     }
 
     public func onAppActive() async {
+        await startupTask?.value
         _ = try? await repository.rolloverRecurringCampaignsIfNeeded()
         await processPendingInboxTasks()
         await syncCoordinator.syncNow()
@@ -308,6 +310,7 @@ public final class IOSDealStore {
 
     /// Handles silent CloudKit APNs pushes in the background so redemptions and Mac-offloaded results sync immediately.
     public func handleRemoteNotification() async -> Bool {
+        await startupTask?.value
         let beforeHLC = try? await repository.currentHLC()
         await syncCoordinator.syncNow()
         let afterHLC = try? await repository.currentHLC()
@@ -640,14 +643,26 @@ public final class IOSDealStore {
             }
             var activeDeals = (try? await repository.loadAllDeals()) ?? []
             var insertedCount = 0
-            for res in valid {
+            let persistedPaths = imageURLs.map(\.path)
+            for (idx, res) in valid.enumerated() {
+                var segInput = input
+                if valid.count > 1 && segInput.text.isEmpty {
+                    segInput.text = "\(res.issuerName)：\(res.title)\n\(res.benefitSummary)"
+                }
+                let segmentHash: String? = valid.count > 1
+                    ? DeduplicationService.contentHash(
+                        text: "\(res.issuerName)#\(res.title)#\(idx)",
+                        imagePaths: persistedPaths
+                    )
+                    : nil
                 let outcome = DealIngestionPipeline.ingest(
                     result: res,
-                    input: input,
-                    persistedImagePaths: imageURLs.map(\.path),
+                    input: segInput,
+                    persistedImagePaths: persistedPaths,
                     deals: &activeDeals,
                     duplicateHandling: .autoMerge,
-                    notifyUser: false
+                    notifyUser: false,
+                    contentHashOverride: segmentHash
                 )
                 if let deal = outcome.dealToPersist {
                     _ = try? await repository.upsertLocalDeal(deal, origin: .localIngestion)

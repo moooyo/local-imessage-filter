@@ -64,6 +64,9 @@ public enum AttachmentStoreError: Error, LocalizedError, Equatable {
 public actor AttachmentStore {
     public nonisolated let directoryURL: URL
     private let dbPool: DatabasePool
+    /// Tracks SHA-256 keys currently being written to disk / inserted into `attachments` so
+    /// reentrant `runGarbageCollection(graceInterval: 0)` never unlinks an in-flight file.
+    private var inFlightSHAs: [String: Int] = [:]
 
     public static let maxPixelDimension: Int = 1600
     public static let jpegQuality: CGFloat = 0.78
@@ -149,12 +152,23 @@ public actor AttachmentStore {
         let cutoff = now.addingTimeInterval(-max(0, graceInterval)).timeIntervalSince1970
 
         // Phase 1: Atomically identify and delete unreferenced rows inside a single write transaction.
+        let protectedAtPhase1 = Array(inFlightSHAs.keys)
         let deletedTargets: [(sha256: String, fileExt: String)] = try await dbPool.write { db in
+            let exclusionClause: String
+            var args: [any DatabaseValueConvertible] = [cutoff]
+            if !protectedAtPhase1.isEmpty {
+                let placeholders = protectedAtPhase1.map { _ in "?" }.joined(separator: ", ")
+                exclusionClause = "AND attachments.sha256 NOT IN (\(placeholders))"
+                args.append(contentsOf: protectedAtPhase1)
+            } else {
+                exclusionClause = ""
+            }
             let rows = try Row.fetchAll(
                 db,
                 sql: """
                 DELETE FROM attachments
                 WHERE last_accessed_at < ?
+                  \(exclusionClause)
                   AND NOT EXISTS (
                       SELECT 1 FROM deal_attachments da
                       WHERE da.attachment_sha256 = attachments.sha256 AND da.is_deleted = 0
@@ -173,17 +187,23 @@ public actor AttachmentStore {
                   )
                 RETURNING sha256, file_ext
                 """,
-                arguments: [cutoff]
+                arguments: StatementArguments(args)
             )
             return rows.map { row in
                 (row["sha256"] as String, row["file_ext"] as String)
             }
         }
 
-        // Phase 2: Post-commit disk unlink.
+        // Phase 2: Post-commit disk unlink (skip any key currently in flight or re-inserted since Phase 1).
         let fm = FileManager.default
+        let liveAfterPhase1: Set<String> = try await dbPool.read { db in
+            Set(try String.fetchAll(db, sql: "SELECT sha256 FROM attachments"))
+        }
         var deletedFiles = 0
         for target in deletedTargets {
+            if (inFlightSHAs[target.sha256] ?? 0) > 0 || liveAfterPhase1.contains(target.sha256) {
+                continue
+            }
             let targetURL = fileURL(for: target.sha256, fileExt: target.fileExt)
             if fm.fileExists(atPath: targetURL.path) {
                 try? fm.removeItem(at: targetURL)
@@ -191,7 +211,7 @@ public actor AttachmentStore {
             }
         }
 
-        // Phase 3: Orphan disk file sweep (files not tracked in `attachments` and older than graceInterval).
+        // Phase 3: Orphan disk file sweep (files not tracked in `attachments`, not in-flight, and older than graceInterval).
         let knownKeys: Set<String> = try await dbPool.read { db in
             let shas = try String.fetchAll(db, sql: "SELECT sha256 FROM attachments")
             return Set(shas)
@@ -208,7 +228,7 @@ public actor AttachmentStore {
                 let resourceValues = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
                 guard resourceValues?.isRegularFile == true else { continue }
                 let stem = url.deletingPathExtension().lastPathComponent
-                guard !knownKeys.contains(stem) else { continue }
+                guard !knownKeys.contains(stem), (inFlightSHAs[stem] ?? 0) == 0 else { continue }
                 let mtime = resourceValues?.contentModificationDate ?? .distantPast
                 if mtime < graceCutoffDate {
                     try? fm.removeItem(at: url)
@@ -234,6 +254,15 @@ public actor AttachmentStore {
         now: Date
     ) async throws -> StoredAttachment {
         let sha256 = Self.sha256Hex(of: data)
+        inFlightSHAs[sha256, default: 0] += 1
+        defer {
+            if let remaining = inFlightSHAs[sha256], remaining > 1 {
+                inFlightSHAs[sha256] = remaining - 1
+            } else {
+                inFlightSHAs.removeValue(forKey: sha256)
+            }
+        }
+
         let targetURL = fileURL(for: sha256, fileExt: fileExt)
         if !FileManager.default.fileExists(atPath: targetURL.path) {
             try data.write(to: targetURL, options: .atomic)

@@ -224,6 +224,11 @@ public actor DealRepository {
             if explicitRestore || (wasDone && !lifecycle.isTerminalDone) {
                 deal.restoreEpoch += 1
             }
+            // Derived expiration checks `expire_time < now` for actionable lifecycles; clear a past
+            // `expireTime` on explicit restore (preserving `rawTimeText`) so the deal exits Expired.
+            if explicitRestore && lifecycle.isActionable, let expire = deal.expireTime, expire < now {
+                deal.expireTime = nil
+            }
             deal.isRead = true
             deal.userEdited = true
             deal.updatedAt = now
@@ -414,81 +419,135 @@ public actor DealRepository {
         sourceLabel: String = "",
         changeOrigin: ChangeOrigin = .localUser
     ) async throws -> (DealItem, DerivedCampaignProgress, HybridLogicalClock) {
+        let res = try await appendProgressDeltaReturningEvent(
+            dealID: dealID,
+            signedDelta: signedDelta,
+            effectiveAt: effectiveAt,
+            origin: origin,
+            transactionEventID: transactionEventID,
+            note: note,
+            sourceLabel: sourceLabel,
+            changeOrigin: changeOrigin
+        )
+        return (res.deal, res.derived, res.hlc)
+    }
+
+    /// Appends a signed progress delta and returns the exact newly inserted `CampaignProgressEvent`
+    /// so callers (e.g., transaction match binding) never rely on sorted `progressEvents.first`.
+    @discardableResult
+    public func appendProgressDeltaReturningEvent(
+        dealID: UUID,
+        signedDelta: Double,
+        effectiveAt: Date = Date(),
+        origin: ProgressEventOrigin = .manualDelta,
+        transactionEventID: UUID? = nil,
+        note: String = "",
+        sourceLabel: String = "",
+        changeOrigin: ChangeOrigin = .localUser
+    ) async throws -> (deal: DealItem, derived: DerivedCampaignProgress, event: CampaignProgressEvent, hlc: HybridLogicalClock) {
         let nodeID = self.nodeID
         let attachments = self.attachments
-        let result: (DealItem, DerivedCampaignProgress, HybridLogicalClock) = try await dbPool.write { db in
-            guard var deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) else {
-                throw DealRepositoryError.dealNotFound(dealID)
-            }
-            let now = Date()
-            // Perform inline lazy rollover before appending new delta if recurring period advanced.
-            _ = CampaignProgressLedger.rolloverRecurringCampaignIfNeeded(&deal, now: effectiveAt)
-            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
-
-            var details = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
-            let targetPeriodKey = details.recurrence == .oneTime
-                ? details.periodKey
-                : CampaignCalendar.periodKey(for: details.recurrence, date: effectiveAt, timeZoneID: details.timezoneID)
-
-            let event = CampaignProgressEvent.delta(
+        let result = try await dbPool.write { db in
+            try Self.appendProgressDeltaInTransaction(
+                in: db,
+                nodeID: nodeID,
+                attachments: attachments,
                 dealID: dealID,
-                periodKey: targetPeriodKey,
                 signedDelta: signedDelta,
                 effectiveAt: effectiveAt,
                 origin: origin,
                 transactionEventID: transactionEventID,
                 note: note,
                 sourceLabel: sourceLabel,
-                createdAt: now,
-                hlcTimestamp: hlc.encodedString
+                changeOrigin: changeOrigin
             )
-            let eventRow = CampaignProgressEventRow(
-                id: event.id,
-                dealID: event.dealID,
-                periodKey: event.periodKey,
-                kind: event.kind.rawValue,
-                effectiveAt: event.effectiveAt,
-                asOf: nil,
-                signedDelta: event.signedDelta,
-                authoritativeValue: nil,
-                origin: event.origin.rawValue,
-                transactionEventID: event.transactionEventID,
-                note: event.note,
-                sourceLabel: event.sourceLabel,
-                isExcluded: false,
-                createdAt: event.createdAt,
-                hlcTimestamp: event.hlcTimestamp
-            )
-            try eventRow.insert(db)
-
-            details.progressEvents.insert(event, at: 0)
-            let derived = details.recomputeDerivedProgress()
-            let currentStage = deal.campaignLifecycle ?? .inProgress
-            let nextStage: CampaignLifecycle = {
-                if currentStage == .pendingEnrollment && derived.currentValue > 0 {
-                    return derived.reachedTarget ? .awaitingPayout : .inProgress
-                }
-                return CampaignProgressLedger.reconcileCampaignLifecycle(current: currentStage, derived: derived)
-            }()
-
-            deal.campaign = details
-            deal.lifecycle = .campaign(nextStage)
-            deal.updatedAt = now
-            deal.hlcTimestamp = hlc.encodedString
-            deal.userEdited = deal.userEdited || (changeOrigin == .localUser)
-
-            try DealRelationalMapper.writeDealNormalized(
-                deal,
-                preserveExistingLedger: false,
-                hlc: hlc.encodedString,
-                markSyncDirty: true,
-                in: db
-            )
-            let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
-            return (hydrated, derived, hlc)
         }
-        broadcast(.progressUpdated(dealID: dealID, derived: result.1, origin: changeOrigin))
+        broadcast(.progressUpdated(dealID: dealID, derived: result.derived, origin: changeOrigin))
         return result
+    }
+
+    private static func appendProgressDeltaInTransaction(
+        in db: Database,
+        nodeID: String,
+        attachments: AttachmentStore,
+        dealID: UUID,
+        signedDelta: Double,
+        effectiveAt: Date,
+        origin: ProgressEventOrigin,
+        transactionEventID: UUID?,
+        note: String,
+        sourceLabel: String,
+        changeOrigin: ChangeOrigin
+    ) throws -> (deal: DealItem, derived: DerivedCampaignProgress, event: CampaignProgressEvent, hlc: HybridLogicalClock) {
+        guard var deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) else {
+            throw DealRepositoryError.dealNotFound(dealID)
+        }
+        let now = Date()
+        // Perform inline lazy rollover before appending new delta if recurring period advanced.
+        _ = CampaignProgressLedger.rolloverRecurringCampaignIfNeeded(&deal, now: effectiveAt)
+        let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+
+        var details = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
+        let targetPeriodKey = details.recurrence == .oneTime
+            ? details.periodKey
+            : CampaignCalendar.periodKey(for: details.recurrence, date: effectiveAt, timeZoneID: details.timezoneID)
+
+        let event = CampaignProgressEvent.delta(
+            dealID: dealID,
+            periodKey: targetPeriodKey,
+            signedDelta: signedDelta,
+            effectiveAt: effectiveAt,
+            origin: origin,
+            transactionEventID: transactionEventID,
+            note: note,
+            sourceLabel: sourceLabel,
+            createdAt: now,
+            hlcTimestamp: hlc.encodedString
+        )
+        let eventRow = CampaignProgressEventRow(
+            id: event.id,
+            dealID: event.dealID,
+            periodKey: event.periodKey,
+            kind: event.kind.rawValue,
+            effectiveAt: event.effectiveAt,
+            asOf: nil,
+            signedDelta: event.signedDelta,
+            authoritativeValue: nil,
+            origin: event.origin.rawValue,
+            transactionEventID: event.transactionEventID,
+            note: event.note,
+            sourceLabel: event.sourceLabel,
+            isExcluded: false,
+            createdAt: event.createdAt,
+            hlcTimestamp: event.hlcTimestamp
+        )
+        try eventRow.insert(db)
+
+        details.progressEvents.insert(event, at: 0)
+        let derived = details.recomputeDerivedProgress()
+        let currentStage = deal.campaignLifecycle ?? .inProgress
+        let nextStage: CampaignLifecycle = {
+            if currentStage == .pendingEnrollment && derived.currentValue > 0 {
+                return derived.reachedTarget ? .awaitingPayout : .inProgress
+            }
+            return CampaignProgressLedger.reconcileCampaignLifecycle(current: currentStage, derived: derived)
+        }()
+
+        deal.campaign = details
+        deal.lifecycle = .campaign(nextStage)
+        deal.updatedAt = now
+        deal.hlcTimestamp = hlc.encodedString
+        deal.userEdited = deal.userEdited || (changeOrigin == .localUser)
+
+        try DealRelationalMapper.writeDealNormalized(
+            deal,
+            preserveExistingLedger: false,
+            hlc: hlc.encodedString,
+            markSyncDirty: true,
+            in: db
+        )
+        let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
+        return (hydrated, derived, event, hlc)
     }
 
     @discardableResult
@@ -1010,12 +1069,35 @@ public actor DealRepository {
                     in: db
                 )
                 let loseHLC = directive.loserTombstone.hlcTimestamp ?? winHLC
-                try DealRelationalMapper.writeDealNormalized(
-                    directive.loserTombstone,
-                    preserveExistingLedger: false,
-                    hlc: loseHLC,
-                    markSyncDirty: true,
-                    in: db
+                let loserIDStr = directive.loserTombstone.id.uuidString
+                let deletedAtEpoch = (directive.loserTombstone.deletedAt ?? now).timeIntervalSince1970
+                let updatedAtEpoch = directive.loserTombstone.updatedAt.timeIntervalSince1970
+                // Update ONLY tombstone columns on the loser row and soft-delete its attachment refs,
+                // never touching child tables whose rows were just reparented onto `winner.id`.
+                try db.execute(
+                    sql: """
+                    UPDATE deals
+                    SET is_deleted = 1, deleted_at = ?, merged_into_id = ?, updated_at = ?, hlc_timestamp = ?
+                    WHERE id = ?
+                    """,
+                    arguments: [
+                        deletedAtEpoch,
+                        directive.winner.id.uuidString,
+                        updatedAtEpoch,
+                        loseHLC,
+                        loserIDStr
+                    ]
+                )
+                try db.execute(
+                    sql: "UPDATE deal_attachments SET is_deleted = 1 WHERE deal_id = ?",
+                    arguments: [loserIDStr]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO deal_sync_state (deal_id, sync_dirty) VALUES (?, 1)
+                    ON CONFLICT(deal_id) DO UPDATE SET sync_dirty = 1
+                    """,
+                    arguments: [loserIDStr]
                 )
             }
             return found
@@ -1681,35 +1763,63 @@ public actor DealRepository {
 
     @discardableResult
     public func confirmTransactionMatch(matchID: UUID) async throws -> (DealItem, DerivedCampaignProgress) {
-        let matchRow = try await dbPool.read { db -> TransactionMatchRow? in
-            try TransactionMatchRow.filter(TransactionMatchRow.CodingKeys.id == matchID.uuidString).fetchOne(db)
-        }
-        guard let matchRow else {
-            throw DealRepositoryError.matchNotFound(matchID)
-        }
-        let txnRow = try await dbPool.read { db -> TransactionEventRow? in
-            try TransactionEventRow.filter(TransactionEventRow.CodingKeys.id == matchRow.transactionID.uuidString).fetchOne(db)
-        }
-        let note = txnRow?.sanitizedSnippet ?? matchRow.reason
-        let (deal, derived, _) = try await appendProgressDelta(
-            dealID: matchRow.dealID,
-            signedDelta: matchRow.deltaValue,
-            effectiveAt: txnRow?.transactionTime ?? matchRow.matchedAt,
-            origin: matchRow.deltaValue < 0 ? .transactionReversalDelta : .confirmedTransactionDelta,
-            transactionEventID: matchRow.transactionID,
-            note: note,
-            sourceLabel: "手动确认入账",
-            changeOrigin: .localTransaction
-        )
-        let latestEventID = deal.campaign?.progressEvents.first?.id
-        try await dbPool.write { db in
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let outcome: (deal: DealItem, derived: DerivedCampaignProgress, didApply: Bool) = try await dbPool.write { db in
+            guard let matchRow = try TransactionMatchRow
+                .filter(TransactionMatchRow.CodingKeys.id == matchID.uuidString)
+                .fetchOne(db) else {
+                throw DealRepositoryError.matchNotFound(matchID)
+            }
+            // Idempotency guard: if already applied/rejected/superseded (e.g., double-tap), do not double-count.
+            guard matchRow.status == TransactionMatchStatus.pendingConfirm.rawValue else {
+                guard let existingDeal = try DealRelationalMapper.hydrateDeal(id: matchRow.dealID, in: db, attachments: attachments) else {
+                    throw DealRepositoryError.dealNotFound(matchRow.dealID)
+                }
+                let existingDerived = existingDeal.campaign?.derivedProgress ?? DerivedCampaignProgress(
+                    periodKey: matchRow.periodKey,
+                    verifiedValue: 0,
+                    verifiedAsOf: nil,
+                    estimatedDelta: 0,
+                    currentValue: 0,
+                    activeCheckpointID: nil,
+                    supersededDeltaIDs: [],
+                    postCheckpointDeltaIDs: [],
+                    effectiveTarget: 0,
+                    reachedTarget: false,
+                    reachedTierIDs: []
+                )
+                return (existingDeal, existingDerived, false)
+            }
+
+            let txnRow = try TransactionEventRow
+                .filter(TransactionEventRow.CodingKeys.id == matchRow.transactionID.uuidString)
+                .fetchOne(db)
+            let note = txnRow?.sanitizedSnippet ?? matchRow.reason
+            let appended = try Self.appendProgressDeltaInTransaction(
+                in: db,
+                nodeID: nodeID,
+                attachments: attachments,
+                dealID: matchRow.dealID,
+                signedDelta: matchRow.deltaValue,
+                effectiveAt: txnRow?.transactionTime ?? matchRow.matchedAt,
+                origin: matchRow.deltaValue < 0 ? .transactionReversalDelta : .confirmedTransactionDelta,
+                transactionEventID: matchRow.transactionID,
+                note: note,
+                sourceLabel: "手动确认入账",
+                changeOrigin: .localTransaction
+            )
             try db.execute(
                 sql: "UPDATE transaction_matches SET status = 'applied', progress_event_id = ?, updated_at = ? WHERE id = ?",
-                arguments: [latestEventID?.uuidString, Date().timeIntervalSince1970, matchID.uuidString]
+                arguments: [appended.event.id.uuidString, Date().timeIntervalSince1970, matchID.uuidString]
             )
+            return (appended.deal, appended.derived, true)
         }
-        broadcast(.transactionsChanged)
-        return (deal, derived)
+        if outcome.didApply {
+            broadcast(.progressUpdated(dealID: outcome.deal.id, derived: outcome.derived, origin: .localTransaction))
+            broadcast(.transactionsChanged)
+        }
+        return (outcome.deal, outcome.derived)
     }
 
     public func rejectTransactionMatch(matchID: UUID) async throws {

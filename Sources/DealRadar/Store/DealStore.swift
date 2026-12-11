@@ -330,6 +330,7 @@ public final class DealStore {
         if enabled {
             startCloudKitSyncIfPossible(showErrorToast: true)
         } else {
+            syncCoordinator.stop()
             cloudKitSyncStatus = .idle
             showToast("已关闭 iCloud 私有同步")
         }
@@ -343,7 +344,7 @@ public final class DealStore {
     public func runAttachmentGarbageCollection() {
         Task { [weak self, repository] in
             do {
-                let report = try await repository.attachments.runGarbageCollection(graceInterval: 0)
+                let report = try await repository.attachments.runGarbageCollection(graceInterval: 60)
                 let cleaned = report.deletedFileCount + report.deletedOrphanFileCount
                 if cleaned > 0 || report.deletedRowCount > 0 {
                     self?.showToast("已清理 \(cleaned) 个孤立附件文件（\(report.deletedRowCount) 条索引）")

@@ -100,6 +100,18 @@ public enum CrossDeviceDedupService {
                 loserTomb.mergedIntoID = mergedWinner.id
                 loserTomb.hlcTimestamp = nextHLC.encodedString
                 loserTomb.updatedAt = max(loserBase.updatedAt, now)
+                // Strip child collections from the redirect tombstone so persisting or syncing it
+                // never steals reparented progress events, action entries, or sources back from winner.
+                loserTomb.actionEntries = []
+                loserTomb.associatedSources = []
+                loserTomb.imageFilePaths = []
+                if var tombCampaign = loserTomb.campaign {
+                    tombCampaign.progressEvents = []
+                    tombCampaign.tiers = []
+                    tombCampaign.linkedRewardDealIDs = []
+                    tombCampaign.completedCycles = []
+                    loserTomb.campaign = tombCampaign
+                }
 
                 // Update `active[i]` in place so any 3rd duplicate merges against the accumulated winner!
                 active[i] = mergedWinner

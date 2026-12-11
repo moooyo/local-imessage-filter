@@ -106,6 +106,17 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         await enqueuePendingOutboundInboxTasks()
     }
 
+    /// Detaches the repository change subscriber and tears down the active `CKSyncEngine`
+    /// when the user disables iCloud private sync in Settings.
+    public func stop() {
+        stateLock.withLock {
+            _subscriberTask?.cancel()
+            _subscriberTask = nil
+            _syncEngine = nil
+        }
+        updateStatus(.idle)
+    }
+
     /// Attaches a post-commit subscriber to `repository.changes()` that treats local mutations
     /// as wake-up signals and drains `deal_sync_state WHERE sync_dirty = 1` (preventing missed
     /// dirty records even if the bounded stream buffer coalesces under bulk scans).
@@ -267,6 +278,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
 
         case .fetchedRecordZoneChanges(let fetched):
             var appliedDeals: [DealItem] = []
+            var pushBackDealIDs: [UUID] = []
             var fetchedInboxTasks: [RemoteInboxTask] = []
             for modification in fetched.modifications {
                 let record = modification.record
@@ -276,12 +288,15 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                             record: record,
                             attachmentStore: repository.attachments
                         )
-                        let (merged, _) = try await repository.applyRemoteDeal(
+                        let (merged, needsPushBack) = try await repository.applyRemoteDeal(
                             remoteDeal,
                             systemFields: DealRecordCodec.encodeSystemFields(of: record),
                             syncedManifest: record["imageManifestJSON"] as? Data
                         )
                         appliedDeals.append(merged)
+                        if needsPushBack {
+                            pushBackDealIDs.append(merged.id)
+                        }
                     } catch {
                         continue
                     }
@@ -302,6 +317,12 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                         origin: .remoteSync
                     )
                 }
+            }
+            if !pushBackDealIDs.isEmpty {
+                let changes: [CKSyncEngine.PendingRecordZoneChange] = pushBackDealIDs.map {
+                    .saveRecord(DealRecordCodec.recordID(for: $0))
+                }
+                syncEngine.state.add(pendingRecordZoneChanges: changes)
             }
             if !appliedDeals.isEmpty {
                 if let mergeDirectives = try? await repository.applyCrossDeviceDedup(), !mergeDirectives.isEmpty {
@@ -407,9 +428,21 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                     syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
                     return nil
                 }
-                try? await self.repository.updateOutboxTaskState(id: inboxTaskID, state: .uploading)
                 let task = self.remoteInboxTask(from: record)
-                return try? RemoteInboxCodec.encode(task: task)
+                do {
+                    let ckRecord = try RemoteInboxCodec.encode(task: task)
+                    try? await self.repository.updateOutboxTaskState(id: inboxTaskID, state: .uploading)
+                    return ckRecord
+                } catch {
+                    try? await self.repository.updateOutboxTaskState(
+                        id: inboxTaskID,
+                        state: .failed,
+                        incrementRetry: true,
+                        lastError: error.localizedDescription
+                    )
+                    syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+                    return nil
+                }
             }
             guard let dealID = DealRecordCodec.dealID(from: recordID),
                   let deal = await self.repository.loadDeal(id: dealID) else {

@@ -25,6 +25,14 @@ final class DealRadarIOSAppDelegate: NSObject, UIApplicationDelegate {
             return
         }
         Task { @MainActor in
+            // Resume GRDB DatabasePool while handling a silent CloudKit background push,
+            // then re-suspend if the app remains in `.background` to preserve `0xdead10cc` safety.
+            DatabaseContainer.postResumeNotification()
+            defer {
+                if application.applicationState == .background {
+                    DatabaseContainer.postSuspendNotification()
+                }
+            }
             let changed = await store.handleRemoteNotification()
             completionHandler(changed ? .newData : .noData)
         }

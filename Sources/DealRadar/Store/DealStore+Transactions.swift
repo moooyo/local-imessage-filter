@@ -74,7 +74,7 @@ extension DealStore {
                 if event.channel != .unknown { noteParts.append(event.channel.displayName) }
                 if let merchant = event.merchantName, !merchant.isEmpty { noteParts.append(merchant) }
 
-                if let (persisted, _, _) = try? await repository.appendProgressDelta(
+                if let res = try? await repository.appendProgressDeltaReturningEvent(
                     dealID: proposal.dealID,
                     signedDelta: proposal.deltaValue,
                     effectiveAt: event.transactionTime,
@@ -84,8 +84,7 @@ extension DealStore {
                     sourceLabel: proposal.deltaValue < 0 ? "自动冲正" : "自动入账",
                     changeOrigin: .localTransaction
                 ) {
-                    let eventID = persisted.campaign?.progressEvents.first?.id
-                    try? await repository.upsertTransactionMatch(record, progressEventID: eventID)
+                    try? await repository.upsertTransactionMatch(record, progressEventID: res.event.id)
                     appliedCount += 1
                 }
             } else if proposal.recommendedStatus == .pendingConfirm {
