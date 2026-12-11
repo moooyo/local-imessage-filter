@@ -708,8 +708,13 @@ struct AirlineWebScraperSheet: View {
                     Button("清除本航司 Cookie") {
                         Task {
                             await AirlineWebScraper.clearSession(for: account.issuerName)
+                            AirlineWebScraper.clearLastCapturedURL(for: account.id)
                             try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .unlinked)
-                            webViewHolder.webView?.reload()
+                            if let portal = account.preset?.mileagePageURL ?? account.preset?.portalURL {
+                                webViewHolder.webView?.load(URLRequest(url: portal))
+                            } else {
+                                webViewHolder.webView?.reload()
+                            }
                             statusMessage = "已清除本航司本地会话 Cookie，请重新登录。"
                         }
                     }
@@ -726,7 +731,7 @@ struct AirlineWebScraperSheet: View {
 
             AirlineEmbeddedWebView(
                 issuerName: account.issuerName,
-                initialURL: account.preset?.mileagePageURL ?? account.preset?.portalURL ?? URL(string: "https://www.airchina.com.cn/")!,
+                initialURL: AirlineWebScraper.preferredTargetURL(for: account) ?? URL(string: "https://ffp.airchina.com.cn/")!,
                 holder: webViewHolder,
                 currentURLString: $currentURLString,
                 isLoading: $isLoadingPage
@@ -761,6 +766,7 @@ struct AirlineWebScraperSheet: View {
     private func commitCapturedSnapshot(_ snapshot: ParsedMileageSnapshot) {
         let cleaned = editableBalanceText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
         guard let val = Double(cleaned) else { return }
+        AirlineWebScraper.saveLastCapturedURL(webViewHolder.webView?.url, for: account.id)
         store.recordMileageCheckpoint(
             accountID: account.id,
             balance: max(0, val),
@@ -796,6 +802,7 @@ private struct AirlineEmbeddedWebView: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let config = AirlineWebScraper.makeConfiguration(for: issuerName)
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = AirlineWebScraper.desktopSafariUserAgent
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         holder.webView = webView

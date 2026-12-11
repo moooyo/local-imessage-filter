@@ -21,6 +21,39 @@ public enum AirlineSilentScrapeOutcome: Sendable {
 @MainActor
 public enum AirlineWebScraper {
     private static let storeNamespace = UUID(uuidString: "A1B2C3D4-5E6F-4789-ABCD-0123456789EF")!
+    private static let lastURLDefaultsPrefix = "com.dealradar.mileage.lastCapturedURL."
+
+    /// Standard macOS Safari desktop User-Agent so airline WAFs and SPA portals serve full desktop views.
+    public static let desktopSafariUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
+    public static func lastCapturedURL(for accountID: UUID) -> URL? {
+        guard let raw = UserDefaults.standard.string(forKey: lastURLDefaultsPrefix + accountID.uuidString),
+              let url = URL(string: raw),
+              url.scheme == "https" else {
+            return nil
+        }
+        return url
+    }
+
+    public static func saveLastCapturedURL(_ url: URL?, for accountID: UUID) {
+        let key = lastURLDefaultsPrefix + accountID.uuidString
+        guard let url, url.scheme == "https" else { return }
+        let lowered = url.absoluteString.lowercased()
+        // Never overwrite with a login / 404 redirect URL.
+        if lowered.contains("login") || lowered.contains("signin") || lowered.contains("passport") || lowered.hasSuffix("/404") {
+            return
+        }
+        UserDefaults.standard.set(url.absoluteString, forKey: key)
+    }
+
+    public static func clearLastCapturedURL(for accountID: UUID) {
+        UserDefaults.standard.removeObject(forKey: lastURLDefaultsPrefix + accountID.uuidString)
+    }
+
+    public static func preferredTargetURL(for account: MileageAccount) -> URL? {
+        lastCapturedURL(for: account.id) ?? account.preset?.mileagePageURL ?? account.preset?.portalURL
+    }
 
     /// Returns a persistent, airline-isolated `WKWebsiteDataStore` so login cookies survive app restarts.
     public static func dataStore(for issuerName: String) -> WKWebsiteDataStore {
@@ -123,11 +156,12 @@ public enum AirlineWebScraper {
     /// Attempts a quiet off-screen refresh using persisted local cookies.
     /// If redirected to a login screen or balance cannot be found, returns `.sessionExpired` without retrying.
     public static func silentRefresh(for account: MileageAccount, timeoutSeconds: Double = 18) async -> AirlineSilentScrapeOutcome {
-        guard let targetURL = account.preset?.mileagePageURL ?? account.preset?.portalURL else {
+        guard let targetURL = preferredTargetURL(for: account) else {
             return .failed("该航司尚未配置官网地址，请使用截图或手动校准")
         }
         let config = makeConfiguration(for: account.issuerName)
         let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 900), configuration: config)
+        webView.customUserAgent = desktopSafariUserAgent
         let runner = SilentNavigationRunner()
         webView.navigationDelegate = runner
 

@@ -107,7 +107,7 @@ public enum AirlineMileageCatalog {
             expiryPolicy: .fixedPerBatch,
             expiryMonths: 36,
             portalURLString: "https://ffp.airchina.com.cn/",
-            mileagePageURLString: "https://ffp.airchina.com.cn/app/account/mileage",
+            mileagePageURLString: "https://ffp.airchina.com.cn/app/index/member/",
             keepAliveTip: "自入账当月起满 36 个自然月月底清零；白金卡期间免过期。临期可兑换机票、升舱或知音商城礼品。",
             smsShortcodes: ["95583"],
             apiMatchHints: ["mileage", "phoenix", "ffp", "account", "expire", "point"]
@@ -118,8 +118,8 @@ public enum AirlineMileageCatalog {
             unitLabel: "积分",
             expiryPolicy: .rollingActivity,
             expiryMonths: 36,
-            portalURLString: "https://easternmiles.ceair.com/",
-            mileagePageURLString: "https://easternmiles.ceair.com/mpf/account/point",
+            portalURLString: "https://www.ceair.com/",
+            mileagePageURLString: "https://www.ceair.com/",
             keepAliveTip: "2021年9月后入账积分为 36 个月滚动有效：任意一次乘机、信用卡转分或小额商城兑换即可全额续期 36 个月。",
             smsShortcodes: ["95530"],
             apiMatchHints: ["point", "mile", "member", "easternmiles", "expire", "balance"]
@@ -130,8 +130,8 @@ public enum AirlineMileageCatalog {
             unitLabel: "公里",
             expiryPolicy: .fixedPerBatch,
             expiryMonths: 36,
-            portalURLString: "https://skypearl.csair.com/",
-            mileagePageURLString: "https://skypearl.csair.com/skypearl/cn/myAccount.html",
+            portalURLString: "https://skypearl.csair.com/skypearl/home.html?lang=zh",
+            mileagePageURLString: "https://skypearl.csair.com/skypearl/personal.html?lang=zh",
             keepAliveTip: "自入账当月起满 36 个月月底失效；明珠金/铂金卡期间免过期，普卡/银卡到期前可付费延期或提前兑换。",
             smsShortcodes: ["95539"],
             apiMatchHints: ["skypearl", "mileage", "account", "expire", "balance", "csair"]
@@ -142,8 +142,8 @@ public enum AirlineMileageCatalog {
             unitLabel: "积分",
             expiryPolicy: .fixedPerBatch,
             expiryMonths: 36,
-            portalURLString: "https://www.juneyaoair.com/",
-            mileagePageURLString: "https://www.juneyaoair.com/pages/Member/member_center.aspx",
+            portalURLString: "https://www.juneyaoair.com/home",
+            mileagePageURLString: "https://www.juneyaoair.com/home",
             keepAliveTip: "积分自入账当月起第 36 个自然月月底失效，1 积分可抵 1 元机票款，临期购票时直接抵扣最划算。",
             smsShortcodes: ["95520"],
             apiMatchHints: ["member", "point", "score", "integral", "juneyao", "expire"]
