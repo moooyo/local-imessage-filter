@@ -74,5 +74,17 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
 fi
 
 echo "Signing with identity: $SIGN_IDENTITY"
-codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+ENTITLEMENTS_FILE="$ROOT_DIR/scripts/DealRadar.macOS.entitlements"
+PROFILE_PATH="${PROVISIONING_PROFILE:-$ROOT_DIR/scripts/DealRadar.macOS.provisionprofile}"
+
+if [[ "$SIGN_IDENTITY" != "-" && -f "$PROFILE_PATH" && -f "$ENTITLEMENTS_FILE" ]]; then
+    cp "$PROFILE_PATH" "$APP_BUNDLE/Contents/embedded.provisionprofile"
+    echo "Embedding provisioning profile & CloudKit entitlements: $PROFILE_PATH"
+    codesign --force --deep --entitlements "$ENTITLEMENTS_FILE" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+else
+    if [[ "$SIGN_IDENTITY" != "-" ]]; then
+        echo "Note: Signing without CloudKit entitlements (place a macOS provisioning profile at scripts/DealRadar.macOS.provisionprofile or set PROVISIONING_PROFILE to enable iCloud sync)."
+    fi
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+fi
 echo "Packaged: $APP_BUNDLE"

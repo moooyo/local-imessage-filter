@@ -1,0 +1,84 @@
+name: DealRadarIOS
+options:
+  bundleIdPrefix: com.dealradar
+  deploymentTarget:
+    iOS: "26.0"
+  xcodeVersion: "27.2"
+  developmentLanguage: zh-Hans
+packages:
+  DealRadarPackage:
+    path: ..
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: F7RUXB86VY
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  DealRadarIOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: DealRadarIOS
+    entitlements:
+      path: DealRadarIOS/DealRadarIOS.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.dealradar.shared
+        com.apple.developer.icloud-services:
+          - CloudKit
+        com.apple.developer.icloud-container-identifiers:
+          - iCloud.com.dealradar.sync
+        aps-environment: development
+    info:
+      path: DealRadarIOS/Info.plist
+      properties:
+        CFBundleDisplayName: DealRadar
+        UILaunchScreen: {}
+        UIBackgroundModes:
+          - remote-notification
+        NSPhotoLibraryUsageDescription: "用于选取银行 App 活动进度截图或优惠海报进行识别。"
+    dependencies:
+      - package: DealRadarPackage
+        product: DealRadarCore
+      - package: DealRadarPackage
+        product: DealRadarSync
+      - target: DealRadarShareExtension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dealradar.ios
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+
+  DealRadarShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: DealRadarShareExtension
+    entitlements:
+      path: DealRadarShareExtension/DealRadarShareExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.dealradar.shared
+    info:
+      path: DealRadarShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: "存入 DealRadar"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsImageWithMaxCount: 3
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsText: true
+    dependencies:
+      - package: DealRadarPackage
+        product: DealRadarCore
+      - package: DealRadarPackage
+        product: DealRadarSync
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dealradar.ios.share
+        APPLICATION_EXTENSION_API_ONLY: YES

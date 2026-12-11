@@ -1,0 +1,509 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		03ABCA2B7FF24ABEB780D866 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF1CE4ABF06E185D3B5297A2 /* ContentView.swift */; };
+		073A58F04FFDB8F69F6765EF /* DealRadarCore in Frameworks */ = {isa = PBXBuildFile; productRef = 35707036BB5AD9E356DE89E9 /* DealRadarCore */; };
+		1578122782A58C63E2FA7F02 /* DealRadarSync in Frameworks */ = {isa = PBXBuildFile; productRef = A57C117F2988E62D04203C15 /* DealRadarSync */; };
+		26A62937B9BCE72EC53B7159 /* DealRadarIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E20E67BEF48153D2635AFB6 /* DealRadarIOSApp.swift */; };
+		3821FDF53CE4B9A684CDD21E /* DealRadarShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = E91AF0EE6E6B3C8DE96F276B /* DealRadarShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		434E67D5B84D1FA9B9949624 /* DealRadarSync in Frameworks */ = {isa = PBXBuildFile; productRef = 7A77AA7E828678787E3F419A /* DealRadarSync */; };
+		719DCD4684D8CE1019E536A2 /* IOSDealStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 141C2310C2FD8CFF2CF0FD25 /* IOSDealStore.swift */; };
+		762974D4B487A6C199FA6907 /* DealRadarCore in Frameworks */ = {isa = PBXBuildFile; productRef = 5F331CE1FC1E346DDA7C6946 /* DealRadarCore */; };
+		D4A8846A0EEFE5F39F6ACCE2 /* DealDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C102B4B2352465D8C4E19A03 /* DealDetailSheet.swift */; };
+		FEC4DFC55CCCCB645327D120 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A66556B8DAFF6BBBF79C3394 /* ShareViewController.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		10D6516E7A300F74B8470571 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 6A9FF107DB87331B51E6EF8F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 2A41F39B9CE4D3D5173EE9F8;
+			remoteInfo = DealRadarShareExtension;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		16169789ED0C64E87D3DC581 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				3821FDF53CE4B9A684CDD21E /* DealRadarShareExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		0CD5DD2AED58F69A206E5419 /* local-imessage-filter */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "local-imessage-filter"; path = ..; sourceTree = SOURCE_ROOT; };
+		141C2310C2FD8CFF2CF0FD25 /* IOSDealStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSDealStore.swift; sourceTree = "<group>"; };
+		4C14F2B795ECA216DEB34E53 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		5CC3A3744DB2FDD927D105F7 /* DealRadarShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DealRadarShareExtension.entitlements; sourceTree = "<group>"; };
+		61020475A14F554917612007 /* DealRadarIOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = DealRadarIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		8E20E67BEF48153D2635AFB6 /* DealRadarIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DealRadarIOSApp.swift; sourceTree = "<group>"; };
+		A66556B8DAFF6BBBF79C3394 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
+		C102B4B2352465D8C4E19A03 /* DealDetailSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DealDetailSheet.swift; sourceTree = "<group>"; };
+		CA1FFF365384A2CC4A3F0C72 /* DealRadarIOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DealRadarIOS.entitlements; sourceTree = "<group>"; };
+		DFF91ECE8AFDDBE1F97926CD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		E91AF0EE6E6B3C8DE96F276B /* DealRadarShareExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = DealRadarShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		EF1CE4ABF06E185D3B5297A2 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		434B296B460E373AF0A96BF9 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				762974D4B487A6C199FA6907 /* DealRadarCore in Frameworks */,
+				1578122782A58C63E2FA7F02 /* DealRadarSync in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8573F444A292F68858FFCA02 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				073A58F04FFDB8F69F6765EF /* DealRadarCore in Frameworks */,
+				434E67D5B84D1FA9B9949624 /* DealRadarSync in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		5FC1A62875AC9CFEBF1493D2 = {
+			isa = PBXGroup;
+			children = (
+				A512F1CDA575448A6EFEEFC3 /* DealRadarIOS */,
+				82981E128E42EE124478762D /* DealRadarShareExtension */,
+				DEA791D86A8731BF3FE306A9 /* Packages */,
+				EB24A7FFFC32051A7716122D /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		82981E128E42EE124478762D /* DealRadarShareExtension */ = {
+			isa = PBXGroup;
+			children = (
+				5CC3A3744DB2FDD927D105F7 /* DealRadarShareExtension.entitlements */,
+				4C14F2B795ECA216DEB34E53 /* Info.plist */,
+				A66556B8DAFF6BBBF79C3394 /* ShareViewController.swift */,
+			);
+			path = DealRadarShareExtension;
+			sourceTree = "<group>";
+		};
+		A512F1CDA575448A6EFEEFC3 /* DealRadarIOS */ = {
+			isa = PBXGroup;
+			children = (
+				EF1CE4ABF06E185D3B5297A2 /* ContentView.swift */,
+				C102B4B2352465D8C4E19A03 /* DealDetailSheet.swift */,
+				CA1FFF365384A2CC4A3F0C72 /* DealRadarIOS.entitlements */,
+				8E20E67BEF48153D2635AFB6 /* DealRadarIOSApp.swift */,
+				DFF91ECE8AFDDBE1F97926CD /* Info.plist */,
+				141C2310C2FD8CFF2CF0FD25 /* IOSDealStore.swift */,
+			);
+			path = DealRadarIOS;
+			sourceTree = "<group>";
+		};
+		DEA791D86A8731BF3FE306A9 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				0CD5DD2AED58F69A206E5419 /* local-imessage-filter */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+		EB24A7FFFC32051A7716122D /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				61020475A14F554917612007 /* DealRadarIOS.app */,
+				E91AF0EE6E6B3C8DE96F276B /* DealRadarShareExtension.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		2A41F39B9CE4D3D5173EE9F8 /* DealRadarShareExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A63B75F43A31EAC45D7B6860 /* Build configuration list for PBXNativeTarget "DealRadarShareExtension" */;
+			buildPhases = (
+				A513C75D6D7CA0B6EB0C31AE /* Sources */,
+				8573F444A292F68858FFCA02 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DealRadarShareExtension;
+			packageProductDependencies = (
+				35707036BB5AD9E356DE89E9 /* DealRadarCore */,
+				7A77AA7E828678787E3F419A /* DealRadarSync */,
+			);
+			productName = DealRadarShareExtension;
+			productReference = E91AF0EE6E6B3C8DE96F276B /* DealRadarShareExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		C85864B28722765A2D3C0F97 /* DealRadarIOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D9FE71AEC1C437272F18C214 /* Build configuration list for PBXNativeTarget "DealRadarIOS" */;
+			buildPhases = (
+				6FF1CA545FC49286FFE1FF1B /* Sources */,
+				434B296B460E373AF0A96BF9 /* Frameworks */,
+				16169789ED0C64E87D3DC581 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				ED5C8B003B2A6CDA0434C460 /* PBXTargetDependency */,
+			);
+			name = DealRadarIOS;
+			packageProductDependencies = (
+				5F331CE1FC1E346DDA7C6946 /* DealRadarCore */,
+				A57C117F2988E62D04203C15 /* DealRadarSync */,
+			);
+			productName = DealRadarIOS;
+			productReference = 61020475A14F554917612007 /* DealRadarIOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		6A9FF107DB87331B51E6EF8F /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 2720;
+				TargetAttributes = {
+					2A41F39B9CE4D3D5173EE9F8 = {
+						DevelopmentTeam = F7RUXB86VY;
+						ProvisioningStyle = Automatic;
+					};
+					C85864B28722765A2D3C0F97 = {
+						DevelopmentTeam = F7RUXB86VY;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 452D8C4170AA9354981AE9DF /* Build configuration list for PBXProject "DealRadarIOS" */;
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				"zh-Hans",
+			);
+			mainGroup = 5FC1A62875AC9CFEBF1493D2;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				065DE09BB1D058BF69ED87A0 /* XCLocalSwiftPackageReference ".." */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = EB24A7FFFC32051A7716122D /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				C85864B28722765A2D3C0F97 /* DealRadarIOS */,
+				2A41F39B9CE4D3D5173EE9F8 /* DealRadarShareExtension */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		6FF1CA545FC49286FFE1FF1B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				03ABCA2B7FF24ABEB780D866 /* ContentView.swift in Sources */,
+				D4A8846A0EEFE5F39F6ACCE2 /* DealDetailSheet.swift in Sources */,
+				26A62937B9BCE72EC53B7159 /* DealRadarIOSApp.swift in Sources */,
+				719DCD4684D8CE1019E536A2 /* IOSDealStore.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A513C75D6D7CA0B6EB0C31AE /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FEC4DFC55CCCCB645327D120 /* ShareViewController.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		ED5C8B003B2A6CDA0434C460 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 2A41F39B9CE4D3D5173EE9F8 /* DealRadarShareExtension */;
+			targetProxy = 10D6516E7A300F74B8470571 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		3455DAA470D90E3E2CB234DE /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = F7RUXB86VY;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.2.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		78722307F73A8D6F750A1E31 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = DealRadarIOS/DealRadarIOS.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = DealRadarIOS/Info.plist;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dealradar.ios;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		ABF8B7C9D53D0500F43221FC /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = DealRadarShareExtension/DealRadarShareExtension.entitlements;
+				INFOPLIST_FILE = DealRadarShareExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dealradar.ios.share;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		AC55CC2A1E57A7155D235709 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = DealRadarShareExtension/DealRadarShareExtension.entitlements;
+				INFOPLIST_FILE = DealRadarShareExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dealradar.ios.share;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		DCA196ABB7117F3F5D67F3F2 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = F7RUXB86VY;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.2.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		DD20103DC9524B87887E3616 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = DealRadarIOS/DealRadarIOS.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = DealRadarIOS/Info.plist;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dealradar.ios;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		452D8C4170AA9354981AE9DF /* Build configuration list for PBXProject "DealRadarIOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				DCA196ABB7117F3F5D67F3F2 /* Debug */,
+				3455DAA470D90E3E2CB234DE /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A63B75F43A31EAC45D7B6860 /* Build configuration list for PBXNativeTarget "DealRadarShareExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				ABF8B7C9D53D0500F43221FC /* Debug */,
+				AC55CC2A1E57A7155D235709 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		D9FE71AEC1C437272F18C214 /* Build configuration list for PBXNativeTarget "DealRadarIOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				78722307F73A8D6F750A1E31 /* Debug */,
+				DD20103DC9524B87887E3616 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		065DE09BB1D058BF69ED87A0 /* XCLocalSwiftPackageReference ".." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ..;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		35707036BB5AD9E356DE89E9 /* DealRadarCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DealRadarCore;
+		};
+		5F331CE1FC1E346DDA7C6946 /* DealRadarCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DealRadarCore;
+		};
+		7A77AA7E828678787E3F419A /* DealRadarSync */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DealRadarSync;
+		};
+		A57C117F2988E62D04203C15 /* DealRadarSync */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DealRadarSync;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 6A9FF107DB87331B51E6EF8F /* Project object */;
+}
