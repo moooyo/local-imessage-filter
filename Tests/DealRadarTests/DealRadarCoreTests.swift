@@ -462,4 +462,21 @@ struct DealRadarCoreTests {
         #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("中国农业银行") == false)
         #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("美国运通") == false)
     }
+
+    @Test("Multimodal guardrails filter placeholder links, OCR logo codes, and bare screenshot timestamps")
+    func multimodalGuardrails() {
+        #expect(AIAnalyzerService.isPlaceholderURL("https://www.example.com") == true)
+        #expect(AIAnalyzerService.isPlaceholderURL("https://go.abchina.com/k/Adh") == false)
+
+        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("BAXK OF CHEXA") == true)
+        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("BANK OF CHINA") == true)
+        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("返20元") == true)
+        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("￥4N1+1K6C￥") == false)
+        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("CMB30") == false)
+        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("05B58D6D80003395") == false)
+
+        #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: "消息详情\n消费进阶享多倍福气值\n2026/12/10 20:10\n点击报名") == false)
+        #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: "刷卡达标享好礼-消费5千返20元刷卡金（12月）") == true)
+        #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: "12月31日前有效") == true)
+    }
 }

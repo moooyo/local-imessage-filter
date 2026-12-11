@@ -198,6 +198,57 @@ struct QuickImportSheet: View {
                     .font(.headline)
             }
 
+        case .savedMultiple(let saved, let skippedDuplicates):
+            VStack(alignment: .leading, spacing: 14) {
+                Label(
+                    saved.isEmpty
+                        ? "识别到的 \(skippedDuplicates) 条优惠均已在库中"
+                        : "已拆分并收录 \(saved.count) 条优惠",
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(.headline)
+                .foregroundStyle(saved.isEmpty ? Color.secondary : Color.green)
+
+                if !saved.isEmpty {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(saved) { deal in
+                                HStack {
+                                    Image(systemName: deal.offerKind.symbolName)
+                                        .foregroundStyle(Color.accentColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(deal.issuerName) · \(deal.title)")
+                                            .font(.callout.weight(.semibold))
+                                            .lineLimit(1)
+                                        if !deal.benefitSummary.isEmpty {
+                                            Text(deal.benefitSummary)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text(deal.offerKind.displayName)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(10)
+                                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                            }
+                        }
+                    }
+                }
+
+                Spacer()
+
+                HStack {
+                    Spacer()
+                    Button("完成") { dismiss() }
+                        .buttonStyle(.glassProminent)
+                }
+            }
+            .padding(20)
+
         case .duplicate(let existing, let candidate):
             VStack(alignment: .leading, spacing: 14) {
                 Label("发现相似活动，请选择处理方式", systemImage: "doc.on.doc")

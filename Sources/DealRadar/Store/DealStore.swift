@@ -5,6 +5,7 @@ import ServiceManagement
 
 public enum QuickImportOutcome: Sendable {
     case saved(DealItem)
+    case savedMultiple(saved: [DealItem], skippedDuplicates: Int)
     case duplicate(existing: DealItem, candidate: DealItem)
     case notDeal(reason: String, candidate: DealItem)
     case failed(String)
@@ -1512,27 +1513,92 @@ public final class DealStore {
         )
 
         do {
-            let result = try await aiAnalyzer.analyze(input: input, settings: settings)
-            let candidate = buildDealItem(from: result, input: input, persistedImagePaths: persistedPaths)
+            let results = try await aiAnalyzer.analyzeMultiple(input: input, settings: settings)
+            let validResults = results.filter(\.isDeal)
 
-            if !result.isDeal {
-                recordLog(for: input, persistedPaths: persistedPaths, outcome: .notDeal, reason: result.reason, errorMessage: nil, providerName: result.providerName, linkedDealID: nil)
-                return .notDeal(reason: result.reason.isEmpty ? "不属于当前关注的银行、卡组织、支付平台或航司优惠活动" : result.reason, candidate: candidate)
+            if validResults.isEmpty {
+                let first = results.first
+                let fallbackCandidate = first.map { buildDealItem(from: $0, input: input, persistedImagePaths: persistedPaths) }
+                    ?? DealItem(issuerName: "未注明机构", title: String(text.prefix(32)), rawText: text, imageFilePaths: persistedPaths)
+                let reason = first?.reason ?? ""
+                recordLog(
+                    for: input,
+                    persistedPaths: persistedPaths,
+                    outcome: .notDeal,
+                    reason: reason,
+                    errorMessage: nil,
+                    providerName: first?.providerName ?? activeEngineLabel,
+                    linkedDealID: nil
+                )
+                return .notDeal(reason: reason.isEmpty ? "不属于当前关注的银行、卡组织、支付平台或航司优惠活动" : reason, candidate: fallbackCandidate)
             }
 
-            switch DeduplicationService.findDuplicate(for: candidate, in: deals) {
-            case .unique:
-                saveNewDealAndSelect(
-                    candidate,
-                    input: input,
-                    persistedPaths: persistedPaths,
-                    providerName: result.providerName,
-                    completionHint: result.completedCampaignHint,
-                    isCompletionNotice: result.isCompletionNotice
+            if validResults.count == 1, let result = validResults.first {
+                let candidate = buildDealItem(from: result, input: input, persistedImagePaths: persistedPaths)
+                switch DeduplicationService.findDuplicate(for: candidate, in: deals) {
+                case .unique:
+                    saveNewDealAndSelect(
+                        candidate,
+                        input: input,
+                        persistedPaths: persistedPaths,
+                        providerName: result.providerName,
+                        completionHint: result.completedCampaignHint,
+                        isCompletionNotice: result.isCompletionNotice
+                    )
+                    return .saved(candidate)
+                case .exactMessage(let existing), .similarDeal(let existing):
+                    return .duplicate(existing: existing, candidate: candidate)
+                }
+            }
+
+            // Multiple distinct offers split from one screenshot or pasted list: save each unique deal independently.
+            var savedDeals: [DealItem] = []
+            var duplicateCount = 0
+            for (idx, result) in validResults.enumerated() {
+                var segInput = input
+                if segInput.text.isEmpty {
+                    segInput.text = "\(result.issuerName)：\(result.title)\n\(result.benefitSummary)"
+                }
+                var candidate = buildDealItem(from: result, input: segInput, persistedImagePaths: persistedPaths)
+                // Give each split card a distinct contentHash so two cards from the same image never collide on Level-1 hash.
+                candidate.contentHash = DeduplicationService.contentHash(
+                    text: "\(result.issuerName)#\(result.title)#\(idx)",
+                    imagePaths: persistedPaths
                 )
-                return .saved(candidate)
-            case .exactMessage(let existing), .similarDeal(let existing):
-                return .duplicate(existing: existing, candidate: candidate)
+                switch DeduplicationService.findDuplicate(for: candidate, in: deals) {
+                case .unique:
+                    deals.insert(candidate, at: 0)
+                    try? database.upsertDeal(candidate)
+                    _ = autoCompleteMatchingCampaign(
+                        for: candidate,
+                        completionHint: result.completedCampaignHint,
+                        isCompletionNotice: result.isCompletionNotice
+                    )
+                    recordLog(
+                        for: segInput,
+                        persistedPaths: persistedPaths,
+                        outcome: .archived,
+                        reason: result.reason,
+                        errorMessage: nil,
+                        providerName: result.providerName,
+                        linkedDealID: candidate.id
+                    )
+                    notifications.scheduleExpiryReminder(for: candidate, leadHours: settings.expiryReminderLeadTime.rawValue)
+                    savedDeals.append(candidate)
+                case .exactMessage, .similarDeal:
+                    duplicateCount += 1
+                }
+            }
+
+            if let firstSaved = savedDeals.first {
+                selectedDestination = firstSaved.offerKind == .campaign ? .activeCampaigns : .pendingRewards
+                selectedDealID = firstSaved.id
+                let dupSuffix = duplicateCount > 0 ? "（跳过 \(duplicateCount) 条重复）" : ""
+                showToast("已拆分并收录 \(savedDeals.count) 条优惠\(dupSuffix)")
+                return .savedMultiple(saved: savedDeals, skippedDuplicates: duplicateCount)
+            } else {
+                showToast("识别到 \(validResults.count) 条活动，均已存在未重复收录")
+                return .savedMultiple(saved: [], skippedDuplicates: duplicateCount)
             }
         } catch {
             recordLog(for: input, persistedPaths: persistedPaths, outcome: .failed, reason: "", errorMessage: error.localizedDescription, providerName: activeEngineLabel, linkedDealID: nil)

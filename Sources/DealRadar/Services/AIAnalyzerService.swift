@@ -91,6 +91,24 @@ private struct AFMTriageResult {
 }
 
 @Generable
+private struct AFMOfferCard {
+    @Guide(description: "该张卡片或活动的真正发起机构（注意：微信转发卡片底部的署名如“中国农业银行”才是发起机构）")
+    var issuerName: String
+
+    @Guide(description: "该条活动的完整主标题（名额限制、单条规则说明绝对不要单独作为一条活动）")
+    var title: String
+
+    @Guide(description: "归属于该活动的所有补充细节、消费门槛、名额限制与时间说明（合并为一句，不要拆成多条）")
+    var details: String
+}
+
+@Generable
+private struct AFMOfferSplit {
+    @Guide(description: "只输出彼此完全独立的不同优惠活动列表（例如微信截图中有 2 张不同活动卡片则严格返回 2 条；单张海报只返回 1 条；同一活动的多条 bullet 规则必须合并在同一条的 details 内，绝不拆条、绝不重复）")
+    var cards: [AFMOfferCard]
+}
+
+@Generable
 private struct AFMDenseTriageItem {
     @Guide(description: "局部序号 1..N")
     var id: Int
@@ -293,6 +311,17 @@ private struct CloudProgressPayload: Decodable {
     let summaryNote: String?
 }
 
+private struct CloudOfferCardPayload: Decodable {
+    let issuerName: String?
+    let title: String?
+    let details: String?
+}
+
+private struct CloudOfferSplitPayload: Decodable {
+    let cards: [CloudOfferCardPayload]?
+    let segments: [String]?
+}
+
 public final class AIAnalyzerService: Sendable {
     /// Dedicated high-concurrency session (macOS `URLSession.shared` caps `httpMaximumConnectionsPerHost` at 6).
     private let cloudURLSession: URLSession
@@ -377,6 +406,254 @@ public final class AIAnalyzerService: Sendable {
                 instructions: instructions,
                 settings: settings
             )
+        }
+    }
+
+    /// Manual import entry point supporting multi-card screenshots (e.g., WeChat chat screenshots containing 2-4
+    /// forwarded bank cards) and multi-offer pasted lists. Splits distinct offers first, then extracts each independently.
+    public func analyzeMultiple(
+        input: DealAnalysisInput,
+        settings: AppSettings,
+        overrideMode: AIEngineMode? = nil
+    ) async throws -> [DealAnalysisResult] {
+        let activeMode = overrideMode ?? settings.aiEngineMode
+        async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
+        async let qrTask = VisionOCRService.detectQRCodes(from: input.imageURLs)
+        let ocrText = await ocrTask
+        let detectedQRCodes = await qrTask
+
+        let segments = await splitIntoOfferSegments(
+            input: input,
+            ocrText: ocrText,
+            settings: settings,
+            activeMode: activeMode
+        )
+
+        // Single offer (or split not needed): run the full multimodal single-item pipeline directly.
+        if segments.count <= 1 {
+            let instructions = buildInstructions(settings: settings, anchorDate: input.receivedAt, userHint: input.userHint)
+            let single: DealAnalysisResult
+            switch activeMode {
+            case .appleOnDevice:
+                single = try await analyzeWithAppleOnDevice(
+                    input: input,
+                    ocrText: ocrText,
+                    detectedQRCodes: detectedQRCodes,
+                    instructions: instructions,
+                    settings: settings,
+                    skipStage1Triage: true
+                )
+            case .applePCC:
+                single = try await analyzeWithApplePCC(
+                    input: input,
+                    ocrText: ocrText,
+                    detectedQRCodes: detectedQRCodes,
+                    instructions: instructions,
+                    settings: settings
+                )
+            case .cloudAPI:
+                single = try await analyzeWithCloudAPI(
+                    input: input,
+                    ocrText: ocrText,
+                    detectedQRCodes: detectedQRCodes,
+                    instructions: instructions,
+                    settings: settings
+                )
+            }
+            return [single]
+        }
+
+        // Multiple distinct offers detected: extract each segment independently (text-isolated so cards never bleed
+        // into each other), then attach the original poster/QR entries onto each extracted offer.
+        let qrAndPosterEntries: [ActionEntry] = {
+            var list: [ActionEntry] = []
+            var covered = Set<String>()
+            for qr in detectedQRCodes {
+                covered.insert(qr.imagePath)
+                list.append(ActionEntry(
+                    kind: .qrCode,
+                    label: "海报二维码",
+                    value: qr.payload,
+                    isShortURL: DeduplicationService.isShortURL(qr.payload),
+                    verifiedInSource: true,
+                    imagePath: qr.imagePath
+                ))
+            }
+            for url in input.imageURLs where !covered.contains(url.path) {
+                list.append(ActionEntry(
+                    kind: .qrCode,
+                    label: "活动海报 / 扫码图",
+                    value: "",
+                    isShortURL: false,
+                    verifiedInSource: true,
+                    imagePath: url.path
+                ))
+            }
+            return list
+        }()
+
+        var results: [DealAnalysisResult] = []
+        for segment in segments.prefix(8) {
+            let segInput = DealAnalysisInput(
+                sender: input.sender,
+                text: segment,
+                imageURLs: [],
+                receivedAt: input.receivedAt,
+                sourceKind: input.sourceKind,
+                sourceMessageID: input.sourceMessageID,
+                userHint: input.userHint
+            )
+            do {
+                var res = try await analyze(
+                    input: segInput,
+                    settings: settings,
+                    overrideMode: activeMode,
+                    skipStage1Triage: true
+                )
+                if res.isDeal {
+                    if !qrAndPosterEntries.isEmpty {
+                        res.actionEntries.append(contentsOf: qrAndPosterEntries)
+                    }
+                    if res.ocrText.isEmpty && !ocrText.isEmpty {
+                        res.ocrText = ocrText
+                    }
+                    results.append(res)
+                }
+            } catch {
+                continue
+            }
+        }
+
+        if results.isEmpty {
+            let fallback = try await analyze(input: input, settings: settings, overrideMode: activeMode, skipStage1Triage: true)
+            return [fallback]
+        }
+        return results
+    }
+
+    private func splitIntoOfferSegments(
+        input: DealAnalysisInput,
+        ocrText: String,
+        settings: AppSettings,
+        activeMode: AIEngineMode
+    ) async -> [String] {
+        let combined = [input.text, ocrText]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        guard combined.count >= 24 else { return [] }
+
+        let splitInstructions = """
+        请识别这份内容（或截图）中有几条彼此完全独立的银行/卡组织/支付平台/航司优惠活动（例如微信群截图里的 2 张转发卡片就是 2 条活动，单张海报就是 1 条活动）。
+        严格遵守：
+        1. 一张活动卡片 = cards 里的 1 个对象。绝对不要把同一张卡片里的“●名额限2.5万份”“●领取后限当日使用”这类 bullet 规则拆成独立活动，它们必须全部合并进该卡片的 details 字段！
+        2. issuerName 填该卡片真正的发起机构（微信转发卡片底部图标旁的名字如“中国农业银行”才是发起机构，即使标题里提到“京东支付”也填“中国农业银行”）。
+        3. 绝对不要重复输出同一张卡片；忽略手机状态栏时间、聊天时间（如 01:32）和系统截屏限制提示。
+        """
+        let promptBody = buildPromptBody(input: input, ocrText: ocrText)
+
+        func formatUniqueCards(_ cards: [(issuer: String, title: String, details: String)]) -> [String] {
+            var keptNormTitles: [String] = []
+            var formatted: [String] = []
+            // Prefer longer, cleaner titles first so garbled banner OCR echoes (e.g. "消进价享多倍" vs "消费进阶享多倍福气值") drop cleanly.
+            let sortedCards = cards.sorted { $0.title.count > $1.title.count }
+            for card in sortedCards {
+                let title = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let issuer = card.issuer.trimmingCharacters(in: .whitespacesAndNewlines)
+                let details = card.details.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard title.count >= 4 else { continue }
+                // Skip fragment bullet lines that somehow slipped through as standalone titles.
+                if title.hasPrefix("名额限") || title.hasPrefix("领取后限") || title.hasPrefix("先领先得") || title.hasPrefix("当日领") {
+                    continue
+                }
+                let normTitle = title.lowercased().replacingOccurrences(of: " ", with: "")
+                let charSet = Set(normTitle)
+                let isNearDuplicate = keptNormTitles.contains { existing in
+                    if existing == normTitle || existing.contains(normTitle) || normTitle.contains(existing) {
+                        return true
+                    }
+                    let existingSet = Set(existing)
+                    let minCount = min(charSet.count, existingSet.count)
+                    guard minCount > 0 else { return false }
+                    let overlap = Double(charSet.intersection(existingSet).count) / Double(minCount)
+                    return overlap >= 0.72
+                }
+                if isNearDuplicate { continue }
+                keptNormTitles.append(normTitle)
+                let prefix = issuer.isEmpty ? "" : "【\(issuer)】"
+                let body = details.isEmpty ? "\(prefix)\(title)" : "\(prefix)\(title)。\(details)"
+                formatted.append(body)
+            }
+            return formatted.count >= 2 ? formatted : []
+        }
+
+        do {
+            switch activeMode {
+            case .appleOnDevice:
+                let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+                guard model.isAvailable else { return [] }
+                let session = LanguageModelSession(model: model, instructions: splitInstructions)
+                let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 420)
+                let cards: [AFMOfferCard]
+                if #available(macOS 27.0, *), model.capabilities.contains(.vision), let firstImage = input.imageURLs.first {
+                    let resp = try await session.respond(generating: AFMOfferSplit.self, options: options) {
+                        promptBody
+                        Attachment(imageURL: firstImage)
+                    }
+                    cards = resp.content.cards
+                } else {
+                    let resp = try await session.respond(to: promptBody, generating: AFMOfferSplit.self, options: options)
+                    cards = resp.content.cards
+                }
+                return formatUniqueCards(cards.map { ($0.issuerName, $0.title, $0.details) })
+
+            case .applePCC:
+                guard #available(macOS 27.0, *) else { return [] }
+                let pcc = PrivateCloudComputeLanguageModel()
+                guard pcc.isAvailable else { return [] }
+                let session = LanguageModelSession(model: pcc, instructions: splitInstructions)
+                let cards: [AFMOfferCard]
+                if let firstImage = input.imageURLs.first {
+                    let resp = try await session.respond(generating: AFMOfferSplit.self) {
+                        promptBody
+                        Attachment(imageURL: firstImage)
+                    }
+                    cards = resp.content.cards
+                } else {
+                    let resp = try await session.respond(to: promptBody, generating: AFMOfferSplit.self)
+                    cards = resp.content.cards
+                }
+                return formatUniqueCards(cards.map { ($0.issuerName, $0.title, $0.details) })
+
+            case .cloudAPI:
+                let apiKey = KeychainService.loadAPIKey(for: settings.cloudProvider)
+                if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
+                    return []
+                }
+                let jsonPrompt = """
+                \(splitInstructions)
+                严格只返回合法 JSON 对象，字符串值内不要出现英文双引号 "：
+                {"cards": [{"issuerName": "中国农业银行", "title": "活动1完整标题", "details": "该卡片的全部门槛、名额与时间"}]}
+                """
+                let raw = try await invokeCloudProvider(
+                    settings: settings,
+                    apiKey: apiKey,
+                    systemPrompt: jsonPrompt,
+                    userText: promptBody,
+                    imageURLs: input.imageURLs,
+                    maxTokens: 768
+                )
+                let payload = try decodeJSONWithQuoteRepair(CloudOfferSplitPayload.self, from: raw)
+                if let cards = payload.cards, !cards.isEmpty {
+                    return formatUniqueCards(cards.map { ($0.issuerName ?? "", $0.title ?? "", $0.details ?? "") })
+                }
+                let segs = (payload.segments ?? [])
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { $0.count >= 8 }
+                return segs.count >= 2 ? segs : []
+            }
+        } catch {
+            return []
         }
     }
 
@@ -1175,14 +1452,14 @@ public final class AIAnalyzerService: Sendable {
 
         var lines: [String] = [
             "你是一个运行在 Mac 上的个人权益与优惠筛选助手。请完整阅读整条消息（及图片），基于第一性原理自主思考判断：这是谁提供的权益、用户能否通过行动获得真实价值、以及它属于活动还是奖励。",
-            "基准时间：\(formatter.string(from: anchorDate))。仅当原文明确出现日期、月份（如“8月查看账单”“12月消费满100”“本月”“月底”均取该月最后一天 23:59）、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对时间（如“今晚”“明天”“本周末”）时，才换算填写 startTime / expireTime；若原文未提及任何时间，必须全部返回空字符串，严禁填入基准时间。",
+            "基准时间：\(formatter.string(from: anchorDate))。仅当原文明确出现活动截止日期、月份（如“8月查看账单”“12月消费满100”“(12月)”“本月”“月底”均取该月最后一天 23:59）、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对有效期（如“今晚”“明天”“本周末”）时，才换算填写 startTime / expireTime；注意手机顶部状态栏时间（如 20:47）或消息发布时间（如消息详情下方 2026/12/10 20:10）不是活动截止时间，若未写明截止日期则 expireTime 必须返回空字符串，严禁填入基准时间或自行编造月底。",
             "【第一性原理价值判断（勿局限于枚举词表）】关注机构范围：\(enabledLabels)，以及由上述机构出资、经第三方权益服务商代发给持卡人/会员的专属权益（例如龙腾出行代发的银行信用卡机场贵宾厅券码）。只要消息满足两条本质标准：① 属于上述机构或其合作方给予用户的真实好处或防过期权益提醒（含现金/立减/返现/券码/多倍积分/航司里程即将到期兑换提醒/机场贵宾厅/体检洁牙/接送机/观演门票/实物或红包兑换/任何新型礼遇）；② 用户需要主动报名、刷卡达标、点击领取、凭码兑换、预约使用或及时兑换以防过期浪费——一律判定 messageType = actionable_deal 且 isDeal = true。",
             "【分期、透支与贷款净收益原则】遇到分期、透支转账或贷款类短信时，务必核算用户是否真能白赚/免成本：① 如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“透支转账手续费5折”“分期利息减免券”“查分期资格”“乐分易预授信”等），或者“借钱首期免息”这类诱导借贷广告，一律属于垃圾推销，判 card_or_limit_ad 且 isDeal = false；② 如果是真正商城 0 息免息分期（0息/0手续费），或者免息叠加满减/红包，或者返现/满减净收益明显让用户稳赚的，才判 actionable_deal 且 isDeal = true。",
             "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款/开通约定还款提醒、临时或固定额度提升通知/邀请、一切推销办新卡或升级白金卡（哪怕附赠“办卡领50元立减金/免年费”也一律排除）、仅利息/手续费打折仍需付费的分期/透支转账/借贷推销、保险推销（如苏惠保/车险）、纯理财/基金广告、纯“已成功报名”回执、已经自动入账且无需用户再领取/兑换/防过期的返现通知、缺少具体银行/航司官方署名的“积分即将清除/积分到期换购商品”钓鱼诈骗短信（如【品兑好货】【用户通知】等诱导点击陌生短链），以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信等，除非由银行/卡组织/支付平台/航司直接发起）。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
             "【区分活动与奖励】判断标准只有一个——领奖/享权益前是否还需要去完成消费或任务：凡是要求“先去累计消费满X元/满X笔/消费达标/指定日消费后返现、加赠积分或抽奖”的一律填 campaign，且 targetValue 填门槛数值（如 20000），满X元单位必须是 cny；凡是“已经达标/已满足活动条件，现在直接点击领券/抢兑/查看权益”（如“您已满足运通超然5万/12万档条件，点击领券”“一拍一Pay已达标点击查看”“农行无限次贵宾厅已达标”“兴业券码”“里程即将到期兑换提醒”）或“直接点击领取/立减/抽奖”无需再去刷卡累计的，一律填 reward。",
             "【活动周期与进度单位】仅当原文明确写明长期多期循环（如“每月”“月月刷”“月月达标”“每周四”“每日”）时才填 monthly/weekly/daily；若原文只针对单个具体月份或当月（如“8月查看账单”“12月消费满100元”“本月已达标次月可抽”），一律填 one_time 并把 expireTime 设为该月月底。若原文未写具体消费金额或笔数门槛，progressUnit 必须填 checklist 且 targetValue 填 0；查看账单/打卡/笔数类目标填 count 或 checklist，严禁把 1 次操作填成 cny。",
-            "【归属思考】根据全文语义判断权益真正的出资/发起机构并填为标准机构名（issuerName），地方分行统一归并至总行（如“深圳农行”填“中国农业银行”）。大类严格四选一：① 商业银行发起的活动归“银行”（包括该银行针对旗下运通/Visa卡发起的活动，如农行运通卡活动仍归“中国农业银行/银行”）；② 美国运通/Visa/万事达/JCB/中国银联等卡组织自身官方发起的活动单列归“卡组织”（如【美国运通】一拍一PAY挑战赛归“美国运通/卡组织”）；③ 所有支付渠道（微信支付/支付宝/抖音支付/云闪付/京东支付/美团支付/Apple Pay/数字人民币等）归“支付平台”；④ 航空公司归“航司”。若由第三方权益商代发银行权益（如【龙腾出行】发给“农业银行Visa持卡人”的贵宾厅券码），归属为真正的出资银行（中国农业银行/银行）。",
-            "【入口区分】URL 链接只放进 links，不要重复放进 codesAndPassphrases；links 和 codesAndPassphrases 必须逐字来自原文或 OCR，严禁编造。"
+            "【归属思考】根据全文语义判断权益真正的出资/发起机构并填为标准机构名（issuerName），地方分行统一归并至总行（如“深圳农行”填“中国农业银行”）。特别注意：在微信转发的小程序卡片或银行 App 截图中，卡片底部的机构署名与图标（例如底部署名“中国农业银行”，即使标题开头写了“京东支付内购惠”）才是真正发起活动的机构（中国农业银行/银行），不要误归为标题中提到的支付渠道。大类严格四选一：① 商业银行发起的活动归“银行”（包括该银行针对旗下运通/Visa卡或京东支付/支付宝等渠道发起的活动，如农行发起的京东支付满5000返20仍归“中国农业银行/银行”）；② 美国运通/Visa/万事达/JCB/中国银联等卡组织自身官方发起的活动单列归“卡组织”（如【美国运通】一拍一PAY挑战赛归“美国运通/卡组织”）；③ 由支付渠道自身发起的活动（微信支付/支付宝/抖音支付/云闪付/京东支付/美团支付/Apple Pay/数字人民币等）归“支付平台”；④ 航空公司归“航司”。若由第三方权益商代发银行权益（如【龙腾出行】发给“农业银行Visa持卡人”的贵宾厅券码），归属为真正的出资银行（中国农业银行/银行）。",
+            "【入口区分】URL 链接只放进 links，不要重复放进 codesAndPassphrases；links 和 codesAndPassphrases 必须逐字来自原文或 OCR，严禁编造 example.com 等占位链接，严禁把银行英文 Logo（如 BANK OF CHINA）填进优惠码。"
         ]
 
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1285,17 +1562,18 @@ public final class AIAnalyzerService: Sendable {
 
         let normalizedLinks = links
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+            .filter { !$0.isEmpty && $0.contains(".") && !Self.isPlaceholderURL($0) }
         let linkSet = Set(normalizedLinks.map { $0.lowercased() })
 
         var rawEntries: [ActionEntry] = []
         for code in codes.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).filter({ !$0.isEmpty }) {
             let lowered = code.lowercased()
-            // Prevent URLs or URL path fragments (e.g., "JjIJN" from ".../v/JjIJN") from being treated as coupon codes.
+            // Prevent URLs, URL path fragments, or OCR English brand logos (e.g., "BAXK OF CHEXA") from becoming coupon codes.
             if lowered.hasPrefix("http://")
                 || lowered.hasPrefix("https://")
                 || linkSet.contains(lowered)
-                || normalizedLinks.contains(where: { $0.lowercased().contains(lowered) }) {
+                || normalizedLinks.contains(where: { $0.lowercased().contains(lowered) })
+                || Self.isLikelyBrandOrNoiseCode(code) {
                 continue
             }
             let isPassphrase = code.contains("#") || code.contains("￥") || code.contains("¥") || code.count > 16
@@ -1346,17 +1624,31 @@ public final class AIAnalyzerService: Sendable {
             ))
         }
 
-        let verification = DeduplicationService.verifyActionEntries(rawEntries, sourceText: input.text, ocrText: ocrText)
+        var verification = DeduplicationService.verifyActionEntries(rawEntries, sourceText: input.text, ocrText: ocrText)
+        // On screenshot/image imports with no real URL in text/OCR, drop hallucinated unverified links outright.
+        if !input.imageURLs.isEmpty {
+            let filtered = verification.entries.filter { entry in
+                if entry.kind == .link && !entry.verifiedInSource {
+                    return false
+                }
+                return true
+            }
+            let stillHasUnverified = filtered.contains { ($0.kind == .link || $0.kind == .couponCode || $0.kind == .passphrase) && !$0.verifiedInSource }
+            verification = (filtered, stillHasUnverified)
+        }
         let combinedSource = "\(input.text)\n\(ocrText)"
         let sourceHasExplicitTime = Self.containsExplicitTimeExpression(in: combinedSource)
+        let sourceHasDeadlineCue = input.imageURLs.isEmpty
+            ? sourceHasExplicitTime
+            : Self.containsExplicitDeadlineOrMonthCue(in: combinedSource)
         let parsedStart = sourceHasExplicitTime ? Self.parseDateString(startTimeRaw) : nil
-        let parsedExpire = sourceHasExplicitTime ? Self.parseDateString(expireTimeRaw) : nil
-        let effectiveRawTime = sourceHasExplicitTime ? rawTimeText.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let parsedExpire = sourceHasDeadlineCue ? Self.parseDateString(expireTimeRaw) : nil
+        let effectiveRawTime = sourceHasDeadlineCue ? rawTimeText.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         let clampedConfidence = min(1.0, max(0.0, confidence))
         let needsReview = effectiveIsDeal && (
             clampedConfidence < 0.72
             || verification.hasUnverifiedCodeOrLink
-            || (parsedExpire == nil && rawEntries.isEmpty)
+            || (parsedExpire == nil && verification.entries.isEmpty)
         )
 
         var resolvedOfferKind = OfferKind.fromModelOutput(offerKindRaw)
@@ -1371,6 +1663,13 @@ public final class AIAnalyzerService: Sendable {
                 tiersCount: parsedTiers.count
             ) {
                 resolvedOfferKind = .reward
+            }
+        } else if effectiveIsDeal && resolvedOfferKind == .reward && !hasDirectRedeemCode && !isCompletionNotice {
+            // Promote enrollment-gated spend-progression screenshots (e.g. "消费进阶" + "点击报名") to Campaign.
+            let isSpendEnrollmentCampaign = combinedSource.contains("报名")
+                && (combinedSource.contains("消费进阶") || combinedSource.contains("累计消费") || combinedSource.contains("消费达标") || combinedSource.contains("刷卡达标"))
+            if isSpendEnrollmentCampaign {
+                resolvedOfferKind = .campaign
             }
         }
 
@@ -1419,7 +1718,7 @@ public final class AIAnalyzerService: Sendable {
             }
 
             let cleanedReward = rewardDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-            let initialStage: CampaignStage = (input.text.contains("报名") && !isCompletionNotice) ? .pendingEnrollment : .inProgress
+            let initialStage: CampaignStage = (combinedSource.contains("报名") && !isCompletionNotice) ? .pendingEnrollment : .inProgress
 
             campaignDetails = CampaignDetails(
                 recurrence: recurrence,
@@ -1574,7 +1873,7 @@ public final class AIAnalyzerService: Sendable {
 
         // 2. Check whether the text asks the user to complete a future spend/enrollment task.
         let requiresFutureTask = sourceText.range(
-            of: #"(报名后|点击.*报名|累计消费满|消费满\s*\d+|单笔满\s*\d+|满\s*\d+.*返|满\s*\d+.*减|达标后|笔笔返|每[周月日]消费|每周[一二三四五六日天]|月月刷|月月达标|挑战赛|缴存即可)"#,
+            of: #"(报名后|点击.*报名|消费进阶|累计消费满|消费满\s*\d+|单笔满\s*\d+|满\s*\d+.*返|满\s*\d+.*减|达标后|笔笔返|每[周月日]消费|每周[一二三四五六日天]|月月刷|月月达标|挑战赛|缴存即可)"#,
             options: .regularExpression
         ) != nil
 
@@ -1612,6 +1911,45 @@ public final class AIAnalyzerService: Sendable {
             }
         }
         return tiers.sorted { $0.targetValue < $1.targetValue }
+    }
+
+    public static func isPlaceholderURL(_ raw: String) -> Bool {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let placeholderHosts = ["example.com", "example.org", "example.net", "your-link.com", "placeholder.com", "xxx.com"]
+        return placeholderHosts.contains { low.contains($0) }
+    }
+
+    /// Rejects OCR brand logo phrases (e.g., "BAXK OF CHEXA") and plain Chinese discount prose (e.g., "返20元")
+    /// that small multimodal models occasionally misclassify as coupon codes.
+    public static func isLikelyBrandOrNoiseCode(_ code: String) -> Bool {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasPassphraseSymbol = trimmed.contains("#") || trimmed.contains("￥") || trimmed.contains("¥")
+        if hasPassphraseSymbol {
+            return false
+        }
+        // Plain Chinese benefit phrases like "返20元" or "立减5元" are not coupon codes.
+        let hasChinese = trimmed.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+        if hasChinese {
+            return true
+        }
+        if trimmed.contains(" ") {
+            let hasDigit = trimmed.rangeOfCharacter(from: .decimalDigits) != nil
+            if !hasDigit {
+                let stripped = trimmed.replacingOccurrences(of: " ", with: "")
+                let asciiLetters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                if !stripped.isEmpty && stripped.unicodeScalars.allSatisfy({ asciiLetters.contains($0) }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Checks whether screenshot OCR text actually states a deadline or active month (not merely a bare message header
+    /// publish timestamp like "2026/12/10 20:10" or phone status-bar clock "20:47").
+    public static func containsExplicitDeadlineOrMonthCue(in text: String) -> Bool {
+        let pattern = #"(\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|[（(]\d{1,2}月[）)]|(?<!每)\d{1,2}月(底|份|内|通过|消费|活动|截止|有效|前)|有效期|截止|前[可领下兑报名]|内有效|本月|月底|今日|今晚|明天|明日|周[一二三四五六日天]|星期[一二三四五六日天]|\d+天内|\d+小时内)"#
+        return text.range(of: pattern, options: .regularExpression) != nil
     }
 
     /// Checks whether the raw source text actually mentions a date, deadline, or relative time cue,
