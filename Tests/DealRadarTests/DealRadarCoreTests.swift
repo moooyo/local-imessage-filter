@@ -150,7 +150,7 @@ struct DealRadarCoreTests {
             title: "周三5折满100减50",
             benefitSummary: "满100减50",
             actionEntries: [ActionEntry(kind: .steps, label: "步骤 1", value: "掌上生活App搜饭票")],
-            status: .used,
+            lifecycle: .reward(.redeemed),
             sourceKind: .messages,
             sender: "95555",
             contentHash: "abc123",
@@ -161,7 +161,7 @@ struct DealRadarCoreTests {
         let loaded = try db.loadAllDeals()
         #expect(loaded.count == 1)
         #expect(loaded.first?.issuerName == "招商银行")
-        #expect(loaded.first?.status == .used)
+        #expect(loaded.first?.lifecycle == .reward(.redeemed))
 
         try db.saveLastMessageRowID(42)
         #expect(db.loadLastMessageRowID() == 42)
@@ -230,7 +230,6 @@ struct DealRadarCoreTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .cny,
                 currentValue: 8000,
                 targetValue: 20000,
@@ -356,7 +355,7 @@ struct DealRadarCoreTests {
             title: "农行天天返现活动",
             benefitSummary: "随机返现",
             expireTime: nil,
-            status: .unused,
+            lifecycle: .campaign(.inProgress),
             discoveredAt: aug06
         )
         let expiredJul = DealItem(
@@ -366,10 +365,10 @@ struct DealRadarCoreTests {
             title: "农行天天返现活动",
             benefitSummary: "随机返现",
             expireTime: jul31,
-            status: .expired,
+            lifecycle: .campaign(.inProgress),
             discoveredAt: jul31
         )
-        if case .unique = DeduplicationService.findDuplicate(for: expiredJul, in: [activeAug]) {
+        if case .unique = DeduplicationService.findDuplicate(for: expiredJul, in: [activeAug], now: aug06) {
             // Expected: expired July deal must not merge into newer August deal.
         } else {
             Issue.record("Expired prior-month deal should never merge into an active newer deal")

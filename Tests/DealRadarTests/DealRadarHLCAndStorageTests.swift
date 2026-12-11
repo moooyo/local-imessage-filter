@@ -32,26 +32,24 @@ struct DealRadarHLCAndStorageTests {
         let hlcOld = HybridLogicalClock(date: t0, logical: 0, nodeID: "mac").encodedString
         let hlcNew = HybridLogicalClock(date: t0, logical: 2, nodeID: "ios").encodedString
 
-        let entryMac = ProgressEntry(timestamp: t0, valueAfter: 5_000, delta: 5_000, note: "Mac")
-        let entryIOS = ProgressEntry(timestamp: t0.addingTimeInterval(10), valueAfter: 9_000, delta: 4_000, note: "iPhone")
+        let eventMac = CampaignProgressEvent.delta(dealID: id, periodKey: "2026-11", signedDelta: 5_000, effectiveAt: t0, origin: .manualDelta, note: "Mac", hlcTimestamp: hlcOld)
+        let eventIOS = CampaignProgressEvent.delta(dealID: id, periodKey: "2026-11", signedDelta: 4_000, effectiveAt: t0.addingTimeInterval(10), origin: .manualDelta, note: "iPhone", hlcTimestamp: hlcNew)
 
         let a = DealItem(
             id: id,
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .cny,
-                currentValue: 5_000,
                 targetValue: 20_000,
                 periodKey: "2026-11",
-                progressHistory: [entryMac]
+                progressEvents: [eventMac]
             ),
             issuerName: "招商银行",
             domain: .bank,
             title: "招行月月刷",
             actionEntries: [ActionEntry(kind: .link, label: "链接A", value: "https://a.example.com")],
-            status: .unused,
+            lifecycle: .campaign(.inProgress),
             discoveredAt: t0,
             updatedAt: t0.addingTimeInterval(60), // Wall clock appears newer, but HLC is older
             hlcTimestamp: hlcOld
@@ -62,18 +60,16 @@ struct DealRadarHLCAndStorageTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .awaitingPayout,
                 progressUnit: .cny,
-                currentValue: 9_000,
                 targetValue: 20_000,
                 periodKey: "2026-11",
-                progressHistory: [entryIOS]
+                progressEvents: [eventIOS]
             ),
             issuerName: "招商银行",
             domain: .bank,
             title: "招行月月刷（修订）",
             actionEntries: [ActionEntry(kind: .couponCode, label: "券码", value: "CMB999")],
-            status: .used,
+            lifecycle: .campaign(.completed),
             discoveredAt: t0,
             updatedAt: t0,
             hlcTimestamp: hlcNew,
@@ -81,13 +77,14 @@ struct DealRadarHLCAndStorageTests {
         )
 
         // Commutativity: merge(a, b) == merge(b, a)
+        // Concurrent offline deltas (+5000 on Mac, +4000 on iPhone) sum cleanly to 9000!
         let ab = SyncMergeService.merge(local: a, remote: b)
         let ba = SyncMergeService.merge(local: b, remote: a)
         #expect(ab == ba)
         #expect(ab.title == "招行月月刷（修订）")
-        #expect(ab.status == .used)
+        #expect(ab.lifecycle == .campaign(.completed))
         #expect(ab.campaign?.currentValue == 9_000)
-        #expect(ab.campaign?.progressHistory.count == 2)
+        #expect(ab.campaign?.progressEvents.count == 2)
         #expect(ab.actionEntries.count == 2)
 
         // Idempotency: merge(ab, ab) == ab
@@ -122,7 +119,7 @@ struct DealRadarHLCAndStorageTests {
             title: "招行周三美食满100减50券",
             benefitSummary: "满100减50",
             expireTime: expire,
-            status: .used,
+            lifecycle: .reward(.redeemed),
             rawText: "微信分享：招行周三美食满100减50",
             discoveredAt: now,
             userEdited: true
@@ -134,11 +131,11 @@ struct DealRadarHLCAndStorageTests {
 
         let directives = try db.applyCrossDeviceDedup(now: now)
         #expect(directives.count == 1)
-        // Immutable canonical UUID ordering guarantees cycle-free convergence while CRDT-preserving iPhone's `.used` + `userEdited`.
+        // Immutable canonical UUID ordering guarantees cycle-free convergence while CRDT-preserving iPhone's `.redeemed` + `userEdited`.
         let expectedWinnerID = macDeal.id.uuidString < iphoneDeal.id.uuidString ? macDeal.id : iphoneDeal.id
         let expectedLoserID = expectedWinnerID == macDeal.id ? iphoneDeal.id : macDeal.id
         #expect(directives[0].winner.id == expectedWinnerID)
-        #expect(directives[0].winner.status == .used)
+        #expect(directives[0].winner.lifecycle == .reward(.redeemed))
         #expect(directives[0].winner.userEdited == true)
         #expect(directives[0].loserTombstone.id == expectedLoserID)
         #expect(directives[0].loserTombstone.isDeleted == true)
@@ -148,7 +145,7 @@ struct DealRadarHLCAndStorageTests {
         let active = try db.loadAllDeals()
         #expect(active.count == 1)
         #expect(active[0].id == expectedWinnerID)
-        #expect(active[0].status == .used)
+        #expect(active[0].lifecycle == .reward(.redeemed))
         #expect(db.resolveCanonicalDealID(for: expectedLoserID) == expectedWinnerID)
 
         // Concurrent offline edits on BOTH devices MUST still pick the exact same winner (zero mutual tombstone cycle).
@@ -157,7 +154,7 @@ struct DealRadarHLCAndStorageTests {
         macEditedA.title = "招行周三美食满100减50券"
         var iphoneEditedB = iphoneDeal
         iphoneEditedB.userEdited = true
-        iphoneEditedB.status = .used
+        iphoneEditedB.lifecycle = .reward(.redeemed)
         let macChoice = CrossDeviceDedupService.canonicalWinner(macEditedA, iphoneEditedB)
         let iphoneChoice = CrossDeviceDedupService.canonicalWinner(iphoneEditedB, macEditedA)
         #expect(macChoice.winner.id == iphoneChoice.winner.id)
@@ -194,7 +191,6 @@ struct DealRadarHLCAndStorageTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .oneTime,
-                stage: .inProgress,
                 progressUnit: .cny,
                 currentValue: 1_000,
                 targetValue: 5_000,
@@ -214,7 +210,6 @@ struct DealRadarHLCAndStorageTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .cny,
                 currentValue: 2_000,
                 targetValue: 5_000,
@@ -238,10 +233,10 @@ struct DealRadarHLCAndStorageTests {
         #expect(ab.imageFilePaths.count == 2)
     }
 
-    @Test("DealRecordCodec v2 encrypts payload and remains backward compatible with legacy v1 plaintext records")
-    func dealRecordCodecV2EncryptedAndV1Compat() throws {
+    @Test("DealRecordCodec v3 encrypts DealLifecycle payload and rejects unencrypted legacy records")
+    func dealRecordCodecV3EncryptedOnly() throws {
         let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dealradar-v2-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("dealradar-v3-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
@@ -250,29 +245,32 @@ struct DealRadarHLCAndStorageTests {
             domain: .airline,
             title: "国航机票立减100",
             actionEntries: [ActionEntry(kind: .couponCode, label: "券码", value: "CA100SECRET")],
+            lifecycle: .reward(.available),
             rawText: "【中国国航】您的专属机票券码 CA100SECRET",
             hlcTimestamp: HybridLogicalClock(date: Date(), logical: 1, nodeID: "mac").encodedString
         )
 
-        let v2Record = try DealRecordCodec.encode(deal: deal, existingSystemFields: nil)
-        #expect((v2Record["schemaVersion"] as? Int64) == 2)
-        #expect(v2Record["payloadJSON"] == nil)
-        #expect(v2Record.encryptedValues["encryptedPayloadJSON"] as? Data != nil)
+        let v3Record = try DealRecordCodec.encode(deal: deal, existingSystemFields: nil)
+        #expect((v3Record["schemaVersion"] as? Int64) == 3)
+        #expect((v3Record["lifecycleState"] as? String) == RewardLifecycle.available.rawValue)
+        #expect(v3Record["payloadJSON"] == nil)
+        #expect(v3Record.encryptedValues["encryptedPayloadJSON"] as? Data != nil)
 
-        let decodedV2 = try DealRecordCodec.decode(record: v2Record, attachmentsDirectory: tempRoot)
-        #expect(decodedV2.id == deal.id)
-        #expect(decodedV2.rawText == deal.rawText)
-        #expect(decodedV2.hlcTimestamp == deal.hlcTimestamp)
+        let decodedV3 = try DealRecordCodec.decode(record: v3Record, attachmentsDirectory: tempRoot)
+        #expect(decodedV3.id == deal.id)
+        #expect(decodedV3.lifecycle == .reward(.available))
+        #expect(decodedV3.rawText == deal.rawText)
+        #expect(decodedV3.hlcTimestamp == deal.hlcTimestamp)
 
-        // Legacy v1 plaintext record still decodes cleanly.
+        // Plaintext v1 record without encryptedPayloadJSON is cleanly rejected (pre-release v3 cutover).
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let legacyRecord = CKRecord(recordType: DealRecordCodec.dealRecordType, recordID: DealRecordCodec.recordID(for: deal.id))
         legacyRecord["schemaVersion"] = Int64(1) as CKRecordValue
         legacyRecord["payloadJSON"] = try encoder.encode(deal) as CKRecordValue
-        let decodedV1 = try DealRecordCodec.decode(record: legacyRecord, attachmentsDirectory: tempRoot)
-        #expect(decodedV1.id == deal.id)
-        #expect(decodedV1.actionEntries.first?.value == "CA100SECRET")
+        #expect(throws: Error.self) {
+            _ = try DealRecordCodec.decode(record: legacyRecord, attachmentsDirectory: tempRoot)
+        }
     }
 
     @Test("SQL-pushed queryDealSummaries and fetchSidebarIssuerCounts work directly on indexed columns")
@@ -283,9 +281,9 @@ struct DealRadarHLCAndStorageTests {
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
         let db = try DatabaseService(databaseURL: tempRoot.appendingPathComponent("proj.sqlite"))
-        try db.upsertDeal(DealItem(issuerName: "招商银行", domain: .bank, title: "招行活动1", status: .unused))
-        try db.upsertDeal(DealItem(issuerName: "招商银行", domain: .bank, title: "招行活动2", status: .used))
-        try db.upsertDeal(DealItem(issuerName: "中国国航", domain: .airline, title: "国航里程礼", status: .unused))
+        try db.upsertDeal(DealItem(issuerName: "招商银行", domain: .bank, title: "招行活动1", lifecycle: .reward(.available)))
+        try db.upsertDeal(DealItem(issuerName: "招商银行", domain: .bank, title: "招行活动2", lifecycle: .reward(.redeemed)))
+        try db.upsertDeal(DealItem(issuerName: "中国国航", domain: .airline, title: "国航里程礼", lifecycle: .reward(.available)))
 
         let bankSummaries = try db.queryDealSummaries(domain: .bank)
         #expect(bankSummaries.count == 2)

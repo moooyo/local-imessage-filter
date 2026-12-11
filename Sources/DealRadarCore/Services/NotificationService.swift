@@ -29,7 +29,7 @@ public final class NotificationService: Sendable {
     }
 
     public func scheduleExpiryReminder(for deal: DealItem, leadHours: Int) {
-        guard isBundledApp, deal.status == .unused, leadHours > 0, let expireTime = deal.expireTime else { return }
+        guard isBundledApp, deal.isActionable, !deal.isEffectivelyExpired(), leadHours > 0, let expireTime = deal.expireTime else { return }
         let triggerDate = expireTime.addingTimeInterval(-Double(leadHours) * 3600)
         guard triggerDate > Date() else { return }
 

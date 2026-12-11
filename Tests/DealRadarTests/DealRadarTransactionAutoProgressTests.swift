@@ -381,7 +381,6 @@ struct DealRadarTransactionAutoProgressTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .cny,
                 currentValue: 1000,
                 targetValue: 5000,
@@ -396,7 +395,6 @@ struct DealRadarTransactionAutoProgressTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .weekly,
-                stage: .inProgress,
                 progressUnit: .count,
                 currentValue: 2,
                 targetValue: 5,
@@ -411,7 +409,6 @@ struct DealRadarTransactionAutoProgressTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .count,
                 currentValue: 0,
                 targetValue: 3,
@@ -426,7 +423,6 @@ struct DealRadarTransactionAutoProgressTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .usd,
                 currentValue: 0,
                 targetValue: 500,
@@ -477,15 +473,24 @@ struct DealRadarTransactionAutoProgressTests {
         let txnDate = makeDate(year: 2026, month: 4, day: 12, hour: 15, minute: 0)
         let periodKey = CampaignRecurrence.monthly.currentPeriodKey(date: txnDate)
 
+        let dealID = UUID()
+        let seedEvent = CampaignProgressEvent.checkpoint(
+            dealID: dealID,
+            periodKey: periodKey,
+            authoritativeValue: 4950,
+            asOf: txnDate.addingTimeInterval(-3600),
+            origin: .manualCheckpoint,
+            hlcTimestamp: "0000000001-0000-mac"
+        )
         var deal = DealItem(
+            id: dealID,
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .cny,
-                currentValue: 4950,
                 targetValue: 5000,
-                periodKey: periodKey
+                periodKey: periodKey,
+                progressEvents: [seedEvent]
             ),
             issuerName: "招商银行",
             domain: .bank,
@@ -508,9 +513,9 @@ struct DealRadarTransactionAutoProgressTests {
 
         let debitEntry = TransactionCampaignMatcher.applyMatch(debitProposals[0], to: &deal)
         #expect(deal.campaign?.currentValue == 5050)
-        #expect(deal.campaign?.stage == .awaitingPayout)
-        #expect(debitEntry.delta == 100.0)
-        #expect(deal.campaign?.progressHistory.first?.id == debitEntry.id)
+        #expect(deal.campaignLifecycle == .awaitingPayout)
+        #expect(debitEntry.signedDelta == 100.0)
+        #expect(deal.campaign?.progressEvents.first?.id == debitEntry.id)
 
         // Now a ¥100 refund arrives, dropping currentValue back to 4950 (< 5000).
         let refundDate = makeDate(year: 2026, month: 4, day: 12, hour: 16, minute: 30)
@@ -534,13 +539,13 @@ struct DealRadarTransactionAutoProgressTests {
 
         let refundEntry = TransactionCampaignMatcher.applyMatch(refundProposals[0], to: &deal)
         #expect(deal.campaign?.currentValue == 4950)
-        #expect(deal.campaign?.stage == .inProgress)
-        #expect(refundEntry.delta == -100.0)
-        #expect(deal.campaign?.progressHistory.count == 2)
-        #expect(deal.campaign?.progressHistory.first?.id == refundEntry.id)
+        #expect(deal.campaignLifecycle == .inProgress)
+        #expect(refundEntry.signedDelta == -100.0)
+        #expect(deal.campaign?.progressEvents.count == 3)
+        #expect(deal.campaign?.progressEvents.first?.id == refundEntry.id)
 
         // Completed campaigns must never be rolled back automatically by refunds.
-        deal.campaign?.stage = .completed
+        deal.lifecycle = .campaign(.completed)
         let postCompleteProposals = TransactionCampaignMatcher.match(
             transaction: refundEvent,
             against: [deal],
@@ -561,7 +566,6 @@ struct DealRadarTransactionAutoProgressTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .count,
                 currentValue: 0,
                 targetValue: 10,
@@ -728,7 +732,6 @@ struct DealRadarTransactionAutoProgressTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .weekly,
-                stage: .inProgress,
                 progressUnit: .cny,
                 currentValue: 0,
                 targetValue: 100,

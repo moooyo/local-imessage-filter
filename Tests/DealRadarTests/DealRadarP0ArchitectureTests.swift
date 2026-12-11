@@ -90,7 +90,6 @@ struct DealRadarP0ArchitectureTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .cny,
                 currentValue: 12_000,
                 targetValue: 20_000,
@@ -100,7 +99,7 @@ struct DealRadarP0ArchitectureTests {
             domain: .bank,
             title: "兴业月月刷消费达标",
             benefitSummary: "满2万得50元立减金",
-            status: .unused,
+            lifecycle: .campaign(.inProgress),
             sourceMessageID: "messages:1001",
             contentHash: "camp-1001",
             rawText: "兴业银行月月刷累计消费满20000元得50元微信立减金",
@@ -157,8 +156,8 @@ struct DealRadarP0ArchitectureTests {
         #expect(outcome.autoCompletedCampaign?.id == activeCampaign.id)
 
         let updatedCampaign = deals.first(where: { $0.id == activeCampaign.id })
-        #expect(updatedCampaign?.status == .used)
-        #expect(updatedCampaign?.campaign?.stage == .completed)
+        #expect(updatedCampaign?.isDone == true)
+        #expect(updatedCampaign?.campaignLifecycle == .completed)
         #expect(updatedCampaign?.campaign?.currentValue == 20_000)
         #expect(updatedCampaign?.campaign?.linkedRewardDealIDs.count == 1)
     }
@@ -170,7 +169,6 @@ struct DealRadarP0ArchitectureTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .oneTime,
-                stage: .inProgress,
                 progressUnit: .cny,
                 currentValue: 8_000,
                 targetValue: 10_000,
@@ -181,6 +179,7 @@ struct DealRadarP0ArchitectureTests {
             title: "招行消费满1万返30元",
             benefitSummary: "满1万返30",
             expireTime: now.addingTimeInterval(10 * 86_400),
+            lifecycle: .campaign(.inProgress),
             sourceMessageID: "messages:500",
             contentHash: "hash-500",
             rawText: "招商银行消费满1万元返30元刷卡金",
@@ -199,12 +198,12 @@ struct DealRadarP0ArchitectureTests {
             offerKind: .campaign,
             campaignDetails: CampaignDetails(
                 recurrence: .oneTime,
-                stage: .pendingEnrollment,
                 progressUnit: .cny,
                 currentValue: 0,
                 targetValue: 10_000,
                 rewardDescription: "30元刷卡金（更新版）"
             ),
+            suggestedCampaignLifecycle: .pendingEnrollment,
             isCompletionNotice: false,
             completedCampaignHint: "",
             confidence: 0.92,
@@ -249,7 +248,7 @@ struct DealRadarP0ArchitectureTests {
         )
         if case .updatedExact(let updated) = mergeOutcome.action {
             #expect(updated.campaign?.currentValue == 8_000)
-            #expect(updated.campaign?.stage == .inProgress)
+            #expect(updated.campaignLifecycle == .inProgress)
             #expect(updated.benefitSummary == "满1万返30元刷卡金")
         } else {
             Issue.record("Expected .updatedExact when duplicateHandling is .autoMerge")

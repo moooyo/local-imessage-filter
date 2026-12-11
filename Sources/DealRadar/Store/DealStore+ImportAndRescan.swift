@@ -29,17 +29,26 @@ extension DealStore {
             updated.offerKind = result.offerKind
             if result.offerKind == .campaign {
                 var mergedCampaign = result.campaignDetails ?? CampaignDetails(rewardDescription: result.benefitSummary)
-                // Preserve user's tracked progress history when re-analyzing.
+                // Preserve user's tracked event-sourced progress ledger when re-analyzing.
                 if let existing = deal.campaign {
+                    mergedCampaign.periodKey = existing.periodKey
+                    mergedCampaign.progressEvents = existing.progressEvents
+                    mergedCampaign.verifiedValue = existing.verifiedValue
+                    mergedCampaign.verifiedAsOf = existing.verifiedAsOf
+                    mergedCampaign.estimatedDelta = existing.estimatedDelta
                     mergedCampaign.currentValue = existing.currentValue
-                    mergedCampaign.stage = existing.stage
-                    mergedCampaign.progressHistory = existing.progressHistory
                     mergedCampaign.linkedRewardDealIDs = existing.linkedRewardDealIDs
                     mergedCampaign.completedCycles = existing.completedCycles
                 }
                 updated.campaign = mergedCampaign
+                if updated.campaignLifecycle == nil {
+                    updated.lifecycle = .campaign(deal.isDone ? .completed : (deal.isIgnored ? .ignored : result.suggestedCampaignLifecycle))
+                }
             } else {
                 updated.campaign = nil
+                if updated.rewardLifecycle == nil {
+                    updated.lifecycle = .reward(deal.isDone ? .redeemed : (deal.isIgnored ? .ignored : .available))
+                }
             }
             if !result.issuerName.isEmpty { updated.issuerName = result.issuerName }
             updated.domain = result.domain
@@ -86,8 +95,7 @@ extension DealStore {
                 let newDeal = DealIngestionPipeline.buildDealItem(
                     from: result,
                     input: input,
-                    persistedImagePaths: [],
-                    parentDealID: parentDeal.id
+                    persistedImagePaths: []
                 )
                 deals.insert(newDeal, at: 0)
                 try? database.upsertDeal(newDeal)
@@ -162,7 +170,7 @@ extension DealStore {
             benefitSummary: "手动从扫描记录捞回，请补充关键信息",
             needsReview: true,
             aiReason: entry.aiReason.isEmpty ? "用户手动捞回" : entry.aiReason,
-            status: .unused,
+            lifecycle: .reward(.available),
             isRead: false,
             sourceKind: entry.sourceKind,
             sender: entry.sender,
@@ -540,10 +548,7 @@ extension DealStore {
                     for item in grayZone {
                         if await aiAnalyzer.judgeSameOffer(candidate: preview, existing: item.existing, settings: settings),
                            let idx = deals.firstIndex(where: { $0.id == item.existing.id }) {
-                            var merged = DeduplicationService.merge(incoming: preview, into: deals[idx])
-                            if merged.status == .unused && !merged.isDone && merged.isExpiredOrStale() {
-                                merged.status = .expired
-                            }
+                            let merged = DeduplicationService.merge(incoming: preview, into: deals[idx])
                             deals[idx] = merged
                             try? database.upsertDeal(merged)
                             recordLog(

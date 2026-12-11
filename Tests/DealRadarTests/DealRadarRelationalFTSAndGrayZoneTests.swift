@@ -16,17 +16,25 @@ struct DealRadarRelationalFTSAndGrayZoneTests {
         let dbURL = tempDir.appendingPathComponent("rel.sqlite")
         let db = try DatabaseService(databaseURL: dbURL)
 
+        let campaignID = UUID()
         let campaign = DealItem(
+            id: campaignID,
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .cny,
-                currentValue: 12_000,
                 targetValue: 20_000,
                 rewardDescription: "50元刷卡金",
-                progressHistory: [
-                    ProgressEntry(valueAfter: 12_000, delta: 5_000, note: "周末消费", sourceLabel: "手动更新")
+                progressEvents: [
+                    CampaignProgressEvent.checkpoint(
+                        dealID: campaignID,
+                        periodKey: CampaignCalendar.periodKey(for: .monthly, date: Date()),
+                        authoritativeValue: 12_000,
+                        origin: .manualCheckpoint,
+                        note: "周末消费",
+                        sourceLabel: "手动更新",
+                        hlcTimestamp: "0000000001-0000-mac"
+                    )
                 ]
             ),
             issuerName: "招商银行",
@@ -36,7 +44,7 @@ struct DealRadarRelationalFTSAndGrayZoneTests {
             actionEntries: [
                 ActionEntry(kind: .link, label: "活动链接", value: "https://cmbchina.com/m2026")
             ],
-            status: .unused,
+            lifecycle: .campaign(.inProgress),
             rawText: "招商银行月月刷累计消费满20000元返50元刷卡金"
         )
         let airlineReward = DealItem(
@@ -48,14 +56,14 @@ struct DealRadarRelationalFTSAndGrayZoneTests {
             actionEntries: [
                 ActionEntry(kind: .couponCode, label: "优惠码", value: "CA2026MILE")
             ],
-            status: .unused,
+            lifecycle: .reward(.available),
             rawText: "中国国航凤凰知音12000里程即将到期，请及时兑换"
         )
 
         try db.upsertDeal(campaign)
         try db.upsertDeal(airlineReward)
 
-        let bankCampaigns = try db.queryDeals(domain: .bank, issuerName: "招商银行", status: .unused, offerKind: .campaign)
+        let bankCampaigns = try db.queryDeals(domain: .bank, issuerName: "招商银行", lifecycle: .campaign(.inProgress), offerKind: .campaign)
         #expect(bankCampaigns.count == 1)
         #expect(bankCampaigns.first?.id == campaign.id)
 
@@ -206,7 +214,6 @@ struct DealRadarRelationalFTSAndGrayZoneTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .completed,
                 progressUnit: .cny,
                 currentValue: 20_000,
                 targetValue: 20_000,
@@ -217,7 +224,7 @@ struct DealRadarRelationalFTSAndGrayZoneTests {
             domain: .bank,
             title: "兴业月月刷达标礼",
             benefitSummary: "满2万返50",
-            status: .used
+            lifecycle: .campaign(.completed)
         )
         store.saveEditedDeal(campaign)
 
@@ -229,9 +236,9 @@ struct DealRadarRelationalFTSAndGrayZoneTests {
         )
 
         let updated = try #require(store.deals.first(where: { $0.id == campaign.id }))
-        #expect(updated.status == .unused)
+        #expect(updated.lifecycle == .campaign(.inProgress))
         #expect(updated.campaign?.currentValue == 0)
-        #expect(updated.campaign?.stage == .inProgress)
+        #expect(updated.campaignLifecycle == .inProgress)
         #expect(updated.campaign?.completedCycles.count == 1)
         #expect(updated.campaign?.completedCycles.first?.periodKey == "2026-11")
         #expect(updated.campaign?.completedCycles.first?.earnedValueCNY == 50)

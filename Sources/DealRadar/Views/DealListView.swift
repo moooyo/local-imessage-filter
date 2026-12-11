@@ -32,8 +32,8 @@ struct DealListView: View {
                             DealListRow(
                                 deal: deal,
                                 onMarkUsed: { store.markDealAsUsed(deal.id) },
-                                onRestoreUnused: { store.updateDealStatus(deal.id, status: .unused) },
-                                onIgnore: { store.updateDealStatus(deal.id, status: .ignored) }
+                                onRestoreUnused: { store.restoreDealToActive(deal.id) },
+                                onIgnore: { store.markDealAsIgnored(deal.id) }
                             )
                             .tag(deal.id)
                         }
@@ -159,9 +159,10 @@ private struct DealListRow: View {
     @State private var isHovered = false
 
     var body: some View {
+        let isActive = deal.isActionable && !deal.isEffectivelyExpired()
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .center, spacing: 6) {
-                if !deal.isRead && !deal.isDone && deal.status == .unused {
+                if !deal.isRead && isActive {
                     Circle()
                         .fill(Color.accentColor)
                         .frame(width: 6, height: 6)
@@ -176,15 +177,15 @@ private struct DealListRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
-                if deal.offerKind == .campaign, let c = deal.campaign {
-                    Text(c.recurrence == .oneTime ? c.stage.displayName : "\(c.recurrence.displayName) · \(c.stage.displayName)")
+                if deal.offerKind == .campaign, let c = deal.campaign, let stage = deal.campaignLifecycle {
+                    Text(c.recurrence == .oneTime ? stage.displayName : "\(c.recurrence.displayName) · \(stage.displayName)")
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(stageColor(c.stage))
+                        .foregroundStyle(stageColor(stage))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
-                        .background(stageColor(c.stage).opacity(0.14), in: Capsule())
+                        .background(stageColor(stage).opacity(0.14), in: Capsule())
                         .lineLimit(1)
-                } else if deal.needsReview && deal.status == .unused {
+                } else if deal.needsReview && isActive {
                     Text("待核对")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.orange)
@@ -195,7 +196,7 @@ private struct DealListRow: View {
 
                 Spacer(minLength: 4)
 
-                if isHovered && !deal.isDone && deal.status == .unused {
+                if isHovered && isActive {
                     HStack(spacing: 6) {
                         Button(action: onMarkUsed) {
                             Label(deal.offerKind == .campaign ? "完成" : "已使用", systemImage: "checkmark.circle.fill")
@@ -225,16 +226,16 @@ private struct DealListRow: View {
 
             Text(deal.title)
                 .font(.headline)
-                .foregroundStyle(!deal.isDone && deal.status == .unused ? .primary : .secondary)
+                .foregroundStyle(isActive ? .primary : .secondary)
                 .strikethrough(deal.isDone, color: .secondary.opacity(0.6))
                 .lineLimit(2)
 
             if deal.offerKind == .campaign, let c = deal.campaign, c.effectiveTarget > 0, c.progressUnit != .checklist {
                 HStack(spacing: 8) {
-                    ProgressView(value: c.progressFraction)
+                    ProgressView(value: deal.campaignProgressFraction)
                         .progressViewStyle(.linear)
                         .controlSize(.mini)
-                    Text(c.progressSummaryText)
+                    Text(deal.campaignProgressSummaryText)
                         .font(.caption2)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -265,7 +266,7 @@ private struct DealListRow: View {
             isHovered = hovering
         }
         .contextMenu {
-            if !deal.isDone && deal.status == .unused {
+            if isActive {
                 Button(deal.offerKind == .campaign ? "标为已完成" : "标为已使用", systemImage: "checkmark.circle.fill", action: onMarkUsed)
                 Button("忽略", systemImage: "eye.slash", action: onIgnore)
             } else {
@@ -281,12 +282,13 @@ private struct DealListRow: View {
         return deal.conditions.first
     }
 
-    private func stageColor(_ stage: CampaignStage) -> Color {
+    private func stageColor(_ stage: CampaignLifecycle) -> Color {
         switch stage {
         case .pendingEnrollment: .orange
         case .inProgress: .accentColor
         case .awaitingPayout: .purple
         case .completed: .green
+        case .ignored: .secondary
         }
     }
 }

@@ -75,7 +75,7 @@ struct DealDetailView: View {
 
                 Button {
                     if deal.isDone {
-                        store.updateDealStatus(deal.id, status: .unused)
+                        store.restoreDealToActive(deal.id)
                     } else {
                         store.markDealAsUsed(deal.id)
                     }
@@ -109,13 +109,13 @@ struct DealDetailView: View {
                 }
 
                 Menu {
-                    if deal.status == .ignored {
+                    if deal.isIgnored {
                         Button("恢复为待处理", systemImage: "arrow.uturn.backward") {
-                            store.updateDealStatus(deal.id, status: .unused)
+                            store.restoreDealToActive(deal.id)
                         }
                     } else {
                         Button("忽略此条目", systemImage: "eye.slash") {
-                            store.updateDealStatus(deal.id, status: .ignored)
+                            store.markDealAsIgnored(deal.id)
                         }
                     }
                     Divider()
@@ -204,7 +204,7 @@ struct DealDetailView: View {
                         .background(Color.orange.opacity(0.14), in: Capsule())
                 }
 
-                if deal.parentDealID != nil {
+                if deal.sourceKind == .snippetRescan {
                     Label("来自划词摘录", systemImage: "text.viewfinder")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -365,11 +365,14 @@ struct DealDetailView: View {
                     }
                 }
 
+                let currentStage = deal.campaignLifecycle ?? .inProgress
+                let derived = campaign.derivedProgress
+
                 Picker("活动阶段", selection: Binding(
-                    get: { campaign.stage },
-                    set: { store.updateCampaignStage(deal.id, stage: $0) }
+                    get: { currentStage },
+                    set: { store.updateCampaignLifecycle(deal.id, lifecycle: $0) }
                 )) {
-                    ForEach(CampaignStage.allCases) { stage in
+                    ForEach(CampaignLifecycle.activeStages) { stage in
                         Text(stage.displayName).tag(stage)
                     }
                 }
@@ -379,26 +382,33 @@ struct DealDetailView: View {
                 let hasNumericProgress = campaign.progressUnit != .checklist && campaign.effectiveTarget > 0
 
                 if hasNumericProgress {
+                    let fraction = deal.campaignProgressFraction
                     HStack(alignment: .firstTextBaseline) {
-                        Text(campaign.progressSummaryText)
+                        Text(deal.campaignProgressSummaryText)
                             .font(.title3.weight(.semibold))
                             .monospacedDigit()
                         Spacer()
-                        Text("\(Int(campaign.progressFraction * 100))%")
+                        Text("\(Int(fraction * 100))%")
                             .font(.callout.weight(.semibold))
                             .monospacedDigit()
-                            .foregroundStyle(campaign.progressFraction >= 1.0 ? .green : Color.accentColor)
+                            .foregroundStyle(fraction >= 1.0 ? .green : Color.accentColor)
                     }
 
-                    ProgressView(value: campaign.progressFraction)
+                    ProgressView(value: fraction)
                         .progressViewStyle(.linear)
-                        .tint(campaign.progressFraction >= 1.0 ? .green : .accentColor)
+                        .tint(fraction >= 1.0 ? .green : .accentColor)
+
+                    if !campaign.progressEvents.isEmpty {
+                        Text(derived.formattedBreakdown(unit: campaign.progressUnit))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 } else {
                     HStack(spacing: 8) {
-                        Image(systemName: campaign.stage == .completed ? "checkmark.circle.fill" : "checklist")
-                            .foregroundStyle(campaign.stage == .completed ? .green : Color.accentColor)
+                        Image(systemName: currentStage == .completed ? "checkmark.circle.fill" : "checklist")
+                            .foregroundStyle(currentStage == .completed ? .green : Color.accentColor)
                         Text(
-                            campaign.stage == .completed
+                            currentStage == .completed
                                 ? "本活动已完成"
                                 : "无固定金额门槛，可直接切换上方阶段，或粘贴银行 App 截图自动识别具体门槛与进度。"
                         )
@@ -466,7 +476,7 @@ struct DealDetailView: View {
                     .buttonStyle(.glassProminent)
                     .controlSize(.small)
 
-                    if campaign.stage != .awaitingPayout && campaign.stage != .completed {
+                    if currentStage != .awaitingPayout && currentStage != .completed {
                         Button {
                             let target = max(campaign.effectiveTarget, 1)
                             store.setCampaignProgress(
@@ -572,10 +582,11 @@ struct DealDetailView: View {
                     }
                 }
 
-                if !campaign.progressHistory.isEmpty {
+                if !campaign.progressEvents.isEmpty {
                     DisclosureGroup(isExpanded: $showProgressHistory) {
                         VStack(alignment: .leading, spacing: 6) {
-                            ForEach(campaign.progressHistory) { item in
+                            ForEach(campaign.progressEvents) { item in
+                                let isSuperseded = derived.supersededDeltaIDs.contains(item.id)
                                 HStack(spacing: 8) {
                                     Text(item.sourceLabel)
                                         .font(.caption2.weight(.medium))
@@ -584,11 +595,29 @@ struct DealDetailView: View {
                                         .padding(.vertical, 2)
                                         .background(Color.secondary.opacity(0.12), in: Capsule())
 
-                                    Text(campaign.progressUnit.format(item.valueAfter))
-                                        .font(.caption.weight(.semibold))
-                                        .monospacedDigit()
+                                    if item.kind == .checkpoint, let value = item.authoritativeValue {
+                                        Text("核对 \(campaign.progressUnit.format(value))")
+                                            .font(.caption.weight(.semibold))
+                                            .monospacedDigit()
+                                            .strikethrough(item.isExcluded)
+                                    } else if let delta = item.signedDelta {
+                                        let prefix = delta >= 0 ? "+" : "-"
+                                        Text("\(prefix)\(campaign.progressUnit.format(abs(delta)))")
+                                            .font(.caption.weight(.semibold))
+                                            .monospacedDigit()
+                                            .foregroundStyle(delta < 0 ? .orange : .primary)
+                                            .strikethrough(item.isExcluded)
+                                    }
 
-                                    if !item.note.isEmpty {
+                                    if isSuperseded {
+                                        Text("已包含于对账快照")
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                    } else if item.isExcluded {
+                                        Text("已排除")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    } else if !item.note.isEmpty {
                                         Text(item.note)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
@@ -597,25 +626,30 @@ struct DealDetailView: View {
 
                                     Spacer()
 
-                                    Text(item.timestamp, format: .dateTime.month().day().hour().minute())
+                                    Text(item.effectiveAt, format: .dateTime.month().day().hour().minute())
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
 
                                     Button {
-                                        store.deleteCampaignProgressEntry(deal.id, entryID: item.id)
+                                        store.setCampaignProgressEventExcluded(
+                                            deal.id,
+                                            eventID: item.id,
+                                            isExcluded: !item.isExcluded
+                                        )
                                     } label: {
-                                        Image(systemName: "trash")
+                                        Image(systemName: item.isExcluded ? "arrow.uturn.backward" : "minus.circle")
                                             .font(.caption2)
                                     }
                                     .buttonStyle(.plain)
                                     .foregroundStyle(.tertiary)
-                                    .help("删除此条进度记录")
+                                    .help(item.isExcluded ? "恢复计入此条记录" : "排除此条记录并重算进度")
                                 }
+                                .opacity(item.isExcluded || isSuperseded ? 0.55 : 1.0)
                             }
                         }
                         .padding(.top, 6)
                     } label: {
-                        Text("进度更新记录（\(campaign.progressHistory.count)）")
+                        Text("进度事件账本（\(campaign.progressEvents.count)）")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                     }
@@ -633,7 +667,7 @@ struct DealDetailView: View {
                                         .padding(.vertical, 2)
                                         .background(Color.accentColor.opacity(0.12), in: Capsule())
 
-                                    Text(cycle.stageAtClose.displayName)
+                                    Text(cycle.lifecycleAtClose.displayName)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
 
@@ -794,9 +828,9 @@ struct DealDetailView: View {
                             .font(.body.weight(.medium))
                     }
                     Spacer()
-                    if campaign.stage == .awaitingPayout {
+                    if deal.campaignLifecycle == .awaitingPayout {
                         Button("已到账 · 完成活动") {
-                            store.updateCampaignStage(deal.id, stage: .completed)
+                            store.updateCampaignLifecycle(deal.id, lifecycle: .completed)
                         }
                         .buttonStyle(.glassProminent)
                         .tint(.green)

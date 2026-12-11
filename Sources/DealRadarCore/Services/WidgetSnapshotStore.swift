@@ -106,8 +106,8 @@ public enum WidgetSnapshotStore {
             topRewardTitle: topReward?.title,
             topCampaignIssuer: topCampaign?.issuerName,
             topCampaignTitle: topCampaign?.title,
-            topCampaignFraction: topCampaign?.campaign?.progressFraction ?? 0,
-            topCampaignProgressText: topCampaign?.campaign?.progressSummaryText,
+            topCampaignFraction: topCampaign?.campaignProgressFraction ?? 0,
+            topCampaignProgressText: topCampaign?.campaignProgressSummaryText,
             activeCampaignSummaries: Array(summaries)
         )
     }

@@ -9,8 +9,7 @@ public struct DealSummaryRow: Identifiable, Hashable, Sendable {
     public let issuerName: String
     public let title: String
     public let benefitSummary: String
-    public let status: DealStatus
-    public let campaignStage: CampaignStage?
+    public let lifecycle: DealLifecycle
     public let expireTime: Date?
     public let discoveredAt: Date
     public let updatedAt: Date
@@ -22,8 +21,7 @@ public struct DealSummaryRow: Identifiable, Hashable, Sendable {
         issuerName: String,
         title: String,
         benefitSummary: String,
-        status: DealStatus,
-        campaignStage: CampaignStage?,
+        lifecycle: DealLifecycle,
         expireTime: Date?,
         discoveredAt: Date,
         updatedAt: Date
@@ -34,8 +32,7 @@ public struct DealSummaryRow: Identifiable, Hashable, Sendable {
         self.issuerName = issuerName
         self.title = title
         self.benefitSummary = benefitSummary
-        self.status = status
-        self.campaignStage = campaignStage
+        self.lifecycle = lifecycle
         self.expireTime = expireTime
         self.discoveredAt = discoveredAt
         self.updatedAt = updatedAt
@@ -387,7 +384,7 @@ public final class DatabaseService: @unchecked Sendable {
     public func queryDeals(
         domain: DealDomain? = nil,
         issuerName: String? = nil,
-        status: DealStatus? = nil,
+        lifecycle: DealLifecycle? = nil,
         offerKind: OfferKind? = nil,
         includeDeleted: Bool = false
     ) throws -> [DealItem] {
@@ -403,9 +400,9 @@ public final class DatabaseService: @unchecked Sendable {
                 clauses.append("issuer_name = ?")
                 bindings.append(issuerName)
             }
-            if let status {
+            if let lifecycle {
                 clauses.append("status = ?")
-                bindings.append(status.rawValue)
+                bindings.append(lifecycle.rawColumnValue)
             }
             if let offerKind {
                 clauses.append("offer_kind = ?")
@@ -490,7 +487,7 @@ public final class DatabaseService: @unchecked Sendable {
     /// SQL-projected summary query reading indexed columns directly without decoding full JSON payloads.
     public func queryDealSummaries(
         domain: DealDomain? = nil,
-        status: DealStatus? = nil,
+        lifecycle: DealLifecycle? = nil,
         offerKind: OfferKind? = nil,
         limit: Int = 500
     ) throws -> [DealSummaryRow] {
@@ -502,9 +499,9 @@ public final class DatabaseService: @unchecked Sendable {
                 clauses.append("domain = ?")
                 bindings.append(domain.rawValue)
             }
-            if let status {
+            if let lifecycle {
                 clauses.append("status = ?")
-                bindings.append(status.rawValue)
+                bindings.append(lifecycle.rawColumnValue)
             }
             if let offerKind {
                 clauses.append("offer_kind = ?")
@@ -541,10 +538,9 @@ public final class DatabaseService: @unchecked Sendable {
                       let titleStr = sqlite3_column_text(stmt, 4),
                       let benefitStr = sqlite3_column_text(stmt, 5),
                       let statusStr = sqlite3_column_text(stmt, 6),
-                      let st = DealStatus(rawValue: String(cString: statusStr)) else {
+                      let lc = DealLifecycle(offerKind: kind, rawValue: String(cString: statusStr)) else {
                     continue
                 }
-                let stage: CampaignStage? = sqlite3_column_text(stmt, 7).flatMap { CampaignStage(rawValue: String(cString: $0)) }
                 let expire: Date? = sqlite3_column_type(stmt, 8) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 8))
                 let discovered = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 9))
                 let updated = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 10))
@@ -555,8 +551,7 @@ public final class DatabaseService: @unchecked Sendable {
                     issuerName: String(cString: issuerStr),
                     title: String(cString: titleStr),
                     benefitSummary: String(cString: benefitStr),
-                    status: st,
-                    campaignStage: stage,
+                    lifecycle: lc,
                     expireTime: expire,
                     discoveredAt: discovered,
                     updatedAt: updated
@@ -571,10 +566,10 @@ public final class DatabaseService: @unchecked Sendable {
         try queue.sync {
             let sql = """
             SELECT domain, issuer_name,
-                   SUM(CASE WHEN status = 'unused' AND COALESCE(campaign_stage, '') != 'completed' THEN 1 ELSE 0 END) AS active_count,
+                   SUM(CASE WHEN status IN ('available', 'pending_enrollment', 'in_progress', 'awaiting_payout') THEN 1 ELSE 0 END) AS active_count,
                    COUNT(*) AS total_count
             FROM deals
-            WHERE is_deleted = 0 AND status != 'expired'
+            WHERE is_deleted = 0
             GROUP BY domain, issuer_name
             ORDER BY active_count DESC, total_count DESC, issuer_name ASC;
             """
@@ -708,8 +703,8 @@ public final class DatabaseService: @unchecked Sendable {
             bindText(stmt, index: 4, value: normalized.issuerName)
             bindText(stmt, index: 5, value: normalized.title)
             bindText(stmt, index: 6, value: normalized.benefitSummary)
-            bindText(stmt, index: 7, value: normalized.status.rawValue)
-            bindOptionalText(stmt, index: 8, value: normalized.campaign?.stage.rawValue)
+            bindText(stmt, index: 7, value: normalized.lifecycle.rawColumnValue)
+            bindOptionalText(stmt, index: 8, value: normalized.campaignLifecycle?.rawValue)
             if let expireTime = normalized.expireTime {
                 sqlite3_bind_double(stmt, 9, expireTime.timeIntervalSince1970)
             } else {
@@ -787,7 +782,7 @@ public final class DatabaseService: @unchecked Sendable {
     private func syncProgressEntriesSync(for deal: DealItem) throws {
         let dealID = deal.id.uuidString
         try deleteByDealIDSync(table: "deal_progress_entries", dealID: dealID)
-        guard let history = deal.campaign?.progressHistory, !history.isEmpty else { return }
+        guard let events = deal.campaign?.progressEvents, !events.isEmpty else { return }
 
         let sql = """
         INSERT INTO deal_progress_entries (id, deal_id, timestamp, value_after, delta, note, source_label)
@@ -797,20 +792,20 @@ public final class DatabaseService: @unchecked Sendable {
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
         defer { sqlite3_finalize(stmt) }
 
-        for entry in history {
+        for event in events {
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
-            bindText(stmt, index: 1, value: entry.id.uuidString)
+            bindText(stmt, index: 1, value: event.id.uuidString)
             bindText(stmt, index: 2, value: dealID)
-            sqlite3_bind_double(stmt, 3, entry.timestamp.timeIntervalSince1970)
-            sqlite3_bind_double(stmt, 4, entry.valueAfter)
-            if let delta = entry.delta {
+            sqlite3_bind_double(stmt, 3, event.effectiveAt.timeIntervalSince1970)
+            sqlite3_bind_double(stmt, 4, event.authoritativeValue ?? deal.campaign?.currentValue ?? 0)
+            if let delta = event.signedDelta {
                 sqlite3_bind_double(stmt, 5, delta)
             } else {
                 sqlite3_bind_null(stmt, 5)
             }
-            bindText(stmt, index: 6, value: entry.note)
-            bindText(stmt, index: 7, value: entry.sourceLabel)
+            bindText(stmt, index: 6, value: event.note)
+            bindText(stmt, index: 7, value: event.sourceLabel)
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
         }
     }
@@ -840,7 +835,7 @@ public final class DatabaseService: @unchecked Sendable {
             sqlite3_bind_double(stmt, 4, cycle.completedAt.timeIntervalSince1970)
             sqlite3_bind_double(stmt, 5, cycle.finalValue)
             sqlite3_bind_double(stmt, 6, cycle.targetValue)
-            bindText(stmt, index: 7, value: cycle.stageAtClose.rawValue)
+            bindText(stmt, index: 7, value: cycle.lifecycleAtClose.rawValue)
             if let earned = cycle.earnedValueCNY {
                 sqlite3_bind_double(stmt, 8, earned)
             } else {
@@ -1669,9 +1664,9 @@ public final class DatabaseService: @unchecked Sendable {
         var lines: [String] = ["# DealRadar 优惠归档导出", ""]
         for deal in deals {
             lines.append("## [\(deal.offerKind.displayName)] \(deal.issuerName) · \(deal.title)")
-            lines.append("- **状态**: \(deal.status.displayName) | **所属**: \(deal.domain.displayName)")
+            lines.append("- **状态**: \(deal.isEffectivelyExpired() ? "已过期" : deal.lifecycle.displayName) | **所属**: \(deal.domain.displayName)")
             if deal.offerKind == .campaign, let c = deal.campaign {
-                lines.append("- **活动进度**: \(c.stage.displayName) · \(c.progressSummaryText)（\(c.recurrence.displayName)）")
+                lines.append("- **活动进度**: \(deal.lifecycle.displayName) · \(deal.campaignProgressSummaryText)（\(c.recurrence.displayName)）")
                 if !c.rewardDescription.isEmpty {
                     lines.append("- **达标奖励**: \(c.rewardDescription)")
                 }

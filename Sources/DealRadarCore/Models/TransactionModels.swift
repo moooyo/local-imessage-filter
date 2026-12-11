@@ -88,6 +88,7 @@ public enum TransactionMatchStatus: String, Codable, CaseIterable, Hashable, Sen
     case applied
     case rejected
     case reverted
+    case superseded
 }
 
 public struct UserCard: Identifiable, Codable, Hashable, Sendable {

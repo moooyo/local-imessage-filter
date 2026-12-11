@@ -57,28 +57,28 @@ struct DealRadarSyncMetadataTests {
         let t1 = t0.addingTimeInterval(60)
         let t2 = t0.addingTimeInterval(120)
 
-        let entryA = ProgressEntry(timestamp: t0, valueAfter: 5_000, delta: 5_000, note: "Mac 记账", sourceLabel: "手动更新")
-        let entryB = ProgressEntry(timestamp: t1, valueAfter: 12_000, delta: 7_000, note: "iPhone 截图", sourceLabel: "截图识别更新")
-        let cycleOct = CampaignCycleRecord(periodKey: "2026-10", completedAt: t0, finalValue: 20_000, targetValue: 20_000, stageAtClose: .completed, earnedValueCNY: 50, earnedSummary: "50元立减金")
-
         let id = UUID()
+        let hlcA = HybridLogicalClock(date: t0, logical: 1, nodeID: "mac").encodedString
+        let hlcB = HybridLogicalClock(date: t1, logical: 1, nodeID: "ios").encodedString
+        let eventA = CampaignProgressEvent.delta(dealID: id, periodKey: "2026-11", signedDelta: 5_000, effectiveAt: t0, origin: .manualDelta, note: "Mac 记账", sourceLabel: "手动更新", hlcTimestamp: hlcA)
+        let eventB = CampaignProgressEvent.checkpoint(dealID: id, periodKey: "2026-11", authoritativeValue: 12_000, asOf: t1, origin: .screenshotCheckpoint, note: "iPhone 截图", sourceLabel: "截图识别更新", hlcTimestamp: hlcB)
+        let cycleOct = CampaignCycleRecord(periodKey: "2026-10", completedAt: t0, finalValue: 20_000, targetValue: 20_000, lifecycleAtClose: .completed, earnedValueCNY: 50, earnedSummary: "50元立减金")
+
         let macLocal = DealItem(
             id: id,
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .cny,
-                currentValue: 5_000,
                 targetValue: 20_000,
                 periodKey: "2026-11",
-                progressHistory: [entryA],
+                progressEvents: [eventA],
                 completedCycles: [cycleOct]
             ),
             issuerName: "兴业银行",
             domain: .bank,
             title: "兴业月月刷",
-            status: .unused,
+            lifecycle: .campaign(.inProgress),
             discoveredAt: t0,
             updatedAt: t1
         )
@@ -88,30 +88,28 @@ struct DealRadarSyncMetadataTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .completed,
                 progressUnit: .cny,
-                currentValue: 12_000,
                 targetValue: 20_000,
                 periodKey: "2026-11",
-                progressHistory: [entryB],
+                progressEvents: [eventB],
                 completedCycles: []
             ),
             issuerName: "兴业银行",
             domain: .bank,
             title: "兴业月月刷",
-            status: .used,
+            lifecycle: .campaign(.completed),
             discoveredAt: t0,
             updatedAt: t0,
             userEdited: true
         )
 
-        // Even though Mac's non-edited timestamp is newer, iPhone's `.used` redemption wins monotonically
-        // AND both progress entries + Mac's archived cycle ledger survive via set union!
+        // Even though Mac's non-edited timestamp is newer, iPhone's `.completed` lifecycle wins monotonically,
+        // checkpoint B supersedes earlier delta A (deriving 12_000 without double-counting), and both events + Mac's cycle survive!
         let merged = SyncMergeService.merge(local: macLocal, remote: iphoneRemote)
-        #expect(merged.status == .used)
-        #expect(merged.campaign?.stage == .completed)
+        #expect(merged.isDone == true)
+        #expect(merged.campaignLifecycle == .completed)
         #expect(merged.campaign?.currentValue == 12_000)
-        #expect(merged.campaign?.progressHistory.count == 2)
+        #expect(merged.campaign?.progressEvents.count == 2)
         #expect(merged.campaign?.completedCycles.count == 1)
 
         // Newer remote tombstone deletes older local deal.
@@ -142,19 +140,19 @@ struct DealRadarSyncMetadataTests {
             issuerName: "中国国航",
             domain: .airline,
             title: "国航机票立减券",
-            status: .unused
+            lifecycle: .reward(.available)
         )
         try db.upsertDeal(deal)
         try db.markDealsSynced(ids: [deal.id])
 
         var remoteUsed = deal
-        remoteUsed.status = .used
+        remoteUsed.lifecycle = .reward(.redeemed)
         remoteUsed.userEdited = true
         remoteUsed.updatedAt = Date().addingTimeInterval(30)
 
         let resolved = try db.applyRemoteDeal(remoteUsed)
-        #expect(resolved.status == .used)
-        #expect(try db.loadAllDeals().first?.status == .used)
+        #expect(resolved.lifecycle == .reward(.redeemed))
+        #expect(try db.loadAllDeals().first?.lifecycle == .reward(.redeemed))
         // Exact match with remote means no push-back loop is triggered.
         #expect(try db.loadDirtyDeals().isEmpty)
     }

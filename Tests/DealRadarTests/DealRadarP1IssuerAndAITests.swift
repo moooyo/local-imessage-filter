@@ -59,7 +59,6 @@ struct DealRadarP1IssuerAndAITests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .cny,
                 currentValue: 5_000,
                 targetValue: 10_000,
@@ -110,7 +109,7 @@ struct DealRadarP1IssuerAndAITests {
             issuerName: "中国农业银行",
             domain: .bank,
             title: "农行消费进阶享多倍福气值",
-            status: .unused,
+            lifecycle: .campaign(.inProgress),
             rawText: "【中国农业银行】消费进阶享多倍福气值，累计消费满2万元达标",
             userEdited: true
         )
@@ -119,7 +118,7 @@ struct DealRadarP1IssuerAndAITests {
             issuerName: "中国银行",
             domain: .bank,
             title: "中行信用卡分期费率5折",
-            status: .ignored,
+            lifecycle: .reward(.ignored),
             rawText: "【中国银行】账单分期手续费限时5折优惠",
             userEdited: true
         )
@@ -128,7 +127,7 @@ struct DealRadarP1IssuerAndAITests {
             issuerName: "中国农业银行",
             domain: .bank,
             title: "农行消费进阶享多倍福气值",
-            status: .unused,
+            lifecycle: .reward(.available),
             rawText: "【中国农业银行】消费进阶享多倍福气值",
             userEdited: false
         )

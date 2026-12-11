@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
 public enum DealRecordCodec {
     public static let zoneName = "DealRadarZone"
     public static let dealRecordType = "DealRecord"
-    public static let currentRecordSchemaVersion: Int64 = 2
+    public static let currentRecordSchemaVersion: Int64 = 3
 
     public static var zoneID: CKRecordZone.ID {
         CKRecordZone.ID(zoneName: zoneName, ownerName: CKCurrentUserDefaultName)
@@ -99,12 +99,12 @@ public enum DealRecordCodec {
         record["isDeleted"] = (deal.isDeleted ? 1 : 0) as CKRecordValue
         record["deletedAt"] = deal.deletedAt as CKRecordValue?
         record["mergedIntoID"] = deal.mergedIntoID?.uuidString as CKRecordValue?
-        record["status"] = deal.status.rawValue as CKRecordValue
+        record["lifecycleState"] = deal.lifecycle.rawColumnValue as CKRecordValue
         record["offerKind"] = deal.offerKind.rawValue as CKRecordValue
         record["issuerName"] = deal.issuerName as CKRecordValue
         record["expireTime"] = deal.expireTime as CKRecordValue?
-        // v2 stores full deal payload (containing raw SMS text, OCR text, and coupon codes) inside
-        // CloudKit's end-to-end `encryptedValues` container instead of plaintext fields.
+        // v3 stores full normalized DealItem (with unified DealLifecycle & event-sourced progress ledger)
+        // inside CloudKit's end-to-end `encryptedValues` container (never plaintext `payloadJSON`).
         record.encryptedValues["encryptedPayloadJSON"] = payloadData
         record["payloadJSON"] = nil
 
@@ -117,16 +117,15 @@ public enum DealRecordCodec {
         return record
     }
 
-    /// Decodes a `CKRecord` into a local `DealItem`, supporting both v2 `encryptedValues` and legacy v1 plaintext payloads,
-    /// and immediately copying any downloaded `CKAsset` files out of CloudKit's ephemeral cache into `attachmentsDirectory`.
+    /// Decodes a v3 encrypted `CKRecord` into a local `DealItem`, immediately copying any downloaded
+    /// `CKAsset` files out of CloudKit's ephemeral cache into `attachmentsDirectory`.
     public static func decode(
         record: CKRecord,
         attachmentsDirectory: URL
     ) throws -> DealItem {
-        guard let payloadData = (record.encryptedValues["encryptedPayloadJSON"] as? Data)
-            ?? (record["payloadJSON"] as? Data) else {
+        guard let payloadData = record.encryptedValues["encryptedPayloadJSON"] as? Data else {
             throw NSError(domain: "DealRadar.Sync", code: 422, userInfo: [
-                NSLocalizedDescriptionKey: "Missing encryptedPayloadJSON/payloadJSON in DealRecord \(record.recordID.recordName)"
+                NSLocalizedDescriptionKey: "Missing encryptedPayloadJSON in DealRecord \(record.recordID.recordName)"
             ])
         }
 

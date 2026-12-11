@@ -172,7 +172,7 @@ private struct ActiveCampaignsTab: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                Text(campaign.stage.displayName)
+                                Text(deal.lifecycle.displayName)
                                     .font(.caption2.weight(.medium))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 2)
@@ -181,8 +181,8 @@ private struct ActiveCampaignsTab: View {
                             Text(deal.title)
                                 .font(.body.weight(.medium))
                             if campaign.progressUnit != .checklist && campaign.effectiveTarget > 0 {
-                                ProgressView(value: campaign.progressFraction)
-                                Text(campaign.progressSummaryText)
+                                ProgressView(value: deal.campaignProgressFraction)
+                                Text(deal.campaignProgressSummaryText)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
@@ -290,7 +290,7 @@ private struct ArchivedDealsView: View {
         List(store.archivedDeals) { deal in
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(deal.issuerName) · \(deal.status.displayName)")
+                    Text("\(deal.issuerName) · \(deal.isEffectivelyExpired() ? "已过期" : deal.lifecycle.displayName)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(deal.title)

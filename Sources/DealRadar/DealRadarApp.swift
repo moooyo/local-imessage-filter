@@ -56,7 +56,7 @@ struct DealRadarApp: App {
                 Button("标为已使用 / 已完成") {
                     if let deal = store.selectedDeal {
                         if deal.isDone {
-                            store.updateDealStatus(deal.id, status: .unused)
+                            store.restoreDealToActive(deal.id)
                         } else {
                             store.markDealAsUsed(deal.id)
                         }

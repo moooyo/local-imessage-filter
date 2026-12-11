@@ -109,31 +109,39 @@ struct DealDetailSheet: View {
     @ViewBuilder
     private func campaignProgressSection(for deal: DealItem) -> some View {
         let campaign = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
+        let currentStage = deal.campaignLifecycle ?? .inProgress
+        let derived = campaign.derivedProgress
         Section("活动进度") {
             Picker("阶段", selection: Binding(
-                get: { campaign.stage },
-                set: { store.updateCampaignStage(deal.id, stage: $0) }
+                get: { currentStage },
+                set: { store.updateCampaignLifecycle(deal.id, lifecycle: $0) }
             )) {
-                ForEach(CampaignStage.allCases) { stage in
+                ForEach(CampaignLifecycle.activeStages) { stage in
                     Text(stage.displayName).tag(stage)
                 }
             }
             .pickerStyle(.segmented)
 
             if campaign.progressUnit != .checklist && campaign.effectiveTarget > 0 {
+                let fraction = deal.campaignProgressFraction
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text(campaign.progressSummaryText)
+                        Text(deal.campaignProgressSummaryText)
                             .font(.headline)
                             .monospacedDigit()
                         Spacer()
-                        Text("\(Int(campaign.progressFraction * 100))%")
+                        Text("\(Int(fraction * 100))%")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(campaign.progressFraction >= 1 ? .green : Color.accentColor)
+                            .foregroundStyle(fraction >= 1 ? .green : Color.accentColor)
                             .monospacedDigit()
                     }
-                    ProgressView(value: campaign.progressFraction)
-                        .tint(campaign.progressFraction >= 1 ? .green : .accentColor)
+                    ProgressView(value: fraction)
+                        .tint(fraction >= 1 ? .green : .accentColor)
+                    if !campaign.progressEvents.isEmpty {
+                        Text(derived.formattedBreakdown(unit: campaign.progressUnit))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -280,7 +288,7 @@ struct DealDetailSheet: View {
     @ViewBuilder
     private func actionsSection(for deal: DealItem) -> some View {
         Section {
-            if deal.isDone || deal.status == .ignored {
+            if deal.isDone || deal.isIgnored || deal.isEffectivelyExpired() {
                 Button {
                     store.restoreAsUnused(deal.id)
                     dismiss()

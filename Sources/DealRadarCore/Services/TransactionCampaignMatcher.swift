@@ -34,18 +34,19 @@ public enum TransactionCampaignMatcher {
         for deal in deals {
             guard deal.offerKind == .campaign,
                   !deal.isDeleted,
-                  deal.status == .unused,
+                  !deal.isEffectivelyExpired(now: transaction.transactionTime),
+                  let campaignLifecycle = deal.campaignLifecycle,
                   let campaign = deal.campaign else {
                 continue
             }
 
-            // Stage eligibility: debits only advance in-progress campaigns; refunds/reversals
+            // Lifecycle eligibility: debits only advance in-progress campaigns; refunds/reversals
             // can also roll back awaitingPayout campaigns before reward completion.
             switch transaction.direction {
             case .debit:
-                guard campaign.stage == .inProgress else { continue }
+                guard campaignLifecycle == .inProgress else { continue }
             case .refund, .reversal:
-                guard campaign.stage == .inProgress || campaign.stage == .awaitingPayout else { continue }
+                guard campaignLifecycle == .inProgress || campaignLifecycle == .awaitingPayout else { continue }
             }
 
             // Skip non-numeric / variable-ratio units (checklist and points).
@@ -65,7 +66,11 @@ public enum TransactionCampaignMatcher {
             if let expireTime = deal.expireTime, transaction.transactionTime > expireTime {
                 continue
             }
-            let eventPeriodKey = campaign.recurrence.currentPeriodKey(date: transaction.transactionTime)
+            let eventPeriodKey = CampaignCalendar.periodKey(
+                for: campaign.recurrence,
+                date: transaction.transactionTime,
+                timeZoneID: campaign.timezoneID
+            )
             guard !campaign.periodKey.isEmpty, eventPeriodKey == campaign.periodKey else {
                 continue
             }
@@ -242,31 +247,13 @@ public enum TransactionCampaignMatcher {
         return proposals
     }
 
-    /// Applies a matched transaction proposal to a campaign deal, updating `currentValue`,
-    /// transitioning `stage` forward or backward across `effectiveTarget`, and prepending an auditable `ProgressEntry`.
+    /// Applies a matched transaction proposal to a campaign deal by appending a signed `.delta`
+    /// `CampaignProgressEvent` and re-deriving progress and lifecycle cleanly.
     @discardableResult
     public static func applyMatch(
         _ proposal: TransactionMatchProposal,
         to deal: inout DealItem
-    ) -> ProgressEntry {
-        var campaign = deal.campaign ?? CampaignDetails(progressUnit: proposal.unit)
-
-        let updatedValue = max(0, campaign.currentValue + proposal.deltaValue)
-        campaign.currentValue = updatedValue
-
-        let target = campaign.effectiveTarget
-        if target > 0 {
-            if proposal.deltaValue > 0,
-               updatedValue >= target,
-               campaign.stage == .inProgress {
-                campaign.stage = .awaitingPayout
-            } else if proposal.deltaValue < 0,
-                      updatedValue < target,
-                      campaign.stage == .awaitingPayout {
-                campaign.stage = .inProgress
-            }
-        }
-
+    ) -> CampaignProgressEvent {
         var noteParts: [String] = []
         if proposal.transaction.direction.isNegative {
             noteParts.append(proposal.transaction.direction.displayName)
@@ -283,23 +270,23 @@ public enum TransactionCampaignMatcher {
         }
 
         let sourceLabel = proposal.deltaValue < 0 ? "自动冲正" : "自动入账"
-        let entry = ProgressEntry(
+        let origin: ProgressEventOrigin = proposal.deltaValue < 0
+            ? .transactionReversalDelta
+            : .autoTransactionDelta
+        return applyDelta(
+            deltaValue: proposal.deltaValue,
+            unit: proposal.unit,
             timestamp: proposal.transaction.transactionTime,
-            valueAfter: updatedValue,
-            delta: proposal.deltaValue,
             note: noteParts.joined(separator: " · "),
             sourceLabel: sourceLabel,
-            transactionEventID: proposal.transaction.id
+            transactionEventID: proposal.transaction.id,
+            origin: origin,
+            to: &deal
         )
-
-        campaign.progressHistory.insert(entry, at: 0)
-        deal.campaign = campaign
-        deal.updatedAt = Date()
-
-        return entry
     }
 
-    /// Applies a confirmed `TransactionMatchRecord` (or negative revert delta) to a campaign deal.
+    /// Applies a confirmed `TransactionMatchRecord` (or negative reversal delta) to a campaign deal
+    /// by appending an immutable `.delta` `CampaignProgressEvent` and re-deriving progress + lifecycle.
     @discardableResult
     public static func applyDelta(
         deltaValue: Double,
@@ -308,33 +295,67 @@ public enum TransactionCampaignMatcher {
         note: String,
         sourceLabel: String,
         transactionEventID: UUID?,
+        origin: ProgressEventOrigin? = nil,
+        hlcTimestamp: String? = nil,
         to deal: inout DealItem
-    ) -> ProgressEntry {
+    ) -> CampaignProgressEvent {
         var campaign = deal.campaign ?? CampaignDetails(progressUnit: unit)
-        let updatedValue = max(0, campaign.currentValue + deltaValue)
-        campaign.currentValue = updatedValue
+        let eventOrigin = origin ?? (deltaValue < 0 ? .transactionReversalDelta : .autoTransactionDelta)
+        let resolvedHLC = hlcTimestamp ?? HybridLogicalClock.tick(
+            previous: deal.hlcTimestamp.flatMap(HybridLogicalClock.parse),
+            now: timestamp,
+            nodeID: "local"
+        ).encodedString
 
-        let target = campaign.effectiveTarget
-        if target > 0 {
-            if deltaValue > 0, updatedValue >= target, campaign.stage == .inProgress {
-                campaign.stage = .awaitingPayout
-            } else if deltaValue < 0, updatedValue < target, campaign.stage == .awaitingPayout {
-                campaign.stage = .inProgress
-            }
-        }
-
-        let entry = ProgressEntry(
-            timestamp: timestamp,
-            valueAfter: updatedValue,
-            delta: deltaValue,
+        let event = CampaignProgressEvent.delta(
+            dealID: deal.id,
+            periodKey: campaign.periodKey,
+            signedDelta: deltaValue,
+            effectiveAt: timestamp,
+            origin: eventOrigin,
+            transactionEventID: transactionEventID,
             note: note,
             sourceLabel: sourceLabel,
-            transactionEventID: transactionEventID
+            createdAt: timestamp,
+            hlcTimestamp: resolvedHLC
         )
-        campaign.progressHistory.insert(entry, at: 0)
+        campaign.progressEvents.insert(event, at: 0)
+        let derived = campaign.recomputeDerivedProgress()
+
+        let currentLifecycle = deal.campaignLifecycle ?? .inProgress
+        let reconciled = CampaignProgressLedger.reconcileCampaignLifecycle(
+            current: currentLifecycle,
+            derived: derived
+        )
+        deal.lifecycle = .campaign(reconciled)
         deal.campaign = campaign
+        deal.hlcTimestamp = resolvedHLC
         deal.updatedAt = Date()
-        return entry
+        return event
+    }
+
+    /// Transitions pending transaction matches for `(dealID, periodKey)` at or before a screenshot
+    /// checkpoint's `asOf` cutoff from `.pendingConfirm` to `.superseded`, preventing duplicate prompts.
+    @discardableResult
+    public static func supersedePendingMatches(
+        in matches: inout [TransactionMatchRecord],
+        dealID: UUID,
+        periodKey: String,
+        asOf cutoff: Date
+    ) -> [UUID] {
+        let normalizedCutoff = CampaignProgressEvent.truncateToWholeSecond(cutoff)
+        var supersededIDs: [UUID] = []
+        for idx in matches.indices {
+            guard matches[idx].dealID == dealID,
+                  matches[idx].periodKey == periodKey,
+                  matches[idx].status == .pendingConfirm,
+                  CampaignProgressEvent.truncateToWholeSecond(matches[idx].matchedAt) <= normalizedCutoff else {
+                continue
+            }
+            matches[idx].status = .superseded
+            supersededIDs.append(matches[idx].id)
+        }
+        return supersededIDs
     }
 
     /// Deterministically pre-populates `CampaignAutoMatchRules` from raw campaign text & extracted conditions

@@ -31,7 +31,6 @@ struct DealRadarSyncTests {
             offerKind: .campaign,
             campaign: CampaignDetails(
                 recurrence: .monthly,
-                stage: .inProgress,
                 progressUnit: .cny,
                 currentValue: 15_000,
                 targetValue: 20_000,
@@ -41,7 +40,7 @@ struct DealRadarSyncTests {
                         periodKey: "2026-10",
                         finalValue: 20_000,
                         targetValue: 20_000,
-                        stageAtClose: .completed,
+                        lifecycleAtClose: .completed,
                         earnedValueCNY: 50,
                         earnedSummary: "50元刷卡金"
                     )
@@ -258,7 +257,7 @@ struct DealRadarSyncTests {
         try db.saveSyncedImageManifest(manifest, for: deal.id)
 
         // Subsequent scalar-only edit reuses persisted manifest -> imageAssets is omitted (zero re-upload).
-        deal.status = .used
+        deal.lifecycle = .reward(.redeemed)
         let secondRecord = try DealRecordCodec.encode(
             deal: deal,
             existingSystemFields: db.loadCloudKitSystemFields(for: deal.id),
@@ -267,7 +266,7 @@ struct DealRadarSyncTests {
         )
         #expect(secondRecord["imageAssets"] == nil)
         #expect(secondRecord["imageManifestJSON"] == nil)
-        #expect((secondRecord["status"] as? String) == DealStatus.used.rawValue)
+        #expect((secondRecord["lifecycleState"] as? String) == RewardLifecycle.redeemed.rawValue)
     }
 
     @Test("Remote deletion with markSyncDirty=false does not trigger a CloudKit push-back loop")
@@ -307,7 +306,6 @@ struct DealRadarSyncTests {
         let campaign = DealItem(
             offerKind: .campaign,
             campaign: CampaignDetails(
-                stage: .inProgress,
                 progressUnit: .cny,
                 currentValue: 12_000,
                 targetValue: 20_000

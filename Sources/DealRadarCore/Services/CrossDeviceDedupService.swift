@@ -54,7 +54,7 @@ public enum CrossDeviceDedupService {
                 }
                 let candidate = active[i]
                 let peer = active[j]
-                let match = DeduplicationService.findDuplicate(for: peer, in: [candidate])
+                let match = DeduplicationService.findDuplicate(for: peer, in: [candidate], now: now)
                 let isDuplicate: Bool
                 switch match {
                 case .unique:
@@ -71,9 +71,16 @@ public enum CrossDeviceDedupService {
                 let (winnerBase, loserBase) = canonicalWinner(candidate, peer)
                 let dedupMerged = DeduplicationService.merge(incoming: loserBase, into: winnerBase)
 
-                // Combine monotonic redemption, user edits, images, and append-only campaign histories via SyncMergeService.
+                // Combine lifecycle, user edits, images, and event-sourced campaign ledgers via SyncMergeService.
+                // Re-parent all loser progress events onto the canonical winner's UUID before CRDT merging.
                 var loserAligned = loserBase
                 loserAligned.id = winnerBase.id
+                if var loserCampaign = loserAligned.campaign {
+                    loserCampaign.progressEvents = loserCampaign.progressEvents.map {
+                        $0.reparented(to: winnerBase.id)
+                    }
+                    loserAligned.campaign = loserCampaign
+                }
                 var mergedWinner = SyncMergeService.merge(local: dedupMerged, remote: loserAligned)
                 mergedWinner.isDeleted = false
                 mergedWinner.deletedAt = nil

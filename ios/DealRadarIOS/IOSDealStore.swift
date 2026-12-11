@@ -55,7 +55,7 @@ public final class IOSDealStore {
                 self.reloadDeals()
                 let leadHours = self.database.loadSettings().expiryReminderLeadTime.rawValue
                 for deal in applied {
-                    if deal.isDeleted || deal.status != .unused || deal.isDone {
+                    if deal.isDeleted || !deal.isActionable {
                         self.notifications.cancelReminders(for: deal.id)
                     } else {
                         self.notifications.scheduleExpiryReminder(for: deal, leadHours: leadHours)
@@ -153,8 +153,9 @@ public final class IOSDealStore {
     }
 
     public var archivedDeals: [DealItem] {
-        deals
-            .filter { $0.isDone || $0.status == .ignored || $0.status == .expired }
+        let now = Date()
+        return deals
+            .filter { $0.isDone || $0.isIgnored || $0.isEffectivelyExpired(now: now) }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
@@ -177,12 +178,12 @@ public final class IOSDealStore {
 
     public func markAsUsed(_ dealID: UUID) {
         guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        deals[idx].status = .used
+        let now = Date()
+        deals[idx].lifecycle = deals[idx].offerKind == .campaign ? .campaign(.completed) : .reward(.redeemed)
+        deals[idx].lifecycleChangedAt = now
         deals[idx].isRead = true
         deals[idx].userEdited = true
-        if deals[idx].offerKind == .campaign {
-            deals[idx].campaign?.stage = .completed
-        }
+        deals[idx].updatedAt = now
         try? database.upsertDeal(deals[idx])
         notifications.cancelReminders(for: dealID)
         syncCoordinator.enqueueLocalDirtyDeals()
@@ -192,9 +193,12 @@ public final class IOSDealStore {
 
     public func markAsIgnored(_ dealID: UUID) {
         guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        deals[idx].status = .ignored
+        let now = Date()
+        deals[idx].lifecycle = deals[idx].offerKind == .campaign ? .campaign(.ignored) : .reward(.ignored)
+        deals[idx].lifecycleChangedAt = now
         deals[idx].isRead = true
         deals[idx].userEdited = true
+        deals[idx].updatedAt = now
         try? database.upsertDeal(deals[idx])
         notifications.cancelReminders(for: dealID)
         syncCoordinator.enqueueLocalDirtyDeals()
@@ -204,11 +208,12 @@ public final class IOSDealStore {
 
     public func restoreAsUnused(_ dealID: UUID) {
         guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        deals[idx].status = .unused
+        let now = Date()
+        deals[idx].lifecycle = deals[idx].offerKind == .campaign ? .campaign(.inProgress) : .reward(.available)
+        deals[idx].lifecycleChangedAt = now
+        deals[idx].restoreEpoch += 1
         deals[idx].userEdited = true
-        if deals[idx].offerKind == .campaign, deals[idx].campaign?.stage == .completed {
-            deals[idx].campaign?.stage = .inProgress
-        }
+        deals[idx].updatedAt = now
         try? database.upsertDeal(deals[idx])
         let leadHours = database.loadSettings().expiryReminderLeadTime.rawValue
         notifications.scheduleExpiryReminder(for: deals[idx], leadHours: leadHours)
@@ -226,43 +231,92 @@ public final class IOSDealStore {
         showToast("已删除并同步")
     }
 
-    public func updateCampaignStage(_ dealID: UUID, stage: CampaignStage) {
+    public func updateCampaignLifecycle(_ dealID: UUID, lifecycle: CampaignLifecycle) {
         guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
+        let now = Date()
+        let wasDone = deals[idx].isDone
         var details = deals[idx].campaign ?? CampaignDetails(rewardDescription: deals[idx].benefitSummary)
-        details.stage = stage
-        if stage == .awaitingPayout || stage == .completed {
+        let hlc = HybridLogicalClock.tick(
+            previous: deals[idx].hlcTimestamp.flatMap(HybridLogicalClock.parse),
+            now: now,
+            nodeID: "ios"
+        ).encodedString
+        if lifecycle == .awaitingPayout || lifecycle == .completed {
             let target = details.effectiveTarget
             if target > 0 && details.currentValue < target {
-                details.currentValue = target
+                let cp = CampaignProgressEvent.checkpoint(
+                    dealID: dealID,
+                    periodKey: details.periodKey,
+                    authoritativeValue: target,
+                    asOf: now,
+                    origin: .manualCheckpoint,
+                    note: "iPhone 切换至「\(lifecycle.displayName)」",
+                    sourceLabel: "iPhone 阶段切换",
+                    createdAt: now,
+                    hlcTimestamp: hlc
+                )
+                details.progressEvents.insert(cp, at: 0)
+                details.recomputeDerivedProgress()
             }
         }
         deals[idx].campaign = details
-        deals[idx].status = (stage == .completed) ? .used : .unused
+        deals[idx].lifecycle = .campaign(lifecycle)
+        deals[idx].lifecycleChangedAt = now
+        if wasDone && lifecycle != .completed {
+            deals[idx].restoreEpoch += 1
+        }
+        deals[idx].hlcTimestamp = hlc
+        deals[idx].updatedAt = now
         deals[idx].userEdited = true
         try? database.upsertDeal(deals[idx])
-        if stage == .completed {
+        if lifecycle == .completed {
             notifications.cancelReminders(for: dealID)
         }
         syncCoordinator.enqueueLocalDirtyDeals()
         refreshWidgetSnapshot()
-        showToast("阶段已更新为「\(stage.displayName)」")
+        showToast("阶段已更新为「\(lifecycle.displayName)」")
     }
 
-    public func updateCampaignProgress(_ dealID: UUID, currentValue: Double, note: String = "", sourceLabel: String = "iPhone 更新") {
+    public func updateCampaignProgress(
+        _ dealID: UUID,
+        currentValue: Double,
+        note: String = "",
+        sourceLabel: String = "iPhone 更新",
+        origin: ProgressEventOrigin = .manualCheckpoint
+    ) {
         guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
+        let now = Date()
         var details = deals[idx].campaign ?? CampaignDetails(rewardDescription: deals[idx].benefitSummary)
         let clamped = max(0, currentValue)
-        let delta = clamped - details.currentValue
-        details.currentValue = clamped
-        details.progressHistory.insert(
-            ProgressEntry(valueAfter: clamped, delta: delta != 0 ? delta : nil, note: note, sourceLabel: sourceLabel),
-            at: 0
+        let hlc = HybridLogicalClock.tick(
+            previous: deals[idx].hlcTimestamp.flatMap(HybridLogicalClock.parse),
+            now: now,
+            nodeID: "ios"
+        ).encodedString
+        let checkpoint = CampaignProgressEvent.checkpoint(
+            dealID: dealID,
+            periodKey: details.periodKey,
+            authoritativeValue: clamped,
+            asOf: now,
+            origin: origin,
+            note: note,
+            sourceLabel: sourceLabel,
+            createdAt: now,
+            hlcTimestamp: hlc
         )
-        let target = details.effectiveTarget
-        if target > 0 && clamped >= target && (details.stage == .pendingEnrollment || details.stage == .inProgress) {
-            details.stage = .awaitingPayout
-        }
+        details.progressEvents.insert(checkpoint, at: 0)
+        let derived = details.recomputeDerivedProgress()
+        let currentLifecycle = deals[idx].campaignLifecycle ?? .inProgress
+        let nextLifecycle: CampaignLifecycle = {
+            if derived.reachedTarget && (currentLifecycle == .pendingEnrollment || currentLifecycle == .inProgress) {
+                return .awaitingPayout
+            }
+            return CampaignProgressLedger.reconcileCampaignLifecycle(current: currentLifecycle, derived: derived)
+        }()
         deals[idx].campaign = details
+        deals[idx].lifecycle = .campaign(nextLifecycle)
+        deals[idx].hlcTimestamp = hlc
+        deals[idx].updatedAt = now
         deals[idx].userEdited = true
         try? database.upsertDeal(deals[idx])
         syncCoordinator.enqueueLocalDirtyDeals()
@@ -271,9 +325,38 @@ public final class IOSDealStore {
     }
 
     public func addCampaignProgressDelta(_ dealID: UUID, delta: Double, note: String = "") {
-        guard let deal = deal(for: dealID) else { return }
-        let current = deal.campaign?.currentValue ?? 0
-        updateCampaignProgress(dealID, currentValue: max(0, current + delta), note: note, sourceLabel: "iPhone 记一笔")
+        guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
+        let now = Date()
+        var details = deals[idx].campaign ?? CampaignDetails(rewardDescription: deals[idx].benefitSummary)
+        let hlc = HybridLogicalClock.tick(
+            previous: deals[idx].hlcTimestamp.flatMap(HybridLogicalClock.parse),
+            now: now,
+            nodeID: "ios"
+        ).encodedString
+        let event = CampaignProgressEvent.delta(
+            dealID: dealID,
+            periodKey: details.periodKey,
+            signedDelta: delta,
+            effectiveAt: now,
+            origin: .manualDelta,
+            note: note,
+            sourceLabel: "iPhone 记一笔",
+            createdAt: now,
+            hlcTimestamp: hlc
+        )
+        details.progressEvents.insert(event, at: 0)
+        let derived = details.recomputeDerivedProgress()
+        let currentLifecycle = deals[idx].campaignLifecycle ?? .inProgress
+        let nextLifecycle = CampaignProgressLedger.reconcileCampaignLifecycle(current: currentLifecycle, derived: derived)
+        deals[idx].campaign = details
+        deals[idx].lifecycle = .campaign(nextLifecycle)
+        deals[idx].hlcTimestamp = hlc
+        deals[idx].updatedAt = now
+        deals[idx].userEdited = true
+        try? database.upsertDeal(deals[idx])
+        syncCoordinator.enqueueLocalDirtyDeals()
+        refreshWidgetSnapshot()
+        showToast("活动进度已同步")
     }
 
     /// Parses a bank App progress screenshot from Photos on-device or offloads to Mac when enabled.
@@ -450,7 +533,7 @@ public final class IOSDealStore {
                 }
                 if let completed = outcome.autoCompletedCampaign {
                     try? database.upsertDeal(completed)
-                    if completed.status == .used {
+                    if completed.isDone {
                         notifications.cancelReminders(for: completed.id)
                     }
                 }

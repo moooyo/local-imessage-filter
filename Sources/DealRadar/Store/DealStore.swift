@@ -96,7 +96,7 @@ public final class DealStore {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.deals = (try? self.database.loadAllDeals()) ?? self.deals
-                for deal in applied where deal.isDeleted || deal.status != .unused || deal.isDone {
+                for deal in applied where deal.isDeleted || !deal.isActionable {
                     self.notifications.cancelReminders(for: deal.id)
                 }
                 self.syncSelectionWithFilteredList()
@@ -116,7 +116,7 @@ public final class DealStore {
         deals = (try? database.loadAllDeals()) ?? []
         reloadScanLogsFromDisk()
         reloadTransactionState()
-        refreshExpiredStatuses()
+        rolloverRecurringCampaignsIfNeeded()
         refreshSystemStatus()
 
         if Bundle.main.bundleURL.pathExtension == "app" {
@@ -284,9 +284,10 @@ public final class DealStore {
     // MARK: - Dynamic Sidebar Tabs (Banks / Payment Platforms / Airlines)
 
     public func dynamicTabs(for domain: DealDomain) -> [DynamicIssuerTab] {
-        let grouped = Dictionary(grouping: deals.filter { $0.domain == domain && $0.status != .expired }) { $0.issuerName }
+        let now = Date()
+        let grouped = Dictionary(grouping: deals.filter { $0.domain == domain && !$0.isEffectivelyExpired(now: now) }) { $0.issuerName }
         return grouped.map { name, items in
-            let activeCount = items.filter { $0.status == .unused && !$0.isDone }.count
+            let activeCount = items.filter { $0.isActionable }.count
             return DynamicIssuerTab(domain: domain, name: name, activeCount: activeCount, totalCount: items.count)
         }
         .sorted { lhs, rhs in
@@ -351,22 +352,23 @@ public final class DealStore {
     }
 
     public var filteredDeals: [DealItem] {
+        let now = Date()
         var result = deals.filter { deal in
             switch selectedDestination {
             case .pendingRewards:
-                return deal.isPendingReward
+                return deal.isPendingReward(now: now)
             case .activeCampaigns:
-                return deal.isActiveCampaign
+                return deal.isActiveCampaign(now: now)
             case .expiringSoon:
-                return deal.isExpiringWithin48Hours()
+                return deal.isExpiringWithin48Hours(now: now)
             case .completed:
                 return deal.isDone
             case .allDeals:
-                return deal.status != .expired
+                return !deal.isEffectivelyExpired(now: now)
             case .issuer(let domain, let name):
-                return deal.domain == domain && deal.issuerName == name && deal.status != .expired
+                return deal.domain == domain && deal.issuerName == name && !deal.isEffectivelyExpired(now: now)
             case .expired:
-                return deal.status == .expired
+                return deal.isEffectivelyExpired(now: now)
             case .scanLog, .failedLogs:
                 return false
             }
@@ -377,7 +379,7 @@ public final class DealStore {
         }
 
         if hideCompletedInOverview && (selectedDestination == .allDeals || isIssuerDestination) {
-            result = result.filter { !$0.isDone && $0.status != .ignored }
+            result = result.filter { $0.isActionable }
         }
 
         if let sourceFilter {
@@ -416,7 +418,8 @@ public final class DealStore {
     }
 
     public var menuBarHighlights: [DealItem] {
-        let active = deals.filter { $0.status == .unused && !$0.isDone }
+        let now = Date()
+        let active = deals.filter { $0.isActionable && !$0.isEffectivelyExpired(now: now) }
         let sorted = active.sorted { lhs, rhs in
             if lhs.isPendingReward != rhs.isPendingReward {
                 return lhs.isPendingReward

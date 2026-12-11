@@ -99,7 +99,11 @@ public enum DeduplicationService {
         return (verified, hasUnverified)
     }
 
-    public static func findDuplicate(for candidate: DealItem, in existingDeals: [DealItem]) -> DuplicateMatch {
+    public static func findDuplicate(
+        for candidate: DealItem,
+        in existingDeals: [DealItem],
+        now: Date = Date()
+    ) -> DuplicateMatch {
         // Level 1: exact message ID or content hash match.
         if let msgID = candidate.sourceMessageID,
            let match = existingDeals.first(where: { $0.sourceMessageID == msgID }) {
@@ -112,7 +116,7 @@ public enum DeduplicationService {
 
         // Level 2: cross-source semantic deal match.
         // Never merge an already-expired historical offer into an active offer.
-        guard candidate.status != .expired else {
+        guard !candidate.isEffectivelyExpired(now: now) else {
             return .unique
         }
 
@@ -120,7 +124,7 @@ public enum DeduplicationService {
         let candidateCodes = codeTokens(of: candidate)
         let candidateLinks = linkTokens(of: candidate)
 
-        for existing in existingDeals where existing.status != .expired {
+        for existing in existingDeals where !existing.isEffectivelyExpired(now: now) {
             let existingCodes = codeTokens(of: existing)
 
             // Distinct coupon/voucher codes represent separate redeemable vouchers and must NEVER be merged.
@@ -178,9 +182,10 @@ public enum DeduplicationService {
     public static func findGrayZoneCandidates(
         for candidate: DealItem,
         in existingDeals: [DealItem],
-        limit: Int = 2
+        limit: Int = 2,
+        now: Date = Date()
     ) -> [GrayZoneCandidate] {
-        guard candidate.status != .expired, limit > 0 else { return [] }
+        guard !candidate.isEffectivelyExpired(now: now), limit > 0 else { return [] }
         let candidateIssuer = normalize(IssuerRegistry.canonicalName(for: candidate.issuerName))
         guard !candidateIssuer.isEmpty else { return [] }
 
@@ -189,7 +194,7 @@ public enum DeduplicationService {
         let candidateBenefit = normalize(candidate.benefitSummary)
 
         var matches: [GrayZoneCandidate] = []
-        for existing in existingDeals where existing.status != .expired && existing.id != candidate.id {
+        for existing in existingDeals where !existing.isEffectivelyExpired(now: now) && existing.id != candidate.id {
             let existingCodes = codeTokens(of: existing)
             if !candidateCodes.isEmpty && !existingCodes.isEmpty && candidateCodes.isDisjoint(with: existingCodes) {
                 continue
@@ -278,7 +283,8 @@ public enum DeduplicationService {
         completionHint: String,
         incomingTitle: String,
         incomingRawText: String,
-        in deals: [DealItem]
+        in deals: [DealItem],
+        now: Date = Date()
     ) -> DealItem? {
         let targetIssuer = normalize(IssuerRegistry.canonicalName(for: issuerName))
         guard !targetIssuer.isEmpty else { return nil }
@@ -287,7 +293,7 @@ public enum DeduplicationService {
         guard !probeText.isEmpty else { return nil }
 
         var bestMatch: (deal: DealItem, score: Double)?
-        for deal in deals where deal.isActiveCampaign {
+        for deal in deals where deal.isActiveCampaign(now: now) {
             let dealIssuer = normalize(IssuerRegistry.canonicalName(for: deal.issuerName))
             let issuerMatches = dealIssuer == targetIssuer
                 || dealIssuer.contains(targetIssuer)

@@ -453,6 +453,7 @@ extension AIAnalyzerService {
         }
 
         let campaignDetails: CampaignDetails?
+        var suggestedCampaignLifecycle: CampaignLifecycle = .inProgress
         if effectiveIsDeal && resolvedOfferKind == .campaign {
             var recurrence = CampaignRecurrence.fromModelOutput(recurrenceRaw)
             let hasExplicitRecurringCue = combinedSource.contains("每月")
@@ -554,7 +555,7 @@ extension AIAnalyzerService {
                 }
                 return ""
             }()
-            let initialStage: CampaignStage = (combinedSource.contains("报名") && !effectiveIsCompletionNotice) ? .pendingEnrollment : .inProgress
+            suggestedCampaignLifecycle = (combinedSource.contains("报名") && !effectiveIsCompletionNotice) ? .pendingEnrollment : .inProgress
 
             let inferredRules = TransactionCampaignMatcher.inferDefaultRules(
                 from: combinedSource,
@@ -565,14 +566,13 @@ extension AIAnalyzerService {
             campaignDetails = CampaignDetails(
                 recurrence: recurrence,
                 recurrenceNote: recurrence == .oneTime ? "" : recurrenceNote.trimmingCharacters(in: .whitespacesAndNewlines),
-                stage: initialStage,
                 progressUnit: resolvedUnit,
                 currentValue: 0,
                 targetValue: effectiveTarget,
                 tiers: parsedTiers,
                 rewardDescription: effectiveRewardDescription,
                 payoutTiming: effectivePayoutTiming,
-                periodKey: recurrence.currentPeriodKey(date: input.receivedAt),
+                periodKey: CampaignCalendar.periodKey(for: recurrence, date: input.receivedAt),
                 autoMatchRules: inferredRules
             )
         } else {
@@ -583,6 +583,7 @@ extension AIAnalyzerService {
             isDeal: effectiveIsDeal,
             offerKind: resolvedOfferKind,
             campaignDetails: campaignDetails,
+            suggestedCampaignLifecycle: suggestedCampaignLifecycle,
             isCompletionNotice: effectiveIsCompletionNotice,
             completedCampaignHint: effectiveIsCompletionNotice ? completedCampaignHint.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             confidence: clampedConfidence,

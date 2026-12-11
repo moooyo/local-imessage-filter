@@ -58,7 +58,7 @@ public enum UserFeedbackMemory {
 
             let example = UserFeedbackExample(
                 snippet: String(cleanSnippet.prefix(64)),
-                isDeal: deal.status != .ignored,
+                isDeal: !deal.isIgnored,
                 issuerName: deal.issuerName,
                 domain: deal.domain,
                 offerKind: deal.offerKind

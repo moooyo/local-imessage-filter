@@ -36,6 +36,7 @@ public struct DealAnalysisResult: Sendable {
     public var isDeal: Bool
     public var offerKind: OfferKind
     public var campaignDetails: CampaignDetails?
+    public var suggestedCampaignLifecycle: CampaignLifecycle
     public var isCompletionNotice: Bool
     public var completedCampaignHint: String
     public var confidence: Double
@@ -57,6 +58,7 @@ public struct DealAnalysisResult: Sendable {
         isDeal: Bool,
         offerKind: OfferKind,
         campaignDetails: CampaignDetails? = nil,
+        suggestedCampaignLifecycle: CampaignLifecycle = .inProgress,
         isCompletionNotice: Bool = false,
         completedCampaignHint: String = "",
         confidence: Double,
@@ -77,6 +79,7 @@ public struct DealAnalysisResult: Sendable {
         self.isDeal = isDeal
         self.offerKind = offerKind
         self.campaignDetails = campaignDetails
+        self.suggestedCampaignLifecycle = suggestedCampaignLifecycle
         self.isCompletionNotice = isCompletionNotice
         self.completedCampaignHint = completedCampaignHint
         self.confidence = confidence

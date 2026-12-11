@@ -28,11 +28,11 @@ public enum DealIngestionPipeline {
     }
 
     /// Builds a normalized `DealItem` from an AI analysis result and its source input.
+    /// Expiration is derived purely at query/render time and never persisted into `lifecycle`.
     public static func buildDealItem(
         from result: DealAnalysisResult,
         input: DealAnalysisInput,
         persistedImagePaths: [String],
-        parentDealID: UUID? = nil,
         contentHashOverride: String? = nil,
         now: Date = Date()
     ) -> DealItem {
@@ -40,20 +40,9 @@ public enum DealIngestionPipeline {
         let title = result.title.isEmpty
             ? String((input.text.isEmpty ? result.ocrText : input.text).prefix(32))
             : result.title
-        let isRecurringCampaign = result.offerKind == .campaign
-            && (result.campaignDetails?.recurrence ?? .oneTime) != .oneTime
-        let status: DealStatus = {
-            if let expire = result.expireTime, expire < now {
-                return .expired
-            }
-            let staleDays = isRecurringCampaign
-                ? DealItem.staleUndatedRecurringAgeDays
-                : DealItem.staleUndatedAgeDays
-            if result.expireTime == nil && now.timeIntervalSince(input.receivedAt) > staleDays * 86_400 {
-                return .expired
-            }
-            return .unused
-        }()
+        let initialLifecycle: DealLifecycle = result.offerKind == .campaign
+            ? .campaign(result.suggestedCampaignLifecycle)
+            : .reward(.available)
 
         return DealItem(
             offerKind: result.offerKind,
@@ -70,7 +59,7 @@ public enum DealIngestionPipeline {
             confidence: result.confidence,
             needsReview: result.needsReview,
             aiReason: result.reason,
-            status: status,
+            lifecycle: initialLifecycle,
             isRead: false,
             sourceKind: input.sourceKind,
             sender: input.sender,
@@ -81,8 +70,7 @@ public enum DealIngestionPipeline {
             ocrText: result.ocrText,
             discoveredAt: input.receivedAt,
             userEdited: false,
-            associatedSources: [],
-            parentDealID: parentDealID
+            associatedSources: []
         )
     }
 
@@ -96,7 +84,6 @@ public enum DealIngestionPipeline {
         deals: inout [DealItem],
         duplicateHandling: DuplicateHandling = .autoMerge,
         notifyUser: Bool = false,
-        parentDealID: UUID? = nil,
         contentHashOverride: String? = nil,
         now: Date = Date()
     ) -> Outcome {
@@ -104,19 +91,19 @@ public enum DealIngestionPipeline {
             from: result,
             input: input,
             persistedImagePaths: persistedImagePaths,
-            parentDealID: parentDealID,
             contentHashOverride: contentHashOverride,
             now: now
         )
 
-        switch DeduplicationService.findDuplicate(for: candidate, in: deals) {
+        switch DeduplicationService.findDuplicate(for: candidate, in: deals, now: now) {
         case .unique:
             deals.insert(candidate, at: 0)
             let completedCampaign = autoCompleteMatchingCampaign(
                 for: candidate,
                 completionHint: result.completedCampaignHint,
                 isCompletionNotice: result.isCompletionNotice,
-                deals: &deals
+                deals: &deals,
+                now: now
             )
             return Outcome(
                 action: .inserted(candidate),
@@ -124,7 +111,7 @@ public enum DealIngestionPipeline {
                 autoCompletedCampaign: completedCampaign,
                 dealToPersist: candidate,
                 shouldNotifyNewDeal: notifyUser,
-                dealToScheduleReminder: candidate.status == .unused ? candidate : nil,
+                dealToScheduleReminder: (candidate.isActionable && !candidate.isEffectivelyExpired(now: now)) ? candidate : nil,
                 logReason: result.reason
             )
 
@@ -145,13 +132,18 @@ public enum DealIngestionPipeline {
             if !existing.userEdited, let idx = deals.firstIndex(where: { $0.id == existing.id }) {
                 var updated = candidate
                 updated.id = existing.id
-                updated.status = existing.status
+                updated.lifecycle = existing.lifecycle
+                updated.lifecycleChangedAt = existing.lifecycleChangedAt
+                updated.restoreEpoch = existing.restoreEpoch
                 updated.isRead = existing.isRead
                 updated.associatedSources = existing.associatedSources
                 if let existingCampaign = existing.campaign, var newCampaign = updated.campaign {
+                    newCampaign.periodKey = existingCampaign.periodKey
+                    newCampaign.progressEvents = existingCampaign.progressEvents
+                    newCampaign.verifiedValue = existingCampaign.verifiedValue
+                    newCampaign.verifiedAsOf = existingCampaign.verifiedAsOf
+                    newCampaign.estimatedDelta = existingCampaign.estimatedDelta
                     newCampaign.currentValue = existingCampaign.currentValue
-                    newCampaign.stage = existingCampaign.stage
-                    newCampaign.progressHistory = existingCampaign.progressHistory
                     newCampaign.linkedRewardDealIDs = existingCampaign.linkedRewardDealIDs
                     newCampaign.completedCycles = existingCampaign.completedCycles
                     updated.campaign = newCampaign
@@ -184,10 +176,7 @@ public enum DealIngestionPipeline {
 
             var persisted: DealItem?
             if let idx = deals.firstIndex(where: { $0.id == existing.id }) {
-                var merged = DeduplicationService.merge(incoming: candidate, into: deals[idx])
-                if merged.status == .unused && !merged.isDone && merged.isExpiredOrStale(now: now) {
-                    merged.status = .expired
-                }
+                let merged = DeduplicationService.merge(incoming: candidate, into: deals[idx])
                 deals[idx] = merged
                 persisted = merged
             }
@@ -204,13 +193,15 @@ public enum DealIngestionPipeline {
     }
 
     /// Matches an incoming completion/reward notice against active campaigns from the same issuer,
-    /// advancing progress to 100% and linking the reward deal.
+    /// appending a `.completionNoticeCheckpoint` (or completing the prior archived cycle when a
+    /// delayed monthly completion SMS arrives during the first 7 days of a new period) and linking the reward.
     @discardableResult
     public static func autoCompleteMatchingCampaign(
         for incoming: DealItem,
         completionHint: String,
         isCompletionNotice: Bool,
-        deals: inout [DealItem]
+        deals: inout [DealItem],
+        now: Date = Date()
     ) -> DealItem? {
         let textSignalsCompletion = isCompletionNotice
             || incoming.rawText.contains("已达标")
@@ -224,7 +215,8 @@ public enum DealIngestionPipeline {
             completionHint: completionHint,
             incomingTitle: incoming.title,
             incomingRawText: incoming.rawText,
-            in: deals
+            in: deals,
+            now: now
         ),
         matched.id != incoming.id,
         let idx = deals.firstIndex(where: { $0.id == matched.id }) else {
@@ -233,27 +225,58 @@ public enum DealIngestionPipeline {
 
         var details = deals[idx].campaign ?? CampaignDetails(rewardDescription: deals[idx].benefitSummary)
         let target = details.effectiveTarget
-        if target > 0 {
-            details.currentValue = max(details.currentValue, target)
-        }
         let hasImmediateVoucher = incoming.offerKind == .reward && !incoming.actionEntries.isEmpty
-        details.stage = hasImmediateVoucher ? .completed : .awaitingPayout
+
+        // Cross-month completion notice routing:
+        // If this is a recurring campaign within the first 7 days of a new period with 0 current progress,
+        // and the immediately preceding archived cycle closed as inProgress/awaitingPayout, complete that prior cycle.
+        if details.recurrence != .oneTime,
+           details.currentValue <= 0,
+           CampaignCalendar.isWithinFirstDaysOfPeriod(now, recurrence: details.recurrence, days: 7, timeZoneID: details.timezoneID),
+           let prevKey = CampaignCalendar.previousPeriodKey(for: details.recurrence, relativeTo: now, timeZoneID: details.timezoneID),
+           let prevIdx = details.completedCycles.firstIndex(where: {
+               $0.periodKey == prevKey && ($0.lifecycleAtClose == .inProgress || $0.lifecycleAtClose == .awaitingPayout)
+           }) {
+            details.completedCycles[prevIdx].lifecycleAtClose = hasImmediateVoucher ? .completed : .awaitingPayout
+            if target > 0 {
+                details.completedCycles[prevIdx].finalValue = max(details.completedCycles[prevIdx].finalValue, target)
+            }
+            if !details.linkedRewardDealIDs.contains(incoming.id) {
+                details.linkedRewardDealIDs.append(incoming.id)
+            }
+            deals[idx].campaign = details
+            deals[idx].updatedAt = now
+            return deals[idx]
+        }
+
+        let resolvedValue = target > 0 ? max(details.currentValue, target) : max(details.currentValue, 1)
+        let hlc = HybridLogicalClock.tick(
+            previous: deals[idx].hlcTimestamp.flatMap(HybridLogicalClock.parse),
+            now: now,
+            nodeID: "local"
+        ).encodedString
+        let checkpoint = CampaignProgressEvent.checkpoint(
+            dealID: deals[idx].id,
+            periodKey: details.periodKey,
+            authoritativeValue: resolvedValue,
+            asOf: now,
+            origin: .completionNoticeCheckpoint,
+            note: "识别到达标消息「\(incoming.title)」，已自动标记达标",
+            sourceLabel: "达标消息自动完成",
+            createdAt: now,
+            hlcTimestamp: hlc
+        )
+        details.progressEvents.insert(checkpoint, at: 0)
+        details.recomputeDerivedProgress()
         if !details.linkedRewardDealIDs.contains(incoming.id) {
             details.linkedRewardDealIDs.append(incoming.id)
         }
-        details.progressHistory.insert(
-            ProgressEntry(
-                valueAfter: details.currentValue,
-                note: "识别到达标消息「\(incoming.title)」，已自动标记达标",
-                sourceLabel: "达标消息自动完成"
-            ),
-            at: 0
-        )
 
         deals[idx].campaign = details
-        if hasImmediateVoucher {
-            deals[idx].status = .used
-        }
+        deals[idx].lifecycle = .campaign(hasImmediateVoucher ? .completed : .awaitingPayout)
+        deals[idx].lifecycleChangedAt = now
+        deals[idx].hlcTimestamp = hlc
+        deals[idx].updatedAt = now
         return deals[idx]
     }
 }

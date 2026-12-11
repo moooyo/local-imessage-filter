@@ -104,42 +104,11 @@ public enum CampaignRecurrence: String, Codable, CaseIterable, Identifiable, Sen
         return .oneTime
     }
 
-    public func currentPeriodKey(date: Date = Date()) -> String {
-        let calendar = Calendar.current
-        switch self {
-        case .oneTime:
-            return "once"
-        case .daily:
-            let f = DateFormatter()
-            f.dateFormat = "yyyy-MM-dd"
-            return f.string(from: date)
-        case .weekly:
-            let year = calendar.component(.yearForWeekOfYear, from: date)
-            let week = calendar.component(.weekOfYear, from: date)
-            return String(format: "%04d-W%02d", year, week)
-        case .monthly:
-            let f = DateFormatter()
-            f.dateFormat = "yyyy-MM"
-            return f.string(from: date)
-        }
-    }
-}
-
-public enum CampaignStage: String, Codable, CaseIterable, Identifiable, Sendable {
-    case pendingEnrollment = "pendingEnrollment"
-    case inProgress = "inProgress"
-    case awaitingPayout = "awaitingPayout"
-    case completed = "completed"
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .pendingEnrollment: "待报名"
-        case .inProgress: "进行中"
-        case .awaitingPayout: "待发奖"
-        case .completed: "已完成"
-        }
+    public func currentPeriodKey(
+        date: Date = Date(),
+        timeZoneID: String = CampaignCalendar.defaultTimeZoneID
+    ) -> String {
+        CampaignCalendar.periodKey(for: self, date: date, timeZoneID: timeZoneID)
     }
 }
 
@@ -204,56 +173,13 @@ public struct CampaignTier: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-public struct ProgressEntry: Identifiable, Codable, Hashable, Sendable {
-    public var id: UUID
-    public var timestamp: Date
-    public var valueAfter: Double
-    public var delta: Double?
-    public var note: String
-    public var sourceLabel: String
-    public var transactionEventID: UUID?
-    public var isExcluded: Bool
-
-    public init(
-        id: UUID = UUID(),
-        timestamp: Date = Date(),
-        valueAfter: Double,
-        delta: Double? = nil,
-        note: String = "",
-        sourceLabel: String = "手动更新",
-        transactionEventID: UUID? = nil,
-        isExcluded: Bool = false
-    ) {
-        self.id = id
-        self.timestamp = timestamp
-        self.valueAfter = valueAfter
-        self.delta = delta
-        self.note = note
-        self.sourceLabel = sourceLabel
-        self.transactionEventID = transactionEventID
-        self.isExcluded = isExcluded
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(UUID.self, forKey: .id)
-        timestamp = try c.decode(Date.self, forKey: .timestamp)
-        valueAfter = try c.decode(Double.self, forKey: .valueAfter)
-        delta = try c.decodeIfPresent(Double.self, forKey: .delta)
-        note = try c.decode(String.self, forKey: .note)
-        sourceLabel = try c.decode(String.self, forKey: .sourceLabel)
-        transactionEventID = try c.decodeIfPresent(UUID.self, forKey: .transactionEventID)
-        isExcluded = try c.decodeIfPresent(Bool.self, forKey: .isExcluded) ?? false
-    }
-}
-
 public struct CampaignCycleRecord: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
     public var periodKey: String
     public var completedAt: Date
     public var finalValue: Double
     public var targetValue: Double
-    public var stageAtClose: CampaignStage
+    public var lifecycleAtClose: CampaignLifecycle
     public var earnedValueCNY: Double?
     public var earnedSummary: String
     public var note: String
@@ -264,7 +190,7 @@ public struct CampaignCycleRecord: Identifiable, Codable, Hashable, Sendable {
         completedAt: Date = Date(),
         finalValue: Double,
         targetValue: Double,
-        stageAtClose: CampaignStage,
+        lifecycleAtClose: CampaignLifecycle,
         earnedValueCNY: Double? = nil,
         earnedSummary: String = "",
         note: String = ""
@@ -274,7 +200,7 @@ public struct CampaignCycleRecord: Identifiable, Codable, Hashable, Sendable {
         self.completedAt = completedAt
         self.finalValue = finalValue
         self.targetValue = targetValue
-        self.stageAtClose = stageAtClose
+        self.lifecycleAtClose = lifecycleAtClose
         self.earnedValueCNY = earnedValueCNY
         self.earnedSummary = earnedSummary
         self.note = note
@@ -284,8 +210,12 @@ public struct CampaignCycleRecord: Identifiable, Codable, Hashable, Sendable {
 public struct CampaignDetails: Codable, Hashable, Sendable {
     public var recurrence: CampaignRecurrence
     public var recurrenceNote: String
-    public var stage: CampaignStage
+    public var timezoneID: String
     public var progressUnit: ProgressUnit
+    /// Cached derived projections from `progressEvents` for `periodKey`.
+    public var verifiedValue: Double
+    public var verifiedAsOf: Date?
+    public var estimatedDelta: Double
     public var currentValue: Double
     public var targetValue: Double
     public var tiers: [CampaignTier]
@@ -293,7 +223,7 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
     public var payoutTiming: String
     public var expectedPayoutDate: Date?
     public var periodKey: String
-    public var progressHistory: [ProgressEntry]
+    public var progressEvents: [CampaignProgressEvent]
     public var linkedRewardDealIDs: [UUID]
     public var completedCycles: [CampaignCycleRecord]
     public var autoMatchRules: CampaignAutoMatchRules?
@@ -301,8 +231,11 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
     public init(
         recurrence: CampaignRecurrence = .oneTime,
         recurrenceNote: String = "",
-        stage: CampaignStage = .inProgress,
+        timezoneID: String = CampaignCalendar.defaultTimeZoneID,
         progressUnit: ProgressUnit = .checklist,
+        verifiedValue: Double = 0,
+        verifiedAsOf: Date? = nil,
+        estimatedDelta: Double = 0,
         currentValue: Double = 0,
         targetValue: Double = 0,
         tiers: [CampaignTier] = [],
@@ -310,45 +243,66 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
         payoutTiming: String = "",
         expectedPayoutDate: Date? = nil,
         periodKey: String = "",
-        progressHistory: [ProgressEntry] = [],
+        progressEvents: [CampaignProgressEvent] = [],
         linkedRewardDealIDs: [UUID] = [],
         completedCycles: [CampaignCycleRecord] = [],
         autoMatchRules: CampaignAutoMatchRules? = nil
     ) {
         self.recurrence = recurrence
         self.recurrenceNote = recurrenceNote
-        self.stage = stage
+        self.timezoneID = timezoneID
         self.progressUnit = progressUnit
+        self.verifiedValue = verifiedValue
+        self.verifiedAsOf = verifiedAsOf
+        self.estimatedDelta = estimatedDelta
         self.currentValue = currentValue
         self.targetValue = targetValue
         self.tiers = tiers
         self.rewardDescription = rewardDescription
         self.payoutTiming = payoutTiming
         self.expectedPayoutDate = expectedPayoutDate
-        self.periodKey = periodKey.isEmpty ? recurrence.currentPeriodKey() : periodKey
-        self.progressHistory = progressHistory
+        self.periodKey = periodKey.isEmpty ? CampaignCalendar.periodKey(for: recurrence, date: Date(), timeZoneID: timezoneID) : periodKey
+        self.progressEvents = progressEvents
         self.linkedRewardDealIDs = linkedRewardDealIDs
         self.completedCycles = completedCycles
         self.autoMatchRules = autoMatchRules
+        if !progressEvents.isEmpty {
+            let derived = CampaignProgressLedger.derive(
+                events: progressEvents,
+                periodKey: self.periodKey,
+                targetValue: targetValue,
+                tiers: tiers,
+                unit: progressUnit
+            )
+            self.verifiedValue = derived.verifiedValue
+            self.verifiedAsOf = derived.verifiedAsOf
+            self.estimatedDelta = derived.estimatedDelta
+            self.currentValue = derived.currentValue
+        }
     }
 
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        recurrence = try c.decode(CampaignRecurrence.self, forKey: .recurrence)
-        recurrenceNote = try c.decode(String.self, forKey: .recurrenceNote)
-        stage = try c.decode(CampaignStage.self, forKey: .stage)
-        progressUnit = try c.decode(ProgressUnit.self, forKey: .progressUnit)
-        currentValue = try c.decode(Double.self, forKey: .currentValue)
-        targetValue = try c.decode(Double.self, forKey: .targetValue)
-        tiers = try c.decode([CampaignTier].self, forKey: .tiers)
-        rewardDescription = try c.decode(String.self, forKey: .rewardDescription)
-        payoutTiming = try c.decode(String.self, forKey: .payoutTiming)
-        expectedPayoutDate = try c.decodeIfPresent(Date.self, forKey: .expectedPayoutDate)
-        periodKey = try c.decode(String.self, forKey: .periodKey)
-        progressHistory = try c.decode([ProgressEntry].self, forKey: .progressHistory)
-        linkedRewardDealIDs = try c.decode([UUID].self, forKey: .linkedRewardDealIDs)
-        completedCycles = try c.decodeIfPresent([CampaignCycleRecord].self, forKey: .completedCycles) ?? []
-        autoMatchRules = try c.decodeIfPresent(CampaignAutoMatchRules.self, forKey: .autoMatchRules)
+    public var derivedProgress: DerivedCampaignProgress {
+        CampaignProgressLedger.derive(
+            events: progressEvents,
+            periodKey: periodKey,
+            targetValue: targetValue,
+            tiers: tiers,
+            unit: progressUnit
+        )
+    }
+
+    public mutating func applyDerived(_ derived: DerivedCampaignProgress) {
+        verifiedValue = derived.verifiedValue
+        verifiedAsOf = derived.verifiedAsOf
+        estimatedDelta = derived.estimatedDelta
+        currentValue = derived.currentValue
+    }
+
+    @discardableResult
+    public mutating func recomputeDerivedProgress() -> DerivedCampaignProgress {
+        let derived = derivedProgress
+        applyDerived(derived)
+        return derived
     }
 
     public var totalRecordedEarningsCNY: Double {
@@ -361,8 +315,8 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
         return progressUnit == .checklist ? 1 : 0
     }
 
-    public var progressFraction: Double {
-        if stage == .awaitingPayout || stage == .completed {
+    public func progressFraction(lifecycle: CampaignLifecycle?) -> Double {
+        if lifecycle == .awaitingPayout || lifecycle == .completed {
             return 1.0
         }
         let target = effectiveTarget
@@ -370,34 +324,22 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
         return min(1.0, max(0.0, currentValue / target))
     }
 
-    public var progressSummaryText: String {
+    public var progressFraction: Double {
+        let target = effectiveTarget
+        guard target > 0 else { return 0 }
+        return min(1.0, max(0.0, currentValue / target))
+    }
+
+    public func progressSummaryText(lifecycle: CampaignLifecycle? = nil) -> String {
         let target = effectiveTarget
         if progressUnit == .checklist || target <= 0 {
-            return stage == .awaitingPayout || stage == .completed ? "已达标" : "待完成"
+            return (lifecycle == .awaitingPayout || lifecycle == .completed || currentValue >= 1) ? "已达标" : "待完成"
         }
         return "\(progressUnit.format(currentValue)) / \(progressUnit.format(target))"
     }
-}
 
-public enum DealStatus: String, Codable, CaseIterable, Identifiable, Sendable {
-    case unused = "unused"
-    case used = "used"
-    case ignored = "ignored"
-    case expired = "expired"
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .unused: "待使用"
-        case .used: "已使用"
-        case .ignored: "已忽略"
-        case .expired: "已过期"
-        }
-    }
-
-    public static var activeSegments: [DealStatus] {
-        [.unused, .used, .ignored]
+    public var progressSummaryText: String {
+        progressSummaryText(lifecycle: nil)
     }
 }
 
@@ -548,7 +490,9 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
     public var confidence: Double
     public var needsReview: Bool
     public var aiReason: String
-    public var status: DealStatus
+    public var lifecycle: DealLifecycle
+    public var lifecycleChangedAt: Date?
+    public var restoreEpoch: Int
     public var isRead: Bool
     public var sourceKind: SourceKind
     public var sender: String
@@ -565,7 +509,6 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
     public var mergedIntoID: UUID?
     public var userEdited: Bool
     public var associatedSources: [AssociatedSource]
-    public var parentDealID: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -583,7 +526,9 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         confidence: Double = 0.85,
         needsReview: Bool = false,
         aiReason: String = "",
-        status: DealStatus = .unused,
+        lifecycle: DealLifecycle? = nil,
+        lifecycleChangedAt: Date? = nil,
+        restoreEpoch: Int = 0,
         isRead: Bool = false,
         sourceKind: SourceKind = .messages,
         sender: String = "",
@@ -599,8 +544,7 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         deletedAt: Date? = nil,
         mergedIntoID: UUID? = nil,
         userEdited: Bool = false,
-        associatedSources: [AssociatedSource] = [],
-        parentDealID: UUID? = nil
+        associatedSources: [AssociatedSource] = []
     ) {
         self.id = id
         self.offerKind = offerKind
@@ -617,7 +561,28 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         self.confidence = confidence
         self.needsReview = needsReview
         self.aiReason = aiReason
-        self.status = status
+        if let lifecycle {
+            switch (offerKind, lifecycle) {
+            case (.reward, .reward), (.campaign, .campaign):
+                self.lifecycle = lifecycle
+            case (.reward, .campaign(let c)):
+                switch c {
+                case .completed: self.lifecycle = .reward(.redeemed)
+                case .ignored: self.lifecycle = .reward(.ignored)
+                default: self.lifecycle = .reward(.available)
+                }
+            case (.campaign, .reward(let r)):
+                switch r {
+                case .redeemed: self.lifecycle = .campaign(.completed)
+                case .ignored: self.lifecycle = .campaign(.ignored)
+                case .available: self.lifecycle = .campaign(.inProgress)
+                }
+            }
+        } else {
+            self.lifecycle = DealLifecycle.defaultLifecycle(for: offerKind)
+        }
+        self.lifecycleChangedAt = lifecycleChangedAt
+        self.restoreEpoch = restoreEpoch
         self.isRead = isRead
         self.sourceKind = sourceKind
         self.sender = sender
@@ -634,61 +599,62 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         self.mergedIntoID = mergedIntoID
         self.userEdited = userEdited
         self.associatedSources = associatedSources
-        self.parentDealID = parentDealID
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(UUID.self, forKey: .id)
-        offerKind = try c.decode(OfferKind.self, forKey: .offerKind)
-        campaign = try c.decodeIfPresent(CampaignDetails.self, forKey: .campaign)
-        issuerName = try c.decode(String.self, forKey: .issuerName)
-        domain = try c.decode(DealDomain.self, forKey: .domain)
-        title = try c.decode(String.self, forKey: .title)
-        benefitSummary = try c.decode(String.self, forKey: .benefitSummary)
-        conditions = try c.decode([String].self, forKey: .conditions)
-        startTime = try c.decodeIfPresent(Date.self, forKey: .startTime)
-        expireTime = try c.decodeIfPresent(Date.self, forKey: .expireTime)
-        rawTimeText = try c.decode(String.self, forKey: .rawTimeText)
-        actionEntries = try c.decode([ActionEntry].self, forKey: .actionEntries)
-        confidence = try c.decode(Double.self, forKey: .confidence)
-        needsReview = try c.decode(Bool.self, forKey: .needsReview)
-        aiReason = try c.decode(String.self, forKey: .aiReason)
-        status = try c.decode(DealStatus.self, forKey: .status)
-        isRead = try c.decode(Bool.self, forKey: .isRead)
-        sourceKind = try c.decode(SourceKind.self, forKey: .sourceKind)
-        sender = try c.decode(String.self, forKey: .sender)
-        sourceMessageID = try c.decodeIfPresent(String.self, forKey: .sourceMessageID)
-        contentHash = try c.decode(String.self, forKey: .contentHash)
-        rawText = try c.decode(String.self, forKey: .rawText)
-        imageFilePaths = try c.decode([String].self, forKey: .imageFilePaths)
-        ocrText = try c.decode(String.self, forKey: .ocrText)
-        discoveredAt = try c.decode(Date.self, forKey: .discoveredAt)
-        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? discoveredAt
-        hlcTimestamp = try c.decodeIfPresent(String.self, forKey: .hlcTimestamp)
-        isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
-        deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
-        mergedIntoID = try c.decodeIfPresent(UUID.self, forKey: .mergedIntoID)
-        userEdited = try c.decode(Bool.self, forKey: .userEdited)
-        associatedSources = try c.decode([AssociatedSource].self, forKey: .associatedSources)
-        parentDealID = try c.decodeIfPresent(UUID.self, forKey: .parentDealID)
     }
 
     public static let staleUndatedAgeDays: TimeInterval = 30
     public static let staleUndatedRecurringAgeDays: TimeInterval = 45
 
+    public var campaignLifecycle: CampaignLifecycle? {
+        if case .campaign(let c) = lifecycle { return c }
+        return nil
+    }
+
+    public var rewardLifecycle: RewardLifecycle? {
+        if case .reward(let r) = lifecycle { return r }
+        return nil
+    }
+
     public var isDone: Bool {
-        if status == .used { return true }
-        if offerKind == .campaign, campaign?.stage == .completed { return true }
-        return false
+        lifecycle.isTerminalDone
+    }
+
+    public var isIgnored: Bool {
+        lifecycle.isIgnored
+    }
+
+    public var isActionable: Bool {
+        lifecycle.isActionable
+    }
+
+    /// Pure derived expiration predicate matching SQLite `WHERE` queries identically.
+    /// Expiration is never persisted in `lifecycle`.
+    public func isEffectivelyExpired(now: Date = Date()) -> Bool {
+        guard lifecycle.isActionable else { return false }
+        return isExpiredOrStale(now: now)
+    }
+
+    public func isActiveCampaign(now: Date = Date()) -> Bool {
+        offerKind == .campaign && lifecycle.isActionable && !isEffectivelyExpired(now: now)
+    }
+
+    public func isPendingReward(now: Date = Date()) -> Bool {
+        offerKind == .reward && lifecycle.isActionable && !isEffectivelyExpired(now: now)
     }
 
     public var isActiveCampaign: Bool {
-        offerKind == .campaign && status == .unused && campaign?.stage != .completed
+        isActiveCampaign(now: Date())
     }
 
     public var isPendingReward: Bool {
-        offerKind == .reward && status == .unused
+        isPendingReward(now: Date())
+    }
+
+    public var campaignProgressFraction: Double {
+        campaign?.progressFraction(lifecycle: campaignLifecycle) ?? 0
+    }
+
+    public var campaignProgressSummaryText: String {
+        campaign?.progressSummaryText(lifecycle: campaignLifecycle) ?? ""
     }
 
     public func isExpiredOrStale(now: Date = Date()) -> Bool {
@@ -709,7 +675,7 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
     }
 
     public func expiryUrgency(now: Date = Date()) -> ExpiryUrgency {
-        if status == .expired {
+        if isEffectivelyExpired(now: now) {
             return .expired
         }
         guard let expireTime else {
@@ -730,7 +696,7 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
     }
 
     public func isExpiringWithin48Hours(now: Date = Date()) -> Bool {
-        guard status == .unused && !isDone, let expireTime else { return false }
+        guard lifecycle.isActionable, !isEffectivelyExpired(now: now), let expireTime else { return false }
         let delta = expireTime.timeIntervalSince(now)
         return delta > 0 && delta <= 48 * 3600
     }

@@ -2,8 +2,9 @@ import Foundation
 
 /// Deterministic HLC-aware field-level conflict resolver for Mac <-> iPhone CloudKit sync.
 /// Guarantees commutativity, associativity, and idempotency across offline mutations:
-/// user redemptions (`.used`), campaign progress histories, archived cycle ledgers,
-/// and cross-device redirect tombstones (`mergedIntoID`) never vanish.
+/// unified `DealLifecycle` (with `restoreEpoch` + period-scoped campaign rank),
+/// event-sourced `CampaignProgressEvent` CRDT ledger (never clobbering refunds/downward corrections),
+/// archived cycle ledgers, and cross-device redirect tombstones (`mergedIntoID`).
 public enum SyncMergeService {
     /// Compares causal ordering between `local` and `remote`:
     /// uses parsed `HybridLogicalClock` when both carry HLCs, falling back to `updatedAt`.
@@ -29,6 +30,15 @@ public enum SyncMergeService {
             return hb.encodedString
         case (nil, nil):
             return a ?? b
+        }
+    }
+
+    private static func maxOptionalDate(_ a: Date?, _ b: Date?) -> Date? {
+        switch (a, b) {
+        case let (da?, db?): max(da, db)
+        case let (da?, nil): da
+        case let (nil, db?): db
+        case (nil, nil): nil
         }
     }
 
@@ -119,75 +129,134 @@ public enum SyncMergeService {
         merged.userEdited = local.userEdited || remote.userEdited
         merged.isRead = local.isRead || remote.isRead
         merged.discoveredAt = min(local.discoveredAt, remote.discoveredAt)
+        merged.lifecycleChangedAt = maxOptionalDate(local.lifecycleChangedAt, remote.lifecycleChangedAt)
         merged.imageFilePaths = unionOrderedPaths(merged.imageFilePaths, other.imageFilePaths)
 
-        // 3. Monotonic redemption rule: `.used` wins over `.unused` unless `.unused` was explicitly
-        // restored by the user strictly later (`userEdited == true` and strictly newer version).
-        if local.status == .used && remote.status == .unused {
-            let remoteExplicitRestore = remote.userEdited && remoteIsNewer
-            if !remoteExplicitRestore {
-                merged.status = .used
-            }
-        } else if remote.status == .used && local.status == .unused {
-            let localExplicitRestore = local.userEdited && (cmp == .orderedDescending)
-            if !localExplicitRestore {
-                merged.status = .used
-            }
-        }
-
-        // 4. Union append-only collections so cross-device sources & action entries never vanish.
+        // 3. Union append-only collections so cross-device sources & action entries never vanish.
         merged.associatedSources = unionAssociatedSources(merged.associatedSources, other.associatedSources)
         merged.actionEntries = unionActionEntries(merged.actionEntries, other.actionEntries)
 
-        // 5. Merge campaign progress history, cycle ledger, and stage.
-        if merged.offerKind == .campaign {
-            merged.campaign = mergeCampaign(
-                primary: merged.campaign,
-                secondary: other.campaign,
-                dealStatus: merged.status
+        // 4. Unified DealLifecycle + Event-Sourced Campaign Ledger CRDT merge.
+        // IMPORTANT: Evaluate restoreEpoch comparison BEFORE overwriting `merged.restoreEpoch`.
+        let winningRestoreEpoch = max(local.restoreEpoch, remote.restoreEpoch)
+
+        switch merged.offerKind {
+        case .reward:
+            merged.lifecycle = mergeRewardLifecycle(
+                primary: merged,
+                secondary: other
             )
+            merged.campaign = nil
+
+        case .campaign:
+            let (mergedCampaign, mergedCampaignLifecycle) = mergeCampaignAndLifecycle(
+                primary: merged,
+                secondary: other
+            )
+            merged.campaign = mergedCampaign
+            merged.lifecycle = .campaign(mergedCampaignLifecycle)
         }
 
+        merged.restoreEpoch = winningRestoreEpoch
         return merged
     }
 
-    private static func mergeCampaign(
-        primary: CampaignDetails?,
-        secondary: CampaignDetails?,
-        dealStatus: DealStatus
-    ) -> CampaignDetails? {
-        guard let p = primary else { return secondary }
-        guard let s = secondary else { return p }
+    private static func mergeRewardLifecycle(
+        primary: DealItem,
+        secondary: DealItem
+    ) -> DealLifecycle {
+        let pState = primary.rewardLifecycle ?? .available
+        let sState = secondary.rewardLifecycle ?? .available
+
+        if primary.restoreEpoch != secondary.restoreEpoch {
+            return .reward(primary.restoreEpoch > secondary.restoreEpoch ? pState : sState)
+        }
+        if pState == sState {
+            return .reward(pState)
+        }
+        // Within the same restoreEpoch, monotonic redemption wins over available.
+        if (pState == .redeemed && sState == .available) || (sState == .redeemed && pState == .available) {
+            return .reward(.redeemed)
+        }
+        return .reward(pState)
+    }
+
+    private static func mergeCampaignAndLifecycle(
+        primary: DealItem,
+        secondary: DealItem
+    ) -> (CampaignDetails?, CampaignLifecycle) {
+        let pLifecycle = primary.campaignLifecycle ?? .inProgress
+        let sLifecycle = secondary.campaignLifecycle ?? .inProgress
+
+        guard let p = primary.campaign else {
+            return (secondary.campaign, sLifecycle)
+        }
+        guard let s = secondary.campaign else {
+            return (p, pLifecycle)
+        }
 
         var out = p
-        out.progressHistory = unionProgressHistory(p.progressHistory, s.progressHistory)
+        out.progressEvents = CampaignProgressLedger.mergeEventSets(p.progressEvents, s.progressEvents)
         out.completedCycles = unionCycles(p.completedCycles, s.completedCycles)
         out.linkedRewardDealIDs = unionUUIDs(p.linkedRewardDealIDs, s.linkedRewardDealIDs)
 
-        if p.periodKey == s.periodKey {
-            out.currentValue = max(p.currentValue, s.currentValue)
-            out.stage = maxStage(p.stage, s.stage)
-        } else if isPeriodKeyNewer(s.periodKey, than: p.periodKey) {
-            // Structured ISO period keys ("2026-12" > "2026-11") always outrank legacy/one-time `"once"`,
-            // avoiding the ASCII pitfall where `"once" > "2026-12"`.
+        let chosenLifecycle: CampaignLifecycle
+        if primary.restoreEpoch != secondary.restoreEpoch {
+            // Explicit restore epoch always takes precedence.
+            if secondary.restoreEpoch > primary.restoreEpoch {
+                if CampaignCalendar.isPeriodKeyNewer(s.periodKey, than: p.periodKey) {
+                    out.periodKey = s.periodKey
+                }
+                chosenLifecycle = sLifecycle
+            } else {
+                if CampaignCalendar.isPeriodKeyNewer(s.periodKey, than: p.periodKey) {
+                    out.periodKey = s.periodKey
+                }
+                chosenLifecycle = pLifecycle
+            }
+        } else if p.periodKey == s.periodKey {
+            if pLifecycle == .ignored || sLifecycle == .ignored {
+                chosenLifecycle = pLifecycle
+            } else {
+                chosenLifecycle = pLifecycle.progressRank >= sLifecycle.progressRank ? pLifecycle : sLifecycle
+            }
+        } else if CampaignCalendar.isPeriodKeyNewer(s.periodKey, than: p.periodKey) {
+            // Newer recurring ISO period wins without needing to bump restoreEpoch.
             out.periodKey = s.periodKey
-            out.currentValue = s.currentValue
-            out.stage = s.stage
+            chosenLifecycle = sLifecycle
+        } else {
+            chosenLifecycle = pLifecycle
         }
 
-        if dealStatus == .used {
-            out.stage = .completed
+        // Pure CRDT derivation over the merged event set for `out.periodKey`.
+        // Refunds, exclusions, and downward checkpoints naturally reduce `currentValue` (never clobbered by `max()`).
+        if !out.progressEvents.isEmpty {
+            let derived = CampaignProgressLedger.derive(
+                events: out.progressEvents,
+                periodKey: out.periodKey,
+                targetValue: out.targetValue,
+                tiers: out.tiers,
+                unit: out.progressUnit
+            )
+            out.applyDerived(derived)
+            let reconciled = CampaignProgressLedger.reconcileCampaignLifecycle(
+                current: chosenLifecycle,
+                derived: derived
+            )
+            return (out, reconciled)
+        } else {
+            // When no progressEvents exist (e.g. checklist campaign or freshly constructed item without ledger rows),
+            // align with the winning period's scalar value deterministically.
+            if p.periodKey == s.periodKey {
+                out.currentValue = max(p.currentValue, s.currentValue)
+            } else if out.periodKey == s.periodKey {
+                out.currentValue = s.currentValue
+                out.verifiedValue = s.verifiedValue
+                out.verifiedAsOf = s.verifiedAsOf
+                out.estimatedDelta = s.estimatedDelta
+            }
+            return (out, chosenLifecycle)
         }
-        return out
-    }
-
-    private static func isPeriodKeyNewer(_ candidate: String, than existing: String) -> Bool {
-        let candIsISO = candidate.first?.isNumber == true
-        let existIsISO = existing.first?.isNumber == true
-        if candIsISO != existIsISO {
-            return candIsISO
-        }
-        return candidate > existing
     }
 
     private static func unionOrderedPaths(_ a: [String], _ b: [String]) -> [String] {
@@ -199,48 +268,32 @@ public enum SyncMergeService {
         return result
     }
 
-    private static func maxStage(_ a: CampaignStage, _ b: CampaignStage) -> CampaignStage {
-        func rank(_ s: CampaignStage) -> Int {
-            switch s {
-            case .pendingEnrollment: 0
-            case .inProgress: 1
-            case .awaitingPayout: 2
-            case .completed: 3
-            }
-        }
-        return rank(a) >= rank(b) ? a : b
-    }
-
-    private static func unionProgressHistory(_ a: [ProgressEntry], _ b: [ProgressEntry]) -> [ProgressEntry] {
-        var byID: [UUID: ProgressEntry] = [:]
-        for item in a + b {
-            if let existing = byID[item.id] {
-                var combined = existing
-                combined.isExcluded = existing.isExcluded || item.isExcluded
-                byID[item.id] = combined
-            } else {
-                byID[item.id] = item
-            }
-        }
-        return byID.values.sorted {
-            if $0.timestamp != $1.timestamp { return $0.timestamp > $1.timestamp }
-            return $0.id.uuidString < $1.id.uuidString
-        }
-    }
-
     private static func unionCycles(_ a: [CampaignCycleRecord], _ b: [CampaignCycleRecord]) -> [CampaignCycleRecord] {
-        var byID: [UUID: CampaignCycleRecord] = [:]
+        var byPeriod: [String: CampaignCycleRecord] = [:]
         for item in a + b {
-            if let existing = byID[item.id] {
-                if existing.earnedValueCNY == nil && item.earnedValueCNY != nil {
-                    byID[item.id] = item
+            if let existing = byPeriod[item.periodKey] {
+                var merged = existing
+                merged.finalValue = max(existing.finalValue, item.finalValue)
+                if item.lifecycleAtClose.progressRank > existing.lifecycleAtClose.progressRank {
+                    merged.lifecycleAtClose = item.lifecycleAtClose
                 }
+                if existing.earnedValueCNY == nil, let earned = item.earnedValueCNY {
+                    merged.earnedValueCNY = earned
+                }
+                if existing.earnedSummary.isEmpty && !item.earnedSummary.isEmpty {
+                    merged.earnedSummary = item.earnedSummary
+                }
+                if item.id.uuidString < existing.id.uuidString {
+                    merged.id = item.id
+                }
+                merged.completedAt = max(existing.completedAt, item.completedAt)
+                byPeriod[item.periodKey] = merged
             } else {
-                byID[item.id] = item
+                byPeriod[item.periodKey] = item
             }
         }
-        return byID.values.sorted {
-            if $0.completedAt != $1.completedAt { return $0.completedAt > $1.completedAt }
+        return byPeriod.values.sorted {
+            if $0.periodKey != $1.periodKey { return $0.periodKey > $1.periodKey }
             return $0.id.uuidString < $1.id.uuidString
         }
     }
