@@ -35,6 +35,11 @@ public actor WeChatDatabaseReader {
     private var cachedXorKeyByAccount: [String: UInt8] = [:]
     private var cachedAutoV2KeyByAccount: [String: Data] = [:]
 
+    // Contact display-name cache keyed by accountID -> (fingerprint, keyHash, names)
+    private var cachedContactNamesByAccount: [String: (fingerprint: String, keyHash: String, names: [String: String])] = [:]
+    // Per-shard clean scan checkpoints keyed by accountID -> (keyHash, targets, shardRelativePath -> fingerprint)
+    private var cleanShardCheckpointsByAccount: [String: (keyHash: String, targets: Set<String>, shards: [String: String])] = [:]
+
     public init(cacheRootURL: URL? = nil) {
         let base = cacheRootURL ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
             .appendingPathComponent("DealRadar/WeChatCache", isDirectory: true)
@@ -128,10 +133,14 @@ public actor WeChatDatabaseReader {
         if let accountID, !accountID.isEmpty {
             cachedXorKeyByAccount.removeValue(forKey: accountID)
             cachedAutoV2KeyByAccount.removeValue(forKey: accountID)
+            cachedContactNamesByAccount.removeValue(forKey: accountID)
+            cleanShardCheckpointsByAccount.removeValue(forKey: accountID)
         } else {
             try? fm.removeItem(at: decodedImageCacheURL)
             cachedXorKeyByAccount.removeAll()
             cachedAutoV2KeyByAccount.removeAll()
+            cachedContactNamesByAccount.removeAll()
+            cleanShardCheckpointsByAccount.removeAll()
         }
     }
 
@@ -288,55 +297,116 @@ public actor WeChatDatabaseReader {
         }
     }
 
-    /// Single-pass batch incremental fetch across ALL monitored targets:
-    /// opens `contact.db` ONCE and each message shard ONCE per poll (O(Shards) instead of O(Targets × Shards)!).
-    public func fetchBatchIncremental(
+    public struct BatchIncrementalResult: Sendable {
+        public let messagesByTalker: [String: [WeChatDecodedMessage]]
+        public let shardFingerprints: [String: String]
+        public let scannedShardCount: Int
+        public let skippedShardCount: Int
+        public let keyHash: String
+        public let targetUsernames: Set<String>
+    }
+
+    /// Commits per-shard file fingerprints ONLY after the caller finishes a sync cycle cleanly
+    /// (zero AI failures, zero cancellations, zero pending image downloads) so failed or partial cycles
+    /// always re-scan cleanly on retry.
+    public func commitScannedShardFingerprints(
+        _ fingerprints: [String: String],
+        accountID: String,
+        targetUsernames: Set<String>,
+        keyHash: String
+    ) {
+        cleanShardCheckpointsByAccount[accountID] = (
+            keyHash: keyHash,
+            targets: targetUsernames,
+            shards: fingerprints
+        )
+    }
+
+    /// Single-pass batch incremental fetch across ALL monitored targets with per-shard incremental skipping:
+    /// - Reuses cached `contact.db` display names whenever `contact.db` / `-wal` hasn't changed.
+    /// - Skips opening cold historical shards whose `(db + wal)` `lstat` fingerprint matches the last cleanly
+    ///   committed sync checkpoint (unless `forceAllShards == true`, targets changed, or key changed).
+    public func fetchBatchIncrementalDetailed(
         queries: [TargetIncrementalQuery],
         account: WeChatAccountCandidate,
         config: WeChatSyncConfig,
         rawKey: Data,
-        decodeImages: Bool = false
-    ) throws -> [String: [WeChatDecodedMessage]] {
-        guard !queries.isEmpty else { return [:] }
+        decodeImages: Bool = false,
+        forceAllShards: Bool = false
+    ) throws -> BatchIncrementalResult {
+        let keyHash = Self.sha256Hex(rawKey)
+        let targetUsernames = Set(queries.map(\.target.username))
+        guard !queries.isEmpty else {
+            return BatchIncrementalResult(
+                messagesByTalker: [:],
+                shardFingerprints: [:],
+                scannedShardCount: 0,
+                skippedShardCount: 0,
+                keyHash: keyHash,
+                targetUsernames: targetUsernames
+            )
+        }
+
         let shards = discoverMessageShards(dbStorageURL: account.dbStorageURL)
-        let contactNames = (try? loadContactDisplayNames(account: account, rawKey: rawKey)) ?? [:]
+        let checkpoint = cleanShardCheckpointsByAccount[account.id]
+        let canSkipUnchangedShards = !forceAllShards
+            && checkpoint?.keyHash == keyHash
+            && checkpoint?.targets == targetUsernames
+
+        var currentFingerprints: [String: String] = [:]
+        currentFingerprints.reserveCapacity(shards.count)
+        var shardsToOpen: [ShardFile] = []
+        var skippedCount = 0
+
+        for shard in shards {
+            let fp = Self.filePairFingerprint(sourceDBURL: shard.sourceURL)
+            currentFingerprints[shard.relativePath] = fp
+            if canSkipUnchangedShards, let prevFP = checkpoint?.shards[shard.relativePath], !fp.isEmpty, prevFP == fp {
+                skippedCount += 1
+            } else {
+                shardsToOpen.append(shard)
+            }
+        }
 
         var collectedByTalker: [String: [WeChatDecodedMessage]] = [:]
         for q in queries { collectedByTalker[q.target.username] = [] }
 
-        for shard in shards {
-            let db = try WeChatReadOnlySQLite(sourceDBURL: shard.sourceURL, rawKey: rawKey)
-            let hasName2Id = try db.tableExists("Name2Id")
-            for q in queries {
-                let tableName = "Msg_\(WeChatImageDecoder.md5Hex(q.target.username))"
-                guard try db.tableExists(tableName) else { continue }
+        if !shardsToOpen.isEmpty {
+            let contactNames = (try? loadContactDisplayNames(account: account, rawKey: rawKey, keyHash: keyHash)) ?? [:]
+            for shard in shardsToOpen {
+                let db = try WeChatReadOnlySQLite(sourceDBURL: shard.sourceURL, rawKey: rawKey)
+                let hasName2Id = try db.tableExists("Name2Id")
+                for q in queries {
+                    let tableName = "Msg_\(WeChatImageDecoder.md5Hex(q.target.username))"
+                    guard try db.tableExists(tableName) else { continue }
 
-                let afterRows = try readRowsFromOpenShard(
-                    db: db,
-                    hasName2Id: hasName2Id,
-                    tableName: tableName,
-                    target: q.target,
-                    whereClause: "m.sort_seq > ?",
-                    bindings: [.int64(q.afterSortSeq)],
-                    orderBy: "m.sort_seq ASC, m.create_time ASC, m.server_id ASC",
-                    limit: nil,
-                    contactNames: contactNames
-                )
-                collectedByTalker[q.target.username, default: []].append(contentsOf: afterRows)
-
-                if let fromUnix = q.lookbackFromUnix, let toUnix = q.lookbackToUnix {
-                    let lookbackRows = try readRowsFromOpenShard(
+                    let afterRows = try readRowsFromOpenShard(
                         db: db,
                         hasName2Id: hasName2Id,
                         tableName: tableName,
                         target: q.target,
-                        whereClause: "m.create_time >= ? AND m.create_time <= ?",
-                        bindings: [.int64(fromUnix), .int64(toUnix)],
+                        whereClause: "m.sort_seq > ?",
+                        bindings: [.int64(q.afterSortSeq)],
                         orderBy: "m.sort_seq ASC, m.create_time ASC, m.server_id ASC",
                         limit: nil,
                         contactNames: contactNames
                     )
-                    collectedByTalker[q.target.username, default: []].append(contentsOf: lookbackRows)
+                    collectedByTalker[q.target.username, default: []].append(contentsOf: afterRows)
+
+                    if let fromUnix = q.lookbackFromUnix, let toUnix = q.lookbackToUnix {
+                        let lookbackRows = try readRowsFromOpenShard(
+                            db: db,
+                            hasName2Id: hasName2Id,
+                            tableName: tableName,
+                            target: q.target,
+                            whereClause: "m.create_time >= ? AND m.create_time <= ?",
+                            bindings: [.int64(fromUnix), .int64(toUnix)],
+                            orderBy: "m.sort_seq ASC, m.create_time ASC, m.server_id ASC",
+                            limit: nil,
+                            contactNames: contactNames
+                        )
+                        collectedByTalker[q.target.username, default: []].append(contentsOf: lookbackRows)
+                    }
                 }
             }
         }
@@ -348,7 +418,31 @@ public actor WeChatDatabaseReader {
                 ? attachDecodedImages(to: sorted, account: account, config: config)
                 : sorted
         }
-        return result
+        return BatchIncrementalResult(
+            messagesByTalker: result,
+            shardFingerprints: currentFingerprints,
+            scannedShardCount: shardsToOpen.count,
+            skippedShardCount: skippedCount,
+            keyHash: keyHash,
+            targetUsernames: targetUsernames
+        )
+    }
+
+    public func fetchBatchIncremental(
+        queries: [TargetIncrementalQuery],
+        account: WeChatAccountCandidate,
+        config: WeChatSyncConfig,
+        rawKey: Data,
+        decodeImages: Bool = false
+    ) throws -> [String: [WeChatDecodedMessage]] {
+        try fetchBatchIncrementalDetailed(
+            queries: queries,
+            account: account,
+            config: config,
+            rawKey: rawKey,
+            decodeImages: decodeImages,
+            forceAllShards: true
+        ).messagesByTalker
     }
 
     /// Single-pass batch historical replay across ALL monitored targets within `[startDate, endDate]`.
@@ -609,15 +703,41 @@ public actor WeChatDatabaseReader {
         return shards
     }
 
-    private func loadContactDisplayNames(account: WeChatAccountCandidate, rawKey: Data) throws -> [String: String] {
+    private func loadContactDisplayNames(
+        account: WeChatAccountCandidate,
+        rawKey: Data,
+        keyHash: String? = nil
+    ) throws -> [String: String] {
         let contactSource = account.dbStorageURL.appendingPathComponent("contact/contact.db")
+        let resolvedKeyHash = keyHash ?? Self.sha256Hex(rawKey)
+        let fp = Self.filePairFingerprint(sourceDBURL: contactSource)
+        if let cached = cachedContactNamesByAccount[account.id],
+           !fp.isEmpty, cached.fingerprint == fp, cached.keyHash == resolvedKeyHash {
+            return cached.names
+        }
         let contacts = try readContactsMap(sourceURL: contactSource, rawKey: rawKey)
         var names: [String: String] = [:]
+        names.reserveCapacity(contacts.count)
         for (username, info) in contacts {
             let display = [info.remark, info.nickName, info.alias, username].first(where: { !$0.isEmpty }) ?? username
             names[username] = display
         }
+        if !fp.isEmpty {
+            cachedContactNamesByAccount[account.id] = (fingerprint: fp, keyHash: resolvedKeyHash, names: names)
+        }
         return names
+    }
+
+    private static func filePairFingerprint(sourceDBURL: URL) -> String {
+        let dbMeta = statMetadata(sourceDBURL)
+        let walMeta = statMetadata(URL(fileURLWithPath: sourceDBURL.path + "-wal"))
+        let dbPart = dbMeta.map { "\($0.mtimeNanos):\($0.size):\($0.inode)" } ?? "none"
+        let walPart = walMeta.map { "\($0.mtimeNanos):\($0.size):\($0.inode)" } ?? "none"
+        return "\(dbPart)|\(walPart)"
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     private struct ContactInfo {

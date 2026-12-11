@@ -556,5 +556,51 @@ struct DealRadarPhase4BWeChatSyncAndDedupTests {
         #expect(readyBatch.newMessages.count == 1)
         #expect(readyBatch.newMessages[0].serverID == 2)
         #expect(readyBatch.cursorsToAdvance.first?.lastSortSeq == 20)
+
+        // 6. Per-shard incremental skip: with 2 shards (cold message_0 + hot message_1), updating ONLY message_1
+        //    after committing clean checkpoints scans 1 shard and skips the unchanged cold shard, while gap lookback forces all!
+        try await repo.advanceWeChatCursors(readyBatch.cursorsToAdvance)
+        try writeEncryptedWeChatDB(to: dbStorage.appendingPathComponent("message/message_1.db"), rawKey: rawKey, saltSeed: 14) { db in
+            try db.execute(sql: "CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);")
+            try db.execute(sql: "INSERT INTO Name2Id VALUES (1, 'wxid_u1');")
+            try db.execute(sql: "CREATE TABLE [\(groupTable)] (sort_seq INTEGER, server_id INTEGER, local_type INTEGER, real_sender_id INTEGER, create_time INTEGER, message_content BLOB, compress_content BLOB, WCDB_CT_message_content INTEGER, packed_info_data BLOB);")
+            try db.execute(sql: "INSERT INTO [\(groupTable)] VALUES (30, 3, 1, 1, \(baseUnix + 30), 'wxid_u1:\n第一条热分片消息', NULL, 0, NULL);")
+        }
+
+        let firstTwoShardBatch = try await WeChatGapResilientSyncService.fetchIncrementalBatch(
+            config: cfg, reader: reader, repository: repo,
+            now: Date(timeIntervalSince1970: TimeInterval(baseUnix + 35))
+        )
+        #expect(firstTwoShardBatch.scannedShardCount == 2)
+        #expect(firstTwoShardBatch.skippedShardCount == 0)
+        #expect(firstTwoShardBatch.newMessages.map(\.serverID) == [3])
+        try await repo.advanceWeChatCursors(firstTwoShardBatch.cursorsToAdvance)
+        await WeChatGapResilientSyncService.commitCleanSyncCheckpoints(for: firstTwoShardBatch, reader: reader)
+
+        // Mutate ONLY `message_1.db` -> cold `message_0.db` MUST be skipped!
+        try writeEncryptedWeChatDB(to: dbStorage.appendingPathComponent("message/message_1.db"), rawKey: rawKey, saltSeed: 15) { db in
+            try db.execute(sql: "CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);")
+            try db.execute(sql: "INSERT INTO Name2Id VALUES (1, 'wxid_u1');")
+            try db.execute(sql: "CREATE TABLE [\(groupTable)] (sort_seq INTEGER, server_id INTEGER, local_type INTEGER, real_sender_id INTEGER, create_time INTEGER, message_content BLOB, compress_content BLOB, WCDB_CT_message_content INTEGER, packed_info_data BLOB);")
+            try db.execute(sql: "INSERT INTO [\(groupTable)] VALUES (30, 3, 1, 1, \(baseUnix + 30), 'wxid_u1:\n第一条热分片消息', NULL, 0, NULL);")
+            try db.execute(sql: "INSERT INTO [\(groupTable)] VALUES (40, 4, 1, 1, \(baseUnix + 40), 'wxid_u1:\n第二条热分片消息', NULL, 0, NULL);")
+        }
+
+        let hotOnlyBatch = try await WeChatGapResilientSyncService.fetchIncrementalBatch(
+            config: cfg, reader: reader, repository: repo,
+            now: Date(timeIntervalSince1970: TimeInterval(baseUnix + 45))
+        )
+        #expect(hotOnlyBatch.scannedShardCount == 1)
+        #expect(hotOnlyBatch.skippedShardCount == 1)
+        #expect(hotOnlyBatch.newMessages.map(\.serverID) == [4])
+
+        // Gap lookback MUST override per-shard skip and inspect all shards!
+        let forcedAllBatch = try await WeChatGapResilientSyncService.fetchIncrementalBatch(
+            config: cfg, reader: reader, repository: repo,
+            forceGapLookback: true,
+            now: Date(timeIntervalSince1970: TimeInterval(baseUnix + 50))
+        )
+        #expect(forcedAllBatch.scannedShardCount == 2)
+        #expect(forcedAllBatch.skippedShardCount == 0)
     }
 }

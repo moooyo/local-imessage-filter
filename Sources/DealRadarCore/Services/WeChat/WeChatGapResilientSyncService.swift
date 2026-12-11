@@ -11,6 +11,12 @@ public struct WeChatIncrementalSyncBatch: Sendable {
     /// True when one or more recent (`< 90s`) image messages do not yet have a downloaded `.dat` file on disk
     /// and are holding their talker's cursor so the watcher will re-poll until WeChat finishes downloading them.
     public let hasPendingImages: Bool
+    /// Per-shard `(db + wal)` fingerprints captured during this sync pass; committed ONLY after a clean cycle!
+    public let shardFingerprints: [String: String]
+    public let scannedShardCount: Int
+    public let skippedShardCount: Int
+    public let keyHash: String
+    public let targetUsernames: Set<String>
 }
 
 /// Gap-resilient WeChat incremental synchronization & historical replay coordinator.
@@ -34,6 +40,7 @@ public enum WeChatGapResilientSyncService {
         reader: WeChatDatabaseReader,
         repository: DealRepository,
         forceGapLookback: Bool = false,
+        forceAllShards: Bool = false,
         gapLookbackSeconds: TimeInterval = defaultGapLookbackSeconds,
         gapTriggerIdleSeconds: TimeInterval = defaultGapTriggerIdleSeconds,
         decodeImages: Bool = false,
@@ -53,7 +60,12 @@ public enum WeChatGapResilientSyncService {
                 initializedTalkers: [],
                 ranGapLookback: false,
                 skippedAlreadyProcessed: 0,
-                hasPendingImages: false
+                hasPendingImages: false,
+                shardFingerprints: [:],
+                scannedShardCount: 0,
+                skippedShardCount: 0,
+                keyHash: "",
+                targetUsernames: []
             )
         }
 
@@ -95,7 +107,12 @@ public enum WeChatGapResilientSyncService {
                 initializedTalkers: initializedTalkers,
                 ranGapLookback: false,
                 skippedAlreadyProcessed: 0,
-                hasPendingImages: false
+                hasPendingImages: false,
+                shardFingerprints: [:],
+                scannedShardCount: 0,
+                skippedShardCount: 0,
+                keyHash: "",
+                targetUsernames: []
             )
         }
 
@@ -130,14 +147,16 @@ public enum WeChatGapResilientSyncService {
             }
         }
 
-        // Single-pass VFS read: opens contact.db once and each shard once!
-        let messagesByTalker = try await reader.fetchBatchIncremental(
+        // Single-pass VFS read with per-shard incremental skip (forces all shards on gap lookback or explicit retry!).
+        let detailedRead = try await reader.fetchBatchIncrementalDetailed(
             queries: queries,
             account: account,
             config: config,
             rawKey: rawKey,
-            decodeImages: decodeImages
+            decodeImages: decodeImages,
+            forceAllShards: forceAllShards || ranLookback
         )
+        let messagesByTalker = detailedRead.messagesByTalker
 
         // 3. Filter against deals (including tombstones & associated_sources) and non-failed scan_logs.
         let dealKeys = await repository.loadDealDeduplicationKeys()
@@ -237,7 +256,27 @@ public enum WeChatGapResilientSyncService {
             initializedTalkers: initializedTalkers,
             ranGapLookback: ranLookback,
             skippedAlreadyProcessed: skippedCount,
-            hasPendingImages: hasPendingImages
+            hasPendingImages: hasPendingImages,
+            shardFingerprints: detailedRead.shardFingerprints,
+            scannedShardCount: detailedRead.scannedShardCount,
+            skippedShardCount: detailedRead.skippedShardCount,
+            keyHash: detailedRead.keyHash,
+            targetUsernames: detailedRead.targetUsernames
+        )
+    }
+
+    /// Commits per-shard fingerprints to `reader` after the caller verifies zero failures, zero cancellations,
+    /// and zero pending image downloads so cold historical shards are skipped on subsequent live ticks.
+    public static func commitCleanSyncCheckpoints(
+        for batch: WeChatIncrementalSyncBatch,
+        reader: WeChatDatabaseReader
+    ) async {
+        guard !batch.shardFingerprints.isEmpty, !batch.hasPendingImages else { return }
+        await reader.commitScannedShardFingerprints(
+            batch.shardFingerprints,
+            accountID: batch.accountID,
+            targetUsernames: batch.targetUsernames,
+            keyHash: batch.keyHash
         )
     }
 
