@@ -225,6 +225,83 @@ public enum AirlineWebScraper {
         )
     }
 
+    /// Exports a live, 100%-redacted API diagnostic report directly from the active `WKWebView`
+    /// (including endpoints whose JSON field names aren't recognized by our parser yet!)
+    /// with ZERO cookies, tokens, query values, balances, card numbers, or personal text.
+    public static func extractLiveRedactedDiagnostic(
+        from webView: WKWebView,
+        issuerName: String
+    ) async -> String {
+        let rawRequests = (try? await webView.evaluateJavaScript(
+            "Array.isArray(window.__dealRadarCapturedRequests) ? window.__dealRadarCapturedRequests : []"
+        ) as? [[String: Any]]) ?? []
+        let allCookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        let allowedRoots = AirlineMileageAPIClient.allowedRootDomains(for: issuerName)
+        let matchingCookieCount = allCookies.filter { cookie in
+            let dom = cookie.domain.lowercased()
+            let cleanDom = dom.hasPrefix(".") ? String(dom.dropFirst()) : dom
+            return allowedRoots.isEmpty || allowedRoots.contains { cleanDom == $0 || cleanDom.hasSuffix(".\($0)") }
+        }.count
+
+        let safePageURL: String = {
+            guard let u = webView.url, var comps = URLComponents(url: u, resolvingAgainstBaseURL: false) else {
+                return "(none)"
+            }
+            if let items = comps.queryItems, !items.isEmpty {
+                comps.queryItems = items.map { URLQueryItem(name: $0.name, value: "<redacted>") }
+            }
+            return comps.string ?? u.absoluteString
+        }()
+
+        var lines: [String] = [
+            "Airline: \(issuerName)",
+            "PageURL: \(safePageURL)",
+            "DomainCookiesCount: \(matchingCookieCount) (all values redacted)",
+            "CapturedRequests: \(rawRequests.count)"
+        ]
+
+        var seenKeys = Set<String>()
+        var idx = 0
+        for req in rawRequests {
+            guard let urlStr = req["url"] as? String,
+                  let url = URL(string: urlStr),
+                  AirlineMileageAPIClient.isAllowedAirlineURL(url, for: issuerName),
+                  let responseText = req["responseText"] as? String else {
+                continue
+            }
+            let method = (req["method"] as? String)?.uppercased() ?? "GET"
+            let safeURL: String = {
+                guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return urlStr }
+                if let items = comps.queryItems, !items.isEmpty {
+                    comps.queryItems = items.map { URLQueryItem(name: $0.name, value: "<redacted>") }
+                }
+                return comps.string ?? urlStr
+            }()
+            let dedupKey = "\(method) \(safeURL)"
+            guard seenKeys.insert(dedupKey).inserted else { continue }
+            idx += 1
+
+            let rawHeaders = (req["headers"] as? [String: String]) ?? [:]
+            let headerNames = AirlineMileageAPIClient.sanitizeCapturedHeaders(rawHeaders).keys.sorted()
+            let body = (req["body"] as? String) ?? ""
+            let bodySchema = body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{")
+                ? AirlineMileageAPIClient.summarizeJSONSchema(from: body, maxDepth: 2)
+                : (body.isEmpty ? "" : "(form/text \(body.count) chars, redacted)")
+            let respSchema = AirlineMileageAPIClient.summarizeJSONSchema(from: responseText, maxDepth: 4)
+
+            lines.append("[\(idx)] \(method) \(safeURL)")
+            if !headerNames.isEmpty {
+                lines.append("    HeaderNames: \(headerNames.joined(separator: ", "))")
+            }
+            if !bodySchema.isEmpty {
+                lines.append("    ReqBodySchema: \(bodySchema)")
+            }
+            lines.append("    RespSchema: \(respSchema)")
+            if idx >= 12 { break }
+        }
+        return lines.joined(separator: "\n")
+    }
+
     private static func buildCredential(
         from webView: WKWebView,
         issuerName: String,

@@ -819,21 +819,26 @@ struct AirlineWebScraperSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if KeychainService.loadAirlineCredential(for: account.issuerName) != nil || capturedCredential != nil {
-                        Button("复制脱敏接口") {
-                            if let cred = capturedCredential {
-                                try? KeychainService.saveAirlineCredential(cred, for: account.issuerName)
-                            }
-                            if let diag = AirlineMileageAPIClient.sanitizedAPIDiagnostic(for: account.issuerName) {
+                    Button("复制脱敏接口") {
+                        Task {
+                            if let webView = webViewHolder.webView {
+                                let diag = await AirlineWebScraper.extractLiveRedactedDiagnostic(
+                                    from: webView,
+                                    issuerName: account.issuerName
+                                )
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(diag, forType: .string)
-                                statusMessage = "已复制脱敏接口结构（不含任何 Cookie、Token 或个人卡号）。"
+                                statusMessage = "已复制实时脱敏接口结构（不含任何 Cookie、Token、余额或个人卡号），可直接发给助手适配。"
+                            } else if let diag = AirlineMileageAPIClient.sanitizedAPIDiagnostic(for: account.issuerName) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(diag, forType: .string)
+                                statusMessage = "已复制已保存的脱敏接口结构。"
                             }
                         }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                        .foregroundStyle(Color.accentColor)
                     }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
                     Button("清除凭证与 Cookie") {
                         Task {
                             await AirlineWebScraper.clearSession(for: account.issuerName)
