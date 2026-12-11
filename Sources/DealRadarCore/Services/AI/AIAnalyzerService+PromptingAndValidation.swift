@@ -499,7 +499,7 @@ extension AIAnalyzerService {
                 options: [.regularExpression, .caseInsensitive]
             ) != nil
             let isFlightOrMileageAccumulationCampaign = combinedSource.range(
-                of: #"(?:(?:报名[^\n]{0,12})?(?:乘坐|搭乘|飞行)[^\n]{0,16}(?:满|达)\s*\d+\s*(?:次|个?航段)|飞满\s*\d+\s*(?:次|个?航段)|刷卡累计\s*\d[\d,\.]*\s*(?:里程|积分))"#,
+                of: #"(?:(?:报名[^\n]{0,12})?(?:乘坐|搭乘|实飞|飞行)[^\n]{0,16}(?:满|达)\s*\d+\s*(?:次|个?航段|段)|飞满\s*\d+\s*(?:次|个?航段|段)|(?:刷卡|乘机|定级|消费)?累计[^\n]{0,8}(?:满|达)?\s*\d[\d,\.]*\s*(?:万|千)?\s*(?:公里|里程|积分|个?航段))"#,
                 options: .regularExpression
             ) != nil
             if isSpendEnrollmentCampaign || isEnglishSpendEnrollmentCampaign || isFlightOrMileageAccumulationCampaign {
@@ -925,7 +925,7 @@ extension AIAnalyzerService {
     public static func extractDeterministicCampaignTiers(from text: String) -> [CampaignTier] {
         guard !text.isEmpty,
               let regex = try? NSRegularExpression(
-                  pattern: #"(累计|单笔)?(?:消费|刷卡|支付)?\s*(?:满|达)\s*(\d[\d,]*(?:\.\d+)?)\s*(万|千)?\s*(元|人民币|RMB|CNY|美元|USD|笔|次)\s*(?:即可|可)?\s*(?:获赠|赠送|赠|送|返现|返|享|领|领取|得|立减)\s*([^\n，,。；;、/或]{2,24}?)(?=(?:[，,。；;、/\s]|或|(?:累计|单笔)?(?:消费|刷卡|支付)?(?:满|达)|$))"#,
+                  pattern: #"(累计|单笔)?(?:消费|刷卡|支付|乘机|实飞|飞行|飞|定级)?\s*(?:满|达)\s*(\d[\d,]*(?:\.\d+)?)\s*(万|千)?\s*(元|人民币|RMB|CNY|美元|USD|个?航段|笔|次|公里|定级里程|里程|积分|积点)\s*(?:即可|可)?\s*(?:获赠|赠送|赠|送|返现|返|享|领|领取|得|立减|奖励)\s*([^\n，,。；;、/或]{2,28}?)(?=(?:[，,。；;、/\s]|或|(?:累计|单笔)?(?:消费|刷卡|支付|乘机|实飞|飞行|飞|定级)?(?:满|达)|$))"#,
                   options: [.caseInsensitive]
               ) else {
             return []
@@ -957,7 +957,8 @@ extension AIAnalyzerService {
             let unitStr = String(text[unitRange]).lowercased()
             let normalizedUnit: ProgressUnit = {
                 if unitStr.contains("usd") || unitStr.contains("美元") { return .usd }
-                if unitStr == "笔" || unitStr == "次" { return .count }
+                if unitStr == "笔" || unitStr == "次" || unitStr.contains("航段") { return .count }
+                if unitStr.contains("里程") || unitStr.contains("公里") || unitStr.contains("积分") || unitStr.contains("积点") { return .points }
                 return .cny
             }()
             let scope: String = (match.range(at: 1).location != NSNotFound
@@ -1238,26 +1239,42 @@ extension AIAnalyzerService {
         }()
         let nsRange = NSRange(cleanedText.startIndex..<cleanedText.endIndex, in: cleanedText)
 
-        // 1. Explicit transaction/flight/check-in count target (e.g., "微信支付满5笔", "乘坐航班满2次", "飞满4个航段").
+        // 1. Explicit transaction/flight/check-in count target (supports multi-tier flight challenges like "飞满2航段...飞满4航段...飞满6航段").
         if let countRegex = try? NSRegularExpression(
-            pattern: #"(?:累计|支付|消费|刷卡|交易|乘坐|飞行|打卡|签到|达标|满|达)\s*(\d{1,3})\s*(?:笔|次|个?航段)"#
-        ),
-        let match = countRegex.firstMatch(in: cleanedText, range: nsRange),
-        let numRange = Range(match.range(at: 1), in: cleanedText),
-        let countVal = Double(cleanedText[numRange]),
-        countVal > 0 {
-            return (.count, countVal, false)
+            pattern: #"(?:累计|支付|消费|刷卡|交易|乘坐|搭乘|实飞|飞行|飞|打卡|签到|达标|满|达)\s*(?:满|达)?\s*(\d{1,3})\s*(?:笔|次|个?航段)"#
+        ) {
+            var countVals: [Double] = []
+            for match in countRegex.matches(in: cleanedText, range: nsRange) {
+                if let numRange = Range(match.range(at: 1), in: cleanedText),
+                   let val = Double(cleanedText[numRange]), val > 0 {
+                    countVals.append(val)
+                }
+            }
+            if let maxCount = countVals.max() {
+                return (.count, maxCount, Set(countVals).count >= 2)
+            }
         }
 
-        // 1b. Explicit mileage/points accumulation target (e.g., "刷卡累计1500里程额外加赠500里程").
+        // 1b. Explicit mileage/points accumulation target (supports multi-tier & 万/千 multipliers, e.g., "累计满5000定级里程...满1万里程").
         if let milesRegex = try? NSRegularExpression(
-            pattern: #"(?:刷卡|消费)?(?:累计|满|达)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:里程|积分|积点)"#
-        ),
-        let match = milesRegex.firstMatch(in: cleanedText, range: nsRange),
-        let numRange = Range(match.range(at: 1), in: cleanedText),
-        let milesVal = Double(String(cleanedText[numRange]).replacingOccurrences(of: ",", with: "")),
-        milesVal > 0 {
-            return (.points, milesVal, false)
+            pattern: #"(?:刷卡|消费|乘机|飞行|定级)?(?:累计|满|达)\s*(?:满|达)?\s*(\d[\d,]*(?:\.\d+)?)\s*(万|千)?\s*(?:公里|定级里程|消费里程|里程|积分|积点)"#
+        ) {
+            var mileVals: [Double] = []
+            for match in milesRegex.matches(in: cleanedText, range: nsRange) {
+                guard let numRange = Range(match.range(at: 1), in: cleanedText) else { continue }
+                let rawNum = String(cleanedText[numRange]).replacingOccurrences(of: ",", with: "")
+                guard var val = Double(rawNum), val > 0 else { continue }
+                if match.range(at: 2).location != NSNotFound,
+                   let multRange = Range(match.range(at: 2), in: cleanedText) {
+                    let mult = String(cleanedText[multRange])
+                    if mult == "万" { val *= 10_000 }
+                    else if mult == "千" { val *= 1_000 }
+                }
+                mileVals.append(val)
+            }
+            if let maxMiles = mileVals.max() {
+                return (.points, maxMiles, Set(mileVals).count >= 2)
+            }
         }
 
         // 2. Explicit spend-amount thresholds (e.g., "满5000元赠20元...满20000元赠88元", "spend $500 USD").

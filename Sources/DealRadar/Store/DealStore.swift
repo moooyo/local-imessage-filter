@@ -38,6 +38,8 @@ public final class DealStore {
     public var earningsSummary: CampaignEarningsSummary = .zero
     public var syncHealth: SyncHealthProjection = .empty
     public var mileageAccounts: [MileageAccount] = []
+    public var activeAirlineCampaigns: [DealSummaryRow] = []
+    public var recentAPIMileageGainByAccountID: [UUID: Double] = [:]
     public var selectedMileageAccountID: UUID?
     public var refreshingMileageAccountID: UUID?
 
@@ -141,6 +143,7 @@ public final class DealStore {
     private var earningsObservationTask: Task<Void, Never>?
     private var syncHealthObservationTask: Task<Void, Never>?
     private var mileageObservationTask: Task<Void, Never>?
+    private var airlineCampaignsObservationTask: Task<Void, Never>?
     private var cloudKitStartTask: Task<Void, Never>?
     private var dayChangedObserver: NSObjectProtocol?
 
@@ -305,6 +308,16 @@ public final class DealStore {
                 for try await rows in repository.observeMenuBarHighlights(limit: 5) {
                     if Task.isCancelled { break }
                     self?.menuBarHighlights = rows
+                }
+            } catch {}
+        }
+
+        airlineCampaignsObservationTask?.cancel()
+        airlineCampaignsObservationTask = Task { [weak self, repository] in
+            do {
+                for try await rows in repository.observeActiveAirlineCampaigns() {
+                    if Task.isCancelled { break }
+                    self?.activeAirlineCampaigns = rows
                 }
             } catch {}
         }

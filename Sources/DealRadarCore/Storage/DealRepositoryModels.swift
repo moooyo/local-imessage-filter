@@ -297,7 +297,7 @@ public struct DealSummaryRow: FetchableRecord, Decodable, Identifiable, Hashable
             }
             return (currentValue ?? 0) >= 1 ? "已达标" : "待完成"
         }
-        return "\(unit.format(currentValue ?? 0)) / \(unit.format(target))"
+        return "\(unit.format(currentValue ?? 0, domain: domain)) / \(unit.format(target, domain: domain))"
     }
 }
 

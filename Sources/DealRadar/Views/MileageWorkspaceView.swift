@@ -212,6 +212,7 @@ struct MileageAccountDetailView: View {
             VStack(alignment: .leading, spacing: 20) {
                 headerCard
                 balanceAndActionsCard
+                airlineCampaignsCard
                 expiryBatchesCard
                 if !account.events.isEmpty {
                     ledgerCard
@@ -371,6 +372,111 @@ struct MileageAccountDetailView: View {
         )
     }
 
+    private var airlineCampaignsCard: some View {
+        let campaigns = store.activeAirlineCampaigns(for: account.issuerName)
+        let pendingGain = store.recentAPIMileageGainByAccountID[account.id]
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("进行中的航司活动（\(campaigns.count)）", systemImage: "airplane.departure")
+                    .font(.headline)
+                Spacer()
+                Text("支持航段 / 里程达标领里程、航段或现金奖励")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
+            if campaigns.isEmpty {
+                Text("暂无进行中的\(account.issuerName)挑战或达标活动。收到航司活动短信或通过「快速录入」粘贴飞满航段、累计里程奖励活动后会自动出现在这里。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(campaigns) { row in
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Button {
+                                    store.navigateToAirlineCampaign(row.id)
+                                } label: {
+                                    Text(row.title)
+                                        .font(.callout.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.primary)
+
+                                Spacer(minLength: 6)
+
+                                if let expire = row.expireTime {
+                                    Text("至 \(expire.formatted(date: .abbreviated, time: .omitted))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+
+                            if !row.benefitSummary.isEmpty {
+                                Text("奖励：\(row.benefitSummary)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            if row.effectiveTarget > 0, (row.progressUnit ?? .checklist) != .checklist {
+                                HStack(spacing: 8) {
+                                    ProgressView(value: row.progressFraction)
+                                        .progressViewStyle(.linear)
+                                        .controlSize(.small)
+                                    Text(row.progressSummaryText)
+                                        .font(.caption.weight(.medium))
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            HStack(spacing: 8) {
+                                if row.progressUnit == .count {
+                                    Button {
+                                        store.addCampaignProgressDelta(
+                                            row.id,
+                                            delta: 1,
+                                            note: "实飞 +1 航段"
+                                        )
+                                    } label: {
+                                        Label("+1 航段", systemImage: "plus.circle.fill")
+                                    }
+                                    .buttonStyle(.glassProminent)
+                                    .controlSize(.mini)
+                                }
+
+                                if row.progressUnit == .points, let gain = pendingGain, gain > 0 {
+                                    Button {
+                                        store.creditRecentAPIGainToCampaign(accountID: account.id, dealID: row.id)
+                                    } label: {
+                                        Label("计入本次 API 新增 +\(account.formattedBalance(gain))", systemImage: "bolt.horizontal.circle.fill")
+                                    }
+                                    .buttonStyle(.glassProminent)
+                                    .controlSize(.mini)
+                                }
+
+                                Button("查看详情与进度账本") {
+                                    store.navigateToAirlineCampaign(row.id)
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.mini)
+
+                                Spacer()
+                            }
+                        }
+                        .padding(12)
+                        .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            }
+        }
+    }
+
     private var expiryBatchesCard: some View {
         let effectiveBatches = account.effectiveExpiryBatches()
         return VStack(alignment: .leading, spacing: 10) {
@@ -394,7 +500,7 @@ struct MileageAccountDetailView: View {
             }
 
             if effectiveBatches.isEmpty {
-                Text("暂无待过期的里程批次。登录官网抓取、上传航司 App 过期明细截图，或收到航司临期短信时会自动归集到这里。")
+                Text("暂无待过期的里程批次。登录提取 Token 直连 API 同步、上传航司 App 过期明细截图，或手动添加后会归集到这里。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .padding(14)

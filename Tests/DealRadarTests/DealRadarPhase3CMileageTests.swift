@@ -628,4 +628,70 @@ struct DealRadarPhase3CMileageTests {
             Issue.record("Expected tokenExpired on HTTP 401, got \(expiredOutcome)")
         }
     }
+
+    @Test("Multi-tier airline segment & mileage campaigns extract cleanly, format as 航段/里程, and surface via observeActiveAirlineCampaigns")
+    func airlineCampaignTiersFormattingAndObservation() async throws {
+        // 1. Multi-tier flight-segment challenge rewarding miles, elite segments, and cash.
+        let segmentCampaignText = "【中国国航】金秋飞行挑战：活动期内飞满2个航段赠1000里程，飞满4个航段赠2个定级航段，飞满6个航段返200元现金。"
+        let segmentTiers = AIAnalyzerService.extractDeterministicCampaignTiers(from: segmentCampaignText)
+        #expect(segmentTiers.count == 3)
+        #expect(segmentTiers.map(\.targetValue) == [2, 4, 6])
+        let segmentTarget = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(from: segmentCampaignText))
+        #expect(segmentTarget.unit == .count)
+        #expect(segmentTarget.targetValue == 6)
+        #expect(segmentTarget.isMultiTierMax == true)
+
+        // 2. Multi-tier mileage accumulation challenge.
+        let milesCampaignText = "【中国东方航空】定级里程加赠：累计满5000定级里程赠2000里程，累计满1万定级里程赠5000里程。"
+        let milesTiers = AIAnalyzerService.extractDeterministicCampaignTiers(from: milesCampaignText)
+        #expect(milesTiers.count == 2)
+        #expect(milesTiers.map(\.targetValue) == [5000, 10_000])
+        let milesTarget = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(from: milesCampaignText))
+        #expect(milesTarget.unit == .points)
+        #expect(milesTarget.targetValue == 10_000)
+
+        // 3. Domain-aware formatting preserves bank wording ("笔") while rendering airline goals as "航段" and "里程".
+        #expect(ProgressUnit.count.format(4, domain: .airline) == "4 航段")
+        #expect(ProgressUnit.count.format(4, domain: .bank) == "4 笔")
+        #expect(ProgressUnit.points.format(5000, domain: .airline) == "5000 里程")
+        #expect(ProgressUnit.points.format(5000, domain: .bank) == "5000 里程/分")
+
+        // 4. observeActiveAirlineCampaigns returns active `.airline` campaigns and excludes non-airline campaigns.
+        let (repo, dir) = try makeTempRepository(label: "airline-campaigns-obs")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let airlineDeal = DealItem(
+            offerKind: .campaign,
+            campaign: CampaignDetails(
+                recurrence: .oneTime,
+                progressUnit: .count,
+                currentValue: 2,
+                targetValue: 6,
+                tiers: segmentTiers,
+                rewardDescription: "最高返200元现金+里程"
+            ),
+            issuerName: "中国国航",
+            domain: .airline,
+            title: "国航金秋飞行挑战",
+            benefitSummary: "满6航段返200元现金",
+            lifecycle: .campaign(.inProgress)
+        )
+        let bankDeal = DealItem(
+            offerKind: .campaign,
+            campaign: CampaignDetails(recurrence: .monthly, progressUnit: .cny, currentValue: 1000, targetValue: 5000, rewardDescription: "¥50"),
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "招行消费达标",
+            benefitSummary: "满5000返50",
+            lifecycle: .campaign(.inProgress)
+        )
+        _ = try await repo.upsertLocalDeal(airlineDeal)
+        _ = try await repo.upsertLocalDeal(bankDeal)
+
+        var iter = repo.observeActiveAirlineCampaigns().makeAsyncIterator()
+        let observed = try #require(try await iter.next())
+        #expect(observed.count == 1)
+        #expect(observed.first?.id == airlineDeal.id)
+        #expect(observed.first?.progressSummaryText == "2 航段 / 6 航段")
+    }
 }

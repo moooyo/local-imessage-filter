@@ -122,23 +122,31 @@ public enum ProgressUnit: String, Codable, CaseIterable, Identifiable, Sendable 
     public var id: String { rawValue }
 
     public var displayName: String {
+        displayName(for: .bank)
+    }
+
+    public func displayName(for domain: DealDomain) -> String {
         switch self {
         case .cny: "人民币 (¥)"
         case .usd: "美元 ($)"
-        case .count: "消费笔数"
-        case .points: "里程 / 积分"
+        case .count: domain == .airline ? "航段 / 飞行次数" : "消费笔数"
+        case .points: domain == .airline ? "累计里程 / 积分" : "里程 / 积分"
         case .checklist: "达标勾选"
         }
     }
 
     public func format(_ value: Double) -> String {
+        format(value, domain: .bank)
+    }
+
+    public func format(_ value: Double, domain: DealDomain) -> String {
         let isWhole = value.truncatingRemainder(dividingBy: 1) == 0
         let numStr = isWhole ? String(format: "%.0f", value) : String(format: "%.2f", value)
         switch self {
         case .cny: return "¥\(numStr)"
         case .usd: return "$\(numStr)"
-        case .count: return "\(numStr) 笔"
-        case .points: return "\(numStr) 里程/分"
+        case .count: return domain == .airline ? "\(numStr) 航段" : "\(numStr) 笔"
+        case .points: return domain == .airline ? "\(numStr) 里程" : "\(numStr) 里程/分"
         case .checklist: return value >= 1 ? "已达标" : "未达标"
         }
     }
@@ -148,10 +156,10 @@ public enum ProgressUnit: String, Codable, CaseIterable, Identifiable, Sendable 
         if lowered.contains("usd") || lowered.contains("美元") || lowered.contains("$") {
             return .usd
         }
-        if lowered.contains("point") || lowered.contains("mile") || lowered.contains("里程") || lowered.contains("积分") || lowered.contains("积点") {
+        if lowered.contains("point") || lowered.contains("mile") || lowered.contains("里程") || lowered.contains("积分") || lowered.contains("积点") || lowered.contains("公里") {
             return .points
         }
-        if lowered.contains("count") || lowered.contains("笔") || lowered.contains("次") {
+        if lowered.contains("count") || lowered.contains("flight") || lowered.contains("segment") || lowered.contains("航段") || lowered.contains("笔") || lowered.contains("次") {
             return .count
         }
         if lowered.contains("cny") || lowered.contains("元") || lowered.contains("rmb") || lowered.contains("¥") {
@@ -330,16 +338,16 @@ public struct CampaignDetails: Codable, Hashable, Sendable {
         return min(1.0, max(0.0, currentValue / target))
     }
 
-    public func progressSummaryText(lifecycle: CampaignLifecycle? = nil) -> String {
+    public func progressSummaryText(lifecycle: CampaignLifecycle? = nil, domain: DealDomain = .bank) -> String {
         let target = effectiveTarget
         if progressUnit == .checklist || target <= 0 {
             return (lifecycle == .awaitingPayout || lifecycle == .completed || currentValue >= 1) ? "已达标" : "待完成"
         }
-        return "\(progressUnit.format(currentValue)) / \(progressUnit.format(target))"
+        return "\(progressUnit.format(currentValue, domain: domain)) / \(progressUnit.format(target, domain: domain))"
     }
 
     public var progressSummaryText: String {
-        progressSummaryText(lifecycle: nil)
+        progressSummaryText(lifecycle: nil, domain: .bank)
     }
 }
 
@@ -654,7 +662,7 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
     }
 
     public var campaignProgressSummaryText: String {
-        campaign?.progressSummaryText(lifecycle: campaignLifecycle) ?? ""
+        campaign?.progressSummaryText(lifecycle: campaignLifecycle, domain: domain) ?? ""
     }
 
     public func isExpiredOrStale(now: Date = Date()) -> Bool {

@@ -217,6 +217,47 @@ private struct IOSMileageDetailSheet: View {
                     .disabled(isAnalyzingPhoto)
                 }
 
+                let airlineCampaigns = store.activeCampaignSummaries.filter { row in
+                    guard row.domain == .airline else { return false }
+                    let rowCanonical = IssuerRegistry.matchKnownIssuer(rawIssuer: row.issuerName)?.canonicalName ?? row.issuerName
+                    let accCanonical = IssuerRegistry.matchKnownIssuer(rawIssuer: liveAccount.issuerName)?.canonicalName ?? liveAccount.issuerName
+                    return rowCanonical == accCanonical
+                }
+                if !airlineCampaigns.isEmpty {
+                    Section("进行中的航司活动") {
+                        ForEach(airlineCampaigns) { row in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(row.title)
+                                    .font(.subheadline.weight(.semibold))
+                                if !row.benefitSummary.isEmpty {
+                                    Text("奖励：\(row.benefitSummary)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if row.effectiveTarget > 0, (row.progressUnit ?? .checklist) != .checklist {
+                                    HStack(spacing: 8) {
+                                        ProgressView(value: row.progressFraction)
+                                        Text(row.progressSummaryText)
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                if row.progressUnit == .count {
+                                    Button {
+                                        store.addCampaignProgressDelta(row.id, delta: 1, note: "实飞 +1 航段")
+                                    } label: {
+                                        Label("+1 航段", systemImage: "airplane.departure")
+                                            .font(.caption.weight(.medium))
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.mini)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
                 Section {
                     if batches.isEmpty {
                         Text("暂无即将过期的里程批次")

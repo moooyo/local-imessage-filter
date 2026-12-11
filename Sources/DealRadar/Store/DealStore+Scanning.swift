@@ -52,9 +52,9 @@ extension DealStore {
             var maxRowID = max(cursor, page.maxScannedRowID)
             for message in page.messages {
                 maxRowID = max(maxRowID, message.rowID)
-                // Strictly local (<1ms) transaction & airline mileage SMS checks run non-exclusively alongside offer scanning.
+                // Strictly local (<1ms) transaction auto-progress check runs alongside offer scanning.
+                // Airline mileage balances/expiry are synced authoritatively via Keychain Token/API (not noisy spend SMS).
                 _ = await ingestTransactionFromMessage(message)
-                _ = await ingestMileageFromMessage(message)
                 let outcome = await processIncomingMessage(message, rescanMode: .unscannedAndFailed, notifyUser: true)
                 if case .foundDeal = outcome {
                     globalErrorBanner = nil
@@ -113,7 +113,6 @@ extension DealStore {
 
                 var toAnalyze: [IncomingMessage] = []
                 for message in messages {
-                    _ = await ingestMileageFromMessage(message)
                     let hash = DeduplicationService.contentHash(text: message.text, imagePaths: message.attachmentPaths)
                     let inDeals = dealMessageIDs.contains(message.sourceMessageID) || dealHashes.contains(hash)
                     let inProcessedLogs = persistedProcessed.messageIDs.contains(message.sourceMessageID) || persistedProcessed.contentHashes.contains(hash)

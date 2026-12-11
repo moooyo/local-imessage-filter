@@ -131,6 +131,20 @@ extension DealRepository {
         return makeStream(from: observation)
     }
 
+    /// Reactive GRDB ValueObservation stream for active airline campaigns (`.campaign` rows where `domain = 'airline'`)
+    /// surfaced directly inside the Airline Mileage Workspace so users can track segment & mileage challenges seamlessly.
+    public nonisolated func observeActiveAirlineCampaigns() -> AsyncThrowingStream<[DealSummaryRow], Error> {
+        let observation = ValueObservation.trackingConstantRegion { db in
+            let allActive = try Self.fetchDealSummaries(
+                in: db,
+                query: DealListQuery(destination: .activeCampaigns, sortOrder: .expiringSoon),
+                now: Date()
+            )
+            return allActive.filter { $0.domain == .airline }
+        }
+        return makeStream(from: observation)
+    }
+
     internal nonisolated func makeStream<T: Sendable>(
         from observation: ValueObservation<ValueReducers.Fetch<T>>
     ) -> AsyncThrowingStream<T, Error> {

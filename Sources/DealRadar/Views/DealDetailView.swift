@@ -464,7 +464,7 @@ struct DealDetailView: View {
                                     HStack(spacing: 4) {
                                         Image(systemName: reached ? "checkmark.circle.fill" : "circle")
                                             .foregroundStyle(reached ? .green : .secondary)
-                                        Text("\(campaign.progressUnit.format(tier.targetValue)) · \(tier.rewardDescription)")
+                                        Text("\(campaign.progressUnit.format(tier.targetValue, domain: deal.domain)) · \(tier.rewardDescription)")
                                             .lineLimit(1)
                                     }
                                     .font(.caption)
@@ -483,6 +483,21 @@ struct DealDetailView: View {
                 }
 
                 FlowLayout(spacing: 8, lineSpacing: 8) {
+                    if hasNumericProgress, deal.domain == .airline, campaign.progressUnit == .count {
+                        Button {
+                            store.addCampaignProgressDelta(
+                                deal.id,
+                                delta: 1,
+                                note: "实飞 +1 航段"
+                            )
+                        } label: {
+                            Label("+1 航段", systemImage: "airplane.departure")
+                        }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+
                     if hasNumericProgress {
                         Button {
                             progressInputMode = 0

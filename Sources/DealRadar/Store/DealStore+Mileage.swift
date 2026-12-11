@@ -24,6 +24,33 @@ extension DealStore {
         return mileageAccounts.first(where: { $0.id == id }) ?? mileageAccounts.first
     }
 
+    /// Returns active `.airline` campaigns matching a mileage account's canonical issuer name.
+    public func activeAirlineCampaigns(for issuerName: String) -> [DealSummaryRow] {
+        let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
+        return activeAirlineCampaigns.filter { row in
+            let rowCanonical = IssuerRegistry.matchKnownIssuer(rawIssuer: row.issuerName)?.canonicalName ?? row.issuerName
+            return rowCanonical == canonical
+        }
+    }
+
+    /// Jumps from the Airline Mileage workspace directly to a linked airline campaign's detail & progress ledger.
+    public func navigateToAirlineCampaign(_ dealID: UUID) {
+        selectedDestination = .activeCampaigns
+        selectedDealID = dealID
+    }
+
+    /// Credits the positive mileage delta observed during the latest Direct API refresh onto an active airline
+    /// mileage-accumulation campaign, clearing the pending gain banner to prevent accidental double-counting.
+    public func creditRecentAPIGainToCampaign(accountID: UUID, dealID: UUID) {
+        guard let gain = recentAPIMileageGainByAccountID.removeValue(forKey: accountID), gain > 0 else { return }
+        let issuer = mileageAccounts.first(where: { $0.id == accountID })?.issuerName ?? "航司"
+        addCampaignProgressDelta(
+            dealID,
+            delta: gain,
+            note: "\(issuer) 直连 API 同步新增里程"
+        )
+    }
+
     // MARK: - Seeding & CRUD
 
     public func seedDomesticFourAirlines() {
@@ -305,6 +332,8 @@ extension DealStore {
         defer { refreshingMileageAccountID = nil }
 
         // 1. Primary path: zero-WebView direct URLSession API replay using Keychain token/cookie.
+        let previousVerified = account.verifiedBalance
+        let hadPriorVerification = (account.verifiedAsOf != nil)
         let directOutcome = await AirlineMileageAPIClient.refreshDirectly(for: account)
         switch directOutcome {
         case .success(let snapshot, let endpointCount, let elapsedMs):
@@ -321,6 +350,9 @@ extension DealStore {
                     note: "直连 API 刷新（\(endpointCount) 个接口 · \(elapsedMs)ms）",
                     sourceLabel: "直连 API 刷新"
                 ) {
+                    if hadPriorVerification, balance - previousVerified > 0.5 {
+                        recentAPIMileageGainByAccountID[accountID] = balance - previousVerified
+                    }
                     notifications.reconcileMileageExpiryReminders(for: updated)
                     showToast("已直连 API 刷新 \(updated.issuerName)：\(updated.formattedBalance())（\(elapsedMs)ms）")
                     return
