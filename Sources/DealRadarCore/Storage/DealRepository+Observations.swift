@@ -116,6 +116,21 @@ extension DealRepository {
         return makeStream(from: observation)
     }
 
+    /// One-shot snapshot of dirty sync queue, durable outbox tasks, and local attachment cache footprint.
+    public func fetchSyncHealth() async throws -> SyncHealthProjection {
+        try await dbPool.read { db in
+            try Self.fetchSyncHealth(in: db)
+        }
+    }
+
+    /// Reactive GRDB ValueObservation stream tracking pending sync count, durable outbox queue, and attachment footprint.
+    public nonisolated func observeSyncHealth() -> AsyncThrowingStream<SyncHealthProjection, Error> {
+        let observation = ValueObservation.trackingConstantRegion { db in
+            try Self.fetchSyncHealth(in: db)
+        }
+        return makeStream(from: observation)
+    }
+
     private nonisolated func makeStream<T: Sendable>(
         from observation: ValueObservation<ValueReducers.Fetch<T>>
     ) -> AsyncThrowingStream<T, Error> {
@@ -492,6 +507,46 @@ extension DealRepository {
             .order(TransactionMatchRow.CodingKeys.matchedAt.desc)
             .fetchAll(db)
         return try hydrateMatchProjections(matchRows, in: db)
+    }
+
+    internal static func fetchSyncHealth(in db: Database) throws -> SyncHealthProjection {
+        let dirtyCount = try Int.fetchOne(
+            db,
+            sql: "SELECT COUNT(*) FROM deal_sync_state WHERE sync_dirty = 1"
+        ) ?? 0
+
+        let outboxRows = try OutboxTaskRow.order(OutboxTaskRow.CodingKeys.createdAt.asc).fetchAll(db)
+        let outboxAttRows = try OutboxTaskAttachmentRow.order(OutboxTaskAttachmentRow.CodingKeys.sortOrder.asc).fetchAll(db)
+        let attsByTask = Dictionary(grouping: outboxAttRows, by: \.taskID)
+        let outboxTasks = outboxRows.map { row in
+            OutboxTaskRecord(
+                id: row.id,
+                intent: row.intent,
+                targetCampaignID: row.targetCampaignID,
+                rawText: row.rawText,
+                sourceNote: row.sourceNote,
+                state: OutboxTaskState(rawValue: row.state) ?? .queued,
+                retryCount: row.retryCount,
+                lastError: row.lastError,
+                attachmentSHAs: (attsByTask[row.id] ?? []).map(\.attachmentSHA256),
+                createdAt: row.createdAt,
+                updatedAt: row.updatedAt
+            )
+        }
+
+        let attRow = try Row.fetchOne(
+            db,
+            sql: "SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes FROM attachments"
+        )
+        let attachmentCount: Int = attRow?["cnt"] ?? 0
+        let attachmentBytes: Int64 = attRow?["total_bytes"] ?? 0
+
+        return SyncHealthProjection(
+            dirtyDealsCount: dirtyCount,
+            outboxTasks: outboxTasks,
+            attachmentCount: attachmentCount,
+            attachmentBytes: attachmentBytes
+        )
     }
 
     private static func hydrateMatchProjections(

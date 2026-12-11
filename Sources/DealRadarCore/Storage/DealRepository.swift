@@ -1253,6 +1253,88 @@ public actor DealRepository {
         broadcast(.outboxUpdated(taskID: id, state: .uploaded))
     }
 
+    /// Updates durable outbox task state (e.g., `queued -> uploading -> failed`), incrementing `retry_count` on failure.
+    public func updateOutboxTaskState(
+        id: UUID,
+        state: OutboxTaskState,
+        incrementRetry: Bool = false,
+        lastError: String? = nil
+    ) async throws {
+        let now = Date().timeIntervalSince1970
+        let updated: Bool = try await dbPool.write { db in
+            if incrementRetry {
+                try db.execute(
+                    sql: """
+                    UPDATE outbox_tasks
+                    SET state = ?, retry_count = retry_count + 1, last_error = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    arguments: [state.rawValue, lastError, now, id.uuidString]
+                )
+            } else {
+                try db.execute(
+                    sql: """
+                    UPDATE outbox_tasks
+                    SET state = ?, last_error = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    arguments: [state.rawValue, lastError, now, id.uuidString]
+                )
+            }
+            return db.changesCount > 0
+        }
+        if updated {
+            broadcast(.outboxUpdated(taskID: id, state: state))
+        }
+    }
+
+    /// Resets a single failed outbox task back to `queued` so CloudKit retries uploading it.
+    @discardableResult
+    public func retryOutboxTask(id: UUID) async throws -> Bool {
+        let now = Date().timeIntervalSince1970
+        let updated: Bool = try await dbPool.write { db in
+            try db.execute(
+                sql: """
+                UPDATE outbox_tasks
+                SET state = 'queued', last_error = NULL, updated_at = ?
+                WHERE id = ? AND state = 'failed'
+                """,
+                arguments: [now, id.uuidString]
+            )
+            return db.changesCount > 0
+        }
+        if updated {
+            broadcast(.outboxEnqueued(taskID: id))
+        }
+        return updated
+    }
+
+    /// Resets all failed outbox tasks back to `queued` and broadcasts wake-ups for `CloudKitSyncCoordinator`.
+    @discardableResult
+    public func retryFailedOutboxTasks() async throws -> [UUID] {
+        let now = Date().timeIntervalSince1970
+        let retriedIDs: [UUID] = try await dbPool.write { db in
+            let ids = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM outbox_tasks WHERE state = 'failed' ORDER BY created_at ASC"
+            ).compactMap(UUID.init(uuidString:))
+            guard !ids.isEmpty else { return [] }
+            try db.execute(
+                sql: """
+                UPDATE outbox_tasks
+                SET state = 'queued', last_error = NULL, updated_at = ?
+                WHERE state = 'failed'
+                """,
+                arguments: [now]
+            )
+            return ids
+        }
+        for id in retriedIDs {
+            broadcast(.outboxEnqueued(taskID: id))
+        }
+        return retriedIDs
+    }
+
     // MARK: - Reads, Search & Export
 
     public func loadAllDeals(includeDeleted: Bool = false) async throws -> [DealItem] {

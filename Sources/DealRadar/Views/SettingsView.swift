@@ -417,6 +417,22 @@ private struct NotificationsAndDataSettingsTab: View {
                     }
                 }
 
+                LabeledContent("待同步本地变更") {
+                    Text(store.syncHealth.dirtyDealsCount == 0 ? "全部已同步" : "\(store.syncHealth.dirtyDealsCount) 条待上传")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(store.syncHealth.dirtyDealsCount == 0 ? .secondary : Color.accentColor)
+                }
+
+                if store.syncHealth.activeOutboxCount > 0 {
+                    LabeledContent("跨端队列") {
+                        Text("\(store.syncHealth.pendingOutboxCount) 条待上传 · \(store.syncHealth.failedOutboxCount) 条失败")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(store.syncHealth.failedOutboxCount > 0 ? .orange : .secondary)
+                    }
+                }
+
                 Text("数据仅同步至你本人 Apple ID 下的私有 iCloud 容器（\(CloudKitSyncCoordinator.defaultContainerIdentifier)），零自建服务器；在 iPhone 标为已使用后会自动取消 Mac 端提醒。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -427,6 +443,20 @@ private struct NotificationsAndDataSettingsTab: View {
                     Text(ByteCountFormatter.string(fromByteCount: store.repository.fileSizeBytes, countStyle: .file))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
+                }
+
+                LabeledContent("本地附件缓存") {
+                    HStack(spacing: 8) {
+                        Text("\(store.syncHealth.attachmentCount) 张 · \(ByteCountFormatter.string(fromByteCount: store.syncHealth.attachmentBytes, countStyle: .file))")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        Button("清理孤立缓存") {
+                            store.runAttachmentGarbageCollection()
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                    }
                 }
 
                 HStack(spacing: 10) {

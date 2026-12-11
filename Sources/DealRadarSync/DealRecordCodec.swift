@@ -47,9 +47,27 @@ public enum DealRecordCodec {
         return CKRecord(recordType: dealRecordType, recordID: recordID(for: dealID))
     }
 
+    /// Returns the 64-character lowercase SHA-256 hex digest if `url` is a canonical
+    /// `AttachmentStore` normalized JPEG (`<64-hex>.jpg`).
+    public static func canonicalAttachmentSHA256(for url: URL) -> String? {
+        guard url.pathExtension.lowercased() == "jpg" else { return nil }
+        return canonicalAttachmentSHA256(forKey: url.lastPathComponent)
+    }
+
+    /// Returns the 64-character lowercase SHA-256 hex digest if `key` is `<64-hex>.jpg` or `<64-hex>`.
+    public static func canonicalAttachmentSHA256(forKey key: String) -> String? {
+        let stem = URL(fileURLWithPath: key).deletingPathExtension().lastPathComponent
+        guard stem.count == 64,
+              stem.unicodeScalars.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else {
+            return nil
+        }
+        return stem
+    }
+
     /// Encodes a local `DealItem` into a `CKRecord` ready for `CKSyncEngine` upload.
-    /// Local absolute image paths are stripped into content-addressed SHA-256 keys (`imageManifestJSON`),
-    /// and `imageAssets` is only written when the manifest differs from `previousImageManifest` to avoid redundant asset uploads.
+    /// Canonical `AttachmentStore` files (`<64-hex>.jpg`) are attached directly via `CKAsset(fileURL:)`
+    /// with zero re-compression and zero temporary copies. Non-canonical files fall back to ImageIO staging.
+    /// `imageAssets` is only written when the manifest differs from `previousImageManifest`.
     public static func encode(
         deal: DealItem,
         existingSystemFields: Data?,
@@ -57,19 +75,25 @@ public enum DealRecordCodec {
         stagingDirectory: URL? = nil
     ) throws -> CKRecord {
         let record = makeBaseRecord(for: deal.id, systemFieldsData: existingSystemFields)
-        let stagingDir = stagingDirectory ?? FileManager.default.temporaryDirectory
+        let fallbackStagingDir = stagingDirectory ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-ck-staging", isDirectory: true)
-        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
-        // Prepare content-addressed compressed image assets (up to 3 images).
+        // Prepare content-addressed image assets (up to 3 images).
         var assetKeys: [String] = []
         var preparedAssets: [CKAsset] = []
         for rawPath in deal.imageFilePaths.prefix(3) {
             let sourceURL = URL(fileURLWithPath: rawPath)
             guard FileManager.default.fileExists(atPath: sourceURL.path) else { continue }
-            if let prepared = prepareCompressedAsset(from: sourceURL, stagingDir: stagingDir) {
-                assetKeys.append(prepared.key)
-                preparedAssets.append(prepared.asset)
+            if let canonicalSHA = canonicalAttachmentSHA256(for: sourceURL) {
+                // Zero-recompression, zero-copy direct upload from AttachmentStore.
+                assetKeys.append("\(canonicalSHA).jpg")
+                preparedAssets.append(CKAsset(fileURL: sourceURL))
+            } else {
+                try FileManager.default.createDirectory(at: fallbackStagingDir, withIntermediateDirectories: true)
+                if let prepared = prepareCompressedAsset(from: sourceURL, stagingDir: fallbackStagingDir) {
+                    assetKeys.append(prepared.key)
+                    preparedAssets.append(prepared.asset)
+                }
             }
         }
 
@@ -168,6 +192,86 @@ public enum DealRecordCodec {
         }
 
         // Honor top-level scalar overrides if present.
+        applyTopLevelOverrides(from: record, to: &deal)
+        return deal
+    }
+
+    /// Decodes a v3 encrypted `CKRecord` into a local `DealItem` and ingests every downloaded
+    /// `CKAsset` directly through `AttachmentStore` so cross-device images enter content-addressed
+    /// deduplication and 4-table ref-counted GC immediately.
+    public static func decode(
+        record: CKRecord,
+        attachmentStore: AttachmentStore
+    ) async throws -> DealItem {
+        guard let payloadData = record.encryptedValues["encryptedPayloadJSON"] as? Data else {
+            throw NSError(domain: "DealRadar.Sync", code: 422, userInfo: [
+                NSLocalizedDescriptionKey: "Missing encryptedPayloadJSON in DealRecord \(record.recordID.recordName)"
+            ])
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var deal = try decoder.decode(DealItem.self, from: payloadData)
+
+        let manifestKeys: [String] = (record["imageManifestJSON"] as? Data)
+            .flatMap { try? decoder.decode([String].self, from: $0) } ?? deal.imageFilePaths
+        let ckAssets = record["imageAssets"] as? [CKAsset] ?? []
+
+        var keyToLocalPath: [String: String] = [:]
+        var resolvedPaths: [String] = []
+        for (idx, key) in manifestKeys.enumerated() {
+            let expectedSHA = canonicalAttachmentSHA256(forKey: key)
+            let localCanonicalURL = expectedSHA.map { attachmentStore.fileURL(for: $0) }
+            let tempFileURL: URL? = idx < ckAssets.count ? ckAssets[idx].fileURL : nil
+
+            let resolvedURL: URL?
+            if let tempFileURL, FileManager.default.fileExists(atPath: tempFileURL.path) {
+                if let stored = try? await attachmentStore.ingestNormalizedFile(
+                    at: tempFileURL,
+                    expectedSHA256: expectedSHA
+                ) {
+                    resolvedURL = stored.fileURL
+                } else if let stored = try? await attachmentStore.ingestNormalizedFile(
+                    at: tempFileURL,
+                    expectedSHA256: nil
+                ) {
+                    resolvedURL = stored.fileURL
+                } else {
+                    resolvedURL = nil
+                }
+            } else if let localCanonicalURL,
+                      let expectedSHA,
+                      FileManager.default.fileExists(atPath: localCanonicalURL.path) {
+                try? await attachmentStore.touch(sha256: expectedSHA)
+                resolvedURL = localCanonicalURL
+            } else {
+                let fallbackURL = attachmentStore.directoryURL
+                    .appendingPathComponent(URL(fileURLWithPath: key).lastPathComponent)
+                resolvedURL = FileManager.default.fileExists(atPath: fallbackURL.path) ? fallbackURL : nil
+            }
+
+            if let resolvedURL {
+                keyToLocalPath[key] = resolvedURL.path
+                resolvedPaths.append(resolvedURL.path)
+            }
+        }
+
+        deal.imageFilePaths = resolvedPaths
+        deal.actionEntries = deal.actionEntries.map { entry in
+            var copy = entry
+            if let key = entry.imagePath, let local = keyToLocalPath[key] {
+                copy.imagePath = local
+            } else if entry.imagePath != nil {
+                copy.imagePath = nil
+            }
+            return copy
+        }
+
+        applyTopLevelOverrides(from: record, to: &deal)
+        return deal
+    }
+
+    private static func applyTopLevelOverrides(from record: CKRecord, to deal: inout DealItem) {
         if let updatedAt = record["updatedAt"] as? Date {
             deal.updatedAt = max(deal.updatedAt, updatedAt)
         }
@@ -183,8 +287,6 @@ public enum DealRecordCodec {
         if let mergedIntoStr = record["mergedIntoID"] as? String, let mergedUUID = UUID(uuidString: mergedIntoStr) {
             deal.mergedIntoID = mergedUUID
         }
-
-        return deal
     }
 
     // MARK: - Cross-Platform ImageIO Compression

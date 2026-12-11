@@ -24,6 +24,7 @@ public final class DealStore {
     public var menuBarHighlights: [DealSummaryRow] = []
     public var pendingTransactionMatchProjections: [PendingTransactionMatchProjection] = []
     public var earningsSummary: CampaignEarningsSummary = .zero
+    public var syncHealth: SyncHealthProjection = .empty
 
     public var scanLogs: [ScanLogEntry] = []
     public var failedScanLogs: [ScanLogEntry] = []
@@ -121,6 +122,7 @@ public final class DealStore {
     private var menuBarObservationTask: Task<Void, Never>?
     private var pendingMatchesObservationTask: Task<Void, Never>?
     private var earningsObservationTask: Task<Void, Never>?
+    private var syncHealthObservationTask: Task<Void, Never>?
     private var dayChangedObserver: NSObjectProtocol?
 
     public init(
@@ -228,6 +230,16 @@ public final class DealStore {
                 }
             } catch {}
         }
+
+        syncHealthObservationTask?.cancel()
+        syncHealthObservationTask = Task { [weak self, repository] in
+            do {
+                for try await health in repository.observeSyncHealth() {
+                    if Task.isCancelled { break }
+                    self?.syncHealth = health
+                }
+            } catch {}
+        }
     }
 
     private func startTimeSensitiveObservations() {
@@ -326,6 +338,22 @@ public final class DealStore {
     public func triggerCloudKitSyncNow() async {
         guard settings.cloudKitSyncEnabled else { return }
         await syncCoordinator.syncNow()
+    }
+
+    public func runAttachmentGarbageCollection() {
+        Task { [weak self, repository] in
+            do {
+                let report = try await repository.attachments.runGarbageCollection(graceInterval: 0)
+                let cleaned = report.deletedFileCount + report.deletedOrphanFileCount
+                if cleaned > 0 || report.deletedRowCount > 0 {
+                    self?.showToast("已清理 \(cleaned) 个孤立附件文件（\(report.deletedRowCount) 条索引）")
+                } else {
+                    self?.showToast("附件缓存已很干净，无孤立文件")
+                }
+            } catch {
+                self?.showToast("清理附件失败：\(error.localizedDescription)")
+            }
+        }
     }
 
     private func processRemoteInboxTasksFromPhone(_ tasks: [RemoteInboxTask]) async {

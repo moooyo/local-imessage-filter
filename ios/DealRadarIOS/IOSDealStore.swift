@@ -18,6 +18,7 @@ public final class IOSDealStore {
     public var archivedSummaries: [DealSummaryRow] = []
     public var bucketCounts: SidebarBucketCounts = .zero
     public var earningsSummary: CampaignEarningsSummary = .zero
+    public var syncHealth: SyncHealthProjection = .empty
     public var inspectedDealID: UUID?
     public var inspectedDealDetail: DealDetailProjection?
     public var isLoadingInspectedDeal: Bool = false
@@ -39,7 +40,7 @@ public final class IOSDealStore {
 
     public var syncStatus: CloudKitSyncStatus = .idle
     public var isProcessingInbox: Bool = false
-    public var pendingMacOffloadCount: Int = 0
+    public var pendingMacOffloadCount: Int { syncHealth.activeOutboxCount }
     public var offloadAnalysisToMac: Bool = false {
         didSet {
             UserDefaults.standard.set(offloadAnalysisToMac, forKey: Self.offloadSettingKey)
@@ -61,6 +62,7 @@ public final class IOSDealStore {
     private var archivedObservationTask: Task<Void, Never>?
     private var bucketObservationTask: Task<Void, Never>?
     private var earningsObservationTask: Task<Void, Never>?
+    private var syncHealthObservationTask: Task<Void, Never>?
     private var inspectedDetailTask: Task<Void, Never>?
     private var dayChangedObserver: NSObjectProtocol?
 
@@ -86,7 +88,6 @@ public final class IOSDealStore {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.syncStatus = status
-                await self.refreshPendingOffloadCount()
             }
         }
 
@@ -132,7 +133,6 @@ public final class IOSDealStore {
         Task { [weak self] in
             guard let self else { return }
             _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
-            await self.refreshPendingOffloadCount()
             try? await self.syncCoordinator.start()
         }
     }
@@ -146,6 +146,16 @@ public final class IOSDealStore {
                 for try await summary in repository.observeCampaignEarningsSummary() {
                     if Task.isCancelled { break }
                     self?.earningsSummary = summary
+                }
+            } catch {}
+        }
+
+        syncHealthObservationTask?.cancel()
+        syncHealthObservationTask = Task { [weak self, repository] in
+            do {
+                for try await health in repository.observeSyncHealth() {
+                    if Task.isCancelled { break }
+                    self?.syncHealth = health
                 }
             } catch {}
         }
@@ -257,15 +267,43 @@ public final class IOSDealStore {
         bucketCounts.allDeals + bucketCounts.expired
     }
 
-    public func refreshPendingOffloadCount() async {
-        pendingMacOffloadCount = await syncCoordinator.pendingOutboundInboxTasks().count
+    public func retryFailedOutboxTasks() async {
+        await syncCoordinator.retryFailedOutboxTasks()
+        showToast("已重新排队失败任务")
+    }
+
+    public func retryOutboxTask(id: UUID) async {
+        await syncCoordinator.retryOutboxTask(id: id)
+        showToast("已重新排队此任务")
+    }
+
+    public func cancelOutboxTask(id: UUID) {
+        Task { [syncCoordinator] in
+            await syncCoordinator.deleteRemoteInboxTask(id: id)
+        }
+        showToast("已取消该卸载任务")
+    }
+
+    public func runAttachmentGarbageCollection() {
+        Task { [weak self, repository] in
+            do {
+                let report = try await repository.attachments.runGarbageCollection(graceInterval: 0)
+                let cleaned = report.deletedFileCount + report.deletedOrphanFileCount
+                if cleaned > 0 || report.deletedRowCount > 0 {
+                    self?.showToast("已清理 \(cleaned) 个孤立附件")
+                } else {
+                    self?.showToast("附件缓存已很干净")
+                }
+            } catch {
+                self?.showToast("清理失败：\(error.localizedDescription)")
+            }
+        }
     }
 
     public func onAppActive() async {
         _ = try? await repository.rolloverRecurringCampaignsIfNeeded()
         await processPendingInboxTasks()
         await syncCoordinator.syncNow()
-        await refreshPendingOffloadCount()
     }
 
     /// Handles silent CloudKit APNs pushes in the background so redemptions and Mac-offloaded results sync immediately.
@@ -447,7 +485,6 @@ public final class IOSDealStore {
                 state: .pending
             )
             await syncCoordinator.enqueueRemoteInboxTask(remoteTask)
-            await refreshPendingOffloadCount()
             showToast("进度截图已交给 Mac 识别，完成后自动回传")
             await syncCoordinator.syncNow()
             return
@@ -514,7 +551,6 @@ public final class IOSDealStore {
                 state: .pending
             )
             await syncCoordinator.enqueueRemoteInboxTask(remoteTask)
-            await refreshPendingOffloadCount()
             showToast("已交由 Mac 后台识别，完成后自动回传")
             await syncCoordinator.syncNow()
             return
@@ -549,7 +585,6 @@ public final class IOSDealStore {
                 )
                 await syncCoordinator.enqueueRemoteInboxTask(remoteTask)
                 inboxQueue.markCompleted(task)
-                await refreshPendingOffloadCount()
                 showToast("已交由 Mac 后台识别，完成后自动回传")
                 continue
             }

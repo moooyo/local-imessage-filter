@@ -312,6 +312,41 @@ public struct CampaignEarningsSummary: Equatable, Hashable, Sendable {
     }
 }
 
+/// Real-time observability snapshot for CloudKit sync queue, durable outbox tasks, and local attachment storage.
+public struct SyncHealthProjection: Equatable, Hashable, Sendable {
+    public let dirtyDealsCount: Int
+    public let outboxTasks: [OutboxTaskRecord]
+    public let attachmentCount: Int
+    public let attachmentBytes: Int64
+
+    public var activeOutboxCount: Int { outboxTasks.count }
+    public var pendingOutboxCount: Int {
+        outboxTasks.filter { $0.state == .queued || $0.state == .uploading }.count
+    }
+    public var failedOutboxCount: Int {
+        outboxTasks.filter { $0.state == .failed }.count
+    }
+
+    public static let empty = SyncHealthProjection(
+        dirtyDealsCount: 0,
+        outboxTasks: [],
+        attachmentCount: 0,
+        attachmentBytes: 0
+    )
+
+    public init(
+        dirtyDealsCount: Int,
+        outboxTasks: [OutboxTaskRecord],
+        attachmentCount: Int,
+        attachmentBytes: Int64
+    ) {
+        self.dirtyDealsCount = dirtyDealsCount
+        self.outboxTasks = outboxTasks
+        self.attachmentCount = attachmentCount
+        self.attachmentBytes = attachmentBytes
+    }
+}
+
 public struct SidebarIssuerCount: FetchableRecord, Decodable, Identifiable, Hashable, Sendable {
     public let domain: DealDomain
     public let issuerName: String

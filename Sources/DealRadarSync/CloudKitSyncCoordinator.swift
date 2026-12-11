@@ -144,14 +144,35 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         engine.state.add(pendingRecordZoneChanges: changes)
     }
 
-    /// Registers all persisted outbound `RemoteInboxTask`s from GRDB `outbox_tasks` with `CKSyncEngine`.
+    /// Registers all queued/uploading persisted outbound `RemoteInboxTask`s from GRDB `outbox_tasks` with `CKSyncEngine`.
+    /// Tasks in `.failed` state remain visible in `SyncHealthProjection` until the user explicitly retries them.
     public func enqueuePendingOutboundInboxTasks() async {
         guard let engine = stateLock.withLock({ _syncEngine }) else { return }
-        guard let records = try? await repository.loadOutboxTasks(), !records.isEmpty else { return }
-        let changes: [CKSyncEngine.PendingRecordZoneChange] = records.map {
+        guard let records = try? await repository.loadOutboxTasks() else { return }
+        let eligible = records.filter { $0.state != .failed && $0.state != .uploaded }
+        guard !eligible.isEmpty else { return }
+        let changes: [CKSyncEngine.PendingRecordZoneChange] = eligible.map {
             .saveRecord(RemoteInboxCodec.recordID(for: $0.id))
         }
         engine.state.add(pendingRecordZoneChanges: changes)
+    }
+
+    /// Resets all failed outbox tasks back to `queued`, re-registers them with `CKSyncEngine`, and triggers sync.
+    public func retryFailedOutboxTasks() async {
+        _ = try? await repository.retryFailedOutboxTasks()
+        await enqueuePendingOutboundInboxTasks()
+        if stateLock.withLock({ _syncEngine }) != nil {
+            await syncNow()
+        }
+    }
+
+    /// Resets a single failed outbox task back to `queued`, re-registers it with `CKSyncEngine`, and triggers sync.
+    public func retryOutboxTask(id: UUID) async {
+        _ = try? await repository.retryOutboxTask(id: id)
+        await enqueuePendingOutboundInboxTasks()
+        if stateLock.withLock({ _syncEngine }) != nil {
+            await syncNow()
+        }
     }
 
     /// Persists and enqueues a raw capture task from iPhone to be uploaded to CloudKit and processed by Mac.
@@ -251,9 +272,9 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                 let record = modification.record
                 if record.recordType == DealRecordCodec.dealRecordType {
                     do {
-                        let remoteDeal = try DealRecordCodec.decode(
+                        let remoteDeal = try await DealRecordCodec.decode(
                             record: record,
-                            attachmentsDirectory: repository.attachmentsDirectoryURL
+                            attachmentStore: repository.attachments
                         )
                         let (merged, _) = try await repository.applyRemoteDeal(
                             remoteDeal,
@@ -265,9 +286,9 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                         continue
                     }
                 } else if record.recordType == RemoteInboxCodec.recordType {
-                    if let task = try? RemoteInboxCodec.decode(
+                    if let task = try? await RemoteInboxCodec.decode(
                         record: record,
-                        attachmentsDirectory: repository.attachmentsDirectoryURL
+                        attachmentStore: repository.attachments
                     ), task.state == .pending {
                         fetchedInboxTasks.append(task)
                     }
@@ -314,19 +335,29 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                 try? await repository.markDealsSynced(ids: syncedIDs)
             }
 
-            // Resolve concurrent `serverRecordChanged` conflicts deterministically via `SyncMergeService`.
+            // Resolve concurrent `serverRecordChanged` conflicts deterministically via `SyncMergeService`,
+            // and persist failure details on durable `outbox_tasks` so iPhone offload errors are visible & retryable.
             var retryChanges: [CKSyncEngine.PendingRecordZoneChange] = []
             var resolvedDeals: [DealItem] = []
             for failed in sent.failedRecordSaves {
+                if let inboxTaskID = RemoteInboxCodec.taskID(from: failed.record.recordID) {
+                    try? await repository.updateOutboxTaskState(
+                        id: inboxTaskID,
+                        state: .failed,
+                        incrementRetry: true,
+                        lastError: failed.error.localizedDescription
+                    )
+                    continue
+                }
                 guard failed.error.code == .serverRecordChanged,
                       let serverRecord = failed.error.serverRecord,
                       let dealID = DealRecordCodec.dealID(from: serverRecord.recordID),
                       let localDeal = await repository.loadDeal(id: dealID) else {
                     continue
                 }
-                if let remoteDeal = try? DealRecordCodec.decode(
+                if let remoteDeal = try? await DealRecordCodec.decode(
                     record: serverRecord,
-                    attachmentsDirectory: repository.attachmentsDirectoryURL
+                    attachmentStore: repository.attachments
                 ) {
                     let merged = SyncMergeService.merge(local: localDeal, remote: remoteDeal)
                     _ = try? await repository.upsertLocalDeal(
@@ -371,10 +402,12 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
 
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending) { recordID in
             if let inboxTaskID = RemoteInboxCodec.taskID(from: recordID) {
-                guard let record = await self.repository.loadOutboxTask(id: inboxTaskID) else {
+                guard let record = await self.repository.loadOutboxTask(id: inboxTaskID),
+                      record.state != .failed else {
                     syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
                     return nil
                 }
+                try? await self.repository.updateOutboxTaskState(id: inboxTaskID, state: .uploading)
                 let task = self.remoteInboxTask(from: record)
                 return try? RemoteInboxCodec.encode(task: task)
             }
