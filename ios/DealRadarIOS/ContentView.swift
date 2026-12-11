@@ -180,7 +180,8 @@ private struct SyncAndImportTab: View {
                     }
                 }
 
-                Section("iCloud 私有同步") {
+                Section("iCloud 私有同步与算力") {
+                    Toggle("卸载 AI 识别给 Mac 后台代算", isOn: $store.offloadAnalysisToMac)
                     LabeledContent("同步状态", value: syncStatusLabel)
                     LabeledContent("已归档优惠数", value: "\(store.deals.count)")
                     Button("立即与 Mac 同步") {

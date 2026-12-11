@@ -13,6 +13,7 @@ public final class IOSDealStore {
     public var deals: [DealItem] = []
     public var syncStatus: CloudKitSyncStatus = .idle
     public var isProcessingInbox: Bool = false
+    public var offloadAnalysisToMac: Bool = false
     public var toastMessage: String?
 
     public let database: DatabaseService
@@ -51,6 +52,8 @@ public final class IOSDealStore {
         }
 
         reloadDeals()
+        // Default to offloading AI to Mac if this iPhone does not support on-device Apple Intelligence.
+        self.offloadAnalysisToMac = !aiAnalyzer.checkAppleAIAvailability().isAvailable
         notifications.requestAuthorizationIfPossible()
         try? syncCoordinator.start()
     }
@@ -164,6 +167,23 @@ public final class IOSDealStore {
             let stagedImages = inboxQueue.imageURLs(for: task)
             let persistedPaths = persistToAttachments(stagedImages)
             let persistedURLs = persistedPaths.map { URL(fileURLWithPath: $0) }
+
+            if offloadAnalysisToMac {
+                let remoteTask = RemoteInboxTask(
+                    id: task.id,
+                    createdAt: task.createdAt,
+                    intent: task.intent,
+                    targetCampaignID: task.targetCampaignID,
+                    rawText: task.text,
+                    sourceNote: task.sourceNote,
+                    imageFilePaths: persistedPaths,
+                    state: .pending
+                )
+                syncCoordinator.enqueueRemoteInboxTask(remoteTask)
+                inboxQueue.markCompleted(task)
+                showToast("已交由 Mac 后台识别，完成后自动回传")
+                continue
+            }
 
             switch task.intent {
             case .importDeal:

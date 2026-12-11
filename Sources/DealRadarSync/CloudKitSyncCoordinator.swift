@@ -25,9 +25,12 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
     private let stateLock = NSLock()
     private var _syncEngine: CKSyncEngine?
     private var _status: CloudKitSyncStatus = .idle
+    private var _pendingOutboundInboxTasks: [UUID: RemoteInboxTask] = [:]
 
     /// Invoked whenever remote CloudKit changes are merged into local SQLite so UI stores can reload.
     public var onRemoteDealsApplied: (@Sendable ([DealItem]) -> Void)?
+    /// Invoked on Mac when iPhone offloads raw text/screenshots for Mac-side AI analysis.
+    public var onRemoteInboxTasksFetched: (@Sendable ([RemoteInboxTask]) -> Void)?
     /// Invoked whenever sync status transitions.
     public var onStatusChanged: (@Sendable (CloudKitSyncStatus) -> Void)?
 
@@ -104,6 +107,28 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         engine.state.add(pendingRecordZoneChanges: changes)
     }
 
+    /// Enqueues a raw capture task from iPhone to be uploaded to CloudKit and processed by Mac.
+    public func enqueueRemoteInboxTask(_ task: RemoteInboxTask) {
+        stateLock.withLock {
+            _pendingOutboundInboxTasks[task.id] = task
+        }
+        guard let engine = stateLock.withLock({ _syncEngine }) else { return }
+        engine.state.add(pendingRecordZoneChanges: [
+            .saveRecord(RemoteInboxCodec.recordID(for: task.id))
+        ])
+    }
+
+    /// Deletes a completed `RemoteInboxTask` from CloudKit after Mac finishes analyzing it.
+    public func deleteRemoteInboxTask(id: UUID) {
+        stateLock.withLock {
+            _ = _pendingOutboundInboxTasks.removeValue(forKey: id)
+        }
+        guard let engine = stateLock.withLock({ _syncEngine }) else { return }
+        engine.state.add(pendingRecordZoneChanges: [
+            .deleteRecord(RemoteInboxCodec.recordID(for: id))
+        ])
+    }
+
     /// Triggers an immediate fetch + send cycle.
     public func syncNow() async {
         guard let engine = stateLock.withLock({ _syncEngine }) else {
@@ -144,19 +169,28 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
 
         case .fetchedRecordZoneChanges(let fetched):
             var appliedDeals: [DealItem] = []
+            var fetchedInboxTasks: [RemoteInboxTask] = []
             for modification in fetched.modifications {
                 let record = modification.record
-                guard record.recordType == DealRecordCodec.dealRecordType else { continue }
-                do {
-                    let remoteDeal = try DealRecordCodec.decode(
+                if record.recordType == DealRecordCodec.dealRecordType {
+                    do {
+                        let remoteDeal = try DealRecordCodec.decode(
+                            record: record,
+                            attachmentsDirectory: database.attachmentsDirectoryURL
+                        )
+                        let merged = try database.applyRemoteDeal(remoteDeal)
+                        try database.saveCloudKitSystemFields(DealRecordCodec.encodeSystemFields(of: record), for: merged.id)
+                        appliedDeals.append(merged)
+                    } catch {
+                        continue
+                    }
+                } else if record.recordType == RemoteInboxCodec.recordType {
+                    if let task = try? RemoteInboxCodec.decode(
                         record: record,
                         attachmentsDirectory: database.attachmentsDirectoryURL
-                    )
-                    let merged = try database.applyRemoteDeal(remoteDeal)
-                    try database.saveCloudKitSystemFields(DealRecordCodec.encodeSystemFields(of: record), for: merged.id)
-                    appliedDeals.append(merged)
-                } catch {
-                    continue
+                    ), task.state == .pending {
+                        fetchedInboxTasks.append(task)
+                    }
                 }
             }
             for deletion in fetched.deletions {
@@ -167,6 +201,9 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
             if !appliedDeals.isEmpty {
                 onRemoteDealsApplied?(appliedDeals)
             }
+            if !fetchedInboxTasks.isEmpty {
+                onRemoteInboxTasksFetched?(fetchedInboxTasks)
+            }
 
         case .sentRecordZoneChanges(let sent):
             var syncedIDs: [UUID] = []
@@ -174,6 +211,10 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                 if let dealID = DealRecordCodec.dealID(from: savedRecord.recordID) {
                     try? database.saveCloudKitSystemFields(DealRecordCodec.encodeSystemFields(of: savedRecord), for: dealID)
                     syncedIDs.append(dealID)
+                } else if let inboxTaskID = RemoteInboxCodec.taskID(from: savedRecord.recordID) {
+                    stateLock.withLock {
+                        _ = _pendingOutboundInboxTasks.removeValue(forKey: inboxTaskID)
+                    }
                 }
             }
             if !syncedIDs.isEmpty {
@@ -226,6 +267,13 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         guard !pending.isEmpty else { return nil }
 
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending) { recordID in
+            if let inboxTaskID = RemoteInboxCodec.taskID(from: recordID) {
+                guard let task = self.stateLock.withLock({ self._pendingOutboundInboxTasks[inboxTaskID] }) else {
+                    syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+                    return nil
+                }
+                return try? RemoteInboxCodec.encode(task: task)
+            }
             guard let dealID = DealRecordCodec.dealID(from: recordID),
                   let deal = self.database.loadDeal(id: dealID) else {
                 syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])

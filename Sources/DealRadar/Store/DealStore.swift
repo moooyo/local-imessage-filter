@@ -100,6 +100,11 @@ public final class DealStore {
                 self.syncSelectionWithFilteredList()
             }
         }
+        self.syncCoordinator.onRemoteInboxTasksFetched = { [weak self] tasks in
+            Task { @MainActor [weak self] in
+                await self?.processRemoteInboxTasksFromPhone(tasks)
+            }
+        }
 
         loadInitialState()
     }
@@ -141,6 +146,24 @@ public final class DealStore {
     public func triggerCloudKitSyncNow() async {
         guard settings.cloudKitSyncEnabled else { return }
         await syncCoordinator.syncNow()
+    }
+
+    private func processRemoteInboxTasksFromPhone(_ tasks: [RemoteInboxTask]) async {
+        for task in tasks where task.state == .pending {
+            let imageURLs = task.imageFilePaths.map { URL(fileURLWithPath: $0) }
+            switch task.intent {
+            case .importDeal:
+                _ = await runQuickImport(text: task.rawText, imageURLs: imageURLs, sourceNote: task.sourceNote)
+            case .updateCampaignProgress:
+                if let targetID = task.targetCampaignID {
+                    _ = await updateCampaignProgressFromInput(targetID, text: task.rawText, imageURLs: imageURLs)
+                } else {
+                    _ = await runQuickImport(text: task.rawText, imageURLs: imageURLs, sourceNote: task.sourceNote)
+                }
+            }
+            syncCoordinator.deleteRemoteInboxTask(id: task.id)
+        }
+        notifySyncDirtyIfEnabled()
     }
 
     private func notifySyncDirtyIfEnabled() {

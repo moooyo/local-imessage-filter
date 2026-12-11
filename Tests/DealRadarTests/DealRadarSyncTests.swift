@@ -136,4 +136,44 @@ struct DealRadarSyncTests {
         let remainingFiles = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
         #expect(remainingFiles.isEmpty)
     }
+
+    @Test("RemoteInboxCodec round-trips iPhone offload task and compressed screenshot to Mac")
+    func remoteInboxCodecRoundTrip() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-remote-inbox-\(UUID().uuidString)", isDirectory: true)
+        let phoneDir = tempRoot.appendingPathComponent("Phone", isDirectory: true)
+        let macDir = tempRoot.appendingPathComponent("Mac", isDirectory: true)
+        let stagingDir = tempRoot.appendingPathComponent("Staging", isDirectory: true)
+        try FileManager.default.createDirectory(at: phoneDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: macDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let qrCGImage = try #require(VisionOCRService.generateQRCodeCGImage(from: "offload-test", dimension: 240))
+        let imgURL = phoneDir.appendingPathComponent("bank-progress.png")
+        let dest = try #require(CGImageDestinationCreateWithURL(imgURL as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, qrCGImage, nil)
+        #expect(CGImageDestinationFinalize(dest) == true)
+
+        let targetCampaignID = UUID()
+        let task = RemoteInboxTask(
+            intent: .updateCampaignProgress,
+            targetCampaignID: targetCampaignID,
+            rawText: "当前累计消费 18500 / 20000",
+            sourceNote: "iOS 系统分享",
+            imageFilePaths: [imgURL.path]
+        )
+
+        let record = try RemoteInboxCodec.encode(task: task, stagingDirectory: stagingDir)
+        #expect(record.recordType == RemoteInboxCodec.recordType)
+        #expect(RemoteInboxCodec.taskID(from: record.recordID) == task.id)
+
+        let decodedOnMac = try RemoteInboxCodec.decode(record: record, attachmentsDirectory: macDir)
+        #expect(decodedOnMac.id == task.id)
+        #expect(decodedOnMac.intent == .updateCampaignProgress)
+        #expect(decodedOnMac.targetCampaignID == targetCampaignID)
+        #expect(decodedOnMac.rawText == task.rawText)
+        #expect(decodedOnMac.imageFilePaths.count == 1)
+        #expect(decodedOnMac.imageFilePaths[0].hasPrefix(macDir.path))
+        #expect(FileManager.default.fileExists(atPath: decodedOnMac.imageFilePaths[0]))
+    }
 }
