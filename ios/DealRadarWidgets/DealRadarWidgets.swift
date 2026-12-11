@@ -186,10 +186,13 @@ struct DealRadarWidgetView: View {
                 Spacer()
                 if let title = entry.topRewardTitle {
                     if let issuer = entry.topRewardIssuer, !issuer.isEmpty {
-                        Text(issuer)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            IssuerBrandBadge(issuerName: issuer, size: 14)
+                            Text(issuer)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                     Text(title)
                         .font(.caption.weight(.medium))
@@ -227,10 +230,13 @@ struct DealRadarWidgetView: View {
                         Spacer()
                         if let title = entry.topRewardTitle {
                             if let issuer = entry.topRewardIssuer, !issuer.isEmpty {
-                                Text(issuer)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                HStack(spacing: 4) {
+                                    IssuerBrandBadge(issuerName: issuer, size: 14)
+                                    Text(issuer)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
                             }
                             Text(title)
                                 .font(.caption.weight(.medium))
@@ -256,10 +262,13 @@ struct DealRadarWidgetView: View {
                             .minimumScaleFactor(0.85)
                         if let title = entry.topCampaignTitle {
                             if let issuer = entry.topCampaignIssuer, !issuer.isEmpty {
-                                Text(issuer)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                HStack(spacing: 4) {
+                                    IssuerBrandBadge(issuerName: issuer, size: 14)
+                                    Text(issuer)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
                             }
                             Text(title)
                                 .font(.caption.weight(.medium))

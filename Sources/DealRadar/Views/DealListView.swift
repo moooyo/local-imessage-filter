@@ -222,9 +222,7 @@ private struct DealListRow: View {
                         .frame(width: 6, height: 6)
                 }
 
-                Image(systemName: deal.offerKind.symbolName)
-                    .font(.caption2)
-                    .foregroundStyle(deal.offerKind == .campaign ? Color.accentColor : .secondary)
+                IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 18)
 
                 Text(deal.issuerName)
                     .font(.caption.weight(.semibold))

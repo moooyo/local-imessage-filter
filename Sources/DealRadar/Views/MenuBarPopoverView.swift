@@ -117,10 +117,7 @@ struct MenuBarPopoverView: View {
                                 activateMainWindow()
                             } label: {
                                 HStack(spacing: 8) {
-                                    Image(systemName: deal.offerKind.symbolName)
-                                        .font(.caption)
-                                        .foregroundStyle(deal.offerKind == .campaign ? Color.accentColor : .secondary)
-                                        .frame(width: 16)
+                                    IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("\(deal.issuerName) · \(deal.title)")
                                             .font(.callout)

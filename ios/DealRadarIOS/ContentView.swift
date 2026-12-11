@@ -179,6 +179,7 @@ private struct PendingRewardsTab: View {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
+                                IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
                                 Text(deal.issuerName)
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
@@ -280,6 +281,7 @@ private struct ActiveCampaignsTab: View {
                 ForEach(items) { deal in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
+                            IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
                             Text(deal.issuerName)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
@@ -595,7 +597,8 @@ private struct ArchivedDealsView: View {
 
     var body: some View {
         List(filteredItems) { deal in
-            HStack {
+            HStack(spacing: 10) {
+                IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 24)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("\(deal.issuerName) · \(deal.isEffectivelyExpired() ? "已过期" : deal.lifecycle.displayName)")
                         .font(.caption)

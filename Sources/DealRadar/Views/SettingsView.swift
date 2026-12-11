@@ -626,8 +626,7 @@ private struct WalletSettingsTab: View {
                 } else {
                     ForEach(store.userCards) { card in
                         HStack(spacing: 10) {
-                            Image(systemName: "creditcard.fill")
-                                .foregroundStyle(.secondary)
+                            IssuerBrandBadge(issuerName: card.issuerName, domain: .bank, size: 22)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("\(card.issuerName) · *\(card.cardLast4)\(card.productName.isEmpty ? "" : "（\(card.productName)）")")
                                     .font(.callout.weight(.medium))

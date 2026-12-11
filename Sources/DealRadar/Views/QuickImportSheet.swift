@@ -224,9 +224,8 @@ struct QuickImportSheet: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 8) {
                             ForEach(saved) { deal in
-                                HStack {
-                                    Image(systemName: deal.offerKind.symbolName)
-                                        .foregroundStyle(Color.accentColor)
+                                HStack(spacing: 8) {
+                                    IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 22)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("\(deal.issuerName) · \(deal.title)")
                                             .font(.callout.weight(.semibold))

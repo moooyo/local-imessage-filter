@@ -47,10 +47,14 @@ private struct SidebarListView: View {
             if !store.dynamicBankTabs.isEmpty {
                 Section("银行") {
                     ForEach(store.dynamicBankTabs) { tab in
-                        Label(tab.name, systemImage: DealDomain.bank.symbolName)
-                            .lineLimit(1)
-                            .badge(tab.activeCount)
-                            .tag(SidebarDestination.issuer(domain: .bank, name: tab.name))
+                        Label {
+                            Text(tab.name)
+                        } icon: {
+                            IssuerBrandBadge(issuerName: tab.name, domain: .bank, size: 18)
+                        }
+                        .lineLimit(1)
+                        .badge(tab.activeCount)
+                        .tag(SidebarDestination.issuer(domain: .bank, name: tab.name))
                     }
                 }
             }
@@ -58,10 +62,14 @@ private struct SidebarListView: View {
             if !store.dynamicCardNetworkTabs.isEmpty {
                 Section("卡组织") {
                     ForEach(store.dynamicCardNetworkTabs) { tab in
-                        Label(tab.name, systemImage: DealDomain.cardNetwork.symbolName)
-                            .lineLimit(1)
-                            .badge(tab.activeCount)
-                            .tag(SidebarDestination.issuer(domain: .cardNetwork, name: tab.name))
+                        Label {
+                            Text(tab.name)
+                        } icon: {
+                            IssuerBrandBadge(issuerName: tab.name, domain: .cardNetwork, size: 18)
+                        }
+                        .lineLimit(1)
+                        .badge(tab.activeCount)
+                        .tag(SidebarDestination.issuer(domain: .cardNetwork, name: tab.name))
                     }
                 }
             }
@@ -69,10 +77,14 @@ private struct SidebarListView: View {
             if !store.dynamicPaymentTabs.isEmpty {
                 Section("支付平台") {
                     ForEach(store.dynamicPaymentTabs) { tab in
-                        Label(tab.name, systemImage: paymentSymbol(for: tab.name))
-                            .lineLimit(1)
-                            .badge(tab.activeCount)
-                            .tag(SidebarDestination.issuer(domain: .payment, name: tab.name))
+                        Label {
+                            Text(tab.name)
+                        } icon: {
+                            IssuerBrandBadge(issuerName: tab.name, domain: .payment, size: 18)
+                        }
+                        .lineLimit(1)
+                        .badge(tab.activeCount)
+                        .tag(SidebarDestination.issuer(domain: .payment, name: tab.name))
                     }
                 }
             }
@@ -80,10 +92,14 @@ private struct SidebarListView: View {
             if !store.dynamicAirlineTabs.isEmpty {
                 Section("航司") {
                     ForEach(store.dynamicAirlineTabs) { tab in
-                        Label(tab.name, systemImage: DealDomain.airline.symbolName)
-                            .lineLimit(1)
-                            .badge(tab.activeCount)
-                            .tag(SidebarDestination.issuer(domain: .airline, name: tab.name))
+                        Label {
+                            Text(tab.name)
+                        } icon: {
+                            IssuerBrandBadge(issuerName: tab.name, domain: .airline, size: 18)
+                        }
+                        .lineLimit(1)
+                        .badge(tab.activeCount)
+                        .tag(SidebarDestination.issuer(domain: .airline, name: tab.name))
                     }
                 }
             }
@@ -111,14 +127,6 @@ private struct SidebarListView: View {
             }
         }
         .listStyle(.sidebar)
-    }
-
-    private func paymentSymbol(for name: String) -> String {
-        if name.contains("微信") { return "message.badge.filled.fill" }
-        if name.contains("支付宝") { return "yensign.circle" }
-        if name.contains("抖音") { return "music.note" }
-        if name.contains("云闪付") { return "wave.3.right.circle" }
-        return DealDomain.payment.symbolName
     }
 }
 

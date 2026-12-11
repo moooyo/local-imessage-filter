@@ -181,7 +181,9 @@ struct DealDetailView: View {
                 .help("点击切换「活动 / 奖励」类型")
 
                 HStack(spacing: 6) {
-                    Label(deal.issuerName, systemImage: deal.domain.symbolName)
+                    IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 22)
+
+                    Text(deal.issuerName)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
 

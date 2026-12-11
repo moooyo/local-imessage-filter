@@ -214,9 +214,12 @@ private struct DealDetailContentView: View {
     private func headerSection(for deal: DealItem) -> some View {
         Section {
             VStack(alignment: .leading, spacing: 6) {
-                Text("\(deal.issuerName) · \(deal.domain.displayName)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 24)
+                    Text("\(deal.issuerName) · \(deal.domain.displayName)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
                 Text(deal.title)
                     .font(.title3.weight(.semibold))
                 if !deal.benefitSummary.isEmpty {
