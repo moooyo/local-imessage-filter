@@ -1224,6 +1224,59 @@ public actor DealRepository {
         }
     }
 
+    public func loadDealDeduplicationKeys() async -> (messageIDs: Set<String>, contentHashes: Set<String>) {
+        (try? await dbPool.read { db in
+            let msgIDs = try String.fetchAll(
+                db,
+                sql: "SELECT source_message_id FROM deals WHERE is_deleted = 0 AND source_message_id IS NOT NULL"
+            )
+            let hashes = try String.fetchAll(
+                db,
+                sql: "SELECT content_hash FROM deals WHERE is_deleted = 0 AND content_hash != ''"
+            )
+            return (Set(msgIDs), Set(hashes))
+        }) ?? ([], [])
+    }
+
+    public func hasDealMatching(sourceMessageID: String?, contentHash: String) async -> Bool {
+        (try? await dbPool.read { db in
+            if let sourceMessageID, !sourceMessageID.isEmpty {
+                let exists = try Bool.fetchOne(
+                    db,
+                    sql: "SELECT EXISTS(SELECT 1 FROM deals WHERE is_deleted = 0 AND source_message_id = ?)",
+                    arguments: [sourceMessageID]
+                ) ?? false
+                if exists { return true }
+            }
+            if !contentHash.isEmpty {
+                let exists = try Bool.fetchOne(
+                    db,
+                    sql: "SELECT EXISTS(SELECT 1 FROM deals WHERE is_deleted = 0 AND content_hash = ?)",
+                    arguments: [contentHash]
+                ) ?? false
+                if exists { return true }
+            }
+            return false
+        }) ?? false
+    }
+
+    public func loadExpiredDealIDs(now: Date = Date()) async throws -> [UUID] {
+        try await dbPool.read { db in
+            let expiredExpr = DealExpirationSQL.isEffectivelyExpiredSQL(nowExpr: ":now")
+            let ids = try String.fetchAll(
+                db,
+                sql: """
+                SELECT d.id
+                FROM deals d
+                LEFT JOIN campaign_rules cr ON cr.deal_id = d.id
+                WHERE d.is_deleted = 0 AND \(expiredExpr)
+                """,
+                arguments: ["now": now.timeIntervalSince1970]
+            )
+            return ids.compactMap(UUID.init(uuidString:))
+        }
+    }
+
     public func searchDealIDs(query: String) async -> Set<UUID> {
         (try? await dbPool.read { db in
             let strings = try SchemaMigrations.searchActiveDealIDs(in: db, query: query)

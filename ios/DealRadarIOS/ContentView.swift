@@ -13,12 +13,12 @@ struct ContentView: View {
             Tab("待用", systemImage: "gift") {
                 PendingRewardsTab(store: store, selectedDealID: $selectedDealID)
             }
-            .badge(store.pendingRewards.count)
+            .badge(store.bucketCounts.pendingRewards)
 
             Tab("活动", systemImage: "flag.2.crossed") {
                 ActiveCampaignsTab(store: store, selectedDealID: $selectedDealID)
             }
-            .badge(store.activeCampaigns.count)
+            .badge(store.bucketCounts.activeCampaigns)
 
             Tab("同步", systemImage: "icloud") {
                 SyncAndImportTab(store: store, selectedDealID: $selectedDealID)
@@ -32,6 +32,9 @@ struct ContentView: View {
             if let dealID = selectedDealID {
                 DealDetailSheet(store: store, dealID: dealID)
             }
+        }
+        .onChange(of: selectedDealID) { _, newID in
+            store.beginInspectingDeal(id: newID)
         }
         .overlay(alignment: .bottom) {
             if let toast = store.toastMessage {
@@ -49,18 +52,17 @@ struct ContentView: View {
 private struct PendingRewardsTab: View {
     @Bindable var store: IOSDealStore
     @Binding var selectedDealID: UUID?
-    @State private var searchQuery: String = ""
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        let items = store.pendingRewards(matching: searchQuery)
+        let items = store.pendingRewardSummaries
         NavigationStack {
             List {
                 if items.isEmpty {
                     ContentUnavailableView(
-                        searchQuery.isEmpty ? "暂无待领奖励" : "无匹配结果",
-                        systemImage: searchQuery.isEmpty ? "gift" : "magnifyingglass",
-                        description: Text(searchQuery.isEmpty ? "Mac 扫描到新券码或微信分享后会自动同步到这里。" : "请尝试更换关键词。")
+                        store.rewardsSearchQuery.isEmpty ? "暂无待领奖励" : "无匹配结果",
+                        systemImage: store.rewardsSearchQuery.isEmpty ? "gift" : "magnifyingglass",
+                        description: Text(store.rewardsSearchQuery.isEmpty ? "Mac 扫描到新券码或微信分享后会自动同步到这里。" : "请尝试更换关键词。")
                     )
                 } else {
                     ForEach(items) { deal in
@@ -110,7 +112,7 @@ private struct PendingRewardsTab: View {
                 }
             }
             .navigationTitle("待领奖励")
-            .searchable(text: $searchQuery, prompt: "搜索机构、券码或标题")
+            .searchable(text: $store.rewardsSearchQuery, prompt: "搜索机构、券码或标题")
             .refreshable {
                 await store.onAppActive()
             }
@@ -118,18 +120,17 @@ private struct PendingRewardsTab: View {
     }
 
     @ViewBuilder
-    private func quickActionButton(for deal: DealItem) -> some View {
-        if let linkEntry = deal.actionEntries.first(where: { $0.launchURL != nil }),
-           let url = linkEntry.launchURL {
+    private func quickActionButton(for deal: DealSummaryRow) -> some View {
+        if let url = deal.primaryLaunchURL {
             Button("直达") {
                 openURL(url)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-        } else if let codeEntry = deal.actionEntries.first(where: { $0.kind == .couponCode || $0.kind == .passphrase }) {
+        } else if let code = deal.primaryCodeValue, !code.isEmpty {
             Button("复制码") {
-                UIPasteboard.general.string = codeEntry.value
-                store.showToast("已复制：\(codeEntry.value)")
+                UIPasteboard.general.string = code
+                store.showToast("已复制：\(code)")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -140,13 +141,12 @@ private struct PendingRewardsTab: View {
 private struct ActiveCampaignsTab: View {
     @Bindable var store: IOSDealStore
     @Binding var selectedDealID: UUID?
-    @State private var searchQuery: String = ""
 
     var body: some View {
-        let items = store.activeCampaigns(matching: searchQuery)
+        let items = store.activeCampaignSummaries
         NavigationStack {
             List {
-                if store.totalRecordedEarningsCNY > 0 && searchQuery.isEmpty {
+                if store.totalRecordedEarningsCNY > 0 && store.campaignsSearchQuery.isEmpty {
                     Section {
                         LabeledContent("历史累计实得收益") {
                             Text(String(format: "¥%.0f", store.totalRecordedEarningsCNY))
@@ -159,13 +159,12 @@ private struct ActiveCampaignsTab: View {
 
                 if items.isEmpty {
                     ContentUnavailableView(
-                        searchQuery.isEmpty ? "暂无进行中活动" : "无匹配活动",
-                        systemImage: searchQuery.isEmpty ? "flag.2.crossed" : "magnifyingglass",
-                        description: Text(searchQuery.isEmpty ? "在银行 App 截屏并点「分享 → 存入 DealRadar」即可自动更新进度。" : "请尝试更换关键词。")
+                        store.campaignsSearchQuery.isEmpty ? "暂无进行中活动" : "无匹配活动",
+                        systemImage: store.campaignsSearchQuery.isEmpty ? "flag.2.crossed" : "magnifyingglass",
+                        description: Text(store.campaignsSearchQuery.isEmpty ? "在银行 App 截屏并点「分享 → 存入 DealRadar」即可自动更新进度。" : "请尝试更换关键词。")
                     )
                 } else {
                     ForEach(items) { deal in
-                        let campaign = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text(deal.issuerName)
@@ -180,9 +179,9 @@ private struct ActiveCampaignsTab: View {
                             }
                             Text(deal.title)
                                 .font(.body.weight(.medium))
-                            if campaign.progressUnit != .checklist && campaign.effectiveTarget > 0 {
-                                ProgressView(value: deal.campaignProgressFraction)
-                                Text(deal.campaignProgressSummaryText)
+                            if (deal.progressUnit ?? .checklist) != .checklist && deal.effectiveTarget > 0 {
+                                ProgressView(value: deal.progressFraction)
+                                Text(deal.progressSummaryText)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
@@ -210,7 +209,7 @@ private struct ActiveCampaignsTab: View {
                 }
             }
             .navigationTitle("进行中活动")
-            .searchable(text: $searchQuery, prompt: "搜索活动或机构")
+            .searchable(text: $store.campaignsSearchQuery, prompt: "搜索活动或机构")
             .refreshable {
                 await store.onAppActive()
             }
@@ -242,14 +241,14 @@ private struct SyncAndImportTab: View {
                     Toggle("卸载 AI 识别给 Mac 后台代算", isOn: $store.offloadAnalysisToMac)
                     LabeledContent("同步状态", value: syncStatusLabel)
                     LabeledContent("等待 Mac 后台识别", value: "\(store.pendingMacOffloadCount) 条")
-                    LabeledContent("已归档优惠总数", value: "\(store.deals.count)")
+                    LabeledContent("已归档优惠总数", value: "\(store.totalDealsCount)")
                     Button("立即与 Mac 同步") {
                         Task { await store.onAppActive() }
                     }
                 }
 
-                if !store.archivedDeals.isEmpty {
-                    Section("已完成 / 已归档（\(store.archivedDeals.count)）") {
+                if !store.archivedSummaries.isEmpty {
+                    Section("已完成 / 已归档（\(store.archivedSummaries.count)）") {
                         NavigationLink {
                             ArchivedDealsView(store: store, selectedDealID: $selectedDealID)
                         } label: {
@@ -287,7 +286,7 @@ private struct ArchivedDealsView: View {
     @Binding var selectedDealID: UUID?
 
     var body: some View {
-        List(store.archivedDeals) { deal in
+        List(store.archivedSummaries) { deal in
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("\(deal.issuerName) · \(deal.isEffectivelyExpired() ? "已过期" : deal.lifecycle.displayName)")

@@ -93,7 +93,7 @@ struct MenuBarPopoverView: View {
                                             .font(.callout)
                                             .lineLimit(1)
                                         if deal.offerKind == .campaign {
-                                            Text("\(deal.lifecycle.displayName) · \(deal.campaignProgressSummaryText)")
+                                            Text("\(deal.lifecycle.displayName) · \(deal.progressSummaryText)")
                                                 .font(.caption2)
                                                 .monospacedDigit()
                                                 .foregroundStyle(.secondary)

@@ -11,7 +11,7 @@ extension DealStore {
         defer { reanalyzingDealID = nil }
 
         let previous = deal
-        let otherDeals = deals.filter { $0.id != deal.id }
+        let feedback = (try? await repository.retrieveFeedbackExamples(for: deal.rawText)) ?? []
         let input = DealAnalysisInput(
             sender: deal.sender,
             text: deal.rawText,
@@ -20,7 +20,7 @@ extension DealStore {
             sourceKind: deal.sourceKind,
             sourceMessageID: deal.sourceMessageID,
             userHint: userHint,
-            feedbackExamples: UserFeedbackMemory.retrieveRelevantExamples(for: deal.rawText, from: otherDeals)
+            feedbackExamples: feedback
         )
 
         do {
@@ -64,14 +64,9 @@ extension DealStore {
             updated.aiReason = result.reason
             if !result.ocrText.isEmpty { updated.ocrText = result.ocrText }
 
-            if let idx = deals.firstIndex(where: { $0.id == deal.id }) {
-                deals[idx] = updated
-                if let (persisted, _) = try? await repository.upsertLocalDeal(updated, origin: .localUser) {
-                    replaceDealInMemory(persisted)
-                }
-                pendingUndoDeal = (deal.id, previous)
-                showToast("已更新识别结果")
-            }
+            _ = try? await repository.upsertLocalDeal(updated, origin: .localUser)
+            pendingUndoDeal = (deal.id, previous)
+            showToast("已更新识别结果")
         } catch {
             globalErrorBanner = "重新分析失败：\(error.localizedDescription)"
         }
@@ -99,10 +94,7 @@ extension DealStore {
                     input: input,
                     persistedImagePaths: []
                 )
-                deals.insert(newDeal, at: 0)
-                if let (persisted, _) = try? await repository.upsertLocalDeal(newDeal, origin: .localIngestion) {
-                    replaceDealInMemory(persisted, insertIfMissing: true)
-                }
+                _ = try? await repository.upsertLocalDeal(newDeal, origin: .localIngestion)
                 selectedDealID = newDeal.id
                 showToast("已从选中文本提取新\(newDeal.offerKind.displayName)")
             } else {
@@ -131,20 +123,21 @@ extension DealStore {
             updatedEntry.providerName = result.providerName
 
             if result.isDeal {
+                var activeDeals = (try? await repository.loadAllDeals()) ?? []
                 let ingested = DealIngestionPipeline.ingest(
                     result: result,
                     input: input,
                     persistedImagePaths: entry.imageFilePaths,
-                    deals: &deals,
+                    deals: &activeDeals,
                     duplicateHandling: .autoMerge,
                     notifyUser: false
                 )
-                applyIngestionSideEffects(ingested, notifyUser: false)
+                await applyIngestionSideEffects(ingested, notifyUser: false)
                 updatedEntry.aiReason = ingested.logReason
                 updatedEntry.outcome = .archived
                 updatedEntry.linkedDealID = ingested.linkedDealID
                 if let targetID = ingested.linkedDealID,
-                   let targetDeal = deals.first(where: { $0.id == targetID }) {
+                   let targetDeal = activeDeals.first(where: { $0.id == targetID }) {
                     selectedDestination = targetDeal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
                     selectedDealID = targetDeal.id
                     showToast("重新分析命中\(targetDeal.offerKind.displayName)，已收录")
@@ -184,8 +177,6 @@ extension DealStore {
             discoveredAt: entry.effectiveMessageDate,
             userEdited: true
         )
-        deals.insert(deal, at: 0)
-
         var updatedLog = entry
         if let idx = scanLogs.firstIndex(where: { $0.id == entry.id }) {
             scanLogs[idx].outcome = .archived
@@ -199,7 +190,6 @@ extension DealStore {
 
         Task { [weak self, repository] in
             if let (persisted, _) = try? await repository.upsertLocalDeal(deal, origin: .localUser) {
-                self?.replaceDealInMemory(persisted, insertIfMissing: true)
                 try? await repository.recordAIFeedback(AIFeedbackRecord(
                     dealID: persisted.id,
                     snippet: persisted.rawText.isEmpty ? persisted.title : persisted.rawText,
@@ -296,13 +286,14 @@ extension DealStore {
             }
         }
 
+        let feedback = (try? await repository.retrieveFeedbackExamples(for: enrichedText)) ?? []
         let input = DealAnalysisInput(
             sender: sender,
             text: enrichedText,
             imageURLs: persistedURLs,
             receivedAt: Date(),
             sourceKind: kind,
-            feedbackExamples: UserFeedbackMemory.retrieveRelevantExamples(for: enrichedText, from: deals)
+            feedbackExamples: feedback
         )
 
         do {
@@ -327,10 +318,12 @@ extension DealStore {
                 return .notDeal(reason: reason.isEmpty ? "不属于当前关注的银行、卡组织、支付平台或航司优惠活动" : reason, candidate: fallbackCandidate)
             }
 
+            var activeDeals = (try? await repository.loadAllDeals()) ?? []
+
             if validResults.count == 1, let result = validResults.first {
                 let candidatePreview = DealIngestionPipeline.buildDealItem(from: result, input: input, persistedImagePaths: persistedPaths)
-                if case .unique = DeduplicationService.findDuplicate(for: candidatePreview, in: deals) {
-                    let grayZone = DeduplicationService.findGrayZoneCandidates(for: candidatePreview, in: deals)
+                if case .unique = DeduplicationService.findDuplicate(for: candidatePreview, in: activeDeals) {
+                    let grayZone = DeduplicationService.findGrayZoneCandidates(for: candidatePreview, in: activeDeals)
                     for item in grayZone {
                         if await aiAnalyzer.judgeSameOffer(candidate: candidatePreview, existing: item.existing, settings: settings) {
                             return .duplicate(existing: item.existing, candidate: candidatePreview)
@@ -341,13 +334,13 @@ extension DealStore {
                     result: result,
                     input: input,
                     persistedImagePaths: persistedPaths,
-                    deals: &deals,
+                    deals: &activeDeals,
                     duplicateHandling: .reportDuplicate,
                     notifyUser: false
                 )
                 switch ingested.action {
                 case .inserted(let savedDeal):
-                    let completedTitle = applyIngestionSideEffects(ingested, notifyUser: false)
+                    let completedTitle = await applyIngestionSideEffects(ingested, notifyUser: false)
                     recordLog(for: input, persistedPaths: persistedPaths, outcome: .archived, reason: savedDeal.aiReason, errorMessage: nil, providerName: result.providerName, linkedDealID: savedDeal.id)
                     selectedDestination = savedDeal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
                     selectedDealID = savedDeal.id
@@ -381,14 +374,14 @@ extension DealStore {
                     result: result,
                     input: segInput,
                     persistedImagePaths: persistedPaths,
-                    deals: &deals,
+                    deals: &activeDeals,
                     duplicateHandling: .reportDuplicate,
                     notifyUser: false,
                     contentHashOverride: segmentHash
                 )
                 switch ingested.action {
                 case .inserted(let savedDeal):
-                    applyIngestionSideEffects(ingested, notifyUser: false)
+                    await applyIngestionSideEffects(ingested, notifyUser: false)
                     recordLog(
                         for: segInput,
                         persistedPaths: persistedPaths,
@@ -421,26 +414,21 @@ extension DealStore {
     }
 
     public func commitManualDeal(_ deal: DealItem, mergeInto existingID: UUID? = nil) {
-        if let existingID, let idx = deals.firstIndex(where: { $0.id == existingID }) {
-            let merged = DeduplicationService.merge(incoming: deal, into: deals[idx])
-            deals[idx] = merged
+        if let existingID {
             Task { [weak self, repository] in
-                if let (persisted, _) = try? await repository.upsertLocalDeal(merged, origin: .localUser) {
-                    self?.replaceDealInMemory(persisted)
-                }
+                guard let existing = await repository.loadDeal(id: existingID) else { return }
+                let merged = DeduplicationService.merge(incoming: deal, into: existing)
+                _ = try? await repository.upsertLocalDeal(merged, origin: .localUser)
+                self?.selectedDestination = merged.offerKind == .campaign ? .activeCampaigns : .pendingRewards
+                self?.selectedDealID = merged.id
+                self?.showToast("已合并到已有优惠")
             }
-            selectedDestination = merged.offerKind == .campaign ? .activeCampaigns : .pendingRewards
-            selectedDealID = merged.id
-            showToast("已合并到已有优惠")
         } else {
-            deals.insert(deal, at: 0)
-            Task { [weak self, repository] in
-                if let (persisted, _) = try? await repository.upsertLocalDeal(deal, origin: .localUser) {
-                    self?.replaceDealInMemory(persisted, insertIfMissing: true)
-                }
-            }
             selectedDestination = deal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
             selectedDealID = deal.id
+            Task { [repository] in
+                _ = try? await repository.upsertLocalDeal(deal, origin: .localUser)
+            }
             showToast("已收录新\(deal.offerKind.displayName)")
         }
     }
@@ -474,18 +462,18 @@ extension DealStore {
         case skipped
     }
 
-    func shouldSkipMessage(_ message: IncomingMessage, rescanMode: RescanMode) -> Bool {
+    func shouldSkipMessage(_ message: IncomingMessage, rescanMode: RescanMode) async -> Bool {
         let hash = DeduplicationService.contentHash(text: message.text, imagePaths: message.attachmentPaths)
-        let alreadyInDeals = deals.first(where: { $0.sourceMessageID == message.sourceMessageID || $0.contentHash == hash })
+        let alreadyInDeals = await repository.hasDealMatching(sourceMessageID: message.sourceMessageID, contentHash: hash)
         let existingLog = scanLogs.first(where: { $0.sourceMessageID == message.sourceMessageID || $0.contentHash == hash })
 
         switch rescanMode {
         case .unscannedAndFailed:
-            if alreadyInDeals != nil { return true }
+            if alreadyInDeals { return true }
             if let log = existingLog, log.outcome != .failed { return true }
             return false
         case .includeNotDeals:
-            return alreadyInDeals != nil
+            return alreadyInDeals
         case .full:
             return false
         }
@@ -498,7 +486,7 @@ extension DealStore {
         fallbackProviderName: String,
         deferLogUIRefresh: Bool = false,
         suppressGlobalErrorBanner: Bool = false
-    ) -> Bool {
+    ) async -> Bool {
         let input = DealAnalysisInput(
             sender: message.sender,
             text: message.text,
@@ -515,15 +503,16 @@ extension DealStore {
                 return false
             }
 
+            var activeDeals = (try? await repository.loadAllDeals()) ?? []
             let ingested = DealIngestionPipeline.ingest(
                 result: result,
                 input: input,
                 persistedImagePaths: message.attachmentPaths,
-                deals: &deals,
+                deals: &activeDeals,
                 duplicateHandling: .autoMerge,
                 notifyUser: notifyUser
             )
-            applyIngestionSideEffects(ingested, notifyUser: notifyUser)
+            await applyIngestionSideEffects(ingested, notifyUser: notifyUser)
             recordLog(
                 for: input,
                 persistedPaths: message.attachmentPaths,
@@ -548,10 +537,11 @@ extension DealStore {
     }
 
     func processIncomingMessage(_ message: IncomingMessage, rescanMode: RescanMode, notifyUser: Bool) async -> MessageProcessOutcome {
-        if shouldSkipMessage(message, rescanMode: rescanMode) {
+        if await shouldSkipMessage(message, rescanMode: rescanMode) {
             return .skipped
         }
 
+        let feedback = (try? await repository.retrieveFeedbackExamples(for: message.text)) ?? []
         let input = DealAnalysisInput(
             sender: message.sender,
             text: message.text,
@@ -559,7 +549,7 @@ extension DealStore {
             receivedAt: message.date,
             sourceKind: .messages,
             sourceMessageID: message.sourceMessageID,
-            feedbackExamples: UserFeedbackMemory.retrieveRelevantExamples(for: message.text, from: deals)
+            feedbackExamples: feedback
         )
 
         let result: Result<DealAnalysisResult, Error>
@@ -567,17 +557,14 @@ extension DealStore {
             let analyzed = try await aiAnalyzer.analyze(input: input, settings: settings)
             // Gray-zone cross-source deduplication refinement for live incoming messages.
             if analyzed.isDeal {
+                let activeDeals = (try? await repository.loadAllDeals()) ?? []
                 let preview = DealIngestionPipeline.buildDealItem(from: analyzed, input: input, persistedImagePaths: message.attachmentPaths)
-                if case .unique = DeduplicationService.findDuplicate(for: preview, in: deals) {
-                    let grayZone = DeduplicationService.findGrayZoneCandidates(for: preview, in: deals)
+                if case .unique = DeduplicationService.findDuplicate(for: preview, in: activeDeals) {
+                    let grayZone = DeduplicationService.findGrayZoneCandidates(for: preview, in: activeDeals)
                     for item in grayZone {
-                        if await aiAnalyzer.judgeSameOffer(candidate: preview, existing: item.existing, settings: settings),
-                           let idx = deals.firstIndex(where: { $0.id == item.existing.id }) {
-                            let merged = DeduplicationService.merge(incoming: preview, into: deals[idx])
-                            deals[idx] = merged
-                            if let (persisted, _) = try? await repository.upsertLocalDeal(merged, origin: .localIngestion) {
-                                replaceDealInMemory(persisted)
-                            }
+                        if await aiAnalyzer.judgeSameOffer(candidate: preview, existing: item.existing, settings: settings) {
+                            let merged = DeduplicationService.merge(incoming: preview, into: item.existing)
+                            _ = try? await repository.upsertLocalDeal(merged, origin: .localIngestion)
                             recordLog(
                                 for: input,
                                 persistedPaths: message.attachmentPaths,
@@ -596,7 +583,7 @@ extension DealStore {
         } catch {
             result = .failure(error)
         }
-        let found = applyAnalysisResult(result, for: message, notifyUser: notifyUser, fallbackProviderName: activeEngineLabel)
+        let found = await applyAnalysisResult(result, for: message, notifyUser: notifyUser, fallbackProviderName: activeEngineLabel)
         return found ? .foundDeal : .analyzedNoDeal
     }
 

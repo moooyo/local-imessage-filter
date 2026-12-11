@@ -807,9 +807,7 @@ struct DealDetailView: View {
 
     private var campaignRewardSection: some View {
         let campaign = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
-        let linkedRewards = campaign.linkedRewardDealIDs.compactMap { id in
-            store.deals.first(where: { $0.id == id })
-        }
+        let linkedRewards = store.selectedDealDetail?.linkedRewards ?? []
 
         return VStack(alignment: .leading, spacing: 10) {
             Text("奖励与发放")

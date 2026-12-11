@@ -15,29 +15,75 @@ public enum QuickImportOutcome: Sendable {
 @Observable
 @MainActor
 public final class DealStore {
-    public var deals: [DealItem] = []
+    // MARK: - SQL-Pushed Reactive Projections (Zero Full [DealItem] In-Memory List)
+
+    public var dealSummaries: [DealSummaryRow] = []
+    public var bucketCounts: SidebarBucketCounts = .zero
+    public var sidebarIssuerCounts: [SidebarIssuerCount] = []
+    public var selectedDealDetail: DealDetailProjection?
+    public var menuBarHighlights: [DealSummaryRow] = []
+    public var pendingTransactionMatchProjections: [PendingTransactionMatchProjection] = []
+    public var earningsSummary: CampaignEarningsSummary = .zero
+
     public var scanLogs: [ScanLogEntry] = []
     public var failedScanLogs: [ScanLogEntry] = []
     public var failedScanLogsCount: Int = 0
     public var settings: AppSettings = AppSettings()
     public var userCards: [UserCard] = []
-    public var pendingTransactionMatches: [TransactionMatchRecord] = []
-    public var recentTransactionsByID: [UUID: TransactionEvent] = [:]
+
+    // MARK: - Query & Selection State
 
     public var selectedDestination: SidebarDestination = .pendingRewards {
         didSet {
             if oldValue != selectedDestination {
+                restartDealSummariesObservation(debounced: false)
                 syncSelectionWithFilteredList()
             }
         }
     }
-    public var selectedDealID: UUID?
+    public var selectedDealID: UUID? {
+        didSet {
+            if oldValue != selectedDealID {
+                restartSelectedDealDetailObservation()
+            }
+        }
+    }
     public var selectedLogID: UUID?
-    public var searchQuery: String = ""
-    public var sortOrder: DealSortOrder = .expiringSoon
-    public var sourceFilter: SourceKind?
-    public var offerKindFilter: OfferKind?
-    public var hideCompletedInOverview: Bool = false
+    public var searchQuery: String = "" {
+        didSet {
+            if oldValue != searchQuery {
+                restartDealSummariesObservation(debounced: true)
+            }
+        }
+    }
+    public var sortOrder: DealSortOrder = .expiringSoon {
+        didSet {
+            if oldValue != sortOrder {
+                restartDealSummariesObservation(debounced: false)
+            }
+        }
+    }
+    public var sourceFilter: SourceKind? {
+        didSet {
+            if oldValue != sourceFilter {
+                restartDealSummariesObservation(debounced: false)
+            }
+        }
+    }
+    public var offerKindFilter: OfferKind? {
+        didSet {
+            if oldValue != offerKindFilter {
+                restartDealSummariesObservation(debounced: false)
+            }
+        }
+    }
+    public var hideCompletedInOverview: Bool = false {
+        didSet {
+            if oldValue != hideCompletedInOverview {
+                restartDealSummariesObservation(debounced: false)
+            }
+        }
+    }
 
     public var permissionStatus: MessagesPermissionStatus = .denied
     public var appleAIStatus: AppleAIAvailabilityStatus = .unavailable(reason: "正在检测…")
@@ -66,7 +112,15 @@ public final class DealStore {
     var batchScanTask: Task<Void, Never>?
     var isMonitoringPollActive = false
     var toastClearTask: Task<Void, Never>?
+
     private var notificationSubscriberTask: Task<Void, Never>?
+    private var summariesObservationTask: Task<Void, Never>?
+    private var bucketObservationTask: Task<Void, Never>?
+    private var issuerObservationTask: Task<Void, Never>?
+    private var detailObservationTask: Task<Void, Never>?
+    private var menuBarObservationTask: Task<Void, Never>?
+    private var pendingMatchesObservationTask: Task<Void, Never>?
+    private var earningsObservationTask: Task<Void, Never>?
     private var dayChangedObserver: NSObjectProtocol?
 
     public init(
@@ -94,11 +148,6 @@ public final class DealStore {
                 self?.cloudKitSyncStatus = newStatus
             }
         }
-        self.syncCoordinator.onRemoteDealsApplied = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                await self?.reloadDealsFromRepository()
-            }
-        }
         self.syncCoordinator.onRemoteInboxTasksFetched = { [weak self] tasks in
             Task { @MainActor [weak self] in
                 await self?.processRemoteInboxTasksFromPhone(tasks)
@@ -111,14 +160,16 @@ public final class DealStore {
             notifications: self.notifications
         )
 
-        // Refresh derived expiration & trigger lazy recurring rollover across midnight boundaries.
+        // Refresh time-sensitive observations & trigger lazy recurring rollover across midnight boundaries.
         self.dayChangedObserver = NotificationCenter.default.addObserver(
             forName: .NSCalendarDayChanged,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.rolloverRecurringCampaignsIfNeeded()
+                guard let self else { return }
+                await self.rolloverRecurringCampaignsIfNeeded()
+                self.startTimeSensitiveObservations()
             }
         }
 
@@ -144,21 +195,123 @@ public final class DealStore {
         }
         notifications.requestAuthorizationIfPossible()
 
+        startPersistentObservations()
+        startTimeSensitiveObservations()
+
         Task { [weak self] in
             guard let self else { return }
             _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
-            await self.reloadDealsFromRepository()
             await self.reloadScanLogsFromDisk()
             await self.reloadTransactionState()
         }
     }
 
-    public func reloadDealsFromRepository() async {
-        if let loaded = try? await repository.loadAllDeals() {
-            deals = loaded
-            syncSelectionWithFilteredList()
+    // MARK: - GRDB ValueObservation Wiring
+
+    private func startPersistentObservations() {
+        pendingMatchesObservationTask?.cancel()
+        pendingMatchesObservationTask = Task { [weak self, repository] in
+            do {
+                for try await projections in repository.observePendingTransactionMatches() {
+                    if Task.isCancelled { break }
+                    self?.pendingTransactionMatchProjections = projections
+                }
+            } catch {}
+        }
+
+        earningsObservationTask?.cancel()
+        earningsObservationTask = Task { [weak self, repository] in
+            do {
+                for try await summary in repository.observeCampaignEarningsSummary() {
+                    if Task.isCancelled { break }
+                    self?.earningsSummary = summary
+                }
+            } catch {}
         }
     }
+
+    private func startTimeSensitiveObservations() {
+        bucketObservationTask?.cancel()
+        bucketObservationTask = Task { [weak self, repository] in
+            do {
+                for try await counts in repository.observeBucketCounts() {
+                    if Task.isCancelled { break }
+                    self?.bucketCounts = counts
+                }
+            } catch {}
+        }
+
+        issuerObservationTask?.cancel()
+        issuerObservationTask = Task { [weak self, repository] in
+            do {
+                for try await counts in repository.observeSidebarIssuerCounts() {
+                    if Task.isCancelled { break }
+                    self?.sidebarIssuerCounts = counts
+                }
+            } catch {}
+        }
+
+        menuBarObservationTask?.cancel()
+        menuBarObservationTask = Task { [weak self, repository] in
+            do {
+                for try await rows in repository.observeMenuBarHighlights(limit: 5) {
+                    if Task.isCancelled { break }
+                    self?.menuBarHighlights = rows
+                }
+            } catch {}
+        }
+
+        restartDealSummariesObservation(debounced: false)
+        restartSelectedDealDetailObservation()
+    }
+
+    private func currentListQuery() -> DealListQuery {
+        DealListQuery(
+            destination: selectedDestination,
+            searchQuery: searchQuery,
+            sortOrder: sortOrder,
+            sourceFilter: sourceFilter,
+            offerKindFilter: supportsOfferKindFilter ? offerKindFilter : nil,
+            hideCompletedInOverview: hideCompletedInOverview
+        )
+    }
+
+    private func restartDealSummariesObservation(debounced: Bool) {
+        summariesObservationTask?.cancel()
+        let query = currentListQuery()
+        summariesObservationTask = Task { [weak self, repository] in
+            if debounced {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                if Task.isCancelled { return }
+            }
+            do {
+                for try await rows in repository.observeDealSummaries(query: query) {
+                    if Task.isCancelled { break }
+                    guard let self else { break }
+                    self.dealSummaries = rows
+                    self.syncSelectionWithFilteredList()
+                }
+            } catch {}
+        }
+    }
+
+    private func restartSelectedDealDetailObservation() {
+        detailObservationTask?.cancel()
+        guard let dealID = selectedDealID else {
+            selectedDealDetail = nil
+            return
+        }
+        detailObservationTask = Task { [weak self, repository] in
+            do {
+                for try await detail in repository.observeDealDetail(id: dealID) {
+                    if Task.isCancelled { break }
+                    self?.selectedDealDetail = detail
+                }
+            } catch {}
+        }
+    }
+
+    // MARK: - CloudKit Sync & Remote Offload
 
     public func setCloudKitSyncEnabled(_ enabled: Bool) {
         updateSettings { $0.cloudKitSyncEnabled = enabled }
@@ -183,7 +336,6 @@ public final class DealStore {
             case .importDeal:
                 let outcome = await runQuickImport(text: task.rawText, imageURLs: imageURLs, sourceNote: task.sourceNote)
                 if case .failed = outcome {
-                    // Retain the CloudKit inbox task on transient AI/network failure so it retries on next sync.
                     shouldDeleteRemoteTask = false
                 } else {
                     shouldDeleteRemoteTask = true
@@ -195,7 +347,6 @@ public final class DealStore {
                     if case .success = result {
                         shouldDeleteRemoteTask = true
                     } else {
-                        // Keep task if target campaign hasn't synced yet or AI analysis failed transiently.
                         shouldDeleteRemoteTask = false
                     }
                 } else {
@@ -277,11 +428,10 @@ public final class DealStore {
             return
         }
         guard selectedDestination != .scanLog else { return }
-        let current = filteredDeals
-        if let selectedDealID, current.contains(where: { $0.id == selectedDealID }) {
+        if let selectedDealID, dealSummaries.contains(where: { $0.id == selectedDealID }) {
             return
         }
-        self.selectedDealID = current.first?.id
+        self.selectedDealID = dealSummaries.first?.id
     }
 
     public func updateSettings(_ mutate: (inout AppSettings) -> Void) {
@@ -302,24 +452,12 @@ public final class DealStore {
         showOnboardingSheet = false
     }
 
-    // MARK: - Dynamic Sidebar Tabs (Banks / Payment Platforms / Airlines)
+    // MARK: - Dynamic Sidebar Tabs (Backed by SQL-Pushed SidebarIssuerCount)
 
     public func dynamicTabs(for domain: DealDomain) -> [DynamicIssuerTab] {
-        let now = Date()
-        let grouped = Dictionary(grouping: deals.filter { $0.domain == domain && !$0.isEffectivelyExpired(now: now) }) { $0.issuerName }
-        return grouped.map { name, items in
-            let activeCount = items.filter { $0.isActionable }.count
-            return DynamicIssuerTab(domain: domain, name: name, activeCount: activeCount, totalCount: items.count)
-        }
-        .sorted { lhs, rhs in
-            if lhs.activeCount != rhs.activeCount {
-                return lhs.activeCount > rhs.activeCount
-            }
-            if lhs.totalCount != rhs.totalCount {
-                return lhs.totalCount > rhs.totalCount
-            }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }
+        sidebarIssuerCounts
+            .filter { $0.domain == domain }
+            .map(\.asDynamicIssuerTab)
     }
 
     public var dynamicBankTabs: [DynamicIssuerTab] { dynamicTabs(for: .bank) }
@@ -327,27 +465,17 @@ public final class DealStore {
     public var dynamicPaymentTabs: [DynamicIssuerTab] { dynamicTabs(for: .payment) }
     public var dynamicAirlineTabs: [DynamicIssuerTab] { dynamicTabs(for: .airline) }
 
-    // MARK: - Computed Collections & Counts
+    // MARK: - Computed Properties Backed by SQL Projections
 
-    public var pendingRewardsCount: Int {
-        deals.filter(\.isPendingReward).count
+    public var pendingRewardsCount: Int { bucketCounts.pendingRewards }
+    public var activeCampaignsCount: Int { bucketCounts.activeCampaigns }
+    public var expiringSoonCount: Int { bucketCounts.expiringSoon }
+    public var hasAnyDeals: Bool {
+        bucketCounts.allDeals > 0 || bucketCounts.expired > 0 || bucketCounts.completed > 0
     }
 
-    public var activeCampaignsCount: Int {
-        deals.filter(\.isActiveCampaign).count
-    }
-
-    public var expiringSoonCount: Int {
-        deals.filter { $0.isExpiringWithin48Hours() }.count
-    }
-
-    public var totalRecordedEarningsCNY: Double {
-        deals.compactMap { $0.campaign?.totalRecordedEarningsCNY }.reduce(0, +)
-    }
-
-    public var completedCyclesCount: Int {
-        deals.compactMap { $0.campaign?.completedCycles.count }.reduce(0, +)
-    }
+    public var totalRecordedEarningsCNY: Double { earningsSummary.totalRecordedEarningsCNY }
+    public var completedCyclesCount: Int { earningsSummary.completedCyclesCount }
 
     public var activeEngineLabel: String {
         switch settings.aiEngineMode {
@@ -372,98 +500,20 @@ public final class DealStore {
         }
     }
 
-    public var filteredDeals: [DealItem] {
-        let now = Date()
-        var result = deals.filter { deal in
-            switch selectedDestination {
-            case .pendingRewards:
-                return deal.isPendingReward(now: now)
-            case .activeCampaigns:
-                return deal.isActiveCampaign(now: now)
-            case .expiringSoon:
-                return deal.isExpiringWithin48Hours(now: now)
-            case .completed:
-                return deal.isDone
-            case .allDeals:
-                return !deal.isEffectivelyExpired(now: now)
-            case .issuer(let domain, let name):
-                return deal.domain == domain && deal.issuerName == name && !deal.isEffectivelyExpired(now: now)
-            case .expired:
-                return deal.isEffectivelyExpired(now: now)
-            case .scanLog, .failedLogs:
-                return false
-            }
-        }
-
-        if supportsOfferKindFilter, let offerKindFilter {
-            result = result.filter { $0.offerKind == offerKindFilter }
-        }
-
-        if hideCompletedInOverview && (selectedDestination == .allDeals || isIssuerDestination) {
-            result = result.filter { $0.isActionable }
-        }
-
-        if let sourceFilter {
-            result = result.filter { $0.sourceKind == sourceFilter }
-        }
-
-        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedQuery.isEmpty {
-            let ftsMatches = repository.searchDealIDsSync(query: trimmedQuery)
-            result = result.filter { ftsMatches.contains($0.id) }
-        }
-
-        switch sortOrder {
-        case .expiringSoon:
-            result.sort { lhs, rhs in
-                if lhs.isDone != rhs.isDone {
-                    return !lhs.isDone
-                }
-                switch (lhs.expireTime, rhs.expireTime) {
-                case let (a?, b?): return a < b
-                case (_?, nil): return true
-                case (nil, _?): return false
-                case (nil, nil): return lhs.discoveredAt > rhs.discoveredAt
-                }
-            }
-        case .newest:
-            result.sort { $0.discoveredAt > $1.discoveredAt }
-        }
-
-        return result
-    }
-
     public var selectedDeal: DealItem? {
-        guard let selectedDealID else { return nil }
-        return deals.first(where: { $0.id == selectedDealID })
+        selectedDealDetail?.deal
     }
 
-    public var menuBarHighlights: [DealItem] {
-        let now = Date()
-        let active = deals.filter { $0.isActionable && !$0.isEffectivelyExpired(now: now) }
-        let sorted = active.sorted { lhs, rhs in
-            if lhs.isPendingReward != rhs.isPendingReward {
-                return lhs.isPendingReward
-            }
-            if lhs.isExpiringWithin48Hours() != rhs.isExpiringWithin48Hours() {
-                return lhs.isExpiringWithin48Hours()
-            }
-            return lhs.discoveredAt > rhs.discoveredAt
-        }
-        return Array(sorted.prefix(5))
-    }
-
-    public func showToast(_ message: String, duration: Double = 3, keepUndoDelete: Bool = false) {
-        if !keepUndoDelete {
-            recentlyDeletedDeal = nil
-        }
+    public func showToast(_ message: String, duration: Double = 3.0, keepUndoDelete: Bool = false) {
         toastMessage = message
         toastClearTask?.cancel()
         toastClearTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(duration))
             guard !Task.isCancelled else { return }
             self?.toastMessage = nil
-            self?.recentlyDeletedDeal = nil
+            if !keepUndoDelete {
+                self?.recentlyDeletedDeal = nil
+            }
         }
     }
 }

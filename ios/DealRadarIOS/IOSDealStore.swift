@@ -11,7 +11,32 @@ public final class IOSDealStore {
     public static let appGroupIdentifier = "group.com.dealradar.shared"
     private static let offloadSettingKey = "com.dealradar.ios.offloadAnalysisToMac"
 
-    public var deals: [DealItem] = []
+    // MARK: - SQL-Pushed Reactive Projections (Zero Full [DealItem] In-Memory List)
+
+    public var pendingRewardSummaries: [DealSummaryRow] = []
+    public var activeCampaignSummaries: [DealSummaryRow] = []
+    public var archivedSummaries: [DealSummaryRow] = []
+    public var bucketCounts: SidebarBucketCounts = .zero
+    public var earningsSummary: CampaignEarningsSummary = .zero
+    public var inspectedDealID: UUID?
+    public var inspectedDealDetail: DealDetailProjection?
+    public var isLoadingInspectedDeal: Bool = false
+
+    public var rewardsSearchQuery: String = "" {
+        didSet {
+            if oldValue != rewardsSearchQuery {
+                restartRewardsObservation(debounced: true)
+            }
+        }
+    }
+    public var campaignsSearchQuery: String = "" {
+        didSet {
+            if oldValue != campaignsSearchQuery {
+                restartCampaignsObservation(debounced: true)
+            }
+        }
+    }
+
     public var syncStatus: CloudKitSyncStatus = .idle
     public var isProcessingInbox: Bool = false
     public var pendingMacOffloadCount: Int = 0
@@ -31,6 +56,12 @@ public final class IOSDealStore {
     private var toastTask: Task<Void, Never>?
     private var notificationSubscriberTask: Task<Void, Never>?
     private var widgetSubscriberTask: Task<Void, Never>?
+    private var rewardsObservationTask: Task<Void, Never>?
+    private var campaignsObservationTask: Task<Void, Never>?
+    private var archivedObservationTask: Task<Void, Never>?
+    private var bucketObservationTask: Task<Void, Never>?
+    private var earningsObservationTask: Task<Void, Never>?
+    private var inspectedDetailTask: Task<Void, Never>?
     private var dayChangedObserver: NSObjectProtocol?
 
     public init(repository: DealRepository? = nil) {
@@ -58,11 +89,6 @@ public final class IOSDealStore {
                 await self.refreshPendingOffloadCount()
             }
         }
-        self.syncCoordinator.onRemoteDealsApplied = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                await self?.reloadDeals()
-            }
-        }
 
         // Attach automatic post-commit subscribers so expiry notifications & WidgetKit snapshots stay in sync.
         self.notificationSubscriberTask = DealRepositorySubscribers.startNotificationSubscriber(
@@ -87,7 +113,7 @@ public final class IOSDealStore {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
-                await self.reloadDeals()
+                self.startTimeSensitiveObservations()
             }
         }
 
@@ -100,165 +126,195 @@ public final class IOSDealStore {
 
         notifications.requestAuthorizationIfPossible()
 
+        startPersistentObservations()
+        startTimeSensitiveObservations()
+
         Task { [weak self] in
             guard let self else { return }
             _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
-            await self.reloadDeals()
+            await self.refreshPendingOffloadCount()
             try? await self.syncCoordinator.start()
         }
     }
 
-    public func reloadDeals() async {
-        deals = (try? await repository.loadAllDeals()) ?? deals
-        await refreshPendingOffloadCount()
-        refreshWidgetSnapshot()
+    // MARK: - GRDB ValueObservation Streams
+
+    private func startPersistentObservations() {
+        earningsObservationTask?.cancel()
+        earningsObservationTask = Task { [weak self, repository] in
+            do {
+                for try await summary in repository.observeCampaignEarningsSummary() {
+                    if Task.isCancelled { break }
+                    self?.earningsSummary = summary
+                }
+            } catch {}
+        }
+    }
+
+    private func startTimeSensitiveObservations() {
+        bucketObservationTask?.cancel()
+        bucketObservationTask = Task { [weak self, repository] in
+            do {
+                for try await counts in repository.observeBucketCounts() {
+                    if Task.isCancelled { break }
+                    self?.bucketCounts = counts
+                }
+            } catch {}
+        }
+
+        archivedObservationTask?.cancel()
+        archivedObservationTask = Task { [weak self, repository] in
+            do {
+                for try await rows in repository.observeArchivedDealSummaries() {
+                    if Task.isCancelled { break }
+                    self?.archivedSummaries = rows
+                }
+            } catch {}
+        }
+
+        restartRewardsObservation(debounced: false)
+        restartCampaignsObservation(debounced: false)
+    }
+
+    private func restartRewardsObservation(debounced: Bool) {
+        rewardsObservationTask?.cancel()
+        let query = DealListQuery(
+            destination: .pendingRewards,
+            searchQuery: rewardsSearchQuery,
+            sortOrder: .expiringSoon
+        )
+        rewardsObservationTask = Task { [weak self, repository] in
+            if debounced {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                if Task.isCancelled { return }
+            }
+            do {
+                for try await rows in repository.observeDealSummaries(query: query) {
+                    if Task.isCancelled { break }
+                    self?.pendingRewardSummaries = rows
+                }
+            } catch {}
+        }
+    }
+
+    private func restartCampaignsObservation(debounced: Bool) {
+        campaignsObservationTask?.cancel()
+        let query = DealListQuery(
+            destination: .activeCampaigns,
+            searchQuery: campaignsSearchQuery,
+            sortOrder: .newest
+        )
+        campaignsObservationTask = Task { [weak self, repository] in
+            if debounced {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                if Task.isCancelled { return }
+            }
+            do {
+                for try await rows in repository.observeDealSummaries(query: query) {
+                    if Task.isCancelled { break }
+                    self?.activeCampaignSummaries = rows.sorted { lhs, rhs in
+                        if lhs.progressFraction != rhs.progressFraction {
+                            return lhs.progressFraction > rhs.progressFraction
+                        }
+                        return lhs.discoveredAt > rhs.discoveredAt
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    /// Hydrates and observes ONLY the single currently inspected deal while `DealDetailSheet` is presented.
+    public func beginInspectingDeal(id: UUID?) {
+        inspectedDetailTask?.cancel()
+        inspectedDealID = id
+        guard let id else {
+            isLoadingInspectedDeal = false
+            inspectedDealDetail = nil
+            return
+        }
+        if inspectedDealDetail?.deal.id != id {
+            inspectedDealDetail = nil
+        }
+        isLoadingInspectedDeal = true
+        inspectedDetailTask = Task { [weak self, repository] in
+            do {
+                for try await detail in repository.observeDealDetail(id: id) {
+                    if Task.isCancelled { break }
+                    self?.isLoadingInspectedDeal = false
+                    self?.inspectedDealDetail = detail
+                }
+            } catch {
+                self?.isLoadingInspectedDeal = false
+            }
+        }
+    }
+
+    public var totalRecordedEarningsCNY: Double {
+        earningsSummary.totalRecordedEarningsCNY
+    }
+
+    public var totalDealsCount: Int {
+        bucketCounts.allDeals + bucketCounts.expired
     }
 
     public func refreshPendingOffloadCount() async {
         pendingMacOffloadCount = await syncCoordinator.pendingOutboundInboxTasks().count
     }
 
-    /// Atomically writes a lightweight JSON snapshot into the shared App Group container so WidgetKit
-    /// and Share Extension render without opening a read-write SQLite connection.
-    public func refreshWidgetSnapshot() {
-        if let url = WidgetSnapshotStore.snapshotURL(appGroupIdentifier: Self.appGroupIdentifier) {
-            let snapshot = WidgetSnapshotStore.buildSnapshot(from: deals)
-            try? WidgetSnapshotStore.write(snapshot, to: url)
-        }
-        WidgetCenter.shared.reloadAllTimelines()
-    }
-
     public func onAppActive() async {
         _ = try? await repository.rolloverRecurringCampaignsIfNeeded()
         await processPendingInboxTasks()
         await syncCoordinator.syncNow()
-        await reloadDeals()
+        await refreshPendingOffloadCount()
     }
 
     /// Handles silent CloudKit APNs pushes in the background so redemptions and Mac-offloaded results sync immediately.
     public func handleRemoteNotification() async -> Bool {
-        let beforeCount = deals.count
-        let beforeUpdated = deals.map(\.updatedAt).max()
+        let beforeHLC = try? await repository.currentHLC()
         await syncCoordinator.syncNow()
-        await reloadDeals()
-        let afterUpdated = deals.map(\.updatedAt).max()
-        return deals.count != beforeCount || afterUpdated != beforeUpdated
+        let afterHLC = try? await repository.currentHLC()
+        return beforeHLC != afterHLC
     }
 
-    // MARK: - Filtered Collections & FTS5 Search
+    // MARK: - Mutations (Pure DealRepository Chokepoint -> Reactive ValueObservation + Subscribers)
 
-    public func pendingRewards(matching query: String = "") -> [DealItem] {
-        let now = Date()
-        let base = deals
-            .filter { $0.isPendingReward(now: now) }
-            .sorted { lhs, rhs in
-                switch (lhs.expireTime, rhs.expireTime) {
-                case let (a?, b?): return a < b
-                case (_?, nil): return true
-                case (nil, _?): return false
-                case (nil, nil): return lhs.discoveredAt > rhs.discoveredAt
-                }
-            }
-        return filterBySearch(base, query: query)
-    }
-
-    public var pendingRewards: [DealItem] {
-        pendingRewards(matching: "")
-    }
-
-    public func activeCampaigns(matching query: String = "") -> [DealItem] {
-        let now = Date()
-        let base = deals
-            .filter { $0.isActiveCampaign(now: now) }
-            .sorted { lhs, rhs in
-                if lhs.campaignProgressFraction != rhs.campaignProgressFraction {
-                    return lhs.campaignProgressFraction > rhs.campaignProgressFraction
-                }
-                return lhs.discoveredAt > rhs.discoveredAt
-            }
-        return filterBySearch(base, query: query)
-    }
-
-    public var activeCampaigns: [DealItem] {
-        activeCampaigns(matching: "")
-    }
-
-    public var archivedDeals: [DealItem] {
-        let now = Date()
-        return deals
-            .filter { $0.isDone || $0.isIgnored || $0.isEffectivelyExpired(now: now) }
-            .sorted { $0.updatedAt > $1.updatedAt }
-    }
-
-    public var totalRecordedEarningsCNY: Double {
-        deals.compactMap { $0.campaign?.totalRecordedEarningsCNY }.reduce(0, +)
-    }
-
-    private func filterBySearch(_ items: [DealItem], query: String) -> [DealItem] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return items }
-        let matchedIDs = repository.searchDealIDsSync(query: trimmed)
-        return items.filter { matchedIDs.contains($0.id) }
-    }
-
-    public func deal(for id: UUID) -> DealItem? {
-        deals.first { $0.id == id }
-    }
-
-    private func replaceDealInMemory(_ deal: DealItem, insertIfMissing: Bool = false) {
-        if let idx = deals.firstIndex(where: { $0.id == deal.id }) {
-            deals[idx] = deal
-        } else if insertIfMissing {
-            deals.insert(deal, at: 0)
+    private func offerKind(for dealID: UUID) -> OfferKind {
+        if inspectedDealDetail?.deal.id == dealID {
+            return inspectedDealDetail?.deal.offerKind ?? .reward
         }
+        if let row = pendingRewardSummaries.first(where: { $0.id == dealID })
+            ?? activeCampaignSummaries.first(where: { $0.id == dealID })
+            ?? archivedSummaries.first(where: { $0.id == dealID }) {
+            return row.offerKind
+        }
+        return .reward
     }
-
-    // MARK: - Mutations (Single Chokepoint via DealRepository -> Auto CloudKit + Widget + Notification Subscribers)
 
     public func markAsUsed(_ dealID: UUID) {
-        guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let target: DealLifecycle = deals[idx].offerKind == .campaign ? .campaign(.completed) : .reward(.redeemed)
-        deals[idx].lifecycle = target
-        deals[idx].isRead = true
-        deals[idx].userEdited = true
-        Task { [weak self, repository] in
-            if let (persisted, _) = try? await repository.transitionLifecycle(dealID: dealID, to: target) {
-                self?.replaceDealInMemory(persisted)
-            }
+        let target: DealLifecycle = offerKind(for: dealID) == .campaign ? .campaign(.completed) : .reward(.redeemed)
+        Task { [repository] in
+            _ = try? await repository.transitionLifecycle(dealID: dealID, to: target)
         }
         showToast("已标为已使用，双端提醒已取消")
     }
 
     public func markAsIgnored(_ dealID: UUID) {
-        guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let target: DealLifecycle = deals[idx].offerKind == .campaign ? .campaign(.ignored) : .reward(.ignored)
-        deals[idx].lifecycle = target
-        deals[idx].isRead = true
-        deals[idx].userEdited = true
-        Task { [weak self, repository] in
-            if let (persisted, _) = try? await repository.transitionLifecycle(dealID: dealID, to: target) {
-                self?.replaceDealInMemory(persisted)
-            }
+        let target: DealLifecycle = offerKind(for: dealID) == .campaign ? .campaign(.ignored) : .reward(.ignored)
+        Task { [repository] in
+            _ = try? await repository.transitionLifecycle(dealID: dealID, to: target)
         }
         showToast("已忽略此优惠")
     }
 
     public func restoreAsUnused(_ dealID: UUID) {
-        guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let target: DealLifecycle = deals[idx].offerKind == .campaign ? .campaign(.inProgress) : .reward(.available)
-        deals[idx].lifecycle = target
-        deals[idx].restoreEpoch += 1
-        deals[idx].userEdited = true
-        Task { [weak self, repository] in
-            if let (persisted, _) = try? await repository.transitionLifecycle(dealID: dealID, to: target, explicitRestore: true) {
-                self?.replaceDealInMemory(persisted)
-            }
+        let target: DealLifecycle = offerKind(for: dealID) == .campaign ? .campaign(.inProgress) : .reward(.available)
+        Task { [repository] in
+            _ = try? await repository.transitionLifecycle(dealID: dealID, to: target, explicitRestore: true)
         }
         showToast("已恢复为待处理")
     }
 
     public func deleteDeal(_ dealID: UUID) {
-        deals.removeAll { $0.id == dealID }
         Task { [repository] in
             _ = try? await repository.softDeleteDeals(ids: [dealID])
         }
@@ -266,18 +322,13 @@ public final class IOSDealStore {
     }
 
     public func updateCampaignLifecycle(_ dealID: UUID, lifecycle: CampaignLifecycle) {
-        guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let wasDone = deals[idx].isDone
-        deals[idx].lifecycle = .campaign(lifecycle)
-        deals[idx].userEdited = true
-        Task { [weak self, repository] in
-            if let (persisted, _) = try? await repository.transitionLifecycle(
+        let wasDone = (inspectedDealDetail?.deal.id == dealID ? inspectedDealDetail?.deal.isDone : false) ?? false
+        Task { [repository] in
+            _ = try? await repository.transitionLifecycle(
                 dealID: dealID,
                 to: .campaign(lifecycle),
                 explicitRestore: wasDone && lifecycle != .completed
-            ) {
-                self?.replaceDealInMemory(persisted)
-            }
+            )
         }
         showToast("阶段已更新为「\(lifecycle.displayName)」")
     }
@@ -289,42 +340,36 @@ public final class IOSDealStore {
         sourceLabel: String = "iPhone 更新",
         origin: ProgressEventOrigin = .manualCheckpoint
     ) {
-        guard deals.contains(where: { $0.id == dealID }) else { return }
-        Task { [weak self, repository] in
-            if let (persisted, _, _) = try? await repository.appendProgressCheckpoint(
+        Task { [repository] in
+            _ = try? await repository.appendProgressCheckpoint(
                 dealID: dealID,
                 authoritativeValue: currentValue,
                 asOf: Date(),
                 origin: origin,
                 note: note,
                 sourceLabel: sourceLabel
-            ) {
-                self?.replaceDealInMemory(persisted)
-            }
+            )
         }
         showToast("活动进度已同步")
     }
 
     public func addCampaignProgressDelta(_ dealID: UUID, delta: Double, note: String = "") {
-        guard deals.contains(where: { $0.id == dealID }) else { return }
-        Task { [weak self, repository] in
-            if let (persisted, _, _) = try? await repository.appendProgressDelta(
+        Task { [repository] in
+            _ = try? await repository.appendProgressDelta(
                 dealID: dealID,
                 signedDelta: delta,
                 effectiveAt: Date(),
                 origin: .manualDelta,
                 note: note,
                 sourceLabel: "iPhone 记一笔"
-            ) {
-                self?.replaceDealInMemory(persisted)
-            }
+            )
         }
         showToast("活动进度已同步")
     }
 
     /// Parses a bank App progress screenshot from Photos on-device or offloads to Mac when enabled.
     public func updateCampaignProgressFromImageData(_ dealID: UUID, imageData: Data) async {
-        guard let campaign = deal(for: dealID) else { return }
+        guard let campaign = await repository.loadDeal(id: dealID) else { return }
         guard let stored = try? await repository.attachments.ingestImageData(imageData) else {
             showToast("保存截图失败")
             return
@@ -356,7 +401,7 @@ public final class IOSDealStore {
             )
             let target = parsed.targetValue ?? campaign.campaign?.effectiveTarget ?? 0
             let value = parsed.currentValue ?? (parsed.isCompleted ? target : (campaign.campaign?.currentValue ?? 0))
-            if let (persisted, _, _) = try? await repository.appendProgressCheckpoint(
+            _ = try? await repository.appendProgressCheckpoint(
                 dealID: dealID,
                 authoritativeValue: value,
                 asOf: Date(),
@@ -365,10 +410,8 @@ public final class IOSDealStore {
                 note: parsed.summaryNote,
                 sourceLabel: "iPhone 截图识别",
                 forceCompleted: parsed.isCompleted
-            ) {
-                replaceDealInMemory(persisted)
-                showToast("活动进度已同步")
-            }
+            )
+            showToast("活动进度已同步")
         } catch {
             showToast("截图识别失败：\(error.localizedDescription)")
         }
@@ -454,7 +497,7 @@ public final class IOSDealStore {
                 await ingestTextAndImages(text: task.text, imageURLs: persistedURLs, sourceNote: task.sourceNote)
             case .updateCampaignProgress:
                 if let targetID = task.targetCampaignID,
-                   let campaign = deals.first(where: { $0.id == targetID }),
+                   let campaign = await repository.loadDeal(id: targetID),
                    let parsed = try? await aiAnalyzer.analyzeProgressUpdate(
                        campaign: campaign,
                        text: task.text,
@@ -463,7 +506,7 @@ public final class IOSDealStore {
                    ) {
                     let target = parsed.targetValue ?? campaign.campaign?.effectiveTarget ?? 0
                     let value = parsed.currentValue ?? (parsed.isCompleted ? target : (campaign.campaign?.currentValue ?? 0))
-                    if let (persisted, _, _) = try? await repository.appendProgressCheckpoint(
+                    _ = try? await repository.appendProgressCheckpoint(
                         dealID: targetID,
                         authoritativeValue: value,
                         asOf: Date(),
@@ -472,9 +515,7 @@ public final class IOSDealStore {
                         note: parsed.summaryNote,
                         sourceLabel: "分享截图更新",
                         forceCompleted: parsed.isCompleted
-                    ) {
-                        replaceDealInMemory(persisted)
-                    }
+                    )
                 }
             }
             inboxQueue.markCompleted(task)
@@ -500,27 +541,26 @@ public final class IOSDealStore {
                 showToast("未识别为目标机构优惠")
                 return
             }
+            var activeDeals = (try? await repository.loadAllDeals()) ?? []
             var insertedCount = 0
             for res in valid {
                 let outcome = DealIngestionPipeline.ingest(
                     result: res,
                     input: input,
                     persistedImagePaths: imageURLs.map(\.path),
-                    deals: &deals,
+                    deals: &activeDeals,
                     duplicateHandling: .autoMerge,
                     notifyUser: false
                 )
-                if let deal = outcome.dealToPersist,
-                   let (persisted, _) = try? await repository.upsertLocalDeal(deal, origin: .localIngestion) {
-                    replaceDealInMemory(persisted, insertIfMissing: true)
+                if let deal = outcome.dealToPersist {
+                    _ = try? await repository.upsertLocalDeal(deal, origin: .localIngestion)
                 }
-                if let completed = outcome.autoCompletedCampaign,
-                   let (persisted, _) = try? await repository.upsertLocalDeal(
-                       completed,
-                       origin: .localIngestion,
-                       preserveExistingLedger: false
-                   ) {
-                    replaceDealInMemory(persisted)
+                if let completed = outcome.autoCompletedCampaign {
+                    _ = try? await repository.upsertLocalDeal(
+                        completed,
+                        origin: .localIngestion,
+                        preserveExistingLedger: false
+                    )
                 }
                 if case .inserted = outcome.action {
                     insertedCount += 1

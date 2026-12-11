@@ -106,8 +106,9 @@ extension DealStore {
                 var consecutiveFailures = 0
 
                 let persistedProcessed = await repository.loadProcessedNonFailedKeys()
-                let dealMessageIDs = Set(deals.compactMap(\.sourceMessageID))
-                let dealHashes = Set(deals.map(\.contentHash).filter { !$0.isEmpty })
+                let dealKeys = await repository.loadDealDeduplicationKeys()
+                let dealMessageIDs = dealKeys.messageIDs
+                let dealHashes = dealKeys.contentHashes
 
                 var toAnalyze: [IncomingMessage] = []
                 for message in messages {
@@ -281,7 +282,7 @@ extension DealStore {
                                     analyzedCount += 1
                                     failedCount += 1
                                     consecutiveFailures += 1
-                                    _ = applyAnalysisResult(
+                                    _ = await applyAnalysisResult(
                                         .failure(err),
                                         for: message,
                                         notifyUser: false,
@@ -303,7 +304,7 @@ extension DealStore {
                                     failedCount += 1
                                     consecutiveFailures += 1
                                 }
-                                let found = applyAnalysisResult(
+                                let found = await applyAnalysisResult(
                                     result,
                                     for: message,
                                     notifyUser: false,
@@ -394,7 +395,7 @@ extension DealStore {
                                     failedCount += 1
                                     consecutiveFailures += 1
                                 }
-                                let found = applyAnalysisResult(
+                                let found = await applyAnalysisResult(
                                     result,
                                     for: message,
                                     notifyUser: false,
@@ -549,15 +550,16 @@ extension DealStore {
                                 sourceKind: entry.sourceKind,
                                 sourceMessageID: entry.sourceMessageID
                             )
+                            var activeDeals = (try? await repository.loadAllDeals()) ?? []
                             let ingested = DealIngestionPipeline.ingest(
                                 result: result,
                                 input: input,
                                 persistedImagePaths: entry.imageFilePaths,
-                                deals: &deals,
+                                deals: &activeDeals,
                                 duplicateHandling: .autoMerge,
                                 notifyUser: false
                             )
-                            applyIngestionSideEffects(ingested, notifyUser: false)
+                            await applyIngestionSideEffects(ingested, notifyUser: false)
                             if case .inserted = ingested.action {
                                 newlyFoundCount += 1
                             }

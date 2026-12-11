@@ -17,7 +17,10 @@ struct DealDetailSheet: View {
     @State private var isUpdatingFromPhoto: Bool = false
 
     private var liveDeal: DealItem? {
-        store.deal(for: dealID)
+        guard let detail = store.inspectedDealDetail, detail.deal.id == dealID else {
+            return nil
+        }
+        return detail.deal
     }
 
     var body: some View {
@@ -69,6 +72,13 @@ struct DealDetailSheet: View {
                         }
                     }
                 }
+            } else if store.isLoadingInspectedDeal || store.inspectedDealID != dealID {
+                ProgressView("加载详情…")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { dismiss() }
+                        }
+                    }
             } else {
                 ContentUnavailableView("该优惠已删除", systemImage: "trash")
                     .toolbar {
@@ -76,6 +86,11 @@ struct DealDetailSheet: View {
                             Button("关闭") { dismiss() }
                         }
                     }
+            }
+        }
+        .task(id: dealID) {
+            if store.inspectedDealID != dealID {
+                store.beginInspectingDeal(id: dealID)
             }
         }
     }

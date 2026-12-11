@@ -87,6 +87,35 @@ extension DealRepository {
         return makeStream(from: observation)
     }
 
+    /// Top active highlights for macOS MenuBarPopoverView (pending rewards first, then expiring within 48h, then newest).
+    public nonisolated func observeMenuBarHighlights(
+        limit: Int = 5,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) -> AsyncThrowingStream<[DealSummaryRow], Error> {
+        let observation = ValueObservation.tracking { db in
+            try Self.fetchMenuBarHighlights(in: db, limit: limit, now: nowProvider())
+        }
+        return makeStream(from: observation)
+    }
+
+    /// Archived deals stream for iOS (`done || ignored || effectivelyExpired`), ordered by `updated_at DESC`.
+    public nonisolated func observeArchivedDealSummaries(
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) -> AsyncThrowingStream<[DealSummaryRow], Error> {
+        let observation = ValueObservation.tracking { db in
+            try Self.fetchArchivedDealSummaries(in: db, now: nowProvider())
+        }
+        return makeStream(from: observation)
+    }
+
+    /// Cumulative recorded campaign earnings & archived cycle count (single SQL aggregate, zero DealItem hydration).
+    public nonisolated func observeCampaignEarningsSummary() -> AsyncThrowingStream<CampaignEarningsSummary, Error> {
+        let observation = ValueObservation.trackingConstantRegion { db in
+            try Self.fetchCampaignEarningsSummary(in: db)
+        }
+        return makeStream(from: observation)
+    }
+
     private nonisolated func makeStream<T: Sendable>(
         from observation: ValueObservation<ValueReducers.Fetch<T>>
     ) -> AsyncThrowingStream<T, Error> {
@@ -114,6 +143,52 @@ extension DealRepository {
     }
 
     // MARK: - Core SQL Queries (1:1 Derived Expiration Parity with Swift)
+
+    private static let summarySelectColumnsSQL = """
+        d.id,
+        d.offer_kind,
+        d.domain,
+        d.issuer_name,
+        d.title,
+        d.benefit_summary,
+        CASE
+            WHEN instr(d.conditions, char(10)) > 0 THEN substr(d.conditions, 1, instr(d.conditions, char(10)) - 1)
+            ELSE d.conditions
+        END AS first_condition,
+        d.lifecycle_state,
+        d.expire_time,
+        d.raw_time_text,
+        d.discovered_at,
+        d.updated_at,
+        d.is_read,
+        d.user_edited,
+        d.needs_review,
+        d.source_kind,
+        cr.recurrence,
+        cr.progress_unit,
+        cr.verified_value,
+        cr.estimated_delta,
+        cr.current_value,
+        COALESCE(
+            NULLIF(cr.target_value, 0),
+            (SELECT MAX(ct.target_value) FROM campaign_tiers ct WHERE ct.deal_id = d.id AND ct.is_deleted = 0),
+            0
+        ) AS target_value,
+        cr.active_period_key,
+        (SELECT COUNT(*) FROM transaction_matches tm WHERE tm.deal_id = d.id AND tm.status = 'pendingConfirm') AS pending_match_count,
+        (SELECT ae.value FROM action_entries ae
+         WHERE ae.deal_id = d.id AND ae.is_deleted = 0
+           AND ae.kind IN ('link', 'qrCode')
+           AND (ae.value LIKE 'http://%' OR ae.value LIKE 'https://%' OR ae.value LIKE 'www.%')
+         ORDER BY CASE WHEN ae.kind = 'link' THEN 0 ELSE 1 END ASC, ae.sort_order ASC
+         LIMIT 1) AS primary_link_value,
+        (SELECT ae.value FROM action_entries ae
+         WHERE ae.deal_id = d.id AND ae.is_deleted = 0
+           AND ae.kind IN ('couponCode', 'passphrase')
+           AND length(trim(ae.value)) > 0
+         ORDER BY ae.sort_order ASC
+         LIMIT 1) AS primary_code_value
+    """
 
     internal static func fetchDealSummaries(
         in db: Database,
@@ -219,29 +294,7 @@ extension DealRepository {
 
         let sql = """
         SELECT
-            d.id,
-            d.offer_kind,
-            d.domain,
-            d.issuer_name,
-            d.title,
-            d.benefit_summary,
-            d.lifecycle_state,
-            d.expire_time,
-            d.raw_time_text,
-            d.discovered_at,
-            d.updated_at,
-            d.is_read,
-            d.user_edited,
-            d.needs_review,
-            d.source_kind,
-            cr.recurrence,
-            cr.progress_unit,
-            cr.verified_value,
-            cr.estimated_delta,
-            cr.current_value,
-            cr.target_value,
-            cr.active_period_key,
-            (SELECT COUNT(*) FROM transaction_matches tm WHERE tm.deal_id = d.id AND tm.status = 'pendingConfirm') AS pending_match_count
+        \(summarySelectColumnsSQL)
         FROM deals d
         \(joins.joined(separator: "\n"))
         WHERE \(whereClauses.joined(separator: " AND "))
@@ -249,6 +302,74 @@ extension DealRepository {
         """
 
         return try DealSummaryRow.fetchAll(db, sql: sql, arguments: StatementArguments(params))
+    }
+
+    internal static func fetchMenuBarHighlights(
+        in db: Database,
+        limit: Int,
+        now: Date
+    ) throws -> [DealSummaryRow] {
+        let nowEpoch = now.timeIntervalSince1970
+        let in48hEpoch = nowEpoch + 48 * 3600
+        let expiredExpr = DealExpirationSQL.isEffectivelyExpiredSQL(nowExpr: ":now")
+        let sql = """
+        SELECT
+        \(summarySelectColumnsSQL)
+        FROM deals d
+        LEFT JOIN campaign_rules cr ON cr.deal_id = d.id
+        WHERE d.is_deleted = 0
+          AND d.lifecycle_state IN \(DealExpirationSQL.actionableStatesSQL)
+          AND NOT \(expiredExpr)
+        ORDER BY
+            CASE WHEN d.offer_kind = 'reward' THEN 0 ELSE 1 END ASC,
+            CASE WHEN d.expire_time IS NOT NULL AND d.expire_time > :now AND d.expire_time <= :in48h THEN 0 ELSE 1 END ASC,
+            d.discovered_at DESC
+        LIMIT :limit
+        """
+        return try DealSummaryRow.fetchAll(
+            db,
+            sql: sql,
+            arguments: ["now": nowEpoch, "in48h": in48hEpoch, "limit": limit]
+        )
+    }
+
+    internal static func fetchArchivedDealSummaries(
+        in db: Database,
+        now: Date
+    ) throws -> [DealSummaryRow] {
+        let expiredExpr = DealExpirationSQL.isEffectivelyExpiredSQL(nowExpr: ":now")
+        let sql = """
+        SELECT
+        \(summarySelectColumnsSQL)
+        FROM deals d
+        LEFT JOIN campaign_rules cr ON cr.deal_id = d.id
+        WHERE d.is_deleted = 0
+          AND (
+              d.lifecycle_state IN \(DealExpirationSQL.terminalDoneStatesSQL)
+              OR d.lifecycle_state IN \(DealExpirationSQL.ignoredStatesSQL)
+              OR \(expiredExpr)
+          )
+        ORDER BY d.updated_at DESC
+        """
+        return try DealSummaryRow.fetchAll(db, sql: sql, arguments: ["now": now.timeIntervalSince1970])
+    }
+
+    internal static func fetchCampaignEarningsSummary(in db: Database) throws -> CampaignEarningsSummary {
+        let row = try Row.fetchOne(
+            db,
+            sql: """
+            SELECT
+                COALESCE(SUM(cc.earned_value_cny), 0.0) AS total_earned,
+                COUNT(*) AS cycles_count
+            FROM campaign_cycles cc
+            JOIN deals d ON d.id = cc.deal_id
+            WHERE cc.is_deleted = 0 AND d.is_deleted = 0
+            """
+        )
+        return CampaignEarningsSummary(
+            totalRecordedEarningsCNY: row?["total_earned"] ?? 0.0,
+            completedCyclesCount: row?["cycles_count"] ?? 0
+        )
     }
 
     internal static func fetchSidebarIssuerCounts(
@@ -332,12 +453,33 @@ extension DealRepository {
             .fetchAll(db)
         let pendingMatches = try hydrateMatchProjections(matchRows, in: db)
 
+        let linkedRewards: [DealSummaryRow]
+        if let rewardIDs = deal.campaign?.linkedRewardDealIDs, !rewardIDs.isEmpty {
+            let placeholders = rewardIDs.map { _ in "?" }.joined(separator: ", ")
+            let sql = """
+            SELECT
+            \(summarySelectColumnsSQL)
+            FROM deals d
+            LEFT JOIN campaign_rules cr ON cr.deal_id = d.id
+            WHERE d.is_deleted = 0 AND d.id IN (\(placeholders))
+            ORDER BY d.discovered_at DESC
+            """
+            linkedRewards = try DealSummaryRow.fetchAll(
+                db,
+                sql: sql,
+                arguments: StatementArguments(rewardIDs.map(\.uuidString))
+            )
+        } else {
+            linkedRewards = []
+        }
+
         let urls = deal.imageFilePaths.map { URL(fileURLWithPath: $0) }
         return DealDetailProjection(
             deal: deal,
             derivedProgress: derived,
             progressEvents: progressEvents,
             pendingMatches: pendingMatches,
+            linkedRewards: linkedRewards,
             attachmentURLs: urls
         )
     }

@@ -20,7 +20,7 @@ struct DealListView: View {
             }
 
             Group {
-                if store.filteredDeals.isEmpty {
+                if store.dealSummaries.isEmpty {
                     emptyStateView
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -28,7 +28,7 @@ struct DealListView: View {
                         get: { store.selectedDealID },
                         set: { store.selectDeal($0) }
                     )) {
-                        ForEach(store.filteredDeals) { deal in
+                        ForEach(store.dealSummaries) { deal in
                             DealListRow(
                                 deal: deal,
                                 onMarkUsed: { store.markDealAsUsed(deal.id) },
@@ -121,7 +121,7 @@ struct DealListView: View {
                 systemImage: "clock",
                 description: Text("48 小时内到期的待领奖励和活动会显示在这里。")
             )
-        } else if store.deals.isEmpty {
+        } else if !store.hasAnyDeals {
             ContentUnavailableView {
                 Label("暂无识别到的优惠", systemImage: "building.columns")
             } description: {
@@ -151,7 +151,7 @@ struct DealListView: View {
 }
 
 private struct DealListRow: View {
-    let deal: DealItem
+    let deal: DealSummaryRow
     let onMarkUsed: () -> Void
     let onRestoreUnused: () -> Void
     let onIgnore: () -> Void
@@ -177,8 +177,9 @@ private struct DealListRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
-                if deal.offerKind == .campaign, let c = deal.campaign, let stage = deal.campaignLifecycle {
-                    Text(c.recurrence == .oneTime ? stage.displayName : "\(c.recurrence.displayName) · \(stage.displayName)")
+                if deal.offerKind == .campaign, let stage = deal.campaignLifecycle {
+                    let rec = deal.recurrence ?? .oneTime
+                    Text(rec == .oneTime ? stage.displayName : "\(rec.displayName) · \(stage.displayName)")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(stageColor(stage))
                         .padding(.horizontal, 5)
@@ -192,6 +193,16 @@ private struct DealListRow: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.orange.opacity(0.14), in: Capsule())
+                }
+
+                if deal.pendingMatchCount > 0 {
+                    Text("\(deal.pendingMatchCount) 笔待确认")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
                 }
 
                 Spacer(minLength: 4)
@@ -230,12 +241,12 @@ private struct DealListRow: View {
                 .strikethrough(deal.isDone, color: .secondary.opacity(0.6))
                 .lineLimit(2)
 
-            if deal.offerKind == .campaign, let c = deal.campaign, c.effectiveTarget > 0, c.progressUnit != .checklist {
+            if deal.offerKind == .campaign, deal.effectiveTarget > 0, (deal.progressUnit ?? .checklist) != .checklist {
                 HStack(spacing: 8) {
-                    ProgressView(value: deal.campaignProgressFraction)
+                    ProgressView(value: deal.progressFraction)
                         .progressViewStyle(.linear)
                         .controlSize(.mini)
-                    Text(deal.campaignProgressSummaryText)
+                    Text(deal.progressSummaryText)
                         .font(.caption2)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -279,7 +290,7 @@ private struct DealListRow: View {
         if !deal.benefitSummary.isEmpty {
             return deal.benefitSummary
         }
-        return deal.conditions.first
+        return deal.firstCondition.isEmpty ? nil : deal.firstCondition
     }
 
     private func stageColor(_ stage: CampaignLifecycle) -> Color {

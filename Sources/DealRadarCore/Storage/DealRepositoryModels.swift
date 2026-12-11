@@ -148,6 +148,7 @@ public struct DealSummaryRow: FetchableRecord, Decodable, Identifiable, Hashable
     public let issuerName: String
     public let title: String
     public let benefitSummary: String
+    public let firstCondition: String
     public let lifecycleState: String
     public let expireTime: Date?
     public let rawTimeText: String
@@ -165,8 +166,10 @@ public struct DealSummaryRow: FetchableRecord, Decodable, Identifiable, Hashable
     public let currentValue: Double?
     public let targetValue: Double?
     public let activePeriodKey: String?
-    // Aggregated badge count (0 when none)
+    // Aggregated badge & one-tap action projections (zero full DealItem hydration)
     public let pendingMatchCount: Int
+    public let primaryLinkValue: String?
+    public let primaryCodeValue: String?
 
     public enum CodingKeys: String, CodingKey {
         case id
@@ -175,6 +178,7 @@ public struct DealSummaryRow: FetchableRecord, Decodable, Identifiable, Hashable
         case issuerName = "issuer_name"
         case title
         case benefitSummary = "benefit_summary"
+        case firstCondition = "first_condition"
         case lifecycleState = "lifecycle_state"
         case expireTime = "expire_time"
         case rawTimeText = "raw_time_text"
@@ -192,6 +196,8 @@ public struct DealSummaryRow: FetchableRecord, Decodable, Identifiable, Hashable
         case targetValue = "target_value"
         case activePeriodKey = "active_period_key"
         case pendingMatchCount = "pending_match_count"
+        case primaryLinkValue = "primary_link_value"
+        case primaryCodeValue = "primary_code_value"
     }
 
     public var lifecycle: DealLifecycle {
@@ -199,9 +205,38 @@ public struct DealSummaryRow: FetchableRecord, Decodable, Identifiable, Hashable
             ?? DealLifecycle.defaultLifecycle(for: offerKind)
     }
 
+    public var campaignLifecycle: CampaignLifecycle? {
+        if case .campaign(let c) = lifecycle { return c }
+        return nil
+    }
+
+    public var rewardLifecycle: RewardLifecycle? {
+        if case .reward(let r) = lifecycle { return r }
+        return nil
+    }
+
     public var isDone: Bool { lifecycle.isTerminalDone }
     public var isIgnored: Bool { lifecycle.isIgnored }
     public var isActionable: Bool { lifecycle.isActionable }
+
+    public var effectiveTarget: Double {
+        let t = targetValue ?? 0
+        if t > 0 { return t }
+        return progressUnit == .checklist ? 1 : 0
+    }
+
+    public var primaryLaunchURL: URL? {
+        guard let raw = primaryLinkValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let candidate = raw.contains("://") ? raw : "https://\(raw)"
+        guard let url = URL(string: candidate),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        return url
+    }
 
     public func isEffectivelyExpired(now: Date = Date()) -> Bool {
         guard lifecycle.isActionable else { return false }
@@ -216,18 +251,45 @@ public struct DealSummaryRow: FetchableRecord, Decodable, Identifiable, Hashable
         return false
     }
 
+    public func isExpiringWithin48Hours(now: Date = Date()) -> Bool {
+        guard lifecycle.isActionable, !isEffectivelyExpired(now: now), let expireTime else { return false }
+        let delta = expireTime.timeIntervalSince(now)
+        return delta > 0 && delta <= 48 * 3600
+    }
+
+    public func expiryUrgency(now: Date = Date()) -> ExpiryUrgency {
+        if isEffectivelyExpired(now: now) {
+            return .expired
+        }
+        guard let expireTime else {
+            return .unknown
+        }
+        if expireTime < now {
+            return .expired
+        }
+        let calendar = Calendar.current
+        if calendar.isDate(expireTime, inSameDayAs: now) {
+            return .today
+        }
+        let hours = expireTime.timeIntervalSince(now) / 3600
+        if hours <= 72 {
+            return .soon(days: max(1, Int(ceil(hours / 24))))
+        }
+        return .upcoming(expireTime)
+    }
+
     public var progressFraction: Double {
         if case .campaign(let c) = lifecycle, c == .awaitingPayout || c == .completed {
             return 1.0
         }
-        let target = targetValue ?? 0
+        let target = effectiveTarget
         guard target > 0 else { return 0 }
         return min(1.0, max(0.0, (currentValue ?? 0) / target))
     }
 
     public var progressSummaryText: String {
         let unit = progressUnit ?? .checklist
-        let target = targetValue ?? 0
+        let target = effectiveTarget
         if unit == .checklist || target <= 0 {
             if case .campaign(let c) = lifecycle, c == .awaitingPayout || c == .completed {
                 return "已达标"
@@ -235,6 +297,18 @@ public struct DealSummaryRow: FetchableRecord, Decodable, Identifiable, Hashable
             return (currentValue ?? 0) >= 1 ? "已达标" : "待完成"
         }
         return "\(unit.format(currentValue ?? 0)) / \(unit.format(target))"
+    }
+}
+
+public struct CampaignEarningsSummary: Equatable, Hashable, Sendable {
+    public let totalRecordedEarningsCNY: Double
+    public let completedCyclesCount: Int
+
+    public static let zero = CampaignEarningsSummary(totalRecordedEarningsCNY: 0, completedCyclesCount: 0)
+
+    public init(totalRecordedEarningsCNY: Double, completedCyclesCount: Int) {
+        self.totalRecordedEarningsCNY = totalRecordedEarningsCNY
+        self.completedCyclesCount = completedCyclesCount
     }
 }
 
@@ -312,6 +386,7 @@ public struct DealDetailProjection: Equatable, Hashable, Sendable {
     public let derivedProgress: DerivedCampaignProgress?
     public let progressEvents: [CampaignProgressEvent]
     public let pendingMatches: [PendingTransactionMatchProjection]
+    public let linkedRewards: [DealSummaryRow]
     public let attachmentURLs: [URL]
 
     public init(
@@ -319,12 +394,14 @@ public struct DealDetailProjection: Equatable, Hashable, Sendable {
         derivedProgress: DerivedCampaignProgress?,
         progressEvents: [CampaignProgressEvent],
         pendingMatches: [PendingTransactionMatchProjection],
+        linkedRewards: [DealSummaryRow] = [],
         attachmentURLs: [URL]
     ) {
         self.deal = deal
         self.derivedProgress = derivedProgress
         self.progressEvents = progressEvents
         self.pendingMatches = pendingMatches
+        self.linkedRewards = linkedRewards
         self.attachmentURLs = attachmentURLs
     }
 }

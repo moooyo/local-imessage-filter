@@ -485,17 +485,20 @@ private struct NotificationsAndDataSettingsTab: View {
         panel.allowedContentTypes = [asJSON ? .json : .plainText]
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        do {
-            if asJSON {
-                let data = try store.repository.exportDealsJSON(store.deals)
-                try data.write(to: url)
-            } else {
-                let md = store.repository.exportDealsMarkdown(store.deals)
-                try md.write(to: url, atomically: true, encoding: .utf8)
+        Task {
+            do {
+                let allDeals = try await store.repository.loadAllDeals()
+                if asJSON {
+                    let data = try store.repository.exportDealsJSON(allDeals)
+                    try data.write(to: url)
+                } else {
+                    let md = store.repository.exportDealsMarkdown(allDeals)
+                    try md.write(to: url, atomically: true, encoding: .utf8)
+                }
+                store.showToast("已导出至 \(url.lastPathComponent)")
+            } catch {
+                store.globalErrorBanner = "导出失败：\(error.localizedDescription)"
             }
-            store.showToast("已导出至 \(url.lastPathComponent)")
-        } catch {
-            store.globalErrorBanner = "导出失败：\(error.localizedDescription)"
         }
     }
 }
