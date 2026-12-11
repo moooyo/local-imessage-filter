@@ -408,4 +408,103 @@ struct DealRadarPhase3CMileageTests {
         #expect(next.id == futureBatch.id)
         #expect(next.milesAmount == 2800)
     }
+
+    @Test("Same-second events/batches converge without push-back loop, deleted accounts resist SMS resurrection, and JSON/SMS/Widget edge cases hold")
+    func round2HardeningRegressions() async throws {
+        let (repoA, dirA) = try makeTempRepository(label: "mileage-r2-a")
+        let (repoB, dirB) = try makeTempRepository(label: "mileage-r2-b")
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+
+        let sameSecond = Date(timeIntervalSince1970: 1_786_100_000)
+        let seededA = try await repoA.seedPresetMileageAccounts([AirlineMileageCatalog.featuredDomesticFour[0]])
+        let accountID = try #require(seededA.first?.id)
+
+        // 1. Two events in the exact same whole second + two batches on the same expireDate MUST NOT loop needsPushBack.
+        _ = try await repoA.appendMileageDelta(accountID: accountID, signedDelta: 1000, effectiveAt: sameSecond, source: .manual, note: "ev1")
+        _ = try await repoA.appendMileageDelta(accountID: accountID, signedDelta: 500, effectiveAt: sameSecond, source: .manual, note: "ev2")
+        let sharedExpDate = sameSecond.addingTimeInterval(35 * 86_400)
+        try await repoA.upsertMileageExpiryBatch(MileageExpiryBatch(id: UUID(), accountID: accountID, expireDate: sharedExpDate, milesAmount: 1000, source: .manual, note: "b1", updatedAt: sameSecond))
+        try await repoA.upsertMileageExpiryBatch(MileageExpiryBatch(id: UUID(), accountID: accountID, expireDate: sharedExpDate, milesAmount: 2000, source: .manual, note: "b2", updatedAt: sameSecond))
+
+        let loadedA = try #require(await repoA.loadMileageAccount(id: accountID))
+        let remoteFromA = try MileageRecordCodec.decode(record: try MileageRecordCodec.encode(account: loadedA, existingSystemFields: nil))
+        let (syncedB, pushB1) = try await repoB.applyRemoteMileageAccount(remoteFromA)
+        #expect(pushB1 == false)
+        // Re-applying identical remote record on B (now local exists!) MUST stay needsPushBack == false!
+        let (_, pushB2) = try await repoB.applyRemoteMileageAccount(remoteFromA)
+        #expect(pushB2 == false)
+        #expect(syncedB.events.count == 2)
+        #expect(syncedB.batches.count == 2)
+
+        // Commutativity on equal-timestamp batch tie-break: merge(X, Y) == merge(Y, X).
+        let tieBatchID = UUID()
+        var accX = syncedB
+        var accY = syncedB
+        accX.batches = [MileageExpiryBatch(id: tieBatchID, accountID: accountID, expireDate: sharedExpDate, milesAmount: 1500, source: .manual, note: "alpha", updatedAt: sameSecond)]
+        accY.batches = [MileageExpiryBatch(id: tieBatchID, accountID: accountID, expireDate: sharedExpDate, milesAmount: 1500, source: .sms, note: "beta", updatedAt: sameSecond)]
+        #expect(MileageSyncMergeService.merge(local: accX, remote: accY).batches == MileageSyncMergeService.merge(local: accY, remote: accX).batches)
+
+        // 2. Soft-deleted account MUST NOT be silently resurrected by SMS rescan, while explicit re-seeding restores history.
+        try await repoA.softDeleteMileageAccount(id: accountID)
+        let sms = "【中国国航】您的凤凰知音账户于2026年08月15日 800公里已入账，感谢乘坐国航航班。"
+        let smsSnap = try #require(AirlineMileageSMSExtractor.extractFromSMS(sender: "95583", text: sms, receivedAt: sameSecond))
+        let rescanOutcome = try #require(await repoA.ingestAirlineMileageSMS(snapshot: smsSnap, sourceMessageID: "sms-after-delete", receivedAt: sameSecond, snippet: sms))
+        #expect(rescanOutcome.didMutate == false)
+        #expect(try await repoA.loadMileageAccounts().isEmpty)
+
+        // Explicit user re-seed restores the account with its prior 1,500 balance intact.
+        let reseeded = try await repoA.seedPresetMileageAccounts([AirlineMileageCatalog.featuredDomesticFour[0]])
+        #expect(reseeded.count == 1)
+        #expect(abs((reseeded.first?.currentBalance ?? 0) - 1500) < 0.001)
+
+        // 3. JSON parser: `invalidMileage` + `invalidDate`, expiry row `"mileage"` not polluting balance, and JSON booleans ignored.
+        let trickyJSON = """
+        {
+          "isPointValid": true,
+          "hasAvailableBalance": false,
+          "expireList": [
+            { "invalidDate": "2026-12-31", "invalidMileage": 3200 },
+            { "expireDate": "2027-06-30", "mileage": 9100 }
+          ]
+        }
+        """
+        let jsonSnap = AirlineMileageSMSExtractor.parseTextSnapshot(
+            "当前可用里程：45,000公里",
+            interceptedJSONBlobs: [trickyJSON],
+            defaultIssuer: "中国国航",
+            referenceDate: sameSecond
+        )
+        #expect(jsonSnap.availableBalance == 45_000)
+        #expect(jsonSnap.expiringBatches.count == 2)
+        #expect(Set(jsonSnap.expiringBatches.map(\.milesAmount)) == Set([3200, 9100]))
+
+        // 4. SMS regex: bare "使用" in expiry advice must NOT create a debit, and non-mileage numbers before "将于...到期" must NOT create expiry batches.
+        let adviceSMS = "【中国南方航空】明珠俱乐部温馨提示：您有3,800公里里程将于2026年12月31日到期，您可使用3,800公里兑换机票。"
+        let adviceSnap = try #require(AirlineMileageSMSExtractor.extractFromSMS(sender: "95539", text: adviceSMS, receivedAt: sameSecond))
+        #expect(adviceSnap.signedDelta == nil)
+        #expect(adviceSnap.expiringBatches.count == 1)
+        #expect(adviceSnap.expiringBatches.first?.milesAmount == 3800)
+
+        let tierSMS = "【东方航空】您的2026年白金卡等级将于2027年3月31日到期，可用积分56,000分。"
+        let tierSnap = try #require(AirlineMileageSMSExtractor.extractFromSMS(sender: "95530", text: tierSMS, receivedAt: sameSecond))
+        #expect(tierSnap.availableBalance == 56_000)
+        #expect(tierSnap.expiringBatches.isEmpty)
+
+        // 5. Repeated expiry-only imports via `upsertParsedMileageExpiryBatches` deduplicate deterministically by day.
+        let expParsed = [ParsedMileageExpiryBatch(expireDate: sameSecond.addingTimeInterval(50 * 86_400), milesAmount: 4200, note: "截图")]
+        let afterFirstBatch = try await repoA.upsertParsedMileageExpiryBatches(expParsed, accountID: accountID, source: .screenshot, replaceBatchesFromSameSource: true)
+        let afterSecondBatch = try await repoA.upsertParsedMileageExpiryBatches(expParsed, accountID: accountID, source: .screenshot, replaceBatchesFromSameSource: true)
+        #expect(afterFirstBatch.effectiveExpiryBatches(now: sameSecond).count == afterSecondBatch.effectiveExpiryBatches(now: sameSecond).count)
+
+        // 6. WidgetSnapshot.MileageAccountSummary dynamically advances countdown across calendar days via `nextExpiryDate`.
+        let widgetSnap = WidgetSnapshotStore.buildSnapshot(from: [], mileageAccounts: [afterSecondBatch], now: sameSecond)
+        let summary = try #require(widgetSnap.topMileageAccounts.first)
+        #expect(summary.nextExpiryDate != nil)
+        let initialDays = try #require(summary.resolvedNextExpiryDays(now: sameSecond))
+        let tenDaysLater = try #require(summary.resolvedNextExpiryDays(now: sameSecond.addingTimeInterval(10 * 86_400)))
+        #expect(initialDays - tenDaysLater == 10)
+    }
 }

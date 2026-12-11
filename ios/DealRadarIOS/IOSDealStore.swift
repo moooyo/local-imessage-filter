@@ -119,6 +119,7 @@ public final class IOSDealStore {
                 guard let self else { return }
                 _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
                 self.startTimeSensitiveObservations()
+                await self.refreshWidgetSnapshot()
             }
         }
 
@@ -137,8 +138,20 @@ public final class IOSDealStore {
         self.startupTask = Task { [weak self] in
             guard let self else { return }
             _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
+            await self.refreshWidgetSnapshot()
             try? await self.syncCoordinator.start()
         }
+    }
+
+    private func refreshWidgetSnapshot() async {
+        guard let snapshotURL = WidgetSnapshotStore.snapshotURL(appGroupIdentifier: Self.appGroupIdentifier),
+              let deals = try? await repository.loadAllDeals() else {
+            return
+        }
+        let mileage = (try? await repository.loadMileageAccounts()) ?? []
+        let snapshot = WidgetSnapshotStore.buildSnapshot(from: deals, mileageAccounts: mileage)
+        try? WidgetSnapshotStore.write(snapshot, to: snapshotURL)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     // MARK: - GRDB ValueObservation Streams
@@ -410,25 +423,34 @@ public final class IOSDealStore {
                 showToast("已识别更新：\(updated.formattedBalance())")
             }
         } else if let delta = snapshot.signedDelta {
-            if let (updated, _) = try? await repository.appendMileageDelta(
+            if var (updated, _) = try? await repository.appendMileageDelta(
                 accountID: accountID,
                 signedDelta: delta,
                 source: .screenshot,
                 note: snapshot.summaryNote,
                 sourceLabel: "iPhone 截图识别变动"
             ) {
-                if !snapshot.expiringBatches.isEmpty {
-                    for b in snapshot.expiringBatches {
-                        saveMileageExpiryBatch(accountID: accountID, expireDate: b.expireDate, milesAmount: b.milesAmount)
-                    }
+                if !snapshot.expiringBatches.isEmpty,
+                   let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
+                       snapshot.expiringBatches,
+                       accountID: accountID,
+                       source: .screenshot
+                   ) {
+                    updated = withBatches
                 }
                 notifications.reconcileMileageExpiryReminders(for: updated)
                 let sign = delta >= 0 ? "+" : ""
                 showToast("已识别变动：\(sign)\(updated.formattedBalance(delta))")
             }
         } else if !snapshot.expiringBatches.isEmpty {
-            for b in snapshot.expiringBatches {
-                saveMileageExpiryBatch(accountID: accountID, expireDate: b.expireDate, milesAmount: b.milesAmount)
+            if let updated = try? await repository.upsertParsedMileageExpiryBatches(
+                snapshot.expiringBatches,
+                accountID: accountID,
+                source: .screenshot,
+                replaceBatchesFromSameSource: true
+            ) {
+                notifications.reconcileMileageExpiryReminders(for: updated)
+                showToast("已更新 \(snapshot.expiringBatches.count) 条到期批次")
             }
         }
     }

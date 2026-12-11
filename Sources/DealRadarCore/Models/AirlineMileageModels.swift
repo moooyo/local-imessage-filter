@@ -682,7 +682,8 @@ public enum MileageSyncMergeService {
             return lhs.id.uuidString < rhs.id.uuidString
         }
 
-        // LWW merge over `MileageExpiryBatch`es keyed by `id` (respecting `isDeleted` tombstones symmetrically).
+        // LWW merge over `MileageExpiryBatch`es keyed by `id` (respecting `isDeleted` tombstones symmetrically,
+        // with full deterministic tie-breakers so merge(A, B) == merge(B, A) even within the same second).
         var batchesByID: [UUID: MileageExpiryBatch] = [:]
         for batch in local.batches + remote.batches {
             if let existing = batchesByID[batch.id] {
@@ -693,8 +694,14 @@ public enum MileageSyncMergeService {
                     candidateWins = batch.isDeleted
                 } else if batch.isResolved != existing.isResolved {
                     candidateWins = batch.isResolved
-                } else {
+                } else if batch.milesAmount != existing.milesAmount {
                     candidateWins = batch.milesAmount > existing.milesAmount
+                } else if batch.expireDate != existing.expireDate {
+                    candidateWins = batch.expireDate < existing.expireDate
+                } else if batch.source.rawValue != existing.source.rawValue {
+                    candidateWins = batch.source.rawValue < existing.source.rawValue
+                } else {
+                    candidateWins = batch.note < existing.note
                 }
                 if candidateWins {
                     batchesByID[batch.id] = batch
@@ -703,7 +710,10 @@ public enum MileageSyncMergeService {
                 batchesByID[batch.id] = batch
             }
         }
-        merged.batches = batchesByID.values.sorted { $0.expireDate < $1.expireDate }
+        merged.batches = batchesByID.values.sorted { lhs, rhs in
+            if lhs.expireDate != rhs.expireDate { return lhs.expireDate < rhs.expireDate }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
 
         if !merged.events.isEmpty {
             merged.recomputeDerivedBalance()

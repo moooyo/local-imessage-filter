@@ -406,11 +406,17 @@ struct DealRadarMileageProvider: TimelineProvider {
               let snapshot = WidgetSnapshotStore.read(from: snapshotURL) else {
             return nil
         }
+        let now = Date()
+        let refreshedAccounts = snapshot.topMileageAccounts.map { acc -> WidgetSnapshot.MileageAccountSummary in
+            var copy = acc
+            copy.nextExpiryDays = acc.resolvedNextExpiryDays(now: now)
+            return copy
+        }
         return DealRadarMileageEntry(
-            date: snapshot.generatedAt,
+            date: now,
             totalTrackedMiles: snapshot.totalTrackedMiles,
             expiringWithin90Days: snapshot.mileageExpiringWithin90Days,
-            accounts: snapshot.topMileageAccounts
+            accounts: refreshedAccounts
         )
     }
 }

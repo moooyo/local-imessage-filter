@@ -244,12 +244,13 @@ extension DealStore {
             showToast("未能从内容中识别出里程余额或到期批次")
             return nil
         }
+        let inputSource: MileageSyncSource = imageURLs.isEmpty ? .manual : .screenshot
         if let balance = snapshot.availableBalance {
             if let updated = try? await repository.appendMileageCheckpoint(
                 accountID: accountID,
                 balance: balance,
                 asOf: Date(),
-                source: imageURLs.isEmpty ? .manual : .screenshot,
+                source: inputSource,
                 tierName: snapshot.tierName,
                 memberNumberMasked: snapshot.memberNumberMasked,
                 expiringBatches: snapshot.expiringBatches,
@@ -261,36 +262,35 @@ extension DealStore {
                 showToast("已更新 \(updated.issuerName)：\(updated.formattedBalance())")
             }
         } else if let delta = snapshot.signedDelta {
-            if let (updated, _) = try? await repository.appendMileageDelta(
+            if var (updated, _) = try? await repository.appendMileageDelta(
                 accountID: accountID,
                 signedDelta: delta,
                 effectiveAt: Date(),
-                source: imageURLs.isEmpty ? .manual : .screenshot,
+                source: inputSource,
                 note: snapshot.summaryNote,
                 sourceLabel: imageURLs.isEmpty ? "文本解析变动" : "截图识别变动"
             ) {
-                if !snapshot.expiringBatches.isEmpty {
-                    for batch in snapshot.expiringBatches {
-                        saveMileageExpiryBatch(
-                            accountID: accountID,
-                            expireDate: batch.expireDate,
-                            milesAmount: batch.milesAmount,
-                            note: batch.note
-                        )
-                    }
+                if !snapshot.expiringBatches.isEmpty,
+                   let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
+                       snapshot.expiringBatches,
+                       accountID: accountID,
+                       source: inputSource
+                   ) {
+                    updated = withBatches
                 }
                 notifications.reconcileMileageExpiryReminders(for: updated)
                 let sign = delta >= 0 ? "+" : ""
                 showToast("已记录 \(updated.issuerName) \(sign)\(updated.formattedBalance(delta))")
             }
         } else if !snapshot.expiringBatches.isEmpty {
-            for batch in snapshot.expiringBatches {
-                saveMileageExpiryBatch(
-                    accountID: accountID,
-                    expireDate: batch.expireDate,
-                    milesAmount: batch.milesAmount,
-                    note: batch.note
-                )
+            if let updated = try? await repository.upsertParsedMileageExpiryBatches(
+                snapshot.expiringBatches,
+                accountID: accountID,
+                source: inputSource,
+                replaceBatchesFromSameSource: inputSource == .screenshot
+            ) {
+                notifications.reconcileMileageExpiryReminders(for: updated)
+                showToast("已更新 \(updated.issuerName) \(snapshot.expiringBatches.count) 条到期批次")
             }
         }
         return snapshot

@@ -25,6 +25,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         public var unitLabel: String
         public var balance: Double
         public var nextExpiryDays: Int?
+        public var nextExpiryDate: Date?
         public var nextExpiryMiles: Double?
 
         public init(
@@ -34,6 +35,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
             unitLabel: String,
             balance: Double,
             nextExpiryDays: Int? = nil,
+            nextExpiryDate: Date? = nil,
             nextExpiryMiles: Double? = nil
         ) {
             self.id = id
@@ -42,7 +44,32 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
             self.unitLabel = unitLabel
             self.balance = balance
             self.nextExpiryDays = nextExpiryDays
+            self.nextExpiryDate = nextExpiryDate
             self.nextExpiryMiles = nextExpiryMiles
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(UUID.self, forKey: .id)
+            issuerName = try c.decode(String.self, forKey: .issuerName)
+            programName = try c.decode(String.self, forKey: .programName)
+            unitLabel = try c.decode(String.self, forKey: .unitLabel)
+            balance = try c.decode(Double.self, forKey: .balance)
+            nextExpiryDays = try c.decodeIfPresent(Int.self, forKey: .nextExpiryDays)
+            nextExpiryDate = try c.decodeIfPresent(Date.self, forKey: .nextExpiryDate)
+            nextExpiryMiles = try c.decodeIfPresent(Double.self, forKey: .nextExpiryMiles)
+        }
+
+        /// Dynamically computes days remaining relative to `now` using `nextExpiryDate` so WidgetKit
+        /// countdowns advance across calendar days even without new DB writes.
+        public func resolvedNextExpiryDays(now: Date = Date()) -> Int? {
+            if let nextExpiryDate {
+                let cal = CampaignCalendar.isoCalendar()
+                let startNow = cal.startOfDay(for: now)
+                let startExp = cal.startOfDay(for: nextExpiryDate)
+                return cal.dateComponents([.day], from: startNow, to: startExp).day
+            }
+            return nextExpiryDays
         }
     }
 
@@ -160,6 +187,7 @@ public enum WidgetSnapshotStore {
                 unitLabel: acc.unitLabel,
                 balance: acc.currentBalance,
                 nextExpiryDays: next?.daysUntilExpiry(now: now),
+                nextExpiryDate: next?.expireDate,
                 nextExpiryMiles: next?.milesAmount
             )
         }

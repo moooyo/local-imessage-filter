@@ -47,12 +47,31 @@ extension DealRepository {
             let now = Date()
             var out: [MileageAccount] = []
             for preset in presets {
-                let existsActive = try MileageAccountRow
-                    .filter(MileageAccountRow.CodingKeys.isDeleted == false && MileageAccountRow.CodingKeys.issuerName == preset.issuerName)
-                    .fetchCount(db) > 0
-                if existsActive { continue }
-                let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
                 let deterministicID = AirlineMileageCatalog.deterministicAccountID(for: preset.issuerName)
+                if let existingRow = try MileageAccountRow
+                    .filter(
+                        MileageAccountRow.CodingKeys.id == deterministicID.uuidString
+                            || MileageAccountRow.CodingKeys.issuerName == preset.issuerName
+                    )
+                    .fetchOne(db) {
+                    if !existingRow.isDeleted {
+                        continue
+                    }
+                    // Re-activating a previously soft-deleted preset account preserves historical ledger events & batches.
+                    var restored = try Self.hydrateMileageAccount(row: existingRow, in: db)
+                    let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+                    restored.isDeleted = false
+                    restored.updatedAt = now
+                    restored.hlcTimestamp = hlc.encodedString
+                    if !restored.events.isEmpty {
+                        restored.recomputeDerivedBalance()
+                    }
+                    try MileageAccountRow(from: restored).save(db)
+                    try Self.markMileageDirty(accountID: restored.id, dirty: true, in: db)
+                    out.append(restored)
+                    continue
+                }
+                let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
                 let account = MileageAccount(
                     id: deterministicID,
                     issuerName: preset.issuerName,
@@ -286,25 +305,33 @@ extension DealRepository {
         let nodeID = self.nodeID
         let outcome: (account: MileageAccount, didMutate: Bool) = try await dbPool.write { db in
             let now = Date()
+            let deterministicID = AirlineMileageCatalog.deterministicAccountID(for: issuerName)
             var account: MileageAccount
+            var isNewAccount = false
             if let existingRow = try MileageAccountRow
-                .filter(MileageAccountRow.CodingKeys.isDeleted == false && MileageAccountRow.CodingKeys.issuerName == issuerName)
+                .filter(
+                    MileageAccountRow.CodingKeys.issuerName == issuerName
+                        || MileageAccountRow.CodingKeys.id == deterministicID.uuidString
+                )
                 .fetchOne(db) {
-                account = try Self.hydrateMileageAccount(row: existingRow, in: db)
+                let hydrated = try Self.hydrateMileageAccount(row: existingRow, in: db)
+                // Respect user's explicit deletion: background SMS rescans must never silently resurrect a deleted airline.
+                if existingRow.isDeleted {
+                    return (hydrated, false)
+                }
+                account = hydrated
             } else {
-                let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+                isNewAccount = true
                 account = MileageAccount(
-                    id: AirlineMileageCatalog.deterministicAccountID(for: issuerName),
+                    id: deterministicID,
                     issuerName: issuerName,
                     programName: snapshot.programName,
                     memberNumberMasked: snapshot.memberNumberMasked ?? "",
                     tierName: snapshot.tierName ?? "",
                     lastSyncSource: .sms,
                     createdAt: now,
-                    updatedAt: now,
-                    hlcTimestamp: hlc.encodedString
+                    updatedAt: now
                 )
-                try MileageAccountRow(from: account).save(db)
             }
 
             let seenKey = "mileage_sms_seen:\(account.id.uuidString):\(sourceMessageID)"
@@ -327,7 +354,17 @@ extension DealRepository {
             let compactNote = String(snippet.replacingOccurrences(of: "\n", with: " ").prefix(90))
             let smsEventID = MileageEvent.deterministicSMSID(accountID: account.id, sourceMessageID: sourceMessageID)
 
+            // Ensure parent row exists before inserting child events/batches when creating a brand-new account.
+            func ensureAccountRowInserted() throws {
+                if isNewAccount {
+                    account.hlcTimestamp = hlc.encodedString
+                    try MileageAccountRow(from: account).save(db)
+                    isNewAccount = false
+                }
+            }
+
             if let balance = snapshot.availableBalance {
+                try ensureAccountRowInserted()
                 let cp = MileageEvent(
                     id: smsEventID,
                     accountID: account.id,
@@ -346,6 +383,7 @@ extension DealRepository {
                 account.events.insert(cp, at: 0)
                 mutated = true
             } else if let delta = snapshot.signedDelta {
+                try ensureAccountRowInserted()
                 let ev = MileageEvent(
                     id: smsEventID,
                     accountID: account.id,
@@ -366,6 +404,7 @@ extension DealRepository {
 
             if !snapshot.expiringBatches.isEmpty {
                 for parsed in snapshot.expiringBatches where parsed.milesAmount > 0 {
+                    try ensureAccountRowInserted()
                     let batchChanged = try Self.upsertParsedExpiryBatch(
                         parsed,
                         accountID: account.id,
@@ -448,6 +487,50 @@ extension DealRepository {
             try Self.markMileageDirty(accountID: batch.accountID, dirty: true, in: db)
         }
         broadcast(.mileageAccountsChanged(ids: [batch.accountID], origin: .localUser))
+    }
+
+    /// Upserts parsed expiry batches using deterministic per-day UUIDs (matching WebView/SMS/screenshot imports)
+    /// so repeated expiry-only imports never duplicate batches or double-count expiring miles.
+    @discardableResult
+    public func upsertParsedMileageExpiryBatches(
+        _ parsedBatches: [ParsedMileageExpiryBatch],
+        accountID: UUID,
+        source: MileageSyncSource,
+        replaceBatchesFromSameSource: Bool = false
+    ) async throws -> MileageAccount {
+        let nodeID = self.nodeID
+        let updated: MileageAccount = try await dbPool.write { db in
+            guard let existing = try Self.hydrateMileageAccount(id: accountID, in: db) else {
+                throw DealRepositoryError.dealNotFound(accountID)
+            }
+            let valid = parsedBatches.filter { $0.milesAmount > 0 }
+            guard !valid.isEmpty else { return existing }
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+            if replaceBatchesFromSameSource {
+                let softDeleteTime = CampaignProgressEvent.truncateToWholeSecond(now)
+                try db.execute(
+                    sql: "UPDATE mileage_expiry_batches SET is_deleted = 1, updated_at = ? WHERE account_id = ? AND source = ? AND is_resolved = 0 AND is_deleted = 0",
+                    arguments: [softDeleteTime.timeIntervalSince1970, accountID.uuidString, source.rawValue]
+                )
+            }
+            var mutated = replaceBatchesFromSameSource
+            for parsed in valid {
+                if try Self.upsertParsedExpiryBatch(parsed, accountID: accountID, source: source, now: now, in: db) {
+                    mutated = true
+                }
+            }
+            if mutated {
+                try db.execute(
+                    sql: "UPDATE mileage_accounts SET updated_at = ?, hlc_timestamp = ? WHERE id = ?",
+                    arguments: [now.timeIntervalSince1970, hlc.encodedString, accountID.uuidString]
+                )
+                try Self.markMileageDirty(accountID: accountID, dirty: true, in: db)
+            }
+            return try Self.hydrateMileageAccount(id: accountID, in: db) ?? existing
+        }
+        broadcast(.mileageAccountsChanged(ids: [accountID], origin: .localUser))
+        return updated
     }
 
     public func setMileageExpiryBatchResolved(batchID: UUID, accountID: UUID, isResolved: Bool) async throws {
@@ -562,6 +645,15 @@ extension DealRepository {
                 comparableRemote.verifiedAsOf = comparableRemote.verifiedAsOf.map(CampaignProgressEvent.truncateToWholeSecond)
                 comparableMerged.lastActivityAt = comparableMerged.lastActivityAt.map(CampaignProgressEvent.truncateToWholeSecond)
                 comparableRemote.lastActivityAt = comparableRemote.lastActivityAt.map(CampaignProgressEvent.truncateToWholeSecond)
+                comparableRemote.events.sort { lhs, rhs in
+                    if lhs.effectiveAt != rhs.effectiveAt { return lhs.effectiveAt > rhs.effectiveAt }
+                    if lhs.hlcTimestamp != rhs.hlcTimestamp { return lhs.hlcTimestamp > rhs.hlcTimestamp }
+                    return lhs.id.uuidString < rhs.id.uuidString
+                }
+                comparableRemote.batches.sort { lhs, rhs in
+                    if lhs.expireDate != rhs.expireDate { return lhs.expireDate < rhs.expireDate }
+                    return lhs.id.uuidString < rhs.id.uuidString
+                }
                 needsPushBack = (comparableMerged != comparableRemote)
             } else {
                 merged = remote
@@ -688,7 +780,10 @@ extension DealRepository {
     private static func hydrateMileageAccount(row: MileageAccountRow, in db: Database) throws -> MileageAccount {
         let batchRows = try MileageExpiryBatchRow
             .filter(MileageExpiryBatchRow.CodingKeys.accountID == row.id.uuidString)
-            .order(MileageExpiryBatchRow.CodingKeys.expireDate.asc)
+            .order(
+                MileageExpiryBatchRow.CodingKeys.expireDate.asc,
+                MileageExpiryBatchRow.CodingKeys.id.asc
+            )
             .fetchAll(db)
         let batches = batchRows.map {
             MileageExpiryBatch(
@@ -706,7 +801,11 @@ extension DealRepository {
 
         let eventRows = try MileageEventRow
             .filter(MileageEventRow.CodingKeys.accountID == row.id.uuidString)
-            .order(MileageEventRow.CodingKeys.effectiveAt.desc)
+            .order(
+                MileageEventRow.CodingKeys.effectiveAt.desc,
+                MileageEventRow.CodingKeys.hlcTimestamp.desc,
+                MileageEventRow.CodingKeys.id.asc
+            )
             .fetchAll(db)
         let events = eventRows.map {
             MileageEvent(
