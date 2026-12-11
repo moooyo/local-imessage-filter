@@ -134,17 +134,108 @@ struct DealRadarHLCAndStorageTests {
 
         let directives = try db.applyCrossDeviceDedup(now: now)
         #expect(directives.count == 1)
-        // iPhone deal has userEdited + .used, so both devices deterministically pick iphoneDeal as winner.
-        #expect(directives[0].winner.id == iphoneDeal.id)
-        #expect(directives[0].loserTombstone.id == macDeal.id)
+        // Immutable canonical UUID ordering guarantees cycle-free convergence while CRDT-preserving iPhone's `.used` + `userEdited`.
+        let expectedWinnerID = macDeal.id.uuidString < iphoneDeal.id.uuidString ? macDeal.id : iphoneDeal.id
+        let expectedLoserID = expectedWinnerID == macDeal.id ? iphoneDeal.id : macDeal.id
+        #expect(directives[0].winner.id == expectedWinnerID)
+        #expect(directives[0].winner.status == .used)
+        #expect(directives[0].winner.userEdited == true)
+        #expect(directives[0].loserTombstone.id == expectedLoserID)
         #expect(directives[0].loserTombstone.isDeleted == true)
-        #expect(directives[0].loserTombstone.mergedIntoID == iphoneDeal.id)
+        #expect(directives[0].loserTombstone.mergedIntoID == expectedWinnerID)
 
         // Only 1 active deal remains, and resolving the loser UUID redirects to the winner UUID.
         let active = try db.loadAllDeals()
         #expect(active.count == 1)
-        #expect(active[0].id == iphoneDeal.id)
-        #expect(db.resolveCanonicalDealID(for: macDeal.id) == iphoneDeal.id)
+        #expect(active[0].id == expectedWinnerID)
+        #expect(active[0].status == .used)
+        #expect(db.resolveCanonicalDealID(for: expectedLoserID) == expectedWinnerID)
+
+        // Concurrent offline edits on BOTH devices MUST still pick the exact same winner (zero mutual tombstone cycle).
+        var macEditedA = macDeal
+        macEditedA.userEdited = true
+        macEditedA.title = "招行周三美食满100减50券"
+        var iphoneEditedB = iphoneDeal
+        iphoneEditedB.userEdited = true
+        iphoneEditedB.status = .used
+        let macChoice = CrossDeviceDedupService.canonicalWinner(macEditedA, iphoneEditedB)
+        let iphoneChoice = CrossDeviceDedupService.canonicalWinner(iphoneEditedB, macEditedA)
+        #expect(macChoice.winner.id == iphoneChoice.winner.id)
+        #expect(macChoice.loser.id == iphoneChoice.loser.id)
+
+        // 3-way multi-duplicate merge must preserve all 3 sources without stale-winner overwrite.
+        let thirdDeal = DealItem(
+            offerKind: .reward,
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "招行周三美食满100减50券",
+            benefitSummary: "满100减50",
+            expireTime: expire,
+            rawText: "邮件转发：招行周三美食满100减50",
+            discoveredAt: now.addingTimeInterval(60)
+        )
+        let triDirectives = CrossDeviceDedupService.findMergeDirectives(in: [macDeal, iphoneDeal, thirdDeal], now: now, nodeID: "mac")
+        #expect(triDirectives.count == 2)
+        let survivingWinnerID = [macDeal.id, iphoneDeal.id, thirdDeal.id].sorted { $0.uuidString < $1.uuidString }.first!
+        for d in triDirectives {
+            #expect(d.winner.id == survivingWinnerID)
+            #expect(d.winner.associatedSources.count >= 2)
+        }
+    }
+
+    @Test("SyncMergeService preserves commutativity on equal HLC ties, ISO periodKey over 'once', and earliest discoveredAt")
+    func syncMergeTieBreakAndPeriodKeyOrdering() {
+        let id = UUID()
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+        let sameHLC = HybridLogicalClock(date: t0, logical: 1, nodeID: "same").encodedString
+
+        let oneTime = DealItem(
+            id: id,
+            offerKind: .campaign,
+            campaign: CampaignDetails(
+                recurrence: .oneTime,
+                stage: .inProgress,
+                progressUnit: .cny,
+                currentValue: 1_000,
+                targetValue: 5_000,
+                periodKey: "once"
+            ),
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "活动A",
+            imageFilePaths: ["/mac/img1.jpg"],
+            discoveredAt: t0,
+            updatedAt: t0,
+            hlcTimestamp: sameHLC,
+            userEdited: true
+        )
+        let monthly = DealItem(
+            id: id,
+            offerKind: .campaign,
+            campaign: CampaignDetails(
+                recurrence: .monthly,
+                stage: .inProgress,
+                progressUnit: .cny,
+                currentValue: 2_000,
+                targetValue: 5_000,
+                periodKey: "2026-12"
+            ),
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "活动B",
+            imageFilePaths: ["/ios/img2.jpg"],
+            discoveredAt: t0.addingTimeInterval(300),
+            updatedAt: t0,
+            hlcTimestamp: sameHLC,
+            userEdited: true
+        )
+
+        let ab = SyncMergeService.merge(local: oneTime, remote: monthly)
+        let ba = SyncMergeService.merge(local: monthly, remote: oneTime)
+        #expect(ab == ba)
+        #expect(ab.campaign?.periodKey == "2026-12")
+        #expect(ab.discoveredAt == t0)
+        #expect(ab.imageFilePaths.count == 2)
     }
 
     @Test("DealRecordCodec v2 encrypts payload and remains backward compatible with legacy v1 plaintext records")

@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import WebKit
 
@@ -42,7 +43,10 @@ public enum URLMetadataService {
     }
 
     /// Validates that a URL is a safe public HTTP(S) destination, blocking SSRF targets
-    /// (loopback, RFC 1918 private LANs, link-local / cloud metadata IPs, `.local`, and non-HTTP schemes).
+    /// Validates that a URL is a safe public HTTP(S) destination, blocking SSRF targets
+    /// (loopback, RFC 1918 private LANs, CGNAT, link-local / cloud metadata IPs, IPv6 ULA/link-local,
+    /// IPv4-mapped IPv6, octal/hex/decimal/shorthand IPv4 literals, trailing-dot `.local`/`.localhost`, and non-HTTP schemes)
+    /// without falsely blocking legitimate public domains starting with `fc` or `fd` (e.g. `fcm.googleapis.com`, `fdic.gov`).
     public static func isSafeExternalURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
             return false
@@ -51,39 +55,169 @@ public enum URLMetadataService {
               !rawHost.isEmpty else {
             return false
         }
-        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        // Strip IPv6 brackets and trailing DNS root dot(s) (`localhost.`, `router.local.`).
+        let host = rawHost
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !host.isEmpty else { return false }
 
         if host == "localhost"
             || host.hasSuffix(".localhost")
             || host.hasSuffix(".local")
             || host.hasSuffix(".internal")
-            || host == "::1"
-            || host == "0:0:0:0:0:0:0:1"
-            || host == "::"
-            || host.hasPrefix("fe80:")
-            || host.hasPrefix("fc")
-            || host.hasPrefix("fd") {
+            || host.hasSuffix(".localdomain") {
             return false
         }
 
-        // Check IPv4 private / loopback / link-local / unspecified ranges.
-        let octets = host.split(separator: ".").compactMap { Int($0) }
-        if octets.count == 4 && octets.allSatisfy({ (0...255).contains($0) }) {
-            let (a, b) = (octets[0], octets[1])
-            if a == 0 || a == 10 || a == 127 { return false }
-            if a == 169 && b == 254 { return false }
-            if a == 172 && (16...31).contains(b) { return false }
-            if a == 192 && b == 168 { return false }
-            if a == 100 && (64...127).contains(b) { return false }
+        // Check IPv4 / IPv6 literal addresses via POSIX parsers (catches canonical IPv4, IPv6,
+        // IPv4-mapped IPv6 `::ffff:127.0.0.1`, shorthand `127.1`, hex `0x7f000001`, decimal `2130706433`, octal `0177.0.0.1`).
+        if let ipSafe = evaluateIPHostLiteral(host) {
+            return ipSafe
         }
+
         return true
     }
 
+    /// Evaluates whether `host` is an IP literal (IPv4, IPv6, IPv4-mapped IPv6, or legacy numeric IPv4)
+    /// and returns `true` if public/routable, `false` if private/reserved, or `nil` if `host` is a domain name.
+    private static func evaluateIPHostLiteral(_ host: String) -> Bool? {
+        // 1. Legacy / alternative IPv4 forms FIRST (`inet_aton` parses octal `0177.0.0.1` -> 127.0.0.1,
+        // hex `0x7f000001`, decimal `2130706433`, and shorthand `127.1`).
+        // Checking `inet_aton` before `inet_pton` closes the Darwin parser differential where `inet_pton`
+        // treats `0177` as decimal 177 while `URLSession` / `getaddrinfo` resolves `0177` as octal 127.
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        let allNumericLabels = !labels.isEmpty && labels.allSatisfy { label in
+            guard !label.isEmpty else { return false }
+            if label.hasPrefix("0x") {
+                let hexDigits = label.dropFirst(2)
+                return !hexDigits.isEmpty && hexDigits.allSatisfy { $0.isHexDigit }
+            }
+            return label.allSatisfy { $0.isNumber }
+        }
+        if allNumericLabels {
+            var legacyAddr = in_addr()
+            if inet_aton(host, &legacyAddr) != 0 {
+                if !isPublicIPv4(UInt32(bigEndian: legacyAddr.s_addr)) {
+                    return false
+                }
+            } else {
+                // Any malformed all-numeric host is rejected conservatively.
+                return false
+            }
+            // Also verify `inet_pton` when canonical 4-octet decimal, requiring BOTH parsers to agree it is public.
+            var addr4 = in_addr()
+            if inet_pton(AF_INET, host, &addr4) == 1 {
+                return isPublicIPv4(UInt32(bigEndian: addr4.s_addr))
+            }
+            return true
+        }
+
+        // 2. Canonical IPv4 (`inet_pton`)
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 {
+            return isPublicIPv4(UInt32(bigEndian: addr4.s_addr))
+        }
+
+        // 3. IPv6 (`inet_pton`, including IPv4-mapped `::ffff:a.b.c.d` and expanded `0:0:0:0:0:0:0:1`)
+        // Strip optional zone ID (e.g. `fe80::1%en0`) before parsing.
+        let hostWithoutZone = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, hostWithoutZone, &addr6) == 1 {
+            return isPublicIPv6(addr6)
+        }
+
+        return nil
+    }
+
+    private static func isPublicIPv4(_ ip: UInt32) -> Bool {
+        let a = (ip >> 24) & 0xFF
+        let b = (ip >> 16) & 0xFF
+        let c = (ip >> 8) & 0xFF
+        if a == 0 || a == 10 || a == 127 { return false }                     // Unspecified, RFC 1918, Loopback
+        if a == 100 && (64...127).contains(b) { return false }                // CGNAT (RFC 6598)
+        if a == 169 && b == 254 { return false }                              // Link-local / Cloud metadata
+        if a == 172 && (16...31).contains(b) { return false }                 // RFC 1918
+        if a == 192 && b == 168 { return false }                              // RFC 1918
+        if a == 192 && b == 0 && (c == 0 || c == 2) { return false }          // IETF / TEST-NET-1
+        if a == 198 && (b == 18 || b == 19) { return false }                  // Benchmarking
+        if a >= 224 { return false }                                          // Multicast & Reserved
+        return true
+    }
+
+    private static func isPublicIPv6(_ addr: in6_addr) -> Bool {
+        let bytes: [UInt8] = withUnsafeBytes(of: addr) { Array($0) }
+        guard bytes.count == 16 else { return false }
+        // Unspecified `::` or Loopback `::1`
+        let prefixZero = bytes[0..<15].allSatisfy { $0 == 0 }
+        if prefixZero && (bytes[15] == 0 || bytes[15] == 1) { return false }
+        // IPv4-mapped IPv6 `::ffff:0:0/96` -> validate embedded IPv4 address!
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+            let v4 = (UInt32(bytes[12]) << 24)
+                | (UInt32(bytes[13]) << 16)
+                | (UInt32(bytes[14]) << 8)
+                | UInt32(bytes[15])
+            return isPublicIPv4(v4)
+        }
+        // Unique Local Address `fc00::/7` (0xFC or 0xFD)
+        if (bytes[0] & 0xFE) == 0xFC { return false }
+        // Link-Local `fe80::/10` (`fe80:` through `febf:`)
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return false }
+        // Multicast `ff00::/8`
+        if bytes[0] == 0xFF { return false }
+        return true
+    }
+
+    /// Resolves DNS off the main thread and verifies that EVERY returned IPv4/IPv6 record is publicly routable,
+    /// closing DNS-rebinding and private-DNS SSRF bypasses.
+    public static func isSafeExternalURLResolvingDNS(_ url: URL) async -> Bool {
+        guard isSafeExternalURL(url), let host = url.host else {
+            return false
+        }
+        let cleanedHost = host
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if let literalResult = evaluateIPHostLiteral(cleanedHost) {
+            return literalResult
+        }
+        return await Task.detached(priority: .utility) {
+            var hints = addrinfo()
+            hints.ai_family = AF_UNSPEC
+            hints.ai_socktype = SOCK_STREAM
+            var result: UnsafeMutablePointer<addrinfo>?
+            let rc = getaddrinfo(cleanedHost, nil, &hints, &result)
+            guard rc == 0, let first = result else {
+                return false
+            }
+            defer { freeaddrinfo(first) }
+
+            var resolvedAny = false
+            var ptr: UnsafeMutablePointer<addrinfo>? = first
+            while let current = ptr {
+                let info = current.pointee
+                if info.ai_family == AF_INET, let sa = info.ai_addr {
+                    resolvedAny = true
+                    let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                    if !isPublicIPv4(UInt32(bigEndian: sin.sin_addr.s_addr)) {
+                        return false
+                    }
+                } else if info.ai_family == AF_INET6, let sa = info.ai_addr {
+                    resolvedAny = true
+                    let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                    if !isPublicIPv6(sin6.sin6_addr) {
+                        return false
+                    }
+                }
+                ptr = info.ai_next
+            }
+            return resolvedAny
+        }.value
+    }
+
     /// Two-tier URL metadata extraction:
-    /// 1) Fast HTTP fetch parsing `<title>`, OpenGraph meta tags, and visible HTML text.
+    /// 1) Fast ephemeral HTTP fetch with per-hop SSRF redirect validation.
     /// 2) Native headless `WKWebView` JS render fallback when Tier 1 returns an empty SPA shell.
     public static func fetchMetadata(for url: URL) async -> FetchedURLMetadata {
-        guard isSafeExternalURL(url) else {
+        guard await isSafeExternalURLResolvingDNS(url) else {
             return FetchedURLMetadata(
                 originalURL: url.absoluteString,
                 finalURL: url.absoluteString,
@@ -152,7 +286,57 @@ public enum URLMetadataService {
         return boilerplateOnly || compact.count < 20
     }
 
-    // MARK: - Tier 1: Fast HTTP
+    // MARK: - Tier 1: Fast Ephemeral HTTP with Per-Hop SSRF Redirect Guard
+
+    private final class SSRFRedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest
+        ) async -> URLRequest? {
+            guard let targetURL = request.url,
+                  await URLMetadataService.isSafeExternalURLResolvingDNS(targetURL) else {
+                return nil
+            }
+            return request
+        }
+    }
+
+    private static let ephemeralSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForResource = 12
+        return URLSession(configuration: config, delegate: SSRFRedirectBlockingDelegate(), delegateQueue: nil)
+    }()
+
+    /// Truncates `data` to at most `maxBytes` without splitting a multi-byte UTF-8 CJK code point at the cut boundary.
+    static func safeUTF8Prefix(_ data: Data, maxBytes: Int = 256_000) -> Data {
+        guard data.count > maxBytes else { return data }
+        var end = maxBytes
+        // Back up past any UTF-8 continuation bytes (`10xxxxxx`) and their incomplete leading byte.
+        var steps = 0
+        while end > 0 && steps < 4 && (data[end] & 0xC0) == 0x80 {
+            end -= 1
+            steps += 1
+        }
+        if end > 0 && (data[end - 1] & 0x80) != 0 {
+            // Check whether the leading byte at `end - 1` needs more bytes than available.
+            let lead = data[end - 1]
+            let expectedLen: Int
+            if (lead & 0xE0) == 0xC0 { expectedLen = 2 }
+            else if (lead & 0xF0) == 0xE0 { expectedLen = 3 }
+            else if (lead & 0xF8) == 0xF0 { expectedLen = 4 }
+            else { expectedLen = 1 }
+            if expectedLen > 1 {
+                end -= 1
+            }
+        }
+        return data.prefix(end)
+    }
 
     private static func fetchViaHTTP(url: URL) async -> FetchedURLMetadata {
         var request = URLRequest(url: url)
@@ -164,9 +348,19 @@ public enum URLMetadataService {
         request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await ephemeralSession.data(for: request)
+            if let finalURL = response.url, !isSafeExternalURL(finalURL) {
+                return FetchedURLMetadata(
+                    originalURL: url.absoluteString,
+                    finalURL: url.absoluteString,
+                    title: "",
+                    description: "",
+                    bodySnippet: "",
+                    isOpaqueAppRedirect: true
+                )
+            }
             let finalURL = response.url?.absoluteString ?? url.absoluteString
-            let capped = data.prefix(256_000)
+            let capped = safeUTF8Prefix(data, maxBytes: 256_000)
             let html = String(data: capped, encoding: .utf8)
                 ?? String(data: capped, encoding: .init(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))))
                 ?? ""
@@ -187,12 +381,25 @@ public enum URLMetadataService {
 
     @MainActor
     private static func fetchViaHeadlessWebView(url: URL) async -> FetchedURLMetadata {
-        await withCheckedContinuation { continuation in
-            let loader = HeadlessWebLoader(url: url) { result in
-                continuation.resume(returning: result)
+        let holder = LoaderBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let loader = HeadlessWebLoader(url: url) { result in
+                    continuation.resume(returning: result)
+                }
+                holder.loader = loader
+                loader.start()
             }
-            loader.start()
+        } onCancel: {
+            Task { @MainActor in
+                holder.loader?.cancel()
+            }
         }
+    }
+
+    @MainActor
+    private final class LoaderBox {
+        var loader: HeadlessWebLoader?
     }
 
     @MainActor
@@ -223,13 +430,24 @@ public enum URLMetadataService {
             }
         }
 
+        func cancel() {
+            finish(with: FetchedURLMetadata(
+                originalURL: targetURL.absoluteString,
+                finalURL: targetURL.absoluteString,
+                title: "",
+                description: "",
+                bodySnippet: "",
+                isOpaqueAppRedirect: true
+            ))
+        }
+
         func webView(
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction
         ) async -> WKNavigationActionPolicy {
             if let navURL = navigationAction.request.url,
                navURL.absoluteString != "about:blank",
-               !URLMetadataService.isSafeExternalURL(navURL) {
+               !(await URLMetadataService.isSafeExternalURLResolvingDNS(navURL)) {
                 return .cancel
             }
             return .allow
@@ -242,6 +460,10 @@ public enum URLMetadataService {
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                return
+            }
             finish(with: FetchedURLMetadata(
                 originalURL: targetURL.absoluteString,
                 finalURL: targetURL.absoluteString,
@@ -253,6 +475,12 @@ public enum URLMetadataService {
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            // Ignore NSURLErrorCancelled (-999), which fires when `decidePolicyFor` blocks a bank app-scheme
+            // deep link (`cmbmobilebank://`, `weixin://`) while the H5 landing page is already loading.
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                return
+            }
             finish(with: FetchedURLMetadata(
                 originalURL: targetURL.absoluteString,
                 finalURL: targetURL.absoluteString,

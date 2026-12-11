@@ -154,17 +154,38 @@ public final class DealStore {
     private func processRemoteInboxTasksFromPhone(_ tasks: [RemoteInboxTask]) async {
         for task in tasks where task.state == .pending {
             let imageURLs = task.imageFilePaths.map { URL(fileURLWithPath: $0) }
+            let shouldDeleteRemoteTask: Bool
             switch task.intent {
             case .importDeal:
-                _ = await runQuickImport(text: task.rawText, imageURLs: imageURLs, sourceNote: task.sourceNote)
-            case .updateCampaignProgress:
-                if let targetID = task.targetCampaignID {
-                    _ = await updateCampaignProgressFromInput(targetID, text: task.rawText, imageURLs: imageURLs)
+                let outcome = await runQuickImport(text: task.rawText, imageURLs: imageURLs, sourceNote: task.sourceNote)
+                if case .failed = outcome {
+                    // Retain the CloudKit inbox task on transient AI/network failure so it retries on next sync.
+                    shouldDeleteRemoteTask = false
                 } else {
-                    _ = await runQuickImport(text: task.rawText, imageURLs: imageURLs, sourceNote: task.sourceNote)
+                    shouldDeleteRemoteTask = true
+                }
+            case .updateCampaignProgress:
+                if let rawTargetID = task.targetCampaignID {
+                    let canonicalTargetID = database.resolveCanonicalDealID(for: rawTargetID)
+                    let result = await updateCampaignProgressFromInput(canonicalTargetID, text: task.rawText, imageURLs: imageURLs)
+                    if case .success = result {
+                        shouldDeleteRemoteTask = true
+                    } else {
+                        // Keep task if target campaign hasn't synced yet or AI analysis failed transiently.
+                        shouldDeleteRemoteTask = false
+                    }
+                } else {
+                    let outcome = await runQuickImport(text: task.rawText, imageURLs: imageURLs, sourceNote: task.sourceNote)
+                    if case .failed = outcome {
+                        shouldDeleteRemoteTask = false
+                    } else {
+                        shouldDeleteRemoteTask = true
+                    }
                 }
             }
-            syncCoordinator.deleteRemoteInboxTask(id: task.id)
+            if shouldDeleteRemoteTask {
+                syncCoordinator.deleteRemoteInboxTask(id: task.id)
+            }
         }
         notifySyncDirtyIfEnabled()
     }

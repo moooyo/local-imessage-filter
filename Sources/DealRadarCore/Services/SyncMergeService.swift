@@ -94,9 +94,20 @@ public enum SyncMergeService {
             // Non-deleted side was edited strictly after the tombstone -> resurrection wins.
         }
 
-        // 2. Scalar fields follow HLC / LWW (with preference for userEdited when versions tie).
-        let preferRemoteScalars = remoteIsNewer
-            || (cmp == .orderedSame && remote.userEdited && !local.userEdited)
+        // 2. Scalar fields follow HLC / LWW with a symmetric deterministic tie-breaker so
+        // `merge(a, b) == merge(b, a)` holds even when versions and `userEdited` flags tie.
+        let preferRemoteScalars: Bool
+        if remoteIsNewer {
+            preferRemoteScalars = true
+        } else if cmp == .orderedDescending {
+            preferRemoteScalars = false
+        } else if remote.userEdited != local.userEdited {
+            preferRemoteScalars = remote.userEdited
+        } else {
+            let localTieKey = "\(local.title)|\(local.benefitSummary)|\(local.contentHash)"
+            let remoteTieKey = "\(remote.title)|\(remote.benefitSummary)|\(remote.contentHash)"
+            preferRemoteScalars = remoteTieKey > localTieKey
+        }
         var merged = preferRemoteScalars ? remote : local
         let other = preferRemoteScalars ? local : remote
 
@@ -107,7 +118,8 @@ public enum SyncMergeService {
         merged.hlcTimestamp = latestHLC
         merged.userEdited = local.userEdited || remote.userEdited
         merged.isRead = local.isRead || remote.isRead
-        merged.discoveredAt = max(local.discoveredAt, remote.discoveredAt)
+        merged.discoveredAt = min(local.discoveredAt, remote.discoveredAt)
+        merged.imageFilePaths = unionOrderedPaths(merged.imageFilePaths, other.imageFilePaths)
 
         // 3. Monotonic redemption rule: `.used` wins over `.unused` unless `.unused` was explicitly
         // restored by the user strictly later (`userEdited == true` and strictly newer version).
@@ -155,8 +167,9 @@ public enum SyncMergeService {
         if p.periodKey == s.periodKey {
             out.currentValue = max(p.currentValue, s.currentValue)
             out.stage = maxStage(p.stage, s.stage)
-        } else if s.periodKey > p.periodKey {
-            // Lexicographically newer ISO period key (e.g. "2026-12" > "2026-11") wins deterministically.
+        } else if isPeriodKeyNewer(s.periodKey, than: p.periodKey) {
+            // Structured ISO period keys ("2026-12" > "2026-11") always outrank legacy/one-time `"once"`,
+            // avoiding the ASCII pitfall where `"once" > "2026-12"`.
             out.periodKey = s.periodKey
             out.currentValue = s.currentValue
             out.stage = s.stage
@@ -166,6 +179,24 @@ public enum SyncMergeService {
             out.stage = .completed
         }
         return out
+    }
+
+    private static func isPeriodKeyNewer(_ candidate: String, than existing: String) -> Bool {
+        let candIsISO = candidate.first?.isNumber == true
+        let existIsISO = existing.first?.isNumber == true
+        if candIsISO != existIsISO {
+            return candIsISO
+        }
+        return candidate > existing
+    }
+
+    private static func unionOrderedPaths(_ a: [String], _ b: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for path in (a + b).sorted() where !path.isEmpty && seen.insert(path).inserted {
+            result.append(path)
+        }
+        return result
     }
 
     private static func maxStage(_ a: CampaignStage, _ b: CampaignStage) -> CampaignStage {

@@ -168,6 +168,12 @@ struct DealRadarSyncTests {
         let record = try RemoteInboxCodec.encode(task: task, stagingDirectory: stagingDir)
         #expect(record.recordType == RemoteInboxCodec.recordType)
         #expect(RemoteInboxCodec.taskID(from: record.recordID) == task.id)
+        // Verify sensitive text/metadata reside in CloudKit encryptedValues (never plaintext fields).
+        #expect((record["schemaVersion"] as? Int64) == 2)
+        #expect(record["rawText"] == nil)
+        #expect(record["sourceNote"] == nil)
+        #expect(record["targetCampaignID"] == nil)
+        #expect((record.encryptedValues["encryptedTaskJSON"] as? Data) != nil)
 
         let decodedOnMac = try RemoteInboxCodec.decode(record: record, attachmentsDirectory: macDir)
         #expect(decodedOnMac.id == task.id)

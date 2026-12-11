@@ -33,8 +33,17 @@ public struct MessageGroundingHints: Sendable, Equatable {
 
     public func formattedForPrompt() -> String {
         var lines: [String] = []
+        // Shared carrier gateway `95516` sends SMS for both UnionPay (`中国银联`) and Cloud QuickPass (`云闪付`).
+        // Prefer the explicit `【云闪付】` bracket signature when present so payment-app offers aren't misrouted to cardNetwork.
+        let hasCloudQuickPassSignature = bracketSignatures.contains {
+            IssuerRegistry.matchKnownIssuer(rawIssuer: $0)?.canonicalName == "云闪付"
+        }
         if let senderIssuer {
-            lines.append("- 官方短号线索：\(senderIssuer.canonicalName)（\(senderIssuer.domain.displayName)）")
+            if senderIssuer.canonicalName == "中国银联" && hasCloudQuickPassSignature {
+                lines.append("- 官方短号线索：云闪付（支付平台）")
+            } else {
+                lines.append("- 官方短号线索：\(senderIssuer.canonicalName)（\(senderIssuer.domain.displayName)）")
+            }
         }
         if !bracketSignatures.isEmpty {
             let annotated = bracketSignatures.prefix(3).map { sig -> String in

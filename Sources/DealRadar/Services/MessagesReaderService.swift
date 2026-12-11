@@ -24,6 +24,22 @@ public enum MessagesPermissionStatus: Equatable, Sendable {
     case unavailable(String)
 }
 
+public struct MessagePage: Sendable {
+    public let messages: [IncomingMessage]
+    /// Highest raw SQLite `ROWID` scanned in this page, INCLUDING rows filtered out for empty text/attachments.
+    /// Advancing the live-monitoring watermark to `maxScannedRowID` prevents cursor livelocks on bursts of
+    /// audio/sticker/system messages.
+    public let maxScannedRowID: Int64
+    /// Total raw SQLite rows returned by the `LIMIT` query prior to empty-content filtering.
+    public let rawRowCount: Int
+
+    public init(messages: [IncomingMessage], maxScannedRowID: Int64, rawRowCount: Int) {
+        self.messages = messages
+        self.maxScannedRowID = maxScannedRowID
+        self.rawRowCount = rawRowCount
+    }
+}
+
 public final class MessagesReaderService: @unchecked Sendable {
     public static let defaultChatDBURL: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Messages/chat.db")
@@ -43,23 +59,42 @@ public final class MessagesReaderService: @unchecked Sendable {
     }
 
     public func checkPermission() -> MessagesPermissionStatus {
-        guard FileManager.default.fileExists(atPath: chatDBURL.path) else {
-            return .unavailable("未找到本机「信息」数据库（~/Library/Messages/chat.db）")
+        let fd = Darwin.open(chatDBURL.path, O_RDONLY)
+        if fd < 0 {
+            let err = errno
+            if err == ENOENT {
+                return .unavailable("未找到本机「信息」数据库（~/Library/Messages/chat.db）")
+            }
+            if err == EACCES || err == EPERM {
+                return .denied
+            }
+            return .unavailable("暂时无法打开「信息」数据库（errno \(err)）")
         }
+        Darwin.close(fd)
+
         var db: OpaquePointer?
         let rc = sqlite3_open_v2(chatDBURL.path, &db, SQLITE_OPEN_READONLY, nil)
         defer {
             if let db { sqlite3_close(db) }
         }
         guard rc == SQLITE_OK, let db else {
-            return .denied
+            return .unavailable("「信息」数据库暂时忙碌，请稍后重试")
         }
+        sqlite3_busy_timeout(db, 2_000)
         var stmt: OpaquePointer?
         let queryRC = sqlite3_prepare_v2(db, "SELECT MAX(ROWID) FROM message;", -1, &stmt, nil)
         defer {
             if let stmt { sqlite3_finalize(stmt) }
         }
-        if queryRC == SQLITE_OK, sqlite3_step(stmt) == SQLITE_ROW {
+        guard queryRC == SQLITE_OK else {
+            return .unavailable("「信息」数据库暂时不可读（SQLite \(queryRC)）")
+        }
+        let stepRC = sqlite3_step(stmt)
+        if stepRC == SQLITE_ROW || stepRC == SQLITE_DONE {
+            return .authorized
+        }
+        if stepRC == SQLITE_BUSY || stepRC == SQLITE_LOCKED {
+            // POSIX open succeeded (FDA is granted); Messages daemon is transiently checkpointing WAL.
             return .authorized
         }
         return .denied
@@ -116,7 +151,7 @@ public final class MessagesReaderService: @unchecked Sendable {
         }
     }
 
-    public func fetchMessages(afterRowID: Int64, limit: Int = 200) throws -> [IncomingMessage] {
+    public func fetchMessagePage(afterRowID: Int64, limit: Int = 200) throws -> MessagePage {
         try withReadOnlyDB { db in
             // Intentionally queries the full `message` table (including unknown senders and filtered/spam messages).
             let sql = """
@@ -142,8 +177,18 @@ public final class MessagesReaderService: @unchecked Sendable {
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_int64(stmt, 1, afterRowID)
             sqlite3_bind_int(stmt, 2, Int32(limit))
-            return readMessages(stmt: stmt, db: db)
+            return try readMessagePage(stmt: stmt, db: db, fallbackRowID: afterRowID)
         }
+    }
+
+    public func fetchMessagePageAsync(afterRowID: Int64, limit: Int = 200) async throws -> MessagePage {
+        try await Task.detached(priority: .userInitiated) {
+            try self.fetchMessagePage(afterRowID: afterRowID, limit: limit)
+        }.value
+    }
+
+    public func fetchMessages(afterRowID: Int64, limit: Int = 200) throws -> [IncomingMessage] {
+        try fetchMessagePage(afterRowID: afterRowID, limit: limit).messages
     }
 
     public func fetchMessagesAsync(afterRowID: Int64, limit: Int = 200) async throws -> [IncomingMessage] {
@@ -208,7 +253,7 @@ public final class MessagesReaderService: @unchecked Sendable {
                 sqlite3_bind_int64(stmt, 2, Self.appleNanoseconds(from: endDate))
                 sqlite3_bind_int(stmt, 3, Int32(limit))
             }
-            return readMessages(stmt: stmt, db: db).reversed()
+            return try readMessagePage(stmt: stmt, db: db, fallbackRowID: 0).messages.reversed()
         }
     }
 
@@ -328,7 +373,7 @@ public final class MessagesReaderService: @unchecked Sendable {
         return try body(db)
     }
 
-    private func readMessages(stmt: OpaquePointer?, db: OpaquePointer) -> [IncomingMessage] {
+    private func readMessagePage(stmt: OpaquePointer?, db: OpaquePointer, fallbackRowID: Int64) throws -> MessagePage {
         struct RawRow {
             let rowID: Int64
             let guid: String
@@ -338,8 +383,11 @@ public final class MessagesReaderService: @unchecked Sendable {
         }
 
         var rawRows: [RawRow] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var maxScannedRowID = fallbackRowID
+        var stepRC = sqlite3_step(stmt)
+        while stepRC == SQLITE_ROW {
             let rowID = sqlite3_column_int64(stmt, 0)
+            maxScannedRowID = max(maxScannedRowID, rowID)
             let guid = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
             let sender = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? "未知发件人"
 
@@ -364,9 +412,17 @@ public final class MessagesReaderService: @unchecked Sendable {
                 text: text,
                 date: date
             ))
+            stepRC = sqlite3_step(stmt)
         }
 
-        guard !rawRows.isEmpty else { return [] }
+        // Explicitly reject non-SQLITE_DONE termination so transient locks / IO errors never silently truncate pages.
+        guard stepRC == SQLITE_DONE else {
+            throw sqliteError(db)
+        }
+
+        guard !rawRows.isEmpty else {
+            return MessagePage(messages: [], maxScannedRowID: maxScannedRowID, rawRowCount: 0)
+        }
 
         // Batch-load image attachments in chunks of 500 rowIDs to eliminate N+1 SQLite queries.
         let attachmentsByRowID = fetchImageAttachmentsBatch(forMessageRowIDs: rawRows.map(\.rowID), db: db)
@@ -387,7 +443,7 @@ public final class MessagesReaderService: @unchecked Sendable {
                 attachmentPaths: attachments
             ))
         }
-        return messages
+        return MessagePage(messages: messages, maxScannedRowID: maxScannedRowID, rawRowCount: rawRows.count)
     }
 
     private func fetchImageAttachmentsBatch(forMessageRowIDs rowIDs: [Int64], db: OpaquePointer) -> [Int64: [String]] {

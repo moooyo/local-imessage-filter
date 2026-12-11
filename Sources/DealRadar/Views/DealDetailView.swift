@@ -549,6 +549,10 @@ struct DealDetailView: View {
                             ruleCardLast4Text = rules.allowedCardLast4s.sorted().joined(separator: ",")
                             ruleMinAmountText = rules.minSingleAmount.map { formatPlainNumber($0) } ?? ""
                         }
+                        .onChange(of: deal.id) { _, _ in
+                            ruleCardLast4Text = rules.allowedCardLast4s.sorted().joined(separator: ",")
+                            ruleMinAmountText = rules.minSingleAmount.map { formatPlainNumber($0) } ?? ""
+                        }
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "creditcard.viewfinder")

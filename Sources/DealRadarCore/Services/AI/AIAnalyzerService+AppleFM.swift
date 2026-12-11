@@ -320,11 +320,30 @@ extension AIAnalyzerService {
         do {
             return try await runOnce(body: promptBody)
         } catch {
-            guard Self.isGuardrailError(error) else {
-                throw error
+            if Self.isGuardrailError(error) {
+                let sanitized = Self.maskSensitiveTokensForGuardrailRetry(promptBody)
+                return try await runOnce(body: sanitized)
             }
-            let sanitized = Self.maskSensitiveTokensForGuardrailRetry(promptBody)
-            return try await runOnce(body: sanitized)
+            if Self.isTransientDecodingError(error) {
+                // On-device guided generation occasionally hits a transient decoding boundary error;
+                // retry once on a fresh session with slightly more token headroom.
+                let expandedOptions = GenerationOptions(
+                    samplingMode: .greedy,
+                    maximumResponseTokens: (options.maximumResponseTokens ?? 256) + 128
+                )
+                let session = LanguageModelSession(model: model, instructions: instructions)
+                if #available(macOS 27.0, iOS 27.0, *), model.capabilities.contains(.vision), !imageURLs.isEmpty {
+                    let images = Array(imageURLs.prefix(3))
+                    return try await session.respond(generating: type, options: expandedOptions) {
+                        promptBody
+                        for imageURL in images {
+                            Attachment(imageURL: imageURL)
+                        }
+                    }.content
+                }
+                return try await session.respond(to: promptBody, generating: type, options: expandedOptions).content
+            }
+            throw error
         }
     }
 
@@ -334,6 +353,13 @@ extension AIAnalyzerService {
         }
         let desc = error.localizedDescription.lowercased()
         return desc.contains("unsafe") || desc.contains("guardrail")
+    }
+
+    private static func isTransientDecodingError(_ error: Error) -> Bool {
+        if case LanguageModelSession.GenerationError.decodingFailure = error {
+            return true
+        }
+        return error.localizedDescription.lowercased().contains("failed to parse generated content")
     }
 
     /// Masks URLs (`[URL_1]`, `[URL_2]`, ...) and card last-4 patterns so benign bank SMS links do not trigger

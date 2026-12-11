@@ -149,7 +149,7 @@ extension AIAnalyzerService {
             "6. nonTargetBrandPromo：非四类目标机构的商品或服务促销，如电信运营商（中国电信/移动/联通）、外卖餐饮（美团外卖）、零售药房与电商商城（京东买药/抖音商城）、酒店（希尔顿）、票务（淘票票）、铁路（12306）。注意：美团外卖/京东买药/抖音商城属于商品外卖零售(nonTargetBrandPromo)，只有明确写美团支付/京东支付/抖音支付才属支付平台。",
             "7. routinePointsOrAccountNoise：验证码、消费动账、账单/还款提醒、取件码、无具体银行或航司官方署名的陌生积分兑换通知、或仅消耗用户自有积分按常规比例抵现/在积分商城用数万积分兑换实物商品（如日用品/保温杯/小家电，无额外加赠补贴）。",
             "归属规则：地方分行归总行；第三方代发银行持卡人权益归出资银行(bank)；银行针对某支付渠道发起的活动归该银行(bank)；云闪付App活动归云闪付(payment)，中国银联官方活动归中国银联(cardNetwork)。",
-            "活动与奖励区分（关键）：① 只要领奖前必须先去累计消费满X元/满X笔/乘机满X次/每周每月刷卡达标，或报名后消费达标再发奖（哪怕奖品叫立减金/红包/E卡/里程），offerKind 必须为 campaign；② 只要已经达标（如“恭喜达标/已完成目标/奖励已解锁”）、已发来券码或口令、点击链接即可直接领取立减券、或里程/券即将到期提醒，offerKind 必须为 reward。"
+            "活动与奖励区分（关键）：① 只要领奖前必须先去累计消费满X元/满X笔、报名并乘坐航班满X次/飞满X航段、刷卡累计满X里程/积分、或每周每月刷卡达标再发奖（哪怕奖品叫立减金/红包/E卡/里程/积分），offerKind 必须为 campaign；② 只要已经达标（如“恭喜达标/已完成目标/奖励已解锁”）、已发来券码或口令、点击链接即可直接领取立减券、或里程/券即将到期提醒，offerKind 必须为 reward。"
         ]
 
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -440,10 +440,14 @@ extension AIAnalyzerService {
                 resolvedOfferKind = .reward
             }
         } else if effectiveIsDeal && resolvedOfferKind == .reward && !hasDirectRedeemCode && !effectiveIsCompletionNotice {
-            // Promote enrollment-gated spend-progression screenshots (e.g. "消费进阶" + "点击报名") to Campaign.
+            // Promote enrollment-gated spend-progression, flight-count, and mileage-accumulation tasks to Campaign.
             let isSpendEnrollmentCampaign = combinedSource.contains("报名")
                 && (combinedSource.contains("消费进阶") || combinedSource.contains("累计消费") || combinedSource.contains("消费达标") || combinedSource.contains("刷卡达标"))
-            if isSpendEnrollmentCampaign {
+            let isFlightOrMileageAccumulationCampaign = combinedSource.range(
+                of: #"(?:(?:报名[^\n]{0,12})?(?:乘坐|搭乘|飞行)[^\n]{0,16}(?:满|达)\s*\d+\s*(?:次|个?航段)|飞满\s*\d+\s*(?:次|个?航段)|刷卡累计\s*\d[\d,\.]*\s*(?:里程|积分))"#,
+                options: .regularExpression
+            ) != nil
+            if isSpendEnrollmentCampaign || isFlightOrMileageAccumulationCampaign {
                 resolvedOfferKind = .campaign
             }
         }
@@ -522,6 +526,34 @@ extension AIAnalyzerService {
             }
 
             let cleanedReward = rewardDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveRewardDescription: String = {
+                if !cleanedReward.isEmpty {
+                    // When a multi-tier campaign's summary omits concrete figures while the top tier states them,
+                    // prefer the top tier's concrete reward so users see the actual payout amount.
+                    let hasDigit = cleanedReward.rangeOfCharacter(from: .decimalDigits) != nil
+                    if !hasDigit, let topTierReward = parsedTiers.last?.rewardDescription, !topTierReward.isEmpty {
+                        return topTierReward
+                    }
+                    return cleanedReward
+                }
+                if let topTierReward = parsedTiers.last?.rewardDescription, !topTierReward.isEmpty {
+                    return topTierReward
+                }
+                return benefitSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+            }()
+            let effectivePayoutTiming: String = {
+                let cleaned = payoutTiming.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { return cleaned }
+                // Backfill explicit payout timing clause from source text if a promoted campaign bypassed 2B campaign schema.
+                if let regex = try? NSRegularExpression(
+                    pattern: #"((?:次月\d{1,2}日|次月月底|活动结束后\d+个?(?:工作日|自然日|天)|达标后\d+个?(?:工作日|天))[^\n，,。；;]{0,12}(?:入账|到账|发放|领取))"#
+                ),
+                   let match = regex.firstMatch(in: combinedSource, range: NSRange(combinedSource.startIndex..<combinedSource.endIndex, in: combinedSource)),
+                   let r = Range(match.range(at: 1), in: combinedSource) {
+                    return String(combinedSource[r])
+                }
+                return ""
+            }()
             let initialStage: CampaignStage = (combinedSource.contains("报名") && !effectiveIsCompletionNotice) ? .pendingEnrollment : .inProgress
 
             let inferredRules = TransactionCampaignMatcher.inferDefaultRules(
@@ -538,8 +570,8 @@ extension AIAnalyzerService {
                 currentValue: 0,
                 targetValue: effectiveTarget,
                 tiers: parsedTiers,
-                rewardDescription: cleanedReward.isEmpty ? benefitSummary.trimmingCharacters(in: .whitespacesAndNewlines) : cleanedReward,
-                payoutTiming: payoutTiming.trimmingCharacters(in: .whitespacesAndNewlines),
+                rewardDescription: effectiveRewardDescription,
+                payoutTiming: effectivePayoutTiming,
                 periodKey: recurrence.currentPeriodKey(date: input.receivedAt),
                 autoMatchRules: inferredRules
             )
@@ -626,7 +658,18 @@ extension AIAnalyzerService {
             "用户通知", "系统通知", "扣除提示", "余额变动", "积分通知",
             "品兑好货", "积分商城", "未知", "未知机构", "未注明机构", "其他"
         ]
-        return blocked.contains(compact)
+        if blocked.contains(compact) {
+            return true
+        }
+        // Reject unbranded generic center/notification placeholders (e.g. "积分服务中心", "权益中心提醒")
+        // unless they match a real institution in `IssuerRegistry`.
+        if IssuerRegistry.matchKnownIssuer(rawIssuer: compact) == nil {
+            let genericPatterns = ["服务中心", "权益中心", "积分中心", "兑换中心", "客服中心", "中心提醒", "官方通知"]
+            if genericPatterns.contains(where: { compact.hasSuffix($0) || compact == $0 }) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Deterministic guard correcting small-model (3B) over-classification of instant vouchers/earned perks as campaigns.
@@ -880,22 +923,37 @@ extension AIAnalyzerService {
         currentIssuer: String,
         currentDomain: DealDomain
     ) -> (issuerName: String, domain: DealDomain)? {
-        // Resolve the strongest deterministic institution candidate (official shortcode first, then 【signature】).
+        // Resolve the strongest deterministic institution candidate.
+        // Shared carrier gateway `95516` serves both `中国银联` (card network) and `云闪付` (payment platform),
+        // so an explicit `【云闪付】` bracket signature takes precedence over `95516`.
         let candidate: (issuerName: String, domain: DealDomain)? = {
+            let bracketCandidate: (issuerName: String, domain: DealDomain)? = {
+                for sig in hints.bracketSignatures {
+                    if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: sig) {
+                        return (known.canonicalName, known.domain)
+                    }
+                }
+                return nil
+            }()
             if let senderIssuer = hints.senderIssuer {
+                if senderIssuer.canonicalName == "中国银联",
+                   let bracket = bracketCandidate,
+                   bracket.issuerName == "云闪付" {
+                    return bracket
+                }
                 return (senderIssuer.canonicalName, senderIssuer.domain)
             }
-            for sig in hints.bracketSignatures {
-                let resolved = IssuerRegistry.resolve(rawIssuer: sig, modelDomain: currentDomain)
-                if IssuerRegistry.allIssuers.contains(where: { $0.canonicalName == resolved.issuerName }) {
-                    return resolved
-                }
-            }
-            return nil
+            return bracketCandidate
         }()
 
         guard let grounded = candidate, grounded.issuerName != currentIssuer else {
             return nil
+        }
+
+        // Special case: if `95516` caused the model to emit `中国银联` while the explicit bracket signature is `【云闪付】`,
+        // override deterministically with `云闪付`.
+        if grounded.issuerName == "云闪付" && currentIssuer == "中国银联" {
+            return grounded
         }
 
         // If the model's emitted issuer actually appears in the message (e.g., co-branded or partner-delivered perk),
@@ -933,6 +991,17 @@ extension AIAnalyzerService {
         let countVal = Double(cleanedText[numRange]),
         countVal > 0 {
             return (.count, countVal, false)
+        }
+
+        // 1b. Explicit mileage/points accumulation target (e.g., "刷卡累计1500里程额外加赠500里程").
+        if let milesRegex = try? NSRegularExpression(
+            pattern: #"(?:刷卡|消费)?(?:累计|满|达)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:里程|积分|积点)"#
+        ),
+        let match = milesRegex.firstMatch(in: cleanedText, range: nsRange),
+        let numRange = Range(match.range(at: 1), in: cleanedText),
+        let milesVal = Double(String(cleanedText[numRange]).replacingOccurrences(of: ",", with: "")),
+        milesVal > 0 {
+            return (.points, milesVal, false)
         }
 
         // 2. Explicit spend-amount thresholds (e.g., "满5000元赠20元...满20000元赠88元", "spend $500 USD").

@@ -975,6 +975,15 @@ public final class DatabaseService: @unchecked Sendable {
                     resolvedForDiff.hlcTimestamp = nil
                     remoteForDiff.hlcTimestamp = nil
                 }
+                // Normalize sub-second date precision to whole seconds (matching ISO-8601 JSON encoding)
+                // so sub-second rounding differences never trigger spurious CloudKit push-back loops.
+                func truncSec(_ d: Date) -> Date { Date(timeIntervalSince1970: floor(d.timeIntervalSince1970)) }
+                resolvedForDiff.discoveredAt = truncSec(resolvedForDiff.discoveredAt)
+                remoteForDiff.discoveredAt = truncSec(remoteForDiff.discoveredAt)
+                resolvedForDiff.updatedAt = truncSec(resolvedForDiff.updatedAt)
+                remoteForDiff.updatedAt = truncSec(remoteForDiff.updatedAt)
+                resolvedForDiff.deletedAt = resolvedForDiff.deletedAt.map(truncSec)
+                remoteForDiff.deletedAt = remoteForDiff.deletedAt.map(truncSec)
                 needsPushBack = (resolvedForDiff != remoteForDiff)
             } else {
                 resolved = remote

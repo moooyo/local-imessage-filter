@@ -36,13 +36,13 @@ extension DealStore {
 
         for _ in 0..<maxPagesPerPoll {
             guard settings.messagesMonitoringEnabled, scanProgress == nil else { break }
-            guard let newMessages = try? await messagesReader.fetchMessagesAsync(afterRowID: cursor, limit: pageSize),
-                  !newMessages.isEmpty else {
+            guard let page = try? await messagesReader.fetchMessagePageAsync(afterRowID: cursor, limit: pageSize),
+                  page.rawRowCount > 0 else {
                 break
             }
 
-            var maxRowID = cursor
-            for message in newMessages {
+            var maxRowID = max(cursor, page.maxScannedRowID)
+            for message in page.messages {
                 maxRowID = max(maxRowID, message.rowID)
                 // Strictly local (<1ms) transaction progress check runs non-exclusively alongside offer scanning.
                 _ = ingestTransactionFromMessage(message)
@@ -53,7 +53,7 @@ extension DealStore {
             }
             cursor = maxRowID
             try? database.saveLastMessageRowID(cursor)
-            if newMessages.count < pageSize {
+            if page.rawRowCount < pageSize {
                 break
             }
         }

@@ -270,6 +270,16 @@ struct DealRadarP0ArchitectureTests {
             "http://172.16.0.5/internal",
             "http://169.254.169.254/latest/meta-data/",
             "http://[::1]:11434/api",
+            "http://[::ffff:127.0.0.1]/admin",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://0177.0.0.1/secret",
+            "http://0x7f000001/secret",
+            "http://2130706433/secret",
+            "http://127.1/secret",
+            "http://localhost./admin",
+            "http://my-mac.local.:3000/",
+            "http://[fe90::1]/link-local",
+            "http://[fc00::1]/ula",
             "http://my-mac.local:3000/"
         ]
         for raw in unsafeURLs {
@@ -280,12 +290,55 @@ struct DealRadarP0ArchitectureTests {
         let safeURLs = [
             "https://cmbchina.com/promo",
             "https://dpurl.cn/demo88",
-            "http://95559.com.cn/activity"
+            "http://95559.com.cn/activity",
+            "https://fcm.googleapis.com/fcm/send",
+            "https://fdic.gov/resources"
         ]
         for raw in safeURLs {
             let url = URL(string: raw)!
             #expect(URLMetadataService.isSafeExternalURL(url) == true, "Should allow public URL: \(raw)")
         }
+    }
+
+    @Test("MessagesReaderService.fetchMessagePage advances maxScannedRowID past 120 empty/audio rows without livelock")
+    func messagesReaderCursorDoesNotLivelockOnEmptyRows() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-cursor-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("chat.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+        defer { if let db { sqlite3_close(db) } }
+
+        let schema = """
+        CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+        CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, handle_id INTEGER, text TEXT, attributedBody BLOB, date INTEGER, is_from_me INTEGER, associated_message_type INTEGER);
+        CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, filename TEXT, mime_type TEXT);
+        CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+        INSERT INTO handle (ROWID, id) VALUES (1, '95555');
+        """
+        #expect(sqlite3_exec(db, schema, nil, nil, nil) == SQLITE_OK)
+        let baseNS = MessagesReaderService.appleNanoseconds(from: Date())
+        for i in 1...120 {
+            let sql = "INSERT INTO message (ROWID, guid, handle_id, text, date, is_from_me, associated_message_type) VALUES (\(i), 'empty-\(i)', 1, '', \(baseNS + Int64(i)), 0, 0);"
+            #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        }
+        let realSQL = "INSERT INTO message (ROWID, guid, handle_id, text, date, is_from_me, associated_message_type) VALUES (121, 'real-121', 1, '【招商银行】满100减30', \(baseNS + 121), 0, 0);"
+        #expect(sqlite3_exec(db, realSQL, nil, nil, nil) == SQLITE_OK)
+
+        let reader = MessagesReaderService(chatDBURL: dbURL)
+        let page1 = try reader.fetchMessagePage(afterRowID: 0, limit: 100)
+        #expect(page1.messages.isEmpty)
+        #expect(page1.rawRowCount == 100)
+        #expect(page1.maxScannedRowID == 100)
+
+        let page2 = try reader.fetchMessagePage(afterRowID: page1.maxScannedRowID, limit: 100)
+        #expect(page2.rawRowCount == 21)
+        #expect(page2.maxScannedRowID == 121)
+        #expect(page2.messages.count == 1)
+        #expect(page2.messages[0].rowID == 121)
     }
 
     @Test("Gemini endpoint URL never leaks API key in query string")

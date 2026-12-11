@@ -266,6 +266,32 @@ struct DealRadarTransactionAutoProgressTests {
         #expect(bankEvent?.dedupHash == alipayEvent?.dedupHash)
     }
 
+    @Test("TransactionExtractorService does not capture years or amounts as cardLast4, scrubs colon balances, and avoids NUCC->UnionPay misattribution")
+    func transactionExtractorHardeningRegressions() {
+        let receivedAt = makeDate(year: 2026, month: 4, day: 12, hour: 15, minute: 0)
+
+        let noLast4Event = TransactionExtractorService.extract(
+            sender: "95555",
+            text: "【招商银行】您账户于2026年04月12日信用卡消费1000元，余额：12,345.67元，可用额度: 48,500.00元。",
+            receivedAt: receivedAt,
+            sourceMessageID: "msg:no-last4"
+        )
+        #expect(noLast4Event != nil)
+        #expect(noLast4Event?.cardLast4 == nil) // Must NOT capture "2026" or "1000"!
+        #expect(noLast4Event?.amount == 1000.0)
+        #expect(noLast4Event?.sanitizedSnippet.contains("12,345.67") == false)
+        #expect(noLast4Event?.sanitizedSnippet.contains("48,500.00") == false)
+
+        let nuccEvent = TransactionExtractorService.extract(
+            sender: "95555",
+            text: "【招商银行】您尾号8848信用卡通过网联快捷支付消费人民币68.00元。",
+            receivedAt: receivedAt,
+            sourceMessageID: "msg:nucc"
+        )
+        #expect(nuccEvent != nil)
+        #expect(nuccEvent?.channel != .unionPay)
+    }
+
     // MARK: - 2. Hard Negative Rejection
 
     @Test("Rejects OTPs, pickup codes, billing statements, repayment notices, and pure promos")
@@ -278,7 +304,11 @@ struct DealRadarTransactionAutoProgressTests {
             ("95533", "【建设银行】您尾号1234信用卡已自动还款人民币3000.00元，还款成功。"),
             ("95558", "【中信银行】您的信用卡临时额度调整申请已通过，可用额度提升至50000元。"),
             ("95555", "【招商银行】4月信用卡消费满5000元返50元刷卡金！点击报名 https://cmb.cn/demo"),
-            ("13800138000", "今天中午吃饭花了50元，一会儿转给你。")
+            ("13800138000", "今天中午吃饭花了50元，一会儿转给你。"),
+            ("95555", "【招商银行】您尾号8848信用卡消费人民币500.00元失败，可用额度不足。"),
+            ("95588", "【中国工商银行】您尾号5678借记卡04月12日跨行交易转入人民币5000.00元。"),
+            ("95533", "【中国建设银行】您尾号1234储蓄卡ATM交易取款1000.00元。"),
+            ("95555", "【招商银行】您尾号8848信用卡在酒店预授权人民币2000.00元。")
         ]
 
         for (index, testCase) in negativeCases.enumerated() {

@@ -15,7 +15,11 @@ public enum TransactionExtractorService {
         "账单已出", "本期账单", "账单金额", "最低还款", "应还金额", "最后还款日",
         "还款成功", "自动还款", "已还款", "还清", "账单分期", "分期申请",
         "授信额度", "额度调整", "临时额度", "固定额度", "调额", "提额",
-        "信用卡申请", "已批核", "已寄出", "核卡成功", "激活卡片"
+        "信用卡申请", "已批核", "已寄出", "核卡成功", "激活卡片",
+        // Declined, failed, pre-authorization, income, transfer, and cash withdrawal alerts are NOT settled spend.
+        "交易失败", "扣款失败", "支付失败", "消费失败", "余额不足", "额度不足",
+        "预授权", "已拒绝", "待支付", "转入", "存入", "工资", "代发",
+        "取现", "提现", "取款", "转账", "汇款", "结息", "利息"
     ]
 
     private static let reversalVerbs: [String] = [
@@ -48,13 +52,13 @@ public enum TransactionExtractorService {
 
     private static let balanceAndLimitRegexes: [NSRegularExpression] = [
         try! NSRegularExpression(
-            pattern: #"[，,。；;\s]*(?:活期|当前|账户|卡内|账面|可用)?余额(?:为|人民币|RMB|CNY|¥)?\s*[\d,]+(?:\.\d{1,2})?\s*(?:元|人民币|RMB|CNY|美元|USD|港币|HKD)?"#
+            pattern: #"[，,。；;\s]*(?:活期|当前|账户|卡内|账面|可用)?余额[：:\s为]*(?:人民币|RMB|CNY|¥|\$)?\s*-?[\d,]+(?:\.\d{1,2})?\s*(?:元|人民币|RMB|CNY|美元|USD|港币|HKD)?"#
         ),
         try! NSRegularExpression(
-            pattern: #"[，,。；;\s]*(?:当前|最新|剩余)?可用(?:信用)?额度(?:为|人民币|RMB|CNY|¥)?\s*[\d,]+(?:\.\d{1,2})?\s*(?:元|人民币|RMB|CNY|美元|USD|港币|HKD)?"#
+            pattern: #"[，,。；;\s]*(?:当前|最新|剩余)?可用(?:信用)?额度[：:\s为]*(?:人民币|RMB|CNY|¥|\$)?\s*-?[\d,]+(?:\.\d{1,2})?\s*(?:元|人民币|RMB|CNY|美元|USD|港币|HKD)?"#
         ),
         try! NSRegularExpression(
-            pattern: #"[，,。；;\s]*(?:剩余|当前)?信用额度(?:为|人民币|RMB|CNY|¥)?\s*[\d,]+(?:\.\d{1,2})?\s*(?:元|人民币|RMB|CNY|美元|USD|港币|HKD)?"#
+            pattern: #"[，,。；;\s]*(?:剩余|当前)(?:信用)?额度[：:\s为]*(?:人民币|RMB|CNY|¥|\$)?\s*-?[\d,]+(?:\.\d{1,2})?\s*(?:元|人民币|RMB|CNY|美元|USD|港币|HKD)?"#
         )
     ]
 
@@ -70,10 +74,11 @@ public enum TransactionExtractorService {
         pattern: #"(?:(?:累计|单笔|每)?(?:消费|刷卡|支付|付款|交易)(?:满|达标|达|即|享|送|返|领|抽|赢)|刷卡金|消费金|消费券|支付券|支付密码|交易密码|立减金)"#
     )
 
+    /// Requires explicit card-tail markers or punctuation separators (never matching years like `2026年` or amounts like `1000元`).
     private static let cardLast4Regexes: [NSRegularExpression] = [
-        try! NSRegularExpression(pattern: #"(?:尾号|尾数|卡号|账户|账号|帐号)[^\d]{0,4}(\d{4})(?!\d)"#),
-        try! NSRegularExpression(pattern: #"(?:信用卡|借记卡|储蓄卡|龙卡|银行卡|卡)[^\d]{0,2}(\d{4})(?!\d)"#),
-        try! NSRegularExpression(pattern: #"\*+(\d{4})(?!\d)"#)
+        try! NSRegularExpression(pattern: #"(?:尾号|尾数|末四位|卡号后四位)[：:\s为\*]{0,3}(\d{4})(?!\d)(?![年元])"#),
+        try! NSRegularExpression(pattern: #"(?:卡号|账户|账号|帐号|信用卡|借记卡|储蓄卡|龙卡|银行卡)[：:\s（(\*]{0,2}(\d{4})(?!\d)(?![年元美港日欧\.])"#),
+        try! NSRegularExpression(pattern: #"\*+(\d{4})(?!\d)(?![年元])"#)
     ]
 
     private static let prefixedAmountRegex = try! NSRegularExpression(
@@ -193,7 +198,7 @@ public enum TransactionExtractorService {
             return nil
         }
 
-        let cardLast4 = extractCardLast4(from: trimmed)
+        let cardLast4 = extractCardLast4(from: primaryClause)
         let channel = extractChannel(from: primaryClause, platformFallback: inferredPlatformChannel)
         let merchantName = extractMerchantName(from: primaryClause)
         let transactionTime = extractTransactionTime(from: primaryClause, receivedAt: receivedAt)
@@ -467,17 +472,19 @@ public enum TransactionExtractorService {
             || lowered.contains("wechat") || lowered.contains("tenpay") {
             return .wechatPay
         }
-        if text.contains("支付宝") || lowered.contains("alipay") || text.contains("蚂蚁") {
+        if text.contains("支付宝") || lowered.contains("alipay") || text.contains("蚂蚁花呗") || text.contains("蚂蚁借呗") {
             return .alipay
         }
-        if text.contains("云闪付") || text.contains("银联") || lowered.contains("unionpay") || text.contains("网联") {
+        // Note: "网联" (NUCC) clears WeChat Pay / Alipay transactions, NOT UnionPay / Cloud QuickPass.
+        if text.contains("云闪付") || text.contains("银联") || lowered.contains("unionpay") {
             return .unionPay
         }
         if let platformFallback {
             return platformFallback
         }
         let withoutRewardNouns = text.replacingOccurrences(of: "刷卡金", with: "")
-        if lowered.contains("pos") || withoutRewardNouns.contains("刷卡") || text.contains("实体商户") {
+        let hasPOSWord = lowered.range(of: #"(?<![a-z])pos(?![a-z])"#, options: .regularExpression) != nil
+        if hasPOSWord || withoutRewardNouns.contains("刷卡") || text.contains("实体商户") {
             return .pos
         }
         if text.contains("快捷支付") || text.contains("网上支付") || text.contains("在线支付")

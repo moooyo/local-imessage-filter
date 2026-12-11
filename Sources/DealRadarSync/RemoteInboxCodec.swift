@@ -77,13 +77,28 @@ public enum RemoteInboxCodec {
             assets.append(CKAsset(fileURL: stagedURL))
         }
 
+        struct EncryptedTaskPayload: Codable {
+            let targetCampaignID: UUID?
+            let rawText: String
+            let sourceNote: String
+            let imageKeys: [String]
+        }
+
+        let encryptedPayload = EncryptedTaskPayload(
+            targetCampaignID: task.targetCampaignID,
+            rawText: task.rawText,
+            sourceNote: task.sourceNote,
+            imageKeys: assetKeys
+        )
+        let encryptedData = try JSONEncoder().encode(encryptedPayload)
+
+        record["schemaVersion"] = Int64(2) as CKRecordValue
         record["createdAt"] = task.createdAt as CKRecordValue
         record["intent"] = task.intent.rawValue as CKRecordValue
-        record["targetCampaignID"] = task.targetCampaignID?.uuidString as CKRecordValue?
-        record["rawText"] = task.rawText as CKRecordValue
-        record["sourceNote"] = task.sourceNote as CKRecordValue
         record["state"] = task.state.rawValue as CKRecordValue
-        record["imageKeys"] = assetKeys as CKRecordValue
+        // Encrypt all sensitive phone-captured SMS/poster text & metadata via CloudKit E2EE `encryptedValues`
+        // under a distinct key (`encryptedTaskJSON`) so CloudKit never throws `CKException` for key collision.
+        record.encryptedValues["encryptedTaskJSON"] = encryptedData
         if !assets.isEmpty {
             record["imageAssets"] = assets as CKRecordValue
         }
@@ -100,16 +115,36 @@ public enum RemoteInboxCodec {
             ])
         }
 
+        struct EncryptedTaskPayload: Codable {
+            let targetCampaignID: UUID?
+            let rawText: String
+            let sourceNote: String
+            let imageKeys: [String]
+        }
+
         let createdAt = (record["createdAt"] as? Date) ?? Date()
         let intentRaw = (record["intent"] as? String) ?? SharedInboxTask.Intent.importDeal.rawValue
         let intent = SharedInboxTask.Intent(rawValue: intentRaw) ?? .importDeal
-        let targetCampaignID = (record["targetCampaignID"] as? String).flatMap(UUID.init)
-        let rawText = (record["rawText"] as? String) ?? ""
-        let sourceNote = (record["sourceNote"] as? String) ?? "iPhone 卸载识别"
         let stateRaw = (record["state"] as? String) ?? RemoteInboxTask.State.pending.rawValue
         let state = RemoteInboxTask.State(rawValue: stateRaw) ?? .pending
 
-        let keys = (record["imageKeys"] as? [String]) ?? []
+        let targetCampaignID: UUID?
+        let rawText: String
+        let sourceNote: String
+        let keys: [String]
+
+        if let encryptedData = record.encryptedValues["encryptedTaskJSON"] as? Data,
+           let payload = try? JSONDecoder().decode(EncryptedTaskPayload.self, from: encryptedData) {
+            targetCampaignID = payload.targetCampaignID
+            rawText = payload.rawText
+            sourceNote = payload.sourceNote
+            keys = payload.imageKeys
+        } else {
+            targetCampaignID = (record["targetCampaignID"] as? String).flatMap(UUID.init)
+            rawText = (record["rawText"] as? String) ?? ""
+            sourceNote = (record["sourceNote"] as? String) ?? "iPhone 卸载识别"
+            keys = (record["imageKeys"] as? [String]) ?? []
+        }
         let assets = (record["imageAssets"] as? [CKAsset]) ?? []
         try FileManager.default.createDirectory(at: attachmentsDirectory, withIntermediateDirectories: true)
 

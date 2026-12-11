@@ -92,6 +92,7 @@ private struct DetailColumnView: View {
             if let logID = store.selectedLogID,
                let entry = sourceLogs.first(where: { $0.id == logID }) ?? store.scanLogs.first(where: { $0.id == logID }) {
                 ScanLogDetailView(store: store, entry: entry)
+                    .id(entry.id)
             } else {
                 ContentUnavailableView(
                     store.selectedDestination == .failedLogs ? "选择一条识别失败记录" : "选择一条扫描记录",
@@ -101,6 +102,7 @@ private struct DetailColumnView: View {
             }
         } else if let deal = store.selectedDeal {
             DealDetailView(store: store, deal: deal)
+                .id(deal.id)
         } else {
             VStack(spacing: 10) {
                 Image(systemName: "tag")
