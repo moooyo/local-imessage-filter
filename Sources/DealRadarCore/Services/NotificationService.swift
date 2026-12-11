@@ -3,7 +3,11 @@ import UserNotifications
 
 public final class NotificationService: Sendable {
     private var isBundledApp: Bool {
-        Bundle.main.bundleURL.pathExtension == "app"
+        #if os(iOS)
+        return true
+        #else
+        return Bundle.main.bundleURL.pathExtension == "app"
+        #endif
     }
 
     public init() {}

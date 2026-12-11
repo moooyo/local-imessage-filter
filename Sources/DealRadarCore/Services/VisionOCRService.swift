@@ -1,8 +1,12 @@
-import AppKit
+import CoreGraphics
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
+import ImageIO
 import Vision
+#if canImport(AppKit)
+import AppKit
+#endif
 
 public struct DetectedQRCode: Sendable, Equatable {
     public let payload: String
@@ -15,6 +19,14 @@ public struct DetectedQRCode: Sendable, Equatable {
 }
 
 public enum VisionOCRService {
+    /// Decodes a `CGImage` directly via ImageIO (cross-platform macOS + iOS, low memory footprint).
+    private static func loadCGImage(from url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
     public static func recognizeText(from imageURLs: [URL]) async -> String {
         guard !imageURLs.isEmpty else { return "" }
         var segments: [String] = []
@@ -27,8 +39,7 @@ public enum VisionOCRService {
     }
 
     public static func recognizeText(from imageURL: URL) async -> String? {
-        guard let image = NSImage(contentsOf: imageURL),
-              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        guard let cgImage = loadCGImage(from: imageURL) else {
             return nil
         }
 
@@ -70,8 +81,7 @@ public enum VisionOCRService {
     }
 
     public static func detectQRCodes(from imageURL: URL) async -> [String] {
-        guard let image = NSImage(contentsOf: imageURL),
-              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        guard let cgImage = loadCGImage(from: imageURL) else {
             return []
         }
 
@@ -93,8 +103,8 @@ public enum VisionOCRService {
         }
     }
 
-    /// Generates a sharp scannable QR code NSImage for any link or voucher string.
-    public static func generateQRCodeImage(from text: String, dimension: CGFloat = 180) -> NSImage? {
+    /// Generates a sharp scannable QR code `CGImage` (cross-platform macOS + iOS).
+    public static func generateQRCodeCGImage(from text: String, dimension: CGFloat = 180) -> CGImage? {
         guard let data = text.data(using: .utf8) else { return nil }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = data
@@ -104,9 +114,16 @@ public enum VisionOCRService {
         let scale = max(1, dimension / max(output.extent.width, 1))
         let transformed = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let context = CIContext()
-        guard let cgImage = context.createCGImage(transformed, from: transformed.extent) else {
+        return context.createCGImage(transformed, from: transformed.extent)
+    }
+
+    #if canImport(AppKit)
+    /// Generates a sharp scannable QR code `NSImage` for macOS views.
+    public static func generateQRCodeImage(from text: String, dimension: CGFloat = 180) -> NSImage? {
+        guard let cgImage = generateQRCodeCGImage(from: text, dimension: dimension) else {
             return nil
         }
         return NSImage(cgImage: cgImage, size: NSSize(width: dimension, height: dimension))
     }
+    #endif
 }

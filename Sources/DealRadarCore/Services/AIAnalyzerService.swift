@@ -52,6 +52,48 @@ public struct DealAnalysisResult: Sendable {
     public var needsReview: Bool
     public var ocrText: String
     public var providerName: String
+
+    public init(
+        isDeal: Bool,
+        offerKind: OfferKind,
+        campaignDetails: CampaignDetails? = nil,
+        isCompletionNotice: Bool = false,
+        completedCampaignHint: String = "",
+        confidence: Double,
+        reason: String,
+        issuerName: String,
+        domain: DealDomain,
+        title: String,
+        benefitSummary: String,
+        conditions: [String] = [],
+        startTime: Date? = nil,
+        expireTime: Date? = nil,
+        rawTimeText: String = "",
+        actionEntries: [ActionEntry] = [],
+        needsReview: Bool = false,
+        ocrText: String = "",
+        providerName: String = ""
+    ) {
+        self.isDeal = isDeal
+        self.offerKind = offerKind
+        self.campaignDetails = campaignDetails
+        self.isCompletionNotice = isCompletionNotice
+        self.completedCampaignHint = completedCampaignHint
+        self.confidence = confidence
+        self.reason = reason
+        self.issuerName = issuerName
+        self.domain = domain
+        self.title = title
+        self.benefitSummary = benefitSummary
+        self.conditions = conditions
+        self.startTime = startTime
+        self.expireTime = expireTime
+        self.rawTimeText = rawTimeText
+        self.actionEntries = actionEntries
+        self.needsReview = needsReview
+        self.ocrText = ocrText
+        self.providerName = providerName
+    }
 }
 
 public struct ProgressUpdateResult: Sendable {
@@ -458,7 +500,7 @@ public final class AIAnalyzerService: Sendable {
         let model = SystemLanguageModel.default
         switch model.availability {
         case .available:
-            if #available(macOS 27.0, *) {
+            if #available(macOS 27.0, iOS 27.0, *) {
                 return .available(
                     modelName: model.variant.displayName,
                     supportsVision: model.capabilities.contains(.vision),
@@ -481,7 +523,7 @@ public final class AIAnalyzerService: Sendable {
     }
 
     public func isApplePCCAvailable() -> Bool {
-        if #available(macOS 27.0, *) {
+        if #available(macOS 27.0, iOS 27.0, *) {
             return PrivateCloudComputeLanguageModel().isAvailable
         }
         return false
@@ -729,7 +771,7 @@ public final class AIAnalyzerService: Sendable {
                 let session = LanguageModelSession(model: model, instructions: splitInstructions)
                 let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 420)
                 let cards: [AFMOfferCard]
-                if #available(macOS 27.0, *), model.capabilities.contains(.vision), let firstImage = input.imageURLs.first {
+                if #available(macOS 27.0, iOS 27.0, *), model.capabilities.contains(.vision), let firstImage = input.imageURLs.first {
                     let resp = try await session.respond(generating: AFMOfferSplit.self, options: options) {
                         promptBody
                         Attachment(imageURL: firstImage)
@@ -742,7 +784,7 @@ public final class AIAnalyzerService: Sendable {
                 return formatUniqueCards(cards.map { ($0.issuerName, $0.title, $0.details) })
 
             case .applePCC:
-                guard #available(macOS 27.0, *) else { return [] }
+                guard #available(macOS 27.0, iOS 27.0, *) else { return [] }
                 let pcc = PrivateCloudComputeLanguageModel()
                 guard pcc.isAvailable else { return [] }
                 let session = LanguageModelSession(model: pcc, instructions: splitInstructions)
@@ -1032,7 +1074,7 @@ public final class AIAnalyzerService: Sendable {
         }
 
         let providerLabel: String
-        if #available(macOS 27.0, *) {
+        if #available(macOS 27.0, iOS 27.0, *) {
             providerLabel = "本机 Apple AI (\(model.variant.displayName))"
         } else {
             providerLabel = "本机 Apple AI"
@@ -1079,7 +1121,7 @@ public final class AIAnalyzerService: Sendable {
         let routeOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 160)
 
         let routed: AFMIntentAndKind
-        if #available(macOS 27.0, *), model.capabilities.contains(.vision), !input.imageURLs.isEmpty {
+        if #available(macOS 27.0, iOS 27.0, *), model.capabilities.contains(.vision), !input.imageURLs.isEmpty {
             let images = Array(input.imageURLs.prefix(3))
             let response = try await session.respond(generating: AFMIntentAndKind.self, options: routeOptions) {
                 promptBody
@@ -1289,7 +1331,7 @@ public final class AIAnalyzerService: Sendable {
         instructions: String,
         settings: AppSettings
     ) async throws -> DealAnalysisResult {
-        guard #available(macOS 27.0, *) else {
+        guard #available(macOS 27.0, iOS 27.0, *) else {
             throw NSError(domain: "DealRadar.AI", code: 501, userInfo: [
                 NSLocalizedDescriptionKey: "Apple 私有云计算需要 macOS 27 或更高版本"
             ])
@@ -2141,7 +2183,7 @@ public final class AIAnalyzerService: Sendable {
             let session = LanguageModelSession(model: model, instructions: instructions)
             let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 160)
             let extracted: AFMProgressExtraction
-            if #available(macOS 27.0, *), model.capabilities.contains(.vision), let firstImage = imageURLs.first {
+            if #available(macOS 27.0, iOS 27.0, *), model.capabilities.contains(.vision), let firstImage = imageURLs.first {
                 extracted = try await session.respond(generating: AFMProgressExtraction.self, options: options) {
                     promptBody
                     Attachment(imageURL: firstImage)

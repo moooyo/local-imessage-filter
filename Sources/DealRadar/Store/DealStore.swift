@@ -1,4 +1,5 @@
 import AppKit
+import DealRadarCore
 import Foundation
 import Observation
 import ServiceManagement

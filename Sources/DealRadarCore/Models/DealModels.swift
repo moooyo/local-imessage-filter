@@ -668,6 +668,13 @@ public struct DynamicIssuerTab: Identifiable, Hashable, Sendable {
     public let activeCount: Int
     public let totalCount: Int
 
+    public init(domain: DealDomain, name: String, activeCount: Int, totalCount: Int) {
+        self.domain = domain
+        self.name = name
+        self.activeCount = activeCount
+        self.totalCount = totalCount
+    }
+
     public var id: String { "\(domain.rawValue)::\(name)" }
 }
 

@@ -5,14 +5,24 @@ let package = Package(
     name: "DealRadar",
     defaultLocalization: "zh-Hans",
     platforms: [
-        .macOS(.v26)
+        .macOS(.v26),
+        .iOS(.v26)
     ],
     products: [
+        .library(name: "DealRadarCore", targets: ["DealRadarCore"]),
         .executable(name: "DealRadar", targets: ["DealRadar"])
     ],
     targets: [
+        .target(
+            name: "DealRadarCore",
+            path: "Sources/DealRadarCore",
+            linkerSettings: [
+                .linkedLibrary("sqlite3")
+            ]
+        ),
         .executableTarget(
             name: "DealRadar",
+            dependencies: ["DealRadarCore"],
             path: "Sources/DealRadar",
             linkerSettings: [
                 .linkedLibrary("sqlite3")
@@ -20,7 +30,7 @@ let package = Package(
         ),
         .testTarget(
             name: "DealRadarTests",
-            dependencies: ["DealRadar"],
+            dependencies: ["DealRadarCore", "DealRadar"],
             path: "Tests/DealRadarTests"
         )
     ]

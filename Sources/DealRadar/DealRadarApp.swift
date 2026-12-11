@@ -1,4 +1,5 @@
 import AppKit
+@_exported import DealRadarCore
 import SwiftUI
 
 @main

@@ -1,4 +1,4 @@
-import AppKit
+import CoreGraphics
 import Foundation
 import WebKit
 
@@ -208,7 +208,7 @@ public enum URLMetadataService {
             self.completion = completion
             let config = WKWebViewConfiguration()
             config.websiteDataStore = .nonPersistent()
-            let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 414, height: 896), configuration: config)
+            let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 414, height: 896), configuration: config)
             view.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50"
             self.webView = view
             super.init()
