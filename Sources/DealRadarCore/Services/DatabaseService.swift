@@ -1,10 +1,66 @@
 import Foundation
 import SQLite3
 
+/// Lightweight SQL-projected row for fast list rendering without decoding full JSON payloads.
+public struct DealSummaryRow: Identifiable, Hashable, Sendable {
+    public let id: UUID
+    public let offerKind: OfferKind
+    public let domain: DealDomain
+    public let issuerName: String
+    public let title: String
+    public let benefitSummary: String
+    public let status: DealStatus
+    public let campaignStage: CampaignStage?
+    public let expireTime: Date?
+    public let discoveredAt: Date
+    public let updatedAt: Date
+
+    public init(
+        id: UUID,
+        offerKind: OfferKind,
+        domain: DealDomain,
+        issuerName: String,
+        title: String,
+        benefitSummary: String,
+        status: DealStatus,
+        campaignStage: CampaignStage?,
+        expireTime: Date?,
+        discoveredAt: Date,
+        updatedAt: Date
+    ) {
+        self.id = id
+        self.offerKind = offerKind
+        self.domain = domain
+        self.issuerName = issuerName
+        self.title = title
+        self.benefitSummary = benefitSummary
+        self.status = status
+        self.campaignStage = campaignStage
+        self.expireTime = expireTime
+        self.discoveredAt = discoveredAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct SidebarIssuerAggregate: Hashable, Sendable {
+    public let domain: DealDomain
+    public let issuerName: String
+    public let activeCount: Int
+    public let totalCount: Int
+
+    public init(domain: DealDomain, issuerName: String, activeCount: Int, totalCount: Int) {
+        self.domain = domain
+        self.issuerName = issuerName
+        self.activeCount = activeCount
+        self.totalCount = totalCount
+    }
+}
+
 public final class DatabaseService: @unchecked Sendable {
     private let dbURL: URL
     private let queue = DispatchQueue(label: "com.dealradar.database")
     private var db: OpaquePointer?
+    private var localNodeID: String = ""
 
     private let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
@@ -62,7 +118,7 @@ public final class DatabaseService: @unchecked Sendable {
         try execute("PRAGMA busy_timeout = 3000;")
     }
 
-    private static let currentSchemaVersion = 6
+    private static let currentSchemaVersion = 7
 
     private func migrate() throws {
         try execute("""
@@ -105,8 +161,10 @@ public final class DatabaseService: @unchecked Sendable {
         try ensureColumnExists(table: "deals", column: "campaign_stage", definition: "TEXT")
         try ensureColumnExists(table: "deals", column: "expire_time", definition: "REAL")
         try ensureColumnExists(table: "deals", column: "updated_at", definition: "REAL NOT NULL DEFAULT 0")
+        try ensureColumnExists(table: "deals", column: "hlc_timestamp", definition: "TEXT")
         try ensureColumnExists(table: "deals", column: "is_deleted", definition: "INTEGER NOT NULL DEFAULT 0")
         try ensureColumnExists(table: "deals", column: "deleted_at", definition: "REAL")
+        try ensureColumnExists(table: "deals", column: "merged_into_id", definition: "TEXT")
         try ensureColumnExists(table: "deals", column: "sync_dirty", definition: "INTEGER NOT NULL DEFAULT 1")
         try ensureColumnExists(table: "deals", column: "ck_system_fields", definition: "BLOB")
         try ensureColumnExists(table: "deals", column: "ck_image_manifest", definition: "BLOB")
@@ -121,6 +179,63 @@ public final class DatabaseService: @unchecked Sendable {
             payload BLOB NOT NULL
         );
         """)
+
+        // Strictly local-only tables for "My Wallet" cards & transaction SMS auto-progress (never synced to CloudKit).
+        try execute("""
+        CREATE TABLE IF NOT EXISTS user_cards (
+            id TEXT PRIMARY KEY,
+            issuer_name TEXT NOT NULL,
+            card_last4 TEXT NOT NULL,
+            card_kind TEXT NOT NULL,
+            network TEXT,
+            product_name TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            payload BLOB NOT NULL
+        );
+        """)
+        try execute("""
+        CREATE TABLE IF NOT EXISTS transaction_events (
+            id TEXT PRIMARY KEY,
+            issuer_name TEXT NOT NULL,
+            card_last4 TEXT,
+            transaction_time REAL NOT NULL,
+            amount REAL NOT NULL,
+            currency TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            source_message_id TEXT,
+            dedup_hash TEXT NOT NULL,
+            payload BLOB NOT NULL
+        );
+        """)
+        try execute("""
+        CREATE TABLE IF NOT EXISTS transaction_matches (
+            id TEXT PRIMARY KEY,
+            transaction_id TEXT NOT NULL,
+            deal_id TEXT NOT NULL,
+            period_key TEXT NOT NULL,
+            delta_value REAL NOT NULL,
+            status TEXT NOT NULL,
+            matched_at REAL NOT NULL,
+            payload BLOB NOT NULL,
+            UNIQUE(transaction_id, deal_id, period_key)
+        );
+        """)
+        try execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_txn_source_msg ON transaction_events(source_message_id) WHERE source_message_id IS NOT NULL;")
+        try execute("CREATE INDEX IF NOT EXISTS idx_txn_dedup_hash ON transaction_events(dedup_hash);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_txn_issuer_time ON transaction_events(issuer_name, transaction_time DESC);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_txn_matches_deal ON transaction_matches(deal_id, matched_at DESC);")
+
+        // Ensure stable per-database HLC node identifier.
+        if let existingNodeData = loadKVSync(key: "hlc_node_id"),
+           let existingNode = String(data: existingNodeData, encoding: .utf8),
+           !existingNode.isEmpty {
+            self.localNodeID = existingNode
+        } else {
+            let generated = String(UUID().uuidString.prefix(8)).lowercased()
+            self.localNodeID = generated
+            try saveKVSync(key: "hlc_node_id", value: Data(generated.utf8))
+        }
 
         // Relational child tables for indexed lookup by voucher code / link / campaign progress history.
         try execute("""
@@ -372,6 +487,164 @@ public final class DatabaseService: @unchecked Sendable {
         }
     }
 
+    /// SQL-projected summary query reading indexed columns directly without decoding full JSON payloads.
+    public func queryDealSummaries(
+        domain: DealDomain? = nil,
+        status: DealStatus? = nil,
+        offerKind: OfferKind? = nil,
+        limit: Int = 500
+    ) throws -> [DealSummaryRow] {
+        try queue.sync {
+            var clauses: [String] = ["is_deleted = 0"]
+            var bindings: [String] = []
+
+            if let domain {
+                clauses.append("domain = ?")
+                bindings.append(domain.rawValue)
+            }
+            if let status {
+                clauses.append("status = ?")
+                bindings.append(status.rawValue)
+            }
+            if let offerKind {
+                clauses.append("offer_kind = ?")
+                bindings.append(offerKind.rawValue)
+            }
+
+            let whereSQL = "WHERE " + clauses.joined(separator: " AND ")
+            let sql = """
+            SELECT id, offer_kind, domain, issuer_name, title, benefit_summary,
+                   status, campaign_stage, expire_time, discovered_at, updated_at
+            FROM deals
+            \(whereSQL)
+            ORDER BY discovered_at DESC
+            LIMIT ?;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+
+            for (idx, value) in bindings.enumerated() {
+                bindText(stmt, index: Int32(idx + 1), value: value)
+            }
+            sqlite3_bind_int(stmt, Int32(bindings.count + 1), Int32(limit))
+
+            var rows: [DealSummaryRow] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idStr = sqlite3_column_text(stmt, 0),
+                      let uuid = UUID(uuidString: String(cString: idStr)),
+                      let kindStr = sqlite3_column_text(stmt, 1),
+                      let kind = OfferKind(rawValue: String(cString: kindStr)),
+                      let domainStr = sqlite3_column_text(stmt, 2),
+                      let dom = DealDomain(rawValue: String(cString: domainStr)),
+                      let issuerStr = sqlite3_column_text(stmt, 3),
+                      let titleStr = sqlite3_column_text(stmt, 4),
+                      let benefitStr = sqlite3_column_text(stmt, 5),
+                      let statusStr = sqlite3_column_text(stmt, 6),
+                      let st = DealStatus(rawValue: String(cString: statusStr)) else {
+                    continue
+                }
+                let stage: CampaignStage? = sqlite3_column_text(stmt, 7).flatMap { CampaignStage(rawValue: String(cString: $0)) }
+                let expire: Date? = sqlite3_column_type(stmt, 8) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 8))
+                let discovered = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 9))
+                let updated = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 10))
+                rows.append(DealSummaryRow(
+                    id: uuid,
+                    offerKind: kind,
+                    domain: dom,
+                    issuerName: String(cString: issuerStr),
+                    title: String(cString: titleStr),
+                    benefitSummary: String(cString: benefitStr),
+                    status: st,
+                    campaignStage: stage,
+                    expireTime: expire,
+                    discoveredAt: discovered,
+                    updatedAt: updated
+                ))
+            }
+            return rows
+        }
+    }
+
+    /// SQL-pushed `GROUP BY` sidebar aggregation avoiding full-table JSON decoding.
+    public func fetchSidebarIssuerCounts() throws -> [SidebarIssuerAggregate] {
+        try queue.sync {
+            let sql = """
+            SELECT domain, issuer_name,
+                   SUM(CASE WHEN status = 'unused' AND COALESCE(campaign_stage, '') != 'completed' THEN 1 ELSE 0 END) AS active_count,
+                   COUNT(*) AS total_count
+            FROM deals
+            WHERE is_deleted = 0 AND status != 'expired'
+            GROUP BY domain, issuer_name
+            ORDER BY active_count DESC, total_count DESC, issuer_name ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+
+            var result: [SidebarIssuerAggregate] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let domStr = sqlite3_column_text(stmt, 0),
+                      let dom = DealDomain(rawValue: String(cString: domStr)),
+                      let issuerStr = sqlite3_column_text(stmt, 1) else {
+                    continue
+                }
+                result.append(SidebarIssuerAggregate(
+                    domain: dom,
+                    issuerName: String(cString: issuerStr),
+                    activeCount: Int(sqlite3_column_int64(stmt, 2)),
+                    totalCount: Int(sqlite3_column_int64(stmt, 3))
+                ))
+            }
+            return result
+        }
+    }
+
+    /// Resolves any redirect tombstone chain (`merged_into_id`) to the canonical surviving deal UUID.
+    public func resolveCanonicalDealID(for id: UUID) -> UUID {
+        queue.sync {
+            CrossDeviceDedupService.resolveCanonicalID(for: id) { current in
+                let sql = "SELECT merged_into_id FROM deals WHERE id = ?1 LIMIT 1;"
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+                defer { sqlite3_finalize(stmt) }
+                bindText(stmt, index: 1, value: current.uuidString)
+                guard sqlite3_step(stmt) == SQLITE_ROW, let cStr = sqlite3_column_text(stmt, 0) else {
+                    return nil
+                }
+                return UUID(uuidString: String(cString: cStr))
+            }
+        }
+    }
+
+    /// Runs deterministic post-sync cross-device deduplication across active deals,
+    /// persisting merged canonical winners and redirect tombstones (`merged_into_id`) atomically.
+    @discardableResult
+    public func applyCrossDeviceDedup(now: Date = Date()) throws -> [CrossDeviceDedupService.MergeDirective] {
+        try queue.sync {
+            let activeDeals = try loadAllDealsSync(includeDeleted: false)
+            let directives = CrossDeviceDedupService.findMergeDirectives(
+                in: activeDeals,
+                now: now,
+                nodeID: localNodeID
+            )
+            guard !directives.isEmpty else { return [] }
+
+            try execute("BEGIN IMMEDIATE;")
+            do {
+                for directive in directives {
+                    try upsertDealSync(directive.winner, manageTransaction: false, markSyncDirty: true)
+                    try upsertDealSync(directive.loserTombstone, manageTransaction: false, markSyncDirty: true)
+                }
+                try execute("COMMIT;")
+                return directives
+            } catch {
+                try? execute("ROLLBACK;")
+                throw error
+            }
+        }
+    }
+
     public func upsertDeal(_ deal: DealItem, markSyncDirty: Bool = true) throws {
         try queue.sync {
             try upsertDealSync(deal, manageTransaction: true, markSyncDirty: markSyncDirty)
@@ -385,17 +658,21 @@ public final class DatabaseService: @unchecked Sendable {
         do {
             var normalized = deal
             if markSyncDirty {
-                normalized.updatedAt = max(normalized.updatedAt, Date())
+                let now = Date()
+                normalized.updatedAt = max(normalized.updatedAt, now)
+                let prevHLC = normalized.hlcTimestamp.flatMap(HybridLogicalClock.parse)
+                let nextHLC = HybridLogicalClock.tick(previous: prevHLC, now: now, nodeID: localNodeID)
+                normalized.hlcTimestamp = nextHLC.encodedString
             }
             let data = try encoder.encode(normalized)
             let sql = """
             INSERT INTO deals (
                 id, offer_kind, domain, issuer_name, title, benefit_summary,
                 status, campaign_stage, expire_time, discovered_at, updated_at,
-                is_deleted, deleted_at, sync_dirty,
+                hlc_timestamp, is_deleted, deleted_at, merged_into_id, sync_dirty,
                 user_edited, source_kind, source_message_id, content_hash, payload
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
             ON CONFLICT(id) DO UPDATE SET
                 offer_kind = excluded.offer_kind,
                 domain = excluded.domain,
@@ -407,8 +684,10 @@ public final class DatabaseService: @unchecked Sendable {
                 expire_time = excluded.expire_time,
                 discovered_at = excluded.discovered_at,
                 updated_at = excluded.updated_at,
+                hlc_timestamp = excluded.hlc_timestamp,
                 is_deleted = excluded.is_deleted,
                 deleted_at = excluded.deleted_at,
+                merged_into_id = excluded.merged_into_id,
                 sync_dirty = excluded.sync_dirty,
                 user_edited = excluded.user_edited,
                 source_kind = excluded.source_kind,
@@ -438,18 +717,20 @@ public final class DatabaseService: @unchecked Sendable {
             }
             sqlite3_bind_double(stmt, 10, normalized.discoveredAt.timeIntervalSince1970)
             sqlite3_bind_double(stmt, 11, normalized.updatedAt.timeIntervalSince1970)
-            sqlite3_bind_int(stmt, 12, normalized.isDeleted ? 1 : 0)
+            bindOptionalText(stmt, index: 12, value: normalized.hlcTimestamp)
+            sqlite3_bind_int(stmt, 13, normalized.isDeleted ? 1 : 0)
             if let deletedAt = normalized.deletedAt {
-                sqlite3_bind_double(stmt, 13, deletedAt.timeIntervalSince1970)
+                sqlite3_bind_double(stmt, 14, deletedAt.timeIntervalSince1970)
             } else {
-                sqlite3_bind_null(stmt, 13)
+                sqlite3_bind_null(stmt, 14)
             }
-            sqlite3_bind_int(stmt, 14, markSyncDirty ? 1 : 0)
-            sqlite3_bind_int(stmt, 15, normalized.userEdited ? 1 : 0)
-            bindText(stmt, index: 16, value: normalized.sourceKind.rawValue)
-            bindOptionalText(stmt, index: 17, value: normalized.sourceMessageID)
-            bindText(stmt, index: 18, value: normalized.contentHash)
-            bindBlob(stmt, index: 19, data: data)
+            bindOptionalText(stmt, index: 15, value: normalized.mergedIntoID?.uuidString)
+            sqlite3_bind_int(stmt, 16, markSyncDirty ? 1 : 0)
+            sqlite3_bind_int(stmt, 17, normalized.userEdited ? 1 : 0)
+            bindText(stmt, index: 18, value: normalized.sourceKind.rawValue)
+            bindOptionalText(stmt, index: 19, value: normalized.sourceMessageID)
+            bindText(stmt, index: 20, value: normalized.contentHash)
+            bindBlob(stmt, index: 21, data: data)
 
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw lastError()
@@ -687,7 +968,14 @@ public final class DatabaseService: @unchecked Sendable {
             let needsPushBack: Bool
             if let local = loadDealByIDSync(dealID) {
                 resolved = SyncMergeService.merge(local: local, remote: remote)
-                needsPushBack = (resolved != remote)
+                var resolvedForDiff = resolved
+                var remoteForDiff = remote
+                if remote.hlcTimestamp == nil {
+                    // Legacy v1 peers do not emit HLC timestamps; don't push back solely for local HLC metadata.
+                    resolvedForDiff.hlcTimestamp = nil
+                    remoteForDiff.hlcTimestamp = nil
+                }
+                needsPushBack = (resolvedForDiff != remoteForDiff)
             } else {
                 resolved = remote
                 needsPushBack = false
@@ -1155,6 +1443,173 @@ public final class DatabaseService: @unchecked Sendable {
         return Int64(str)
     }
 
+    public func saveLastTransactionRowID(_ rowID: Int64) throws {
+        try saveKV(key: "last_txn_rowid", value: Data("\(rowID)".utf8))
+    }
+
+    public func loadLastTransactionRowID() -> Int64? {
+        guard let data = loadKV(key: "last_txn_rowid"),
+              let str = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return Int64(str)
+    }
+
+    // MARK: - Local-Only Wallet Cards & Transaction Auto-Progress Persistence
+
+    public func upsertUserCard(_ card: UserCard) throws {
+        try queue.sync {
+            let data = try encoder.encode(card)
+            let sql = """
+            INSERT INTO user_cards (id, issuer_name, card_last4, card_kind, network, product_name, is_active, payload)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(id) DO UPDATE SET
+                issuer_name = excluded.issuer_name,
+                card_last4 = excluded.card_last4,
+                card_kind = excluded.card_kind,
+                network = excluded.network,
+                product_name = excluded.product_name,
+                is_active = excluded.is_active,
+                payload = excluded.payload;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: card.id.uuidString)
+            bindText(stmt, index: 2, value: card.issuerName)
+            bindText(stmt, index: 3, value: card.cardLast4)
+            bindText(stmt, index: 4, value: card.cardKind.rawValue)
+            bindOptionalText(stmt, index: 5, value: card.network)
+            bindText(stmt, index: 6, value: card.productName)
+            sqlite3_bind_int(stmt, 7, card.isActive ? 1 : 0)
+            bindBlob(stmt, index: 8, data: data)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
+    public func loadUserCards(activeOnly: Bool = false) throws -> [UserCard] {
+        try queue.sync {
+            let sql = activeOnly
+                ? "SELECT payload FROM user_cards WHERE is_active = 1 ORDER BY issuer_name ASC, card_last4 ASC;"
+                : "SELECT payload FROM user_cards ORDER BY issuer_name ASC, card_last4 ASC;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            var items: [UserCard] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let bytes = sqlite3_column_blob(stmt, 0) {
+                    let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
+                    if let decoded = try? decoder.decode(UserCard.self, from: data) {
+                        items.append(decoded)
+                    }
+                }
+            }
+            return items
+        }
+    }
+
+    /// Persists a locally extracted `TransactionEvent` idempotently (ignores duplicate `source_message_id`).
+    @discardableResult
+    public func insertTransactionEventIfNew(_ event: TransactionEvent) throws -> Bool {
+        try queue.sync {
+            let data = try encoder.encode(event)
+            let sql = """
+            INSERT OR IGNORE INTO transaction_events (
+                id, issuer_name, card_last4, transaction_time, amount, currency,
+                direction, channel, source_message_id, dedup_hash, payload
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: event.id.uuidString)
+            bindText(stmt, index: 2, value: event.issuerName)
+            bindOptionalText(stmt, index: 3, value: event.cardLast4)
+            sqlite3_bind_double(stmt, 4, event.transactionTime.timeIntervalSince1970)
+            sqlite3_bind_double(stmt, 5, event.amount)
+            bindText(stmt, index: 6, value: event.currency)
+            bindText(stmt, index: 7, value: event.direction.rawValue)
+            bindText(stmt, index: 8, value: event.channel.rawValue)
+            bindText(stmt, index: 9, value: event.sourceMessageID)
+            bindText(stmt, index: 10, value: event.dedupHash)
+            bindBlob(stmt, index: 11, data: data)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+            return sqlite3_changes(db) > 0
+        }
+    }
+
+    public func loadRecentTransactionEvents(limit: Int = 200) throws -> [TransactionEvent] {
+        try queue.sync {
+            let sql = "SELECT payload FROM transaction_events ORDER BY transaction_time DESC LIMIT ?1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, Int32(limit))
+            var items: [TransactionEvent] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let bytes = sqlite3_column_blob(stmt, 0) {
+                    let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
+                    if let decoded = try? decoder.decode(TransactionEvent.self, from: data) {
+                        items.append(decoded)
+                    }
+                }
+            }
+            return items
+        }
+    }
+
+    public func upsertTransactionMatch(_ record: TransactionMatchRecord) throws {
+        try queue.sync {
+            let data = try encoder.encode(record)
+            let sql = """
+            INSERT INTO transaction_matches (id, transaction_id, deal_id, period_key, delta_value, status, matched_at, payload)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(transaction_id, deal_id, period_key) DO UPDATE SET
+                status = excluded.status,
+                delta_value = excluded.delta_value,
+                matched_at = excluded.matched_at,
+                payload = excluded.payload;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: record.id.uuidString)
+            bindText(stmt, index: 2, value: record.transactionID.uuidString)
+            bindText(stmt, index: 3, value: record.dealID.uuidString)
+            bindText(stmt, index: 4, value: record.periodKey)
+            sqlite3_bind_double(stmt, 5, record.deltaValue)
+            bindText(stmt, index: 6, value: record.status.rawValue)
+            sqlite3_bind_double(stmt, 7, record.matchedAt.timeIntervalSince1970)
+            bindBlob(stmt, index: 8, data: data)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
+    public func loadTransactionMatches(forDealID dealID: UUID? = nil) throws -> [TransactionMatchRecord] {
+        try queue.sync {
+            let sql = dealID == nil
+                ? "SELECT payload FROM transaction_matches ORDER BY matched_at DESC;"
+                : "SELECT payload FROM transaction_matches WHERE deal_id = ?1 ORDER BY matched_at DESC;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            if let dealID {
+                bindText(stmt, index: 1, value: dealID.uuidString)
+            }
+            var items: [TransactionMatchRecord] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let bytes = sqlite3_column_blob(stmt, 0) {
+                    let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
+                    if let decoded = try? decoder.decode(TransactionMatchRecord.self, from: data) {
+                        items.append(decoded)
+                    }
+                }
+            }
+            return items
+        }
+    }
+
     public func resetAllData() throws {
         try queue.sync {
             try execute("BEGIN IMMEDIATE;")
@@ -1166,7 +1621,10 @@ public final class DatabaseService: @unchecked Sendable {
                 try execute("DELETE FROM deals;")
                 try execute("DELETE FROM scan_logs;")
                 try execute("DELETE FROM remote_inbox_outbox;")
-                try execute("DELETE FROM kv_store WHERE key = 'last_message_rowid';")
+                try execute("DELETE FROM transaction_matches;")
+                try execute("DELETE FROM transaction_events;")
+                try execute("DELETE FROM user_cards;")
+                try execute("DELETE FROM kv_store WHERE key IN ('last_message_rowid', 'last_txn_rowid');")
                 try execute("COMMIT;")
             } catch {
                 try? execute("ROLLBACK;")

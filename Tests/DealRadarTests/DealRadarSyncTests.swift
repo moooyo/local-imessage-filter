@@ -67,8 +67,10 @@ struct DealRadarSyncTests {
         #expect(record.recordID.recordName == original.id.uuidString)
         #expect((record["imageAssets"] as? [CKAsset])?.count == 1)
 
-        // Verify local Mac absolute path is never embedded in portable payloadJSON.
-        let payloadJSON = try #require(record["payloadJSON"] as? Data)
+        // Verify v2 stores full payload inside CloudKit end-to-end encryptedValues (not plaintext payloadJSON)
+        // and never embeds local Mac absolute paths.
+        #expect(record["payloadJSON"] == nil)
+        let payloadJSON = try #require(record.encryptedValues["encryptedPayloadJSON"] as? Data)
         let payloadText = String(data: payloadJSON, encoding: .utf8) ?? ""
         #expect(!payloadText.contains("MacAttachments"))
 

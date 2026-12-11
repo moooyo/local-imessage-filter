@@ -233,6 +233,11 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                 }
             }
             if !appliedDeals.isEmpty {
+                if let mergeDirectives = try? database.applyCrossDeviceDedup(), !mergeDirectives.isEmpty {
+                    enqueueLocalDirtyDeals()
+                    appliedDeals.append(contentsOf: mergeDirectives.map(\.winner))
+                    appliedDeals.append(contentsOf: mergeDirectives.map(\.loserTombstone))
+                }
                 onRemoteDealsApplied?(appliedDeals)
             }
             if !fetchedInboxTasks.isEmpty {

@@ -1,13 +1,61 @@
 import Foundation
 
-/// Deterministic field-level conflict resolver for Mac <-> iPhone CloudKit sync.
-/// Guarantees that user redemptions (`.used`), campaign progress histories, and archived cycle ledgers
-/// are never lost when both devices mutate offline.
+/// Deterministic HLC-aware field-level conflict resolver for Mac <-> iPhone CloudKit sync.
+/// Guarantees commutativity, associativity, and idempotency across offline mutations:
+/// user redemptions (`.used`), campaign progress histories, archived cycle ledgers,
+/// and cross-device redirect tombstones (`mergedIntoID`) never vanish.
 public enum SyncMergeService {
+    /// Compares causal ordering between `local` and `remote`:
+    /// uses parsed `HybridLogicalClock` when both carry HLCs, falling back to `updatedAt`.
+    private static func compareVersion(local: DealItem, remote: DealItem) -> ComparisonResult {
+        if let lHLC = local.hlcTimestamp.flatMap(HybridLogicalClock.parse),
+           let rHLC = remote.hlcTimestamp.flatMap(HybridLogicalClock.parse) {
+            if rHLC > lHLC { return .orderedAscending }
+            if lHLC > rHLC { return .orderedDescending }
+            return .orderedSame
+        }
+        if remote.updatedAt > local.updatedAt { return .orderedAscending }
+        if local.updatedAt > remote.updatedAt { return .orderedDescending }
+        return .orderedSame
+    }
+
+    private static func maxHLC(_ a: String?, _ b: String?) -> String? {
+        switch (a.flatMap(HybridLogicalClock.parse), b.flatMap(HybridLogicalClock.parse)) {
+        case let (ha?, hb?):
+            return ha >= hb ? ha.encodedString : hb.encodedString
+        case let (ha?, nil):
+            return ha.encodedString
+        case let (nil, hb?):
+            return hb.encodedString
+        case (nil, nil):
+            return a ?? b
+        }
+    }
+
     /// Merges a local `DealItem` with a remote `DealItem` sharing the same `id`.
     public static func merge(local: DealItem, remote: DealItem) -> DealItem {
-        let remoteIsNewer = remote.updatedAt > local.updatedAt
+        let cmp = compareVersion(local: local, remote: remote)
+        let remoteIsNewer = (cmp == .orderedAscending)
         let latestUpdatedAt = max(local.updatedAt, remote.updatedAt)
+        let latestHLC = maxHLC(local.hlcTimestamp, remote.hlcTimestamp)
+
+        // 0. Redirect tombstones (cross-device dedup) are terminal and always win over live edits
+        // so both devices converge to the canonical winner UUID.
+        if local.mergedIntoID != nil || remote.mergedIntoID != nil {
+            let winnerTarget: UUID?
+            if let lTarget = local.mergedIntoID, let rTarget = remote.mergedIntoID {
+                winnerTarget = lTarget.uuidString <= rTarget.uuidString ? lTarget : rTarget
+            } else {
+                winnerTarget = local.mergedIntoID ?? remote.mergedIntoID
+            }
+            var redirect = remoteIsNewer ? remote : local
+            redirect.isDeleted = true
+            redirect.deletedAt = max(local.deletedAt ?? local.updatedAt, remote.deletedAt ?? remote.updatedAt)
+            redirect.mergedIntoID = winnerTarget
+            redirect.updatedAt = latestUpdatedAt
+            redirect.hlcTimestamp = latestHLC
+            return redirect
+        }
 
         // 1. Tombstone vs resurrection resolution.
         if local.isDeleted || remote.isDeleted {
@@ -18,47 +66,58 @@ public enum SyncMergeService {
                 winner.isDeleted = true
                 winner.deletedAt = max(localDeleteTime, remoteDeleteTime)
                 winner.updatedAt = latestUpdatedAt
+                winner.hlcTimestamp = latestHLC
                 return winner
             }
-            if remote.isDeleted && remoteDeleteTime >= local.updatedAt {
-                var tomb = remote
-                tomb.isDeleted = true
-                tomb.deletedAt = remoteDeleteTime
-                tomb.updatedAt = latestUpdatedAt
-                return tomb
+            if remote.isDeleted {
+                let remoteDeletesLocal = (cmp == .orderedAscending || cmp == .orderedSame) || remoteDeleteTime >= local.updatedAt
+                if remoteDeletesLocal && !(cmp == .orderedDescending) {
+                    var tomb = remote
+                    tomb.isDeleted = true
+                    tomb.deletedAt = remoteDeleteTime
+                    tomb.updatedAt = latestUpdatedAt
+                    tomb.hlcTimestamp = latestHLC
+                    return tomb
+                }
             }
-            if local.isDeleted && localDeleteTime >= remote.updatedAt {
-                var tomb = local
-                tomb.isDeleted = true
-                tomb.deletedAt = localDeleteTime
-                tomb.updatedAt = latestUpdatedAt
-                return tomb
+            if local.isDeleted {
+                let localDeletesRemote = (cmp == .orderedDescending || cmp == .orderedSame) || localDeleteTime >= remote.updatedAt
+                if localDeletesRemote && !(cmp == .orderedAscending) {
+                    var tomb = local
+                    tomb.isDeleted = true
+                    tomb.deletedAt = localDeleteTime
+                    tomb.updatedAt = latestUpdatedAt
+                    tomb.hlcTimestamp = latestHLC
+                    return tomb
+                }
             }
             // Non-deleted side was edited strictly after the tombstone -> resurrection wins.
         }
 
-        // 2. Scalar fields follow Last-Write-Wins (with preference for userEdited when timestamps tie).
-        let preferRemoteScalars = remote.updatedAt > local.updatedAt
-            || (remote.updatedAt == local.updatedAt && remote.userEdited && !local.userEdited)
+        // 2. Scalar fields follow HLC / LWW (with preference for userEdited when versions tie).
+        let preferRemoteScalars = remoteIsNewer
+            || (cmp == .orderedSame && remote.userEdited && !local.userEdited)
         var merged = preferRemoteScalars ? remote : local
         let other = preferRemoteScalars ? local : remote
 
         merged.isDeleted = false
         merged.deletedAt = nil
+        merged.mergedIntoID = nil
         merged.updatedAt = latestUpdatedAt
+        merged.hlcTimestamp = latestHLC
         merged.userEdited = local.userEdited || remote.userEdited
         merged.isRead = local.isRead || remote.isRead
         merged.discoveredAt = max(local.discoveredAt, remote.discoveredAt)
 
         // 3. Monotonic redemption rule: `.used` wins over `.unused` unless `.unused` was explicitly
-        // restored by the user strictly later (`userEdited == true` and newer `updatedAt`).
+        // restored by the user strictly later (`userEdited == true` and strictly newer version).
         if local.status == .used && remote.status == .unused {
-            let remoteExplicitRestore = remote.userEdited && remote.updatedAt > local.updatedAt
+            let remoteExplicitRestore = remote.userEdited && remoteIsNewer
             if !remoteExplicitRestore {
                 merged.status = .used
             }
         } else if remote.status == .used && local.status == .unused {
-            let localExplicitRestore = local.userEdited && local.updatedAt > remote.updatedAt
+            let localExplicitRestore = local.userEdited && (cmp == .orderedDescending)
             if !localExplicitRestore {
                 merged.status = .used
             }
@@ -73,7 +132,6 @@ public enum SyncMergeService {
             merged.campaign = mergeCampaign(
                 primary: merged.campaign,
                 secondary: other.campaign,
-                primaryIsNewer: true,
                 dealStatus: merged.status
             )
         }
@@ -84,7 +142,6 @@ public enum SyncMergeService {
     private static func mergeCampaign(
         primary: CampaignDetails?,
         secondary: CampaignDetails?,
-        primaryIsNewer: Bool,
         dealStatus: DealStatus
     ) -> CampaignDetails? {
         guard let p = primary else { return secondary }
@@ -98,7 +155,8 @@ public enum SyncMergeService {
         if p.periodKey == s.periodKey {
             out.currentValue = max(p.currentValue, s.currentValue)
             out.stage = maxStage(p.stage, s.stage)
-        } else if !primaryIsNewer {
+        } else if s.periodKey > p.periodKey {
+            // Lexicographically newer ISO period key (e.g. "2026-12" > "2026-11") wins deterministically.
             out.periodKey = s.periodKey
             out.currentValue = s.currentValue
             out.stage = s.stage
@@ -125,9 +183,18 @@ public enum SyncMergeService {
     private static func unionProgressHistory(_ a: [ProgressEntry], _ b: [ProgressEntry]) -> [ProgressEntry] {
         var byID: [UUID: ProgressEntry] = [:]
         for item in a + b {
-            byID[item.id] = item
+            if let existing = byID[item.id] {
+                var combined = existing
+                combined.isExcluded = existing.isExcluded || item.isExcluded
+                byID[item.id] = combined
+            } else {
+                byID[item.id] = item
+            }
         }
-        return byID.values.sorted { $0.timestamp > $1.timestamp }
+        return byID.values.sorted {
+            if $0.timestamp != $1.timestamp { return $0.timestamp > $1.timestamp }
+            return $0.id.uuidString < $1.id.uuidString
+        }
     }
 
     private static func unionCycles(_ a: [CampaignCycleRecord], _ b: [CampaignCycleRecord]) -> [CampaignCycleRecord] {
@@ -141,13 +208,16 @@ public enum SyncMergeService {
                 byID[item.id] = item
             }
         }
-        return byID.values.sorted { $0.completedAt > $1.completedAt }
+        return byID.values.sorted {
+            if $0.completedAt != $1.completedAt { return $0.completedAt > $1.completedAt }
+            return $0.id.uuidString < $1.id.uuidString
+        }
     }
 
     private static func unionUUIDs(_ a: [UUID], _ b: [UUID]) -> [UUID] {
         var seen = Set<UUID>()
         var result: [UUID] = []
-        for id in a + b where seen.insert(id).inserted {
+        for id in (a + b).sorted(by: { $0.uuidString < $1.uuidString }) where seen.insert(id).inserted {
             result.append(id)
         }
         return result
@@ -165,18 +235,25 @@ public enum SyncMergeService {
                 result.append(src)
             }
         }
-        return result.sorted { $0.receivedAt > $1.receivedAt }
+        return result.sorted {
+            if $0.receivedAt != $1.receivedAt { return $0.receivedAt > $1.receivedAt }
+            return $0.id.uuidString < $1.id.uuidString
+        }
     }
 
     private static func unionActionEntries(_ a: [ActionEntry], _ b: [ActionEntry]) -> [ActionEntry] {
-        var result = a
-        var seen = Set(a.map { "\($0.kind.rawValue)::\($0.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())" })
-        for entry in b {
+        var result: [ActionEntry] = []
+        var seen = Set<String>()
+        for entry in a + b {
             let key = "\(entry.kind.rawValue)::\(entry.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
             if seen.insert(key).inserted {
                 result.append(entry)
             }
         }
-        return result
+        return result.sorted {
+            let k0 = "\($0.kind.rawValue)::\($0.value.lowercased())"
+            let k1 = "\($1.kind.rawValue)::\($1.value.lowercased())"
+            return k0 < k1
+        }
     }
 }

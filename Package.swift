@@ -11,7 +11,8 @@ let package = Package(
     products: [
         .library(name: "DealRadarCore", targets: ["DealRadarCore"]),
         .library(name: "DealRadarSync", targets: ["DealRadarSync"]),
-        .executable(name: "DealRadar", targets: ["DealRadar"])
+        .executable(name: "DealRadar", targets: ["DealRadar"]),
+        .executable(name: "DealRadarEval", targets: ["DealRadarEval"])
     ],
     targets: [
         .target(
@@ -34,9 +35,14 @@ let package = Package(
                 .linkedLibrary("sqlite3")
             ]
         ),
+        .executableTarget(
+            name: "DealRadarEval",
+            dependencies: ["DealRadarCore"],
+            path: "Sources/DealRadarEval"
+        ),
         .testTarget(
             name: "DealRadarTests",
-            dependencies: ["DealRadarCore", "DealRadarSync", "DealRadar"],
+            dependencies: ["DealRadarCore", "DealRadarSync", "DealRadar", "DealRadarEval"],
             path: "Tests/DealRadarTests"
         )
     ]

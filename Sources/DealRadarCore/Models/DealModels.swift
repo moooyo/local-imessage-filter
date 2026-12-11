@@ -211,6 +211,8 @@ public struct ProgressEntry: Identifiable, Codable, Hashable, Sendable {
     public var delta: Double?
     public var note: String
     public var sourceLabel: String
+    public var transactionEventID: UUID?
+    public var isExcluded: Bool
 
     public init(
         id: UUID = UUID(),
@@ -218,7 +220,9 @@ public struct ProgressEntry: Identifiable, Codable, Hashable, Sendable {
         valueAfter: Double,
         delta: Double? = nil,
         note: String = "",
-        sourceLabel: String = "手动更新"
+        sourceLabel: String = "手动更新",
+        transactionEventID: UUID? = nil,
+        isExcluded: Bool = false
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -226,6 +230,20 @@ public struct ProgressEntry: Identifiable, Codable, Hashable, Sendable {
         self.delta = delta
         self.note = note
         self.sourceLabel = sourceLabel
+        self.transactionEventID = transactionEventID
+        self.isExcluded = isExcluded
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        timestamp = try c.decode(Date.self, forKey: .timestamp)
+        valueAfter = try c.decode(Double.self, forKey: .valueAfter)
+        delta = try c.decodeIfPresent(Double.self, forKey: .delta)
+        note = try c.decode(String.self, forKey: .note)
+        sourceLabel = try c.decode(String.self, forKey: .sourceLabel)
+        transactionEventID = try c.decodeIfPresent(UUID.self, forKey: .transactionEventID)
+        isExcluded = try c.decodeIfPresent(Bool.self, forKey: .isExcluded) ?? false
     }
 }
 
@@ -537,8 +555,10 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
     public var ocrText: String
     public var discoveredAt: Date
     public var updatedAt: Date
+    public var hlcTimestamp: String?
     public var isDeleted: Bool
     public var deletedAt: Date?
+    public var mergedIntoID: UUID?
     public var userEdited: Bool
     public var associatedSources: [AssociatedSource]
     public var parentDealID: UUID?
@@ -570,8 +590,10 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         ocrText: String = "",
         discoveredAt: Date = Date(),
         updatedAt: Date? = nil,
+        hlcTimestamp: String? = nil,
         isDeleted: Bool = false,
         deletedAt: Date? = nil,
+        mergedIntoID: UUID? = nil,
         userEdited: Bool = false,
         associatedSources: [AssociatedSource] = [],
         parentDealID: UUID? = nil
@@ -602,8 +624,10 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         self.ocrText = ocrText
         self.discoveredAt = discoveredAt
         self.updatedAt = updatedAt ?? discoveredAt
+        self.hlcTimestamp = hlcTimestamp
         self.isDeleted = isDeleted
         self.deletedAt = deletedAt
+        self.mergedIntoID = mergedIntoID
         self.userEdited = userEdited
         self.associatedSources = associatedSources
         self.parentDealID = parentDealID
@@ -637,8 +661,10 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         ocrText = try c.decode(String.self, forKey: .ocrText)
         discoveredAt = try c.decode(Date.self, forKey: .discoveredAt)
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? discoveredAt
+        hlcTimestamp = try c.decodeIfPresent(String.self, forKey: .hlcTimestamp)
         isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
         deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
+        mergedIntoID = try c.decodeIfPresent(UUID.self, forKey: .mergedIntoID)
         userEdited = try c.decode(Bool.self, forKey: .userEdited)
         associatedSources = try c.decode([AssociatedSource].self, forKey: .associatedSources)
         parentDealID = try c.decodeIfPresent(UUID.self, forKey: .parentDealID)
