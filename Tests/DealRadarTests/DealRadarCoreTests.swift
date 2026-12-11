@@ -557,5 +557,8 @@ struct DealRadarCoreTests {
         #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
             sourceText: "【南航】您尾号7382的会员卡有500里程将在2027-02-01零点到期"
         ) == false)
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【中国农业银行】积分抵现限时加赠！使用积分抵扣消费再送10元立减金"
+        ) == false)
     }
 }
