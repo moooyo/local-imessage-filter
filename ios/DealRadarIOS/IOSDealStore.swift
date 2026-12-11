@@ -22,45 +22,72 @@ public final class IOSDealStore {
     }
     public var toastMessage: String?
 
-    public let database: DatabaseService
+    public let repository: DealRepository
     public let aiAnalyzer: AIAnalyzerService
     public let notifications: NotificationService
     public let syncCoordinator: CloudKitSyncCoordinator
     public let inboxQueue: SharedInboxQueue?
 
     private var toastTask: Task<Void, Never>?
+    private var notificationSubscriberTask: Task<Void, Never>?
+    private var widgetSubscriberTask: Task<Void, Never>?
+    private var dayChangedObserver: NSObjectProtocol?
 
-    public init() {
-        let dbURL = Self.sharedDatabaseURL()
-        do {
-            self.database = try DatabaseService(databaseURL: dbURL)
-        } catch {
-            fatalError("Failed to initialize iOS DealRadar database: \(error)")
+    public init(repository: DealRepository? = nil) {
+        if let repository {
+            self.repository = repository
+        } else {
+            do {
+                // Private app container (`Library/Application Support/DealRadar/dealradar.sqlite`) —
+                // NEVER inside `group.com.dealradar.shared`, eliminating iOS `0xdead10cc` terminations.
+                let privateDBURL = try DatabaseContainer.defaultDatabaseURL()
+                self.repository = try DealRepository(databaseURL: privateDBURL)
+            } catch {
+                fatalError("Failed to initialize iOS DealRadar GRDB repository: \(error)")
+            }
         }
         self.aiAnalyzer = AIAnalyzerService()
         self.notifications = NotificationService()
-        self.syncCoordinator = CloudKitSyncCoordinator(database: self.database)
+        self.syncCoordinator = CloudKitSyncCoordinator(repository: self.repository)
         self.inboxQueue = try? SharedInboxQueue(appGroupIdentifier: Self.appGroupIdentifier)
 
         self.syncCoordinator.onStatusChanged = { [weak self] status in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.syncStatus = status
-                self.refreshPendingOffloadCount()
+                await self.refreshPendingOffloadCount()
             }
         }
-        self.syncCoordinator.onRemoteDealsApplied = { [weak self] applied in
+        self.syncCoordinator.onRemoteDealsApplied = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.reloadDeals()
+            }
+        }
+
+        // Attach automatic post-commit subscribers so expiry notifications & WidgetKit snapshots stay in sync.
+        self.notificationSubscriberTask = DealRepositorySubscribers.startNotificationSubscriber(
+            repository: self.repository,
+            notifications: self.notifications
+        )
+        if let snapshotURL = WidgetSnapshotStore.snapshotURL(appGroupIdentifier: Self.appGroupIdentifier) {
+            self.widgetSubscriberTask = DealRepositorySubscribers.startWidgetSnapshotSubscriber(
+                repository: self.repository,
+                snapshotURL: snapshotURL,
+                onSnapshotWritten: {
+                    WidgetCenter.shared.reloadAllTimelines()
+                }
+            )
+        }
+
+        self.dayChangedObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.reloadDeals()
-                let leadHours = self.database.loadSettings().expiryReminderLeadTime.rawValue
-                for deal in applied {
-                    if deal.isDeleted || !deal.isActionable {
-                        self.notifications.cancelReminders(for: deal.id)
-                    } else {
-                        self.notifications.scheduleExpiryReminder(for: deal, leadHours: leadHours)
-                    }
-                }
+                _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
+                await self.reloadDeals()
             }
         }
 
@@ -71,28 +98,24 @@ public final class IOSDealStore {
             self.offloadAnalysisToMac = !aiAnalyzer.checkAppleAIAvailability().isAvailable
         }
 
-        reloadDeals()
-        refreshPendingOffloadCount()
         notifications.requestAuthorizationIfPossible()
-        try? syncCoordinator.start()
-    }
 
-    public static func sharedDatabaseURL() -> URL {
-        if let groupDir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier) {
-            return groupDir.appendingPathComponent("dealradar.sqlite")
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
+            await self.reloadDeals()
+            try? await self.syncCoordinator.start()
         }
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        return docs.appendingPathComponent("dealradar.sqlite")
     }
 
-    public func reloadDeals() {
-        deals = (try? database.loadAllDeals()) ?? []
-        refreshPendingOffloadCount()
+    public func reloadDeals() async {
+        deals = (try? await repository.loadAllDeals()) ?? deals
+        await refreshPendingOffloadCount()
         refreshWidgetSnapshot()
     }
 
-    public func refreshPendingOffloadCount() {
-        pendingMacOffloadCount = syncCoordinator.pendingOutboundInboxTasks().count
+    public func refreshPendingOffloadCount() async {
+        pendingMacOffloadCount = await syncCoordinator.pendingOutboundInboxTasks().count
     }
 
     /// Atomically writes a lightweight JSON snapshot into the shared App Group container so WidgetKit
@@ -106,9 +129,10 @@ public final class IOSDealStore {
     }
 
     public func onAppActive() async {
+        _ = try? await repository.rolloverRecurringCampaignsIfNeeded()
         await processPendingInboxTasks()
         await syncCoordinator.syncNow()
-        refreshPendingOffloadCount()
+        await reloadDeals()
     }
 
     /// Handles silent CloudKit APNs pushes in the background so redemptions and Mac-offloaded results sync immediately.
@@ -116,7 +140,7 @@ public final class IOSDealStore {
         let beforeCount = deals.count
         let beforeUpdated = deals.map(\.updatedAt).max()
         await syncCoordinator.syncNow()
-        reloadDeals()
+        await reloadDeals()
         let afterUpdated = deals.map(\.updatedAt).max()
         return deals.count != beforeCount || afterUpdated != beforeUpdated
     }
@@ -124,8 +148,9 @@ public final class IOSDealStore {
     // MARK: - Filtered Collections & FTS5 Search
 
     public func pendingRewards(matching query: String = "") -> [DealItem] {
+        let now = Date()
         let base = deals
-            .filter(\.isPendingReward)
+            .filter { $0.isPendingReward(now: now) }
             .sorted { lhs, rhs in
                 switch (lhs.expireTime, rhs.expireTime) {
                 case let (a?, b?): return a < b
@@ -142,9 +167,15 @@ public final class IOSDealStore {
     }
 
     public func activeCampaigns(matching query: String = "") -> [DealItem] {
+        let now = Date()
         let base = deals
-            .filter(\.isActiveCampaign)
-            .sorted { $0.discoveredAt > $1.discoveredAt }
+            .filter { $0.isActiveCampaign(now: now) }
+            .sorted { lhs, rhs in
+                if lhs.campaignProgressFraction != rhs.campaignProgressFraction {
+                    return lhs.campaignProgressFraction > rhs.campaignProgressFraction
+                }
+                return lhs.discoveredAt > rhs.discoveredAt
+            }
         return filterBySearch(base, query: query)
     }
 
@@ -166,7 +197,7 @@ public final class IOSDealStore {
     private func filterBySearch(_ items: [DealItem], query: String) -> [DealItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return items }
-        let matchedIDs = database.searchDealIDs(query: trimmed)
+        let matchedIDs = repository.searchDealIDsSync(query: trimmed)
         return items.filter { matchedIDs.contains($0.id) }
     }
 
@@ -174,106 +205,80 @@ public final class IOSDealStore {
         deals.first { $0.id == id }
     }
 
-    // MARK: - Mutations (Synced back to Mac via CloudKit)
+    private func replaceDealInMemory(_ deal: DealItem, insertIfMissing: Bool = false) {
+        if let idx = deals.firstIndex(where: { $0.id == deal.id }) {
+            deals[idx] = deal
+        } else if insertIfMissing {
+            deals.insert(deal, at: 0)
+        }
+    }
+
+    // MARK: - Mutations (Single Chokepoint via DealRepository -> Auto CloudKit + Widget + Notification Subscribers)
 
     public func markAsUsed(_ dealID: UUID) {
         guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let now = Date()
-        deals[idx].lifecycle = deals[idx].offerKind == .campaign ? .campaign(.completed) : .reward(.redeemed)
-        deals[idx].lifecycleChangedAt = now
+        let target: DealLifecycle = deals[idx].offerKind == .campaign ? .campaign(.completed) : .reward(.redeemed)
+        deals[idx].lifecycle = target
         deals[idx].isRead = true
         deals[idx].userEdited = true
-        deals[idx].updatedAt = now
-        try? database.upsertDeal(deals[idx])
-        notifications.cancelReminders(for: dealID)
-        syncCoordinator.enqueueLocalDirtyDeals()
-        refreshWidgetSnapshot()
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.transitionLifecycle(dealID: dealID, to: target) {
+                self?.replaceDealInMemory(persisted)
+            }
+        }
         showToast("已标为已使用，双端提醒已取消")
     }
 
     public func markAsIgnored(_ dealID: UUID) {
         guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let now = Date()
-        deals[idx].lifecycle = deals[idx].offerKind == .campaign ? .campaign(.ignored) : .reward(.ignored)
-        deals[idx].lifecycleChangedAt = now
+        let target: DealLifecycle = deals[idx].offerKind == .campaign ? .campaign(.ignored) : .reward(.ignored)
+        deals[idx].lifecycle = target
         deals[idx].isRead = true
         deals[idx].userEdited = true
-        deals[idx].updatedAt = now
-        try? database.upsertDeal(deals[idx])
-        notifications.cancelReminders(for: dealID)
-        syncCoordinator.enqueueLocalDirtyDeals()
-        refreshWidgetSnapshot()
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.transitionLifecycle(dealID: dealID, to: target) {
+                self?.replaceDealInMemory(persisted)
+            }
+        }
         showToast("已忽略此优惠")
     }
 
     public func restoreAsUnused(_ dealID: UUID) {
         guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let now = Date()
-        deals[idx].lifecycle = deals[idx].offerKind == .campaign ? .campaign(.inProgress) : .reward(.available)
-        deals[idx].lifecycleChangedAt = now
+        let target: DealLifecycle = deals[idx].offerKind == .campaign ? .campaign(.inProgress) : .reward(.available)
+        deals[idx].lifecycle = target
         deals[idx].restoreEpoch += 1
         deals[idx].userEdited = true
-        deals[idx].updatedAt = now
-        try? database.upsertDeal(deals[idx])
-        let leadHours = database.loadSettings().expiryReminderLeadTime.rawValue
-        notifications.scheduleExpiryReminder(for: deals[idx], leadHours: leadHours)
-        syncCoordinator.enqueueLocalDirtyDeals()
-        refreshWidgetSnapshot()
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.transitionLifecycle(dealID: dealID, to: target, explicitRestore: true) {
+                self?.replaceDealInMemory(persisted)
+            }
+        }
         showToast("已恢复为待处理")
     }
 
     public func deleteDeal(_ dealID: UUID) {
         deals.removeAll { $0.id == dealID }
-        try? database.deleteDeal(id: dealID)
-        notifications.cancelReminders(for: dealID)
-        syncCoordinator.enqueueLocalDirtyDeals()
-        refreshWidgetSnapshot()
+        Task { [repository] in
+            _ = try? await repository.softDeleteDeals(ids: [dealID])
+        }
         showToast("已删除并同步")
     }
 
     public func updateCampaignLifecycle(_ dealID: UUID, lifecycle: CampaignLifecycle) {
         guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let now = Date()
         let wasDone = deals[idx].isDone
-        var details = deals[idx].campaign ?? CampaignDetails(rewardDescription: deals[idx].benefitSummary)
-        let hlc = HybridLogicalClock.tick(
-            previous: deals[idx].hlcTimestamp.flatMap(HybridLogicalClock.parse),
-            now: now,
-            nodeID: "ios"
-        ).encodedString
-        if lifecycle == .awaitingPayout || lifecycle == .completed {
-            let target = details.effectiveTarget
-            if target > 0 && details.currentValue < target {
-                let cp = CampaignProgressEvent.checkpoint(
-                    dealID: dealID,
-                    periodKey: details.periodKey,
-                    authoritativeValue: target,
-                    asOf: now,
-                    origin: .manualCheckpoint,
-                    note: "iPhone 切换至「\(lifecycle.displayName)」",
-                    sourceLabel: "iPhone 阶段切换",
-                    createdAt: now,
-                    hlcTimestamp: hlc
-                )
-                details.progressEvents.insert(cp, at: 0)
-                details.recomputeDerivedProgress()
+        deals[idx].lifecycle = .campaign(lifecycle)
+        deals[idx].userEdited = true
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.transitionLifecycle(
+                dealID: dealID,
+                to: .campaign(lifecycle),
+                explicitRestore: wasDone && lifecycle != .completed
+            ) {
+                self?.replaceDealInMemory(persisted)
             }
         }
-        deals[idx].campaign = details
-        deals[idx].lifecycle = .campaign(lifecycle)
-        deals[idx].lifecycleChangedAt = now
-        if wasDone && lifecycle != .completed {
-            deals[idx].restoreEpoch += 1
-        }
-        deals[idx].hlcTimestamp = hlc
-        deals[idx].updatedAt = now
-        deals[idx].userEdited = true
-        try? database.upsertDeal(deals[idx])
-        if lifecycle == .completed {
-            notifications.cancelReminders(for: dealID)
-        }
-        syncCoordinator.enqueueLocalDirtyDeals()
-        refreshWidgetSnapshot()
         showToast("阶段已更新为「\(lifecycle.displayName)」")
     }
 
@@ -284,87 +289,43 @@ public final class IOSDealStore {
         sourceLabel: String = "iPhone 更新",
         origin: ProgressEventOrigin = .manualCheckpoint
     ) {
-        guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let now = Date()
-        var details = deals[idx].campaign ?? CampaignDetails(rewardDescription: deals[idx].benefitSummary)
-        let clamped = max(0, currentValue)
-        let hlc = HybridLogicalClock.tick(
-            previous: deals[idx].hlcTimestamp.flatMap(HybridLogicalClock.parse),
-            now: now,
-            nodeID: "ios"
-        ).encodedString
-        let checkpoint = CampaignProgressEvent.checkpoint(
-            dealID: dealID,
-            periodKey: details.periodKey,
-            authoritativeValue: clamped,
-            asOf: now,
-            origin: origin,
-            note: note,
-            sourceLabel: sourceLabel,
-            createdAt: now,
-            hlcTimestamp: hlc
-        )
-        details.progressEvents.insert(checkpoint, at: 0)
-        let derived = details.recomputeDerivedProgress()
-        let currentLifecycle = deals[idx].campaignLifecycle ?? .inProgress
-        let nextLifecycle: CampaignLifecycle = {
-            if derived.reachedTarget && (currentLifecycle == .pendingEnrollment || currentLifecycle == .inProgress) {
-                return .awaitingPayout
+        guard deals.contains(where: { $0.id == dealID }) else { return }
+        Task { [weak self, repository] in
+            if let (persisted, _, _) = try? await repository.appendProgressCheckpoint(
+                dealID: dealID,
+                authoritativeValue: currentValue,
+                asOf: Date(),
+                origin: origin,
+                note: note,
+                sourceLabel: sourceLabel
+            ) {
+                self?.replaceDealInMemory(persisted)
             }
-            return CampaignProgressLedger.reconcileCampaignLifecycle(current: currentLifecycle, derived: derived)
-        }()
-        deals[idx].campaign = details
-        deals[idx].lifecycle = .campaign(nextLifecycle)
-        deals[idx].hlcTimestamp = hlc
-        deals[idx].updatedAt = now
-        deals[idx].userEdited = true
-        try? database.upsertDeal(deals[idx])
-        syncCoordinator.enqueueLocalDirtyDeals()
-        refreshWidgetSnapshot()
+        }
         showToast("活动进度已同步")
     }
 
     public func addCampaignProgressDelta(_ dealID: UUID, delta: Double, note: String = "") {
-        guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let now = Date()
-        var details = deals[idx].campaign ?? CampaignDetails(rewardDescription: deals[idx].benefitSummary)
-        let hlc = HybridLogicalClock.tick(
-            previous: deals[idx].hlcTimestamp.flatMap(HybridLogicalClock.parse),
-            now: now,
-            nodeID: "ios"
-        ).encodedString
-        let event = CampaignProgressEvent.delta(
-            dealID: dealID,
-            periodKey: details.periodKey,
-            signedDelta: delta,
-            effectiveAt: now,
-            origin: .manualDelta,
-            note: note,
-            sourceLabel: "iPhone 记一笔",
-            createdAt: now,
-            hlcTimestamp: hlc
-        )
-        details.progressEvents.insert(event, at: 0)
-        let derived = details.recomputeDerivedProgress()
-        let currentLifecycle = deals[idx].campaignLifecycle ?? .inProgress
-        let nextLifecycle = CampaignProgressLedger.reconcileCampaignLifecycle(current: currentLifecycle, derived: derived)
-        deals[idx].campaign = details
-        deals[idx].lifecycle = .campaign(nextLifecycle)
-        deals[idx].hlcTimestamp = hlc
-        deals[idx].updatedAt = now
-        deals[idx].userEdited = true
-        try? database.upsertDeal(deals[idx])
-        syncCoordinator.enqueueLocalDirtyDeals()
-        refreshWidgetSnapshot()
+        guard deals.contains(where: { $0.id == dealID }) else { return }
+        Task { [weak self, repository] in
+            if let (persisted, _, _) = try? await repository.appendProgressDelta(
+                dealID: dealID,
+                signedDelta: delta,
+                effectiveAt: Date(),
+                origin: .manualDelta,
+                note: note,
+                sourceLabel: "iPhone 记一笔"
+            ) {
+                self?.replaceDealInMemory(persisted)
+            }
+        }
         showToast("活动进度已同步")
     }
 
     /// Parses a bank App progress screenshot from Photos on-device or offloads to Mac when enabled.
     public func updateCampaignProgressFromImageData(_ dealID: UUID, imageData: Data) async {
         guard let campaign = deal(for: dealID) else { return }
-        let compressed = DealRecordCodec.compressImageData(imageData) ?? imageData
-        let dest = database.attachmentsDirectoryURL.appendingPathComponent("ios-progress-\(UUID().uuidString).jpg")
-        guard (try? compressed.write(to: dest, options: .atomic)) != nil else {
+        guard let stored = try? await repository.attachments.ingestImageData(imageData) else {
             showToast("保存截图失败")
             return
         }
@@ -375,27 +336,39 @@ public final class IOSDealStore {
                 targetCampaignID: dealID,
                 rawText: "",
                 sourceNote: "iPhone 进度截图",
-                imageFilePaths: [dest.path],
+                imageFilePaths: [stored.fileURL.path],
                 state: .pending
             )
-            syncCoordinator.enqueueRemoteInboxTask(remoteTask)
-            refreshPendingOffloadCount()
+            await syncCoordinator.enqueueRemoteInboxTask(remoteTask)
+            await refreshPendingOffloadCount()
             showToast("进度截图已交给 Mac 识别，完成后自动回传")
             await syncCoordinator.syncNow()
             return
         }
 
-        let settings = database.loadSettings()
+        let settings = await repository.loadSettings()
         do {
             let parsed = try await aiAnalyzer.analyzeProgressUpdate(
                 campaign: campaign,
                 text: "",
-                imageURLs: [dest],
+                imageURLs: [stored.fileURL],
                 settings: settings
             )
             let target = parsed.targetValue ?? campaign.campaign?.effectiveTarget ?? 0
             let value = parsed.currentValue ?? (parsed.isCompleted ? target : (campaign.campaign?.currentValue ?? 0))
-            updateCampaignProgress(dealID, currentValue: value, note: parsed.summaryNote, sourceLabel: "iPhone 截图识别")
+            if let (persisted, _, _) = try? await repository.appendProgressCheckpoint(
+                dealID: dealID,
+                authoritativeValue: value,
+                asOf: Date(),
+                origin: .screenshotCheckpoint,
+                targetOverride: parsed.targetValue,
+                note: parsed.summaryNote,
+                sourceLabel: "iPhone 截图识别",
+                forceCompleted: parsed.isCompleted
+            ) {
+                replaceDealInMemory(persisted)
+                showToast("活动进度已同步")
+            }
         } catch {
             showToast("截图识别失败：\(error.localizedDescription)")
         }
@@ -406,11 +379,10 @@ public final class IOSDealStore {
     public func importFromClipboard() async {
         let text = UIPasteboard.general.string ?? ""
         var imageURLs: [URL] = []
-        if let image = UIPasteboard.general.image, let data = image.jpegData(compressionQuality: 0.85) {
-            let dest = database.attachmentsDirectoryURL.appendingPathComponent("ios-paste-\(UUID().uuidString).jpg")
-            if (try? data.write(to: dest, options: .atomic)) != nil {
-                imageURLs.append(dest)
-            }
+        if let image = UIPasteboard.general.image,
+           let data = image.jpegData(compressionQuality: 0.9),
+           let stored = try? await repository.attachments.ingestImageData(data) {
+            imageURLs.append(stored.fileURL)
         }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !imageURLs.isEmpty else {
             showToast("剪贴板为空")
@@ -420,13 +392,11 @@ public final class IOSDealStore {
     }
 
     public func importFromPhotoData(_ imageData: Data) async {
-        let compressed = DealRecordCodec.compressImageData(imageData) ?? imageData
-        let dest = database.attachmentsDirectoryURL.appendingPathComponent("ios-photo-\(UUID().uuidString).jpg")
-        guard (try? compressed.write(to: dest, options: .atomic)) != nil else {
+        guard let stored = try? await repository.attachments.ingestImageData(imageData) else {
             showToast("读取图片失败")
             return
         }
-        await routeImport(text: "", imageURLs: [dest], sourceNote: "iPhone 相册导入")
+        await routeImport(text: "", imageURLs: [stored.fileURL], sourceNote: "iPhone 相册导入")
     }
 
     private func routeImport(text: String, imageURLs: [URL], sourceNote: String) async {
@@ -438,8 +408,8 @@ public final class IOSDealStore {
                 imageFilePaths: imageURLs.map(\.path),
                 state: .pending
             )
-            syncCoordinator.enqueueRemoteInboxTask(remoteTask)
-            refreshPendingOffloadCount()
+            await syncCoordinator.enqueueRemoteInboxTask(remoteTask)
+            await refreshPendingOffloadCount()
             showToast("已交由 Mac 后台识别，完成后自动回传")
             await syncCoordinator.syncNow()
             return
@@ -455,10 +425,10 @@ public final class IOSDealStore {
         isProcessingInbox = true
         defer { isProcessingInbox = false }
 
-        let settings = database.loadSettings()
+        let settings = await repository.loadSettings()
         for task in tasks {
             let stagedImages = inboxQueue.imageURLs(for: task)
-            let persistedPaths = persistToAttachments(stagedImages)
+            let persistedPaths = await persistToAttachments(stagedImages)
             let persistedURLs = persistedPaths.map { URL(fileURLWithPath: $0) }
 
             if offloadAnalysisToMac {
@@ -472,9 +442,9 @@ public final class IOSDealStore {
                     imageFilePaths: persistedPaths,
                     state: .pending
                 )
-                syncCoordinator.enqueueRemoteInboxTask(remoteTask)
+                await syncCoordinator.enqueueRemoteInboxTask(remoteTask)
                 inboxQueue.markCompleted(task)
-                refreshPendingOffloadCount()
+                await refreshPendingOffloadCount()
                 showToast("已交由 Mac 后台识别，完成后自动回传")
                 continue
             }
@@ -493,7 +463,18 @@ public final class IOSDealStore {
                    ) {
                     let target = parsed.targetValue ?? campaign.campaign?.effectiveTarget ?? 0
                     let value = parsed.currentValue ?? (parsed.isCompleted ? target : (campaign.campaign?.currentValue ?? 0))
-                    updateCampaignProgress(targetID, currentValue: value, note: parsed.summaryNote, sourceLabel: "分享截图更新")
+                    if let (persisted, _, _) = try? await repository.appendProgressCheckpoint(
+                        dealID: targetID,
+                        authoritativeValue: value,
+                        asOf: Date(),
+                        origin: .screenshotCheckpoint,
+                        targetOverride: parsed.targetValue,
+                        note: parsed.summaryNote,
+                        sourceLabel: "分享截图更新",
+                        forceCompleted: parsed.isCompleted
+                    ) {
+                        replaceDealInMemory(persisted)
+                    }
                 }
             }
             inboxQueue.markCompleted(task)
@@ -501,15 +482,16 @@ public final class IOSDealStore {
     }
 
     private func ingestTextAndImages(text: String, imageURLs: [URL], sourceNote: String) async {
-        let settings = database.loadSettings()
+        let settings = await repository.loadSettings()
         let kind: SourceKind = imageURLs.isEmpty ? .manualPaste : .manualImage
+        let feedback = (try? await repository.retrieveFeedbackExamples(for: text)) ?? []
         let input = DealAnalysisInput(
             sender: sourceNote,
             text: text,
             imageURLs: imageURLs,
             receivedAt: Date(),
             sourceKind: kind,
-            feedbackExamples: UserFeedbackMemory.retrieveRelevantExamples(for: text, from: deals)
+            feedbackExamples: feedback
         )
         do {
             let results = try await aiAnalyzer.analyzeMultiple(input: input, settings: settings)
@@ -528,37 +510,34 @@ public final class IOSDealStore {
                     duplicateHandling: .autoMerge,
                     notifyUser: false
                 )
-                if let deal = outcome.dealToPersist {
-                    try? database.upsertDeal(deal)
+                if let deal = outcome.dealToPersist,
+                   let (persisted, _) = try? await repository.upsertLocalDeal(deal, origin: .localIngestion) {
+                    replaceDealInMemory(persisted, insertIfMissing: true)
                 }
-                if let completed = outcome.autoCompletedCampaign {
-                    try? database.upsertDeal(completed)
-                    if completed.isDone {
-                        notifications.cancelReminders(for: completed.id)
-                    }
-                }
-                if let reminder = outcome.dealToScheduleReminder {
-                    notifications.scheduleExpiryReminder(for: reminder, leadHours: settings.expiryReminderLeadTime.rawValue)
+                if let completed = outcome.autoCompletedCampaign,
+                   let (persisted, _) = try? await repository.upsertLocalDeal(
+                       completed,
+                       origin: .localIngestion,
+                       preserveExistingLedger: false
+                   ) {
+                    replaceDealInMemory(persisted)
                 }
                 if case .inserted = outcome.action {
                     insertedCount += 1
                 }
             }
-            syncCoordinator.enqueueLocalDirtyDeals()
-            refreshWidgetSnapshot()
             showToast(insertedCount > 0 ? "已收录 \(insertedCount) 条优惠并同步" : "已合并到已有优惠")
         } catch {
             showToast("识别失败：\(error.localizedDescription)")
         }
     }
 
-    private func persistToAttachments(_ urls: [URL]) -> [String] {
+    private func persistToAttachments(_ urls: [URL]) async -> [String] {
         var paths: [String] = []
         for url in urls {
-            let ext = url.pathExtension.isEmpty ? "jpg" : url.pathExtension
-            let dest = database.attachmentsDirectoryURL.appendingPathComponent("share-\(UUID().uuidString).\(ext)")
-            if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
-                paths.append(dest.path)
+            if let data = try? Data(contentsOf: url),
+               let stored = try? await repository.attachments.ingestImageData(data) {
+                paths.append(stored.fileURL.path)
             }
         }
         return paths

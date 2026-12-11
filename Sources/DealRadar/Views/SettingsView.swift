@@ -424,7 +424,7 @@ private struct NotificationsAndDataSettingsTab: View {
 
             Section("本地数据管理") {
                 LabeledContent("本地数据库体积") {
-                    Text(ByteCountFormatter.string(fromByteCount: store.database.fileSizeBytes, countStyle: .file))
+                    Text(ByteCountFormatter.string(fromByteCount: store.repository.fileSizeBytes, countStyle: .file))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
@@ -487,10 +487,10 @@ private struct NotificationsAndDataSettingsTab: View {
 
         do {
             if asJSON {
-                let data = try store.database.exportDealsJSON(store.deals)
+                let data = try store.repository.exportDealsJSON(store.deals)
                 try data.write(to: url)
             } else {
-                let md = store.database.exportDealsMarkdown(store.deals)
+                let md = store.repository.exportDealsMarkdown(store.deals)
                 try md.write(to: url, atomically: true, encoding: .utf8)
             }
             store.showToast("已导出至 \(url.lastPathComponent)")

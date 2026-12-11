@@ -66,7 +66,9 @@ extension DealStore {
 
             if let idx = deals.firstIndex(where: { $0.id == deal.id }) {
                 deals[idx] = updated
-                try? database.upsertDeal(updated)
+                if let (persisted, _) = try? await repository.upsertLocalDeal(updated, origin: .localUser) {
+                    replaceDealInMemory(persisted)
+                }
                 pendingUndoDeal = (deal.id, previous)
                 showToast("已更新识别结果")
             }
@@ -98,8 +100,9 @@ extension DealStore {
                     persistedImagePaths: []
                 )
                 deals.insert(newDeal, at: 0)
-                try? database.upsertDeal(newDeal)
-                notifications.scheduleExpiryReminder(for: newDeal, leadHours: settings.expiryReminderLeadTime.rawValue)
+                if let (persisted, _) = try? await repository.upsertLocalDeal(newDeal, origin: .localIngestion) {
+                    replaceDealInMemory(persisted, insertIfMissing: true)
+                }
                 selectedDealID = newDeal.id
                 showToast("已从选中文本提取新\(newDeal.offerKind.displayName)")
             } else {
@@ -154,8 +157,8 @@ extension DealStore {
             if let idx = scanLogs.firstIndex(where: { $0.id == entry.id }) {
                 scanLogs[idx] = updatedEntry
             }
-            try? database.upsertScanLog(updatedEntry)
-            reloadScanLogsFromDisk()
+            try? await repository.upsertScanLog(updatedEntry)
+            await reloadScanLogsFromDisk()
         } catch {
             globalErrorBanner = "重新分析失败：\(error.localizedDescription)"
         }
@@ -182,20 +185,34 @@ extension DealStore {
             userEdited: true
         )
         deals.insert(deal, at: 0)
-        try? database.upsertDeal(deal)
 
+        var updatedLog = entry
         if let idx = scanLogs.firstIndex(where: { $0.id == entry.id }) {
             scanLogs[idx].outcome = .archived
             scanLogs[idx].linkedDealID = deal.id
-            try? database.upsertScanLog(scanLogs[idx])
+            updatedLog = scanLogs[idx]
         } else {
-            var updated = entry
-            updated.outcome = .archived
-            updated.errorMessage = nil
-            updated.linkedDealID = deal.id
-            try? database.upsertScanLog(updated)
+            updatedLog.outcome = .archived
+            updatedLog.errorMessage = nil
+            updatedLog.linkedDealID = deal.id
         }
-        reloadScanLogsFromDisk()
+
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.upsertLocalDeal(deal, origin: .localUser) {
+                self?.replaceDealInMemory(persisted, insertIfMissing: true)
+                try? await repository.recordAIFeedback(AIFeedbackRecord(
+                    dealID: persisted.id,
+                    snippet: persisted.rawText.isEmpty ? persisted.title : persisted.rawText,
+                    isDeal: true,
+                    issuerName: persisted.issuerName,
+                    domain: persisted.domain,
+                    offerKind: persisted.offerKind,
+                    correctionKind: .promotedFromLog
+                ))
+            }
+            try? await repository.upsertScanLog(updatedLog)
+            await self?.reloadScanLogsFromDisk()
+        }
 
         selectedDestination = .pendingRewards
         selectedDealID = deal.id
@@ -250,7 +267,7 @@ extension DealStore {
     }
 
     public func runQuickImport(text: String, imageURLs: [URL], sourceNote: String) async -> QuickImportOutcome {
-        let persistedPaths = persistAttachments(from: imageURLs)
+        let persistedPaths = await persistAttachments(from: imageURLs)
         let persistedURLs = persistedPaths.map { URL(fileURLWithPath: $0) }
         let kind: SourceKind = persistedPaths.isEmpty ? .manualPaste : .manualImage
         let sender = sourceNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "手动录入" : sourceNote.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -407,13 +424,21 @@ extension DealStore {
         if let existingID, let idx = deals.firstIndex(where: { $0.id == existingID }) {
             let merged = DeduplicationService.merge(incoming: deal, into: deals[idx])
             deals[idx] = merged
-            try? database.upsertDeal(merged)
+            Task { [weak self, repository] in
+                if let (persisted, _) = try? await repository.upsertLocalDeal(merged, origin: .localUser) {
+                    self?.replaceDealInMemory(persisted)
+                }
+            }
             selectedDestination = merged.offerKind == .campaign ? .activeCampaigns : .pendingRewards
             selectedDealID = merged.id
             showToast("已合并到已有优惠")
         } else {
             deals.insert(deal, at: 0)
-            try? database.upsertDeal(deal)
+            Task { [weak self, repository] in
+                if let (persisted, _) = try? await repository.upsertLocalDeal(deal, origin: .localUser) {
+                    self?.replaceDealInMemory(persisted, insertIfMissing: true)
+                }
+            }
             selectedDestination = deal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
             selectedDealID = deal.id
             showToast("已收录新\(deal.offerKind.displayName)")
@@ -426,7 +451,7 @@ extension DealStore {
               let png = rep.representation(using: .png, properties: [:]) else {
             return nil
         }
-        let url = database.attachmentsDirectoryURL.appendingPathComponent("paste-\(UUID().uuidString).png")
+        let url = repository.attachmentsDirectoryURL.appendingPathComponent("paste-\(UUID().uuidString).png")
         do {
             try png.write(to: url)
             return url
@@ -550,7 +575,9 @@ extension DealStore {
                            let idx = deals.firstIndex(where: { $0.id == item.existing.id }) {
                             let merged = DeduplicationService.merge(incoming: preview, into: deals[idx])
                             deals[idx] = merged
-                            try? database.upsertDeal(merged)
+                            if let (persisted, _) = try? await repository.upsertLocalDeal(merged, origin: .localIngestion) {
+                                replaceDealInMemory(persisted)
+                            }
                             recordLog(
                                 for: input,
                                 persistedPaths: message.attachmentPaths,
@@ -601,7 +628,9 @@ extension DealStore {
             providerName: providerName,
             linkedDealID: linkedDealID
         )
-        try? database.upsertScanLog(entry)
+        Task { [repository] in
+            try? await repository.upsertScanLog(entry)
+        }
         if outcome == .failed {
             failedScanLogsCount += 1
         }
@@ -616,18 +645,14 @@ extension DealStore {
         }
     }
 
-    func persistAttachments(from urls: [URL]) -> [String] {
-        let dir = database.attachmentsDirectoryURL
+    func persistAttachments(from urls: [URL]) async -> [String] {
         var saved: [String] = []
         for url in urls {
-            if url.deletingLastPathComponent().standardizedFileURL == dir.standardizedFileURL {
+            if let data = try? Data(contentsOf: url),
+               let stored = try? await repository.attachments.ingestImageData(data) {
+                saved.append(stored.fileURL.path)
+            } else if FileManager.default.fileExists(atPath: url.path) {
                 saved.append(url.path)
-                continue
-            }
-            let ext = url.pathExtension.isEmpty ? "png" : url.pathExtension
-            let dest = dir.appendingPathComponent("img-\(UUID().uuidString).\(ext)")
-            if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
-                saved.append(dest.path)
             }
         }
         return saved

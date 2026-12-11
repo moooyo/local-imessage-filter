@@ -426,7 +426,7 @@ CREATE TABLE deal_attachments (
 -- ============================================================================
 CREATE TABLE outbox_tasks (
     id                  TEXT PRIMARY KEY,
-    intent              TEXT NOT NULL CHECK (intent IN ('importDeal', 'updateCampaignProgress')),
+    intent              TEXT NOT NULL CHECK (intent IN ('import_deal', 'update_campaign_progress')),
     target_campaign_id  TEXT,
     raw_text            TEXT NOT NULL DEFAULT '',
     source_note         TEXT NOT NULL DEFAULT '',

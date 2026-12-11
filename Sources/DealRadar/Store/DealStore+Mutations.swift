@@ -3,14 +3,16 @@ import Foundation
 
 extension DealStore {
 
-    // MARK: - Deal & Campaign Mutations
+    // MARK: - Deal & Campaign Mutations (Single Chokepoint via DealRepository)
 
     public func selectDeal(_ id: UUID?) {
         selectedDealID = id
         guard let id, let idx = deals.firstIndex(where: { $0.id == id }) else { return }
         if !deals[idx].isRead {
             deals[idx].isRead = true
-            try? database.upsertDeal(deals[idx])
+            Task { [repository] in
+                try? await repository.markRead(dealID: id)
+            }
         }
     }
 
@@ -32,17 +34,35 @@ extension DealStore {
         deals[idx].isRead = true
         deals[idx].userEdited = true
         deals[idx].updatedAt = now
-        try? database.upsertDeal(deals[idx])
-        notifySyncDirtyIfEnabled()
+
+        let snapshot = deals[idx]
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.transitionLifecycle(
+                dealID: dealID,
+                to: lifecycle,
+                explicitRestore: explicitRestore
+            ) {
+                self?.replaceDealInMemory(persisted)
+                if lifecycle.isIgnored {
+                    let snippet = persisted.rawText.isEmpty ? persisted.title : persisted.rawText
+                    try? await repository.recordAIFeedback(AIFeedbackRecord(
+                        dealID: persisted.id,
+                        snippet: snippet,
+                        isDeal: false,
+                        issuerName: persisted.issuerName,
+                        domain: persisted.domain,
+                        offerKind: persisted.offerKind,
+                        correctionKind: .ignored
+                    ))
+                }
+            }
+        }
 
         if lifecycle.isTerminalDone {
-            notifications.cancelReminders(for: dealID)
-            showToast(deals[idx].offerKind == .campaign ? "活动已标为完成，不再提醒" : "已标为已使用，不再提醒")
+            showToast(snapshot.offerKind == .campaign ? "活动已标为完成，不再提醒" : "已标为已使用，不再提醒")
         } else if lifecycle.isIgnored {
-            notifications.cancelReminders(for: dealID)
             showToast("已忽略此优惠")
         } else {
-            notifications.scheduleExpiryReminder(for: deals[idx], leadHours: settings.expiryReminderLeadTime.rawValue)
             showToast("已恢复为待处理")
         }
 
@@ -88,72 +108,48 @@ extension DealStore {
             if deals[idx].campaign == nil {
                 deals[idx].campaign = CampaignDetails(rewardDescription: deals[idx].benefitSummary)
             }
-            if wasDone {
-                deals[idx].lifecycle = .campaign(.completed)
-            } else if wasIgnored {
-                deals[idx].lifecycle = .campaign(.ignored)
-            } else {
-                deals[idx].lifecycle = .campaign(.inProgress)
-            }
+            deals[idx].lifecycle = .campaign(wasDone ? .completed : (wasIgnored ? .ignored : .inProgress))
         } else {
-            if wasDone {
-                deals[idx].lifecycle = .reward(.redeemed)
-            } else if wasIgnored {
-                deals[idx].lifecycle = .reward(.ignored)
-            } else {
-                deals[idx].lifecycle = .reward(.available)
+            deals[idx].campaign = nil
+            deals[idx].lifecycle = .reward(wasDone ? .redeemed : (wasIgnored ? .ignored : .available))
+        }
+
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.convertOfferKind(dealID: dealID, to: kind) {
+                self?.replaceDealInMemory(persisted)
+                let snippet = persisted.rawText.isEmpty ? persisted.title : persisted.rawText
+                try? await repository.recordAIFeedback(AIFeedbackRecord(
+                    dealID: persisted.id,
+                    snippet: snippet,
+                    isDeal: true,
+                    issuerName: persisted.issuerName,
+                    domain: persisted.domain,
+                    offerKind: persisted.offerKind,
+                    correctionKind: .reclassified
+                ))
             }
         }
-        try? database.upsertDeal(deals[idx])
-        notifySyncDirtyIfEnabled()
         showToast("已切换为「\(kind.displayName)」")
     }
 
     public func updateCampaignLifecycle(_ dealID: UUID, lifecycle: CampaignLifecycle) {
         guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let now = Date()
         let wasDone = deals[idx].isDone
-        var details = deals[idx].campaign ?? CampaignDetails(rewardDescription: deals[idx].benefitSummary)
-        let hlc = HybridLogicalClock.tick(
-            previous: deals[idx].hlcTimestamp.flatMap(HybridLogicalClock.parse),
-            now: now,
-            nodeID: "mac"
-        ).encodedString
-        if (lifecycle == .awaitingPayout || lifecycle == .completed),
-           details.effectiveTarget > 0,
-           details.currentValue < details.effectiveTarget {
-            let cp = CampaignProgressEvent.checkpoint(
-                dealID: dealID,
-                periodKey: details.periodKey,
-                authoritativeValue: details.effectiveTarget,
-                asOf: now,
-                origin: .manualCheckpoint,
-                note: "手动切换至「\(lifecycle.displayName)」",
-                sourceLabel: "阶段切换",
-                createdAt: now,
-                hlcTimestamp: hlc
-            )
-            details.progressEvents.insert(cp, at: 0)
-            details.recomputeDerivedProgress()
-        }
-        deals[idx].campaign = details
         deals[idx].lifecycle = .campaign(lifecycle)
-        deals[idx].lifecycleChangedAt = now
+        deals[idx].userEdited = true
         if wasDone && lifecycle != .completed {
             deals[idx].restoreEpoch += 1
         }
-        deals[idx].hlcTimestamp = hlc
-        deals[idx].updatedAt = now
-        deals[idx].userEdited = true
-
-        if lifecycle == .completed {
-            notifications.cancelReminders(for: dealID)
-            showToast("活动已完成，不再提醒")
-        } else {
-            showToast("活动阶段已更新为「\(lifecycle.displayName)」")
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.transitionLifecycle(
+                dealID: dealID,
+                to: .campaign(lifecycle),
+                explicitRestore: wasDone && lifecycle != .completed
+            ) {
+                self?.replaceDealInMemory(persisted)
+            }
         }
-        try? database.upsertDeal(deals[idx])
-        notifySyncDirtyIfEnabled()
+        showToast(lifecycle == .completed ? "活动已完成，不再提醒" : "活动阶段已更新为「\(lifecycle.displayName)」")
     }
 
     public func setCampaignProgress(
@@ -167,122 +163,56 @@ extension DealStore {
         forceCompleted: Bool = false
     ) {
         guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let now = Date()
-        var details = deals[idx].campaign ?? CampaignDetails(rewardDescription: deals[idx].benefitSummary)
-        if let targetOverride, targetOverride > 0 {
-            details.targetValue = targetOverride
-            if details.progressUnit == .checklist {
-                details.progressUnit = .cny
+        let target = targetOverride ?? deals[idx].campaign?.effectiveTarget ?? 0
+        let reachedPreview = forceCompleted || (target > 0 && currentValue >= target)
+
+        Task { [weak self, repository] in
+            if let (persisted, _, _) = try? await repository.appendProgressCheckpoint(
+                dealID: dealID,
+                authoritativeValue: currentValue,
+                asOf: asOf,
+                origin: origin,
+                targetOverride: targetOverride,
+                note: note,
+                sourceLabel: sourceLabel,
+                forceCompleted: forceCompleted
+            ) {
+                self?.replaceDealInMemory(persisted)
+                await self?.reloadTransactionState()
             }
         }
-        let clamped = max(0, currentValue)
-        let target = details.effectiveTarget
-        let resolvedValue = (forceCompleted && target > 0 && clamped < target) ? target : clamped
-
-        let hlc = HybridLogicalClock.tick(
-            previous: deals[idx].hlcTimestamp.flatMap(HybridLogicalClock.parse),
-            now: now,
-            nodeID: "mac"
-        ).encodedString
-
-        let checkpoint = CampaignProgressEvent.checkpoint(
-            dealID: dealID,
-            periodKey: details.periodKey,
-            authoritativeValue: resolvedValue,
-            asOf: asOf,
-            origin: origin,
-            note: note,
-            sourceLabel: sourceLabel,
-            createdAt: now,
-            hlcTimestamp: hlc
-        )
-        details.progressEvents.insert(checkpoint, at: 0)
-        let derived = details.recomputeDerivedProgress()
-
-        let currentLifecycle = deals[idx].campaignLifecycle ?? .inProgress
-        let reachedTarget = forceCompleted || derived.reachedTarget
-        let nextLifecycle: CampaignLifecycle
-        if reachedTarget && (currentLifecycle == .pendingEnrollment || currentLifecycle == .inProgress) {
-            nextLifecycle = .awaitingPayout
-        } else if !reachedTarget && currentLifecycle == .pendingEnrollment && derived.currentValue > 0 {
-            nextLifecycle = .inProgress
-        } else {
-            nextLifecycle = CampaignProgressLedger.reconcileCampaignLifecycle(
-                current: currentLifecycle,
-                derived: derived
-            )
-        }
-
-        deals[idx].campaign = details
-        deals[idx].lifecycle = .campaign(nextLifecycle)
-        deals[idx].hlcTimestamp = hlc
-        deals[idx].updatedAt = now
-        deals[idx].userEdited = true
-        try? database.upsertDeal(deals[idx])
-        notifySyncDirtyIfEnabled()
-        showToast(reachedTarget ? "已达标，进度已推进至「待发奖」" : "活动进度已更新")
+        showToast(reachedPreview ? "已达标，进度已推进至「待发奖」" : "活动进度已更新")
     }
 
     public func addCampaignProgressDelta(_ dealID: UUID, delta: Double, note: String = "") {
-        guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
-        let now = Date()
-        var details = deals[idx].campaign ?? CampaignDetails(rewardDescription: deals[idx].benefitSummary)
-        let hlc = HybridLogicalClock.tick(
-            previous: deals[idx].hlcTimestamp.flatMap(HybridLogicalClock.parse),
-            now: now,
-            nodeID: "mac"
-        ).encodedString
-        let event = CampaignProgressEvent.delta(
-            dealID: dealID,
-            periodKey: details.periodKey,
-            signedDelta: delta,
-            effectiveAt: now,
-            origin: .manualDelta,
-            note: note,
-            sourceLabel: "手动记账",
-            createdAt: now,
-            hlcTimestamp: hlc
-        )
-        details.progressEvents.insert(event, at: 0)
-        let derived = details.recomputeDerivedProgress()
-        let currentLifecycle = deals[idx].campaignLifecycle ?? .inProgress
-        let nextLifecycle: CampaignLifecycle = {
-            if currentLifecycle == .pendingEnrollment && derived.currentValue > 0 {
-                return derived.reachedTarget ? .awaitingPayout : .inProgress
+        guard deals.contains(where: { $0.id == dealID }) else { return }
+        Task { [weak self, repository] in
+            if let (persisted, derived, _) = try? await repository.appendProgressDelta(
+                dealID: dealID,
+                signedDelta: delta,
+                effectiveAt: Date(),
+                origin: .manualDelta,
+                note: note,
+                sourceLabel: "手动记账"
+            ) {
+                self?.replaceDealInMemory(persisted)
+                self?.showToast(derived.reachedTarget ? "已达标，进度已推进至「待发奖」" : "活动进度已更新")
             }
-            return CampaignProgressLedger.reconcileCampaignLifecycle(current: currentLifecycle, derived: derived)
-        }()
-        deals[idx].campaign = details
-        deals[idx].lifecycle = .campaign(nextLifecycle)
-        deals[idx].hlcTimestamp = hlc
-        deals[idx].updatedAt = now
-        deals[idx].userEdited = true
-        try? database.upsertDeal(deals[idx])
-        notifySyncDirtyIfEnabled()
-        showToast(derived.reachedTarget ? "已达标，进度已推进至「待发奖」" : "活动进度已更新")
+        }
     }
 
     public func setCampaignProgressEventExcluded(_ dealID: UUID, eventID: UUID, isExcluded: Bool) {
-        guard let idx = deals.firstIndex(where: { $0.id == dealID }),
-              var details = deals[idx].campaign,
-              let eventIdx = details.progressEvents.firstIndex(where: { $0.id == eventID }) else { return }
-        let now = Date()
-        let hlc = HybridLogicalClock.tick(
-            previous: deals[idx].hlcTimestamp.flatMap(HybridLogicalClock.parse),
-            now: now,
-            nodeID: "mac"
-        ).encodedString
-        details.progressEvents[eventIdx].isExcluded = isExcluded
-        details.progressEvents[eventIdx].hlcTimestamp = hlc
-        let derived = details.recomputeDerivedProgress()
-        let currentLifecycle = deals[idx].campaignLifecycle ?? .inProgress
-        let nextLifecycle = CampaignProgressLedger.reconcileCampaignLifecycle(current: currentLifecycle, derived: derived)
-        deals[idx].campaign = details
-        deals[idx].lifecycle = .campaign(nextLifecycle)
-        deals[idx].hlcTimestamp = hlc
-        deals[idx].updatedAt = now
-        try? database.upsertDeal(deals[idx])
-        notifySyncDirtyIfEnabled()
+        guard deals.contains(where: { $0.id == dealID }) else { return }
+        Task { [weak self, repository] in
+            if let (persisted, _, _) = try? await repository.setProgressEventExcluded(
+                dealID: dealID,
+                eventID: eventID,
+                isExcluded: isExcluded
+            ) {
+                self?.replaceDealInMemory(persisted)
+                await self?.reloadTransactionState()
+            }
+        }
         showToast(isExcluded ? "已排除此条记录并重算进度" : "已恢复计入此条记录")
     }
 
@@ -296,9 +226,7 @@ extension DealStore {
               var details = deals[idx].campaign else { return }
 
         let now = Date()
-        // Archive the finished period into the campaign's cycle ledger before resetting progress.
         let summaryText = earnedSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveSummary = summaryText.isEmpty ? details.rewardDescription : summaryText
         let cycleRecord = CampaignCycleRecord(
             id: CampaignCalendar.deterministicCycleID(dealID: dealID, periodKey: details.periodKey),
             periodKey: details.periodKey,
@@ -307,48 +235,40 @@ extension DealStore {
             targetValue: details.effectiveTarget,
             lifecycleAtClose: deals[idx].campaignLifecycle ?? .inProgress,
             earnedValueCNY: earnedValueCNY.flatMap { $0 > 0 ? $0 : nil },
-            earnedSummary: effectiveSummary,
+            earnedSummary: summaryText.isEmpty ? details.rewardDescription : summaryText,
             note: note.trimmingCharacters(in: .whitespacesAndNewlines)
         )
-        details.completedCycles.removeAll(where: { $0.periodKey == cycleRecord.periodKey })
+        details.completedCycles.removeAll { $0.periodKey == cycleRecord.periodKey }
         details.completedCycles.insert(cycleRecord, at: 0)
-
-        let nextPeriod = CampaignCalendar.periodKey(for: details.recurrence, date: now, timeZoneID: details.timezoneID)
-        let hlc = HybridLogicalClock.tick(
-            previous: deals[idx].hlcTimestamp.flatMap(HybridLogicalClock.parse),
-            now: now,
-            nodeID: "mac"
-        ).encodedString
-        details.periodKey = nextPeriod
-        let seed = CampaignProgressEvent.checkpoint(
-            dealID: dealID,
-            periodKey: nextPeriod,
-            authoritativeValue: 0,
-            asOf: now,
-            origin: .cycleSeedCheckpoint,
-            note: "已归档 \(cycleRecord.periodKey)，开启新周期 \(nextPeriod)",
-            sourceLabel: "周期重置",
-            createdAt: now,
-            hlcTimestamp: hlc
-        )
-        details.progressEvents.insert(seed, at: 0)
-        details.recomputeDerivedProgress()
+        details.periodKey = CampaignCalendar.periodKey(for: details.recurrence, date: now, timeZoneID: details.timezoneID)
+        details.currentValue = 0
+        details.verifiedValue = 0
+        details.estimatedDelta = 0
         deals[idx].campaign = details
         deals[idx].lifecycle = .campaign(.inProgress)
-        deals[idx].hlcTimestamp = hlc
-        deals[idx].updatedAt = now
         deals[idx].userEdited = true
-        try? database.upsertDeal(deals[idx])
-        notifySyncDirtyIfEnabled()
+
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.advanceCampaignToNextPeriod(
+                dealID: dealID,
+                earnedValueCNY: earnedValueCNY,
+                earnedSummary: earnedSummary,
+                note: note
+            ) {
+                self?.replaceDealInMemory(persisted)
+            }
+        }
         showToast("已归档上期记录并开启新一期追踪")
     }
 
     public func deleteCampaignCycleRecord(_ dealID: UUID, cycleID: UUID) {
-        guard let idx = deals.firstIndex(where: { $0.id == dealID }),
-              var details = deals[idx].campaign else { return }
-        details.completedCycles.removeAll(where: { $0.id == cycleID })
-        deals[idx].campaign = details
-        try? database.upsertDeal(deals[idx])
+        guard let idx = deals.firstIndex(where: { $0.id == dealID }) else { return }
+        deals[idx].campaign?.completedCycles.removeAll { $0.id == cycleID }
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.deleteCampaignCycle(dealID: dealID, cycleID: cycleID) {
+                self?.replaceDealInMemory(persisted)
+            }
+        }
     }
 
     /// Way 1: Parse a pasted screenshot or text from a Bank/Payment/Airline App to update campaign progress.
@@ -360,7 +280,7 @@ extension DealStore {
         guard let deal = deals.first(where: { $0.id == dealID }) else {
             return .failure(NSError(domain: "DealRadar", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该活动"]))
         }
-        let persistedPaths = persistAttachments(from: imageURLs)
+        let persistedPaths = await persistAttachments(from: imageURLs)
         let persistedURLs = persistedPaths.map { URL(fileURLWithPath: $0) }
 
         do {
@@ -383,15 +303,21 @@ extension DealStore {
             }
 
             let sourceLabel = persistedURLs.isEmpty ? "粘贴文本解析" : "截图识别更新"
-            setCampaignProgress(
-                dealID,
-                currentValue: newValue,
+            let origin: ProgressEventOrigin = persistedURLs.isEmpty ? .manualCheckpoint : .screenshotCheckpoint
+            if let (persisted, derived, _) = try? await repository.appendProgressCheckpoint(
+                dealID: dealID,
+                authoritativeValue: newValue,
+                asOf: Date(),
+                origin: origin,
                 targetOverride: parsed.targetValue,
                 note: parsed.summaryNote,
                 sourceLabel: sourceLabel,
-                origin: persistedURLs.isEmpty ? .manualCheckpoint : .screenshotCheckpoint,
                 forceCompleted: parsed.isCompleted
-            )
+            ) {
+                replaceDealInMemory(persisted)
+                await reloadTransactionState()
+                showToast((parsed.isCompleted || derived.reachedTarget) ? "已达标，进度已推进至「待发奖」" : "活动进度已更新")
+            }
             return .success(parsed)
         } catch {
             return .failure(error)
@@ -401,12 +327,22 @@ extension DealStore {
     public func saveEditedDeal(_ updated: DealItem) {
         var deal = updated
         deal.userEdited = true
-        if let idx = deals.firstIndex(where: { $0.id == deal.id }) {
-            deals[idx] = deal
-        } else {
-            deals.insert(deal, at: 0)
+        replaceDealInMemory(deal, insertIfMissing: true)
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.upsertLocalDeal(deal, origin: .localUser) {
+                self?.replaceDealInMemory(persisted)
+                let snippet = persisted.rawText.isEmpty ? persisted.title : persisted.rawText
+                try? await repository.recordAIFeedback(AIFeedbackRecord(
+                    dealID: persisted.id,
+                    snippet: snippet,
+                    isDeal: !persisted.isIgnored,
+                    issuerName: persisted.issuerName,
+                    domain: persisted.domain,
+                    offerKind: persisted.offerKind,
+                    correctionKind: .editedMetadata
+                ))
+            }
         }
-        try? database.upsertDeal(deal)
         showToast("已保存修改")
     }
 
@@ -415,9 +351,10 @@ extension DealStore {
         let priorIndex = visibleBefore.firstIndex(of: dealID)
         guard let removed = deals.first(where: { $0.id == dealID }) else { return }
 
-        notifications.cancelReminders(for: dealID)
         deals.removeAll(where: { $0.id == dealID })
-        try? database.deleteDeal(id: dealID)
+        Task { [repository] in
+            _ = try? await repository.softDeleteDeals(ids: [dealID])
+        }
 
         if case .issuer(let domain, let name) = selectedDestination,
            !dynamicTabs(for: domain).contains(where: { $0.name == name }) {
@@ -441,8 +378,12 @@ extension DealStore {
         guard let restored = recentlyDeletedDeal else { return }
         recentlyDeletedDeal = nil
         deals.insert(restored, at: 0)
-        try? database.upsertDeal(restored)
         selectedDealID = restored.id
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.restoreSoftDeletedDeal(id: restored.id) {
+                self?.replaceDealInMemory(persisted, insertIfMissing: true)
+            }
+        }
         showToast("已恢复「\(String(restored.title.prefix(18)))」")
     }
 
@@ -452,47 +393,57 @@ extension DealStore {
             return
         }
         deals[idx] = pending.previous
-        try? database.upsertDeal(pending.previous)
+        let previous = pending.previous
         pendingUndoDeal = nil
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.upsertLocalDeal(previous, origin: .localUser) {
+                self?.replaceDealInMemory(persisted)
+            }
+        }
         showToast("已撤销到上一版识别结果")
     }
 
     public func clearExpiredDeals() {
         let now = Date()
         let expiredIDs = deals.filter { $0.isEffectivelyExpired(now: now) }.map(\.id)
-        for id in expiredIDs {
-            notifications.cancelReminders(for: id)
-            try? database.deleteDeal(id: id)
-        }
         deals.removeAll(where: { expiredIDs.contains($0.id) })
         if !expiredIDs.isEmpty {
-            notifySyncDirtyIfEnabled()
+            Task { [repository] in
+                _ = try? await repository.softDeleteDeals(ids: expiredIDs, origin: .maintenance)
+            }
         }
         showToast("已清理 \(expiredIDs.count) 条过期优惠")
     }
 
     public func resetAllLocalData() {
-        try? database.resetAllData()
         deals = []
         scanLogs = []
         failedScanLogs = []
         failedScanLogsCount = 0
+        userCards = []
+        pendingTransactionMatches = []
+        recentTransactionsByID = [:]
         selectedDealID = nil
         selectedLogID = nil
         selectedDestination = .pendingRewards
+        Task { [repository] in
+            try? await repository.resetAllData()
+        }
         showToast("已清空全部本地数据")
     }
 
-    public func rolloverRecurringCampaignsIfNeeded(now: Date = Date()) {
-        var changed = false
-        for idx in deals.indices {
-            if CampaignProgressLedger.rolloverRecurringCampaignIfNeeded(&deals[idx], now: now) {
-                try? database.upsertDeal(deals[idx])
-                changed = true
-            }
+    public func rolloverRecurringCampaignsIfNeeded(now: Date = Date()) async {
+        let rolled = (try? await repository.rolloverRecurringCampaignsIfNeeded(now: now)) ?? []
+        if !rolled.isEmpty {
+            await reloadDealsFromRepository()
         }
-        if changed {
-            notifySyncDirtyIfEnabled()
+    }
+
+    func replaceDealInMemory(_ deal: DealItem, insertIfMissing: Bool = false) {
+        if let idx = deals.firstIndex(where: { $0.id == deal.id }) {
+            deals[idx] = deal
+        } else if insertIfMissing {
+            deals.insert(deal, at: 0)
         }
     }
 
@@ -504,22 +455,30 @@ extension DealStore {
         notifyUser: Bool
     ) -> String? {
         if let dealToPersist = outcome.dealToPersist {
-            try? database.upsertDeal(dealToPersist)
-            notifySyncDirtyIfEnabled()
+            Task { [weak self, repository] in
+                if let (persisted, _) = try? await repository.upsertLocalDeal(
+                    dealToPersist,
+                    origin: .localIngestion,
+                    preserveExistingLedger: true
+                ) {
+                    self?.replaceDealInMemory(persisted, insertIfMissing: true)
+                }
+            }
         }
         if let completedCampaign = outcome.autoCompletedCampaign {
-            try? database.upsertDeal(completedCampaign)
-            notifySyncDirtyIfEnabled()
-            if completedCampaign.isDone {
-                notifications.cancelReminders(for: completedCampaign.id)
+            Task { [weak self, repository] in
+                if let (persisted, _) = try? await repository.upsertLocalDeal(
+                    completedCampaign,
+                    origin: .localIngestion,
+                    preserveExistingLedger: false
+                ) {
+                    self?.replaceDealInMemory(persisted)
+                }
             }
         }
         if outcome.shouldNotifyNewDeal && notifyUser && settings.notifyNewDeals,
            case .inserted(let deal) = outcome.action {
             notifications.notifyNewDeal(deal)
-        }
-        if let reminderDeal = outcome.dealToScheduleReminder {
-            notifications.scheduleExpiryReminder(for: reminderDeal, leadHours: settings.expiryReminderLeadTime.rawValue)
         }
         return outcome.autoCompletedCampaign?.title
     }

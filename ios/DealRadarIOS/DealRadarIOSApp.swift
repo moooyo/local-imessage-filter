@@ -45,8 +45,16 @@ struct DealRadarIOSApp: App {
                     await store.onAppActive()
                 }
                 .onChange(of: scenePhase) { _, newPhase in
-                    if newPhase == .active {
+                    switch newPhase {
+                    case .active:
+                        DatabaseContainer.postResumeNotification()
                         Task { await store.onAppActive() }
+                    case .background:
+                        DatabaseContainer.postSuspendNotification()
+                    case .inactive:
+                        break
+                    @unknown default:
+                        break
                     }
                 }
         }

@@ -1,20 +1,19 @@
 import Foundation
-import SQLite3
 import Testing
 @testable import DealRadar
 
-@Suite("DealRadar Relational SQLite, FTS5 & Gray-Zone Dedup Tests")
+@Suite("DealRadar Relational GRDB, FTS5 & Gray-Zone Dedup Tests")
 struct DealRadarRelationalFTSAndGrayZoneTests {
 
-    @Test("Relational SQLite persists child tables, supports indexed queryDeals, and cascades on delete")
-    func relationalTablesAndIndexedQueries() throws {
+    @Test("Relational GRDB persists child tables, supports indexed queryDealSummaries, and hides deleted rows from FTS5")
+    func relationalSchemaAndFTS5Search() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-rel-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let dbURL = tempDir.appendingPathComponent("rel.sqlite")
-        let db = try DatabaseService(databaseURL: dbURL)
+        let repo = try DealRepository(databaseURL: dbURL)
 
         let campaignID = UUID()
         let campaign = DealItem(
@@ -60,85 +59,36 @@ struct DealRadarRelationalFTSAndGrayZoneTests {
             rawText: "中国国航凤凰知音12000里程即将到期，请及时兑换"
         )
 
-        try db.upsertDeal(campaign)
-        try db.upsertDeal(airlineReward)
+        _ = try await repo.upsertLocalDeal(campaign)
+        _ = try await repo.upsertLocalDeal(airlineReward)
 
-        let bankCampaigns = try db.queryDeals(domain: .bank, issuerName: "招商银行", lifecycle: .campaign(.inProgress), offerKind: .campaign)
+        let bankCampaigns = try await repo.queryDealSummaries(
+            query: DealListQuery(destination: .issuer(domain: .bank, name: "招商银行"), offerKindFilter: .campaign)
+        )
         #expect(bankCampaigns.count == 1)
         #expect(bankCampaigns.first?.id == campaign.id)
+        #expect(bankCampaigns.first?.currentValue == 12_000)
 
-        let airlineRewards = try db.queryDeals(domain: .airline, offerKind: .reward)
+        let airlineRewards = try await repo.queryDealSummaries(
+            query: DealListQuery(destination: .pendingRewards)
+        )
         #expect(airlineRewards.count == 1)
         #expect(airlineRewards.first?.id == airlineReward.id)
 
         // Verify FTS5 trigram search (>=3 chars) and short query fallback (1-2 chars).
-        #expect(db.searchDealIDs(query: "招商银行") == [campaign.id])
-        #expect(db.searchDealIDs(query: "CA2026MILE") == [airlineReward.id])
-        #expect(db.searchDealIDs(query: "刷卡金") == [campaign.id])
-        #expect(db.searchDealIDs(query: "国航") == [airlineReward.id])
-        #expect(db.searchDealIDs(query: "招行") == [campaign.id])
+        #expect(await repo.searchDealIDs(query: "招商银行") == [campaign.id])
+        #expect(await repo.searchDealIDs(query: "CA2026MILE") == [airlineReward.id])
+        #expect(await repo.searchDealIDs(query: "刷卡金") == [campaign.id])
+        #expect(await repo.searchDealIDs(query: "国航") == [airlineReward.id])
+        #expect(await repo.searchDealIDs(query: "招行") == [campaign.id])
 
-        // Delete campaign and confirm FTS5 + child rows are cleaned up cleanly.
-        try db.deleteDeal(id: campaign.id)
-        #expect(db.searchDealIDs(query: "招商银行").isEmpty)
-        #expect(try db.queryDeals(domain: .bank).isEmpty)
-    }
-
-    @Test("Schema v2 to v3 migration preserves existing deals and backfills relational columns & FTS5")
-    func v2ToV3MigrationPreservesData() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dealradar-mig-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let dbURL = tempDir.appendingPathComponent("legacy.sqlite")
-        let legacyDeal = DealItem(
-            offerKind: .reward,
-            issuerName: "兴业银行",
-            domain: .bank,
-            title: "兴业5元微信立减金",
-            benefitSummary: "5元立减金",
-            actionEntries: [ActionEntry(kind: .couponCode, label: "优惠码", value: "CIB555")],
-            rawText: "兴业银行赠您5元微信立减金券码 CIB555"
+        // Soft-delete campaign and confirm FTS5 + summary queries hide it immediately.
+        _ = try await repo.softDeleteDeals(ids: [campaign.id])
+        #expect(await repo.searchDealIDs(query: "招商银行").isEmpty)
+        let afterDelete = try await repo.queryDealSummaries(
+            query: DealListQuery(destination: .issuer(domain: .bank, name: "招商银行"))
         )
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let payload = try encoder.encode(legacyDeal)
-
-        // Seed a v2 database without relational columns or deals_fts.
-        var rawDB: OpaquePointer?
-        #expect(sqlite3_open_v2(dbURL.path, &rawDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
-        let v2SQL = """
-        CREATE TABLE deals (id TEXT PRIMARY KEY, discovered_at REAL NOT NULL, status TEXT NOT NULL, source_message_id TEXT, content_hash TEXT, payload BLOB NOT NULL);
-        CREATE TABLE scan_logs (id TEXT PRIMARY KEY, timestamp REAL NOT NULL, outcome TEXT NOT NULL, source_message_id TEXT, content_hash TEXT, payload BLOB NOT NULL);
-        CREATE TABLE kv_store (key TEXT PRIMARY KEY, value BLOB NOT NULL);
-        INSERT INTO kv_store (key, value) VALUES ('schema_version', X'32');
-        """
-        #expect(sqlite3_exec(rawDB, v2SQL, nil, nil, nil) == SQLITE_OK)
-
-        var stmt: OpaquePointer?
-        #expect(sqlite3_prepare_v2(rawDB, "INSERT INTO deals (id, discovered_at, status, source_message_id, content_hash, payload) VALUES (?1, ?2, ?3, NULL, '', ?4);", -1, &stmt, nil) == SQLITE_OK)
-        sqlite3_bind_text(stmt, 1, legacyDeal.id.uuidString, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        sqlite3_bind_double(stmt, 2, legacyDeal.discoveredAt.timeIntervalSince1970)
-        sqlite3_bind_text(stmt, 3, "unused", -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        _ = payload.withUnsafeBytes { buf in
-            sqlite3_bind_blob(stmt, 4, buf.baseAddress, Int32(payload.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        }
-        #expect(sqlite3_step(stmt) == SQLITE_DONE)
-        sqlite3_finalize(stmt)
-        sqlite3_close(rawDB)
-
-        // Open with DatabaseService -> triggers v2 -> v3 migration + backfill.
-        let migrated = try DatabaseService(databaseURL: dbURL)
-        let loaded = try migrated.loadAllDeals()
-        #expect(loaded.count == 1)
-        #expect(loaded.first?.id == legacyDeal.id)
-
-        // Verify relational column query and FTS5 index were backfilled!
-        let byIssuer = try migrated.queryDeals(domain: .bank, issuerName: "兴业银行")
-        #expect(byIssuer.count == 1)
-        #expect(migrated.searchDealIDs(query: "CIB555") == [legacyDeal.id])
-        #expect(migrated.searchDealIDs(query: "微信立减金") == [legacyDeal.id])
+        #expect(afterDelete.isEmpty)
     }
 
     @Test("Gray-zone candidate finder surfaces cross-channel same-issuer offers while excluding distinct codes")
@@ -169,9 +119,7 @@ struct DealRadarRelationalFTSAndGrayZoneTests {
             discoveredAt: now
         )
 
-        // Too dissimilar in title for deterministic auto-merge, so findDuplicate returns .unique...
         if case .unique = DeduplicationService.findDuplicate(for: wechatPosterDeal, in: [smsDeal]) {
-            // ...and findGrayZoneCandidates catches it for lightweight LLM adjudication.
             let candidates = DeduplicationService.findGrayZoneCandidates(for: wechatPosterDeal, in: [smsDeal])
             #expect(candidates.count == 1)
             #expect(candidates.first?.existing.id == smsDeal.id)
@@ -179,7 +127,6 @@ struct DealRadarRelationalFTSAndGrayZoneTests {
             Issue.record("Expected cross-wording offer to fall into gray zone rather than deterministic auto-merge")
         }
 
-        // Distinct coupon codes must NEVER enter the gray zone.
         let voucherA = DealItem(
             issuerName: "兴业银行",
             domain: .bank,
@@ -200,15 +147,13 @@ struct DealRadarRelationalFTSAndGrayZoneTests {
     }
 
     @Test("CampaignCycleRecord archives completed periods, tracks cumulative earnings, and exports to Markdown")
-    @MainActor
-    func campaignCycleLedgerAndPersistence() throws {
+    func campaignCycleLedgerAndPersistence() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-cycle-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let db = try DatabaseService(databaseURL: tempDir.appendingPathComponent("cycles.sqlite"))
-        let store = DealStore(database: db)
+        let repo = try DealRepository(databaseURL: tempDir.appendingPathComponent("cycles.sqlite"))
 
         let campaign = DealItem(
             offerKind: .campaign,
@@ -226,31 +171,27 @@ struct DealRadarRelationalFTSAndGrayZoneTests {
             benefitSummary: "满2万返50",
             lifecycle: .campaign(.completed)
         )
-        store.saveEditedDeal(campaign)
+        _ = try await repo.upsertLocalDeal(campaign)
 
-        store.advanceCampaignToNextPeriod(
-            campaign.id,
+        let (updated, _) = try await repo.advanceCampaignToNextPeriod(
+            dealID: campaign.id,
             earnedValueCNY: 50,
             earnedSummary: "50元微信立减金已到账",
             note: "11月达标"
         )
 
-        let updated = try #require(store.deals.first(where: { $0.id == campaign.id }))
         #expect(updated.lifecycle == .campaign(.inProgress))
         #expect(updated.campaign?.currentValue == 0)
         #expect(updated.campaignLifecycle == .inProgress)
         #expect(updated.campaign?.completedCycles.count == 1)
         #expect(updated.campaign?.completedCycles.first?.periodKey == "2026-11")
         #expect(updated.campaign?.completedCycles.first?.earnedValueCNY == 50)
-        #expect(store.totalRecordedEarningsCNY == 50)
-        #expect(store.completedCyclesCount == 1)
 
-        // Reload from SQLite to verify full round-trip persistence.
-        let reloaded = try db.loadAllDeals()
+        let reloaded = try await repo.loadAllDeals()
         #expect(reloaded.first?.campaign?.completedCycles.count == 1)
         #expect(reloaded.first?.campaign?.totalRecordedEarningsCNY == 50)
 
-        let markdown = db.exportDealsMarkdown(reloaded)
+        let markdown = repo.exportDealsMarkdown(reloaded)
         #expect(markdown.contains("已归档 1 期"))
         #expect(markdown.contains("¥50.00"))
     }

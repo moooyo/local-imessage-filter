@@ -92,13 +92,13 @@ struct DealRadarHLCAndStorageTests {
     }
 
     @Test("CrossDeviceDedupService converges Mac + iPhone duplicate UUIDs to one canonical winner with redirect tombstone")
-    func crossDeviceDedupConvergence() throws {
+    func crossDeviceDedupConvergence() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-xdedup-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        let db = try DatabaseService(databaseURL: tempRoot.appendingPathComponent("xdedup.sqlite"))
+        let repo = try DealRepository(databaseURL: tempRoot.appendingPathComponent("xdedup.sqlite"))
         let now = Date()
         let expire = now.addingTimeInterval(10 * 86_400)
 
@@ -125,13 +125,12 @@ struct DealRadarHLCAndStorageTests {
             userEdited: true
         )
 
-        try db.upsertDeal(macDeal)
-        try db.upsertDeal(iphoneDeal)
-        #expect(try db.loadAllDeals().count == 2)
+        _ = try await repo.upsertLocalDeal(macDeal)
+        _ = try await repo.upsertLocalDeal(iphoneDeal)
+        #expect(try await repo.loadAllDeals().count == 2)
 
-        let directives = try db.applyCrossDeviceDedup(now: now)
+        let directives = try await repo.applyCrossDeviceDedup(now: now)
         #expect(directives.count == 1)
-        // Immutable canonical UUID ordering guarantees cycle-free convergence while CRDT-preserving iPhone's `.redeemed` + `userEdited`.
         let expectedWinnerID = macDeal.id.uuidString < iphoneDeal.id.uuidString ? macDeal.id : iphoneDeal.id
         let expectedLoserID = expectedWinnerID == macDeal.id ? iphoneDeal.id : macDeal.id
         #expect(directives[0].winner.id == expectedWinnerID)
@@ -142,11 +141,11 @@ struct DealRadarHLCAndStorageTests {
         #expect(directives[0].loserTombstone.mergedIntoID == expectedWinnerID)
 
         // Only 1 active deal remains, and resolving the loser UUID redirects to the winner UUID.
-        let active = try db.loadAllDeals()
+        let active = try await repo.loadAllDeals()
         #expect(active.count == 1)
         #expect(active[0].id == expectedWinnerID)
         #expect(active[0].lifecycle == .reward(.redeemed))
-        #expect(db.resolveCanonicalDealID(for: expectedLoserID) == expectedWinnerID)
+        #expect(await repo.resolveCanonicalDealID(for: expectedLoserID) == expectedWinnerID)
 
         // Concurrent offline edits on BOTH devices MUST still pick the exact same winner (zero mutual tombstone cycle).
         var macEditedA = macDeal
@@ -274,36 +273,36 @@ struct DealRadarHLCAndStorageTests {
     }
 
     @Test("SQL-pushed queryDealSummaries and fetchSidebarIssuerCounts work directly on indexed columns")
-    func sqlPushedSummaryAndSidebarQueries() throws {
+    func sqlPushedSummaryAndSidebarQueries() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-sqlproj-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        let db = try DatabaseService(databaseURL: tempRoot.appendingPathComponent("proj.sqlite"))
-        try db.upsertDeal(DealItem(issuerName: "招商银行", domain: .bank, title: "招行活动1", lifecycle: .reward(.available)))
-        try db.upsertDeal(DealItem(issuerName: "招商银行", domain: .bank, title: "招行活动2", lifecycle: .reward(.redeemed)))
-        try db.upsertDeal(DealItem(issuerName: "中国国航", domain: .airline, title: "国航里程礼", lifecycle: .reward(.available)))
+        let repo = try DealRepository(databaseURL: tempRoot.appendingPathComponent("proj.sqlite"))
+        _ = try await repo.upsertLocalDeal(DealItem(issuerName: "招商银行", domain: .bank, title: "招行活动1", lifecycle: .reward(.available)))
+        _ = try await repo.upsertLocalDeal(DealItem(issuerName: "招商银行", domain: .bank, title: "招行活动2", lifecycle: .reward(.redeemed)))
+        _ = try await repo.upsertLocalDeal(DealItem(issuerName: "中国国航", domain: .airline, title: "国航里程礼", lifecycle: .reward(.available)))
 
-        let bankSummaries = try db.queryDealSummaries(domain: .bank)
+        let bankSummaries = try await repo.queryDealSummaries(query: DealListQuery(destination: .issuer(domain: .bank, name: "招商银行")))
         #expect(bankSummaries.count == 2)
         #expect(bankSummaries.allSatisfy { $0.domain == .bank })
 
-        let aggregates = try db.fetchSidebarIssuerCounts()
+        let aggregates = try await repo.fetchSidebarIssuerCounts()
         #expect(aggregates.count == 2)
         let cmb = try #require(aggregates.first { $0.issuerName == "招商银行" })
         #expect(cmb.activeCount == 1)
         #expect(cmb.totalCount == 2)
     }
 
-    @Test("DatabaseService persists local-only UserCard, TransactionEvent idempotently, and TransactionMatchRecord")
-    func localWalletAndTransactionPersistence() throws {
+    @Test("DealRepository persists local-only UserCard, TransactionEvent idempotently, and TransactionMatchRecord")
+    func localWalletAndTransactionPersistence() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-txn-db-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        let db = try DatabaseService(databaseURL: tempRoot.appendingPathComponent("txn.sqlite"))
+        let repo = try DealRepository(databaseURL: tempRoot.appendingPathComponent("txn.sqlite"))
         let card = UserCard(
             issuerName: "招商银行",
             cardLast4: "8848",
@@ -311,12 +310,15 @@ struct DealRadarHLCAndStorageTests {
             network: "Visa",
             productName: "经典白金卡"
         )
-        try db.upsertUserCard(card)
-        let loadedCards = try db.loadUserCards(activeOnly: true)
+        try await repo.upsertUserCard(card)
+        let loadedCards = try await repo.loadUserCards(activeOnly: true)
         #expect(loadedCards.count == 1)
         #expect(loadedCards[0].cardLast4 == "8848")
 
         let now = Date()
+        let deal = DealItem(offerKind: .campaign, issuerName: "招商银行", domain: .bank, title: "月月刷")
+        _ = try await repo.upsertLocalDeal(deal)
+
         let event = TransactionEvent(
             issuerName: "招商银行",
             cardLast4: "8848",
@@ -331,15 +333,14 @@ struct DealRadarHLCAndStorageTests {
             dedupHash: "hash-1",
             sanitizedSnippet: "尾号8848消费128.50元"
         )
-        #expect(try db.insertTransactionEventIfNew(event) == true)
+        #expect(try await repo.insertTransactionEventIfNew(event) == true)
         // Duplicate sourceMessageID is idempotently ignored.
-        #expect(try db.insertTransactionEventIfNew(event) == false)
-        #expect(try db.loadRecentTransactionEvents().count == 1)
+        #expect(try await repo.insertTransactionEventIfNew(event) == false)
+        #expect(try await repo.loadRecentTransactionEvents().count == 1)
 
-        let dealID = UUID()
         let match = TransactionMatchRecord(
             transactionID: event.id,
-            dealID: dealID,
+            dealID: deal.id,
             periodKey: "2026-12",
             deltaValue: 128.5,
             unit: .cny,
@@ -347,12 +348,12 @@ struct DealRadarHLCAndStorageTests {
             matchedAt: now,
             reason: "Matched CMB credit card"
         )
-        try db.upsertTransactionMatch(match)
-        let loadedMatches = try db.loadTransactionMatches(forDealID: dealID)
+        try await repo.upsertTransactionMatch(match)
+        let loadedMatches = try await repo.loadTransactionMatches(forDealID: deal.id)
         #expect(loadedMatches.count == 1)
         #expect(loadedMatches[0].deltaValue == 128.5)
 
-        try db.saveLastTransactionRowID(99_887)
-        #expect(db.loadLastTransactionRowID() == 99_887)
+        try await repo.saveLastTransactionRowID(99_887)
+        #expect(await repo.loadLastTransactionRowID() == 99_887)
     }
 }

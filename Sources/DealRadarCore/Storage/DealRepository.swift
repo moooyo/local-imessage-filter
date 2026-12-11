@@ -1,0 +1,1825 @@
+import Foundation
+import GRDB
+
+public enum DealRepositoryError: Error, LocalizedError, Equatable {
+    case dealNotFound(UUID)
+    case eventNotFound(UUID)
+    case matchNotFound(UUID)
+    case notACampaign(UUID)
+
+    public var errorDescription: String? {
+        switch self {
+        case .dealNotFound(let id): "Deal not found: \(id.uuidString)"
+        case .eventNotFound(let id): "Progress event not found: \(id.uuidString)"
+        case .matchNotFound(let id): "Transaction match not found: \(id.uuidString)"
+        case .notACampaign(let id): "Deal is not a campaign: \(id.uuidString)"
+        }
+    }
+}
+
+/// Single cross-platform persistence chokepoint (`actor`) for macOS and iOS.
+/// Owns all GRDB writes, transactional HLC ticking, CRDT progress ledger mutations,
+/// durable outbox persistence, local wallet/transaction tables, AI calibration feedback,
+/// and post-commit `AsyncStream<RepositoryChange>` fan-out.
+public actor DealRepository {
+    public nonisolated let container: DatabaseContainer
+    public nonisolated let dbPool: DatabasePool
+    public nonisolated let attachments: AttachmentStore
+    public nonisolated let nodeID: String
+
+    private let continuationsLock = NSLock()
+    private nonisolated(unsafe) var changeContinuations: [UUID: AsyncStream<RepositoryChange>.Continuation] = [:]
+
+    private static let hlcLastKey = "hlc_last"
+    private static let nodeIDKey = "sync_node_id"
+    private static let settingsKey = "app_settings"
+    private static let lastMessageRowIDKey = "last_message_rowid"
+    private static let lastTransactionRowIDKey = "last_transaction_rowid"
+    private static let syncEngineStateKey = "ck_sync_engine_state"
+
+    public nonisolated var databaseURL: URL { container.databaseURL }
+    public nonisolated var attachmentsDirectoryURL: URL { container.attachmentsDirectoryURL }
+
+    public nonisolated var fileSizeBytes: Int64 {
+        let fm = FileManager.default
+        let base = (try? fm.attributesOfItem(atPath: databaseURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let wal = (try? fm.attributesOfItem(atPath: databaseURL.path + "-wal")[.size] as? NSNumber)?.int64Value ?? 0
+        return base + wal
+    }
+
+    public init(container: DatabaseContainer) throws {
+        self.container = container
+        self.dbPool = container.dbPool
+        self.attachments = container.attachments
+        self.nodeID = try Self.loadOrCreateNodeID(in: container.dbPool)
+    }
+
+    public init(databaseURL: URL? = nil, attachmentsDirectoryURL: URL? = nil) throws {
+        let container = try DatabaseContainer(
+            databaseURL: databaseURL,
+            attachmentsDirectoryURL: attachmentsDirectoryURL
+        )
+        try self.init(container: container)
+    }
+
+    // MARK: - Post-Commit Change Stream (Synchronous Zero-Race Registration)
+
+    public nonisolated func changes() -> AsyncStream<RepositoryChange> {
+        let token = UUID()
+        return AsyncStream(bufferingPolicy: .bufferingNewest(256)) { continuation in
+            continuationsLock.withLock {
+                changeContinuations[token] = continuation
+            }
+            continuation.onTermination = { [weak self] _ in
+                self?.removeContinuation(token)
+            }
+        }
+    }
+
+    private nonisolated func removeContinuation(_ token: UUID) {
+        continuationsLock.withLock {
+            _ = changeContinuations.removeValue(forKey: token)
+        }
+    }
+
+    private nonisolated func broadcast(_ change: RepositoryChange) {
+        let active = continuationsLock.withLock { Array(changeContinuations.values) }
+        for continuation in active {
+            continuation.yield(change)
+        }
+    }
+
+    // MARK: - Transactional HLC Helpers
+
+    private static func loadOrCreateNodeID(in pool: DatabasePool) throws -> String {
+        try pool.write { db in
+            if let existing = try KVStoreRow.filter(KVStoreRow.CodingKeys.key == nodeIDKey).fetchOne(db),
+               let str = String(data: existing.value, encoding: .utf8),
+               !str.isEmpty {
+                return str
+            }
+            let generated = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
+            try KVStoreRow(key: nodeIDKey, value: Data(generated.utf8)).save(db)
+            return generated
+        }
+    }
+
+    private static func tickHLC(
+        in db: Database,
+        nodeID: String,
+        remoteHint: HybridLogicalClock? = nil,
+        now: Date = Date()
+    ) throws -> HybridLogicalClock {
+        let stored: HybridLogicalClock? = try KVStoreRow
+            .filter(KVStoreRow.CodingKeys.key == hlcLastKey)
+            .fetchOne(db)
+            .flatMap { String(data: $0.value, encoding: .utf8) }
+            .flatMap(HybridLogicalClock.parse)
+
+        let next: HybridLogicalClock
+        if let remoteHint {
+            next = HybridLogicalClock.receive(local: stored, remote: remoteHint, now: now, nodeID: nodeID)
+        } else {
+            next = HybridLogicalClock.tick(previous: stored, now: now, nodeID: nodeID)
+        }
+        try KVStoreRow(key: hlcLastKey, value: Data(next.encodedString.utf8), updatedAt: now).save(db)
+        return next
+    }
+
+    /// Reads the latest persisted HLC clock (useful for concurrency & rollback tests).
+    public func currentHLC() async throws -> HybridLogicalClock? {
+        try await dbPool.read { db in
+            try KVStoreRow
+                .filter(KVStoreRow.CodingKeys.key == Self.hlcLastKey)
+                .fetchOne(db)
+                .flatMap { String(data: $0.value, encoding: .utf8) }
+                .flatMap(HybridLogicalClock.parse)
+        }
+    }
+
+    // MARK: - Canonical Deal Write Chokepoints
+
+    /// Upserts a local deal while protecting existing campaign progress ledgers from stale snapshots.
+    /// Progress mutations must use `appendProgressDelta`, `appendProgressCheckpoint`,
+    /// `setProgressEventExcluded`, or `replaceCheckpointCutoff`.
+    @discardableResult
+    public func upsertLocalDeal(
+        _ deal: DealItem,
+        origin: ChangeOrigin = .localUser,
+        preserveExistingLedger: Bool = true
+    ) async throws -> (DealItem, HybridLogicalClock) {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let result: (DealItem, HybridLogicalClock) = try await dbPool.write { db in
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+            var updated = deal
+            updated.updatedAt = max(updated.updatedAt, now)
+            updated.hlcTimestamp = hlc.encodedString
+            try DealRelationalMapper.writeDealNormalized(
+                updated,
+                preserveExistingLedger: preserveExistingLedger,
+                hlc: hlc.encodedString,
+                markSyncDirty: true,
+                in: db
+            )
+            let hydrated = try DealRelationalMapper.hydrateDeal(id: updated.id, in: db, attachments: attachments) ?? updated
+            return (hydrated, hlc)
+        }
+        broadcast(.dealsUpserted(ids: [result.0.id], origin: origin))
+        return result
+    }
+
+    /// Persists a batch of deals inside one transaction and emits a single `.dealsUpserted` change event.
+    @discardableResult
+    public func upsertLocalDealsBatch(
+        _ deals: [DealItem],
+        origin: ChangeOrigin = .localIngestion
+    ) async throws -> [DealItem] {
+        guard !deals.isEmpty else { return [] }
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let persisted: [DealItem] = try await dbPool.write { db in
+            let now = Date()
+            var out: [DealItem] = []
+            for deal in deals {
+                let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+                var updated = deal
+                updated.updatedAt = max(updated.updatedAt, now)
+                updated.hlcTimestamp = hlc.encodedString
+                try DealRelationalMapper.writeDealNormalized(
+                    updated,
+                    preserveExistingLedger: true,
+                    hlc: hlc.encodedString,
+                    markSyncDirty: true,
+                    in: db
+                )
+                if let hydrated = try DealRelationalMapper.hydrateDeal(id: updated.id, in: db, attachments: attachments) {
+                    out.append(hydrated)
+                }
+            }
+            return out
+        }
+        broadcast(.dealsUpserted(ids: persisted.map(\.id), origin: origin))
+        return persisted
+    }
+
+    @discardableResult
+    public func transitionLifecycle(
+        dealID: UUID,
+        to lifecycle: DealLifecycle,
+        explicitRestore: Bool = false
+    ) async throws -> (DealItem, HybridLogicalClock) {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let result: (DealItem, HybridLogicalClock) = try await dbPool.write { db in
+            guard var deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) else {
+                throw DealRepositoryError.dealNotFound(dealID)
+            }
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+            let wasDone = deal.isDone
+            deal.lifecycle = lifecycle
+            deal.lifecycleChangedAt = now
+            if explicitRestore || (wasDone && !lifecycle.isTerminalDone) {
+                deal.restoreEpoch += 1
+            }
+            deal.isRead = true
+            deal.userEdited = true
+            deal.updatedAt = now
+            deal.hlcTimestamp = hlc.encodedString
+
+            // When manually moving a campaign to awaitingPayout/completed below target, record a checkpoint.
+            if case .campaign(let cStage) = lifecycle,
+               (cStage == .awaitingPayout || cStage == .completed),
+               var details = deal.campaign,
+               details.effectiveTarget > 0,
+               details.currentValue < details.effectiveTarget {
+                let cp = CampaignProgressEvent.checkpoint(
+                    dealID: dealID,
+                    periodKey: details.periodKey,
+                    authoritativeValue: details.effectiveTarget,
+                    asOf: now,
+                    origin: .manualCheckpoint,
+                    note: "手动切换至「\(cStage.displayName)」",
+                    sourceLabel: "阶段切换",
+                    createdAt: now,
+                    hlcTimestamp: hlc.encodedString
+                )
+                details.progressEvents.insert(cp, at: 0)
+                details.recomputeDerivedProgress()
+                deal.campaign = details
+                try DealRelationalMapper.writeDealNormalized(
+                    deal,
+                    preserveExistingLedger: false,
+                    hlc: hlc.encodedString,
+                    markSyncDirty: true,
+                    in: db
+                )
+            } else {
+                try DealRelationalMapper.writeDealNormalized(
+                    deal,
+                    preserveExistingLedger: true,
+                    hlc: hlc.encodedString,
+                    markSyncDirty: true,
+                    in: db
+                )
+            }
+
+            let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
+            return (hydrated, hlc)
+        }
+        broadcast(.dealsUpserted(ids: [dealID], origin: .localUser))
+        return result
+    }
+
+    @discardableResult
+    public func convertOfferKind(
+        dealID: UUID,
+        to kind: OfferKind
+    ) async throws -> (DealItem, HybridLogicalClock) {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let result: (DealItem, HybridLogicalClock) = try await dbPool.write { db in
+            guard var deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) else {
+                throw DealRepositoryError.dealNotFound(dealID)
+            }
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+            if deal.offerKind != kind {
+                let wasDone = deal.isDone
+                let wasIgnored = deal.isIgnored
+                deal.offerKind = kind
+                deal.userEdited = true
+                if kind == .campaign {
+                    if deal.campaign == nil {
+                        deal.campaign = CampaignDetails(rewardDescription: deal.benefitSummary)
+                    }
+                    deal.lifecycle = .campaign(wasDone ? .completed : (wasIgnored ? .ignored : .inProgress))
+                } else {
+                    deal.campaign = nil
+                    deal.lifecycle = .reward(wasDone ? .redeemed : (wasIgnored ? .ignored : .available))
+                }
+                deal.lifecycleChangedAt = now
+                deal.updatedAt = now
+                deal.hlcTimestamp = hlc.encodedString
+                try DealRelationalMapper.writeDealNormalized(
+                    deal,
+                    preserveExistingLedger: true,
+                    hlc: hlc.encodedString,
+                    markSyncDirty: true,
+                    in: db
+                )
+            }
+            let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
+            return (hydrated, hlc)
+        }
+        broadcast(.dealsUpserted(ids: [dealID], origin: .localUser))
+        return result
+    }
+
+    public func markRead(dealID: UUID) async throws {
+        let changed = try await dbPool.write { db -> Bool in
+            try db.execute(
+                sql: "UPDATE deals SET is_read = 1 WHERE id = ? AND is_read = 0",
+                arguments: [dealID.uuidString]
+            )
+            return db.changesCount > 0
+        }
+        if changed {
+            broadcast(.dealsUpserted(ids: [dealID], origin: .localUser))
+        }
+    }
+
+    @discardableResult
+    public func softDeleteDeals(
+        ids: [UUID],
+        deletedAt: Date = Date(),
+        markSyncDirty: Bool = true,
+        origin: ChangeOrigin = .localUser
+    ) async throws -> HybridLogicalClock {
+        let nodeID = self.nodeID
+        let hlc = try await dbPool.write { db -> HybridLogicalClock in
+            let next = try Self.tickHLC(in: db, nodeID: nodeID, now: deletedAt)
+            for id in ids {
+                try db.execute(
+                    sql: """
+                    UPDATE deals
+                    SET is_deleted = 1, deleted_at = ?, updated_at = ?, hlc_timestamp = ?
+                    WHERE id = ?
+                    """,
+                    arguments: [deletedAt.timeIntervalSince1970, deletedAt.timeIntervalSince1970, next.encodedString, id.uuidString]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO deal_sync_state (deal_id, sync_dirty) VALUES (?, ?)
+                    ON CONFLICT(deal_id) DO UPDATE SET sync_dirty = ?
+                    """,
+                    arguments: [id.uuidString, markSyncDirty ? 1 : 0, markSyncDirty ? 1 : 0]
+                )
+            }
+            return next
+        }
+        if !ids.isEmpty {
+            broadcast(.dealsSoftDeleted(ids: ids, origin: origin))
+        }
+        return hlc
+    }
+
+    @discardableResult
+    public func restoreSoftDeletedDeal(id: UUID) async throws -> (DealItem, HybridLogicalClock) {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let result: (DealItem, HybridLogicalClock) = try await dbPool.write { db in
+            guard try DealRow.filter(DealRow.CodingKeys.id == id.uuidString).fetchOne(db) != nil else {
+                throw DealRepositoryError.dealNotFound(id)
+            }
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+            try db.execute(
+                sql: """
+                UPDATE deals
+                SET is_deleted = 0, deleted_at = NULL, merged_into_id = NULL,
+                    updated_at = ?, hlc_timestamp = ?
+                WHERE id = ?
+                """,
+                arguments: [now.timeIntervalSince1970, hlc.encodedString, id.uuidString]
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO deal_sync_state (deal_id, sync_dirty) VALUES (?, 1)
+                ON CONFLICT(deal_id) DO UPDATE SET sync_dirty = 1
+                """,
+                arguments: [id.uuidString]
+            )
+            guard let hydrated = try DealRelationalMapper.hydrateDeal(id: id, in: db, attachments: attachments) else {
+                throw DealRepositoryError.dealNotFound(id)
+            }
+            return (hydrated, hlc)
+        }
+        broadcast(.dealsUpserted(ids: [id], origin: .localUser))
+        return result
+    }
+
+    // MARK: - Event-Sourced Progress Ledger Mutations
+
+    @discardableResult
+    public func appendProgressDelta(
+        dealID: UUID,
+        signedDelta: Double,
+        effectiveAt: Date = Date(),
+        origin: ProgressEventOrigin = .manualDelta,
+        transactionEventID: UUID? = nil,
+        note: String = "",
+        sourceLabel: String = "",
+        changeOrigin: ChangeOrigin = .localUser
+    ) async throws -> (DealItem, DerivedCampaignProgress, HybridLogicalClock) {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let result: (DealItem, DerivedCampaignProgress, HybridLogicalClock) = try await dbPool.write { db in
+            guard var deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) else {
+                throw DealRepositoryError.dealNotFound(dealID)
+            }
+            let now = Date()
+            // Perform inline lazy rollover before appending new delta if recurring period advanced.
+            _ = CampaignProgressLedger.rolloverRecurringCampaignIfNeeded(&deal, now: effectiveAt)
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+
+            var details = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
+            let targetPeriodKey = details.recurrence == .oneTime
+                ? details.periodKey
+                : CampaignCalendar.periodKey(for: details.recurrence, date: effectiveAt, timeZoneID: details.timezoneID)
+
+            let event = CampaignProgressEvent.delta(
+                dealID: dealID,
+                periodKey: targetPeriodKey,
+                signedDelta: signedDelta,
+                effectiveAt: effectiveAt,
+                origin: origin,
+                transactionEventID: transactionEventID,
+                note: note,
+                sourceLabel: sourceLabel,
+                createdAt: now,
+                hlcTimestamp: hlc.encodedString
+            )
+            let eventRow = CampaignProgressEventRow(
+                id: event.id,
+                dealID: event.dealID,
+                periodKey: event.periodKey,
+                kind: event.kind.rawValue,
+                effectiveAt: event.effectiveAt,
+                asOf: nil,
+                signedDelta: event.signedDelta,
+                authoritativeValue: nil,
+                origin: event.origin.rawValue,
+                transactionEventID: event.transactionEventID,
+                note: event.note,
+                sourceLabel: event.sourceLabel,
+                isExcluded: false,
+                createdAt: event.createdAt,
+                hlcTimestamp: event.hlcTimestamp
+            )
+            try eventRow.insert(db)
+
+            details.progressEvents.insert(event, at: 0)
+            let derived = details.recomputeDerivedProgress()
+            let currentStage = deal.campaignLifecycle ?? .inProgress
+            let nextStage: CampaignLifecycle = {
+                if currentStage == .pendingEnrollment && derived.currentValue > 0 {
+                    return derived.reachedTarget ? .awaitingPayout : .inProgress
+                }
+                return CampaignProgressLedger.reconcileCampaignLifecycle(current: currentStage, derived: derived)
+            }()
+
+            deal.campaign = details
+            deal.lifecycle = .campaign(nextStage)
+            deal.updatedAt = now
+            deal.hlcTimestamp = hlc.encodedString
+            deal.userEdited = deal.userEdited || (changeOrigin == .localUser)
+
+            try DealRelationalMapper.writeDealNormalized(
+                deal,
+                preserveExistingLedger: false,
+                hlc: hlc.encodedString,
+                markSyncDirty: true,
+                in: db
+            )
+            let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
+            return (hydrated, derived, hlc)
+        }
+        broadcast(.progressUpdated(dealID: dealID, derived: result.1, origin: changeOrigin))
+        return result
+    }
+
+    @discardableResult
+    public func appendProgressCheckpoint(
+        dealID: UUID,
+        authoritativeValue: Double,
+        asOf: Date = Date(),
+        origin: ProgressEventOrigin = .manualCheckpoint,
+        targetOverride: Double? = nil,
+        note: String = "",
+        sourceLabel: String = "",
+        forceCompleted: Bool = false,
+        changeOrigin: ChangeOrigin = .localUser
+    ) async throws -> (DealItem, DerivedCampaignProgress, HybridLogicalClock) {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let result: (DealItem, DerivedCampaignProgress, HybridLogicalClock) = try await dbPool.write { db in
+            guard var deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) else {
+                throw DealRepositoryError.dealNotFound(dealID)
+            }
+            let now = Date()
+            _ = CampaignProgressLedger.rolloverRecurringCampaignIfNeeded(&deal, now: now)
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+
+            var details = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
+            if let targetOverride, targetOverride > 0 {
+                details.targetValue = targetOverride
+                if details.progressUnit == .checklist {
+                    details.progressUnit = .cny
+                }
+            }
+
+            let clamped = max(0, authoritativeValue)
+            let resolvedValue = (forceCompleted && details.effectiveTarget > 0 && clamped < details.effectiveTarget)
+                ? details.effectiveTarget
+                : clamped
+
+            let checkpoint = CampaignProgressEvent.checkpoint(
+                dealID: dealID,
+                periodKey: details.periodKey,
+                authoritativeValue: resolvedValue,
+                asOf: asOf,
+                origin: origin,
+                note: note,
+                sourceLabel: sourceLabel,
+                createdAt: now,
+                hlcTimestamp: hlc.encodedString
+            )
+            let evRow = CampaignProgressEventRow(
+                id: checkpoint.id,
+                dealID: checkpoint.dealID,
+                periodKey: checkpoint.periodKey,
+                kind: checkpoint.kind.rawValue,
+                effectiveAt: checkpoint.effectiveAt,
+                asOf: checkpoint.asOf,
+                signedDelta: nil,
+                authoritativeValue: checkpoint.authoritativeValue,
+                origin: checkpoint.origin.rawValue,
+                transactionEventID: nil,
+                note: checkpoint.note,
+                sourceLabel: checkpoint.sourceLabel,
+                isExcluded: false,
+                createdAt: checkpoint.createdAt,
+                hlcTimestamp: checkpoint.hlcTimestamp
+            )
+            try evRow.insert(db)
+
+            // Transition pending transaction matches <= checkpoint asOf to 'superseded' atomically.
+            try db.execute(
+                sql: """
+                UPDATE transaction_matches
+                SET status = 'superseded', updated_at = ?
+                WHERE deal_id = ?
+                  AND period_key = ?
+                  AND status = 'pendingConfirm'
+                  AND matched_at <= ?
+                """,
+                arguments: [
+                    now.timeIntervalSince1970,
+                    dealID.uuidString,
+                    details.periodKey,
+                    checkpoint.effectiveAt.timeIntervalSince1970
+                ]
+            )
+
+            details.progressEvents.insert(checkpoint, at: 0)
+            let derived = details.recomputeDerivedProgress()
+            let currentStage = deal.campaignLifecycle ?? .inProgress
+            let reached = forceCompleted || derived.reachedTarget
+            let nextStage: CampaignLifecycle
+            if reached && (currentStage == .pendingEnrollment || currentStage == .inProgress) {
+                nextStage = .awaitingPayout
+            } else if !reached && currentStage == .pendingEnrollment && derived.currentValue > 0 {
+                nextStage = .inProgress
+            } else {
+                nextStage = CampaignProgressLedger.reconcileCampaignLifecycle(current: currentStage, derived: derived)
+            }
+
+            deal.campaign = details
+            deal.lifecycle = .campaign(nextStage)
+            deal.updatedAt = now
+            deal.hlcTimestamp = hlc.encodedString
+            deal.userEdited = true
+
+            try DealRelationalMapper.writeDealNormalized(
+                deal,
+                preserveExistingLedger: false,
+                hlc: hlc.encodedString,
+                markSyncDirty: true,
+                in: db
+            )
+            let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
+            return (hydrated, derived, hlc)
+        }
+        broadcast(.progressUpdated(dealID: dealID, derived: result.1, origin: changeOrigin))
+        return result
+    }
+
+    @discardableResult
+    public func setProgressEventExcluded(
+        dealID: UUID,
+        eventID: UUID,
+        isExcluded: Bool
+    ) async throws -> (DealItem, DerivedCampaignProgress, HybridLogicalClock) {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let result: (DealItem, DerivedCampaignProgress, HybridLogicalClock) = try await dbPool.write { db in
+            guard var deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments),
+                  var details = deal.campaign,
+                  let evIdx = details.progressEvents.firstIndex(where: { $0.id == eventID }) else {
+                throw DealRepositoryError.eventNotFound(eventID)
+            }
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+
+            try db.execute(
+                sql: """
+                UPDATE campaign_progress_events
+                SET is_excluded = ?, hlc_timestamp = ?
+                WHERE id = ? AND deal_id = ?
+                """,
+                arguments: [isExcluded ? 1 : 0, hlc.encodedString, eventID.uuidString, dealID.uuidString]
+            )
+
+            if details.progressEvents[evIdx].transactionEventID != nil {
+                try db.execute(
+                    sql: """
+                    UPDATE transaction_matches
+                    SET status = ?, updated_at = ?
+                    WHERE progress_event_id = ?
+                    """,
+                    arguments: [isExcluded ? "reverted" : "applied", now.timeIntervalSince1970, eventID.uuidString]
+                )
+            }
+
+            details.progressEvents[evIdx].isExcluded = isExcluded
+            details.progressEvents[evIdx].hlcTimestamp = hlc.encodedString
+            let derived = details.recomputeDerivedProgress()
+            let nextStage = CampaignProgressLedger.reconcileCampaignLifecycle(
+                current: deal.campaignLifecycle ?? .inProgress,
+                derived: derived
+            )
+
+            deal.campaign = details
+            deal.lifecycle = .campaign(nextStage)
+            deal.updatedAt = now
+            deal.hlcTimestamp = hlc.encodedString
+
+            try DealRelationalMapper.writeDealNormalized(
+                deal,
+                preserveExistingLedger: false,
+                hlc: hlc.encodedString,
+                markSyncDirty: true,
+                in: db
+            )
+            let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
+            return (hydrated, derived, hlc)
+        }
+        broadcast(.progressUpdated(dealID: dealID, derived: result.1, origin: .localUser))
+        return result
+    }
+
+    @discardableResult
+    public func replaceCheckpointCutoff(
+        dealID: UUID,
+        oldEventID: UUID,
+        newAsOf: Date
+    ) async throws -> (DealItem, DerivedCampaignProgress, HybridLogicalClock) {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let result: (DealItem, DerivedCampaignProgress, HybridLogicalClock) = try await dbPool.write { db in
+            guard var deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments),
+                  var details = deal.campaign else {
+                throw DealRepositoryError.dealNotFound(dealID)
+            }
+            let now = Date()
+            let hlcExclude = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+            let hlcNew = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+
+            guard CampaignProgressLedger.replaceCheckpointCutoff(
+                events: &details.progressEvents,
+                oldEventID: oldEventID,
+                newAsOf: newAsOf,
+                hlcExclude: hlcExclude.encodedString,
+                hlcNew: hlcNew.encodedString,
+                now: now
+            ) != nil else {
+                throw DealRepositoryError.eventNotFound(oldEventID)
+            }
+
+            let derived = details.recomputeDerivedProgress()
+            let nextStage = CampaignProgressLedger.reconcileCampaignLifecycle(
+                current: deal.campaignLifecycle ?? .inProgress,
+                derived: derived
+            )
+            deal.campaign = details
+            deal.lifecycle = .campaign(nextStage)
+            deal.updatedAt = now
+            deal.hlcTimestamp = hlcNew.encodedString
+
+            try DealRelationalMapper.writeDealNormalized(
+                deal,
+                preserveExistingLedger: false,
+                hlc: hlcNew.encodedString,
+                markSyncDirty: true,
+                in: db
+            )
+            let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
+            return (hydrated, derived, hlcNew)
+        }
+        broadcast(.progressUpdated(dealID: dealID, derived: result.1, origin: .localUser))
+        return result
+    }
+
+    @discardableResult
+    public func advanceCampaignToNextPeriod(
+        dealID: UUID,
+        earnedValueCNY: Double? = nil,
+        earnedSummary: String = "",
+        note: String = ""
+    ) async throws -> (DealItem, HybridLogicalClock) {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let result: (DealItem, HybridLogicalClock) = try await dbPool.write { db in
+            guard var deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments),
+                  var details = deal.campaign else {
+                throw DealRepositoryError.notACampaign(dealID)
+            }
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+            let summaryText = earnedSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cycle = CampaignCycleRecord(
+                id: CampaignCalendar.deterministicCycleID(dealID: dealID, periodKey: details.periodKey),
+                periodKey: details.periodKey,
+                completedAt: now,
+                finalValue: details.currentValue,
+                targetValue: details.effectiveTarget,
+                lifecycleAtClose: deal.campaignLifecycle ?? .inProgress,
+                earnedValueCNY: earnedValueCNY.flatMap { $0 > 0 ? $0 : nil },
+                earnedSummary: summaryText.isEmpty ? details.rewardDescription : summaryText,
+                note: note.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            details.completedCycles.removeAll { $0.periodKey == cycle.periodKey }
+            details.completedCycles.insert(cycle, at: 0)
+
+            let nextPeriod = CampaignCalendar.periodKey(for: details.recurrence, date: now, timeZoneID: details.timezoneID)
+            details.periodKey = nextPeriod
+            let seed = CampaignProgressEvent.checkpoint(
+                dealID: dealID,
+                periodKey: nextPeriod,
+                authoritativeValue: 0,
+                asOf: now,
+                origin: .cycleSeedCheckpoint,
+                note: "已归档 \(cycle.periodKey)，开启新周期 \(nextPeriod)",
+                sourceLabel: "周期重置",
+                createdAt: now,
+                hlcTimestamp: hlc.encodedString
+            )
+            details.progressEvents.insert(seed, at: 0)
+            details.recomputeDerivedProgress()
+            deal.campaign = details
+            deal.lifecycle = .campaign(.inProgress)
+            deal.updatedAt = now
+            deal.hlcTimestamp = hlc.encodedString
+            deal.userEdited = true
+
+            try DealRelationalMapper.writeDealNormalized(
+                deal,
+                preserveExistingLedger: false,
+                hlc: hlc.encodedString,
+                markSyncDirty: true,
+                in: db
+            )
+            let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
+            return (hydrated, hlc)
+        }
+        broadcast(.dealsUpserted(ids: [dealID], origin: .localUser))
+        return result
+    }
+
+    @discardableResult
+    public func deleteCampaignCycle(dealID: UUID, cycleID: UUID) async throws -> (DealItem, HybridLogicalClock) {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let result: (DealItem, HybridLogicalClock) = try await dbPool.write { db in
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+            try db.execute(
+                sql: "UPDATE campaign_cycles SET is_deleted = 1, hlc_timestamp = ? WHERE id = ? AND deal_id = ?",
+                arguments: [hlc.encodedString, cycleID.uuidString, dealID.uuidString]
+            )
+            try db.execute(
+                sql: "UPDATE deals SET updated_at = ?, hlc_timestamp = ? WHERE id = ?",
+                arguments: [now.timeIntervalSince1970, hlc.encodedString, dealID.uuidString]
+            )
+            try db.execute(
+                sql: "UPDATE deal_sync_state SET sync_dirty = 1 WHERE deal_id = ?",
+                arguments: [dealID.uuidString]
+            )
+            guard let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) else {
+                throw DealRepositoryError.dealNotFound(dealID)
+            }
+            return (hydrated, hlc)
+        }
+        broadcast(.dealsUpserted(ids: [dealID], origin: .localUser))
+        return result
+    }
+
+    @discardableResult
+    public func rolloverRecurringCampaignsIfNeeded(now: Date = Date()) async throws -> [UUID] {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let rolledIDs: [UUID] = try await dbPool.write { db in
+            let candidateRows = try DealRow.fetchAll(
+                db,
+                sql: """
+                SELECT d.*
+                FROM deals d
+                JOIN campaign_rules cr ON cr.deal_id = d.id
+                WHERE d.is_deleted = 0
+                  AND d.offer_kind = 'campaign'
+                  AND d.lifecycle_state != 'ignored'
+                  AND cr.recurrence != 'one_time'
+                  AND (d.expire_time IS NULL OR d.expire_time >= ?)
+                """,
+                arguments: [now.timeIntervalSince1970]
+            )
+            let hydrated = try DealRelationalMapper.hydrateDeals(rows: candidateRows, in: db, attachments: attachments)
+            var changedIDs: [UUID] = []
+            for var deal in hydrated {
+                if CampaignProgressLedger.rolloverRecurringCampaignIfNeeded(&deal, now: now) {
+                    let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+                    deal.hlcTimestamp = hlc.encodedString
+                    try DealRelationalMapper.writeDealNormalized(
+                        deal,
+                        preserveExistingLedger: false,
+                        hlc: hlc.encodedString,
+                        markSyncDirty: true,
+                        in: db
+                    )
+                    changedIDs.append(deal.id)
+                }
+            }
+            return changedIDs
+        }
+        if !rolledIDs.isEmpty {
+            broadcast(.dealsUpserted(ids: rolledIDs, origin: .rollover))
+        }
+        return rolledIDs
+    }
+
+    // MARK: - Remote Sync Merge & Cross-Device Dedup
+
+    @discardableResult
+    public func applyRemoteDeal(
+        _ remote: DealItem,
+        systemFields: Data? = nil,
+        syncedManifest: Data? = nil
+    ) async throws -> (merged: DealItem, needsPushBack: Bool) {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let outcome: (merged: DealItem, needsPushBack: Bool) = try await dbPool.write { db in
+            if let remoteHLC = remote.hlcTimestamp.flatMap(HybridLogicalClock.parse) {
+                _ = try Self.tickHLC(in: db, nodeID: nodeID, remoteHint: remoteHLC)
+            }
+            let local = try DealRelationalMapper.hydrateDeal(id: remote.id, in: db, attachments: attachments)
+            let merged: DealItem
+            let needsPushBack: Bool
+            if let local {
+                merged = SyncMergeService.merge(local: local, remote: remote)
+                needsPushBack = Self.differsForSync(merged, remote)
+            } else {
+                merged = remote
+                needsPushBack = false
+            }
+
+            let hlcStr: String
+            if let existing = merged.hlcTimestamp, !existing.isEmpty {
+                hlcStr = existing
+            } else {
+                hlcStr = try Self.tickHLC(in: db, nodeID: nodeID).encodedString
+            }
+
+            try DealRelationalMapper.writeDealNormalized(
+                merged,
+                preserveExistingLedger: false,
+                hlc: hlcStr,
+                markSyncDirty: needsPushBack,
+                in: db
+            )
+            // Explicitly set sync_dirty = 0 when clean remote apply (writeDealNormalized preserves existing dirty bit).
+            if !needsPushBack {
+                try db.execute(
+                    sql: "UPDATE deal_sync_state SET sync_dirty = 0 WHERE deal_id = ?",
+                    arguments: [merged.id.uuidString]
+                )
+            }
+            if let systemFields {
+                try db.execute(
+                    sql: "UPDATE deal_sync_state SET ck_system_fields = ? WHERE deal_id = ?",
+                    arguments: [systemFields, merged.id.uuidString]
+                )
+            }
+            if let syncedManifest {
+                let manifestStr = String(data: syncedManifest, encoding: .utf8)
+                try db.execute(
+                    sql: "UPDATE deal_sync_state SET last_synced_manifest = ? WHERE deal_id = ?",
+                    arguments: [manifestStr, merged.id.uuidString]
+                )
+            }
+            let hydrated = try DealRelationalMapper.hydrateDeal(id: merged.id, in: db, attachments: attachments) ?? merged
+            return (hydrated, needsPushBack)
+        }
+        if outcome.merged.isDeleted {
+            broadcast(.dealsSoftDeleted(ids: [outcome.merged.id], origin: .remoteSync))
+        } else {
+            broadcast(.dealsUpserted(ids: [outcome.merged.id], origin: .remoteSync))
+        }
+        return outcome
+    }
+
+    @discardableResult
+    public func applyCrossDeviceDedup(now: Date = Date()) async throws -> [CrossDeviceDedupService.MergeDirective] {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let directives: [CrossDeviceDedupService.MergeDirective] = try await dbPool.write { db in
+            let activeRows = try DealRow
+                .filter(DealRow.CodingKeys.isDeleted == false)
+                .order(DealRow.CodingKeys.id.asc)
+                .fetchAll(db)
+            let activeDeals = try DealRelationalMapper.hydrateDeals(rows: activeRows, in: db, attachments: attachments)
+            let found = CrossDeviceDedupService.findMergeDirectives(in: activeDeals, now: now, nodeID: nodeID)
+            for directive in found {
+                let winHLC: String
+                if let existingHLC = directive.winner.hlcTimestamp {
+                    winHLC = existingHLC
+                } else {
+                    winHLC = try Self.tickHLC(in: db, nodeID: nodeID, now: now).encodedString
+                }
+                try DealRelationalMapper.writeDealNormalized(
+                    directive.winner,
+                    preserveExistingLedger: false,
+                    hlc: winHLC,
+                    markSyncDirty: true,
+                    in: db
+                )
+                let loseHLC = directive.loserTombstone.hlcTimestamp ?? winHLC
+                try DealRelationalMapper.writeDealNormalized(
+                    directive.loserTombstone,
+                    preserveExistingLedger: false,
+                    hlc: loseHLC,
+                    markSyncDirty: true,
+                    in: db
+                )
+            }
+            return found
+        }
+        if !directives.isEmpty {
+            broadcast(.dealsUpserted(ids: directives.map(\.winner.id), origin: .maintenance))
+            broadcast(.dealsSoftDeleted(ids: directives.map(\.loserTombstone.id), origin: .maintenance))
+        }
+        return directives
+    }
+
+    public func resolveCanonicalDealID(for id: UUID) async -> UUID {
+        (try? await dbPool.read { db in
+            CrossDeviceDedupService.resolveCanonicalID(for: id) { current in
+                guard let targetStr = try? String.fetchOne(
+                    db,
+                    sql: "SELECT merged_into_id FROM deals WHERE id = ? AND merged_into_id IS NOT NULL",
+                    arguments: [current.uuidString]
+                ) else {
+                    return nil
+                }
+                return UUID(uuidString: targetStr)
+            }
+        }) ?? id
+    }
+
+    private static func differsForSync(_ a: DealItem, _ b: DealItem) -> Bool {
+        func normalized(_ d: DealItem) -> DealItem {
+            var copy = d
+            copy.discoveredAt = CampaignProgressEvent.truncateToWholeSecond(d.discoveredAt)
+            copy.updatedAt = CampaignProgressEvent.truncateToWholeSecond(d.updatedAt)
+            copy.deletedAt = d.deletedAt.map(CampaignProgressEvent.truncateToWholeSecond)
+            copy.lifecycleChangedAt = d.lifecycleChangedAt.map(CampaignProgressEvent.truncateToWholeSecond)
+            copy.startTime = d.startTime.map(CampaignProgressEvent.truncateToWholeSecond)
+            copy.expireTime = d.expireTime.map(CampaignProgressEvent.truncateToWholeSecond)
+            copy.imageFilePaths = d.imageFilePaths.map(DealRelationalMapper.portableAttachmentKey(from:))
+            return copy
+        }
+        return normalized(a) != normalized(b)
+    }
+
+    // MARK: - Sync State & Durable Outbox
+
+    public func loadDirtyDealIDs() async throws -> [UUID] {
+        try await dbPool.read { db in
+            try String.fetchAll(db, sql: "SELECT deal_id FROM deal_sync_state WHERE sync_dirty = 1")
+                .compactMap(UUID.init(uuidString:))
+        }
+    }
+
+    public func loadDirtyDeals() async throws -> [DealItem] {
+        let attachments = self.attachments
+        return try await dbPool.read { db in
+            let rows = try DealRow.fetchAll(
+                db,
+                sql: """
+                SELECT d.*
+                FROM deals d
+                JOIN deal_sync_state s ON s.deal_id = d.id
+                WHERE s.sync_dirty = 1
+                ORDER BY d.updated_at ASC
+                """
+            )
+            return try DealRelationalMapper.hydrateDeals(rows: rows, in: db, attachments: attachments)
+        }
+    }
+
+    public func markDealsSynced(ids: [UUID]) async throws {
+        guard !ids.isEmpty else { return }
+        try await dbPool.write { db in
+            for id in ids {
+                try db.execute(
+                    sql: "UPDATE deal_sync_state SET sync_dirty = 0 WHERE deal_id = ?",
+                    arguments: [id.uuidString]
+                )
+            }
+        }
+    }
+
+    @discardableResult
+    public func purgeSyncedTombstones(olderThan cutoff: Date) async throws -> Int {
+        try await dbPool.write { db in
+            try db.execute(
+                sql: """
+                DELETE FROM deals
+                WHERE is_deleted = 1
+                  AND COALESCE(deleted_at, updated_at) < ?
+                  AND id IN (SELECT deal_id FROM deal_sync_state WHERE sync_dirty = 0)
+                """,
+                arguments: [cutoff.timeIntervalSince1970]
+            )
+            return db.changesCount
+        }
+    }
+
+    public func saveCloudKitSystemFields(_ data: Data, for dealID: UUID) async throws {
+        try await dbPool.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO deal_sync_state (deal_id, sync_dirty, ck_system_fields)
+                VALUES (?, 0, ?)
+                ON CONFLICT(deal_id) DO UPDATE SET ck_system_fields = excluded.ck_system_fields
+                """,
+                arguments: [dealID.uuidString, data]
+            )
+        }
+    }
+
+    public func loadCloudKitSystemFields(for dealID: UUID) async -> Data? {
+        try? await dbPool.read { db in
+            try Data.fetchOne(
+                db,
+                sql: "SELECT ck_system_fields FROM deal_sync_state WHERE deal_id = ?",
+                arguments: [dealID.uuidString]
+            )
+        }
+    }
+
+    public func saveSyncedImageManifest(_ data: Data, for dealID: UUID) async throws {
+        let str = String(data: data, encoding: .utf8) ?? ""
+        try await dbPool.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO deal_sync_state (deal_id, sync_dirty, last_synced_manifest)
+                VALUES (?, 0, ?)
+                ON CONFLICT(deal_id) DO UPDATE SET last_synced_manifest = excluded.last_synced_manifest
+                """,
+                arguments: [dealID.uuidString, str]
+            )
+        }
+    }
+
+    public func loadSyncedImageManifest(for dealID: UUID) async -> Data? {
+        try? await dbPool.read { db in
+            guard let str = try String.fetchOne(
+                db,
+                sql: "SELECT last_synced_manifest FROM deal_sync_state WHERE deal_id = ?",
+                arguments: [dealID.uuidString]
+            ) else {
+                return nil
+            }
+            return Data(str.utf8)
+        }
+    }
+
+    public func saveSyncEngineState(_ data: Data) async throws {
+        try await saveKV(key: Self.syncEngineStateKey, value: data)
+    }
+
+    public func loadSyncEngineState() async -> Data? {
+        await loadKV(key: Self.syncEngineStateKey)
+    }
+
+    // Durable Outbox (`outbox_tasks` + `outbox_task_attachments`)
+
+    public func enqueueOutboxTask(_ task: OutboxTaskRecord) async throws {
+        try await dbPool.write { db in
+            let row = OutboxTaskRow(
+                id: task.id,
+                intent: task.intent,
+                targetCampaignID: task.targetCampaignID,
+                rawText: task.rawText,
+                sourceNote: task.sourceNote,
+                state: task.state.rawValue,
+                retryCount: task.retryCount,
+                lastError: task.lastError,
+                createdAt: task.createdAt,
+                updatedAt: task.updatedAt
+            )
+            try row.save(db)
+            try db.execute(sql: "DELETE FROM outbox_task_attachments WHERE task_id = ?", arguments: [task.id.uuidString])
+            for (idx, sha) in task.attachmentSHAs.enumerated() where DealRelationalMapper.isSHA256Hex(sha) {
+                let exists = try AttachmentRow.filter(AttachmentRow.CodingKeys.sha256 == sha).fetchCount(db) > 0
+                if exists {
+                    try OutboxTaskAttachmentRow(taskID: task.id, attachmentSHA256: sha, sortOrder: idx).save(db)
+                }
+            }
+        }
+        broadcast(.outboxEnqueued(taskID: task.id))
+    }
+
+    public func loadOutboxTasks() async throws -> [OutboxTaskRecord] {
+        try await dbPool.read { db in
+            let rows = try OutboxTaskRow.order(OutboxTaskRow.CodingKeys.createdAt.asc).fetchAll(db)
+            let attRows = try OutboxTaskAttachmentRow.order(OutboxTaskAttachmentRow.CodingKeys.sortOrder.asc).fetchAll(db)
+            let attsByTask = Dictionary(grouping: attRows, by: \.taskID)
+            return rows.map { row in
+                OutboxTaskRecord(
+                    id: row.id,
+                    intent: row.intent,
+                    targetCampaignID: row.targetCampaignID,
+                    rawText: row.rawText,
+                    sourceNote: row.sourceNote,
+                    state: OutboxTaskState(rawValue: row.state) ?? .queued,
+                    retryCount: row.retryCount,
+                    lastError: row.lastError,
+                    attachmentSHAs: (attsByTask[row.id] ?? []).map(\.attachmentSHA256),
+                    createdAt: row.createdAt,
+                    updatedAt: row.updatedAt
+                )
+            }
+        }
+    }
+
+    public func loadOutboxTask(id: UUID) async -> OutboxTaskRecord? {
+        try? await dbPool.read { db in
+            guard let row = try OutboxTaskRow.filter(OutboxTaskRow.CodingKeys.id == id.uuidString).fetchOne(db) else {
+                return nil
+            }
+            let shas = try OutboxTaskAttachmentRow
+                .filter(OutboxTaskAttachmentRow.CodingKeys.taskID == id.uuidString)
+                .order(OutboxTaskAttachmentRow.CodingKeys.sortOrder.asc)
+                .fetchAll(db)
+                .map(\.attachmentSHA256)
+            return OutboxTaskRecord(
+                id: row.id,
+                intent: row.intent,
+                targetCampaignID: row.targetCampaignID,
+                rawText: row.rawText,
+                sourceNote: row.sourceNote,
+                state: OutboxTaskState(rawValue: row.state) ?? .queued,
+                retryCount: row.retryCount,
+                lastError: row.lastError,
+                attachmentSHAs: shas,
+                createdAt: row.createdAt,
+                updatedAt: row.updatedAt
+            )
+        }
+    }
+
+    public func deleteOutboxTask(id: UUID) async throws {
+        try await dbPool.write { db in
+            try db.execute(sql: "DELETE FROM outbox_tasks WHERE id = ?", arguments: [id.uuidString])
+        }
+        broadcast(.outboxUpdated(taskID: id, state: .uploaded))
+    }
+
+    // MARK: - Reads, Search & Export
+
+    public func loadAllDeals(includeDeleted: Bool = false) async throws -> [DealItem] {
+        let attachments = self.attachments
+        return try await dbPool.read { db in
+            let rows: [DealRow]
+            if includeDeleted {
+                rows = try DealRow.order(DealRow.CodingKeys.discoveredAt.desc).fetchAll(db)
+            } else {
+                rows = try DealRow
+                    .filter(DealRow.CodingKeys.isDeleted == false)
+                    .order(DealRow.CodingKeys.discoveredAt.desc)
+                    .fetchAll(db)
+            }
+            return try DealRelationalMapper.hydrateDeals(rows: rows, in: db, attachments: attachments)
+        }
+    }
+
+    public func loadDeal(id: UUID) async -> DealItem? {
+        let attachments = self.attachments
+        return try? await dbPool.read { db in
+            try DealRelationalMapper.hydrateDeal(id: id, in: db, attachments: attachments)
+        }
+    }
+
+    public func searchDealIDs(query: String) async -> Set<UUID> {
+        (try? await dbPool.read { db in
+            let strings = try SchemaMigrations.searchActiveDealIDs(in: db, query: query)
+            return Set(strings.compactMap(UUID.init(uuidString:)))
+        }) ?? []
+    }
+
+    public nonisolated func searchDealIDsSync(query: String) -> Set<UUID> {
+        (try? dbPool.read { db in
+            let strings = try SchemaMigrations.searchActiveDealIDs(in: db, query: query)
+            return Set(strings.compactMap(UUID.init(uuidString:)))
+        }) ?? []
+    }
+
+    public nonisolated func exportDealsJSON(_ deals: [DealItem]) throws -> Data {
+        let prettyEncoder = JSONEncoder()
+        prettyEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        prettyEncoder.dateEncodingStrategy = .iso8601
+        return try prettyEncoder.encode(deals)
+    }
+
+    public nonisolated func exportDealsMarkdown(_ deals: [DealItem]) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+
+        var lines: [String] = ["# DealRadar 优惠归档导出", ""]
+        for deal in deals {
+            lines.append("## [\(deal.offerKind.displayName)] \(deal.issuerName) · \(deal.title)")
+            lines.append("- **状态**: \(deal.isEffectivelyExpired() ? "已过期" : deal.lifecycle.displayName) | **所属**: \(deal.domain.displayName)")
+            if deal.offerKind == .campaign, let c = deal.campaign {
+                lines.append("- **活动进度**: \(deal.lifecycle.displayName) · \(deal.campaignProgressSummaryText)（\(c.recurrence.displayName)）")
+                if !c.rewardDescription.isEmpty {
+                    lines.append("- **达标奖励**: \(c.rewardDescription)")
+                }
+                if !c.payoutTiming.isEmpty {
+                    lines.append("- **发放说明**: \(c.payoutTiming)")
+                }
+                if !c.completedCycles.isEmpty {
+                    let earnedTotal = c.totalRecordedEarningsCNY
+                    let earnedSuffix = earnedTotal > 0 ? String(format: "，累计收益 ¥%.2f", earnedTotal) : ""
+                    lines.append("- **历史周期**: 已归档 \(c.completedCycles.count) 期\(earnedSuffix)")
+                }
+            }
+            if !deal.benefitSummary.isEmpty {
+                lines.append("- **优惠力度**: \(deal.benefitSummary)")
+            }
+            if let expire = deal.expireTime {
+                lines.append("- **截止时间**: \(formatter.string(from: expire))")
+            } else if !deal.rawTimeText.isEmpty {
+                lines.append("- **时间说明**: \(deal.rawTimeText)")
+            }
+            if !deal.actionEntries.isEmpty {
+                lines.append("- **使用方式**:")
+                for entry in deal.actionEntries {
+                    lines.append("  - \(entry.label): `\(entry.value)`")
+                }
+            }
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Wallet & Local Transactions (NEVER synced)
+
+    public func loadUserCards(activeOnly: Bool = false) async throws -> [UserCard] {
+        try await dbPool.read { db in
+            let rows: [UserCardRow]
+            if activeOnly {
+                rows = try UserCardRow
+                    .filter(UserCardRow.CodingKeys.isActive == true)
+                    .order(UserCardRow.CodingKeys.issuerName.asc, UserCardRow.CodingKeys.cardLast4.asc)
+                    .fetchAll(db)
+            } else {
+                rows = try UserCardRow
+                    .order(UserCardRow.CodingKeys.issuerName.asc, UserCardRow.CodingKeys.cardLast4.asc)
+                    .fetchAll(db)
+            }
+            return rows.map {
+                UserCard(
+                    id: $0.id,
+                    issuerName: $0.issuerName,
+                    cardLast4: $0.cardLast4,
+                    cardKind: CardKind(rawValue: $0.cardKind) ?? .unknown,
+                    network: $0.network,
+                    productName: $0.productName,
+                    isActive: $0.isActive
+                )
+            }
+        }
+    }
+
+    public func upsertUserCard(_ card: UserCard) async throws {
+        try await dbPool.write { db in
+            let now = Date()
+            if let existingID = try String.fetchOne(
+                db,
+                sql: "SELECT id FROM user_cards WHERE issuer_name = ? AND card_last4 = ? AND id != ?",
+                arguments: [card.issuerName, card.cardLast4, card.id.uuidString]
+            ) {
+                try db.execute(
+                    sql: """
+                    UPDATE user_cards
+                    SET card_kind = ?, network = ?, product_name = ?, is_active = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    arguments: [card.cardKind.rawValue, card.network, card.productName, card.isActive ? 1 : 0, now.timeIntervalSince1970, existingID]
+                )
+            } else {
+                let row = UserCardRow(
+                    id: card.id,
+                    issuerName: card.issuerName,
+                    cardLast4: card.cardLast4,
+                    cardKind: card.cardKind.rawValue,
+                    network: card.network,
+                    productName: card.productName,
+                    isActive: card.isActive,
+                    createdAt: now,
+                    updatedAt: now
+                )
+                try row.save(db)
+            }
+        }
+        broadcast(.walletChanged)
+    }
+
+    public func deleteUserCard(id: UUID) async throws {
+        try await dbPool.write { db in
+            try db.execute(sql: "DELETE FROM user_cards WHERE id = ?", arguments: [id.uuidString])
+        }
+        broadcast(.walletChanged)
+    }
+
+    @discardableResult
+    public func insertTransactionEventIfNew(_ event: TransactionEvent) async throws -> Bool {
+        let inserted = try await dbPool.write { db -> Bool in
+            try db.execute(
+                sql: """
+                INSERT OR IGNORE INTO transaction_events (
+                    id, issuer_name, card_last4, card_kind, transaction_time, amount,
+                    currency, direction, channel, merchant_name, source_message_id,
+                    dedup_hash, sanitized_snippet, confidence, extraction_method, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                arguments: [
+                    event.id.uuidString,
+                    event.issuerName,
+                    event.cardLast4,
+                    event.cardKind.rawValue,
+                    event.transactionTime.timeIntervalSince1970,
+                    event.amount,
+                    event.currency,
+                    event.direction.rawValue,
+                    event.channel.rawValue,
+                    event.merchantName,
+                    event.sourceMessageID,
+                    event.dedupHash,
+                    event.sanitizedSnippet,
+                    event.confidence,
+                    event.extractionMethod.rawValue,
+                    Date().timeIntervalSince1970
+                ]
+            )
+            return db.changesCount > 0
+        }
+        if inserted {
+            broadcast(.transactionsChanged)
+        }
+        return inserted
+    }
+
+    public func loadRecentTransactionEvents(limit: Int = 300) async throws -> [TransactionEvent] {
+        try await dbPool.read { db in
+            let rows = try TransactionEventRow
+                .order(TransactionEventRow.CodingKeys.transactionTime.desc)
+                .limit(limit)
+                .fetchAll(db)
+            return rows.map {
+                TransactionEvent(
+                    id: $0.id,
+                    issuerName: $0.issuerName,
+                    cardLast4: $0.cardLast4,
+                    cardKind: CardKind(rawValue: $0.cardKind) ?? .unknown,
+                    transactionTime: $0.transactionTime,
+                    amount: $0.amount,
+                    currency: $0.currency,
+                    direction: TransactionDirection(rawValue: $0.direction) ?? .debit,
+                    channel: PaymentChannel(rawValue: $0.channel) ?? .unknown,
+                    merchantName: $0.merchantName,
+                    sourceMessageID: $0.sourceMessageID,
+                    dedupHash: $0.dedupHash,
+                    sanitizedSnippet: $0.sanitizedSnippet,
+                    confidence: $0.confidence,
+                    extractionMethod: TransactionExtractionMethod(rawValue: $0.extractionMethod) ?? .deterministic
+                )
+            }
+        }
+    }
+
+    public func upsertTransactionMatch(
+        _ record: TransactionMatchRecord,
+        progressEventID: UUID? = nil
+    ) async throws {
+        try await dbPool.write { db in
+            let now = Date()
+            try db.execute(
+                sql: """
+                INSERT INTO transaction_matches (
+                    id, transaction_id, deal_id, period_key, delta_value, unit,
+                    status, progress_event_id, matched_at, reason, transaction_dedup_hash, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(transaction_id, deal_id, period_key) DO UPDATE SET
+                    delta_value = excluded.delta_value,
+                    status = excluded.status,
+                    progress_event_id = COALESCE(excluded.progress_event_id, transaction_matches.progress_event_id),
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at
+                """,
+                arguments: [
+                    record.id.uuidString,
+                    record.transactionID.uuidString,
+                    record.dealID.uuidString,
+                    record.periodKey,
+                    record.deltaValue,
+                    record.unit.rawValue,
+                    record.status.rawValue,
+                    progressEventID?.uuidString,
+                    record.matchedAt.timeIntervalSince1970,
+                    record.reason,
+                    record.transactionDedupHash,
+                    now.timeIntervalSince1970
+                ]
+            )
+        }
+        broadcast(.transactionsChanged)
+    }
+
+    public func loadTransactionMatches(forDealID dealID: UUID? = nil) async throws -> [TransactionMatchRecord] {
+        try await dbPool.read { db in
+            let rows: [TransactionMatchRow]
+            if let dealID {
+                rows = try TransactionMatchRow
+                    .filter(TransactionMatchRow.CodingKeys.dealID == dealID.uuidString)
+                    .order(TransactionMatchRow.CodingKeys.matchedAt.desc)
+                    .fetchAll(db)
+            } else {
+                rows = try TransactionMatchRow
+                    .order(TransactionMatchRow.CodingKeys.matchedAt.desc)
+                    .fetchAll(db)
+            }
+            return rows.map {
+                TransactionMatchRecord(
+                    id: $0.id,
+                    transactionID: $0.transactionID,
+                    dealID: $0.dealID,
+                    periodKey: $0.periodKey,
+                    deltaValue: $0.deltaValue,
+                    unit: ProgressUnit(rawValue: $0.unit) ?? .cny,
+                    status: TransactionMatchStatus(rawValue: $0.status) ?? .pendingConfirm,
+                    matchedAt: $0.matchedAt,
+                    reason: $0.reason,
+                    transactionDedupHash: $0.transactionDedupHash
+                )
+            }
+        }
+    }
+
+    @discardableResult
+    public func confirmTransactionMatch(matchID: UUID) async throws -> (DealItem, DerivedCampaignProgress) {
+        let matchRow = try await dbPool.read { db -> TransactionMatchRow? in
+            try TransactionMatchRow.filter(TransactionMatchRow.CodingKeys.id == matchID.uuidString).fetchOne(db)
+        }
+        guard let matchRow else {
+            throw DealRepositoryError.matchNotFound(matchID)
+        }
+        let txnRow = try await dbPool.read { db -> TransactionEventRow? in
+            try TransactionEventRow.filter(TransactionEventRow.CodingKeys.id == matchRow.transactionID.uuidString).fetchOne(db)
+        }
+        let note = txnRow?.sanitizedSnippet ?? matchRow.reason
+        let (deal, derived, _) = try await appendProgressDelta(
+            dealID: matchRow.dealID,
+            signedDelta: matchRow.deltaValue,
+            effectiveAt: txnRow?.transactionTime ?? matchRow.matchedAt,
+            origin: matchRow.deltaValue < 0 ? .transactionReversalDelta : .confirmedTransactionDelta,
+            transactionEventID: matchRow.transactionID,
+            note: note,
+            sourceLabel: "手动确认入账",
+            changeOrigin: .localTransaction
+        )
+        let latestEventID = deal.campaign?.progressEvents.first?.id
+        try await dbPool.write { db in
+            try db.execute(
+                sql: "UPDATE transaction_matches SET status = 'applied', progress_event_id = ?, updated_at = ? WHERE id = ?",
+                arguments: [latestEventID?.uuidString, Date().timeIntervalSince1970, matchID.uuidString]
+            )
+        }
+        broadcast(.transactionsChanged)
+        return (deal, derived)
+    }
+
+    public func rejectTransactionMatch(matchID: UUID) async throws {
+        try await dbPool.write { db in
+            try db.execute(
+                sql: "UPDATE transaction_matches SET status = 'rejected', updated_at = ? WHERE id = ?",
+                arguments: [Date().timeIntervalSince1970, matchID.uuidString]
+            )
+        }
+        broadcast(.transactionsChanged)
+    }
+
+    // MARK: - Scan Logs (Normalized + Attachment Ref-Counted)
+
+    public func upsertScanLog(_ entry: ScanLogEntry) async throws {
+        try await upsertScanLogs([entry])
+    }
+
+    public func upsertScanLogs(_ entries: [ScanLogEntry]) async throws {
+        guard !entries.isEmpty else { return }
+        try await dbPool.write { db in
+            for entry in entries {
+                let row = ScanLogRow(
+                    id: entry.id,
+                    timestamp: entry.timestamp,
+                    messageDate: entry.messageDate,
+                    sourceKind: entry.sourceKind.rawValue,
+                    sender: entry.sender,
+                    sourceMessageID: entry.sourceMessageID,
+                    contentHash: entry.contentHash,
+                    snippet: entry.snippet,
+                    rawText: entry.rawText,
+                    outcome: entry.outcome.rawValue,
+                    aiReason: entry.aiReason,
+                    errorMessage: entry.errorMessage,
+                    providerName: entry.providerName,
+                    linkedDealID: entry.linkedDealID
+                )
+                // Only link deal_id if the deal row exists so FK never fails.
+                var safeRow = row
+                if let linkedID = entry.linkedDealID {
+                    let exists = try Bool.fetchOne(
+                        db,
+                        sql: "SELECT EXISTS(SELECT 1 FROM deals WHERE id = ?)",
+                        arguments: [linkedID.uuidString]
+                    ) ?? false
+                    if !exists { safeRow.linkedDealID = nil }
+                }
+                try safeRow.save(db)
+
+                try db.execute(sql: "DELETE FROM scan_log_attachments WHERE scan_log_id = ?", arguments: [entry.id.uuidString])
+                for (idx, path) in entry.imageFilePaths.enumerated() {
+                    if let sha = DealRelationalMapper.extractSHA256Key(from: path),
+                       try AttachmentRow.filter(AttachmentRow.CodingKeys.sha256 == sha).fetchCount(db) > 0 {
+                        try ScanLogAttachmentRow(scanLogID: entry.id, attachmentSHA256: sha, sortOrder: idx).save(db)
+                    }
+                }
+            }
+        }
+        broadcast(.scanLogsChanged)
+    }
+
+    public func loadAllScanLogs(limit: Int = 500) async throws -> [ScanLogEntry] {
+        let attachments = self.attachments
+        return try await dbPool.read { db in
+            let rows = try ScanLogRow
+                .order(ScanLogRow.CodingKeys.timestamp.desc)
+                .limit(limit)
+                .fetchAll(db)
+            return try Self.hydrateScanLogs(rows: rows, in: db, attachments: attachments)
+        }
+    }
+
+    public func loadFailedScanLogs() async throws -> [ScanLogEntry] {
+        let attachments = self.attachments
+        return try await dbPool.read { db in
+            let rows = try ScanLogRow
+                .filter(ScanLogRow.CodingKeys.outcome == ScanOutcome.failed.rawValue)
+                .order(ScanLogRow.CodingKeys.timestamp.desc)
+                .fetchAll(db)
+            return try Self.hydrateScanLogs(rows: rows, in: db, attachments: attachments)
+        }
+    }
+
+    public func countFailedScanLogs() async -> Int {
+        (try? await dbPool.read { db in
+            try ScanLogRow
+                .filter(ScanLogRow.CodingKeys.outcome == ScanOutcome.failed.rawValue)
+                .fetchCount(db)
+        }) ?? 0
+    }
+
+    public func loadProcessedNonFailedKeys() async -> (messageIDs: Set<String>, contentHashes: Set<String>) {
+        (try? await dbPool.read { db in
+            let msgIDs = try String.fetchAll(
+                db,
+                sql: "SELECT source_message_id FROM scan_logs WHERE outcome != 'failed' AND source_message_id IS NOT NULL"
+            )
+            let hashes = try String.fetchAll(
+                db,
+                sql: "SELECT content_hash FROM scan_logs WHERE outcome != 'failed' AND content_hash != ''"
+            )
+            return (Set(msgIDs), Set(hashes))
+        }) ?? ([], [])
+    }
+
+    private static func hydrateScanLogs(
+        rows: [ScanLogRow],
+        in db: Database,
+        attachments: AttachmentStore
+    ) throws -> [ScanLogEntry] {
+        guard !rows.isEmpty else { return [] }
+        let ids = rows.map { $0.id.uuidString }
+        let attRows = try ScanLogAttachmentRow
+            .filter(ids.contains(ScanLogAttachmentRow.CodingKeys.scanLogID))
+            .order(ScanLogAttachmentRow.CodingKeys.sortOrder.asc)
+            .fetchAll(db)
+        let byLog = Dictionary(grouping: attRows, by: \.scanLogID)
+        return rows.map { row in
+            let paths = (byLog[row.id] ?? []).map { attachments.fileURL(for: $0.attachmentSHA256).path }
+            return ScanLogEntry(
+                id: row.id,
+                timestamp: row.timestamp,
+                messageDate: row.messageDate,
+                sourceKind: SourceKind(rawValue: row.sourceKind) ?? .messages,
+                sender: row.sender,
+                sourceMessageID: row.sourceMessageID,
+                contentHash: row.contentHash,
+                snippet: row.snippet,
+                rawText: row.rawText,
+                imageFilePaths: paths,
+                outcome: ScanOutcome(rawValue: row.outcome) ?? .notDeal,
+                aiReason: row.aiReason,
+                errorMessage: row.errorMessage,
+                providerName: row.providerName,
+                linkedDealID: row.linkedDealID
+            )
+        }
+    }
+
+    // MARK: - AI Calibration Feedback (`ai_feedback_records`)
+
+    public func recordAIFeedback(_ record: AIFeedbackRecord) async throws {
+        try await dbPool.write { db in
+            var safeDealID = record.dealID
+            if let did = safeDealID {
+                let exists = try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM deals WHERE id = ?)", arguments: [did.uuidString]) ?? false
+                if !exists { safeDealID = nil }
+            }
+            let row = AIFeedbackRow(
+                id: record.id,
+                dealID: safeDealID,
+                snippet: record.snippet,
+                normalizedText: record.normalizedText,
+                isDeal: record.isDeal,
+                issuerName: record.issuerName,
+                domain: record.domain.rawValue,
+                offerKind: record.offerKind.rawValue,
+                correctionKind: record.correctionKind.rawValue,
+                createdAt: record.createdAt,
+                updatedAt: record.updatedAt
+            )
+            try row.save(db)
+        }
+    }
+
+    public func retrieveFeedbackExamples(for probeText: String, limit: Int = 2) async throws -> [UserFeedbackExample] {
+        guard limit > 0 else { return [] }
+        let probeNorm = AIFeedbackRecord.normalize(probeText)
+        guard probeNorm.count >= 2 else { return [] }
+
+        let rows: [AIFeedbackRow] = try await dbPool.read { db in
+            try AIFeedbackRow
+                .order(AIFeedbackRow.CodingKeys.updatedAt.desc)
+                .limit(200)
+                .fetchAll(db)
+        }
+        guard !rows.isEmpty else { return [] }
+
+        let probeBigrams = Self.bigrams(of: probeNorm)
+        var scored: [(row: AIFeedbackRow, score: Double)] = []
+        for row in rows {
+            let candBigrams = Self.bigrams(of: row.normalizedText)
+            guard !candBigrams.isEmpty else { continue }
+            let inter = Double(probeBigrams.intersection(candBigrams).count)
+            let union = Double(probeBigrams.union(candBigrams).count)
+            let jaccard = union > 0 ? inter / union : 0
+            if jaccard >= 0.08 {
+                scored.append((row, jaccard))
+            }
+        }
+        scored.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.row.updatedAt > $1.row.updatedAt
+        }
+        return scored.prefix(limit).map { item in
+            UserFeedbackExample(
+                snippet: item.row.snippet,
+                isDeal: item.row.isDeal,
+                issuerName: item.row.issuerName,
+                domain: DealDomain(rawValue: item.row.domain) ?? .bank,
+                offerKind: OfferKind(rawValue: item.row.offerKind) ?? .reward
+            )
+        }
+    }
+
+    private static func bigrams(of s: String) -> Set<String> {
+        let chars = Array(s)
+        guard chars.count >= 2 else { return s.isEmpty ? [] : [s] }
+        var out = Set<String>()
+        for i in 0..<(chars.count - 1) {
+            out.insert(String([chars[i], chars[i + 1]]))
+        }
+        return out
+    }
+
+    // MARK: - Settings, Cursors & Reset
+
+    public nonisolated func loadSettingsSync() -> AppSettings {
+        guard let data = try? dbPool.read({ db in
+            try Data.fetchOne(db, sql: "SELECT value FROM kv_store WHERE key = ?", arguments: [Self.settingsKey])
+        }),
+        let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) else {
+            return AppSettings()
+        }
+        return decoded
+    }
+
+    public func loadSettings() async -> AppSettings {
+        loadSettingsSync()
+    }
+
+    public func saveSettings(_ settings: AppSettings) async throws {
+        let data = try JSONEncoder().encode(settings)
+        try await saveKV(key: Self.settingsKey, value: data)
+        broadcast(.settingsChanged(settings))
+    }
+
+    public func loadLastMessageRowID() async -> Int64? {
+        guard let data = await loadKV(key: Self.lastMessageRowIDKey),
+              let str = String(data: data, encoding: .utf8) else { return nil }
+        return Int64(str)
+    }
+
+    public func saveLastMessageRowID(_ rowID: Int64) async throws {
+        try await saveKV(key: Self.lastMessageRowIDKey, value: Data(String(rowID).utf8))
+    }
+
+    public func loadLastTransactionRowID() async -> Int64? {
+        guard let data = await loadKV(key: Self.lastTransactionRowIDKey),
+              let str = String(data: data, encoding: .utf8) else { return nil }
+        return Int64(str)
+    }
+
+    public func saveLastTransactionRowID(_ rowID: Int64) async throws {
+        try await saveKV(key: Self.lastTransactionRowIDKey, value: Data(String(rowID).utf8))
+    }
+
+    public func resetAllData() async throws {
+        try await dbPool.write { db in
+            try db.execute(sql: """
+            DELETE FROM scan_log_attachments;
+            DELETE FROM scan_logs;
+            DELETE FROM ai_feedback_records;
+            DELETE FROM transaction_matches;
+            DELETE FROM transaction_events;
+            DELETE FROM user_cards;
+            DELETE FROM outbox_task_attachments;
+            DELETE FROM outbox_tasks;
+            DELETE FROM deal_sync_state;
+            DELETE FROM deal_attachments;
+            DELETE FROM deal_links;
+            DELETE FROM associated_sources;
+            DELETE FROM action_entries;
+            DELETE FROM campaign_progress_events;
+            DELETE FROM campaign_cycles;
+            DELETE FROM campaign_tiers;
+            DELETE FROM campaign_rules;
+            DELETE FROM deals;
+            DELETE FROM attachments;
+            DELETE FROM kv_store WHERE key IN ('last_message_rowid', 'last_transaction_rowid', 'ck_sync_engine_state');
+            """)
+        }
+        _ = try? await attachments.runGarbageCollection(graceInterval: 0)
+        broadcast(.dealsSoftDeleted(ids: [], origin: .maintenance))
+        broadcast(.scanLogsChanged)
+        broadcast(.transactionsChanged)
+        broadcast(.walletChanged)
+    }
+
+    private func saveKV(key: String, value: Data) async throws {
+        try await dbPool.write { db in
+            try KVStoreRow(key: key, value: value, updatedAt: Date()).save(db)
+        }
+    }
+
+    private func loadKV(key: String) async -> Data? {
+        try? await dbPool.read { db in
+            try Data.fetchOne(db, sql: "SELECT value FROM kv_store WHERE key = ?", arguments: [key])
+        }
+    }
+}

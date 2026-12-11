@@ -6,13 +6,13 @@ import Testing
 struct DealRadarSyncMetadataTests {
 
     @Test("Soft-delete creates sync tombstone hidden from UI/FTS5 and purges only after sync")
-    func softDeleteTombstoneLifecycle() throws {
+    func softDeleteTombstoneLifecycle() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-sync-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let db = try DatabaseService(databaseURL: tempDir.appendingPathComponent("sync.sqlite"))
+        let repo = try DealRepository(databaseURL: tempDir.appendingPathComponent("sync.sqlite"))
         let deal = DealItem(
             issuerName: "招商银行",
             domain: .bank,
@@ -20,35 +20,34 @@ struct DealRadarSyncMetadataTests {
             benefitSummary: "满100减50",
             rawText: "招商银行周三餐饮满100减50"
         )
-        try db.upsertDeal(deal)
-        #expect(try db.loadAllDeals().count == 1)
-        #expect(db.searchDealIDs(query: "招商银行") == [deal.id])
-        #expect(try db.loadDirtyDeals().count == 1)
+        _ = try await repo.upsertLocalDeal(deal)
+        #expect(try await repo.loadAllDeals().count == 1)
+        #expect(await repo.searchDealIDs(query: "招商银行") == [deal.id])
+        #expect(try await repo.loadDirtyDeals().count == 1)
 
         // Mark synced, then soft-delete.
-        try db.markDealsSynced(ids: [deal.id])
-        #expect(try db.loadDirtyDeals().isEmpty)
+        try await repo.markDealsSynced(ids: [deal.id])
+        #expect(try await repo.loadDirtyDeals().isEmpty)
 
         let deletedAt = Date().addingTimeInterval(-40 * 86_400)
-        try db.deleteDeal(id: deal.id, deletedAt: deletedAt)
+        _ = try await repo.softDeleteDeals(ids: [deal.id], deletedAt: deletedAt)
 
         // Invisible to UI & FTS5 search, but queued as dirty tombstone for CloudKit upload.
-        #expect(try db.loadAllDeals().isEmpty)
-        #expect(try db.queryDeals(domain: .bank).isEmpty)
-        #expect(db.searchDealIDs(query: "招商银行").isEmpty)
+        #expect(try await repo.loadAllDeals().isEmpty)
+        #expect(await repo.searchDealIDs(query: "招商银行").isEmpty)
 
-        let dirty = try db.loadDirtyDeals()
+        let dirty = try await repo.loadDirtyDeals()
         #expect(dirty.count == 1)
         #expect(dirty.first?.isDeleted == true)
 
         // Unsynced tombstone must NOT be purged even if older than cutoff.
         let cutoff = Date().addingTimeInterval(-30 * 86_400)
-        #expect(try db.purgeSyncedTombstones(olderThan: cutoff) == 0)
+        #expect(try await repo.purgeSyncedTombstones(olderThan: cutoff) == 0)
 
         // Once synced, old tombstone purges cleanly.
-        try db.markDealsSynced(ids: [deal.id])
-        #expect(try db.purgeSyncedTombstones(olderThan: cutoff) == 1)
-        #expect(try db.queryDeals(includeDeleted: true).isEmpty)
+        try await repo.markDealsSynced(ids: [deal.id])
+        #expect(try await repo.purgeSyncedTombstones(olderThan: cutoff) == 1)
+        #expect(try await repo.loadAllDeals(includeDeleted: true).isEmpty)
     }
 
     @Test("SyncMergeService enforces monotonic redemption, set-union histories, and tombstone timestamps")
@@ -128,32 +127,34 @@ struct DealRadarSyncMetadataTests {
         #expect(resurrected.isDeleted == false)
     }
 
-    @Test("DatabaseService.applyRemoteDeal merges remote iPhone redemption cleanly into local SQLite")
-    func applyRemoteDealRoundTrip() throws {
+    @Test("DealRepository.applyRemoteDeal merges remote iPhone redemption cleanly into GRDB without push-back loop")
+    func applyRemoteDealRoundTrip() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-remote-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let db = try DatabaseService(databaseURL: tempDir.appendingPathComponent("remote.sqlite"))
+        let repo = try DealRepository(databaseURL: tempDir.appendingPathComponent("remote.sqlite"))
         let deal = DealItem(
             issuerName: "中国国航",
             domain: .airline,
             title: "国航机票立减券",
             lifecycle: .reward(.available)
         )
-        try db.upsertDeal(deal)
-        try db.markDealsSynced(ids: [deal.id])
+        let (persisted, _) = try await repo.upsertLocalDeal(deal)
+        try await repo.markDealsSynced(ids: [deal.id])
 
-        var remoteUsed = deal
+        var remoteUsed = persisted
         remoteUsed.lifecycle = .reward(.redeemed)
         remoteUsed.userEdited = true
         remoteUsed.updatedAt = Date().addingTimeInterval(30)
+        remoteUsed.hlcTimestamp = HybridLogicalClock(date: Date().addingTimeInterval(30), logical: 1, nodeID: "ios").encodedString
 
-        let resolved = try db.applyRemoteDeal(remoteUsed)
+        let (resolved, needsPushBack) = try await repo.applyRemoteDeal(remoteUsed)
         #expect(resolved.lifecycle == .reward(.redeemed))
-        #expect(try db.loadAllDeals().first?.lifecycle == .reward(.redeemed))
+        #expect(needsPushBack == false)
+        #expect(try await repo.loadAllDeals().first?.lifecycle == .reward(.redeemed))
         // Exact match with remote means no push-back loop is triggered.
-        #expect(try db.loadDirtyDeals().isEmpty)
+        #expect(try await repo.loadDirtyDeals().isEmpty)
     }
 }

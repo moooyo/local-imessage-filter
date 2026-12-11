@@ -128,6 +128,16 @@ public final class DatabaseContainer: Sendable {
         return sqlite3_step(stmt) == SQLITE_ROW
     }
 
+    /// Posts GRDB's suspension notification (called by iOS main app on `scenePhase == .background`).
+    public static func postSuspendNotification() {
+        NotificationCenter.default.post(name: Database.suspendNotification, object: nil)
+    }
+
+    /// Posts GRDB's resume notification (called by iOS main app on `scenePhase == .active`).
+    public static func postResumeNotification() {
+        NotificationCenter.default.post(name: Database.resumeNotification, object: nil)
+    }
+
     #if os(iOS)
     private static func applyIOSFileProtection(to url: URL) throws {
         guard FileManager.default.fileExists(atPath: url.path) else { return }

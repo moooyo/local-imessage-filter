@@ -14,31 +14,20 @@ public enum CloudKitSyncStatus: Equatable, Sendable {
 }
 
 /// Private-database CloudKit sync coordinator built directly on Apple's native `CKSyncEngine`.
-/// Bridges local SQLite (`DatabaseService`) + conflict resolution (`SyncMergeService`) across Mac and iPhone
-/// with zero custom backend servers.
+/// Bridges `DealRepository` (GRDB normalized storage + CRDT `SyncMergeService`) across Mac and iPhone,
+/// subscribing automatically to `repository.changes()` so local edits are never missed.
 public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unchecked Sendable {
     public static let defaultContainerIdentifier = "iCloud.com.dealradar.sync"
 
     public let containerIdentifier: String
-    public let database: DatabaseService
+    public let repository: DealRepository
 
     private let stateLock = NSLock()
     private var _syncEngine: CKSyncEngine?
     private var _status: CloudKitSyncStatus = .idle
+    private var _subscriberTask: Task<Void, Never>?
 
-    private let inboxEncoder: JSONEncoder = {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        return encoder
-    }()
-
-    private let inboxDecoder: JSONDecoder = {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
-    }()
-
-    /// Invoked whenever remote CloudKit changes are merged into local SQLite so UI stores can reload.
+    /// Invoked whenever remote CloudKit changes are merged into local storage so UI stores can refresh.
     public var onRemoteDealsApplied: (@Sendable ([DealItem]) -> Void)?
     /// Invoked on Mac when iPhone offloads raw text/screenshots for Mac-side AI analysis.
     public var onRemoteInboxTasksFetched: (@Sendable ([RemoteInboxTask]) -> Void)?
@@ -50,12 +39,19 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
     }
 
     public init(
-        database: DatabaseService,
+        repository: DealRepository,
         containerIdentifier: String = CloudKitSyncCoordinator.defaultContainerIdentifier
     ) {
-        self.database = database
+        self.repository = repository
         self.containerIdentifier = containerIdentifier
         super.init()
+    }
+
+    deinit {
+        stateLock.withLock {
+            _subscriberTask?.cancel()
+            _subscriberTask = nil
+        }
     }
 
     /// Checks whether the running binary carries CloudKit entitlements so unentitled local dev builds
@@ -75,9 +71,9 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         #endif
     }
 
-    /// Starts the underlying `CKSyncEngine` using the persisted state serialization (if any).
-    /// Fails cleanly with a descriptive error if the build lacks CloudKit entitlements.
-    public func start() throws {
+    /// Starts the underlying `CKSyncEngine` using the persisted state serialization (if any),
+    /// and attaches the automatic `DealRepository.changes()` subscriber.
+    public func start() async throws {
         guard Self.hasCloudKitEntitlement() else {
             let reason = "当前开发包尚未嵌入 iCloud/CloudKit Entitlements（需使用带 Provisioning Profile 的 Xcode 签名包启用）"
             updateStatus(.unavailable(reason))
@@ -87,7 +83,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         let container = CKContainer(identifier: containerIdentifier)
         let privateDB = container.privateCloudDatabase
 
-        let savedState: CKSyncEngine.State.Serialization? = database.loadSyncEngineState().flatMap { data in
+        let savedState: CKSyncEngine.State.Serialization? = await repository.loadSyncEngineState().flatMap { data in
             try? JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: data)
         }
 
@@ -101,49 +97,100 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
             self._syncEngine = engine
         }
 
-        // Ensure our custom private zone exists and queue any locally dirty deals or pending outbound inbox tasks.
         engine.state.add(pendingDatabaseChanges: [
             .saveZone(CKRecordZone(zoneID: DealRecordCodec.zoneID))
         ])
-        enqueueLocalDirtyDeals()
-        enqueuePendingOutboundInboxTasks()
+
+        attachRepositorySubscriber()
+        await enqueueLocalDirtyDeals()
+        await enqueuePendingOutboundInboxTasks()
+    }
+
+    /// Attaches a post-commit subscriber to `repository.changes()` that treats local mutations
+    /// as wake-up signals and drains `deal_sync_state WHERE sync_dirty = 1` (preventing missed
+    /// dirty records even if the bounded stream buffer coalesces under bulk scans).
+    public func attachRepositorySubscriber() {
+        let stream = repository.changes()
+        stateLock.withLock {
+            _subscriberTask?.cancel()
+            _subscriberTask = Task { [weak self] in
+                guard let self else { return }
+                for await change in stream {
+                    if Task.isCancelled { break }
+                    switch change {
+                    case .dealsUpserted(_, let origin),
+                         .dealsSoftDeleted(_, let origin),
+                         .progressUpdated(_, _, let origin):
+                        if origin != .remoteSync {
+                            await self.enqueueLocalDirtyDeals()
+                        }
+                    case .outboxEnqueued:
+                        await self.enqueuePendingOutboundInboxTasks()
+                    default:
+                        break
+                    }
+                }
+            }
+        }
     }
 
     /// Registers all locally dirty deals (including soft-delete tombstones) with `CKSyncEngine`.
-    public func enqueueLocalDirtyDeals() {
+    public func enqueueLocalDirtyDeals() async {
         guard let engine = stateLock.withLock({ _syncEngine }) else { return }
-        guard let dirtyDeals = try? database.loadDirtyDeals(), !dirtyDeals.isEmpty else { return }
-        let changes: [CKSyncEngine.PendingRecordZoneChange] = dirtyDeals.map {
-            .saveRecord(DealRecordCodec.recordID(for: $0.id))
+        guard let dirtyIDs = try? await repository.loadDirtyDealIDs(), !dirtyIDs.isEmpty else { return }
+        let changes: [CKSyncEngine.PendingRecordZoneChange] = dirtyIDs.map {
+            .saveRecord(DealRecordCodec.recordID(for: $0))
         }
         engine.state.add(pendingRecordZoneChanges: changes)
     }
 
-    /// Registers all persisted outbound `RemoteInboxTask`s from SQLite with `CKSyncEngine`.
-    public func enqueuePendingOutboundInboxTasks() {
+    /// Registers all persisted outbound `RemoteInboxTask`s from GRDB `outbox_tasks` with `CKSyncEngine`.
+    public func enqueuePendingOutboundInboxTasks() async {
         guard let engine = stateLock.withLock({ _syncEngine }) else { return }
-        guard let rows = try? database.loadOutboundInboxTaskPayloads(), !rows.isEmpty else { return }
-        let changes: [CKSyncEngine.PendingRecordZoneChange] = rows.map {
+        guard let records = try? await repository.loadOutboxTasks(), !records.isEmpty else { return }
+        let changes: [CKSyncEngine.PendingRecordZoneChange] = records.map {
             .saveRecord(RemoteInboxCodec.recordID(for: $0.id))
         }
         engine.state.add(pendingRecordZoneChanges: changes)
     }
 
     /// Persists and enqueues a raw capture task from iPhone to be uploaded to CloudKit and processed by Mac.
-    /// Durable in SQLite (`remote_inbox_outbox`) so offline periods or app termination never drop tasks.
-    public func enqueueRemoteInboxTask(_ task: RemoteInboxTask) {
-        if let data = try? inboxEncoder.encode(task) {
-            try? database.saveOutboundInboxTaskPayload(id: task.id, createdAt: task.createdAt, payload: data)
+    /// Durable in GRDB (`outbox_tasks` + `outbox_task_attachments`) so offline periods or restarts never drop tasks.
+    public func enqueueRemoteInboxTask(_ task: RemoteInboxTask) async {
+        var attachmentSHAs: [String] = []
+        for path in task.imageFilePaths {
+            let url = URL(fileURLWithPath: path)
+            if let existingSHA = Self.extractSHA256(from: path) {
+                attachmentSHAs.append(existingSHA)
+            } else if FileManager.default.fileExists(atPath: url.path),
+                      let data = try? Data(contentsOf: url),
+                      let stored = try? await repository.attachments.ingestImageData(data) {
+                attachmentSHAs.append(stored.sha256)
+            }
         }
+
+        let record = OutboxTaskRecord(
+            id: task.id,
+            intent: task.intent.rawValue,
+            targetCampaignID: task.targetCampaignID,
+            rawText: task.rawText,
+            sourceNote: task.sourceNote,
+            state: .queued,
+            attachmentSHAs: attachmentSHAs,
+            createdAt: task.createdAt,
+            updatedAt: Date()
+        )
+        try? await repository.enqueueOutboxTask(record)
+
         guard let engine = stateLock.withLock({ _syncEngine }) else { return }
         engine.state.add(pendingRecordZoneChanges: [
             .saveRecord(RemoteInboxCodec.recordID(for: task.id))
         ])
     }
 
-    /// Deletes a completed `RemoteInboxTask` from CloudKit after Mac finishes analyzing it.
-    public func deleteRemoteInboxTask(id: UUID) {
-        try? database.deleteOutboundInboxTask(id: id)
+    /// Deletes a completed `RemoteInboxTask` from local outbox and CloudKit after Mac finishes analyzing it.
+    public func deleteRemoteInboxTask(id: UUID) async {
+        try? await repository.deleteOutboxTask(id: id)
         guard let engine = stateLock.withLock({ _syncEngine }) else { return }
         engine.state.add(pendingRecordZoneChanges: [
             .deleteRecord(RemoteInboxCodec.recordID(for: id))
@@ -151,27 +198,26 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
     }
 
     /// Returns all currently persisted outbound inbox tasks waiting for CloudKit upload.
-    public func pendingOutboundInboxTasks() -> [RemoteInboxTask] {
-        guard let rows = try? database.loadOutboundInboxTaskPayloads() else { return [] }
-        return rows.compactMap { try? inboxDecoder.decode(RemoteInboxTask.self, from: $0.payload) }
+    public func pendingOutboundInboxTasks() async -> [RemoteInboxTask] {
+        guard let records = try? await repository.loadOutboxTasks() else { return [] }
+        return records.map(remoteInboxTask(from:))
     }
 
-    /// Triggers an immediate fetch + send cycle.
+    /// Triggers an immediate fetch + send cycle plus tombstone and attachment GC maintenance.
     public func syncNow() async {
         guard let engine = stateLock.withLock({ _syncEngine }) else {
             updateStatus(.unavailable("CloudKit 同步引擎尚未启动"))
             return
         }
         updateStatus(.syncing)
-        enqueueLocalDirtyDeals()
-        enqueuePendingOutboundInboxTasks()
+        await enqueueLocalDirtyDeals()
+        await enqueuePendingOutboundInboxTasks()
         do {
             try await engine.fetchChanges()
             try await engine.sendChanges()
             let thirtyDaysAgo = Date().addingTimeInterval(-30 * 86_400)
-            _ = try? database.purgeSyncedTombstones(olderThan: thirtyDaysAgo)
-            let pendingOutboxImages = Set(pendingOutboundInboxTasks().flatMap(\.imageFilePaths))
-            _ = database.purgeOrphanedAttachments(extraReferencedPaths: pendingOutboxImages)
+            _ = try? await repository.purgeSyncedTombstones(olderThan: thirtyDaysAgo)
+            _ = try? await repository.attachments.runGarbageCollection()
             updateStatus(.succeeded(Date()))
         } catch {
             updateStatus(.failed(error.localizedDescription))
@@ -184,14 +230,14 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         switch event {
         case .stateUpdate(let stateUpdate):
             if let data = try? JSONEncoder().encode(stateUpdate.stateSerialization) {
-                try? database.saveSyncEngineState(data)
+                try? await repository.saveSyncEngineState(data)
             }
 
         case .accountChange(let accountChange):
             switch accountChange.changeType {
             case .signIn:
-                enqueueLocalDirtyDeals()
-                enqueuePendingOutboundInboxTasks()
+                await enqueueLocalDirtyDeals()
+                await enqueuePendingOutboundInboxTasks()
             case .signOut, .switchAccounts:
                 updateStatus(.unavailable("iCloud 账号已切换或退出登录"))
             @unknown default:
@@ -207,13 +253,13 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                     do {
                         let remoteDeal = try DealRecordCodec.decode(
                             record: record,
-                            attachmentsDirectory: database.attachmentsDirectoryURL
+                            attachmentsDirectory: repository.attachmentsDirectoryURL
                         )
-                        let merged = try database.applyRemoteDeal(remoteDeal)
-                        try database.saveCloudKitSystemFields(DealRecordCodec.encodeSystemFields(of: record), for: merged.id)
-                        if let manifest = record["imageManifestJSON"] as? Data {
-                            try? database.saveSyncedImageManifest(manifest, for: merged.id)
-                        }
+                        let (merged, _) = try await repository.applyRemoteDeal(
+                            remoteDeal,
+                            systemFields: DealRecordCodec.encodeSystemFields(of: record),
+                            syncedManifest: record["imageManifestJSON"] as? Data
+                        )
                         appliedDeals.append(merged)
                     } catch {
                         continue
@@ -221,7 +267,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                 } else if record.recordType == RemoteInboxCodec.recordType {
                     if let task = try? RemoteInboxCodec.decode(
                         record: record,
-                        attachmentsDirectory: database.attachmentsDirectoryURL
+                        attachmentsDirectory: repository.attachmentsDirectoryURL
                     ), task.state == .pending {
                         fetchedInboxTasks.append(task)
                     }
@@ -229,12 +275,16 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
             }
             for deletion in fetched.deletions {
                 if let dealID = DealRecordCodec.dealID(from: deletion.recordID) {
-                    try? database.deleteDeal(id: dealID, markSyncDirty: false)
+                    _ = try? await repository.softDeleteDeals(
+                        ids: [dealID],
+                        markSyncDirty: false,
+                        origin: .remoteSync
+                    )
                 }
             }
             if !appliedDeals.isEmpty {
-                if let mergeDirectives = try? database.applyCrossDeviceDedup(), !mergeDirectives.isEmpty {
-                    enqueueLocalDirtyDeals()
+                if let mergeDirectives = try? await repository.applyCrossDeviceDedup(), !mergeDirectives.isEmpty {
+                    await enqueueLocalDirtyDeals()
                     appliedDeals.append(contentsOf: mergeDirectives.map(\.winner))
                     appliedDeals.append(contentsOf: mergeDirectives.map(\.loserTombstone))
                 }
@@ -248,17 +298,20 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
             var syncedIDs: [UUID] = []
             for savedRecord in sent.savedRecords {
                 if let dealID = DealRecordCodec.dealID(from: savedRecord.recordID) {
-                    try? database.saveCloudKitSystemFields(DealRecordCodec.encodeSystemFields(of: savedRecord), for: dealID)
+                    try? await repository.saveCloudKitSystemFields(
+                        DealRecordCodec.encodeSystemFields(of: savedRecord),
+                        for: dealID
+                    )
                     if let manifest = savedRecord["imageManifestJSON"] as? Data {
-                        try? database.saveSyncedImageManifest(manifest, for: dealID)
+                        try? await repository.saveSyncedImageManifest(manifest, for: dealID)
                     }
                     syncedIDs.append(dealID)
                 } else if let inboxTaskID = RemoteInboxCodec.taskID(from: savedRecord.recordID) {
-                    try? database.deleteOutboundInboxTask(id: inboxTaskID)
+                    try? await repository.deleteOutboxTask(id: inboxTaskID)
                 }
             }
             if !syncedIDs.isEmpty {
-                try? database.markDealsSynced(ids: syncedIDs)
+                try? await repository.markDealsSynced(ids: syncedIDs)
             }
 
             // Resolve concurrent `serverRecordChanged` conflicts deterministically via `SyncMergeService`.
@@ -268,18 +321,25 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                 guard failed.error.code == .serverRecordChanged,
                       let serverRecord = failed.error.serverRecord,
                       let dealID = DealRecordCodec.dealID(from: serverRecord.recordID),
-                      let localDeal = database.loadDeal(id: dealID) else {
+                      let localDeal = await repository.loadDeal(id: dealID) else {
                     continue
                 }
                 if let remoteDeal = try? DealRecordCodec.decode(
                     record: serverRecord,
-                    attachmentsDirectory: database.attachmentsDirectoryURL
+                    attachmentsDirectory: repository.attachmentsDirectoryURL
                 ) {
                     let merged = SyncMergeService.merge(local: localDeal, remote: remoteDeal)
-                    try? database.upsertDeal(merged, markSyncDirty: true)
-                    try? database.saveCloudKitSystemFields(DealRecordCodec.encodeSystemFields(of: serverRecord), for: dealID)
+                    _ = try? await repository.upsertLocalDeal(
+                        merged,
+                        origin: .maintenance,
+                        preserveExistingLedger: false
+                    )
+                    try? await repository.saveCloudKitSystemFields(
+                        DealRecordCodec.encodeSystemFields(of: serverRecord),
+                        for: dealID
+                    )
                     if let manifest = serverRecord["imageManifestJSON"] as? Data {
-                        try? database.saveSyncedImageManifest(manifest, for: dealID)
+                        try? await repository.saveSyncedImageManifest(manifest, for: dealID)
                     }
                     retryChanges.append(.saveRecord(serverRecord.recordID))
                     resolvedDeals.append(merged)
@@ -311,26 +371,50 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
 
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending) { recordID in
             if let inboxTaskID = RemoteInboxCodec.taskID(from: recordID) {
-                guard let payload = self.database.loadOutboundInboxTaskPayload(id: inboxTaskID),
-                      let task = try? self.inboxDecoder.decode(RemoteInboxTask.self, from: payload) else {
+                guard let record = await self.repository.loadOutboxTask(id: inboxTaskID) else {
                     syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
                     return nil
                 }
+                let task = self.remoteInboxTask(from: record)
                 return try? RemoteInboxCodec.encode(task: task)
             }
             guard let dealID = DealRecordCodec.dealID(from: recordID),
-                  let deal = self.database.loadDeal(id: dealID) else {
+                  let deal = await self.repository.loadDeal(id: dealID) else {
                 syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
                 return nil
             }
-            let sysFields = self.database.loadCloudKitSystemFields(for: dealID)
-            let prevManifest = self.database.loadSyncedImageManifest(for: dealID)
+            let sysFields = await self.repository.loadCloudKitSystemFields(for: dealID)
+            let prevManifest = await self.repository.loadSyncedImageManifest(for: dealID)
             return try? DealRecordCodec.encode(
                 deal: deal,
                 existingSystemFields: sysFields,
                 previousImageManifest: prevManifest
             )
         }
+    }
+
+    private func remoteInboxTask(from record: OutboxTaskRecord) -> RemoteInboxTask {
+        let intent = SharedInboxTask.Intent(rawValue: record.intent) ?? .importDeal
+        let paths = record.attachmentSHAs.map { repository.attachments.fileURL(for: $0).path }
+        return RemoteInboxTask(
+            id: record.id,
+            createdAt: record.createdAt,
+            intent: intent,
+            targetCampaignID: record.targetCampaignID,
+            rawText: record.rawText,
+            sourceNote: record.sourceNote,
+            imageFilePaths: paths,
+            state: .pending
+        )
+    }
+
+    private static func extractSHA256(from path: String) -> String? {
+        let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        guard stem.count == 64,
+              stem.unicodeScalars.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else {
+            return nil
+        }
+        return stem
     }
 
     private func updateStatus(_ newStatus: CloudKitSyncStatus) {

@@ -73,9 +73,11 @@ struct ScanLogListView: View {
         }
         .navigationTitle(failedOnly ? "识别失败" : "扫描记录")
         .onAppear {
-            store.reloadScanLogsFromDisk()
-            if failedOnly {
-                store.syncSelectionWithFilteredList()
+            Task {
+                await store.reloadScanLogsFromDisk()
+                if failedOnly {
+                    store.syncSelectionWithFilteredList()
+                }
             }
         }
         .toolbar {

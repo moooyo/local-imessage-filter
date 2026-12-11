@@ -7,9 +7,12 @@ extension DealStore {
 
     public func startMessagesMonitoring() {
         guard permissionStatus == .authorized else { return }
-        if database.loadLastMessageRowID() == nil {
-            if let latest = try? messagesReader.latestRowID() {
-                try? database.saveLastMessageRowID(latest)
+        Task { [weak self, repository, messagesReader] in
+            guard self != nil else { return }
+            if await repository.loadLastMessageRowID() == nil {
+                if let latest = try? messagesReader.latestRowID() {
+                    try? await repository.saveLastMessageRowID(latest)
+                }
             }
         }
         messagesReader.startMonitoring { [weak self] in
@@ -30,7 +33,12 @@ extension DealStore {
         isMonitoringPollActive = true
         defer { isMonitoringPollActive = false }
 
-        var cursor = database.loadLastMessageRowID() ?? ((try? messagesReader.latestRowID()) ?? 0)
+        var cursor: Int64
+        if let saved = await repository.loadLastMessageRowID() {
+            cursor = saved
+        } else {
+            cursor = (try? messagesReader.latestRowID()) ?? 0
+        }
         let pageSize = 100
         let maxPagesPerPoll = 10
 
@@ -45,14 +53,14 @@ extension DealStore {
             for message in page.messages {
                 maxRowID = max(maxRowID, message.rowID)
                 // Strictly local (<1ms) transaction progress check runs non-exclusively alongside offer scanning.
-                _ = ingestTransactionFromMessage(message)
+                _ = await ingestTransactionFromMessage(message)
                 let outcome = await processIncomingMessage(message, rescanMode: .unscannedAndFailed, notifyUser: true)
                 if case .foundDeal = outcome {
                     globalErrorBanner = nil
                 }
             }
             cursor = maxRowID
-            try? database.saveLastMessageRowID(cursor)
+            try? await repository.saveLastMessageRowID(cursor)
             if page.rawRowCount < pageSize {
                 break
             }
@@ -97,7 +105,7 @@ extension DealStore {
                 var failedCount = 0
                 var consecutiveFailures = 0
 
-                let persistedProcessed = database.loadProcessedNonFailedKeys()
+                let persistedProcessed = await repository.loadProcessedNonFailedKeys()
                 let dealMessageIDs = Set(deals.compactMap(\.sourceMessageID))
                 let dealHashes = Set(deals.map(\.contentHash).filter { !$0.isEmpty })
 
@@ -261,7 +269,7 @@ extension DealStore {
                                             linkedDealID: nil
                                         )
                                     }
-                                    try? database.upsertScanLogs(rejectedLogs)
+                                    try? await repository.upsertScanLogs(rejectedLogs)
                                     if selectedDestination == .scanLog {
                                         scanLogs.insert(contentsOf: rejectedLogs, at: 0)
                                         if scanLogs.count > 500 {
@@ -441,12 +449,12 @@ extension DealStore {
                     }
                 }
 
-                reloadScanLogsFromDisk()
+                await reloadScanLogsFromDisk()
 
                 if let maxRow = messages.map(\.rowID).max() {
-                    let currentCursor = database.loadLastMessageRowID() ?? 0
+                    let currentCursor = (await repository.loadLastMessageRowID()) ?? 0
                     if maxRow > currentCursor {
-                        try? database.saveLastMessageRowID(maxRow)
+                        try? await repository.saveLastMessageRowID(maxRow)
                     }
                 }
 
@@ -472,16 +480,15 @@ extension DealStore {
     }
 
     public func retryAllFailedLogs() {
-        reloadScanLogsFromDisk()
-        let targets = failedScanLogs
-        guard !targets.isEmpty else {
-            showToast("当前没有待重试的失败记录")
-            return
-        }
         batchScanTask?.cancel()
-
         batchScanTask = Task { [weak self] in
             guard let self else { return }
+            await reloadScanLogsFromDisk()
+            let targets = failedScanLogs
+            guard !targets.isEmpty else {
+                showToast("当前没有待重试的失败记录")
+                return
+            }
             scanProgress = ScanProgress(total: targets.count, completed: 0, newlyFound: 0, isPaused: false, statusLabel: "正在重试失败项")
             let settingsSnapshot = settings
             let analyzer = aiAnalyzer
@@ -560,11 +567,11 @@ extension DealStore {
                         } else {
                             updated.outcome = .notDeal
                         }
-                        try? database.upsertScanLog(updated)
+                        try? await repository.upsertScanLog(updated)
                     case .failure(let err):
                         stillFailedCount += 1
                         updated.errorMessage = err.localizedDescription
-                        try? database.upsertScanLog(updated)
+                        try? await repository.upsertScanLog(updated)
                     }
 
                     scanProgress?.completed = completedCount
@@ -577,7 +584,7 @@ extension DealStore {
                 }
             }
 
-            reloadScanLogsFromDisk()
+            await reloadScanLogsFromDisk()
             if selectedDestination == .failedLogs {
                 syncSelectionWithFilteredList()
             }
@@ -591,10 +598,14 @@ extension DealStore {
         updated.outcome = .notDeal
         updated.errorMessage = nil
         updated.aiReason = "用户已人工核对，标记为非目标优惠"
-        try? database.upsertScanLog(updated)
-        reloadScanLogsFromDisk()
+        failedScanLogs.removeAll { $0.id == entry.id }
+        failedScanLogsCount = failedScanLogs.count
         if selectedLogID == entry.id {
             selectedLogID = failedScanLogs.first?.id
+        }
+        Task { [weak self, repository] in
+            try? await repository.upsertScanLog(updated)
+            await self?.reloadScanLogsFromDisk()
         }
         showToast("已移出失败列表")
     }

@@ -135,14 +135,14 @@ struct DealRadarCoreTests {
         }
     }
 
-    @Test("SQLite DatabaseService persists deals, used status, cursor, and exports Markdown")
-    func databasePersistence() throws {
+    @Test("DealRepository persists deals, redeemed lifecycle, cursor, and exports Markdown")
+    func databasePersistence() async throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let dbURL = tempDir.appendingPathComponent("test.sqlite")
-        let db = try DatabaseService(databaseURL: dbURL)
+        let repo = try DealRepository(databaseURL: dbURL)
 
         let deal = DealItem(
             issuerName: "招商银行",
@@ -156,17 +156,17 @@ struct DealRadarCoreTests {
             contentHash: "abc123",
             rawText: "招行周三5折"
         )
-        try db.upsertDeal(deal)
+        _ = try await repo.upsertLocalDeal(deal)
 
-        let loaded = try db.loadAllDeals()
+        let loaded = try await repo.loadAllDeals()
         #expect(loaded.count == 1)
         #expect(loaded.first?.issuerName == "招商银行")
         #expect(loaded.first?.lifecycle == .reward(.redeemed))
 
-        try db.saveLastMessageRowID(42)
-        #expect(db.loadLastMessageRowID() == 42)
+        try await repo.saveLastMessageRowID(42)
+        #expect(await repo.loadLastMessageRowID() == 42)
 
-        let markdown = db.exportDealsMarkdown(loaded)
+        let markdown = repo.exportDealsMarkdown(loaded)
         #expect(markdown.contains("招商银行"))
         #expect(markdown.contains("已使用"))
     }
@@ -375,13 +375,14 @@ struct DealRadarCoreTests {
         }
     }
 
-    @Test("DatabaseService queries all failed scan logs independently of recent log cap")
-    func failedScanLogsPersistence() throws {
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dealradar-failed-\(UUID().uuidString).sqlite")
-        defer { try? FileManager.default.removeItem(at: tempURL) }
+    @Test("DealRepository queries all failed scan logs independently of recent log cap")
+    func failedScanLogsPersistence() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-failed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let db = try DatabaseService(databaseURL: tempURL)
+        let repo = try DealRepository(databaseURL: tempDir.appendingPathComponent("failed.sqlite"))
         let failedEntry = ScanLogEntry(
             timestamp: Date(timeIntervalSinceNow: -3600),
             sourceKind: .messages,
@@ -404,9 +405,9 @@ struct DealRadarCoreTests {
             outcome: .notDeal,
             aiReason: "验证码"
         )
-        try db.upsertScanLogs([failedEntry, okEntry])
-        #expect(db.countFailedScanLogs() == 1)
-        let failed = try db.loadFailedScanLogs()
+        try await repo.upsertScanLogs([failedEntry, okEntry])
+        #expect(await repo.countFailedScanLogs() == 1)
+        let failed = try await repo.loadFailedScanLogs()
         #expect(failed.count == 1)
         #expect(failed.first?.id == failedEntry.id)
     }

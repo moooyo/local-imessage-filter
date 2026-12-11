@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 struct DealRadarSyncTests {
 
     @Test("DealRecordCodec round-trips DealItem + compressed CKAsset across devices without leaking local paths")
-    func dealRecordCodecRoundTrip() throws {
+    func dealRecordCodecRoundTrip() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-ck-\(UUID().uuidString)", isDirectory: true)
         let macAttachments = tempRoot.appendingPathComponent("MacAttachments", isDirectory: true)
@@ -84,12 +84,12 @@ struct DealRadarSyncTests {
         #expect(FileManager.default.fileExists(atPath: decoded.imageFilePaths[0]) == true)
         #expect(decoded.actionEntries.first?.imagePath == decoded.imageFilePaths[0])
 
-        // Verify system fields round-trip in SQLite.
-        let db = try DatabaseService(databaseURL: tempRoot.appendingPathComponent("ck.sqlite"))
-        try db.upsertDeal(original)
+        // Verify system fields round-trip in GRDB DealRepository.
+        let repo = try DealRepository(databaseURL: tempRoot.appendingPathComponent("ck.sqlite"))
+        _ = try await repo.upsertLocalDeal(original)
         let sysFields = DealRecordCodec.encodeSystemFields(of: record)
-        try db.saveCloudKitSystemFields(sysFields, for: original.id)
-        let loadedSysFields = db.loadCloudKitSystemFields(for: original.id)
+        try await repo.saveCloudKitSystemFields(sysFields, for: original.id)
+        let loadedSysFields = await repo.loadCloudKitSystemFields(for: original.id)
         #expect(loadedSysFields == sysFields)
         let restoredBase = DealRecordCodec.makeBaseRecord(for: original.id, systemFieldsData: loadedSysFields)
         #expect(restoredBase.recordID == record.recordID)
@@ -184,8 +184,8 @@ struct DealRadarSyncTests {
         #expect(FileManager.default.fileExists(atPath: decodedOnMac.imageFilePaths[0]))
     }
 
-    @Test("CloudKitSyncCoordinator persists outbound RemoteInboxTasks in SQLite across restarts")
-    func durableRemoteInboxOutboxSurvivesRestart() throws {
+    @Test("CloudKitSyncCoordinator persists outbound RemoteInboxTasks in GRDB across restarts")
+    func durableRemoteInboxOutboxSurvivesRestart() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-outbox-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -200,26 +200,26 @@ struct DealRadarSyncTests {
 
         // First coordinator instance enqueues while offline / before engine start.
         do {
-            let db1 = try DatabaseService(databaseURL: dbURL)
-            let coord1 = CloudKitSyncCoordinator(database: db1)
-            coord1.enqueueRemoteInboxTask(task)
-            #expect(coord1.pendingOutboundInboxTasks().count == 1)
+            let repo1 = try DealRepository(databaseURL: dbURL)
+            let coord1 = CloudKitSyncCoordinator(repository: repo1)
+            await coord1.enqueueRemoteInboxTask(task)
+            #expect(await coord1.pendingOutboundInboxTasks().count == 1)
         }
 
-        // Simulated app relaunch: fresh DatabaseService + CloudKitSyncCoordinator still see the task.
-        let db2 = try DatabaseService(databaseURL: dbURL)
-        let coord2 = CloudKitSyncCoordinator(database: db2)
-        let restored = coord2.pendingOutboundInboxTasks()
+        // Simulated app relaunch: fresh DealRepository + CloudKitSyncCoordinator still see the task.
+        let repo2 = try DealRepository(databaseURL: dbURL)
+        let coord2 = CloudKitSyncCoordinator(repository: repo2)
+        let restored = await coord2.pendingOutboundInboxTasks()
         #expect(restored.count == 1)
         #expect(restored.first?.id == task.id)
         #expect(restored.first?.rawText == task.rawText)
 
-        coord2.deleteRemoteInboxTask(id: task.id)
-        #expect(coord2.pendingOutboundInboxTasks().isEmpty)
+        await coord2.deleteRemoteInboxTask(id: task.id)
+        #expect(await coord2.pendingOutboundInboxTasks().isEmpty)
     }
 
     @Test("DealRecordCodec skips CKAsset re-upload when persisted image manifest is unchanged")
-    func dealRecordCodecSkipsUnchangedImageAssets() throws {
+    func dealRecordCodecSkipsUnchangedImageAssets() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-manifest-\(UUID().uuidString)", isDirectory: true)
         let attachmentsDir = tempRoot.appendingPathComponent("Attachments", isDirectory: true)
@@ -240,8 +240,8 @@ struct DealRadarSyncTests {
             imageFilePaths: [posterURL.path]
         )
 
-        let db = try DatabaseService(databaseURL: tempRoot.appendingPathComponent("manifest.sqlite"))
-        try db.upsertDeal(deal)
+        let repo = try DealRepository(databaseURL: tempRoot.appendingPathComponent("manifest.sqlite"))
+        _ = try await repo.upsertLocalDeal(deal)
 
         // First upload includes CKAsset and imageManifestJSON.
         let firstRecord = try DealRecordCodec.encode(
@@ -253,15 +253,15 @@ struct DealRadarSyncTests {
         #expect((firstRecord["imageAssets"] as? [CKAsset])?.count == 1)
         let manifest = try #require(firstRecord["imageManifestJSON"] as? Data)
         let sysFields = DealRecordCodec.encodeSystemFields(of: firstRecord)
-        try db.saveCloudKitSystemFields(sysFields, for: deal.id)
-        try db.saveSyncedImageManifest(manifest, for: deal.id)
+        try await repo.saveCloudKitSystemFields(sysFields, for: deal.id)
+        try await repo.saveSyncedImageManifest(manifest, for: deal.id)
 
         // Subsequent scalar-only edit reuses persisted manifest -> imageAssets is omitted (zero re-upload).
         deal.lifecycle = .reward(.redeemed)
         let secondRecord = try DealRecordCodec.encode(
             deal: deal,
-            existingSystemFields: db.loadCloudKitSystemFields(for: deal.id),
-            previousImageManifest: db.loadSyncedImageManifest(for: deal.id),
+            existingSystemFields: await repo.loadCloudKitSystemFields(for: deal.id),
+            previousImageManifest: await repo.loadSyncedImageManifest(for: deal.id),
             stagingDirectory: stagingDir
         )
         #expect(secondRecord["imageAssets"] == nil)
@@ -270,22 +270,22 @@ struct DealRadarSyncTests {
     }
 
     @Test("Remote deletion with markSyncDirty=false does not trigger a CloudKit push-back loop")
-    func remoteDeletionDoesNotMarkDirty() throws {
+    func remoteDeletionDoesNotMarkDirty() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-remote-del-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        let db = try DatabaseService(databaseURL: tempRoot.appendingPathComponent("del.sqlite"))
+        let repo = try DealRepository(databaseURL: tempRoot.appendingPathComponent("del.sqlite"))
         let deal = DealItem(issuerName: "交通银行", domain: .bank, title: "交行最红星期五")
-        try db.upsertDeal(deal)
-        try db.markDealsSynced(ids: [deal.id])
-        #expect(try db.loadDirtyDeals().isEmpty)
+        _ = try await repo.upsertLocalDeal(deal)
+        try await repo.markDealsSynced(ids: [deal.id])
+        #expect(try await repo.loadDirtyDeals().isEmpty)
 
-        try db.deleteDeal(id: deal.id, markSyncDirty: false)
-        #expect(try db.loadAllDeals().isEmpty)
-        #expect(db.searchDealIDs(query: "交通银行").isEmpty)
-        #expect(try db.loadDirtyDeals().isEmpty)
+        _ = try await repo.softDeleteDeals(ids: [deal.id], markSyncDirty: false, origin: .remoteSync)
+        #expect(try await repo.loadAllDeals().isEmpty)
+        #expect(await repo.searchDealIDs(query: "交通银行").isEmpty)
+        #expect(try await repo.loadDirtyDeals().isEmpty)
     }
 
     @Test("WidgetSnapshotStore builds and atomically round-trips lightweight JSON snapshot")
@@ -333,35 +333,45 @@ struct DealRadarSyncTests {
         #expect(loaded.activeCampaignSummaries == snapshot.activeCampaignSummaries)
     }
 
-    @Test("DatabaseService.purgeOrphanedAttachments removes unreferenced files while keeping active and outbox images")
-    func purgeOrphanedAttachmentsSafety() throws {
+    @Test("AttachmentStore GC removes unreferenced files while keeping active deal and outbox images")
+    func purgeOrphanedAttachmentsSafety() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-gc-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        let db = try DatabaseService(databaseURL: tempRoot.appendingPathComponent("gc.sqlite"))
-        let dir = db.attachmentsDirectoryURL
+        let repo = try DealRepository(databaseURL: tempRoot.appendingPathComponent("gc.sqlite"))
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
 
-        let activeImg = dir.appendingPathComponent("active.jpg")
-        let outboxImg = dir.appendingPathComponent("outbox.jpg")
-        let orphanImg = dir.appendingPathComponent("orphan.jpg")
-        try Data("a".utf8).write(to: activeImg)
-        try Data("b".utf8).write(to: outboxImg)
-        try Data("c".utf8).write(to: orphanImg)
+        let qr1 = try #require(VisionOCRService.generateQRCodeCGImage(from: "active-img", dimension: 120))
+        let qr2 = try #require(VisionOCRService.generateQRCodeCGImage(from: "outbox-img", dimension: 120))
+        func toPNG(_ img: CGImage) throws -> Data {
+            let m = NSMutableData()
+            let d = try #require(CGImageDestinationCreateWithData(m, UTType.png.identifier as CFString, 1, nil))
+            CGImageDestinationAddImage(d, img, nil)
+            #expect(CGImageDestinationFinalize(d) == true)
+            return m as Data
+        }
+
+        let activeAtt = try await repo.attachments.ingestImageData(try toPNG(qr1), now: t0)
+        let outboxAtt = try await repo.attachments.ingestImageData(try toPNG(qr2), now: t0)
+        let orphanURL = repo.attachmentsDirectoryURL.appendingPathComponent("orphan.jpg")
+        try Data("c".utf8).write(to: orphanURL)
+        try FileManager.default.setAttributes([.modificationDate: t0], ofItemAtPath: orphanURL.path)
 
         let deal = DealItem(
             issuerName: "浦发银行",
             domain: .bank,
             title: "浦发红包",
-            imageFilePaths: [activeImg.path]
+            imageFilePaths: [activeAtt.fileURL.path]
         )
-        try db.upsertDeal(deal)
+        _ = try await repo.upsertLocalDeal(deal)
+        try await repo.enqueueOutboxTask(OutboxTaskRecord(intent: SharedInboxTask.Intent.importDeal.rawValue, rawText: "outbox", attachmentSHAs: [outboxAtt.sha256]))
 
-        let removed = db.purgeOrphanedAttachments(extraReferencedPaths: [outboxImg.path], minAgeSeconds: 0)
-        #expect(removed == 1)
-        #expect(FileManager.default.fileExists(atPath: activeImg.path))
-        #expect(FileManager.default.fileExists(atPath: outboxImg.path))
-        #expect(!FileManager.default.fileExists(atPath: orphanImg.path))
+        let report = try await repo.attachments.runGarbageCollection(now: t0.addingTimeInterval(25 * 3600))
+        #expect(report.deletedOrphanFileCount == 1)
+        #expect(FileManager.default.fileExists(atPath: activeAtt.fileURL.path))
+        #expect(FileManager.default.fileExists(atPath: outboxAtt.fileURL.path))
+        #expect(!FileManager.default.fileExists(atPath: orphanURL.path))
     }
 }

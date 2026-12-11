@@ -443,7 +443,7 @@ struct DealRadarPhase1AStorageTests {
             // Active action_entry QR attachment
             try ActionEntryRow(dealID: liveDealID, kind: "qrCode", label: "二维码", value: "https://example.com", attachmentSHA256: actionEntryAtt.sha256, hlcTimestamp: "0000000004-0000-mac").insert(db)
             // Queued outbox task attachment
-            try OutboxTaskRow(id: outboxID, intent: "importDeal", rawText: "离线截图", state: "queued").insert(db)
+            try OutboxTaskRow(id: outboxID, intent: "import_deal", rawText: "离线截图", state: "queued").insert(db)
             try OutboxTaskAttachmentRow(taskID: outboxID, attachmentSHA256: outboxAtt.sha256).insert(db)
             // Retained failed scan log attachment
             try ScanLogRow(id: scanLogID, sourceKind: "manualImage", outcome: "failed").insert(db)

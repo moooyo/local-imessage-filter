@@ -57,7 +57,7 @@ public final class DealStore {
     public var showRescanSheet: Bool = false
     public var showOnboardingSheet: Bool = false
 
-    public let database: DatabaseService
+    public let repository: DealRepository
     public let messagesReader: MessagesReaderService
     public let aiAnalyzer: AIAnalyzerService
     public let notifications: NotificationService
@@ -66,40 +66,37 @@ public final class DealStore {
     var batchScanTask: Task<Void, Never>?
     var isMonitoringPollActive = false
     var toastClearTask: Task<Void, Never>?
+    private var notificationSubscriberTask: Task<Void, Never>?
+    private var dayChangedObserver: NSObjectProtocol?
 
     public init(
-        database: DatabaseService? = nil,
+        repository: DealRepository? = nil,
         messagesReader: MessagesReaderService = MessagesReaderService(),
         aiAnalyzer: AIAnalyzerService = AIAnalyzerService(),
         notifications: NotificationService = NotificationService()
     ) {
-        if let database {
-            self.database = database
+        if let repository {
+            self.repository = repository
         } else {
             do {
-                self.database = try DatabaseService()
+                self.repository = try DealRepository()
             } catch {
-                fatalError("Failed to initialize DealRadar database: \(error)")
+                fatalError("Failed to initialize DealRadar GRDB repository: \(error)")
             }
         }
         self.messagesReader = messagesReader
         self.aiAnalyzer = aiAnalyzer
         self.notifications = notifications
-        self.syncCoordinator = CloudKitSyncCoordinator(database: self.database)
+        self.syncCoordinator = CloudKitSyncCoordinator(repository: self.repository)
 
         self.syncCoordinator.onStatusChanged = { [weak self] newStatus in
             Task { @MainActor [weak self] in
                 self?.cloudKitSyncStatus = newStatus
             }
         }
-        self.syncCoordinator.onRemoteDealsApplied = { [weak self] applied in
+        self.syncCoordinator.onRemoteDealsApplied = { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.deals = (try? self.database.loadAllDeals()) ?? self.deals
-                for deal in applied where deal.isDeleted || !deal.isActionable {
-                    self.notifications.cancelReminders(for: deal.id)
-                }
-                self.syncSelectionWithFilteredList()
+                await self?.reloadDealsFromRepository()
             }
         }
         self.syncCoordinator.onRemoteInboxTasksFetched = { [weak self] tasks in
@@ -108,21 +105,33 @@ public final class DealStore {
             }
         }
 
+        // Attach automatic post-commit expiry notification reconciler.
+        self.notificationSubscriberTask = DealRepositorySubscribers.startNotificationSubscriber(
+            repository: self.repository,
+            notifications: self.notifications
+        )
+
+        // Refresh derived expiration & trigger lazy recurring rollover across midnight boundaries.
+        self.dayChangedObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.rolloverRecurringCampaignsIfNeeded()
+            }
+        }
+
         loadInitialState()
     }
 
     public func loadInitialState() {
-        settings = database.loadSettings()
-        deals = (try? database.loadAllDeals()) ?? []
-        reloadScanLogsFromDisk()
-        reloadTransactionState()
-        rolloverRecurringCampaignsIfNeeded()
+        settings = repository.loadSettingsSync()
         refreshSystemStatus()
 
         if Bundle.main.bundleURL.pathExtension == "app" {
             settings.launchAtLogin = (SMAppService.mainApp.status == .enabled)
         }
-        syncSelectionWithFilteredList()
 
         if !settings.hasCompletedOnboarding {
             showOnboardingSheet = true
@@ -134,6 +143,21 @@ public final class DealStore {
             startCloudKitSyncIfPossible(showErrorToast: false)
         }
         notifications.requestAuthorizationIfPossible()
+
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
+            await self.reloadDealsFromRepository()
+            await self.reloadScanLogsFromDisk()
+            await self.reloadTransactionState()
+        }
+    }
+
+    public func reloadDealsFromRepository() async {
+        if let loaded = try? await repository.loadAllDeals() {
+            deals = loaded
+            syncSelectionWithFilteredList()
+        }
     }
 
     public func setCloudKitSyncEnabled(_ enabled: Bool) {
@@ -166,7 +190,7 @@ public final class DealStore {
                 }
             case .updateCampaignProgress:
                 if let rawTargetID = task.targetCampaignID {
-                    let canonicalTargetID = database.resolveCanonicalDealID(for: rawTargetID)
+                    let canonicalTargetID = await repository.resolveCanonicalDealID(for: rawTargetID)
                     let result = await updateCampaignProgressFromInput(canonicalTargetID, text: task.rawText, imageURLs: imageURLs)
                     if case .success = result {
                         shouldDeleteRemoteTask = true
@@ -184,39 +208,33 @@ public final class DealStore {
                 }
             }
             if shouldDeleteRemoteTask {
-                syncCoordinator.deleteRemoteInboxTask(id: task.id)
+                await syncCoordinator.deleteRemoteInboxTask(id: task.id)
             }
-        }
-        notifySyncDirtyIfEnabled()
-    }
-
-    func notifySyncDirtyIfEnabled() {
-        if settings.cloudKitSyncEnabled {
-            syncCoordinator.enqueueLocalDirtyDeals()
         }
     }
 
     private func startCloudKitSyncIfPossible(showErrorToast: Bool) {
-        do {
-            try syncCoordinator.start()
-            Task {
-                await syncCoordinator.syncNow()
-            }
-            if showErrorToast {
-                showToast("已开启 iCloud 私有同步")
-            }
-        } catch {
-            cloudKitSyncStatus = .unavailable(error.localizedDescription)
-            if showErrorToast {
-                showToast(error.localizedDescription, duration: 5)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.syncCoordinator.start()
+                await self.syncCoordinator.syncNow()
+                if showErrorToast {
+                    self.showToast("已开启 iCloud 私有同步")
+                }
+            } catch {
+                self.cloudKitSyncStatus = .unavailable(error.localizedDescription)
+                if showErrorToast {
+                    self.showToast(error.localizedDescription, duration: 5)
+                }
             }
         }
     }
 
-    public func reloadScanLogsFromDisk() {
-        scanLogs = (try? database.loadAllScanLogs()) ?? scanLogs
-        failedScanLogs = (try? database.loadFailedScanLogs()) ?? failedScanLogs
-        failedScanLogsCount = database.countFailedScanLogs()
+    public func reloadScanLogsFromDisk() async {
+        scanLogs = (try? await repository.loadAllScanLogs()) ?? scanLogs
+        failedScanLogs = (try? await repository.loadFailedScanLogs()) ?? failedScanLogs
+        failedScanLogsCount = await repository.countFailedScanLogs()
     }
 
     public func refreshSystemStatus() {
@@ -268,7 +286,10 @@ public final class DealStore {
 
     public func updateSettings(_ mutate: (inout AppSettings) -> Void) {
         mutate(&settings)
-        try? database.saveSettings(settings)
+        let snapshot = settings
+        Task { [repository] in
+            try? await repository.saveSettings(snapshot)
+        }
         if settings.messagesMonitoringEnabled && permissionStatus == .authorized {
             startMessagesMonitoring()
         } else {
@@ -388,7 +409,7 @@ public final class DealStore {
 
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedQuery.isEmpty {
-            let ftsMatches = database.searchDealIDs(query: trimmedQuery)
+            let ftsMatches = repository.searchDealIDsSync(query: trimmedQuery)
             result = result.filter { ftsMatches.contains($0.id) }
         }
 

@@ -5,11 +5,11 @@ extension DealStore {
 
     // MARK: - Local Wallet & Transaction Auto-Progress
 
-    public func reloadTransactionState() {
-        userCards = (try? database.loadUserCards()) ?? []
-        let allMatches = (try? database.loadTransactionMatches()) ?? []
+    public func reloadTransactionState() async {
+        userCards = (try? await repository.loadUserCards()) ?? []
+        let allMatches = (try? await repository.loadTransactionMatches()) ?? []
         pendingTransactionMatches = allMatches.filter { $0.status == .pendingConfirm }
-        let recentTxns = (try? database.loadRecentTransactionEvents(limit: 300)) ?? []
+        let recentTxns = (try? await repository.loadRecentTransactionEvents(limit: 300)) ?? []
         recentTransactionsByID = Dictionary(uniqueKeysWithValues: recentTxns.map { ($0.id, $0) })
     }
 
@@ -26,7 +26,7 @@ extension DealStore {
     /// Strictly local (<1ms) transaction SMS ingestion. Never sends transaction SMS to Cloud AI
     /// and never syncs raw transaction records to CloudKit — only confirmed aggregate campaign progress syncs.
     @discardableResult
-    public func ingestTransactionFromMessage(_ message: IncomingMessage) -> Int {
+    public func ingestTransactionFromMessage(_ message: IncomingMessage) async -> Int {
         guard TransactionExtractorService.isCandidateTransactionMessage(sender: message.sender, text: message.text),
               let event = TransactionExtractorService.extract(
                 sender: message.sender,
@@ -37,11 +37,11 @@ extension DealStore {
             return 0
         }
 
-        let inserted = (try? database.insertTransactionEventIfNew(event)) ?? false
+        let inserted = (try? await repository.insertTransactionEventIfNew(event)) ?? false
         guard inserted else { return 0 }
         recentTransactionsByID[event.id] = event
 
-        let existingMatches = (try? database.loadTransactionMatches()) ?? []
+        let existingMatches = (try? await repository.loadTransactionMatches()) ?? []
         let proposals = TransactionCampaignMatcher.match(
             transaction: event,
             against: deals,
@@ -66,24 +66,40 @@ extension DealStore {
                 reason: proposal.reason,
                 transactionDedupHash: event.dedupHash
             )
-            try? database.upsertTransactionMatch(record)
 
-            if proposal.recommendedStatus == .applied,
-               let idx = deals.firstIndex(where: { $0.id == proposal.dealID }) {
-                TransactionCampaignMatcher.applyMatch(proposal, to: &deals[idx])
-                deals[idx].userEdited = true
-                try? database.upsertDeal(deals[idx])
-                appliedCount += 1
+            if proposal.recommendedStatus == .applied {
+                var noteParts: [String] = []
+                if event.direction.isNegative { noteParts.append(event.direction.displayName) }
+                noteParts.append(event.issuerName)
+                if let last4 = event.cardLast4 { noteParts.append("*\(last4)") }
+                if event.channel != .unknown { noteParts.append(event.channel.displayName) }
+                if let merchant = event.merchantName, !merchant.isEmpty { noteParts.append(merchant) }
+
+                if let (persisted, _, _) = try? await repository.appendProgressDelta(
+                    dealID: proposal.dealID,
+                    signedDelta: proposal.deltaValue,
+                    effectiveAt: event.transactionTime,
+                    origin: proposal.deltaValue < 0 ? .transactionReversalDelta : .autoTransactionDelta,
+                    transactionEventID: event.id,
+                    note: noteParts.joined(separator: " · "),
+                    sourceLabel: proposal.deltaValue < 0 ? "自动冲正" : "自动入账",
+                    changeOrigin: .localTransaction
+                ) {
+                    replaceDealInMemory(persisted)
+                    let eventID = persisted.campaign?.progressEvents.first?.id
+                    try? await repository.upsertTransactionMatch(record, progressEventID: eventID)
+                    appliedCount += 1
+                }
             } else if proposal.recommendedStatus == .pendingConfirm {
+                try? await repository.upsertTransactionMatch(record)
                 pendingTransactionMatches.insert(record, at: 0)
                 pendingCount += 1
             }
         }
 
-        try? database.saveLastTransactionRowID(message.rowID)
+        try? await repository.saveLastTransactionRowID(message.rowID)
 
         if appliedCount > 0 {
-            notifySyncDirtyIfEnabled()
             showToast("动账自动更新 \(appliedCount) 个活动进度")
         } else if pendingCount > 0 {
             showToast("检测到 \(pendingCount) 条待确认动账进度")
@@ -91,49 +107,26 @@ extension DealStore {
         return proposals.count
     }
 
-    /// Confirms a pending transaction match and applies its delta to the target campaign.
+    /// Confirms a pending transaction match and applies its delta to the target campaign via `DealRepository`.
     public func confirmTransactionMatch(_ matchID: UUID) {
         guard let mIdx = pendingTransactionMatches.firstIndex(where: { $0.id == matchID }) else { return }
-        var match = pendingTransactionMatches[mIdx]
-        guard let dIdx = deals.firstIndex(where: { $0.id == match.dealID }) else { return }
-
-        let txn = recentTransactionsByID[match.transactionID]
-        var noteParts: [String] = []
-        if let txn {
-            noteParts.append(txn.issuerName)
-            if let last4 = txn.cardLast4 { noteParts.append("*\(last4)") }
-            if txn.channel != .unknown { noteParts.append(txn.channel.displayName) }
-            if let merchant = txn.merchantName, !merchant.isEmpty { noteParts.append(merchant) }
-        } else {
-            noteParts.append(match.reason)
-        }
-
-        TransactionCampaignMatcher.applyDelta(
-            deltaValue: match.deltaValue,
-            unit: match.unit,
-            timestamp: txn?.transactionTime ?? match.matchedAt,
-            note: noteParts.joined(separator: " · "),
-            sourceLabel: match.deltaValue < 0 ? "动账冲正确认" : "动账确认入账",
-            transactionEventID: match.transactionID,
-            to: &deals[dIdx]
-        )
-        deals[dIdx].userEdited = true
-        try? database.upsertDeal(deals[dIdx])
-
-        match.status = .applied
-        try? database.upsertTransactionMatch(match)
+        let dealTitle = deals.first(where: { $0.id == pendingTransactionMatches[mIdx].dealID })?.title ?? "活动"
         pendingTransactionMatches.remove(at: mIdx)
-        notifySyncDirtyIfEnabled()
-        showToast("已确认入账到「\(deals[dIdx].title)」")
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.confirmTransactionMatch(matchID: matchID) {
+                self?.replaceDealInMemory(persisted)
+            }
+        }
+        showToast("已确认入账到「\(dealTitle)」")
     }
 
     /// Rejects a pending transaction match so it never prompts again for this campaign/period.
     public func rejectTransactionMatch(_ matchID: UUID) {
         guard let mIdx = pendingTransactionMatches.firstIndex(where: { $0.id == matchID }) else { return }
-        var match = pendingTransactionMatches[mIdx]
-        match.status = .rejected
-        try? database.upsertTransactionMatch(match)
         pendingTransactionMatches.remove(at: mIdx)
+        Task { [repository] in
+            try? await repository.rejectTransactionMatch(matchID: matchID)
+        }
         showToast("已忽略该条动账匹配")
     }
 
@@ -149,8 +142,12 @@ extension DealStore {
         campaign.autoMatchRules = sanitized
         deals[idx].campaign = campaign
         deals[idx].userEdited = true
-        try? database.upsertDeal(deals[idx])
-        notifySyncDirtyIfEnabled()
+        let updated = deals[idx]
+        Task { [weak self, repository] in
+            if let (persisted, _) = try? await repository.upsertLocalDeal(updated, origin: .localUser) {
+                self?.replaceDealInMemory(persisted)
+            }
+        }
         showToast("已更新动账匹配规则")
     }
 
@@ -159,18 +156,22 @@ extension DealStore {
         let canonical = IssuerRegistry.canonicalName(for: card.issuerName)
         var normalized = card
         normalized.issuerName = canonical.isEmpty ? card.issuerName : canonical
-        try? database.upsertUserCard(normalized)
         if let idx = userCards.firstIndex(where: { $0.id == normalized.id }) {
             userCards[idx] = normalized
         } else {
             userCards.append(normalized)
         }
+        Task { [repository] in
+            try? await repository.upsertUserCard(normalized)
+        }
         showToast("已保存卡片 \(normalized.issuerName) *\(normalized.cardLast4)")
     }
 
     public func deleteUserCard(_ id: UUID) {
-        try? database.deleteUserCard(id: id)
         userCards.removeAll { $0.id == id }
+        Task { [repository] in
+            try? await repository.deleteUserCard(id: id)
+        }
         showToast("已移除卡片")
     }
 }
