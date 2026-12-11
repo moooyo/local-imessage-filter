@@ -44,18 +44,23 @@ struct OnboardingView: View {
 
                 Spacer()
 
-                if step == 1 && store.permissionStatus != .authorized {
-                    Button("暂不授权，先用粘贴录入") {
-                        withAnimation(.snappy) { step = 2 }
-                    }
-                    .buttonStyle(.glass)
-                }
-
-                if step < 2 {
-                    Button(step == 0 ? "开始设置" : "下一步") {
-                        withAnimation(.snappy) { step += 1 }
+                if step == 0 {
+                    Button("开始设置") {
+                        withAnimation(.snappy) { step = 1 }
                     }
                     .buttonStyle(.glassProminent)
+                } else if step == 1 {
+                    if store.permissionStatus == .authorized {
+                        Button("下一步") {
+                            withAnimation(.snappy) { step = 2 }
+                        }
+                        .buttonStyle(.glassProminent)
+                    } else {
+                        Button("暂不授权，先用粘贴录入") {
+                            withAnimation(.snappy) { step = 2 }
+                        }
+                        .buttonStyle(.glassProminent)
+                    }
                 } else {
                     Button("完成并进入") {
                         finishOnboarding()
@@ -155,110 +160,122 @@ struct OnboardingView: View {
     }
 
     private var engineStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("确认 AI 识别引擎")
-                .font(.title2.weight(.bold))
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("确认 AI 识别引擎")
+                    .font(.title2.weight(.bold))
 
-            Picker("引擎", selection: $selectedEngine) {
-                Text("本机 Apple AI（免费 · 离线 · 推荐）").tag(AIEngineMode.appleOnDevice)
-                Text("自定义云端 AI API").tag(AIEngineMode.cloudAPI)
-            }
-            .pickerStyle(.segmented)
-
-            if selectedEngine == .appleOnDevice {
-                HStack(spacing: 12) {
-                    Image(systemName: store.appleAIStatus.isAvailable ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                        .font(.title2)
-                        .foregroundStyle(store.appleAIStatus.isAvailable ? .green : .orange)
-                    VStack(alignment: .leading, spacing: 4) {
-                        switch store.appleAIStatus {
-                        case .available(let modelName, let supportsVision, _):
-                            Text("本机 Apple AI 已就绪（\(modelName)）")
-                                .font(.headline)
-                            Text("100% 离线运行，数据永不离开你的 Mac\(supportsVision ? "，并原生支持海报读图" : "")。")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        case .unavailable(let reason):
-                            Text("本机 Apple AI 暂不可用")
-                                .font(.headline)
-                            Text(reason)
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                Picker("引擎", selection: $selectedEngine) {
+                    Text("本机 Apple AI（免费 · 离线 · 推荐）").tag(AIEngineMode.appleOnDevice)
+                    Text("自定义云端 AI API").tag(AIEngineMode.cloudAPI)
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.shield.fill")
-                            .foregroundStyle(.red)
-                        Text("隐私提醒：启用云端 API 后，监控到的全部信息与粘贴图文将发往所配置的第三方服务器，可能包含个人隐私或验证码，存在数据泄露风险。")
-                            .font(.caption)
-                            .foregroundStyle(.primary)
-                    }
-                    .padding(10)
-                    .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                .pickerStyle(.segmented)
 
-                    Picker("服务商", selection: Binding(
-                        get: { store.settings.cloudProvider },
-                        set: { provider in
-                            store.updateSettings {
-                                $0.cloudProvider = provider
-                                $0.cloudBaseURL = provider.defaultBaseURL
-                                $0.cloudModel = provider.defaultModel
+                if selectedEngine == .appleOnDevice {
+                    HStack(spacing: 12) {
+                        Image(systemName: store.appleAIStatus.isAvailable ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                            .font(.title2)
+                            .foregroundStyle(store.appleAIStatus.isAvailable ? .green : .orange)
+                        VStack(alignment: .leading, spacing: 4) {
+                            switch store.appleAIStatus {
+                            case .available(let modelName, let supportsVision, _):
+                                Text("本机 Apple AI 已就绪（\(modelName)）")
+                                    .font(.headline)
+                                Text("100% 离线运行，数据永不离开你的 Mac\(supportsVision ? "，并原生支持海报读图" : "")。")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            case .unavailable(let reason):
+                                Text("本机 Apple AI 暂不可用")
+                                    .font(.headline)
+                                Text(reason)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
                             }
-                            apiKeyInput = KeychainService.loadAPIKey(for: provider)
-                        }
-                    )) {
-                        ForEach(CloudAPIProvider.allCases) { p in
-                            Text(p.displayName).tag(p)
                         }
                     }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.shield.fill")
+                                .foregroundStyle(.red)
+                            Text("隐私提醒：启用云端 API 后，监控到的全部信息与粘贴图文将发往所配置的第三方服务器，可能包含个人隐私或验证码，存在数据泄露风险。")
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                        }
+                        .padding(10)
+                        .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
 
-                    TextField("Model ID", text: Binding(
-                        get: { store.settings.cloudModel },
-                        set: { val in store.updateSettings { $0.cloudModel = val } }
-                    ))
-                    .textFieldStyle(.roundedBorder)
-
-                    HStack {
-                        SecureField("API Key", text: $apiKeyInput)
-                            .textFieldStyle(.roundedBorder)
-                            .onChange(of: apiKeyInput) { _, val in
-                                try? KeychainService.saveAPIKey(val, for: store.settings.cloudProvider)
-                            }
-
-                        Button(isTesting ? "测试中…" : "测试连接") {
-                            isTesting = true
-                            testMessage = nil
-                            let cfg = store.settings
-                            let key = apiKeyInput
-                            Task {
-                                do {
-                                    testMessage = try await store.aiAnalyzer.testCloudConnection(settings: cfg, apiKey: key)
-                                } catch {
-                                    testMessage = error.localizedDescription
+                        Picker("服务商", selection: Binding(
+                            get: { store.settings.cloudProvider },
+                            set: { provider in
+                                try? KeychainService.saveAPIKey(apiKeyInput, for: store.settings.cloudProvider)
+                                store.updateSettings {
+                                    $0.cloudProvider = provider
+                                    $0.cloudBaseURL = provider.defaultBaseURL
+                                    $0.cloudModel = provider.defaultModel
                                 }
-                                isTesting = false
+                                apiKeyInput = KeychainService.loadAPIKey(for: provider)
+                            }
+                        )) {
+                            ForEach(CloudAPIProvider.allCases) { p in
+                                Text(p.displayName).tag(p)
                             }
                         }
-                        .buttonStyle(.glass)
-                        .disabled(isTesting)
-                    }
 
-                    if let testMessage {
-                        Text(testMessage)
-                            .font(.caption)
-                            .foregroundStyle(testMessage.contains("成功") ? .green : .red)
-                            .lineLimit(2)
+                        TextField("Base URL", text: Binding(
+                            get: { store.settings.cloudBaseURL },
+                            set: { val in store.updateSettings { $0.cloudBaseURL = val } }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+
+                        TextField("Model ID", text: Binding(
+                            get: { store.settings.cloudModel },
+                            set: { val in store.updateSettings { $0.cloudModel = val } }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+
+                        HStack {
+                            SecureField(
+                                store.settings.isLocalOrLANEndpoint ? "API Key（局域网接口可留空）" : "API Key",
+                                text: $apiKeyInput
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                try? KeychainService.saveAPIKey(apiKeyInput, for: store.settings.cloudProvider)
+                            }
+
+                            Button(isTesting ? "测试中…" : "测试连接") {
+                                try? KeychainService.saveAPIKey(apiKeyInput, for: store.settings.cloudProvider)
+                                isTesting = true
+                                testMessage = nil
+                                let cfg = store.settings
+                                let key = apiKeyInput
+                                Task {
+                                    do {
+                                        testMessage = try await store.aiAnalyzer.testCloudConnection(settings: cfg, apiKey: key)
+                                    } catch {
+                                        testMessage = error.localizedDescription
+                                    }
+                                    isTesting = false
+                                }
+                            }
+                            .buttonStyle(.glass)
+                            .disabled(isTesting)
+                        }
+
+                        if let testMessage {
+                            Text(testMessage)
+                                .font(.caption)
+                                .foregroundStyle(testMessage.contains("成功") ? .green : .red)
+                                .lineLimit(2)
+                        }
                     }
                 }
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -288,6 +305,9 @@ struct OnboardingView: View {
     }
 
     private func finishOnboarding() {
+        if selectedEngine == .cloudAPI {
+            try? KeychainService.saveAPIKey(apiKeyInput, for: store.settings.cloudProvider)
+        }
         store.updateSettings {
             $0.aiEngineMode = selectedEngine
             if selectedEngine == .cloudAPI {

@@ -11,6 +11,9 @@ struct RescanSheet: View {
     @State private var estimatedCount: Int = 0
 
     var body: some View {
+        let now = Date()
+        let safeStart = min(customStartDate, now)
+
         VStack(spacing: 0) {
             HStack {
                 Text("重新扫描信息")
@@ -25,8 +28,24 @@ struct RescanSheet: View {
             Form {
                 Section("信息来源") {
                     LabeledContent("macOS 信息") {
-                        Text(store.permissionStatus == .authorized ? "已授权" : "未授权")
-                            .foregroundStyle(store.permissionStatus == .authorized ? .green : .orange)
+                        HStack(spacing: 8) {
+                            Text(store.permissionStatus == .authorized ? "已授权" : "未授权")
+                                .foregroundStyle(store.permissionStatus == .authorized ? .green : .orange)
+                            if store.permissionStatus != .authorized {
+                                Button("打开系统设置") {
+                                    MessagesReaderService.openFullDiskAccessSettings()
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.small)
+
+                                Button("重新检测") {
+                                    store.refreshSystemStatus()
+                                    refreshEstimate()
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.small)
+                            }
+                        }
                     }
                 }
 
@@ -39,8 +58,18 @@ struct RescanSheet: View {
                     .pickerStyle(.menu)
 
                     if selectedRange == .custom {
-                        DatePicker("开始时间", selection: $customStartDate, displayedComponents: [.date, .hourAndMinute])
-                        DatePicker("结束时间", selection: $customEndDate, in: customStartDate...Date(), displayedComponents: [.date, .hourAndMinute])
+                        DatePicker(
+                            "开始时间",
+                            selection: $customStartDate,
+                            in: ...now,
+                            displayedComponents: [.date, .hourAndMinute]
+                        )
+                        DatePicker(
+                            "结束时间",
+                            selection: $customEndDate,
+                            in: safeStart...now,
+                            displayedComponents: [.date, .hourAndMinute]
+                        )
                     }
                 }
 
@@ -60,7 +89,7 @@ struct RescanSheet: View {
                 }
 
                 Section {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 5) {
                         Text("所选时间内约有 \(estimatedCount) 条收到的信息")
                             .font(.callout.weight(.medium))
                             .monospacedDigit()
@@ -68,6 +97,11 @@ struct RescanSheet: View {
                             Text(estimatedDurationText)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                        }
+                        if store.scanProgress != nil {
+                            Label("当前已有扫描任务正在运行，请等待完成或取消后再启动新的重扫。", systemImage: "hourglass")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
                         }
                         if store.settings.aiEngineMode == .cloudAPI {
                             if store.settings.isLocalOrLANEndpoint {
@@ -88,6 +122,11 @@ struct RescanSheet: View {
             Divider()
 
             HStack {
+                if store.scanProgress != nil {
+                    Text("扫描进行中…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("取消") { dismiss() }
                     .buttonStyle(.glass)
@@ -97,16 +136,37 @@ struct RescanSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.glassProminent)
-                .disabled(store.permissionStatus != .authorized)
+                .disabled(store.permissionStatus != .authorized || store.scanProgress != nil || estimatedCount == 0)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 520, height: 490)
-        .onAppear { refreshEstimate() }
+        .frame(width: 520)
+        .frame(minHeight: 460, idealHeight: 520, maxHeight: 680)
+        .onAppear {
+            clampCustomDates()
+            refreshEstimate()
+        }
         .onChange(of: selectedRange) { refreshEstimate() }
-        .onChange(of: customStartDate) { refreshEstimate() }
-        .onChange(of: customEndDate) { refreshEstimate() }
+        .onChange(of: customStartDate) {
+            clampCustomDates()
+            refreshEstimate()
+        }
+        .onChange(of: customEndDate) {
+            clampCustomDates()
+            refreshEstimate()
+        }
+    }
+
+    private func clampCustomDates() {
+        let now = Date()
+        if customStartDate > now {
+            customStartDate = now
+        }
+        let clampedEnd = max(customStartDate, min(customEndDate, now))
+        if customEndDate != clampedEnd {
+            customEndDate = clampedEnd
+        }
     }
 
     private var estimatedDurationText: String {
@@ -145,7 +205,9 @@ struct RescanSheet: View {
         case .allTime:
             return (.distantPast, now)
         case .custom:
-            return (min(customStartDate, customEndDate), max(customStartDate, customEndDate))
+            let start = min(customStartDate, now)
+            let end = max(start, min(customEndDate, now))
+            return (start, end)
         }
     }
 

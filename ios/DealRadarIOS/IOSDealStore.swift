@@ -40,6 +40,7 @@ public final class IOSDealStore {
 
     public var syncStatus: CloudKitSyncStatus = .idle
     public var isProcessingInbox: Bool = false
+    public var isImporting: Bool = false
     public var pendingMacOffloadCount: Int { syncHealth.activeOutboxCount }
     public var offloadAnalysisToMac: Bool = false {
         didSet {
@@ -331,24 +332,27 @@ public final class IOSDealStore {
         return .reward
     }
 
-    public func markAsUsed(_ dealID: UUID) {
-        let target: DealLifecycle = offerKind(for: dealID) == .campaign ? .campaign(.completed) : .reward(.redeemed)
+    public func markAsUsed(_ dealID: UUID, offerKind overrideKind: OfferKind? = nil) {
+        let kind = overrideKind ?? offerKind(for: dealID)
+        let target: DealLifecycle = kind == .campaign ? .campaign(.completed) : .reward(.redeemed)
         Task { [repository] in
             _ = try? await repository.transitionLifecycle(dealID: dealID, to: target)
         }
-        showToast("已标为已使用，双端提醒已取消")
+        showToast(kind == .campaign ? "活动已标为完成，双端提醒已取消" : "已标为已使用，双端提醒已取消")
     }
 
-    public func markAsIgnored(_ dealID: UUID) {
-        let target: DealLifecycle = offerKind(for: dealID) == .campaign ? .campaign(.ignored) : .reward(.ignored)
+    public func markAsIgnored(_ dealID: UUID, offerKind overrideKind: OfferKind? = nil) {
+        let kind = overrideKind ?? offerKind(for: dealID)
+        let target: DealLifecycle = kind == .campaign ? .campaign(.ignored) : .reward(.ignored)
         Task { [repository] in
             _ = try? await repository.transitionLifecycle(dealID: dealID, to: target)
         }
         showToast("已忽略此优惠")
     }
 
-    public func restoreAsUnused(_ dealID: UUID) {
-        let target: DealLifecycle = offerKind(for: dealID) == .campaign ? .campaign(.inProgress) : .reward(.available)
+    public func restoreAsUnused(_ dealID: UUID, offerKind overrideKind: OfferKind? = nil) {
+        let kind = overrideKind ?? offerKind(for: dealID)
+        let target: DealLifecycle = kind == .campaign ? .campaign(.inProgress) : .reward(.available)
         Task { [repository] in
             _ = try? await repository.transitionLifecycle(dealID: dealID, to: target, explicitRestore: true)
         }
@@ -522,6 +526,10 @@ public final class IOSDealStore {
     // MARK: - Imports (Clipboard, Photos & Share Extension)
 
     public func importFromClipboard() async {
+        guard !isImporting else { return }
+        isImporting = true
+        defer { isImporting = false }
+
         let text = UIPasteboard.general.string ?? ""
         var imageURLs: [URL] = []
         if let image = UIPasteboard.general.image,
@@ -537,6 +545,10 @@ public final class IOSDealStore {
     }
 
     public func importFromPhotoData(_ imageData: Data) async {
+        guard !isImporting else { return }
+        isImporting = true
+        defer { isImporting = false }
+
         guard let stored = try? await repository.attachments.ingestImageData(imageData) else {
             showToast("读取图片失败")
             return

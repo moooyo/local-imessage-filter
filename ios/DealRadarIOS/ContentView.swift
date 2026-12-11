@@ -4,23 +4,30 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
+enum IOSMainTab: Hashable {
+    case rewards
+    case campaigns
+    case sync
+}
+
 struct ContentView: View {
     @Bindable var store: IOSDealStore
+    @State private var selectedTab: IOSMainTab = .rewards
     @State private var selectedDealID: UUID?
 
     var body: some View {
-        TabView {
-            Tab("待用", systemImage: "gift") {
+        TabView(selection: $selectedTab) {
+            Tab("待用", systemImage: "gift", value: IOSMainTab.rewards) {
                 PendingRewardsTab(store: store, selectedDealID: $selectedDealID)
             }
             .badge(store.bucketCounts.pendingRewards)
 
-            Tab("活动", systemImage: "flag.2.crossed") {
+            Tab("活动", systemImage: "flag.2.crossed", value: IOSMainTab.campaigns) {
                 ActiveCampaignsTab(store: store, selectedDealID: $selectedDealID)
             }
             .badge(store.bucketCounts.activeCampaigns)
 
-            Tab("同步", systemImage: "icloud") {
+            Tab("同步", systemImage: "icloud", value: IOSMainTab.sync) {
                 SyncAndImportTab(store: store, selectedDealID: $selectedDealID)
             }
             .badge(store.pendingMacOffloadCount)
@@ -30,27 +37,131 @@ struct ContentView: View {
             set: { if !$0 { selectedDealID = nil } }
         )) {
             if let dealID = selectedDealID {
-                DealDetailSheet(
-                    store: store,
-                    dealID: dealID,
-                    onSelectDeal: { nextID in
-                        selectedDealID = nextID
-                    }
-                )
+                DealDetailSheet(store: store, dealID: dealID)
             }
         }
         .onChange(of: selectedDealID) { _, newID in
             store.beginInspectingDeal(id: newID)
         }
+        .onOpenURL { url in
+            handleDeepLink(url)
+        }
         .overlay(alignment: .bottom) {
-            if let toast = store.toastMessage {
-                Text(toast)
-                    .font(.footnote.weight(.medium))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, 64)
+            Group {
+                if selectedDealID == nil, let toast = store.toastMessage {
+                    Text(toast)
+                        .font(.footnote.weight(.medium))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+                        .padding(.bottom, 64)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .allowsHitTesting(false)
+            .animation(.snappy, value: store.toastMessage)
+        }
+    }
+
+    private func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "dealradar" else { return }
+        let host = url.host?.lowercased() ?? ""
+        switch host {
+        case "rewards":
+            selectedDealID = nil
+            selectedTab = .rewards
+        case "campaigns":
+            selectedDealID = nil
+            selectedTab = .campaigns
+        case "deal":
+            let rawID = url.pathComponents.dropFirst().first ?? ""
+            if let uuid = UUID(uuidString: rawID) {
+                if store.activeCampaignSummaries.contains(where: { $0.id == uuid }) {
+                    selectedTab = .campaigns
+                } else if store.pendingRewardSummaries.contains(where: { $0.id == uuid }) {
+                    selectedTab = .rewards
+                }
+                selectedDealID = uuid
+            }
+        default:
+            break
+        }
+    }
+}
+
+private struct IOSQuickImportToolbarButton: View {
+    @Bindable var store: IOSDealStore
+    @State private var showPhotoPicker = false
+    @State private var selectedPhotoItem: PhotosPickerItem?
+
+    var body: some View {
+        Menu {
+            Button {
+                Task { await store.importFromClipboard() }
+            } label: {
+                Label("粘贴剪贴板", systemImage: "doc.on.clipboard")
+            }
+
+            Button {
+                showPhotoPicker = true
+            } label: {
+                Label("从相册选取", systemImage: "photo.on.rectangle")
+            }
+        } label: {
+            if store.isImporting {
+                ProgressView()
+            } else {
+                Image(systemName: "plus")
+            }
+        }
+        .disabled(store.isImporting)
+        .accessibilityLabel("快速录入")
+        .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItem, matching: .images)
+        .onChange(of: selectedPhotoItem) { _, newItem in
+            guard let newItem else { return }
+            Task {
+                defer { selectedPhotoItem = nil }
+                if let data = try? await newItem.loadTransferable(type: Data.self) {
+                    await store.importFromPhotoData(data)
+                }
+            }
+        }
+    }
+}
+
+private struct IOSExpiryBadge: View {
+    let urgency: ExpiryUrgency
+    let rawTimeText: String
+
+    var body: some View {
+        if let info = badgePresentation {
+            Text(info.label)
+                .font(.caption2.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(info.foreground)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(info.background, in: Capsule())
+                .fixedSize()
+        }
+    }
+
+    private var badgePresentation: (label: String, foreground: Color, background: Color)? {
+        switch urgency {
+        case .expired:
+            return ("已过期", .secondary, Color.secondary.opacity(0.14))
+        case .today:
+            return ("今日到期", .red, Color.red.opacity(0.14))
+        case .soon(let days):
+            return ("\(days)天后到期", .orange, Color.orange.opacity(0.15))
+        case .upcoming(let date):
+            let formatter = DateFormatter()
+            formatter.dateFormat = "M月d日"
+            return (formatter.string(from: date), .secondary, Color.secondary.opacity(0.12))
+        case .unknown:
+            guard !rawTimeText.isEmpty else { return nil }
+            return (String(rawTimeText.prefix(8)), .secondary, Color.secondary.opacity(0.10))
         }
     }
 }
@@ -64,61 +175,64 @@ private struct PendingRewardsTab: View {
         let items = store.pendingRewardSummaries
         NavigationStack {
             List {
-                if items.isEmpty {
-                    ContentUnavailableView(
-                        store.rewardsSearchQuery.isEmpty ? "暂无待领奖励" : "无匹配结果",
-                        systemImage: store.rewardsSearchQuery.isEmpty ? "gift" : "magnifyingglass",
-                        description: Text(store.rewardsSearchQuery.isEmpty ? "Mac 扫描到新券码或微信分享后会自动同步到这里。" : "请尝试更换关键词。")
-                    )
-                } else {
-                    ForEach(items) { deal in
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Text(deal.issuerName)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                    if deal.isExpiringWithin48Hours() {
-                                        Text("即将到期")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.orange)
-                                    }
-                                }
-                                Text(deal.title)
-                                    .font(.body.weight(.medium))
-                                    .lineLimit(2)
-                                if !deal.benefitSummary.isEmpty {
-                                    Text(deal.benefitSummary)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
+                ForEach(items) { deal in
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(deal.issuerName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                IOSExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
                             }
-                            Spacer()
-                            quickActionButton(for: deal)
+                            Text(deal.title)
+                                .font(.body.weight(.medium))
+                                .lineLimit(2)
+                            if !deal.benefitSummary.isEmpty {
+                                Text(deal.benefitSummary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
-                        .contentShape(Rectangle())
-                        .onTapGesture { selectedDealID = deal.id }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            Button("已使用") {
-                                store.markAsUsed(deal.id)
-                            }
-                            .tint(.green)
+                        Spacer(minLength: 6)
+                        quickActionButton(for: deal)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { selectedDealID = deal.id }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button("已使用") {
+                            store.markAsUsed(deal.id, offerKind: .reward)
                         }
-                        .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                            Button("忽略") {
-                                store.markAsIgnored(deal.id)
-                            }
-                            .tint(.orange)
-                            Button("删除", role: .destructive) {
-                                store.deleteDeal(deal.id)
-                            }
+                        .tint(.green)
+                    }
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        Button("忽略") {
+                            store.markAsIgnored(deal.id, offerKind: .reward)
+                        }
+                        .tint(.orange)
+                        Button("删除", role: .destructive) {
+                            store.deleteDeal(deal.id)
                         }
                     }
                 }
             }
+            .overlay {
+                if items.isEmpty {
+                    ContentUnavailableView(
+                        store.rewardsSearchQuery.isEmpty ? "暂无待领奖励" : "无匹配结果",
+                        systemImage: store.rewardsSearchQuery.isEmpty ? "gift" : "magnifyingglass",
+                        description: Text(store.rewardsSearchQuery.isEmpty ? "Mac 扫描到新券码或点右上角「+」粘贴/导入海报即可自动同步到这里。" : "请尝试更换关键词。")
+                    )
+                }
+            }
             .navigationTitle("待领奖励")
             .searchable(text: $store.rewardsSearchQuery, prompt: "搜索机构、券码或标题")
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    IOSQuickImportToolbarButton(store: store)
+                }
+            }
             .refreshable {
                 await store.onAppActive()
             }
@@ -152,7 +266,7 @@ private struct ActiveCampaignsTab: View {
         let items = store.activeCampaignSummaries
         NavigationStack {
             List {
-                if store.totalRecordedEarningsCNY > 0 && store.campaignsSearchQuery.isEmpty {
+                if !items.isEmpty && store.totalRecordedEarningsCNY > 0 && store.campaignsSearchQuery.isEmpty {
                     Section {
                         LabeledContent("历史累计实得收益") {
                             Text(String(format: "¥%.0f", store.totalRecordedEarningsCNY))
@@ -163,62 +277,104 @@ private struct ActiveCampaignsTab: View {
                     }
                 }
 
-                if items.isEmpty {
-                    ContentUnavailableView(
-                        store.campaignsSearchQuery.isEmpty ? "暂无进行中活动" : "无匹配活动",
-                        systemImage: store.campaignsSearchQuery.isEmpty ? "flag.2.crossed" : "magnifyingglass",
-                        description: Text(store.campaignsSearchQuery.isEmpty ? "在银行 App 截屏并点「分享 → 存入 DealRadar」即可自动更新进度。" : "请尝试更换关键词。")
-                    )
-                } else {
-                    ForEach(items) { deal in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(deal.issuerName)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text(deal.lifecycle.displayName)
-                                    .font(.caption2.weight(.medium))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 2)
-                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                            }
-                            Text(deal.title)
-                                .font(.body.weight(.medium))
-                            if (deal.progressUnit ?? .checklist) != .checklist && deal.effectiveTarget > 0 {
-                                ProgressView(value: deal.progressFraction)
-                                Text(deal.progressSummaryText)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                            }
+                ForEach(items) { deal in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(deal.issuerName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            IOSExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
+                            stagePill(for: deal)
                         }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                        .onTapGesture { selectedDealID = deal.id }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            Button("完成") {
-                                store.markAsUsed(deal.id)
-                            }
-                            .tint(.green)
+                        Text(deal.title)
+                            .font(.body.weight(.medium))
+                            .lineLimit(2)
+                        if (deal.progressUnit ?? .checklist) != .checklist && deal.effectiveTarget > 0 {
+                            ProgressView(value: deal.progressFraction)
+                            Text(deal.progressSummaryText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        } else if !deal.benefitSummary.isEmpty {
+                            Text(deal.benefitSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
-                        .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                            Button("忽略") {
-                                store.markAsIgnored(deal.id)
-                            }
-                            .tint(.orange)
-                            Button("删除", role: .destructive) {
-                                store.deleteDeal(deal.id)
-                            }
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                    .onTapGesture { selectedDealID = deal.id }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button("完成") {
+                            store.markAsUsed(deal.id, offerKind: .campaign)
+                        }
+                        .tint(.green)
+                    }
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        Button("忽略") {
+                            store.markAsIgnored(deal.id, offerKind: .campaign)
+                        }
+                        .tint(.orange)
+                        Button("删除", role: .destructive) {
+                            store.deleteDeal(deal.id)
                         }
                     }
                 }
             }
+            .overlay {
+                if items.isEmpty {
+                    let earningsNote = store.totalRecordedEarningsCNY > 0
+                        ? String(format: "\n历史累计实得收益 ¥%.0f", store.totalRecordedEarningsCNY)
+                        : ""
+                    ContentUnavailableView(
+                        store.campaignsSearchQuery.isEmpty ? "暂无进行中活动" : "无匹配活动",
+                        systemImage: store.campaignsSearchQuery.isEmpty ? "flag.2.crossed" : "magnifyingglass",
+                        description: Text(
+                            store.campaignsSearchQuery.isEmpty
+                                ? "在银行 App 截屏并点「分享 → 存入 DealRadar」，或点右上角「+」导入海报。\(earningsNote)"
+                                : "请尝试更换关键词。"
+                        )
+                    )
+                }
+            }
             .navigationTitle("进行中活动")
             .searchable(text: $store.campaignsSearchQuery, prompt: "搜索活动或机构")
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    IOSQuickImportToolbarButton(store: store)
+                }
+            }
             .refreshable {
                 await store.onAppActive()
             }
+        }
+    }
+
+    @ViewBuilder
+    private func stagePill(for deal: DealSummaryRow) -> some View {
+        let stage = deal.campaignLifecycle ?? .inProgress
+        let rec = deal.recurrence ?? .oneTime
+        let color = stageColor(stage)
+        let label = rec == .oneTime ? stage.displayName : "\(rec.displayName) · \(stage.displayName)"
+        Text(label)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+            .fixedSize()
+    }
+
+    private func stageColor(_ stage: CampaignLifecycle) -> Color {
+        switch stage {
+        case .pendingEnrollment: .orange
+        case .inProgress: .accentColor
+        case .awaitingPayout: .purple
+        case .completed: .green
+        case .ignored: .secondary
         }
     }
 }
@@ -228,6 +384,11 @@ private struct SyncAndImportTab: View {
     @Binding var selectedDealID: UUID?
     @State private var selectedPhotoItem: PhotosPickerItem?
 
+    private var isSyncing: Bool {
+        if case .syncing = store.syncStatus { return true }
+        return false
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -235,12 +396,33 @@ private struct SyncAndImportTab: View {
                     Button {
                         Task { await store.importFromClipboard() }
                     } label: {
-                        Label("粘贴剪贴板文本 / 截图识别", systemImage: "doc.on.clipboard")
+                        HStack {
+                            Label(
+                                store.isImporting ? "正在识别…" : "粘贴剪贴板文本 / 截图识别",
+                                systemImage: "doc.on.clipboard"
+                            )
+                            if store.isImporting {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
                     }
+                    .disabled(store.isImporting)
 
+                    let importing = store.isImporting
                     PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                        Label("从相册选取优惠海报识别", systemImage: "photo.on.rectangle")
+                        HStack {
+                            Label(
+                                importing ? "正在识别…" : "从相册选取优惠海报识别",
+                                systemImage: "photo.on.rectangle"
+                            )
+                            if importing {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
                     }
+                    .disabled(importing)
                 }
 
                 Section("iCloud 私有同步与算力") {
@@ -257,9 +439,19 @@ private struct SyncAndImportTab: View {
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
-                    Button("立即与 Mac 同步") {
+                    Button {
                         Task { await store.onAppActive() }
+                    } label: {
+                        HStack {
+                            Text(isSyncing ? "正在与 Mac 同步…" : "立即与 Mac 同步")
+                            if isSyncing {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
                     }
+                    .disabled(isSyncing)
+
                     Button("清理孤立附件缓存") {
                         store.runAttachmentGarbageCollection()
                     }
@@ -317,7 +509,7 @@ private struct SyncAndImportTab: View {
                                         .lineLimit(2)
                                 }
                             }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button("取消", role: .destructive) {
                                     store.cancelOutboxTask(id: task.id)
                                 }
@@ -389,9 +581,20 @@ private struct SyncAndImportTab: View {
 private struct ArchivedDealsView: View {
     @Bindable var store: IOSDealStore
     @Binding var selectedDealID: UUID?
+    @State private var searchText: String = ""
+
+    private var filteredItems: [DealSummaryRow] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return store.archivedSummaries }
+        return store.archivedSummaries.filter { deal in
+            deal.issuerName.localizedCaseInsensitiveContains(query)
+                || deal.title.localizedCaseInsensitiveContains(query)
+                || deal.benefitSummary.localizedCaseInsensitiveContains(query)
+        }
+    }
 
     var body: some View {
-        List(store.archivedSummaries) { deal in
+        List(filteredItems) { deal in
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("\(deal.issuerName) · \(deal.isEffectivelyExpired() ? "已过期" : deal.lifecycle.displayName)")
@@ -406,7 +609,7 @@ private struct ArchivedDealsView: View {
             .onTapGesture { selectedDealID = deal.id }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 Button("恢复") {
-                    store.restoreAsUnused(deal.id)
+                    store.restoreAsUnused(deal.id, offerKind: deal.offerKind)
                 }
                 .tint(.blue)
                 Button("删除", role: .destructive) {
@@ -414,6 +617,16 @@ private struct ArchivedDealsView: View {
                 }
             }
         }
+        .overlay {
+            if filteredItems.isEmpty {
+                ContentUnavailableView(
+                    searchText.isEmpty ? "暂无历史归档" : "无匹配归档",
+                    systemImage: searchText.isEmpty ? "archivebox" : "magnifyingglass",
+                    description: Text(searchText.isEmpty ? "已完成、已使用或已过期的优惠会保存在这里。" : "请尝试更换关键词。")
+                )
+            }
+        }
         .navigationTitle("已归档优惠")
+        .searchable(text: $searchText, prompt: "搜索机构、标题或内容")
     }
 }

@@ -1,25 +1,70 @@
+import AppKit
 import SwiftUI
 
 struct ScanLogListView: View {
     @Bindable var store: DealStore
     var failedOnly: Bool = false
     @State private var outcomeFilter: ScanOutcome?
+    @State private var searchQuery: String = ""
+
+    private var hasActiveFilter: Bool {
+        (!failedOnly && outcomeFilter != nil) || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private var filteredLogs: [ScanLogEntry] {
+        let base: [ScanLogEntry]
         if failedOnly {
-            return store.failedScanLogs
+            base = store.failedScanLogs
+        } else if let outcomeFilter {
+            base = store.scanLogs.filter { $0.outcome == outcomeFilter }
+        } else {
+            base = store.scanLogs
         }
-        guard let outcomeFilter else { return store.scanLogs }
-        return store.scanLogs.filter { $0.outcome == outcomeFilter }
+
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return base }
+        return base.filter { entry in
+            entry.sender.localizedCaseInsensitiveContains(query)
+                || entry.snippet.localizedCaseInsensitiveContains(query)
+                || entry.rawText.localizedCaseInsensitiveContains(query)
+                || entry.aiReason.localizedCaseInsensitiveContains(query)
+                || (entry.errorMessage?.localizedCaseInsensitiveContains(query) ?? false)
+        }
     }
 
     var body: some View {
         VStack(spacing: 0) {
             WorkspaceBannerStack(store: store)
 
+            if !failedOnly {
+                Picker("筛选", selection: $outcomeFilter) {
+                    Text("全部").tag(ScanOutcome?.none)
+                    ForEach(ScanOutcome.allCases) { outcome in
+                        Text(outcome.displayName).tag(ScanOutcome?.some(outcome))
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            }
+
             Group {
                 if filteredLogs.isEmpty {
-                    if failedOnly {
+                    if hasActiveFilter {
+                        ContentUnavailableView {
+                            Label("无匹配扫描记录", systemImage: "magnifyingglass")
+                        } description: {
+                            Text("尝试更换关键词，或清除当前的筛选条件。")
+                        } actions: {
+                            Button("清除筛选") {
+                                outcomeFilter = nil
+                                searchQuery = ""
+                            }
+                            .buttonStyle(.glass)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if failedOnly {
                         ContentUnavailableView(
                             "没有识别失败的消息",
                             systemImage: "checkmark.shield",
@@ -42,6 +87,7 @@ struct ScanLogListView: View {
                                     Text(entry.sender.isEmpty ? entry.sourceKind.displayName : entry.sender)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                     Spacer()
                                     outcomeBadge(entry.outcome)
                                 }
@@ -72,6 +118,7 @@ struct ScanLogListView: View {
             }
         }
         .navigationTitle(failedOnly ? "识别失败" : "扫描记录")
+        .searchable(text: $searchQuery, placement: .toolbar, prompt: "搜索发件人、内容或判定说明")
         .onAppear {
             Task {
                 await store.reloadScanLogsFromDisk()
@@ -92,26 +139,14 @@ struct ScanLogListView: View {
                     .disabled(store.failedScanLogs.isEmpty || store.scanProgress != nil)
                     .help("用当前 AI 引擎重新扫描所有失败记录")
                 }
-            } else {
-                ToolbarItem(placement: .automatic) {
-                    Picker("筛选", selection: $outcomeFilter) {
-                        Text("全部").tag(ScanOutcome?.none)
-                        ForEach(ScanOutcome.allCases) { outcome in
-                            Text(outcome.displayName).tag(ScanOutcome?.some(outcome))
-                        }
+            } else if store.failedScanLogsCount > 0 {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        store.retryAllFailedLogs()
+                    } label: {
+                        Label("重试失败项 (\(store.failedScanLogsCount))", systemImage: "arrow.clockwise")
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 280)
-                }
-                if store.failedScanLogsCount > 0 {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            store.retryAllFailedLogs()
-                        } label: {
-                            Label("重试失败项 (\(store.failedScanLogsCount))", systemImage: "arrow.clockwise")
-                        }
-                        .disabled(store.scanProgress != nil)
-                    }
+                    .disabled(store.scanProgress != nil)
                 }
             }
         }
@@ -129,6 +164,7 @@ struct ScanLogListView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(color.opacity(0.14), in: Capsule())
+            .fixedSize()
     }
 }
 
@@ -139,11 +175,12 @@ struct ScanLogDetailView: View {
     @State private var isReanalyzing = false
     @State private var overrideMode: AIEngineMode?
     @State private var hintText = ""
+    @State private var lightboxImagePath: String?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                HStack {
+                HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(entry.sender.isEmpty ? entry.sourceKind.displayName : entry.sender)
                             .font(.title3.weight(.semibold))
@@ -152,6 +189,15 @@ struct ScanLogDetailView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    if let linkedID = entry.linkedDealID {
+                        Button {
+                            store.openDealByID(linkedID)
+                        } label: {
+                            Label("查看已收录优惠", systemImage: "arrow.up.right.square")
+                        }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.small)
+                    }
                 }
 
                 if let err = entry.errorMessage, !err.isEmpty {
@@ -176,6 +222,39 @@ struct ScanLogDetailView: View {
                     }
                 }
 
+                if !entry.imageFilePaths.isEmpty {
+                    let validPaths = entry.imageFilePaths.filter { FileManager.default.fileExists(atPath: $0) }
+                    if !validPaths.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("附带图片（\(validPaths.count)）")
+                                .font(.headline)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 10) {
+                                    ForEach(validPaths, id: \.self) { path in
+                                        if let nsImage = NSImage(contentsOfFile: path) {
+                                            Button {
+                                                lightboxImagePath = path
+                                            } label: {
+                                                Image(nsImage: nsImage)
+                                                    .resizable()
+                                                    .scaledToFill()
+                                                    .frame(width: 112, height: 84)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                                                    )
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("点击查看大图")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 VStack(alignment: .leading, spacing: 6) {
                     Text("原始内容")
                         .font(.headline)
@@ -197,6 +276,19 @@ struct ScanLogDetailView: View {
                         }
                         TextField("补充一句提示词（可选），例如：这是会员续费优惠", text: $hintText)
                             .textFieldStyle(.roundedBorder)
+                        HStack {
+                            Spacer()
+                            if isReanalyzing {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Button("重新分析") {
+                                runReanalyze()
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.small)
+                            .disabled(isReanalyzing)
+                        }
                     }
                     .padding(.top, 4)
                 }
@@ -204,19 +296,27 @@ struct ScanLogDetailView: View {
             .padding(24)
             .frame(maxWidth: 740, alignment: .leading)
         }
+        .sheet(isPresented: Binding(
+            get: { lightboxImagePath != nil },
+            set: { if !$0 { lightboxImagePath = nil } }
+        )) {
+            if let path = lightboxImagePath {
+                ImageLightboxSheet(imagePath: path)
+            }
+        }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 if isReanalyzing {
                     ProgressView().controlSize(.small)
                 }
-                Button("重新分析") {
-                    isReanalyzing = true
-                    let mode = overrideMode
-                    let hint = hintText
-                    Task {
-                        await store.reanalyzeLogEntry(entry, overrideMode: mode, userHint: hint)
-                        isReanalyzing = false
+                if let linkedID = entry.linkedDealID {
+                    Button("查看已收录优惠") {
+                        store.openDealByID(linkedID)
                     }
+                    .buttonStyle(.glass)
+                }
+                Button("重新分析") {
+                    runReanalyze()
                 }
                 .buttonStyle(.glass)
                 .disabled(isReanalyzing)
@@ -236,6 +336,16 @@ struct ScanLogDetailView: View {
                     .buttonStyle(.glassProminent)
                 }
             }
+        }
+    }
+
+    private func runReanalyze() {
+        isReanalyzing = true
+        let mode = overrideMode
+        let hint = hintText
+        Task {
+            await store.reanalyzeLogEntry(entry, overrideMode: mode, userHint: hint)
+            isReanalyzing = false
         }
     }
 }

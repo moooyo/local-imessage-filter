@@ -10,10 +10,12 @@ struct ExpiryBadge: View {
         Text(info.label)
             .font(.caption2.weight(.medium))
             .monospacedDigit()
+            .lineLimit(1)
             .foregroundStyle(info.foreground)
             .padding(.horizontal, 7)
             .padding(.vertical, 2.5)
             .background(info.background, in: Capsule())
+            .fixedSize()
     }
 
     private var badgePresentation: (label: String, foreground: Color, background: Color) {
@@ -63,6 +65,7 @@ struct SystemStatusBanner: View {
     let primaryAction: (() -> Void)?
     let secondaryActionTitle: String?
     let secondaryAction: (() -> Void)?
+    var settingsLinkTitle: String? = nil
     let onDismiss: (() -> Void)?
 
     var body: some View {
@@ -89,9 +92,16 @@ struct SystemStatusBanner: View {
                 }
             }
 
-            if primaryActionTitle != nil || secondaryActionTitle != nil {
+            if primaryActionTitle != nil || secondaryActionTitle != nil || settingsLinkTitle != nil {
                 HStack(spacing: 8) {
                     Spacer()
+                    if let settingsLinkTitle {
+                        SettingsLink {
+                            Text(settingsLinkTitle)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.glass)
+                    }
                     if let secondaryActionTitle, let secondaryAction {
                         Button(secondaryActionTitle, action: secondaryAction)
                             .controlSize(.small)
@@ -277,3 +287,59 @@ struct ImageLightboxSheet: View {
         .frame(minWidth: 560, minHeight: 420)
     }
 }
+
+/// Wrapping horizontal layout that flows badges, chips, and action buttons cleanly across lines on narrow panes.
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 8
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let childProposal = maxWidth.isFinite ? ProposedViewSize(width: maxWidth, height: nil) : .unspecified
+            let size = subview.sizeThatFits(childProposal)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += lineHeight + lineSpacing
+                lineHeight = 0
+            }
+            lineHeight = max(lineHeight, size.height)
+            currentX += size.width
+            totalWidth = max(totalWidth, currentX)
+            currentX += spacing
+        }
+
+        let resolvedWidth = maxWidth.isFinite ? max(totalWidth, proposal.width ?? totalWidth) : totalWidth
+        return CGSize(width: resolvedWidth, height: currentY + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let childProposal = ProposedViewSize(width: maxWidth, height: nil)
+            let size = subview.sizeThatFits(childProposal)
+            if currentX > bounds.minX && (currentX - bounds.minX) + size.width > maxWidth {
+                currentX = bounds.minX
+                currentY += lineHeight + lineSpacing
+                lineHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: min(size.width, maxWidth), height: size.height)
+            )
+            lineHeight = max(lineHeight, size.height)
+            currentX += size.width + spacing
+        }
+    }
+}
+

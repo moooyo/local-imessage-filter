@@ -1,11 +1,45 @@
+import AppKit
 import SwiftUI
 
 struct DealListView: View {
     @Bindable var store: DealStore
 
+    private var showsEarningsStrip: Bool {
+        (store.selectedDestination == .activeCampaigns || store.selectedDestination == .completed)
+            && store.totalRecordedEarningsCNY > 0
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             WorkspaceBannerStack(store: store)
+
+            if showsEarningsStrip {
+                HStack(spacing: 8) {
+                    Image(systemName: "yensign.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.callout)
+                    Text("历史累计实得收益")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    if store.completedCyclesCount > 0 {
+                        Text("· \(store.completedCyclesCount) 期")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .monospacedDigit()
+                    }
+                    Spacer()
+                    Text(String(format: "¥%.0f", store.totalRecordedEarningsCNY))
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .monospacedDigit()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, store.supportsOfferKindFilter ? 2 : 6)
+            }
 
             if store.supportsOfferKindFilter {
                 Picker("类型", selection: $store.offerKindFilter) {
@@ -33,7 +67,13 @@ struct DealListView: View {
                                 deal: deal,
                                 onMarkUsed: { store.markDealAsUsed(deal.id) },
                                 onRestoreUnused: { store.restoreDealToActive(deal.id) },
-                                onIgnore: { store.markDealAsIgnored(deal.id) }
+                                onIgnore: { store.markDealAsIgnored(deal.id) },
+                                onDelete: { store.deleteDeal(deal.id) },
+                                onCopyCode: { code in
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(code, forType: .string)
+                                    store.showToast("已复制：\(code)")
+                                }
                             )
                             .tag(deal.id)
                         }
@@ -109,6 +149,12 @@ struct DealListView: View {
                 systemImage: "checkmark.circle",
                 description: Text("标为「已完成」的活动和「已使用」的奖励会归档在这里，不再提醒打扰。")
             )
+        } else if store.selectedDestination == .expired {
+            ContentUnavailableView(
+                "暂无已过期优惠",
+                systemImage: "archivebox",
+                description: Text("已超过截止时间的历史优惠会自动归类到这里，可在设置中一键清空。")
+            )
         } else if store.selectedDestination == .activeCampaigns {
             ContentUnavailableView(
                 "暂无进行中活动",
@@ -155,12 +201,20 @@ private struct DealListRow: View {
     let onMarkUsed: () -> Void
     let onRestoreUnused: () -> Void
     let onIgnore: () -> Void
+    let onDelete: () -> Void
+    let onCopyCode: (String) -> Void
 
     @State private var isHovered = false
 
     var body: some View {
         let isActive = deal.isActionable && !deal.isEffectivelyExpired()
+        let hasCampaignStage = deal.offerKind == .campaign && deal.campaignLifecycle != nil
+        let showReviewPill = !hasCampaignStage && deal.needsReview && isActive
+        let showPendingMatches = deal.pendingMatchCount > 0
+        let hasSecondaryPills = hasCampaignStage || showReviewPill || showPendingMatches
+
         VStack(alignment: .leading, spacing: 5) {
+            // Row 1: Clean issuer header + expiry badge or hover actions (never crushed at 300pt width)
             HStack(alignment: .center, spacing: 6) {
                 if !deal.isRead && isActive {
                     Circle()
@@ -176,34 +230,6 @@ private struct DealListRow: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-
-                if deal.offerKind == .campaign, let stage = deal.campaignLifecycle {
-                    let rec = deal.recurrence ?? .oneTime
-                    Text(rec == .oneTime ? stage.displayName : "\(rec.displayName) · \(stage.displayName)")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(stageColor(stage))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(stageColor(stage).opacity(0.14), in: Capsule())
-                        .lineLimit(1)
-                } else if deal.needsReview && isActive {
-                    Text("待核对")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.orange.opacity(0.14), in: Capsule())
-                }
-
-                if deal.pendingMatchCount > 0 {
-                    Text("\(deal.pendingMatchCount) 笔待确认")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.orange.opacity(0.14), in: Capsule())
-                        .lineLimit(1)
-                }
 
                 Spacer(minLength: 4)
 
@@ -225,12 +251,15 @@ private struct DealListRow: View {
                         .foregroundStyle(.secondary)
                         .help("忽略")
                     }
+                    .fixedSize()
                 } else if deal.isDone {
                     Label(deal.offerKind == .campaign ? "已完成" : "已使用", systemImage: "checkmark.circle.fill")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.green)
+                        .fixedSize()
                 } else {
                     ExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
+                        .fixedSize()
                 }
             }
             .frame(height: 18)
@@ -240,6 +269,40 @@ private struct DealListRow: View {
                 .foregroundStyle(isActive ? .primary : .secondary)
                 .strikethrough(deal.isDone, color: .secondary.opacity(0.6))
                 .lineLimit(2)
+
+            // Secondary pills in their own compact wrapping row so Row 1 stays spacious
+            if hasSecondaryPills {
+                FlowLayout(spacing: 5, lineSpacing: 4) {
+                    if deal.offerKind == .campaign, let stage = deal.campaignLifecycle {
+                        let rec = deal.recurrence ?? .oneTime
+                        Text(rec == .oneTime ? stage.displayName : "\(rec.displayName) · \(stage.displayName)")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(stageColor(stage))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(stageColor(stage).opacity(0.14), in: Capsule())
+                            .lineLimit(1)
+                    }
+                    if showReviewPill {
+                        Text("待核对")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                            .lineLimit(1)
+                    }
+                    if showPendingMatches {
+                        Text("\(deal.pendingMatchCount) 笔待确认")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                            .lineLimit(1)
+                    }
+                }
+            }
 
             if deal.offerKind == .campaign, deal.effectiveTarget > 0, (deal.progressUnit ?? .checklist) != .checklist {
                 HStack(spacing: 8) {
@@ -277,12 +340,27 @@ private struct DealListRow: View {
             isHovered = hovering
         }
         .contextMenu {
+            if let code = deal.primaryCodeValue, !code.isEmpty {
+                Button("复制券码", systemImage: "doc.on.doc") {
+                    onCopyCode(code)
+                }
+            }
+            if let url = deal.primaryLaunchURL {
+                Button("打开链接", systemImage: "safari") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            if deal.primaryCodeValue != nil || deal.primaryLaunchURL != nil {
+                Divider()
+            }
             if isActive {
                 Button(deal.offerKind == .campaign ? "标为已完成" : "标为已使用", systemImage: "checkmark.circle.fill", action: onMarkUsed)
                 Button("忽略", systemImage: "eye.slash", action: onIgnore)
             } else {
                 Button("恢复为待处理", systemImage: "arrow.uturn.backward.circle", action: onRestoreUnused)
             }
+            Divider()
+            Button("删除", systemImage: "trash", role: .destructive, action: onDelete)
         }
     }
 

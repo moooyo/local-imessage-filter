@@ -6,17 +6,52 @@ import UIKit
 struct DealDetailSheet: View {
     @Bindable var store: IOSDealStore
     let dealID: UUID
-    var onSelectDeal: ((UUID) -> Void)? = nil
+
+    var body: some View {
+        NavigationStack {
+            DealDetailContentView(store: store, dealID: dealID, isRootSheet: true)
+                .navigationDestination(for: UUID.self) { nextID in
+                    DealDetailContentView(store: store, dealID: nextID, isRootSheet: false)
+                }
+        }
+        .overlay(alignment: .bottom) {
+            Group {
+                if let toast = store.toastMessage {
+                    Text(toast)
+                        .font(.footnote.weight(.medium))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+                        .padding(.bottom, 20)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .allowsHitTesting(false)
+            .animation(.snappy, value: store.toastMessage)
+        }
+    }
+}
+
+private struct DealDetailContentView: View {
+    @Bindable var store: IOSDealStore
+    let dealID: UUID
+    let isRootSheet: Bool
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+
+    @State private var detail: DealDetailProjection?
+    @State private var isLoading: Bool = true
 
     @State private var progressInputMode: Int = 0 // 0 = add delta, 1 = set exact
     @State private var progressNumberText: String = ""
     @State private var progressNoteText: String = ""
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var isUpdatingFromPhoto: Bool = false
+    @FocusState private var isProgressFieldFocused: Bool
 
+    @State private var showAllLedgerEvents: Bool = false
     @State private var showAllPeriodEvents: Bool = false
     @State private var editingCutoffEvent: CampaignProgressEvent?
     @State private var cutoffPickerDate: Date = Date()
@@ -25,36 +60,55 @@ struct DealDetailSheet: View {
     @State private var cycleEarnedAmountText: String = ""
     @State private var cycleEarnedSummaryText: String = ""
     @State private var cycleNoteText: String = ""
+    @FocusState private var isCycleAmountFocused: Bool
+
+    @State private var copiedEntryID: UUID?
+    @State private var copyResetTask: Task<Void, Never>?
+    @State private var zoomedPosterItem: ZoomedPosterItem?
+    @State private var isSourceExpanded: Bool = false
+    @State private var showOCRText: Bool = false
 
     private var liveDeal: DealItem? {
-        guard let detail = store.inspectedDealDetail, detail.deal.id == dealID else {
-            return nil
+        if let detail, detail.deal.id == dealID {
+            return detail.deal
         }
-        return detail.deal
+        if let storeDetail = store.inspectedDealDetail, storeDetail.deal.id == dealID {
+            return storeDetail.deal
+        }
+        return nil
     }
 
     private var linkedRewards: [DealSummaryRow] {
-        guard let detail = store.inspectedDealDetail, detail.deal.id == dealID else {
-            return []
+        if let detail, detail.deal.id == dealID {
+            return detail.linkedRewards
         }
-        return detail.linkedRewards
+        if let storeDetail = store.inspectedDealDetail, storeDetail.deal.id == dealID {
+            return storeDetail.linkedRewards
+        }
+        return []
     }
 
     var body: some View {
-        NavigationStack {
+        Group {
             if let deal = liveDeal {
                 List {
                     headerSection(for: deal)
 
                     if deal.offerKind == .campaign {
                         campaignProgressSection(for: deal)
+
+                        if !deal.actionEntries.isEmpty {
+                            redemptionSection(for: deal)
+                        }
+
+                        campaignRewardSection(for: deal)
                         campaignLedgerSection(for: deal)
                         campaignCyclesSection(for: deal)
                         linkedRewardsSection
-                    }
-
-                    if !deal.actionEntries.isEmpty {
-                        redemptionSection(for: deal)
+                    } else {
+                        if !deal.actionEntries.isEmpty {
+                            redemptionSection(for: deal)
+                        }
                     }
 
                     if !deal.imageFilePaths.isEmpty {
@@ -70,13 +124,24 @@ struct DealDetailSheet: View {
                         }
                     }
 
+                    originalSourceSection(for: deal)
+
                     actionsSection(for: deal)
                 }
                 .navigationTitle(deal.offerKind.displayName)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { dismiss() }
+                    if isRootSheet {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { dismiss() }
+                        }
+                    }
+                    ToolbarItemGroup(placement: .keyboard) {
+                        Spacer()
+                        Button("完成") {
+                            isProgressFieldFocused = false
+                            isCycleAmountFocused = false
+                        }
                     }
                 }
                 .onChange(of: selectedPhotoItem) { _, newItem in
@@ -103,28 +168,47 @@ struct DealDetailSheet: View {
                             .presentationDetents([.medium])
                     }
                 }
-            } else if store.isLoadingInspectedDeal || store.inspectedDealID != dealID {
+                .sheet(item: $zoomedPosterItem) { poster in
+                    ZoomablePosterSheet(poster: poster, title: deal.title)
+                }
+            } else if isLoading {
                 ProgressView("加载详情…")
                     .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("关闭") { dismiss() }
+                        if isRootSheet {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("关闭") { dismiss() }
+                            }
                         }
                     }
             } else {
                 ContentUnavailableView("该优惠已删除", systemImage: "trash")
                     .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("关闭") { dismiss() }
+                        if isRootSheet {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("关闭") { dismiss() }
+                            }
                         }
                     }
             }
         }
         .task(id: dealID) {
-            if store.inspectedDealID != dealID {
-                store.beginInspectingDeal(id: dealID)
+            isLoading = (liveDeal == nil)
+            do {
+                for try await projection in store.repository.observeDealDetail(id: dealID) {
+                    if Task.isCancelled { break }
+                    detail = projection
+                    isLoading = false
+                }
+            } catch {
+                isLoading = false
             }
         }
+        .onDisappear {
+            copyResetTask?.cancel()
+        }
     }
+
+    // MARK: - Header
 
     @ViewBuilder
     private func headerSection(for deal: DealItem) -> some View {
@@ -146,11 +230,17 @@ struct DealDetailSheet: View {
                         systemImage: "clock"
                     )
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(deal.isExpiringWithin48Hours() ? .orange : .secondary)
+                    .foregroundStyle(expiryTint(for: deal.expiryUrgency()))
+                } else if !deal.rawTimeText.isEmpty {
+                    Label(deal.rawTimeText, systemImage: "clock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
     }
+
+    // MARK: - Campaign Progress
 
     @ViewBuilder
     private func campaignProgressSection(for deal: DealItem) -> some View {
@@ -259,11 +349,13 @@ struct DealDetailSheet: View {
                             text: $progressNumberText
                         )
                         .keyboardType(.decimalPad)
+                        .focused($isProgressFieldFocused)
                         .textFieldStyle(.roundedBorder)
 
                         Button("保存") {
                             let cleaned = progressNumberText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
                             guard let num = Double(cleaned) else { return }
+                            isProgressFieldFocused = false
                             if progressInputMode == 0 {
                                 store.addCampaignProgressDelta(deal.id, delta: num, note: progressNoteText)
                             } else {
@@ -282,19 +374,20 @@ struct DealDetailSheet: View {
                 }
             }
 
+            let updatingPhoto = isUpdatingFromPhoto
             PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                 HStack {
                     Label(
-                        isUpdatingFromPhoto ? "正在识别截图…" : "从相册选银行进度截图更新",
+                        updatingPhoto ? "正在识别截图…" : "从相册选银行进度截图更新",
                         systemImage: "photo.badge.checkmark"
                     )
-                    if isUpdatingFromPhoto {
+                    if updatingPhoto {
                         Spacer()
                         ProgressView()
                     }
                 }
             }
-            .disabled(isUpdatingFromPhoto)
+            .disabled(updatingPhoto)
 
             if currentStage != .awaitingPayout && currentStage != .completed {
                 Button {
@@ -307,6 +400,50 @@ struct DealDetailSheet: View {
         }
     }
 
+    // MARK: - Campaign Reward & Payout
+
+    @ViewBuilder
+    private func campaignRewardSection(for deal: DealItem) -> some View {
+        let campaign = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
+        let rewardText = campaign.rewardDescription.isEmpty
+            ? (deal.benefitSummary.isEmpty ? "未注明具体奖励" : deal.benefitSummary)
+            : campaign.rewardDescription
+        let timingText = campaign.payoutTiming.isEmpty
+            ? "未注明发放时间，达标后请留意短信或银行 App 通知"
+            : campaign.payoutTiming
+
+        Section("奖励与发放") {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("达标奖励")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(rewardText)
+                    .font(.subheadline.weight(.medium))
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("发放时间 / 领取说明")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(timingText)
+                    .font(.callout)
+                    .foregroundStyle(campaign.payoutTiming.isEmpty ? .secondary : .primary)
+            }
+
+            if deal.campaignLifecycle == .awaitingPayout {
+                Button {
+                    store.updateCampaignLifecycle(deal.id, lifecycle: .completed)
+                } label: {
+                    Label("已到账 · 完成活动", systemImage: "checkmark.seal.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .tint(.green)
+            }
+        }
+    }
+
+    // MARK: - Campaign Ledger (Collapsible)
+
     @ViewBuilder
     private func campaignLedgerSection(for deal: DealItem) -> some View {
         let campaign = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
@@ -314,7 +451,12 @@ struct DealDetailSheet: View {
         if !campaign.progressEvents.isEmpty {
             let currentPeriodEvents = campaign.progressEvents.filter { $0.periodKey == campaign.periodKey }
             let hasOtherPeriods = currentPeriodEvents.count < campaign.progressEvents.count
-            let visibleEvents = (showAllPeriodEvents || !hasOtherPeriods) ? campaign.progressEvents : currentPeriodEvents
+            let periodEvents = (showAllPeriodEvents || !hasOtherPeriods) ? campaign.progressEvents : currentPeriodEvents
+            let collapsedLimit = 3
+            let needsCollapse = periodEvents.count > collapsedLimit
+            let visibleEvents = (showAllLedgerEvents || !needsCollapse)
+                ? periodEvents
+                : Array(periodEvents.prefix(collapsedLimit))
 
             Section {
                 ForEach(visibleEvents) { item in
@@ -391,7 +533,7 @@ struct DealDetailSheet: View {
                         }
                     }
                     .opacity(item.isExcluded || isSuperseded ? 0.55 : 1.0)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(item.isExcluded ? "恢复" : "排除") {
                             store.setCampaignProgressEventExcluded(
                                 deal.id,
@@ -400,6 +542,24 @@ struct DealDetailSheet: View {
                             )
                         }
                         .tint(item.isExcluded ? .blue : .orange)
+                    }
+                }
+
+                if needsCollapse {
+                    Button {
+                        withAnimation(.snappy) {
+                            showAllLedgerEvents.toggle()
+                        }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label(
+                                showAllLedgerEvents ? "收起记录" : "展开全部 \(periodEvents.count) 条记录",
+                                systemImage: showAllLedgerEvents ? "chevron.up" : "chevron.down"
+                            )
+                            .font(.caption.weight(.medium))
+                            Spacer()
+                        }
                     }
                 }
             } header: {
@@ -417,6 +577,8 @@ struct DealDetailSheet: View {
             }
         }
     }
+
+    // MARK: - Campaign Cycles
 
     @ViewBuilder
     private func campaignCyclesSection(for deal: DealItem) -> some View {
@@ -465,7 +627,7 @@ struct DealDetailSheet: View {
                                 .monospacedDigit()
                         }
                     }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button("删除", role: .destructive) {
                             store.deleteCampaignCycleRecord(deal.id, cycleID: cycle.id)
                         }
@@ -478,14 +640,14 @@ struct DealDetailSheet: View {
         }
     }
 
+    // MARK: - Linked Rewards
+
     @ViewBuilder
     private var linkedRewardsSection: some View {
         if !linkedRewards.isEmpty {
             Section("已关联奖励（\(linkedRewards.count)）") {
                 ForEach(linkedRewards) { reward in
-                    Button {
-                        onSelectDeal?(reward.id)
-                    } label: {
+                    NavigationLink(value: reward.id) {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(reward.title)
@@ -501,15 +663,14 @@ struct DealDetailSheet: View {
                             Text(reward.lifecycle.displayName)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
                         }
                     }
                 }
             }
         }
     }
+
+    // MARK: - Dual Segment Progress Bar
 
     @ViewBuilder
     private func dualSegmentProgressBar(derived: DerivedCampaignProgress, totalFraction: Double) -> some View {
@@ -550,6 +711,8 @@ struct DealDetailSheet: View {
         }
         .frame(height: 8)
     }
+
+    // MARK: - Sheets
 
     private func cutoffAdjustmentSheet(for dealID: UUID, event: CampaignProgressEvent, timezoneID: String) -> some View {
         NavigationStack {
@@ -606,6 +769,7 @@ struct DealDetailSheet: View {
                 Section("本期实得收益（可选）") {
                     TextField("实得金额（¥，如 50）", text: $cycleEarnedAmountText)
                         .keyboardType(.decimalPad)
+                        .focused($isCycleAmountFocused)
                     TextField("奖励说明（如 50元立减金 / 500里程）", text: $cycleEarnedSummaryText)
                     TextField("备注（可选）", text: $cycleNoteText)
                 }
@@ -629,79 +793,269 @@ struct DealDetailSheet: View {
                         showNextPeriodSheet = false
                     }
                 }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") {
+                        isCycleAmountFocused = false
+                    }
+                }
             }
         }
     }
+
+    // MARK: - Redemption Section
 
     @ViewBuilder
     private func redemptionSection(for deal: DealItem) -> some View {
-        Section("核销入口") {
+        Section(deal.offerKind == .campaign ? "报名与参与入口" : "核销入口") {
             ForEach(deal.actionEntries) { entry in
                 if let url = entry.launchURL {
-                    Button {
-                        openURL(url)
-                    } label: {
-                        Label(entry.value, systemImage: "link")
-                    }
-                } else if entry.kind == .couponCode || entry.kind == .passphrase {
-                    Button {
-                        UIPasteboard.general.string = entry.value
-                        store.showToast("已复制：\(entry.value)")
-                    } label: {
-                        Label("\(entry.label)：\(entry.value)", systemImage: "doc.on.doc")
-                    }
-                } else if !entry.value.isEmpty {
-                    Text(entry.value)
-                        .font(.callout)
-                }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(entry.label.isEmpty ? "活动链接" : entry.label)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    if entry.isShortURL {
+                                        warningBadge("短链接")
+                                    }
+                                    if !entry.verifiedInSource {
+                                        warningBadge("未在原文核对")
+                                    }
+                                }
+                                Text(entry.displayHost ?? entry.value)
+                                    .font(.body.weight(.medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: 6)
+                            let isCopied = copiedEntryID == entry.id
+                            Button {
+                                copyEntry(entry.value, id: entry.id, toast: "已复制链接")
+                            } label: {
+                                Label(isCopied ? "已复制" : "复制", systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                                    .labelStyle(.iconOnly)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(isCopied ? .green : nil)
+                            .controlSize(.small)
+                            .accessibilityLabel("复制链接")
 
-                if entry.kind == .qrCode,
-                   !entry.value.isEmpty,
-                   let cgImage = VisionOCRService.generateQRCodeCGImage(from: entry.value, dimension: 220) {
-                    HStack {
-                        Spacer()
-                        Image(uiImage: UIImage(cgImage: cgImage))
-                            .interpolation(.none)
-                            .resizable()
-                            .frame(width: 180, height: 180)
-                        Spacer()
+                            Button("打开") {
+                                openURL(url)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+
+                        if entry.kind == .qrCode,
+                           !entry.value.isEmpty,
+                           let cgImage = VisionOCRService.generateQRCodeCGImage(from: entry.value, dimension: 220) {
+                            qrCodePreview(cgImage: cgImage)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } else if entry.kind == .couponCode || entry.kind == .passphrase {
+                    let isCopied = copiedEntryID == entry.id
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(entry.label.isEmpty ? entry.kind.displayName : entry.label)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                if !entry.verifiedInSource {
+                                    warningBadge("未在原文核对")
+                                }
+                            }
+                            Text(entry.value)
+                                .font(.system(.body, design: .monospaced).weight(.semibold))
+                                .textSelection(.enabled)
+                        }
+                        Spacer(minLength: 6)
+                        Button {
+                            copyEntry(entry.value, id: entry.id, toast: "已复制：\(entry.value)")
+                        } label: {
+                            Label(isCopied ? "已复制" : "复制", systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(isCopied ? .green : .accentColor)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 2)
+                } else if entry.kind == .qrCode,
+                          !entry.value.isEmpty,
+                          let cgImage = VisionOCRService.generateQRCodeCGImage(from: entry.value, dimension: 220) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text(entry.label.isEmpty ? "二维码" : entry.label)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            if !entry.verifiedInSource {
+                                warningBadge("未在原文核对")
+                            }
+                            Spacer()
+                            let isCopied = copiedEntryID == entry.id
+                            Button {
+                                copyEntry(entry.value, id: entry.id, toast: "已复制二维码内容")
+                            } label: {
+                                Label(isCopied ? "已复制" : "复制", systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(isCopied ? .green : nil)
+                            .controlSize(.small)
+                        }
+                        qrCodePreview(cgImage: cgImage)
+                    }
+                    .padding(.vertical, 4)
+                } else if !entry.value.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if !entry.label.isEmpty {
+                            Text(entry.label)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(entry.value)
+                            .font(.callout)
+                            .textSelection(.enabled)
                     }
                 }
             }
         }
     }
+
+    private func warningBadge(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(Color.orange.opacity(0.14), in: Capsule())
+    }
+
+    private func qrCodePreview(cgImage: CGImage) -> some View {
+        HStack {
+            Spacer()
+            Image(uiImage: UIImage(cgImage: cgImage))
+                .interpolation(.none)
+                .resizable()
+                .frame(width: 180, height: 180)
+                .padding(10)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            Spacer()
+        }
+    }
+
+    // MARK: - Synced Images (Zoom + Share)
 
     @ViewBuilder
     private func syncedImagesSection(for deal: DealItem) -> some View {
-        let existingImages = deal.imageFilePaths.compactMap { path -> UIImage? in
-            guard FileManager.default.fileExists(atPath: path) else { return nil }
-            return UIImage(contentsOfFile: path)
+        let existingPosters: [ZoomedPosterItem] = deal.imageFilePaths.compactMap { path in
+            guard FileManager.default.fileExists(atPath: path),
+                  let image = UIImage(contentsOfFile: path) else { return nil }
+            return ZoomedPosterItem(id: path, path: path, image: image)
         }
-        if !existingImages.isEmpty {
-            Section("同步海报 / 截图（\(existingImages.count)）") {
-                ForEach(Array(existingImages.enumerated()), id: \.offset) { _, image in
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+        if !existingPosters.isEmpty {
+            Section("同步海报 / 截图（\(existingPosters.count)）") {
+                ForEach(existingPosters) { poster in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Image(uiImage: poster.image)
+                            .resizable()
+                            .scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                zoomedPosterItem = poster
+                            }
+
+                        HStack {
+                            Button {
+                                zoomedPosterItem = poster
+                            } label: {
+                                Label("点击放大", systemImage: "arrow.up.left.and.arrow.down.right")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Spacer()
+
+                            let shareImage = Image(uiImage: poster.image)
+                            ShareLink(
+                                item: shareImage,
+                                preview: SharePreview(deal.title, image: shareImage)
+                            ) {
+                                Label("分享 / 保存", systemImage: "square.and.arrow.up")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 4)
                 }
             }
         }
     }
+
+    // MARK: - Original Source (Collapsible)
+
+    @ViewBuilder
+    private func originalSourceSection(for deal: DealItem) -> some View {
+        let hasAnySourceInfo = !deal.sender.isEmpty || !deal.rawTimeText.isEmpty || !deal.rawText.isEmpty || !deal.ocrText.isEmpty
+        if hasAnySourceInfo {
+            Section {
+                DisclosureGroup("原始信息与溯源", isExpanded: $isSourceExpanded) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !deal.sender.isEmpty {
+                            LabeledContent("发件人", value: deal.sender)
+                                .font(.caption)
+                        }
+                        LabeledContent("收录时间", value: deal.discoveredAt.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption)
+                        if !deal.rawTimeText.isEmpty {
+                            LabeledContent("原文时间", value: deal.rawTimeText)
+                                .font(.caption)
+                        }
+                        if !deal.ocrText.isEmpty && !deal.rawText.isEmpty {
+                            Picker("内容", selection: $showOCRText) {
+                                Text("原始文本").tag(false)
+                                Text("图片 OCR").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        let bodyText = (showOCRText || deal.rawText.isEmpty) && !deal.ocrText.isEmpty
+                            ? deal.ocrText
+                            : deal.rawText
+                        if !bodyText.isEmpty {
+                            Text(bodyText)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .padding(.top, 2)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+            }
+        }
+    }
+
+    // MARK: - Actions
 
     @ViewBuilder
     private func actionsSection(for deal: DealItem) -> some View {
         Section {
             if deal.isDone || deal.isIgnored || deal.isEffectivelyExpired() {
                 Button {
-                    store.restoreAsUnused(deal.id)
+                    store.restoreAsUnused(deal.id, offerKind: deal.offerKind)
                     dismiss()
                 } label: {
                     Label("恢复为待处理", systemImage: "arrow.uturn.backward")
                 }
             } else {
                 Button {
-                    store.markAsUsed(deal.id)
+                    store.markAsUsed(deal.id, offerKind: deal.offerKind)
                     dismiss()
                 } label: {
                     Label(
@@ -712,7 +1066,7 @@ struct DealDetailSheet: View {
                 .tint(.green)
 
                 Button {
-                    store.markAsIgnored(deal.id)
+                    store.markAsIgnored(deal.id, offerKind: deal.offerKind)
                     dismiss()
                 } label: {
                     Label("忽略此优惠", systemImage: "eye.slash")
@@ -725,6 +1079,101 @@ struct DealDetailSheet: View {
                 dismiss()
             } label: {
                 Label("删除", systemImage: "trash")
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func copyEntry(_ value: String, id: UUID, toast: String) {
+        UIPasteboard.general.string = value
+        store.showToast(toast)
+        withAnimation(.snappy) {
+            copiedEntryID = id
+        }
+        copyResetTask?.cancel()
+        copyResetTask = Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            guard !Task.isCancelled else { return }
+            if copiedEntryID == id {
+                withAnimation(.snappy) {
+                    copiedEntryID = nil
+                }
+            }
+        }
+    }
+
+    private func expiryTint(for urgency: ExpiryUrgency) -> Color {
+        switch urgency {
+        case .today: .red
+        case .soon: .orange
+        case .expired, .upcoming, .unknown: .secondary
+        }
+    }
+}
+
+private struct ZoomedPosterItem: Identifiable {
+    let id: String
+    let path: String
+    let image: UIImage
+}
+
+private struct ZoomablePosterSheet: View {
+    let poster: ZoomedPosterItem
+    let title: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+
+    var body: some View {
+        NavigationStack {
+            GeometryReader { proxy in
+                ScrollView([.horizontal, .vertical]) {
+                    Image(uiImage: poster.image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(
+                            width: proxy.size.width * scale,
+                            height: proxy.size.height * scale
+                        )
+                        .gesture(
+                            MagnifyGesture()
+                                .onChanged { value in
+                                    scale = min(4.0, max(1.0, lastScale * value.magnification))
+                                }
+                                .onEnded { _ in
+                                    lastScale = scale
+                                }
+                        )
+                        .onTapGesture(count: 2) {
+                            withAnimation(.snappy) {
+                                if scale > 1.01 {
+                                    scale = 1.0
+                                    lastScale = 1.0
+                                } else {
+                                    scale = 2.2
+                                    lastScale = 2.2
+                                }
+                            }
+                        }
+                }
+            }
+            .background(Color.black)
+            .navigationTitle("海报预览")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    let shareImage = Image(uiImage: poster.image)
+                    ShareLink(
+                        item: shareImage,
+                        preview: SharePreview(title, image: shareImage)
+                    ) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
             }
         }
     }
