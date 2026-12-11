@@ -149,4 +149,43 @@ struct DealRadarP1IssuerAndAITests {
         #expect(ignoredExamples.first?.isDeal == false)
         #expect(ignoredExamples.first?.formattedLine().contains("isDeal=false") == true)
     }
+
+    @Test("Deterministic post-validation guards explicit deadlines, completion cues, card-network grounding, and passphrase rewards")
+    func deterministicEvalDrivenGuards() throws {
+        // 1. Explicit deadline extraction overrides month-end rounding.
+        let deadline = try #require(AIAnalyzerService.extractExplicitDeadlineDate(
+            from: "【中国建设银行】20元星巴克代金券已发放，请于2026年9月15日前在建行生活App兑换使用。"
+        ))
+        let comps = Calendar.current.dateComponents([.year, .month, .day], from: deadline)
+        #expect(comps.year == 2026 && comps.month == 9 && comps.day == 15)
+
+        let isoDeadline = try #require(AIAnalyzerService.extractExplicitDeadlineDate(
+            from: "Spend $500 USD with your Visa card by 2026-10-31 to earn $25 statement credit."
+        ))
+        let isoComps = Calendar.current.dateComponents([.year, .month, .day], from: isoDeadline)
+        #expect(isoComps.year == 2026 && isoComps.month == 10 && isoComps.day == 31)
+
+        // 2. Completion notice cue rejects ordinary voucher/birthday drops while accepting true achievements.
+        #expect(AIAnalyzerService.hasExplicitCompletionNoticeCue(in: "【中国南方航空】明珠会员生日礼遇：赠送您50元国内机票代金券一张") == false)
+        #expect(AIAnalyzerService.hasExplicitCompletionNoticeCue(in: "【支付宝】恭喜您在“8月月月刷”活动中达标档位2，获得15元立减金") == true)
+
+        // 3. Card-network grounding corrects mismatched small-model issuer.
+        #expect(AIAnalyzerService.groundedCardNetworkIssuer(
+            in: "VisaAlerts\nVisa Overseas Cashback Offer with your Visa card",
+            currentIssuer: "美国运通"
+        ) == "Visa")
+        #expect(AIAnalyzerService.groundedCardNetworkIssuer(
+            in: "Amex\n美国运通百夫长专属礼遇",
+            currentIssuer: "美国运通"
+        ) == nil)
+
+        // 4. Passphrase-claim instant voucher normalizes from campaign -> reward.
+        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+            sourceText: "【微信支付】打开微信搜索口令：微信支付领10元立减金，即可直接领取满20减10元微信支付立减金。",
+            hasDirectRedeemCode: false,
+            isCompletionNotice: false,
+            targetValue: 20,
+            tiersCount: 0
+        ) == true)
+    }
 }

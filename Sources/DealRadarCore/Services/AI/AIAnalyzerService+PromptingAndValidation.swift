@@ -151,7 +151,14 @@ extension AIAnalyzerService {
         let cleanedIssuer = issuerRaw.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolved = IssuerRegistry.resolve(rawIssuer: cleanedIssuer, modelDomain: modelDomain)
         let resolvedDomain = resolved.domain
-        let normalizedIssuer = resolved.issuerName
+        var normalizedIssuer = resolved.issuerName
+
+        // Correct small-model card-network misattribution (e.g., English "Visa" SMS emitted as "美国运通").
+        let sourceWithSender = "\(input.sender)\n\(input.text)\n\(ocrText)"
+        if resolvedDomain == .cardNetwork,
+           let groundedNetwork = Self.groundedCardNetworkIssuer(in: sourceWithSender, currentIssuer: normalizedIssuer) {
+            normalizedIssuer = groundedNetwork
+        }
 
         var effectiveIsDeal = isDeal
         var effectiveReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -263,7 +270,18 @@ extension AIAnalyzerService {
             ? sourceHasExplicitTime
             : Self.containsExplicitDeadlineOrMonthCue(in: combinedSource)
         var parsedStart = sourceHasExplicitTime ? Self.parseDateString(startTimeRaw) : nil
-        let parsedExpire = sourceHasDeadlineCue ? Self.parseDateString(expireTimeRaw) : nil
+        var parsedExpire = sourceHasDeadlineCue ? Self.parseDateString(expireTimeRaw) : nil
+        // Deterministic explicit-deadline grounding: prevents small on-device models from rounding
+        // concrete dates like "2026年9月15日前" or "by 2026-10-31" to month-end.
+        if let explicitDeadline = Self.extractExplicitDeadlineDate(from: combinedSource) {
+            if let modelExpire = parsedExpire {
+                if abs(modelExpire.timeIntervalSince(explicitDeadline)) > 24 * 3600 {
+                    parsedExpire = explicitDeadline
+                }
+            } else {
+                parsedExpire = explicitDeadline
+            }
+        }
         // Never display a start time equal to or after the expiration time (common 3B artifact on "12月31日前").
         if let start = parsedStart, let expire = parsedExpire, start >= expire {
             parsedStart = nil
@@ -276,6 +294,10 @@ extension AIAnalyzerService {
             || (parsedExpire == nil && verification.entries.isEmpty)
         )
 
+        // Guard against small-model false-positive `isCompletionNotice` on ordinary voucher/birthday drops
+        // so unrelated active campaigns are never prematurely marked 100% complete.
+        let effectiveIsCompletionNotice = isCompletionNotice && Self.hasExplicitCompletionNoticeCue(in: combinedSource)
+
         var resolvedOfferKind = OfferKind.fromModelOutput(offerKindRaw)
         let parsedTiers = Self.parseTiers(from: tiersSummary)
         let hasDirectRedeemCode = verification.entries.contains { $0.kind == .couponCode || $0.kind == .passphrase }
@@ -283,13 +305,13 @@ extension AIAnalyzerService {
             if Self.shouldNormalizeCampaignToReward(
                 sourceText: combinedSource,
                 hasDirectRedeemCode: hasDirectRedeemCode,
-                isCompletionNotice: isCompletionNotice,
+                isCompletionNotice: effectiveIsCompletionNotice,
                 targetValue: max(0, targetValue),
                 tiersCount: parsedTiers.count
             ) {
                 resolvedOfferKind = .reward
             }
-        } else if effectiveIsDeal && resolvedOfferKind == .reward && !hasDirectRedeemCode && !isCompletionNotice {
+        } else if effectiveIsDeal && resolvedOfferKind == .reward && !hasDirectRedeemCode && !effectiveIsCompletionNotice {
             // Promote enrollment-gated spend-progression screenshots (e.g. "消费进阶" + "点击报名") to Campaign.
             let isSpendEnrollmentCampaign = combinedSource.contains("报名")
                 && (combinedSource.contains("消费进阶") || combinedSource.contains("累计消费") || combinedSource.contains("消费达标") || combinedSource.contains("刷卡达标"))
@@ -330,9 +352,14 @@ extension AIAnalyzerService {
             if effectiveTarget > 0 && isMilesOrPointsTarget && !hasMoneySpendTarget {
                 unit = .points
             }
-            // Sanity correction: bank spend targets like 1500 / 5000 / 30000 are currency amounts, not transaction counts.
-            if unit == .count && effectiveTarget >= 200 {
-                unit = .cny
+            // Sanity correction: spend targets like "单笔消费满100元" / 1500 / 5000 are currency amounts, not transaction counts.
+            let hasExplicitCountTarget = combinedSource.range(
+                of: #"(累计|消费|支付|交易|刷卡|满|达)\s*\d+\s*[笔次]"#,
+                options: .regularExpression
+            ) != nil
+            if unit == .count && (effectiveTarget >= 200 || (hasMoneySpendTarget && !hasExplicitCountTarget)) {
+                let isUSDSource = combinedSource.contains("USD") || combinedSource.contains("美元") || combinedSource.contains("$")
+                unit = isUSDSource ? .usd : .cny
             }
             // Sanity correction: small action/bill-view counts (e.g., target=1 for "查看账单") are counts, not ¥1.
             let hasSmallMoneyCue = combinedSource.range(of: #"(满|达|实付|消费)\s*[1-5](\.\d+)?\s*元|[1-5]元购"#, options: .regularExpression) != nil
@@ -355,7 +382,7 @@ extension AIAnalyzerService {
             }
 
             let cleanedReward = rewardDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-            let initialStage: CampaignStage = (combinedSource.contains("报名") && !isCompletionNotice) ? .pendingEnrollment : .inProgress
+            let initialStage: CampaignStage = (combinedSource.contains("报名") && !effectiveIsCompletionNotice) ? .pendingEnrollment : .inProgress
 
             campaignDetails = CampaignDetails(
                 recurrence: recurrence,
@@ -377,8 +404,8 @@ extension AIAnalyzerService {
             isDeal: effectiveIsDeal,
             offerKind: resolvedOfferKind,
             campaignDetails: campaignDetails,
-            isCompletionNotice: isCompletionNotice,
-            completedCampaignHint: completedCampaignHint.trimmingCharacters(in: .whitespacesAndNewlines),
+            isCompletionNotice: effectiveIsCompletionNotice,
+            completedCampaignHint: effectiveIsCompletionNotice ? completedCampaignHint.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             confidence: clampedConfidence,
             reason: effectiveReason,
             issuerName: normalizedIssuer,
@@ -465,6 +492,20 @@ extension AIAnalyzerService {
     ) -> Bool {
         // 1. Any message delivering a concrete coupon code / passphrase is directly redeemable.
         if hasDirectRedeemCode {
+            return true
+        }
+
+        // 1b. Direct passphrase-claim instant voucher (e.g. "搜索口令：... 即可直接领取满20减10元立减金")
+        // without enrollment or recurring/cumulative spend tasks is a Reward, not a Campaign.
+        let hasDirectPassphraseClaim = sourceText.range(
+            of: #"(搜索口令|复制口令|口令[：:]|直接领取[^\n]{0,16}(立减金|代金券|优惠券|红包))"#,
+            options: .regularExpression
+        ) != nil
+        let hasEnrollmentOrRecurringSpend = sourceText.range(
+            of: #"(报名|消费进阶|累计消费|每[周月日]消费|每周[一二三四五六日天]|月月刷|月月达标|挑战赛|达标)"#,
+            options: .regularExpression
+        ) != nil
+        if hasDirectPassphraseClaim && !hasEnrollmentOrRecurringSpend {
             return true
         }
 
@@ -582,6 +623,82 @@ extension AIAnalyzerService {
                     return Calendar.current.date(bySettingHour: 23, minute: 59, second: 0, of: date) ?? date
                 }
                 return date
+            }
+        }
+        return nil
+    }
+
+    /// Corrects card-network issuer hallucinations (e.g., an English "Visa" offer emitted as "美国运通")
+    /// when the current issuer does not appear anywhere in sender/text/OCR while another card network does.
+    public static func groundedCardNetworkIssuer(in sourceWithSender: String, currentIssuer: String) -> String? {
+        let lowered = sourceWithSender.lowercased()
+        let networks: [(canonical: String, cues: [String])] = [
+            ("Visa", ["visa", "维萨"]),
+            ("Mastercard", ["mastercard", "万事达"]),
+            ("美国运通", ["american express", "amex", "运通"]),
+            ("JCB", ["jcb"]),
+            ("中国银联", ["unionpay", "银联"])
+        ]
+        if let current = networks.first(where: { $0.canonical == currentIssuer }) {
+            let currentMentioned = current.cues.contains { lowered.contains($0) }
+            if currentMentioned {
+                return nil
+            }
+        }
+        let matched = networks.filter { net in
+            net.cues.contains { lowered.contains($0) }
+        }
+        return matched.count == 1 ? matched[0].canonical : nil
+    }
+
+    /// Requires concrete campaign-achievement wording before allowing `isCompletionNotice = true`,
+    /// preventing ordinary voucher issuance or birthday perks from auto-completing unrelated active campaigns.
+    public static func hasExplicitCompletionNoticeCue(in text: String) -> Bool {
+        let pattern = #"(已达标|达标档位|活动达标|达标奖励|消费达标.*(获|送|领|得)|完成目标|已完成(活动|任务|挑战)|达成[^\n]{0,8}(目标|档位|任务|条件)|恭喜您[^\n]{0,20}(达标|完成|达成)|挑战成功|milestone reached|goal reached|achieved.*tier)"#
+        return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Deterministically extracts an explicit full calendar deadline (`yyyy年M月d日` / `yyyy-MM-dd` / `yyyy.MM.dd`)
+    /// when tied to a deadline cue (`前`, `至`, `截止`, `有效`, `by`, `before`, `until`, `through`),
+    /// overriding small-model month-end rounding hallucinations.
+    public static func extractExplicitDeadlineDate(from text: String) -> Date? {
+        let patterns: [(regex: String, yGroup: Int, mGroup: Int, dGroup: Int)] = [
+            // Chinese full date before deadline suffix: "2026年9月15日前", "2026年8月25日前有效"
+            (#"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]\s*(?:前|之前|截止|有效|前有效|前可)"#, 1, 2, 3),
+            // Deadline prefix before Chinese full date: "有效期至2026年8月28日", "截至2026年9月30日"
+            (#"(?:有效期至|有效至|截止至|截至|截止日期[：:]?|至)\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]"#, 1, 2, 3),
+            // ISO/slash/dot date with English or Chinese deadline cue: "by 2026-10-31", "至2026.09.30"
+            (#"(?:by|before|until|through|valid\s+through|expires?|有效期至|截止至|截至|至)\s*(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})"#, 1, 2, 3),
+            (#"(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})\s*(?:前|之前|截止|有效)"#, 1, 2, 3)
+        ]
+
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone.current
+
+        for spec in patterns {
+            guard let regex = try? NSRegularExpression(pattern: spec.regex, options: [.caseInsensitive]) else { continue }
+            let matches = regex.matches(in: text, range: nsRange)
+            // Use the last matched deadline cue when multiple dates appear (e.g., "即日起至2026年9月30日").
+            if let match = matches.last,
+               let yr = Range(match.range(at: spec.yGroup), in: text),
+               let mr = Range(match.range(at: spec.mGroup), in: text),
+               let dr = Range(match.range(at: spec.dGroup), in: text),
+               let year = Int(text[yr]),
+               let month = Int(text[mr]),
+               let day = Int(text[dr]),
+               (1...12).contains(month),
+               (1...31).contains(day) {
+                var comps = DateComponents()
+                comps.year = year
+                comps.month = month
+                comps.day = day
+                comps.hour = 23
+                comps.minute = 59
+                comps.second = 0
+                if let date = calendar.date(from: comps) {
+                    return date
+                }
             }
         }
         return nil
