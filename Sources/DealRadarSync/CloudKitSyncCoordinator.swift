@@ -1,6 +1,9 @@
 import CloudKit
 import DealRadarCore
 import Foundation
+#if os(macOS)
+import Security
+#endif
 
 public enum CloudKitSyncStatus: Equatable, Sendable {
     case idle
@@ -41,9 +44,32 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         super.init()
     }
 
+    /// Checks whether the running binary carries CloudKit entitlements so unentitled local dev builds
+    /// fail gracefully instead of triggering an Obj-C `CKException`.
+    public static func hasCloudKitEntitlement() -> Bool {
+        #if os(macOS)
+        guard let task = SecTaskCreateFromSelf(nil) else { return false }
+        let services = SecTaskCopyValueForEntitlement(task, "com.apple.developer.icloud-services" as CFString, nil)
+        let containers = SecTaskCopyValueForEntitlement(task, "com.apple.developer.icloud-container-identifiers" as CFString, nil)
+        guard let serviceList = services as? [String],
+              let containerList = containers as? [String] else {
+            return false
+        }
+        return serviceList.contains("CloudKit") && !containerList.isEmpty
+        #else
+        return true
+        #endif
+    }
+
     /// Starts the underlying `CKSyncEngine` using the persisted state serialization (if any).
-    /// Safe to call only when the app bundle is signed with CloudKit entitlements.
+    /// Fails cleanly with a descriptive error if the build lacks CloudKit entitlements.
     public func start() throws {
+        guard Self.hasCloudKitEntitlement() else {
+            let reason = "当前开发包尚未嵌入 iCloud/CloudKit Entitlements（需使用带 Provisioning Profile 的 Xcode 签名包启用）"
+            updateStatus(.unavailable(reason))
+            throw NSError(domain: "DealRadar.Sync", code: 403, userInfo: [NSLocalizedDescriptionKey: reason])
+        }
+
         let container = CKContainer(identifier: containerIdentifier)
         let privateDB = container.privateCloudDatabase
 

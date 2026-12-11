@@ -913,9 +913,30 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var excludedKeywords: [String] = []
     public var notifyNewDeals: Bool = true
     public var expiryReminderLeadTime: ExpiryReminderLeadTime = .twentyFourHours
+    public var cloudKitSyncEnabled: Bool = false
     public var hasCompletedOnboarding: Bool = false
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        messagesMonitoringEnabled = try c.decodeIfPresent(Bool.self, forKey: .messagesMonitoringEnabled) ?? true
+        launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        aiEngineMode = try c.decodeIfPresent(AIEngineMode.self, forKey: .aiEngineMode) ?? .appleOnDevice
+        cloudProvider = try c.decodeIfPresent(CloudAPIProvider.self, forKey: .cloudProvider) ?? .openAICompatible
+        cloudBaseURL = try c.decodeIfPresent(String.self, forKey: .cloudBaseURL) ?? CloudAPIProvider.openAICompatible.defaultBaseURL
+        cloudModel = try c.decodeIfPresent(String.self, forKey: .cloudModel) ?? CloudAPIProvider.openAICompatible.defaultModel
+        cloudConcurrency = try c.decodeIfPresent(Int.self, forKey: .cloudConcurrency) ?? 8
+        cloudBatchSize = try c.decodeIfPresent(Int.self, forKey: .cloudBatchSize) ?? 16
+        cloudPrivacyAcknowledged = try c.decodeIfPresent(Bool.self, forKey: .cloudPrivacyAcknowledged) ?? false
+        enabledDomains = try c.decodeIfPresent(Set<DealDomain>.self, forKey: .enabledDomains) ?? Set(DealDomain.allCases)
+        userPreferencePrompt = try c.decodeIfPresent(String.self, forKey: .userPreferencePrompt) ?? ""
+        excludedKeywords = try c.decodeIfPresent([String].self, forKey: .excludedKeywords) ?? []
+        notifyNewDeals = try c.decodeIfPresent(Bool.self, forKey: .notifyNewDeals) ?? true
+        expiryReminderLeadTime = try c.decodeIfPresent(ExpiryReminderLeadTime.self, forKey: .expiryReminderLeadTime) ?? .twentyFourHours
+        cloudKitSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .cloudKitSyncEnabled) ?? false
+        hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
+    }
 
     public var clampedCloudConcurrency: Int {
         min(32, max(1, cloudConcurrency))

@@ -1,5 +1,6 @@
 import AppKit
 import DealRadarCore
+import DealRadarSync
 import Foundation
 import Observation
 import ServiceManagement
@@ -39,6 +40,7 @@ public final class DealStore {
     public var permissionStatus: MessagesPermissionStatus = .denied
     public var appleAIStatus: AppleAIAvailabilityStatus = .unavailable(reason: "正在检测…")
     public var applePCCAvailable: Bool = false
+    public var cloudKitSyncStatus: CloudKitSyncStatus = .idle
 
     public var scanProgress: ScanProgress?
     public var globalErrorBanner: String?
@@ -57,6 +59,7 @@ public final class DealStore {
     public let messagesReader: MessagesReaderService
     public let aiAnalyzer: AIAnalyzerService
     public let notifications: NotificationService
+    public let syncCoordinator: CloudKitSyncCoordinator
 
     private var batchScanTask: Task<Void, Never>?
     private var isMonitoringPollActive = false
@@ -80,6 +83,23 @@ public final class DealStore {
         self.messagesReader = messagesReader
         self.aiAnalyzer = aiAnalyzer
         self.notifications = notifications
+        self.syncCoordinator = CloudKitSyncCoordinator(database: self.database)
+
+        self.syncCoordinator.onStatusChanged = { [weak self] newStatus in
+            Task { @MainActor [weak self] in
+                self?.cloudKitSyncStatus = newStatus
+            }
+        }
+        self.syncCoordinator.onRemoteDealsApplied = { [weak self] applied in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.deals = (try? self.database.loadAllDeals()) ?? self.deals
+                for deal in applied where deal.isDeleted || deal.status != .unused || deal.isDone {
+                    self.notifications.cancelReminders(for: deal.id)
+                }
+                self.syncSelectionWithFilteredList()
+            }
+        }
 
         loadInitialState()
     }
@@ -102,7 +122,48 @@ public final class DealStore {
         if settings.messagesMonitoringEnabled && permissionStatus == .authorized {
             startMessagesMonitoring()
         }
+        if settings.cloudKitSyncEnabled {
+            startCloudKitSyncIfPossible(showErrorToast: false)
+        }
         notifications.requestAuthorizationIfPossible()
+    }
+
+    public func setCloudKitSyncEnabled(_ enabled: Bool) {
+        updateSettings { $0.cloudKitSyncEnabled = enabled }
+        if enabled {
+            startCloudKitSyncIfPossible(showErrorToast: true)
+        } else {
+            cloudKitSyncStatus = .idle
+            showToast("已关闭 iCloud 私有同步")
+        }
+    }
+
+    public func triggerCloudKitSyncNow() async {
+        guard settings.cloudKitSyncEnabled else { return }
+        await syncCoordinator.syncNow()
+    }
+
+    private func notifySyncDirtyIfEnabled() {
+        if settings.cloudKitSyncEnabled {
+            syncCoordinator.enqueueLocalDirtyDeals()
+        }
+    }
+
+    private func startCloudKitSyncIfPossible(showErrorToast: Bool) {
+        do {
+            try syncCoordinator.start()
+            Task {
+                await syncCoordinator.syncNow()
+            }
+            if showErrorToast {
+                showToast("已开启 iCloud 私有同步")
+            }
+        } catch {
+            cloudKitSyncStatus = .unavailable(error.localizedDescription)
+            if showErrorToast {
+                showToast(error.localizedDescription, duration: 5)
+            }
+        }
     }
 
     public func reloadScanLogsFromDisk() {
@@ -340,6 +401,7 @@ public final class DealStore {
             }
         }
         try? database.upsertDeal(deals[idx])
+        notifySyncDirtyIfEnabled()
 
         switch status {
         case .used:
@@ -676,9 +738,11 @@ public final class DealStore {
     ) -> String? {
         if let dealToPersist = outcome.dealToPersist {
             try? database.upsertDeal(dealToPersist)
+            notifySyncDirtyIfEnabled()
         }
         if let completedCampaign = outcome.autoCompletedCampaign {
             try? database.upsertDeal(completedCampaign)
+            notifySyncDirtyIfEnabled()
             if completedCampaign.status == .used {
                 notifications.cancelReminders(for: completedCampaign.id)
             }

@@ -1,4 +1,6 @@
 import AppKit
+import DealRadarCore
+import DealRadarSync
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -387,6 +389,34 @@ private struct NotificationsAndDataSettingsTab: View {
                 }
             }
 
+            Section("iCloud 私有同步（Mac ↔ iPhone）") {
+                Toggle("启用 CloudKit 私有库同步", isOn: Binding(
+                    get: { store.settings.cloudKitSyncEnabled },
+                    set: { enabled in store.setCloudKitSyncEnabled(enabled) }
+                ))
+
+                LabeledContent("同步状态") {
+                    HStack(spacing: 8) {
+                        Text(cloudKitStatusText)
+                            .font(.caption)
+                            .foregroundStyle(cloudKitStatusColor)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.trailing)
+                        if store.settings.cloudKitSyncEnabled {
+                            Button("立即同步") {
+                                Task { await store.triggerCloudKitSyncNow() }
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                Text("数据仅同步至你本人 Apple ID 下的私有 iCloud 容器（\(CloudKitSyncCoordinator.defaultContainerIdentifier)），零自建服务器；在 iPhone 标为已使用后会自动取消 Mac 端提醒。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("本地数据管理") {
                 LabeledContent("本地数据库体积") {
                     Text(ByteCountFormatter.string(fromByteCount: store.database.fileSizeBytes, countStyle: .file))
@@ -416,6 +446,31 @@ private struct NotificationsAndDataSettingsTab: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("将删除本地保存的全部优惠归档与扫描记录，此操作不可撤销（不会影响你的原始短信）。")
+        }
+    }
+
+    private var cloudKitStatusText: String {
+        guard store.settings.cloudKitSyncEnabled else { return "未开启" }
+        switch store.cloudKitSyncStatus {
+        case .idle:
+            return "就绪"
+        case .syncing:
+            return "正在同步…"
+        case .succeeded(let date):
+            return "已同步 · \(date.formatted(date: .omitted, time: .shortened))"
+        case .unavailable(let reason):
+            return reason
+        case .failed(let reason):
+            return "同步失败：\(reason)"
+        }
+    }
+
+    private var cloudKitStatusColor: Color {
+        guard store.settings.cloudKitSyncEnabled else { return .secondary }
+        switch store.cloudKitSyncStatus {
+        case .succeeded: return .green
+        case .syncing, .idle: return .secondary
+        case .unavailable, .failed: return .orange
         }
     }
 
