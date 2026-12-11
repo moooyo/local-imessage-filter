@@ -35,6 +35,9 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
     /// Invoked whenever sync status transitions.
     public var onStatusChanged: (@Sendable (CloudKitSyncStatus) -> Void)?
 
+    /// Invoked when an E2EE `WeChatSyncConfig` record is fetched and merged from iCloud.
+    public var onRemoteWeChatConfigApplied: (@Sendable (WeChatSyncConfig) -> Void)?
+
     public var status: CloudKitSyncStatus {
         stateLock.withLock { _status }
     }
@@ -115,6 +118,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         attachRepositorySubscriber()
         await enqueueLocalDirtyDeals()
         await enqueueLocalDirtyMileageAccounts()
+        await enqueueLocalDirtyWeChatConfig()
         await enqueuePendingOutboundInboxTasks()
     }
 
@@ -152,6 +156,10 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                         if origin != .remoteSync {
                             await self.enqueueLocalDirtyMileageAccounts()
                         }
+                    case .weChatConfigChanged(let origin):
+                        if origin != .remoteSync {
+                            await self.enqueueLocalDirtyWeChatConfig()
+                        }
                     case .outboxEnqueued:
                         await self.enqueuePendingOutboundInboxTasks()
                     default:
@@ -180,6 +188,15 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
             .saveRecord(MileageRecordCodec.recordID(for: $0))
         }
         engine.state.add(pendingRecordZoneChanges: changes)
+    }
+
+    /// Registers the singleton E2EE `WeChatSyncConfig` record with `CKSyncEngine` when locally modified.
+    public func enqueueLocalDirtyWeChatConfig() async {
+        guard let engine = stateLock.withLock({ _syncEngine }) else { return }
+        guard await repository.isWeChatConfigSyncDirty() else { return }
+        engine.state.add(pendingRecordZoneChanges: [
+            .saveRecord(WeChatConfigRecordCodec.singletonRecordID)
+        ])
     }
 
     /// Registers all queued/uploading persisted outbound `RemoteInboxTask`s from GRDB `outbox_tasks` with `CKSyncEngine`.
@@ -349,6 +366,19 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                        needsPushBack {
                         pushBackMileageIDs.append(merged.id)
                     }
+                } else if record.recordType == WeChatConfigRecordCodec.recordType {
+                    if let remoteConfig = try? WeChatConfigRecordCodec.decode(record: record),
+                       let (merged, needsPushBack) = try? await repository.applyRemoteWeChatConfig(
+                           remoteConfig,
+                           systemFields: WeChatConfigRecordCodec.encodeSystemFields(of: record)
+                       ) {
+                        onRemoteWeChatConfigApplied?(merged)
+                        if needsPushBack {
+                            syncEngine.state.add(pendingRecordZoneChanges: [
+                                .saveRecord(WeChatConfigRecordCodec.singletonRecordID)
+                            ])
+                        }
+                    }
                 } else if record.recordType == RemoteInboxCodec.recordType {
                     if let task = try? await RemoteInboxCodec.decode(
                         record: record,
@@ -413,6 +443,11 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                         for: accountID
                     )
                     syncedMileageIDs.append(accountID)
+                } else if WeChatConfigRecordCodec.isWeChatConfigRecordID(savedRecord.recordID) {
+                    try? await repository.saveWeChatConfigCloudKitSystemFields(
+                        WeChatConfigRecordCodec.encodeSystemFields(of: savedRecord)
+                    )
+                    try? await repository.markWeChatConfigSynced()
                 } else if let inboxTaskID = RemoteInboxCodec.taskID(from: savedRecord.recordID) {
                     try? await repository.deleteOutboxTask(id: inboxTaskID)
                 }
@@ -436,6 +471,19 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                         incrementRetry: true,
                         lastError: failed.error.localizedDescription
                     )
+                    continue
+                }
+                if failed.error.code == .serverRecordChanged,
+                   let serverRecord = failed.error.serverRecord,
+                   WeChatConfigRecordCodec.isWeChatConfigRecordID(serverRecord.recordID),
+                   let remoteConfig = try? WeChatConfigRecordCodec.decode(record: serverRecord) {
+                    if let (merged, _) = try? await repository.applyRemoteWeChatConfig(
+                        remoteConfig,
+                        systemFields: WeChatConfigRecordCodec.encodeSystemFields(of: serverRecord)
+                    ) {
+                        onRemoteWeChatConfigApplied?(merged)
+                    }
+                    retryChanges.append(.saveRecord(serverRecord.recordID))
                     continue
                 }
                 if failed.error.code == .serverRecordChanged,
@@ -523,6 +571,11 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                     syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
                     return nil
                 }
+            }
+            if WeChatConfigRecordCodec.isWeChatConfigRecordID(recordID) {
+                let config = await self.repository.loadWeChatConfig()
+                let sysFields = await self.repository.loadWeChatConfigCloudKitSystemFields()
+                return try? WeChatConfigRecordCodec.encode(config: config, existingSystemFields: sysFields)
             }
             if let accountID = MileageRecordCodec.accountID(from: recordID) {
                 guard let account = await self.repository.loadMileageAccount(id: accountID) else {

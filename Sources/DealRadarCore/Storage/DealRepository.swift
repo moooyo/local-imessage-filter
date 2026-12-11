@@ -2111,6 +2111,8 @@ public actor DealRepository {
             DELETE FROM mileage_events;
             DELETE FROM mileage_expiry_batches;
             DELETE FROM mileage_accounts;
+            DELETE FROM wechat_sync_cursors;
+            DELETE FROM wechat_sync_state;
             DELETE FROM scan_log_attachments;
             DELETE FROM scan_logs;
             DELETE FROM ai_feedback_records;
@@ -2130,7 +2132,7 @@ public actor DealRepository {
             DELETE FROM campaign_rules;
             DELETE FROM deals;
             DELETE FROM attachments;
-            DELETE FROM kv_store WHERE key IN ('last_message_rowid', 'last_transaction_rowid', 'ck_sync_engine_state')
+            DELETE FROM kv_store WHERE key IN ('last_message_rowid', 'last_transaction_rowid', 'ck_sync_engine_state', 'wechat_config_local_backup')
                OR key LIKE 'mileage_sms_seen:%';
             """)
             return mileageIDs

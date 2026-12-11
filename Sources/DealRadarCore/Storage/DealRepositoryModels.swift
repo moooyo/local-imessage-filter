@@ -17,6 +17,7 @@ public enum RepositoryChange: Sendable {
     case dealsSoftDeleted(ids: [UUID], origin: ChangeOrigin)
     case progressUpdated(dealID: UUID, derived: DerivedCampaignProgress, origin: ChangeOrigin)
     case mileageAccountsChanged(ids: [UUID], origin: ChangeOrigin)
+    case weChatConfigChanged(origin: ChangeOrigin)
     case outboxEnqueued(taskID: UUID)
     case outboxUpdated(taskID: UUID, state: OutboxTaskState)
     case transactionsChanged

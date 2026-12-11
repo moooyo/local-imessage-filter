@@ -161,11 +161,33 @@ public enum DeduplicationService {
             let withinTimeWindow = bothExplicitCloseExpiry
                 || abs(candidate.discoveredAt.timeIntervalSince(existing.discoveredAt)) <= 14 * 24 * 3600
 
-            // Shared link only merges when titles and timeframe also align (prevents merging different monthly rewards sharing a portal URL).
+            // Shared canonical link check (including canonicalized WeChat `mp.weixin.qq.com` article URLs!).
             let existingLinks = linkTokens(of: existing)
-            let sharedLink = !candidateLinks.isDisjoint(with: existingLinks)
-            if sharedLink && (sameIssuer || candidateIssuer.isEmpty) && titleSimilarity >= 0.45 && closeExpiry && withinTimeWindow {
+            let sharedLinks = candidateLinks.intersection(existingLinks)
+            let sharedWeChatArticle = sharedLinks.contains { $0.hasPrefix("mp.weixin.qq.com/s") }
+            if sharedWeChatArticle && closeExpiry && withinTimeWindow {
                 return .similarDeal(existing)
+            }
+            if !sharedLinks.isEmpty && (sameIssuer || candidateIssuer.isEmpty) && titleSimilarity >= 0.45 && closeExpiry && withinTimeWindow {
+                return .similarDeal(existing)
+            }
+
+            // Cross-source campaign structural equivalence (e.g., WeChat group poster/card vs Bank SMS vs Manual paste):
+            // same canonical issuer + both campaigns + same numeric progress unit & target within 1% + overlapping benefit/title.
+            if sameIssuer && closeExpiry && withinTimeWindow,
+               candidate.offerKind == .campaign, existing.offerKind == .campaign,
+               let candCamp = candidate.campaign, let existCamp = existing.campaign,
+               candCamp.progressUnit != .checklist,
+               candCamp.progressUnit == existCamp.progressUnit {
+                let candTarget = candCamp.effectiveTarget
+                let existTarget = existCamp.effectiveTarget
+                if candTarget > 0 && existTarget > 0
+                    && abs(candTarget - existTarget) / max(candTarget, existTarget) <= 0.01 {
+                    let benefitSimilarity = jaccardBigrams(normalize(candidate.benefitSummary), normalize(existing.benefitSummary))
+                    if titleSimilarity >= 0.25 || benefitSimilarity >= 0.35 {
+                        return .similarDeal(existing)
+                    }
+                }
             }
 
             if sameIssuer && titleSimilarity >= 0.55 && closeExpiry && withinTimeWindow {
@@ -226,9 +248,19 @@ public enum DeduplicationService {
             let titleSim = jaccardBigrams(candidateTitle, normalize(existing.title))
             let benefitSim = jaccardBigrams(candidateBenefit, normalize(existing.benefitSummary))
 
-            // Gray zone: below deterministic auto-merge (0.55) yet sharing meaningful title or benefit overlap.
-            if (titleSim >= 0.18 && titleSim < 0.55) || (benefitSim >= 0.30 && titleSim < 0.55) {
-                matches.append(GrayZoneCandidate(existing: existing, titleSimilarity: titleSim, benefitSimilarity: benefitSim))
+            let sameCampaignTarget: Bool = {
+                guard candidate.offerKind == .campaign, existing.offerKind == .campaign,
+                      let c1 = candidate.campaign, let c2 = existing.campaign,
+                      c1.progressUnit != .checklist, c1.progressUnit == c2.progressUnit else { return false }
+                let t1 = c1.effectiveTarget, t2 = c2.effectiveTarget
+                return t1 > 0 && t2 > 0 && abs(t1 - t2) / max(t1, t2) <= 0.01
+            }()
+
+            // Gray zone: below deterministic auto-merge yet sharing title/benefit overlap OR identical campaign target across sources.
+            if (titleSim >= 0.18 && titleSim < 0.55)
+                || (benefitSim >= 0.30 && titleSim < 0.55)
+                || sameCampaignTarget {
+                matches.append(GrayZoneCandidate(existing: existing, titleSimilarity: max(titleSim, sameCampaignTarget ? 0.35 : 0), benefitSimilarity: benefitSim))
             }
         }
 
@@ -272,6 +304,10 @@ public enum DeduplicationService {
             let existingValues = Set(merged.actionEntries.map { normalize($0.value) })
             for entry in incoming.actionEntries where !existingValues.contains(normalize(entry.value)) {
                 merged.actionEntries.append(entry)
+            }
+            var existingImages = Set(merged.imageFilePaths)
+            for img in incoming.imageFilePaths where existingImages.insert(img).inserted {
+                merged.imageFilePaths.append(img)
             }
         }
         return merged
@@ -339,14 +375,50 @@ public enum DeduplicationService {
         return tokens
     }
 
+    /// Canonicalizes URLs for cross-source deduplication: strips per-forward WeChat tracking parameters
+    /// (`chksm`, `scene`, `mpshare`, `srcid`, `from`, `poc_token`, etc.) from `mp.weixin.qq.com` links
+    /// and standard UTM/share query params from promo URLs.
+    public static func canonicalLinkToken(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let withScheme = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        if let comps = URLComponents(string: withScheme), let host = comps.host?.lowercased() {
+            let path = comps.path.hasSuffix("/") && comps.path.count > 1 ? String(comps.path.dropLast()) : comps.path
+            if host == "mp.weixin.qq.com" {
+                let items = comps.queryItems ?? []
+                let biz = items.first(where: { $0.name == "__biz" })?.value
+                let mid = items.first(where: { $0.name == "mid" })?.value
+                let idx = items.first(where: { $0.name == "idx" })?.value ?? "1"
+                if let biz, let mid, !biz.isEmpty, !mid.isEmpty {
+                    return "mp.weixin.qq.com/s?__biz=\(biz)&mid=\(mid)&idx=\(idx)".lowercased()
+                }
+                if path.lowercased().hasPrefix("/s/") && path.count > 4 {
+                    return "mp.weixin.qq.com\(path)".lowercased()
+                }
+            }
+            let ignoredParams: Set<String> = [
+                "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term",
+                "from", "scene", "chksm", "mpshare", "srcid", "isappinstalled",
+                "sharer_shareinfo", "sharer_shareinfo_first", "poc_token", "spm", "share_id"
+            ]
+            let kept = (comps.queryItems ?? [])
+                .filter { !ignoredParams.contains($0.name.lowercased()) }
+                .sorted { $0.name < $1.name }
+                .map { "\($0.name)=\($0.value ?? "")" }
+                .joined(separator: "&")
+            let base = "\(host)\(path)".lowercased()
+            return kept.isEmpty ? base : "\(base)?\(kept.lowercased())"
+        }
+        return trimmed
+            .lowercased()
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+    }
+
     private static func linkTokens(of deal: DealItem) -> Set<String> {
         var tokens = Set<String>()
         for entry in deal.actionEntries where entry.kind == .link {
-            let cleaned = entry.value
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-                .replacingOccurrences(of: "https://", with: "")
-                .replacingOccurrences(of: "http://", with: "")
+            let cleaned = canonicalLinkToken(entry.value)
             if cleaned.count >= 6 {
                 tokens.insert(cleaned)
             }

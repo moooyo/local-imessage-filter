@@ -426,6 +426,7 @@ public struct ActionEntry: Identifiable, Codable, Hashable, Sendable {
 
 public enum SourceKind: String, Codable, Sendable {
     case messages
+    case wechat
     case manualPaste
     case manualImage
     case snippetRescan
@@ -433,6 +434,7 @@ public enum SourceKind: String, Codable, Sendable {
     public var displayName: String {
         switch self {
         case .messages: "信息"
+        case .wechat: "微信"
         case .manualPaste: "粘贴文本"
         case .manualImage: "粘贴图片"
         case .snippetRescan: "划词摘录"
@@ -442,6 +444,7 @@ public enum SourceKind: String, Codable, Sendable {
     public var symbolName: String {
         switch self {
         case .messages: "message"
+        case .wechat: "ellipsis.message"
         case .manualPaste: "doc.on.clipboard"
         case .manualImage: "photo"
         case .snippetRescan: "text.viewfinder"

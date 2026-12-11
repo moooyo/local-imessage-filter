@@ -4,6 +4,61 @@ import Security
 public enum KeychainService {
     private static let serviceName = "com.dealradar.macos.apikeys"
     private static let airlineCredentialServiceName = "com.dealradar.airline.credentials"
+    private static let weChatConfigServiceName = "com.dealradar.wechat.config"
+    private static let weChatConfigAccountKey = "singleton"
+
+    // MARK: - WeChat Decryption Keys & Monitored Targets (Local Keychain + E2EE CloudKit Mirror)
+
+    public static func saveWeChatConfig(_ config: WeChatSyncConfig) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(config)
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: weChatConfigServiceName,
+            kSecAttrAccount as String: weChatConfigAccountKey
+        ]
+        SecItemDelete(query as CFDictionary)
+
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to save WeChat config to Keychain (OSStatus \(status))."
+            ])
+        }
+    }
+
+    public static func loadWeChatConfig() -> WeChatSyncConfig? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: weChatConfigServiceName,
+            kSecAttrAccount as String: weChatConfigAccountKey,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else {
+            return nil
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(WeChatSyncConfig.self, from: data)
+    }
+
+    public static func deleteWeChatConfig() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: weChatConfigServiceName,
+            kSecAttrAccount as String: weChatConfigAccountKey
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
 
     // MARK: - Airline API Session Credentials (Strictly Device-Local Keychain)
 

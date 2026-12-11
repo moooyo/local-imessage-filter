@@ -7,6 +7,7 @@ public enum SchemaMigrations {
     public static let v2MigrationID = "v2_airline_mileage_tracker"
     public static let v3MigrationID = "v3_mileage_sync_state"
     public static let v4MigrationID = "v4_mileage_batch_tombstones"
+    public static let v5MigrationID = "v5_wechat_source_and_cursors"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -28,6 +29,9 @@ public enum SchemaMigrations {
             ALTER TABLE mileage_expiry_batches
             ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1));
             """)
+        }
+        migrator.registerMigration(v5MigrationID, foreignKeyChecks: .deferred) { db in
+            try db.execute(sql: v5WeChatSchemaSQL)
         }
         return migrator
     }
@@ -650,5 +654,161 @@ public enum SchemaMigrations {
     );
 
     CREATE INDEX idx_mileage_sync_dirty ON mileage_sync_state(sync_dirty) WHERE sync_dirty = 1;
+    """
+
+    public static let v5WeChatSchemaSQL = """
+    -- ========================================================================
+    -- 20. WeChat Source Kind Support & Persistent Sync Cursors / E2EE State
+    -- ========================================================================
+    DROP TRIGGER IF EXISTS deals_fts_ai;
+    DROP TRIGGER IF EXISTS deals_fts_ad;
+    DROP TRIGGER IF EXISTS deals_fts_au;
+
+    CREATE TABLE deals_v5 (
+        fts_rowid            INTEGER PRIMARY KEY AUTOINCREMENT,
+        id                   TEXT NOT NULL UNIQUE,
+        offer_kind           TEXT NOT NULL CHECK (offer_kind IN ('reward', 'campaign')),
+        domain               TEXT NOT NULL CHECK (domain IN ('bank', 'card_network', 'payment', 'airline')),
+        issuer_name          TEXT NOT NULL,
+        title                TEXT NOT NULL,
+        benefit_summary      TEXT NOT NULL DEFAULT '',
+        conditions_json      TEXT NOT NULL DEFAULT '[]',
+        conditions           TEXT NOT NULL DEFAULT '',
+        action_values        TEXT NOT NULL DEFAULT '',
+        start_time           REAL,
+        expire_time          REAL,
+        raw_time_text        TEXT NOT NULL DEFAULT '',
+        lifecycle_state      TEXT NOT NULL,
+        lifecycle_changed_at REAL,
+        restore_epoch        INTEGER NOT NULL DEFAULT 0,
+        confidence           REAL NOT NULL DEFAULT 0.85,
+        needs_review         INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
+        ai_reason            TEXT NOT NULL DEFAULT '',
+        is_read              INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
+        user_edited          INTEGER NOT NULL DEFAULT 0 CHECK (user_edited IN (0, 1)),
+        source_kind          TEXT NOT NULL DEFAULT 'messages'
+                             CHECK (source_kind IN ('messages', 'wechat', 'manualPaste', 'manualImage', 'snippetRescan')),
+        sender               TEXT NOT NULL DEFAULT '',
+        source_message_id    TEXT,
+        content_hash         TEXT NOT NULL DEFAULT '',
+        raw_text             TEXT NOT NULL DEFAULT '',
+        ocr_text             TEXT NOT NULL DEFAULT '',
+        discovered_at        REAL NOT NULL,
+        updated_at           REAL NOT NULL,
+        hlc_timestamp        TEXT NOT NULL,
+        is_deleted           INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1)),
+        deleted_at           REAL,
+        merged_into_id       TEXT REFERENCES deals(id) ON DELETE SET NULL,
+        CHECK (
+            (offer_kind = 'reward'   AND lifecycle_state IN ('available', 'redeemed', 'ignored')) OR
+            (offer_kind = 'campaign' AND lifecycle_state IN ('pending_enrollment', 'in_progress', 'awaiting_payout', 'completed', 'ignored'))
+        )
+    );
+    INSERT INTO deals_v5 SELECT * FROM deals;
+    DROP TABLE deals;
+    ALTER TABLE deals_v5 RENAME TO deals;
+
+    CREATE INDEX idx_deals_active_list      ON deals(is_deleted, offer_kind, lifecycle_state, expire_time, discovered_at DESC);
+    CREATE INDEX idx_deals_domain_issuer    ON deals(is_deleted, domain, issuer_name, lifecycle_state);
+    CREATE INDEX idx_deals_source_msg       ON deals(source_message_id) WHERE source_message_id IS NOT NULL;
+    CREATE INDEX idx_deals_content_hash     ON deals(content_hash) WHERE content_hash != '';
+    CREATE INDEX idx_deals_merged_into      ON deals(merged_into_id) WHERE merged_into_id IS NOT NULL;
+    CREATE INDEX idx_deals_tombstone_gc     ON deals(is_deleted, deleted_at) WHERE is_deleted = 1;
+
+    CREATE TRIGGER deals_fts_ai AFTER INSERT ON deals BEGIN
+        INSERT INTO deals_fts(
+            rowid, issuer_name, title, benefit_summary, conditions, raw_text, ocr_text, action_values
+        ) VALUES (
+            new.fts_rowid, new.issuer_name, new.title, new.benefit_summary,
+            new.conditions, new.raw_text, new.ocr_text, new.action_values
+        );
+    END;
+
+    CREATE TRIGGER deals_fts_ad AFTER DELETE ON deals BEGIN
+        INSERT INTO deals_fts(
+            deals_fts, rowid, issuer_name, title, benefit_summary, conditions, raw_text, ocr_text, action_values
+        ) VALUES (
+            'delete', old.fts_rowid, old.issuer_name, old.title, old.benefit_summary,
+            old.conditions, old.raw_text, old.ocr_text, old.action_values
+        );
+    END;
+
+    CREATE TRIGGER deals_fts_au AFTER UPDATE OF
+        issuer_name, title, benefit_summary, conditions, raw_text, ocr_text, action_values
+    ON deals BEGIN
+        INSERT INTO deals_fts(
+            deals_fts, rowid, issuer_name, title, benefit_summary, conditions, raw_text, ocr_text, action_values
+        ) VALUES (
+            'delete', old.fts_rowid, old.issuer_name, old.title, old.benefit_summary,
+            old.conditions, old.raw_text, old.ocr_text, old.action_values
+        );
+        INSERT INTO deals_fts(
+            rowid, issuer_name, title, benefit_summary, conditions, raw_text, ocr_text, action_values
+        ) VALUES (
+            new.fts_rowid, new.issuer_name, new.title, new.benefit_summary,
+            new.conditions, new.raw_text, new.ocr_text, new.action_values
+        );
+    END;
+
+    INSERT INTO deals_fts(deals_fts) VALUES('rebuild');
+
+    CREATE TABLE associated_sources_v5 (
+        id                  TEXT PRIMARY KEY,
+        deal_id             TEXT NOT NULL REFERENCES deals(id) ON DELETE CASCADE,
+        source_kind         TEXT NOT NULL
+                            CHECK (source_kind IN ('messages', 'wechat', 'manualPaste', 'manualImage', 'snippetRescan')),
+        sender              TEXT NOT NULL DEFAULT '',
+        source_message_id   TEXT,
+        content_hash        TEXT NOT NULL DEFAULT '',
+        raw_text            TEXT NOT NULL DEFAULT '',
+        received_at         REAL NOT NULL,
+        hlc_timestamp       TEXT NOT NULL
+    );
+    INSERT INTO associated_sources_v5 SELECT * FROM associated_sources;
+    DROP TABLE associated_sources;
+    ALTER TABLE associated_sources_v5 RENAME TO associated_sources;
+    CREATE INDEX idx_sources_deal ON associated_sources(deal_id, received_at DESC);
+    CREATE INDEX idx_sources_msg  ON associated_sources(source_message_id) WHERE source_message_id IS NOT NULL;
+
+    CREATE TABLE scan_logs_v5 (
+        id                  TEXT PRIMARY KEY,
+        timestamp           REAL NOT NULL,
+        message_date        REAL,
+        source_kind         TEXT NOT NULL
+                            CHECK (source_kind IN ('messages', 'wechat', 'manualPaste', 'manualImage', 'snippetRescan')),
+        sender              TEXT NOT NULL DEFAULT '',
+        source_message_id   TEXT,
+        content_hash        TEXT NOT NULL DEFAULT '',
+        snippet             TEXT NOT NULL DEFAULT '',
+        raw_text            TEXT NOT NULL DEFAULT '',
+        outcome             TEXT NOT NULL CHECK (outcome IN ('archived', 'notDeal', 'failed')),
+        ai_reason           TEXT NOT NULL DEFAULT '',
+        error_message       TEXT,
+        provider_name       TEXT NOT NULL DEFAULT '',
+        linked_deal_id      TEXT REFERENCES deals(id) ON DELETE SET NULL
+    );
+    INSERT INTO scan_logs_v5 SELECT * FROM scan_logs;
+    DROP TABLE scan_logs;
+    ALTER TABLE scan_logs_v5 RENAME TO scan_logs;
+    CREATE INDEX idx_scan_logs_ts         ON scan_logs(timestamp DESC);
+    CREATE INDEX idx_scan_logs_outcome_ts ON scan_logs(outcome, timestamp DESC);
+    CREATE INDEX idx_scan_logs_source_msg ON scan_logs(source_message_id) WHERE source_message_id IS NOT NULL;
+
+    CREATE TABLE wechat_sync_cursors (
+        account_id          TEXT NOT NULL,
+        talker              TEXT NOT NULL,
+        last_sort_seq       INTEGER NOT NULL DEFAULT 0,
+        last_create_time    INTEGER NOT NULL DEFAULT 0,
+        last_server_id      INTEGER NOT NULL DEFAULT 0,
+        updated_at          REAL NOT NULL,
+        PRIMARY KEY (account_id, talker)
+    );
+
+    CREATE TABLE wechat_sync_state (
+        id                  TEXT PRIMARY KEY,
+        sync_dirty          INTEGER NOT NULL DEFAULT 0 CHECK (sync_dirty IN (0, 1)),
+        ck_system_fields    BLOB,
+        updated_at          REAL NOT NULL
+    );
     """
 }
