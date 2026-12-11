@@ -461,5 +461,39 @@ struct DealRadarP1IssuerAndAITests {
         #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("5", sourceText: "5元无门槛立减券") == true)
         #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("2026", sourceText: "截止2026年8月30日") == true)
         #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("YSF2026A", sourceText: "优惠码 YSF2026A") == false)
+
+        // 5. Round-2 edge cases: unit-grouped tiers, enumeration-comma tiers, overflow safety,
+        //    delivered English statement credit, English word-boundary & suffix currency, and annual-fee/offset points guard.
+        #expect(AIAnalyzerService.extractDeterministicCampaignTiers(
+            from: "单笔消费满18元享随机立减，累计消费满5笔赠20元刷卡金"
+        ).isEmpty)
+        #expect(AIAnalyzerService.extractDeterministicCampaignTiers(
+            from: "满99999999999999999999元赠10元，满20000元赠20元"
+        ).isEmpty)
+        let dunhaoTiers = AIAnalyzerService.extractDeterministicCampaignTiers(
+            from: "累计消费满1万元赠30元刷卡金、满2万元赠88元刷卡金"
+        )
+        #expect(dunhaoTiers.count == 2)
+        #expect(dunhaoTiers[0].targetValue == 10_000 && dunhaoTiers[0].rewardDescription == "30元刷卡金")
+        #expect(dunhaoTiers[1].targetValue == 20_000 && dunhaoTiers[1].rewardDescription == "88元刷卡金")
+
+        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+            sourceText: "American Express: Your $40 USD statement credit has been posted to your account.",
+            hasDirectRedeemCode: false,
+            isCompletionNotice: true,
+            targetValue: 0,
+            tiersCount: 0
+        ) == true)
+
+        #expect(AIAnalyzerService.extractDeterministicCampaignTarget(from: "No surcharge $50 for overseas use") == nil)
+        let suffixUSD = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(from: "Enroll and spend 800 USD on travel"))
+        #expect(suffixUSD.unit == .usd && suffixUSD.targetValue == 800)
+
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【招商银行】您的白金卡可使用10万积分即可兑换3600元年费"
+        ) == false)
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+            sourceText: "【中国银行】积分抵现金，消费积分抵扣立享优惠，更有海量优惠券"
+        ) == true)
     }
 }

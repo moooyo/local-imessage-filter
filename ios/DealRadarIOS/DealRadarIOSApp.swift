@@ -6,6 +6,7 @@ import UIKit
 @MainActor
 final class DealRadarIOSAppDelegate: NSObject, UIApplicationDelegate {
     weak var store: IOSDealStore?
+    private var activeBackgroundPushCount: Int = 0
 
     func application(
         _ application: UIApplication,
@@ -24,16 +25,16 @@ final class DealRadarIOSAppDelegate: NSObject, UIApplicationDelegate {
             completionHandler(.noData)
             return
         }
+        activeBackgroundPushCount += 1
+        DatabaseContainer.postResumeNotification()
         Task { @MainActor in
-            // Resume GRDB DatabasePool while handling a silent CloudKit background push,
-            // then re-suspend if the app remains in `.background` to preserve `0xdead10cc` safety.
-            DatabaseContainer.postResumeNotification()
-            defer {
-                if application.applicationState == .background {
-                    DatabaseContainer.postSuspendNotification()
-                }
-            }
             let changed = await store.handleRemoteNotification()
+            activeBackgroundPushCount = max(0, activeBackgroundPushCount - 1)
+            // Only re-suspend GRDB once ALL overlapping background pushes have finished,
+            // and suspend strictly BEFORE invoking `completionHandler`.
+            if activeBackgroundPushCount == 0 && application.applicationState == .background {
+                DatabaseContainer.postSuspendNotification()
+            }
             completionHandler(changed ? .newData : .noData)
         }
     }

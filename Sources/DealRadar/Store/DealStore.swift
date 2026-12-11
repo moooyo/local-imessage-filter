@@ -123,6 +123,7 @@ public final class DealStore {
     private var pendingMatchesObservationTask: Task<Void, Never>?
     private var earningsObservationTask: Task<Void, Never>?
     private var syncHealthObservationTask: Task<Void, Never>?
+    private var cloudKitStartTask: Task<Void, Never>?
     private var dayChangedObserver: NSObjectProtocol?
 
     public init(
@@ -330,6 +331,8 @@ public final class DealStore {
         if enabled {
             startCloudKitSyncIfPossible(showErrorToast: true)
         } else {
+            cloudKitStartTask?.cancel()
+            cloudKitStartTask = nil
             syncCoordinator.stop()
             cloudKitSyncStatus = .idle
             showToast("已关闭 iCloud 私有同步")
@@ -394,15 +397,18 @@ public final class DealStore {
     }
 
     private func startCloudKitSyncIfPossible(showErrorToast: Bool) {
-        Task { [weak self] in
+        cloudKitStartTask?.cancel()
+        cloudKitStartTask = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.syncCoordinator.start()
+                guard !Task.isCancelled, self.settings.cloudKitSyncEnabled else { return }
                 await self.syncCoordinator.syncNow()
-                if showErrorToast {
+                if showErrorToast && !Task.isCancelled && self.settings.cloudKitSyncEnabled {
                     self.showToast("已开启 iCloud 私有同步")
                 }
             } catch {
+                guard !Task.isCancelled, self.settings.cloudKitSyncEnabled else { return }
                 self.cloudKitSyncStatus = .unavailable(error.localizedDescription)
                 if showErrorToast {
                     self.showToast(error.localizedDescription, duration: 5)

@@ -1072,8 +1072,8 @@ public actor DealRepository {
                 let loserIDStr = directive.loserTombstone.id.uuidString
                 let deletedAtEpoch = (directive.loserTombstone.deletedAt ?? now).timeIntervalSince1970
                 let updatedAtEpoch = directive.loserTombstone.updatedAt.timeIntervalSince1970
-                // Update ONLY tombstone columns on the loser row and soft-delete its attachment refs,
-                // never touching child tables whose rows were just reparented onto `winner.id`.
+                // Update ONLY tombstone columns on the loser row and clean up any leftover un-reparented
+                // child rows still attached to `loserIDStr` (rows already reparented onto `winner.id` are untouched).
                 try db.execute(
                     sql: """
                     UPDATE deals
@@ -1091,6 +1091,30 @@ public actor DealRepository {
                 try db.execute(
                     sql: "UPDATE deal_attachments SET is_deleted = 1 WHERE deal_id = ?",
                     arguments: [loserIDStr]
+                )
+                try db.execute(
+                    sql: "UPDATE action_entries SET is_deleted = 1, attachment_sha256 = NULL WHERE deal_id = ?",
+                    arguments: [loserIDStr]
+                )
+                try db.execute(
+                    sql: "UPDATE campaign_tiers SET is_deleted = 1 WHERE deal_id = ?",
+                    arguments: [loserIDStr]
+                )
+                try db.execute(
+                    sql: "UPDATE campaign_cycles SET is_deleted = 1 WHERE deal_id = ?",
+                    arguments: [loserIDStr]
+                )
+                try db.execute(
+                    sql: "DELETE FROM campaign_rules WHERE deal_id = ?",
+                    arguments: [loserIDStr]
+                )
+                try db.execute(
+                    sql: "DELETE FROM associated_sources WHERE deal_id = ?",
+                    arguments: [loserIDStr]
+                )
+                try db.execute(
+                    sql: "DELETE FROM deal_links WHERE campaign_deal_id = ? OR reward_deal_id = ?",
+                    arguments: [loserIDStr, loserIDStr]
                 )
                 try db.execute(
                     sql: """

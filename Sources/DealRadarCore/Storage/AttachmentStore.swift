@@ -64,9 +64,12 @@ public enum AttachmentStoreError: Error, LocalizedError, Equatable {
 public actor AttachmentStore {
     public nonisolated let directoryURL: URL
     private let dbPool: DatabasePool
-    /// Tracks SHA-256 keys currently being written to disk / inserted into `attachments` so
-    /// reentrant `runGarbageCollection(graceInterval: 0)` never unlinks an in-flight file.
+    /// Tracks SHA-256 keys currently being written to disk / inserted into `attachments`, plus a
+    /// monotonic generation counter so reentrant `runGarbageCollection` never unlinks any file
+    /// that started or completed ingestion after GC began.
     private var inFlightSHAs: [String: Int] = [:]
+    private var gcBarrierGeneration: UInt64 = 0
+    private var touchedAtGeneration: [String: UInt64] = [:]
 
     public static let maxPixelDimension: Int = 1600
     public static let jpegQuality: CGFloat = 0.78
@@ -150,9 +153,12 @@ public actor AttachmentStore {
         graceInterval: TimeInterval = AttachmentStore.gcGraceInterval
     ) async throws -> AttachmentGCReport {
         let cutoff = now.addingTimeInterval(-max(0, graceInterval)).timeIntervalSince1970
+        let gcStartGeneration = gcBarrierGeneration
 
         // Phase 1: Atomically identify and delete unreferenced rows inside a single write transaction.
-        let protectedAtPhase1 = Array(inFlightSHAs.keys)
+        let protectedAtPhase1 = Array(Set(inFlightSHAs.keys).union(
+            touchedAtGeneration.compactMap { $0.value > gcStartGeneration ? $0.key : nil }
+        ))
         let deletedTargets: [(sha256: String, fileExt: String)] = try await dbPool.write { db in
             let exclusionClause: String
             var args: [any DatabaseValueConvertible] = [cutoff]
@@ -194,14 +200,15 @@ public actor AttachmentStore {
             }
         }
 
-        // Phase 2: Post-commit disk unlink (skip any key currently in flight or re-inserted since Phase 1).
+        // Phase 2: Post-commit disk unlink (skip any key currently in flight, touched after GC started, or re-inserted).
         let fm = FileManager.default
         let liveAfterPhase1: Set<String> = try await dbPool.read { db in
             Set(try String.fetchAll(db, sql: "SELECT sha256 FROM attachments"))
         }
         var deletedFiles = 0
         for target in deletedTargets {
-            if (inFlightSHAs[target.sha256] ?? 0) > 0 || liveAfterPhase1.contains(target.sha256) {
+            if isProtectedFromGC(sha256: target.sha256, gcStartGeneration: gcStartGeneration)
+                || liveAfterPhase1.contains(target.sha256) {
                 continue
             }
             let targetURL = fileURL(for: target.sha256, fileExt: target.fileExt)
@@ -211,7 +218,8 @@ public actor AttachmentStore {
             }
         }
 
-        // Phase 3: Orphan disk file sweep (files not tracked in `attachments`, not in-flight, and older than graceInterval).
+        // Phase 3: Orphan disk file sweep (skip any key tracked in `attachments`, currently in-flight,
+        // or touched by an ingestion that ran concurrently during this GC call).
         let knownKeys: Set<String> = try await dbPool.read { db in
             let shas = try String.fetchAll(db, sql: "SELECT sha256 FROM attachments")
             return Set(shas)
@@ -228,7 +236,10 @@ public actor AttachmentStore {
                 let resourceValues = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
                 guard resourceValues?.isRegularFile == true else { continue }
                 let stem = url.deletingPathExtension().lastPathComponent
-                guard !knownKeys.contains(stem), (inFlightSHAs[stem] ?? 0) == 0 else { continue }
+                guard !knownKeys.contains(stem),
+                      !isProtectedFromGC(sha256: stem, gcStartGeneration: gcStartGeneration) else {
+                    continue
+                }
                 let mtime = resourceValues?.contentModificationDate ?? .distantPast
                 if mtime < graceCutoffDate {
                     try? fm.removeItem(at: url)
@@ -237,11 +248,25 @@ public actor AttachmentStore {
             }
         }
 
+        if inFlightSHAs.isEmpty {
+            touchedAtGeneration = touchedAtGeneration.filter { $0.value > gcStartGeneration }
+        }
+
         return AttachmentGCReport(
             deletedRowCount: deletedTargets.count,
             deletedFileCount: deletedFiles,
             deletedOrphanFileCount: deletedOrphans
         )
+    }
+
+    private func isProtectedFromGC(sha256: String, gcStartGeneration: UInt64) -> Bool {
+        if (inFlightSHAs[sha256] ?? 0) > 0 {
+            return true
+        }
+        if let touchedGen = touchedAtGeneration[sha256], touchedGen > gcStartGeneration {
+            return true
+        }
+        return false
     }
 
     // MARK: - Internal Helpers
@@ -254,8 +279,12 @@ public actor AttachmentStore {
         now: Date
     ) async throws -> StoredAttachment {
         let sha256 = Self.sha256Hex(of: data)
+        gcBarrierGeneration &+= 1
+        touchedAtGeneration[sha256] = gcBarrierGeneration
         inFlightSHAs[sha256, default: 0] += 1
         defer {
+            gcBarrierGeneration &+= 1
+            touchedAtGeneration[sha256] = gcBarrierGeneration
             if let remaining = inFlightSHAs[sha256], remaining > 1 {
                 inFlightSHAs[sha256] = remaining - 1
             } else {
@@ -266,6 +295,9 @@ public actor AttachmentStore {
         let targetURL = fileURL(for: sha256, fileExt: fileExt)
         if !FileManager.default.fileExists(atPath: targetURL.path) {
             try data.write(to: targetURL, options: .atomic)
+        } else {
+            // Refresh mtime when reusing an existing cached file so Phase 3 orphan grace checks reflect reuse.
+            try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: targetURL.path)
         }
 
         let byteSize = Int64(data.count)

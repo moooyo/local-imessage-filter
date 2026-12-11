@@ -314,4 +314,139 @@ struct DealRadarCodeReviewHardeningTests {
         coordinator.stop()
         #expect(coordinator.status == .idle)
     }
+
+    @Test("SyncMergeService preserves restored expireTime == nil across offline edits symmetrically and strips redirect tombstone children")
+    func testSyncMergePreservesRestoreExpireTimeAndStripsRedirectChildren() {
+        let now = Date(timeIntervalSince1970: 1_782_100_000)
+        let yesterday = now.addingTimeInterval(-86_400)
+        let dealID = UUID()
+
+        let restoredSide = DealItem(
+            id: dealID,
+            offerKind: .reward,
+            issuerName: "微信支付",
+            domain: .payment,
+            title: "10 元立减金",
+            expireTime: nil,
+            rawTimeText: "昨日有效",
+            lifecycle: .reward(.available),
+            restoreEpoch: 1,
+            updatedAt: now,
+            hlcTimestamp: "2026-06-21T00:00:00.000Z-0001-mac",
+            userEdited: true
+        )
+        let offlineEditSide = DealItem(
+            id: dealID,
+            offerKind: .reward,
+            issuerName: "微信支付",
+            domain: .payment,
+            title: "10 元立减金（备注）",
+            expireTime: yesterday,
+            rawTimeText: "昨日有效",
+            lifecycle: .reward(.available),
+            restoreEpoch: 0,
+            isRead: true,
+            updatedAt: now.addingTimeInterval(60),
+            hlcTimestamp: "2026-06-21T00:01:00.000Z-0001-iphone"
+        )
+
+        let ab = SyncMergeService.merge(local: restoredSide, remote: offlineEditSide)
+        let ba = SyncMergeService.merge(local: offlineEditSide, remote: restoredSide)
+        #expect(ab == ba)
+        #expect(ab.restoreEpoch == 1)
+        #expect(ab.expireTime == nil)
+        #expect(!ab.isEffectivelyExpired(now: now))
+
+        // Redirect tombstone merge strips child collections even when local edit has newer HLC.
+        let winnerTarget = UUID()
+        let localWithChildren = DealItem(
+            id: dealID,
+            offerKind: .reward,
+            issuerName: "微信支付",
+            domain: .payment,
+            title: "本地旧副本",
+            actionEntries: [ActionEntry(kind: .couponCode, label: "码", value: "CODE1")],
+            lifecycle: .reward(.available),
+            updatedAt: now.addingTimeInterval(120),
+            hlcTimestamp: "2026-06-21T00:02:00.000Z-0001-mac"
+        )
+        let remoteRedirect = DealItem(
+            id: dealID,
+            offerKind: .reward,
+            issuerName: "微信支付",
+            domain: .payment,
+            title: "远端重定向墓碑",
+            lifecycle: .reward(.available),
+            updatedAt: now,
+            hlcTimestamp: "2026-06-21T00:00:00.000Z-0001-iphone",
+            isDeleted: true,
+            deletedAt: now,
+            mergedIntoID: winnerTarget
+        )
+        let mergedRedirect = SyncMergeService.merge(local: localWithChildren, remote: remoteRedirect)
+        #expect(mergedRedirect.isDeleted == true)
+        #expect(mergedRedirect.mergedIntoID == winnerTarget)
+        #expect(mergedRedirect.actionEntries.isEmpty)
+        #expect(mergedRedirect.imageFilePaths.isEmpty)
+    }
+
+    @Test("Cross-device dedup cleans up un-reparented loser action_entries and releases loser-only attachments for GC")
+    func testCrossDeviceDedupCleansUnreparentedLoserActionEntriesForGC() async throws {
+        let (repo, dir) = try makeTempRepository(label: "dedup-gc")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let now = Date(timeIntervalSince1970: 1_782_200_000)
+        let winnerID = try #require(UUID(uuidString: "00000000-0000-4000-8000-000000000011"))
+        let loserID = try #require(UUID(uuidString: "00000000-0000-4000-8000-000000000012"))
+
+        let winnerPNG = try makePNGData(seed: 42)
+        let winnerStored = try await repo.attachments.ingestImageData(winnerPNG, now: now.addingTimeInterval(-3600))
+        let loserOnlyPNG = try makePNGData(seed: 99)
+        let loserStored = try await repo.attachments.ingestImageData(loserOnlyPNG, now: now.addingTimeInterval(-3600))
+
+        let winner = DealItem(
+            id: winnerID,
+            offerKind: .reward,
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "招行 20 元立减金",
+            actionEntries: [ActionEntry(kind: .qrCode, label: "核销码", value: "QR-SAME", imagePath: winnerStored.fileURL.path)],
+            lifecycle: .reward(.available),
+            contentHash: "shared-qr-hash",
+            discoveredAt: now
+        )
+        // Loser carries a semantically identical QR entry (different UUID!) with a loser-only attachment.
+        let loser = DealItem(
+            id: loserID,
+            offerKind: .reward,
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "招行 20 元立减金",
+            actionEntries: [ActionEntry(kind: .qrCode, label: "核销码", value: "QR-SAME", imagePath: loserStored.fileURL.path)],
+            lifecycle: .reward(.available),
+            contentHash: "shared-qr-hash",
+            discoveredAt: now.addingTimeInterval(10)
+        )
+
+        _ = try await repo.upsertLocalDeal(winner, origin: .localIngestion)
+        _ = try await repo.upsertLocalDeal(loser, origin: .localIngestion)
+
+        let directives = try await repo.applyCrossDeviceDedup(now: now.addingTimeInterval(60))
+        #expect(directives.count == 1)
+
+        // Hydrating the loser tombstone must NOT leak leftover action_entries.
+        let hydratedLoser = try #require(await repo.loadDeal(id: loserID))
+        #expect(hydratedLoser.isDeleted == true)
+        #expect(hydratedLoser.actionEntries.isEmpty)
+
+        let hydratedWinner = try #require(await repo.loadDeal(id: winnerID))
+        let keptPath = try #require(hydratedWinner.actionEntries.first?.imagePath)
+        let droppedPath = (keptPath == winnerStored.fileURL.path) ? loserStored.fileURL.path : winnerStored.fileURL.path
+
+        // Zero-grace GC must reclaim the un-chosen duplicate attachment while preserving the winner's attachment!
+        let gc = try await repo.attachments.runGarbageCollection(now: now.addingTimeInterval(120), graceInterval: 0)
+        #expect(gc.deletedRowCount == 1)
+        #expect(FileManager.default.fileExists(atPath: keptPath))
+        #expect(!FileManager.default.fileExists(atPath: droppedPath))
+    }
 }

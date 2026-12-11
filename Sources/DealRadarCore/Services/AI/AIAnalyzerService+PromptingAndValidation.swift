@@ -437,9 +437,9 @@ extension AIAnalyzerService {
         let deterministicTiers = Self.extractDeterministicCampaignTiers(from: combinedSource)
         let parsedTiers: [CampaignTier] = {
             guard deterministicTiers.count >= 2 else { return modelTiers }
-            let modelTargets = modelTiers.map { Int($0.targetValue.rounded()) }
-            let detTargets = deterministicTiers.map { Int($0.targetValue.rounded()) }
-            if modelTargets != detTargets {
+            let modelTargets = modelTiers.compactMap { Self.safeTargetKey($0.targetValue) }
+            let detTargets = deterministicTiers.compactMap { Self.safeTargetKey($0.targetValue) }
+            if modelTargets.count != modelTiers.count || modelTargets != detTargets {
                 return deterministicTiers
             }
             // Targets match: prefer whichever reward description is richer (retains concrete amount + noun).
@@ -502,14 +502,19 @@ extension AIAnalyzerService {
             let maxTierTarget = parsedTiers.map(\.targetValue).max() ?? 0
             var effectiveTarget = max(cleanTarget, maxTierTarget)
 
-            // Deterministic fallback when small on-device models omit `targetValue` (0/-1) or pick a lower tier
-            // despite explicit spend/count thresholds in the raw message (e.g., "满5笔", "满5000元...满20000元").
+            // Deterministic fallback when small on-device models omit `targetValue` (0/-1), omit `progressUnit`,
+            // or pick a lower tier despite explicit spend/count thresholds in the raw message.
             if let fallback = Self.extractDeterministicCampaignTarget(from: combinedSource) {
                 if effectiveTarget <= 0 {
                     effectiveTarget = fallback.targetValue
                     unit = fallback.unit
-                } else if fallback.unit == unit && fallback.targetValue > effectiveTarget && fallback.isMultiTierMax {
-                    effectiveTarget = fallback.targetValue
+                } else {
+                    if unit == .checklist || (fallback.unit == .usd && unit == .cny && abs(fallback.targetValue - effectiveTarget) < 1e-6) {
+                        unit = fallback.unit
+                    }
+                    if fallback.unit == unit && fallback.targetValue > effectiveTarget && fallback.isMultiTierMax {
+                        effectiveTarget = fallback.targetValue
+                    }
                 }
             }
             // Detect mileage/points accumulation targets (e.g., "刷卡累计1500里程获赠500里程") so they show as miles/points rather than ¥.
@@ -548,7 +553,8 @@ extension AIAnalyzerService {
             if effectiveTarget <= 0 && parsedTiers.isEmpty && (unit == .cny || unit == .usd) {
                 resolvedUnit = .checklist
             } else if effectiveTarget > 0 && unit == .checklist {
-                resolvedUnit = .cny
+                let isUSDSource = combinedSource.contains("USD") || combinedSource.contains("美元") || combinedSource.contains("$")
+                resolvedUnit = isUSDSource ? .usd : .cny
             } else {
                 resolvedUnit = unit
             }
@@ -642,8 +648,9 @@ extension AIAnalyzerService {
     /// to spend their own points without extra bank subsidy, while preserving bonus-point campaigns, expiry alerts,
     /// symbolic-cost rebates (e.g., "6积分兑乘车券享返现"), and premium travel/health perks.
     public static func isRoutinePointsBurnPromo(sourceText: String) -> Bool {
+        // Core net-positive subsidy or urgent expiry cues that override even points-offset mentions.
         let hasNetPositiveOrUrgentCue = sourceText.range(
-            of: #"(加赠|加送|额外送|额外赠|再送|再赠|多送|额外返|双倍积分|多倍积分|\d+倍积分|赠\d*里程|送里程|兑里程|兑换[^\n]{0,10}里程|即将到期|到期提醒|零点到期|满\d+元?立减|立减金|立减券|代金券|优惠券|刷卡金|返现|免费兑换|半价|\d+(?:\.\d+)?折|特惠兑|优惠兑|贵宾厅|接送机|体检|洁牙|洗牙|机票优惠券)"#,
+            of: #"(加赠|加送|额外送|额外赠|再送|再赠|多送|额外返|双倍积分|多倍积分|\d+倍积分|赠\d*里程|送里程|即将到期|到期提醒|零点到期|满\d+元?立减|立减金|刷卡金|返现|免费兑换)"#,
             options: .regularExpression
         ) != nil
         if hasNetPositiveOrUrgentCue {
@@ -651,6 +658,7 @@ extension AIAnalyzerService {
         }
 
         // 1. Standard points-for-cash offset promos ("积分抵现", "积分抵现金", "积分抵扣", "积分当钱花").
+        // Evaluated BEFORE generic coupon/perk exemptions so offset spam mentioning "优惠券" is still rejected.
         let isPointsOffset = sourceText.range(
             of: #"(积分抵现金|积分抵现|积分抵扣|积分当钱花|1000积分抵1元)"#,
             options: .regularExpression
@@ -659,8 +667,18 @@ extension AIAnalyzerService {
             return true
         }
 
+        // High-value non-mall perks (annual fee waivers, hotels, mileage, airport/rail lounges, healthcare)
+        // and explicitly discounted voucher redemptions are worth surfacing.
+        let hasHighValuePerkOrDiscountedVoucherCue = sourceText.range(
+            of: #"(兑里程|兑换[^\n]{0,10}里程|年费|酒店|房晚|高铁|机场|贵宾厅|接送机|体检|洁牙|洗牙|机票|半价|\d+(?:\.\d+)?折|特惠兑|优惠兑|立减券|代金券|优惠券)"#,
+            options: .regularExpression
+        ) != nil
+        if hasHighValuePerkOrDiscountedVoucherCue {
+            return false
+        }
+
         // 2. General high-points (>= 1,000 points or N万 points) routine mall goods exchange without
-        // any bonus/discount/cash-subsidy/premium-perk cue (covers all physical catalog items, not just groceries).
+        // any bonus/discount/cash-subsidy/high-value-perk cue (covers all physical catalog items).
         let isHighPointsGoodsExchange = sourceText.range(
             of: #"(?:\d[\d,]{3,}|\d{1,3}(?:\.\d+)?万)\s*(?:信用卡|银行|消费|账户|个人)?积分\s*(?:即可|可|就能)?(?:兑换|兑|换购)"#,
             options: .regularExpression
@@ -735,8 +753,9 @@ extension AIAnalyzerService {
         }
 
         // 2. Check whether the text asks the user to complete a future spend/enrollment task (Chinese & English).
+        // Do NOT match bare "statement credit" since delivered credit notifications are Rewards, not Campaigns.
         let requiresFutureTask = sourceText.range(
-            of: #"(报名后|点击.*报名|消费进阶|累计消费满|消费满\s*\d+|单笔满\s*\d+|满\s*\d+.*返|满\s*\d+.*减|达标后|笔笔返|每[周月日]消费|每周[一二三四五六日天]|月月刷|月月达标|挑战赛|缴存即可|\benroll\b|\bregister\s+and\s+spend\b|\bspend\s+(?:at\s+least\s+)?(?:\$|USD|US\$|¥|CNY|RMB)?\s*\d|\bstatement\s+credit\b)"#,
+            of: #"(报名后|点击.*报名|消费进阶|累计消费满|消费满\s*\d+|单笔满\s*\d+|满\s*\d+.*返|满\s*\d+.*减|达标后|笔笔返|每[周月日]消费|每周[一二三四五六日天]|月月刷|月月达标|挑战赛|缴存即可|\benroll\b|\bregister\s+and\s+spend\b|\bspend\s+(?:at\s+least\s+)?(?:\$|USD|US\$|¥|CNY|RMB)?\s*\d)"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
 
@@ -782,27 +801,41 @@ extension AIAnalyzerService {
         return tiers.sorted { $0.targetValue < $1.targetValue }
     }
 
+    /// Bounds a target value safely before rounding to `Int64` so malformed OCR numbers never trap.
+    private static func safeTargetKey(_ value: Double) -> Int64? {
+        guard value.isFinite, value > 0, value <= 1_000_000_000 else { return nil }
+        return Int64(value.rounded())
+    }
+
     /// Deterministically extracts explicit multi-tier threshold->reward clauses from source text
-    /// (e.g., "满5000元赠20元刷卡金，满20000元赠88元刷卡金" or "满1万元赠30元刷卡金，满2万元赠88元刷卡金"),
+    /// (e.g., "满5000元赠20元刷卡金，满20000元赠88元刷卡金" or "满1万元赠30元刷卡金、满2万元赠88元刷卡金"),
     /// protecting against small-model `万` unit drops or omitted/hallucinated tiers.
-    /// Returns a non-empty array only when at least 2 distinct tiers are explicitly present.
+    /// Groups candidates by normalized unit (`cny`, `usd`, `count`) and returns a non-empty array
+    /// only when at least 2 distinct tiers of the SAME unit are explicitly present.
     public static func extractDeterministicCampaignTiers(from text: String) -> [CampaignTier] {
         guard !text.isEmpty,
               let regex = try? NSRegularExpression(
-                  pattern: #"(?:累计|单笔)?(?:消费|刷卡|支付)?\s*(?:满|达)\s*(\d[\d,]*(?:\.\d+)?)\s*(万|千)?\s*(?:元|人民币|RMB|CNY|美元|USD|笔|次)\s*(?:即可|可)?\s*(?:获赠|赠送|赠|送|返现|返|享|领|领取|得|立减)\s*([^\n，,。；;]{2,24})"#,
+                  pattern: #"(累计|单笔)?(?:消费|刷卡|支付)?\s*(?:满|达)\s*(\d[\d,]*(?:\.\d+)?)\s*(万|千)?\s*(元|人民币|RMB|CNY|美元|USD|笔|次)\s*(?:即可|可)?\s*(?:获赠|赠送|赠|送|返现|返|享|领|领取|得|立减)\s*([^\n，,。；;、/或]{2,24}?)(?=(?:[，,。；;、/\s]|或|(?:累计|单笔)?(?:消费|刷卡|支付)?(?:满|达)|$))"#,
                   options: [.caseInsensitive]
               ) else {
             return []
         }
         let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
-        var byTarget: [Int: CampaignTier] = [:]
+        struct RawTierMatch {
+            let scope: String
+            let unit: ProgressUnit
+            let key: Int64
+            let tier: CampaignTier
+        }
+        var rawMatches: [RawTierMatch] = []
         for match in regex.matches(in: text, range: nsRange) {
-            guard let numRange = Range(match.range(at: 1), in: text),
-                  let rewardRange = Range(match.range(at: 3), in: text) else { continue }
+            guard let numRange = Range(match.range(at: 2), in: text),
+                  let unitRange = Range(match.range(at: 4), in: text),
+                  let rewardRange = Range(match.range(at: 5), in: text) else { continue }
             let rawNum = String(text[numRange]).replacingOccurrences(of: ",", with: "")
-            guard var val = Double(rawNum), val > 0 else { continue }
-            if match.range(at: 2).location != NSNotFound,
-               let multRange = Range(match.range(at: 2), in: text) {
+            guard var val = Double(rawNum), val.isFinite, val > 0 else { continue }
+            if match.range(at: 3).location != NSNotFound,
+               let multRange = Range(match.range(at: 3), in: text) {
                 let mult = String(text[multRange])
                 if mult == "万" {
                     val *= 10_000
@@ -810,20 +843,49 @@ extension AIAnalyzerService {
                     val *= 1_000
                 }
             }
+            guard let key = safeTargetKey(val) else { continue }
+            let unitStr = String(text[unitRange]).lowercased()
+            let normalizedUnit: ProgressUnit = {
+                if unitStr.contains("usd") || unitStr.contains("美元") { return .usd }
+                if unitStr == "笔" || unitStr == "次" { return .count }
+                return .cny
+            }()
+            let scope: String = (match.range(at: 1).location != NSNotFound
+                ? Range(match.range(at: 1), in: text).map { String(text[$0]) }
+                : nil) ?? ""
             let reward = String(text[rewardRange])
-                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "！!。，,；;")))
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "！!。，,；;、/")))
             guard !reward.isEmpty else { continue }
-            let key = Int(val.rounded())
-            if let existing = byTarget[key] {
-                if reward.count > existing.rewardDescription.count {
-                    byTarget[key] = CampaignTier(targetValue: val, rewardDescription: reward)
+            rawMatches.append(RawTierMatch(
+                scope: scope,
+                unit: normalizedUnit,
+                key: key,
+                tier: CampaignTier(targetValue: val, rewardDescription: reward)
+            ))
+        }
+
+        // Group by unit and pick the strongest single-unit bucket with >= 2 distinct thresholds.
+        // If a unit mixes "单笔" (per-transaction qualifier) with "累计"/unscoped cumulative tiers, drop "单笔".
+        let grouped = Dictionary(grouping: rawMatches, by: \.unit)
+        var bestTiers: [CampaignTier] = []
+        for (_, items) in grouped {
+            let hasCumulativeOrUnscoped = items.contains { $0.scope != "单笔" }
+            let filtered = hasCumulativeOrUnscoped ? items.filter { $0.scope != "单笔" } : items
+            var byTarget: [Int64: CampaignTier] = [:]
+            for item in filtered {
+                if let existing = byTarget[item.key] {
+                    if item.tier.rewardDescription.count > existing.rewardDescription.count {
+                        byTarget[item.key] = item.tier
+                    }
+                } else {
+                    byTarget[item.key] = item.tier
                 }
-            } else {
-                byTarget[key] = CampaignTier(targetValue: val, rewardDescription: reward)
+            }
+            if byTarget.count >= 2 && byTarget.count > bestTiers.count {
+                bestTiers = byTarget.values.sorted { $0.targetValue < $1.targetValue }
             }
         }
-        guard byTarget.count >= 2 else { return [] }
-        return byTarget.values.sorted { $0.targetValue < $1.targetValue }
+        return bestTiers
     }
 
     public static func isPlaceholderURL(_ raw: String) -> Bool {
@@ -1118,21 +1180,36 @@ extension AIAnalyzerService {
             }
         }
 
-        // 2b. English spend-amount thresholds (e.g., "spend $800 USD", "spend USD 500", "spend ¥3,000").
+        // 2b. English spend-amount thresholds (e.g., "spend $800 USD", "spend 800 USD", "spend ¥3,000").
+        // Word boundary `\b` prevents matching "surcharge $50" or "recharge $20".
         if let engSpendRegex = try? NSRegularExpression(
-            pattern: #"(?:spend|purchase|charge)\s+(?:at\s+least\s+)?(\$|USD\s*|US\$\s*|¥|CNY\s*|RMB\s*)(\d[\d,]*(?:\.\d+)?)\s*(USD|CNY|RMB)?"#,
+            pattern: #"\b(?:spend|purchase|charge)\s+(?:at\s+least\s+)?(?:(\$|USD\s*|US\$\s*|¥|CNY\s*|RMB\s*)(\d[\d,]*(?:\.\d+)?)(?:\s*(USD|CNY|RMB))?|(\d[\d,]*(?:\.\d+)?)\s*(USD|CNY|RMB)\b)"#,
             options: [.caseInsensitive]
         ) {
             var usdValues: [Double] = []
             var cnyValues: [Double] = []
             for match in engSpendRegex.matches(in: cleanedText, range: nsRange) {
-                guard let currRange = Range(match.range(at: 1), in: cleanedText),
-                      let numRange = Range(match.range(at: 2), in: cleanedText) else { continue }
-                let rawNum = String(cleanedText[numRange]).replacingOccurrences(of: ",", with: "")
-                guard let val = Double(rawNum), val > 0 else { continue }
-                let currPrefix = String(cleanedText[currRange]).lowercased()
-                let currSuffix = (match.range(at: 3).location != NSNotFound ? Range(match.range(at: 3), in: cleanedText).map { String(cleanedText[$0]).lowercased() } : nil) ?? ""
-                if currPrefix.contains("¥") || currPrefix.contains("cny") || currPrefix.contains("rmb") || currSuffix.contains("cny") || currSuffix.contains("rmb") {
+                let rawNum: String
+                let currHint: String
+                if match.range(at: 2).location != NSNotFound,
+                   let currRange = Range(match.range(at: 1), in: cleanedText),
+                   let numRange = Range(match.range(at: 2), in: cleanedText) {
+                    rawNum = String(cleanedText[numRange]).replacingOccurrences(of: ",", with: "")
+                    let prefix = String(cleanedText[currRange]).lowercased()
+                    let suffix = (match.range(at: 3).location != NSNotFound
+                        ? Range(match.range(at: 3), in: cleanedText).map { String(cleanedText[$0]).lowercased() }
+                        : nil) ?? ""
+                    currHint = "\(prefix) \(suffix)"
+                } else if match.range(at: 4).location != NSNotFound,
+                          let numRange = Range(match.range(at: 4), in: cleanedText),
+                          let suffixRange = Range(match.range(at: 5), in: cleanedText) {
+                    rawNum = String(cleanedText[numRange]).replacingOccurrences(of: ",", with: "")
+                    currHint = String(cleanedText[suffixRange]).lowercased()
+                } else {
+                    continue
+                }
+                guard let val = Double(rawNum), val.isFinite, val > 0, val <= 1_000_000_000 else { continue }
+                if currHint.contains("¥") || currHint.contains("cny") || currHint.contains("rmb") {
                     cnyValues.append(val)
                 } else {
                     usdValues.append(val)

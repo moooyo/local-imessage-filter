@@ -64,6 +64,17 @@ public enum SyncMergeService {
             redirect.mergedIntoID = winnerTarget
             redirect.updatedAt = latestUpdatedAt
             redirect.hlcTimestamp = latestHLC
+            // Strip child collections so merged redirect tombstones never re-introduce duplicate child PKs or pin attachments.
+            redirect.actionEntries = []
+            redirect.associatedSources = []
+            redirect.imageFilePaths = []
+            if var redirectCampaign = redirect.campaign {
+                redirectCampaign.progressEvents = []
+                redirectCampaign.tiers = []
+                redirectCampaign.linkedRewardDealIDs = []
+                redirectCampaign.completedCycles = []
+                redirect.campaign = redirectCampaign
+            }
             return redirect
         }
 
@@ -155,6 +166,15 @@ public enum SyncMergeService {
             )
             merged.campaign = mergedCampaign
             merged.lifecycle = .campaign(mergedCampaignLifecycle)
+        }
+
+        // Preserve an explicit restore's cleared `expireTime = nil` over a lower-restoreEpoch peer's
+        // stale past `expireTime` so restored expired deals never snap back to Expired after sync.
+        if local.restoreEpoch != remote.restoreEpoch, merged.lifecycle.isActionable {
+            let higherRestoreSide = local.restoreEpoch > remote.restoreEpoch ? local : remote
+            if higherRestoreSide.expireTime == nil {
+                merged.expireTime = nil
+            }
         }
 
         merged.restoreEpoch = winningRestoreEpoch

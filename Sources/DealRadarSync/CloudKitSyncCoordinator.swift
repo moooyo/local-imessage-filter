@@ -26,6 +26,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
     private var _syncEngine: CKSyncEngine?
     private var _status: CloudKitSyncStatus = .idle
     private var _subscriberTask: Task<Void, Never>?
+    private var _lifecycleGeneration: UInt64 = 0
 
     /// Invoked whenever remote CloudKit changes are merged into local storage so UI stores can refresh.
     public var onRemoteDealsApplied: (@Sendable ([DealItem]) -> Void)?
@@ -74,9 +75,16 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
     /// Starts the underlying `CKSyncEngine` using the persisted state serialization (if any),
     /// and attaches the automatic `DealRepository.changes()` subscriber.
     public func start() async throws {
+        let myGen: UInt64 = stateLock.withLock {
+            _lifecycleGeneration &+= 1
+            return _lifecycleGeneration
+        }
+
         guard Self.hasCloudKitEntitlement() else {
             let reason = "当前开发包尚未嵌入 iCloud/CloudKit Entitlements（需使用带 Provisioning Profile 的 Xcode 签名包启用）"
-            updateStatus(.unavailable(reason))
+            if stateLock.withLock({ _lifecycleGeneration == myGen }) {
+                updateStatus(.unavailable(reason))
+            }
             throw NSError(domain: "DealRadar.Sync", code: 403, userInfo: [NSLocalizedDescriptionKey: reason])
         }
 
@@ -87,19 +95,22 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
             try? JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: data)
         }
 
-        let config = CKSyncEngine.Configuration(
-            database: privateDB,
-            stateSerialization: savedState,
-            delegate: self
-        )
-        let engine = CKSyncEngine(config)
-        stateLock.withLock {
+        // Abort if `stop()` or a newer `start()` ran while loading persisted state.
+        let stillCurrent = stateLock.withLock { () -> Bool in
+            guard _lifecycleGeneration == myGen else { return false }
+            let config = CKSyncEngine.Configuration(
+                database: privateDB,
+                stateSerialization: savedState,
+                delegate: self
+            )
+            let engine = CKSyncEngine(config)
             self._syncEngine = engine
+            engine.state.add(pendingDatabaseChanges: [
+                .saveZone(CKRecordZone(zoneID: DealRecordCodec.zoneID))
+            ])
+            return true
         }
-
-        engine.state.add(pendingDatabaseChanges: [
-            .saveZone(CKRecordZone(zoneID: DealRecordCodec.zoneID))
-        ])
+        guard stillCurrent else { return }
 
         attachRepositorySubscriber()
         await enqueueLocalDirtyDeals()
@@ -110,6 +121,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
     /// when the user disables iCloud private sync in Settings.
     public func stop() {
         stateLock.withLock {
+            _lifecycleGeneration &+= 1
             _subscriberTask?.cancel()
             _subscriberTask = nil
             _syncEngine = nil
@@ -237,7 +249,10 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
 
     /// Triggers an immediate fetch + send cycle plus tombstone and attachment GC maintenance.
     public func syncNow() async {
-        guard let engine = stateLock.withLock({ _syncEngine }) else {
+        let snapshot: (engine: CKSyncEngine?, gen: UInt64) = stateLock.withLock {
+            (_syncEngine, _lifecycleGeneration)
+        }
+        guard let engine = snapshot.engine else {
             updateStatus(.unavailable("CloudKit 同步引擎尚未启动"))
             return
         }
@@ -246,19 +261,26 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         await enqueuePendingOutboundInboxTasks()
         do {
             try await engine.fetchChanges()
+            guard stateLock.withLock({ _lifecycleGeneration == snapshot.gen }) else { return }
             try await engine.sendChanges()
+            guard stateLock.withLock({ _lifecycleGeneration == snapshot.gen }) else { return }
             let thirtyDaysAgo = Date().addingTimeInterval(-30 * 86_400)
             _ = try? await repository.purgeSyncedTombstones(olderThan: thirtyDaysAgo)
             _ = try? await repository.attachments.runGarbageCollection()
-            updateStatus(.succeeded(Date()))
+            if stateLock.withLock({ _lifecycleGeneration == snapshot.gen }) {
+                updateStatus(.succeeded(Date()))
+            }
         } catch {
-            updateStatus(.failed(error.localizedDescription))
+            if stateLock.withLock({ _lifecycleGeneration == snapshot.gen }) {
+                updateStatus(.failed(error.localizedDescription))
+            }
         }
     }
 
     // MARK: - CKSyncEngineDelegate
 
     public func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
+        guard stateLock.withLock({ _syncEngine === syncEngine }) else { return }
         switch event {
         case .stateUpdate(let stateUpdate):
             if let data = try? JSONEncoder().encode(stateUpdate.stateSerialization) {
@@ -417,6 +439,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         _ context: CKSyncEngine.SendChangesContext,
         syncEngine: CKSyncEngine
     ) async -> CKSyncEngine.RecordZoneChangeBatch? {
+        guard stateLock.withLock({ _syncEngine === syncEngine }) else { return nil }
         let scope = context.options.scope
         let pending = syncEngine.state.pendingRecordZoneChanges.filter { scope.contains($0) }
         guard !pending.isEmpty else { return nil }
