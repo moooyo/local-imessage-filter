@@ -215,17 +215,36 @@ extension AIAnalyzerService {
         settings: AppSettings
     ) async -> [Result<Bool, Error>] {
         guard !items.isEmpty else { return [] }
+
+        // Deterministic pre-filter: pure transaction/balance alerts skip Stage-1 Cloud API calls entirely.
+        var finalResults: [Result<Bool, Error>?] = Array(repeating: nil, count: items.count)
+        var llmIndices: [Int] = []
+        var llmItems: [(sender: String, text: String)] = []
+        for (idx, item) in items.enumerated() {
+            if Self.isPureTransactionNotification(sender: item.sender, text: item.text) {
+                finalResults[idx] = .success(false)
+            } else {
+                llmIndices.append(idx)
+                llmItems.append(item)
+            }
+        }
+        if llmItems.isEmpty {
+            return finalResults.map { $0 ?? .success(false) }
+        }
+
         let apiKey = KeychainService.loadAPIKey(for: settings.cloudProvider)
         if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             let err = NSError(domain: "DealRadar.AI", code: 401, userInfo: [
                 NSLocalizedDescriptionKey: "尚未配置 \(settings.cloudProvider.displayName) 的 API Key，请前往「设置 → AI 引擎」填写"
             ])
-            return Array(repeating: .failure(err), count: items.count)
+            for idx in llmIndices { finalResults[idx] = .failure(err) }
+            return finalResults.map { $0 ?? .failure(err) }
         }
 
-        if items.count == 1 {
-            let singleBody = Self.formatFencedBatchMessages(items)
-            return [await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings)]
+        if llmItems.count == 1 {
+            let singleBody = Self.formatFencedBatchMessages(llmItems)
+            finalResults[llmIndices[0]] = await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings)
+            return finalResults.map { $0 ?? .success(false) }
         }
 
         // Keep system prompt static across batches of the same chunk size so prompt caching stays warm.
@@ -235,7 +254,7 @@ extension AIAnalyzerService {
         只返回命中目标优惠的 id 整数数组（全部非目标优惠时返回空数组 []）。严格只输出合法 JSON 对象：
         {"hits": [2, 5]}
         """
-        let userText = "<messages count=\"\(items.count)\">\n\(Self.formatFencedBatchMessages(items))\n</messages>"
+        let userText = "<messages count=\"\(llmItems.count)\">\n\(Self.formatFencedBatchMessages(llmItems))\n</messages>"
 
         do {
             let raw = try await invokeCloudProvider(
@@ -244,41 +263,40 @@ extension AIAnalyzerService {
                 systemPrompt: systemPrompt,
                 userText: userText,
                 imageURLs: [],
-                maxTokens: max(128, items.count * 10),
+                maxTokens: max(128, llmItems.count * 10),
                 schemaName: "batch_triage",
                 jsonSchema: CloudJSONSchemaSpec.batchTriage()
             )
             let payload = try decodeJSONWithQuoteRepair(CloudBatchTriagePayload.self, from: raw)
             if let hits = payload.hits {
-                let hitSet = Set(hits.filter { $0 >= 1 && $0 <= items.count })
-                return (1...items.count).map { .success(hitSet.contains($0)) }
+                let hitSet = Set(hits.filter { $0 >= 1 && $0 <= llmItems.count })
+                for (pos, origIdx) in llmIndices.enumerated() {
+                    finalResults[origIdx] = .success(hitSet.contains(pos + 1))
+                }
+                return finalResults.map { $0 ?? .success(false) }
             }
             if let mappedItems = payload.items {
                 var mapped: [Int: Bool] = [:]
-                for item in mappedItems where item.id >= 1 && item.id <= items.count {
+                for item in mappedItems where item.id >= 1 && item.id <= llmItems.count {
                     mapped[item.id] = item.isDeal
                 }
-                var results: [Result<Bool, Error>] = []
-                results.reserveCapacity(items.count)
-                for idx in 0..<items.count {
-                    if let verdict = mapped[idx + 1] {
-                        results.append(.success(verdict))
+                for (pos, origIdx) in llmIndices.enumerated() {
+                    if let verdict = mapped[pos + 1] {
+                        finalResults[origIdx] = .success(verdict)
                     } else {
-                        let singleBody = Self.formatFencedBatchMessages([items[idx]])
-                        results.append(await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings))
+                        let singleBody = Self.formatFencedBatchMessages([llmItems[pos]])
+                        finalResults[origIdx] = await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings)
                     }
                 }
-                return results
+                return finalResults.map { $0 ?? .success(false) }
             }
             throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "批量快筛缺少 hits 字段"])
         } catch {
-            var results: [Result<Bool, Error>] = []
-            results.reserveCapacity(items.count)
-            for item in items {
-                let singleBody = Self.formatFencedBatchMessages([item])
-                results.append(await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings))
+            for (pos, origIdx) in llmIndices.enumerated() {
+                let singleBody = Self.formatFencedBatchMessages([llmItems[pos]])
+                finalResults[origIdx] = await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings)
             }
-            return results
+            return finalResults.map { $0 ?? .success(false) }
         }
     }
 

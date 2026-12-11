@@ -52,6 +52,27 @@ public final class AIAnalyzerService: Sendable {
         overrideMode: AIEngineMode? = nil,
         skipStage1Triage: Bool = true
     ) async throws -> DealAnalysisResult {
+        // Zero-cost deterministic short-circuit for pure transaction/balance/credit-limit SMS (zero AI tokens, zero false positives).
+        if input.imageURLs.isEmpty && Self.isPureTransactionNotification(sender: input.sender, text: input.text) {
+            return DealAnalysisResult(
+                isDeal: false,
+                offerKind: .reward,
+                confidence: 0.99,
+                reason: "普通消费/交易变动提醒，无优惠或活动信息",
+                issuerName: "",
+                domain: .bank,
+                title: "",
+                benefitSummary: "",
+                conditions: [],
+                startTime: nil,
+                expireTime: nil,
+                rawTimeText: "",
+                actionEntries: [],
+                needsReview: false,
+                ocrText: "",
+                providerName: "Deterministic Transaction Guard"
+            )
+        }
         let activeMode = overrideMode ?? settings.aiEngineMode
         async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
         async let qrTask = VisionOCRService.detectQRCodes(from: input.imageURLs)

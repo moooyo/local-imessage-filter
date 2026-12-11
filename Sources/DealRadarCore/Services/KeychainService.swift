@@ -3,6 +3,73 @@ import Security
 
 public enum KeychainService {
     private static let serviceName = "com.dealradar.macos.apikeys"
+    private static let airlineCredentialServiceName = "com.dealradar.airline.credentials"
+
+    // MARK: - Airline API Session Credentials (Strictly Device-Local Keychain)
+
+    public static func saveAirlineCredential(_ credential: AirlineAuthSessionCredential, for issuerName: String) throws {
+        let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(credential)
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: airlineCredentialServiceName,
+            kSecAttrAccount as String: canonical
+        ]
+        SecItemDelete(query as CFDictionary)
+
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to save airline credential to Keychain (OSStatus \(status))."
+            ])
+        }
+    }
+
+    public static func loadAirlineCredential(for issuerName: String) -> AirlineAuthSessionCredential? {
+        let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: airlineCredentialServiceName,
+            kSecAttrAccount as String: canonical,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else {
+            return nil
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(AirlineAuthSessionCredential.self, from: data)
+    }
+
+    public static func deleteAirlineCredential(for issuerName: String) {
+        let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: airlineCredentialServiceName,
+            kSecAttrAccount as String: canonical
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    public static func deleteAllAirlineCredentials() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: airlineCredentialServiceName
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    // MARK: - Cloud AI API Keys
 
     public static func saveAPIKey(_ key: String, for provider: CloudAPIProvider) throws {
         let account = provider.rawValue

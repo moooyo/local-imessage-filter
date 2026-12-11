@@ -328,6 +328,7 @@ extension DealStore {
         selectedDealID = nil
         selectedLogID = nil
         selectedDestination = .pendingRewards
+        KeychainService.deleteAllAirlineCredentials()
         Task { [repository] in
             try? await repository.resetAllData()
         }

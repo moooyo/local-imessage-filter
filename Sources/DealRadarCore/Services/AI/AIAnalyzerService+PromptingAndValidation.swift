@@ -293,10 +293,25 @@ extension AIAnalyzerService {
             effectiveReason = "原文为普通零售/商品促销而非支付渠道优惠"
         }
 
+        // Reject pure settled transaction/balance/credit-limit alerts (e.g. "尾号9043消费2600.00元，当前可用额度70685.04元")
+        // that contain zero deal/promo/reward cues. Hybrid spend+promo SMS still pass.
+        if effectiveIsDeal && input.imageURLs.isEmpty && ocrText.isEmpty
+            && Self.isPureTransactionNotification(sender: input.sender, text: input.text) {
+            effectiveIsDeal = false
+            effectiveReason = "普通消费/交易变动提醒，无优惠或活动信息"
+        }
+
         // Reject routine points-burn promos (e.g. "积分抵现/积分抵扣", "4800积分兑大米") that offer no net incremental subsidy.
         if effectiveIsDeal && Self.isRoutinePointsBurnPromo(sourceText: combinedSourceForGuard) {
             effectiveIsDeal = false
             effectiveReason = "常规消耗自有积分抵现或兑换普通商品，无额外净增量补贴"
+        }
+
+        // Reject contradictory ultra-low-confidence positive verdicts (e.g. model emits `isDeal=true, confidence=0.0`).
+        let clampedConfidenceEarly = min(1.0, max(0.0, confidence))
+        if effectiveIsDeal && clampedConfidenceEarly < 0.35 {
+            effectiveIsDeal = false
+            effectiveReason = "AI 置信度过低（\(Int((clampedConfidenceEarly * 100).rounded()))%），已拦截疑似误判"
         }
 
         // Enforce domain scope configured by the user.
@@ -656,6 +671,42 @@ extension AIAnalyzerService {
     }
 
     // MARK: - Deterministic Guardrail Predicates & Parsers
+
+    /// Deterministically identifies pure bank/payment transaction alerts (spend, refund, balance, credit limit,
+    /// repayment, bill notices) that carry ZERO deal, reward, discount, rebate, or campaign cues.
+    /// Hybrid messages that append an offer/campaign footer (e.g. "消费500元...【活动】本月消费满3000返100元")
+    /// or instant discount ("随机立减5元") always return `false` so real deals are never dropped.
+    public static func isPureTransactionNotification(sender: String, text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        // 1. Any explicit deal / reward / discount / campaign / perk / mileage cue disqualifies pure-transaction rejection.
+        let dealCuePattern = #"(?:优惠|满减|立减|立减金|刷卡金|消费金|红包|返现|返利|代金券|优惠券|抵扣券|免单|免费领|领取|领券|抽奖|中奖|达标|报名|活动|特惠|补贴|免息|多倍积分|双倍积分|翻倍|赠|送|礼遇|权益|贵宾厅|接送机|折扣|\d+(?:\.\d+)?折|里程|cash\s*back|statement\s*credit|rebate|voucher|coupon|bonus\s*(?:points|miles)|reward|offer|promo|discount)"#
+        if trimmed.range(of: dealCuePattern, options: [.regularExpression, .caseInsensitive]) != nil {
+            return false
+        }
+
+        // 2. Directly recognized as a settled spend/refund transaction alert by `TransactionExtractorService`.
+        if TransactionExtractorService.extract(
+            sender: sender,
+            text: trimmed,
+            receivedAt: Date(),
+            sourceMessageID: "tx-guard"
+        ) != nil {
+            return true
+        }
+
+        // 3. Routine balance / credit-limit / repayment / bill / transfer / declined alerts without deal cues.
+        let hasBankCardOrAccountCue = trimmed.range(
+            of: #"(?:尾号\s*\d{4}|信用卡|龙卡|借记卡|储蓄卡|贷记卡|银行卡|账户|一卡通)"#,
+            options: .regularExpression
+        ) != nil
+        let hasRoutineAlertCue = trimmed.range(
+            of: #"(?:当前可用额度|可用信用额度|活期余额|账户余额|消费\s*\d|支出\s*\d|扣款\s*\d|还款成功|自动还款|本期账单|账单已出|最低还款|转入\s*\d|存入\s*\d|交易失败|余额不足)"#,
+            options: .regularExpression
+        ) != nil
+        return hasBankCardOrAccountCue && hasRoutineAlertCue
+    }
 
     /// Rejects routine points-burn marketing (e.g., "积分抵现金/积分抵扣", "4800积分兑大米/牙膏") that asks the user
     /// to spend their own points without extra bank subsidy, while preserving bonus-point campaigns, expiry alerts,

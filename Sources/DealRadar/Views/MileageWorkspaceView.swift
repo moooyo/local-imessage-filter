@@ -308,19 +308,21 @@ struct MileageAccountDetailView: View {
                     .foregroundStyle(.secondary)
             }
 
+            let savedCredential = KeychainService.loadAirlineCredential(for: account.issuerName)
+            let hasDirectAPI = savedCredential?.hasDirectAPIEndpoints == true
             FlowLayout(spacing: 8) {
                 Button {
                     showWebScraperSheet = true
                 } label: {
                     Label(
-                        account.sessionStatus == .active ? "打开官网页核对" : "登录官网并抓取",
-                        systemImage: "safari"
+                        hasDirectAPI ? "重新登录 / 更新接口" : (account.sessionStatus == .active ? "打开官网页核对" : "登录并提取 Token"),
+                        systemImage: hasDirectAPI ? "key.fill" : "safari"
                     )
                 }
                 .buttonStyle(.glassProminent)
                 .controlSize(.small)
 
-                if account.preset?.mileagePageURL != nil {
+                if account.preset?.mileagePageURL != nil || hasDirectAPI {
                     Button {
                         Task { await store.silentRefreshMileageAccount(account.id) }
                     } label: {
@@ -328,9 +330,9 @@ struct MileageAccountDetailView: View {
                             if isRefreshing {
                                 ProgressView().controlSize(.mini)
                             } else {
-                                Image(systemName: "arrow.clockwise")
+                                Image(systemName: hasDirectAPI ? "bolt.horizontal.circle" : "arrow.clockwise")
                             }
-                            Text(isRefreshing ? "静默刷新中…" : "一键静默刷新")
+                            Text(isRefreshing ? "刷新中…" : (hasDirectAPI ? "直连 API 刷新（\(savedCredential?.endpoints.count ?? 0)接口）" : "一键静默刷新"))
                         }
                     }
                     .buttonStyle(.glass)
@@ -603,9 +605,10 @@ struct AirlineWebScraperSheet: View {
     @State private var isLoadingPage: Bool = false
     @State private var isExtracting: Bool = false
     @State private var capturedSnapshot: ParsedMileageSnapshot?
+    @State private var capturedCredential: AirlineAuthSessionCredential?
     @State private var editableBalanceText: String = ""
     @State private var editableTierText: String = ""
-    @State private var statusMessage: String = "请先在下方官网页面完成扫码或验证码登录，进入「我的里程 / 积分查询」页后点击右上角「抓取当前页」。"
+    @State private var statusMessage: String = "请先在下方官网页面完成扫码或验证码登录，进入「我的里程 / 积分查询」页后点击右上角「提取 Token 与里程」。"
 
     var body: some View {
         VStack(spacing: 0) {
@@ -682,8 +685,13 @@ struct AirlineWebScraperSheet: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.orange)
                     }
+                    if let cred = capturedCredential, cred.hasDirectAPIEndpoints {
+                        Label("已提取 \(cred.endpoints.count) 个 API · \(cred.cookies.count) Cookie", systemImage: "key.fill")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    Button("确认入账") {
+                    Button("确认入账并保存 Token") {
                         commitCapturedSnapshot(snapshot)
                     }
                     .buttonStyle(.glassProminent)
@@ -705,17 +713,33 @@ struct AirlineWebScraperSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("清除本航司 Cookie") {
+                    if KeychainService.loadAirlineCredential(for: account.issuerName) != nil || capturedCredential != nil {
+                        Button("复制脱敏接口") {
+                            if let cred = capturedCredential {
+                                try? KeychainService.saveAirlineCredential(cred, for: account.issuerName)
+                            }
+                            if let diag = AirlineMileageAPIClient.sanitizedAPIDiagnostic(for: account.issuerName) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(diag, forType: .string)
+                                statusMessage = "已复制脱敏接口结构（不含任何 Cookie、Token 或个人卡号）。"
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .foregroundStyle(Color.accentColor)
+                    }
+                    Button("清除凭证与 Cookie") {
                         Task {
                             await AirlineWebScraper.clearSession(for: account.issuerName)
                             AirlineWebScraper.clearLastCapturedURL(for: account.id)
+                            capturedCredential = nil
                             try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .unlinked)
                             if let portal = account.preset?.mileagePageURL ?? account.preset?.portalURL {
                                 webViewHolder.webView?.load(URLRequest(url: portal))
                             } else {
                                 webViewHolder.webView?.reload()
                             }
-                            statusMessage = "已清除本航司本地会话 Cookie，请重新登录。"
+                            statusMessage = "已清除本机 Keychain 凭证与 Cookie，请重新登录。"
                         }
                     }
                     .buttonStyle(.borderless)
@@ -746,7 +770,8 @@ struct AirlineWebScraperSheet: View {
         isExtracting = true
         defer { isExtracting = false }
 
-        let payload = await AirlineWebScraper.extractPayload(from: webView)
+        let payload = await AirlineWebScraper.extractPayload(from: webView, issuerName: account.issuerName)
+        capturedCredential = payload.capturedCredential
         let snapshot = await store.aiAnalyzer.analyzeMileageSnapshot(
             account: account,
             text: payload.visibleText,
@@ -757,9 +782,14 @@ struct AirlineWebScraperSheet: View {
             capturedSnapshot = snapshot
             editableBalanceText = snapshot.availableBalance.map { String(format: "%.0f", $0) } ?? ""
             editableTierText = snapshot.tierName ?? account.tierName
-            statusMessage = "已成功抓取页面数据，请核对上方数字后点击「确认入账」。"
+            if let cred = payload.capturedCredential, cred.hasDirectAPIEndpoints {
+                statusMessage = "已识别余额并提取 \(cred.endpoints.count) 个官方 API 与本地凭证，确认后后续将直接调 API 刷新。"
+            } else {
+                statusMessage = "已识别页面余额，请核对上方数字后点击「确认入账并保存 Token」。"
+            }
         } else {
-            statusMessage = "当前页未检测到可用里程余额（捕获接口 \(payload.interceptedJSONBlobs.count) 条）。请切换到航司「我的里程 / 积分明细」页面后再点一次「抓取当前页」。"
+            let epCount = payload.capturedCredential?.endpoints.count ?? 0
+            statusMessage = "当前页未检测到可用里程余额（捕获接口 \(payload.interceptedJSONBlobs.count) 条，有效端点 \(epCount) 个）。请切换到航司「我的里程 / 积分明细」页后再点一次。"
         }
     }
 
@@ -767,6 +797,10 @@ struct AirlineWebScraperSheet: View {
         let cleaned = editableBalanceText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
         guard let val = Double(cleaned) else { return }
         AirlineWebScraper.saveLastCapturedURL(webViewHolder.webView?.url, for: account.id)
+        if let cred = capturedCredential {
+            try? KeychainService.saveAirlineCredential(cred, for: account.issuerName)
+        }
+        let hasDirectAPI = capturedCredential?.hasDirectAPIEndpoints == true
         store.recordMileageCheckpoint(
             accountID: account.id,
             balance: max(0, val),
@@ -776,8 +810,8 @@ struct AirlineWebScraperSheet: View {
             memberNumberMasked: snapshot.memberNumberMasked,
             expiringBatches: snapshot.expiringBatches,
             replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
-            note: snapshot.summaryNote.isEmpty ? "官网会话核对" : snapshot.summaryNote,
-            sourceLabel: "官网会话抓取"
+            note: snapshot.summaryNote.isEmpty ? (hasDirectAPI ? "登录提取 Token 并核对" : "官网会话核对") : snapshot.summaryNote,
+            sourceLabel: hasDirectAPI ? "Token / API 核对" : "官网会话抓取"
         )
         dismiss()
     }

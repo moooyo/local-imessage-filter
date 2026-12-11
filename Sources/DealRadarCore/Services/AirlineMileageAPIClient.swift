@@ -1,0 +1,427 @@
+import Foundation
+
+/// Serializable HTTP cookie snapshot captured from an authenticated local `WKHTTPCookieStore`
+/// and persisted strictly inside the device-local Keychain (`ThisDeviceOnly`).
+public struct StoredHTTPCookie: Codable, Hashable, Sendable {
+    public var name: String
+    public var value: String
+    public var domain: String
+    public var path: String
+    public var expiresDate: Date?
+    public var isSecure: Bool
+    public var isHTTPOnly: Bool
+
+    public init(
+        name: String,
+        value: String,
+        domain: String,
+        path: String = "/",
+        expiresDate: Date? = nil,
+        isSecure: Bool = true,
+        isHTTPOnly: Bool = false
+    ) {
+        self.name = name
+        self.value = value
+        self.domain = domain.lowercased()
+        self.path = path.isEmpty ? "/" : path
+        self.expiresDate = expiresDate
+        self.isSecure = isSecure
+        self.isHTTPOnly = isHTTPOnly
+    }
+
+    public init(from cookie: HTTPCookie) {
+        self.name = cookie.name
+        self.value = cookie.value
+        self.domain = cookie.domain.lowercased()
+        self.path = cookie.path
+        self.expiresDate = cookie.expiresDate
+        self.isSecure = cookie.isSecure
+        self.isHTTPOnly = cookie.isHTTPOnly
+    }
+
+    public func matches(url: URL, now: Date = Date()) -> Bool {
+        if let expiresDate, expiresDate <= now { return false }
+        if isSecure, url.scheme?.lowercased() != "https" { return false }
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        let normalizedDomain = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
+        let domainMatches = (host == normalizedDomain) || host.hasSuffix(".\(normalizedDomain)")
+        guard domainMatches else { return false }
+        let reqPath = url.path.isEmpty ? "/" : url.path
+        return reqPath == path || reqPath.hasPrefix(path.hasSuffix("/") ? path : path + "/") || path == "/"
+    }
+}
+
+/// Official airline JSON API endpoint observed passively during an authenticated WebView session
+/// so subsequent refreshes can query the API directly over `URLSession` without rendering HTML/JS.
+public struct AirlineCapturedEndpoint: Codable, Hashable, Sendable {
+    public var urlString: String
+    public var method: String
+    public var requestBody: String?
+    public var contentType: String?
+    public var extraHeaders: [String: String]
+    public var capturedAt: Date
+    public var responseSchemaSummary: String
+    public var parsedBalancePreview: Double?
+    public var parsedBatchCount: Int
+
+    public init(
+        urlString: String,
+        method: String = "GET",
+        requestBody: String? = nil,
+        contentType: String? = nil,
+        extraHeaders: [String: String] = [:],
+        capturedAt: Date = Date(),
+        responseSchemaSummary: String = "",
+        parsedBalancePreview: Double? = nil,
+        parsedBatchCount: Int = 0
+    ) {
+        self.urlString = urlString
+        self.method = method.uppercased()
+        self.requestBody = requestBody
+        self.contentType = contentType
+        self.extraHeaders = extraHeaders
+        self.capturedAt = capturedAt
+        self.responseSchemaSummary = responseSchemaSummary
+        self.parsedBalancePreview = parsedBalancePreview
+        self.parsedBatchCount = parsedBatchCount
+    }
+}
+
+/// Device-local authenticated API session (cookies + bearer/auth tokens + discovered official JSON endpoints)
+/// stored exclusively in Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, never synced to CloudKit).
+public struct AirlineAuthSessionCredential: Codable, Hashable, Sendable {
+    public var issuerName: String
+    public var cookies: [StoredHTTPCookie]
+    public var authHeaders: [String: String]
+    public var userAgent: String
+    public var endpoints: [AirlineCapturedEndpoint]
+    public var lastPageURLString: String?
+    public var capturedAt: Date
+    public var lastDirectRefreshAt: Date?
+
+    public init(
+        issuerName: String,
+        cookies: [StoredHTTPCookie] = [],
+        authHeaders: [String: String] = [:],
+        userAgent: String = AirlineMileageAPIClient.defaultDesktopSafariUserAgent,
+        endpoints: [AirlineCapturedEndpoint] = [],
+        lastPageURLString: String? = nil,
+        capturedAt: Date = Date(),
+        lastDirectRefreshAt: Date? = nil
+    ) {
+        self.issuerName = issuerName
+        self.cookies = cookies
+        self.authHeaders = authHeaders
+        self.userAgent = userAgent
+        self.endpoints = endpoints
+        self.lastPageURLString = lastPageURLString
+        self.capturedAt = capturedAt
+        self.lastDirectRefreshAt = lastDirectRefreshAt
+    }
+
+    public var hasDirectAPIEndpoints: Bool {
+        !endpoints.isEmpty && (!cookies.isEmpty || !authHeaders.isEmpty)
+    }
+
+    /// Formats a standard `Cookie:` header matching the target URL's host, path, and expiry.
+    public func cookieHeader(for url: URL, now: Date = Date()) -> String {
+        var deduped: [String: String] = [:]
+        var orderedNames: [String] = []
+        for cookie in cookies where cookie.matches(url: url, now: now) {
+            if deduped[cookie.name] == nil {
+                orderedNames.append(cookie.name)
+            }
+            deduped[cookie.name] = cookie.value
+        }
+        return orderedNames.compactMap { name in
+            guard let value = deduped[name] else { return nil }
+            return "\(name)=\(value)"
+        }.joined(separator: "; ")
+    }
+
+    /// Merges fresh `Set-Cookie` response cookies into the stored credential so rolling sessions stay alive.
+    public mutating func mergeResponseCookies(_ incoming: [HTTPCookie]) {
+        guard !incoming.isEmpty else { return }
+        for cookie in incoming {
+            let stored = StoredHTTPCookie(from: cookie)
+            if let idx = cookies.firstIndex(where: { $0.name == stored.name && $0.domain == stored.domain && $0.path == stored.path }) {
+                cookies[idx] = stored
+            } else {
+                cookies.append(stored)
+            }
+        }
+    }
+}
+
+public enum AirlineDirectAPIRefreshOutcome: Sendable {
+    case success(snapshot: ParsedMileageSnapshot, endpointCount: Int, elapsedMs: Int)
+    case tokenExpired(reason: String)
+    case needsWebLogin(reason: String)
+    case failed(String)
+}
+
+/// Direct, zero-WebView `URLSession` client that replays captured official airline mileage/expiry APIs
+/// using device-local Keychain tokens & cookies. Falls back to prompting WebView login only when
+/// no API credential exists yet or the airline returns 401/403/session-expired.
+public enum AirlineMileageAPIClient {
+    public static let defaultDesktopSafariUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
+    /// Allowed safe request header names captured from authenticated WebView XHR/Fetch calls.
+    private static let allowedCapturedHeaderNames: Set<String> = [
+        "authorization", "token", "x-token", "x-auth-token", "access-token", "accesstoken",
+        "x-access-token", "x-csrf-token", "x-xsrf-token", "csrf-token",
+        "x-requested-with", "accept", "accept-language", "origin", "referer", "content-type",
+        "channel", "client-type", "app-id", "appid", "x-channel", "x-client"
+    ]
+
+    public static func sanitizeCapturedHeaders(_ rawHeaders: [String: String]) -> [String: String] {
+        var out: [String: String] = [:]
+        for (k, v) in rawHeaders {
+            let lk = k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let trimmedVal = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedVal.isEmpty, trimmedVal.count <= 4096 else { continue }
+            if allowedCapturedHeaderNames.contains(lk) || lk.hasPrefix("x-") || lk.contains("token") || lk.contains("auth") {
+                // Never duplicate `Cookie` inside extraHeaders; cookies are managed cleanly via `StoredHTTPCookie`.
+                if lk == "cookie" || lk == "user-agent" || lk == "host" || lk == "content-length" { continue }
+                out[k] = trimmedVal
+            }
+        }
+        return out
+    }
+
+    /// Root domains permitted for cookie collection and direct API replay per known airline.
+    public static func allowedRootDomains(for issuerName: String) -> [String] {
+        let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
+        switch canonical {
+        case "中国国航": return ["airchina.com.cn", "airchina.com"]
+        case "中国东方航空": return ["ceair.com"]
+        case "中国南方航空": return ["csair.com"]
+        case "吉祥航空": return ["juneyaoair.com"]
+        case "海南航空": return ["hnair.com"]
+        case "厦门航空": return ["xiamenair.com"]
+        case "国泰航空": return ["cathaypacific.com", "asiamiles.com"]
+        default:
+            if let host = AirlineMileageCatalog.preset(for: canonical)?.portalURL?.host?.lowercased() {
+                let parts = host.split(separator: ".")
+                if parts.count >= 2 {
+                    return [parts.suffix(2).joined(separator: ".")]
+                }
+                return [host]
+            }
+            return []
+        }
+    }
+
+    public static func isAllowedAirlineURL(_ url: URL, for issuerName: String) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
+        let roots = allowedRootDomains(for: issuerName)
+        guard !roots.isEmpty else { return true }
+        return roots.contains { root in
+            host == root || host.hasSuffix(".\(root)")
+        }
+    }
+
+    /// Refreshes mileage balance and expiry batches directly via `URLSession` using the Keychain credential.
+    public static func refreshDirectly(
+        for account: MileageAccount,
+        credentialOverride: AirlineAuthSessionCredential? = nil,
+        session: URLSession = .shared,
+        persistUpdatedCookies: Bool = true
+    ) async -> AirlineDirectAPIRefreshOutcome {
+        let startedAt = Date()
+        guard var credential = credentialOverride ?? KeychainService.loadAirlineCredential(for: account.issuerName),
+              credential.hasDirectAPIEndpoints else {
+            return .needsWebLogin(reason: "尚未保存该航司的登录 Token 与接口，请先点击「登录并抓取」登录一次")
+        }
+
+        var collectedJSONBlobs: [String] = []
+        var authFailureDetected = false
+        var lastErrorMessage: String?
+        var succeededCount = 0
+
+        for endpoint in credential.endpoints {
+            guard let url = URL(string: endpoint.urlString),
+                  isAllowedAirlineURL(url, for: account.issuerName) else {
+                continue
+            }
+
+            var request = URLRequest(url: url)
+            request.httpMethod = endpoint.method
+            request.timeoutInterval = 12
+            request.httpShouldHandleCookies = false
+            request.setValue(credential.userAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+
+            // Apply credential-level auth headers first, then endpoint-specific headers.
+            for (k, v) in credential.authHeaders {
+                request.setValue(v, forHTTPHeaderField: k)
+            }
+            for (k, v) in endpoint.extraHeaders {
+                request.setValue(v, forHTTPHeaderField: k)
+            }
+            if let ct = endpoint.contentType, !ct.isEmpty {
+                request.setValue(ct, forHTTPHeaderField: "Content-Type")
+            }
+            let cookieHeader = credential.cookieHeader(for: url)
+            if !cookieHeader.isEmpty {
+                request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            }
+            if let body = endpoint.requestBody, !body.isEmpty, endpoint.method != "GET" && endpoint.method != "HEAD" {
+                request.httpBody = body.data(using: .utf8)
+            }
+
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else { continue }
+
+                // Capture any rolling Set-Cookie headers to keep the Keychain session fresh.
+                if let headerFields = http.allHeaderFields as? [String: String],
+                   let respURL = http.url {
+                    let responseCookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: respURL)
+                    credential.mergeResponseCookies(responseCookies)
+                }
+
+                if http.statusCode == 401 || http.statusCode == 403 {
+                    authFailureDetected = true
+                    continue
+                }
+                if let finalURL = http.url?.absoluteString.lowercased(),
+                   finalURL.contains("login") || finalURL.contains("signin") || finalURL.contains("passport") || finalURL.contains("oauth") {
+                    authFailureDetected = true
+                    continue
+                }
+                guard (200...299).contains(http.statusCode),
+                      let text = String(data: data, encoding: .utf8) else {
+                    lastErrorMessage = "接口返回 HTTP \(http.statusCode)"
+                    continue
+                }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("<!") || trimmed.lowercased().hasPrefix("<html") {
+                    // HTML response on a JSON API endpoint almost always indicates an SSO login redirect or WAF challenge.
+                    authFailureDetected = true
+                    continue
+                }
+                if isAuthExpiredJSONResponse(trimmed) {
+                    authFailureDetected = true
+                    continue
+                }
+                if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+                    collectedJSONBlobs.append(trimmed)
+                    succeededCount += 1
+                }
+            } catch {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
+
+        let elapsedMs = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
+
+        if !collectedJSONBlobs.isEmpty {
+            let snapshot = AirlineMileageSMSExtractor.parseTextSnapshot(
+                "",
+                interceptedJSONBlobs: collectedJSONBlobs,
+                defaultIssuer: account.issuerName,
+                referenceDate: Date()
+            )
+            if snapshot.hasUsefulData {
+                if persistUpdatedCookies {
+                    credential.lastDirectRefreshAt = Date()
+                    try? KeychainService.saveAirlineCredential(credential, for: account.issuerName)
+                }
+                return .success(snapshot: snapshot, endpointCount: succeededCount, elapsedMs: elapsedMs)
+            }
+        }
+
+        if authFailureDetected {
+            return .tokenExpired(reason: "\(account.issuerName) 登录 Token/Cookie 已过期，请点击「登录并抓取」重新扫码续签")
+        }
+        if let lastErrorMessage {
+            return .failed("直连 \(account.issuerName) 接口失败：\(lastErrorMessage)")
+        }
+        return .tokenExpired(reason: "\(account.issuerName) 接口未返回有效里程数据，请点击「登录并抓取」重新登录更新接口")
+    }
+
+    /// Detects common Chinese & English airline API auth-failure JSON payloads.
+    public static func isAuthExpiredJSONResponse(_ jsonText: String) -> Bool {
+        let sample = String(jsonText.prefix(1500)).lowercased()
+        let markers = [
+            "未登录", "请先登录", "请重新登录", "登录已过期", "登录失效", "会话已过期", "会话失效",
+            "token expired", "token invalid", "invalid token", "unauthorized", "not logged in",
+            "session expired", "need login", "notlogin", "unlogin"
+        ]
+        if markers.contains(where: { sample.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
+    /// Produces a privacy-safe schema skeleton of a JSON payload (field names + value types only, ZERO personal values)
+    /// for diagnosing new airline endpoints without leaking card numbers, balances, names, or tokens.
+    public static func summarizeJSONSchema(from jsonString: String, maxDepth: Int = 4) -> String {
+        guard let data = jsonString.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) else {
+            return "(non-JSON)"
+        }
+        let skeleton = buildSchemaNode(obj, depth: 0, maxDepth: maxDepth)
+        guard JSONSerialization.isValidJSONObject(skeleton),
+              let outData = try? JSONSerialization.data(withJSONObject: skeleton, options: [.sortedKeys]),
+              let out = String(data: outData, encoding: .utf8) else {
+            return "{}"
+        }
+        return String(out.prefix(1200))
+    }
+
+    private static func buildSchemaNode(_ value: Any, depth: Int, maxDepth: Int) -> Any {
+        if depth >= maxDepth { return "..." }
+        if let dict = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            for (k, v) in dict.sorted(by: { $0.key < $1.key }).prefix(24) {
+                out[k] = buildSchemaNode(v, depth: depth + 1, maxDepth: maxDepth)
+            }
+            return out
+        }
+        if let arr = value as? [Any] {
+            if let first = arr.first {
+                return [buildSchemaNode(first, depth: depth + 1, maxDepth: maxDepth)]
+            }
+            return []
+        }
+        if let n = value as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return "bool" }
+            return "number"
+        }
+        if value is String { return "string" }
+        if value is NSNull { return "null" }
+        return "value"
+    }
+
+    /// Exports a redacted, privacy-safe summary of captured API endpoints (URLs, methods, header NAMES only, JSON key schemas)
+    /// with ZERO cookies, tokens, member numbers, or personal info.
+    public static func sanitizedAPIDiagnostic(for issuerName: String) -> String? {
+        guard let cred = KeychainService.loadAirlineCredential(for: issuerName) else { return nil }
+        var lines: [String] = [
+            "Airline: \(cred.issuerName)",
+            "CookiesCount: \(cred.cookies.count) (values redacted)",
+            "AuthHeaderNames: \(cred.authHeaders.keys.sorted().joined(separator: ", "))",
+            "Endpoints (\(cred.endpoints.count)):"
+        ]
+        for (idx, ep) in cred.endpoints.enumerated() {
+            let safeURL: String = {
+                guard var comps = URLComponents(string: ep.urlString) else { return ep.urlString }
+                if let items = comps.queryItems, !items.isEmpty {
+                    comps.queryItems = items.map { URLQueryItem(name: $0.name, value: "<redacted>") }
+                }
+                return comps.string ?? ep.urlString
+            }()
+            lines.append("[\(idx + 1)] \(ep.method) \(safeURL)")
+            if !ep.extraHeaders.isEmpty {
+                lines.append("    Headers: \(ep.extraHeaders.keys.sorted().joined(separator: ", "))")
+            }
+            if !ep.responseSchemaSummary.isEmpty {
+                lines.append("    Schema: \(ep.responseSchemaSummary)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}

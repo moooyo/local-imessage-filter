@@ -23,53 +23,68 @@ extension AIAnalyzerService {
         settings: AppSettings
     ) async -> [Result<Bool, Error>] {
         guard !items.isEmpty else { return [] }
+
+        // Deterministic pre-filter: pure transaction/balance alerts skip Stage-1 LLM calls entirely.
+        var finalResults: [Result<Bool, Error>?] = Array(repeating: nil, count: items.count)
+        var llmIndices: [Int] = []
+        var llmItems: [(sender: String, text: String)] = []
+        for (idx, item) in items.enumerated() {
+            if Self.isPureTransactionNotification(sender: item.sender, text: item.text) {
+                finalResults[idx] = .success(false)
+            } else {
+                llmIndices.append(idx)
+                llmItems.append(item)
+            }
+        }
+        if llmItems.isEmpty {
+            return finalResults.map { $0 ?? .success(false) }
+        }
+
         let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
         guard model.isAvailable else {
             let err = NSError(domain: "DealRadar.AI", code: 503, userInfo: [
                 NSLocalizedDescriptionKey: "本机 Apple AI 当前不可用，请在系统设置中开启或切换至云端 AI API"
             ])
-            return Array(repeating: .failure(err), count: items.count)
+            for idx in llmIndices { finalResults[idx] = .failure(err) }
+            return finalResults.map { $0 ?? .failure(err) }
         }
 
-        if items.count == 1 {
-            let singleBody = Self.formatFencedBatchMessages(items)
-            return [await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings)]
+        if llmItems.count == 1 {
+            let singleBody = Self.formatFencedBatchMessages(llmItems)
+            finalResults[llmIndices[0]] = await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings)
+            return finalResults.map { $0 ?? .success(false) }
         }
 
         let triageInstructions = buildTriageInstructions(settings: settings)
-            + "\n逐条输出 `<msg id=\"1\">` 到 `<msg id=\"\(items.count)\">` 每条短信的判定结果，不得遗漏任何编号。"
-        let prompt = Self.formatFencedBatchMessages(items)
+            + "\n逐条输出 `<msg id=\"1\">` 到 `<msg id=\"\(llmItems.count)\">` 每条短信的判定结果，不得遗漏任何编号。"
+        let prompt = Self.formatFencedBatchMessages(llmItems)
 
         do {
             let session = LanguageModelSession(model: model, instructions: triageInstructions)
-            let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: max(96, items.count * 32))
+            let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: max(96, llmItems.count * 32))
             let response = try await session.respond(to: prompt, generating: AFMDenseBatchTriage.self, options: options)
 
             var mapped: [Int: Bool] = [:]
-            for item in response.content.items where item.id >= 1 && item.id <= items.count {
+            for item in response.content.items where item.id >= 1 && item.id <= llmItems.count {
                 mapped[item.id] = item.isDeal
             }
 
-            var results: [Result<Bool, Error>] = []
-            results.reserveCapacity(items.count)
-            for idx in 0..<items.count {
-                if let verdict = mapped[idx + 1] {
-                    results.append(.success(verdict))
+            for (pos, origIdx) in llmIndices.enumerated() {
+                if let verdict = mapped[pos + 1] {
+                    finalResults[origIdx] = .success(verdict)
                 } else {
-                    let singleBody = Self.formatFencedBatchMessages([items[idx]])
-                    results.append(await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings))
+                    let singleBody = Self.formatFencedBatchMessages([llmItems[pos]])
+                    finalResults[origIdx] = await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings)
                 }
             }
-            return results
+            return finalResults.map { $0 ?? .success(false) }
         } catch {
             // Safety guardrail or transient error on one message in the batch: isolate by falling back per item.
-            var results: [Result<Bool, Error>] = []
-            results.reserveCapacity(items.count)
-            for item in items {
-                let singleBody = Self.formatFencedBatchMessages([item])
-                results.append(await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings))
+            for (pos, origIdx) in llmIndices.enumerated() {
+                let singleBody = Self.formatFencedBatchMessages([llmItems[pos]])
+                finalResults[origIdx] = await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings)
             }
-            return results
+            return finalResults.map { $0 ?? .success(false) }
         }
     }
 

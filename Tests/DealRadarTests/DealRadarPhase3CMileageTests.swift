@@ -507,4 +507,125 @@ struct DealRadarPhase3CMileageTests {
         let tenDaysLater = try #require(summary.resolvedNextExpiryDays(now: sameSecond.addingTimeInterval(10 * 86_400)))
         #expect(initialDays - tenDaysLater == 10)
     }
+
+    @Test("Pure bank transaction alert guard rejects spend notifications while preserving hybrid spend+promo SMS, and AirlineMileageAPIClient replays captured tokens directly")
+    func pureTransactionGuardAndDirectMileageAPIClient() async throws {
+        // 1. Exact real-world CCB spend alert MUST be deterministically rejected as a pure transaction notification.
+        let ccbSpendSMS = "【建设银行】您尾号9043的龙卡信用卡12月11日16:35在财付通-尹山湖景...消费2600.00元，当前可用额度70685.04元。"
+        #expect(AIAnalyzerService.isPureTransactionNotification(sender: "106980095533", text: ccbSpendSMS) == true)
+
+        // Short-circuit inside `AIAnalyzerService.analyze` returns `isDeal = false` without touching any LLM.
+        let analyzer = AIAnalyzerService()
+        let result = try await analyzer.analyze(
+            input: DealAnalysisInput(sender: "106980095533", text: ccbSpendSMS, receivedAt: Date()),
+            settings: AppSettings()
+        )
+        #expect(result.isDeal == false)
+        #expect(result.providerName == "Deterministic Transaction Guard")
+
+        // Hybrid spend + promo SMS and instant discount receipts MUST NOT be blocked.
+        let hybridSMS = "【建设银行】您尾号9043的龙卡信用卡12月11日消费500元，可用额度70000元。【活动】本月累计消费满3000元返100元立减金。"
+        #expect(AIAnalyzerService.isPureTransactionNotification(sender: "95533", text: hybridSMS) == false)
+
+        let discountReceipt = "【招商银行】尾号1234消费100.00元，随机立减5.00元，当前可用额度50000元。"
+        #expect(AIAnalyzerService.isPureTransactionNotification(sender: "95555", text: discountReceipt) == false)
+
+        // 2. AirlineAuthSessionCredential cookie matching, domain whitelist, and privacy-safe schema summary.
+        let cred = AirlineAuthSessionCredential(
+            issuerName: "中国国航",
+            cookies: [
+                StoredHTTPCookie(name: "SESSION", value: "secret_token_xyz", domain: ".airchina.com.cn", path: "/", isSecure: true),
+                StoredHTTPCookie(name: "OTHER", value: "wrong_domain", domain: ".example.com", path: "/", isSecure: true)
+            ],
+            authHeaders: ["Authorization": "Bearer secret_jwt_123"],
+            endpoints: [
+                AirlineCapturedEndpoint(
+                    urlString: "https://ffp.airchina.com.cn/api/member/mileage",
+                    method: "GET",
+                    extraHeaders: ["X-Channel": "WEB"]
+                )
+            ]
+        )
+        #expect(cred.hasDirectAPIEndpoints == true)
+        let targetURL = try #require(URL(string: "https://ffp.airchina.com.cn/api/member/mileage"))
+        #expect(cred.cookieHeader(for: targetURL) == "SESSION=secret_token_xyz")
+        #expect(AirlineMileageAPIClient.isAllowedAirlineURL(targetURL, for: "中国国航") == true)
+        #expect(AirlineMileageAPIClient.isAllowedAirlineURL(try #require(URL(string: "https://evil.example.com/api")), for: "中国国航") == false)
+
+        // Schema summary must strip all personal values (card number, balance, token) and emit types only.
+        let sampleJSON = #"{"cardNo":"CA9988776655","availableMileage":48200,"expireList":[{"expireDate":"2026-12-31","expireMileage":3100}]}"#
+        let schema = AirlineMileageAPIClient.summarizeJSONSchema(from: sampleJSON)
+        #expect(schema.contains("availableMileage"))
+        #expect(schema.contains("expireMileage"))
+        #expect(!schema.contains("CA9988776655"))
+        #expect(!schema.contains("48200"))
+        #expect(!schema.contains("3100"))
+
+        // Auth-expired JSON detector catches standard airline login-expired errors cleanly.
+        #expect(AirlineMileageAPIClient.isAuthExpiredJSONResponse(#"{"code":401,"msg":"登录已过期，请重新登录"}"#) == true)
+        #expect(AirlineMileageAPIClient.isAuthExpiredJSONResponse(sampleJSON) == false)
+
+        // Direct URLSession mock test via custom URLProtocol verifying both success and 401 token-expired outcomes.
+        final class MockMileageURLProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var statusCode: Int = 200
+            nonisolated(unsafe) static var responseBody: String = ""
+            nonisolated(unsafe) static var lastCapturedCookieHeader: String?
+            nonisolated(unsafe) static var lastCapturedAuthHeader: String?
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                Self.lastCapturedCookieHeader = request.value(forHTTPHeaderField: "Cookie")
+                Self.lastCapturedAuthHeader = request.value(forHTTPHeaderField: "Authorization")
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: Self.statusCode,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Self.responseBody.data(using: .utf8) ?? Data())
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockMileageURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        let account = MileageAccount(issuerName: "中国国航", programName: "凤凰知音")
+
+        MockMileageURLProtocol.statusCode = 200
+        MockMileageURLProtocol.responseBody = sampleJSON
+        let okOutcome = await AirlineMileageAPIClient.refreshDirectly(
+            for: account,
+            credentialOverride: cred,
+            session: mockSession,
+            persistUpdatedCookies: false
+        )
+        #expect(MockMileageURLProtocol.lastCapturedCookieHeader == "SESSION=secret_token_xyz")
+        #expect(MockMileageURLProtocol.lastCapturedAuthHeader == "Bearer secret_jwt_123")
+        if case .success(let snap, let count, _) = okOutcome {
+            #expect(count == 1)
+            #expect(snap.availableBalance == 48_200)
+            #expect(snap.expiringBatches.count == 1)
+            #expect(snap.expiringBatches.first?.milesAmount == 3100)
+        } else {
+            Issue.record("Expected direct API refresh success, got \(okOutcome)")
+        }
+
+        MockMileageURLProtocol.statusCode = 401
+        MockMileageURLProtocol.responseBody = #"{"msg":"unauthorized"}"#
+        let expiredOutcome = await AirlineMileageAPIClient.refreshDirectly(
+            for: account,
+            credentialOverride: cred,
+            session: mockSession,
+            persistUpdatedCookies: false
+        )
+        if case .tokenExpired = expiredOutcome {
+            // Expected!
+        } else {
+            Issue.record("Expected tokenExpired on HTTP 401, got \(expiredOutcome)")
+        }
+    }
 }
