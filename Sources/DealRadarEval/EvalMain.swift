@@ -14,6 +14,8 @@ public struct DealRadarEvalMain {
         switch subcommand {
         case "validate":
             runValidate(args: rest)
+        case "self-check":
+            runSelfCheck(args: rest)
         case "sanitize":
             runSanitize(args: rest)
         case "diff":
@@ -52,10 +54,20 @@ public struct DealRadarEvalMain {
             for kind in OfferKind.allCases {
                 print("  - \(kind.rawValue): \(summary.offerKindCounts[kind, default: 0])")
             }
+            print("Message types:")
+            for key in summary.messageTypeCounts.keys.sorted() {
+                print("  - \(key): \(summary.messageTypeCounts[key, default: 0])")
+            }
             print("Completion notices: \(summary.completionNoticeCount)")
 
             if !summary.duplicateIDs.isEmpty {
                 printError("Duplicate case IDs: \(summary.duplicateIDs.joined(separator: ", "))")
+            }
+            for leak in summary.piiLeaks {
+                printError("PII leak: \(leak)")
+            }
+            for err in summary.schemaErrors {
+                printError("Schema error: \(err)")
             }
             for warning in summary.warnings {
                 print("Warning: \(warning)")
@@ -67,6 +79,28 @@ public struct DealRadarEvalMain {
             print("Validation PASSED.")
         } catch {
             printError("Failed to validate fixture: \(error.localizedDescription)")
+            exit(1)
+        }
+    }
+
+    private static func runSelfCheck(args: [String]) {
+        guard let path = args.first else {
+            printError("Usage: DealRadarEval self-check <fixture.jsonl>")
+            exit(1)
+        }
+        let url = URL(fileURLWithPath: path)
+        do {
+            let cases = try EvalFixtureLoader.loadExtractionCases(from: url)
+            let result = EvalScorer.runSelfCheck(cases: cases)
+            print("Harness Self-Check on \(url.lastPathComponent) (\(cases.count) cases):")
+            print("  Oracle (gold) pass      : \(result.oraclePassed ? "PASS" : "FAIL")")
+            print("  Null baseline rejected  : \(result.nullBaselineRejected ? "PASS" : "FAIL")")
+            for issue in result.issues {
+                printError("  - \(issue)")
+            }
+            exit(result.passed ? 0 : 1)
+        } catch {
+            printError("Self-check failed: \(error.localizedDescription)")
             exit(1)
         }
     }
@@ -92,42 +126,8 @@ public struct DealRadarEvalMain {
             let baseline = try EvalFixtureLoader.loadReport(from: baselineURL)
             let candidate = try EvalFixtureLoader.loadReport(from: candidateURL)
             let diffResult = RegressionDiffer.diff(baseline: baseline, candidate: candidate)
-
-            print("Regression Diff (baseline=\(baseline.backend) vs candidate=\(candidate.backend))")
-            print(String(repeating: "-", count: 78))
-            for item in diffResult.deltas {
-                let status = item.passed ? "PASS" : "FAIL"
-                let sign = item.delta >= 0 ? "+" : ""
-                let line = String(
-                    format: "[%@] %-24@ base=%7.4f  cand=%7.4f  delta=%@%.4f",
-                    status,
-                    item.metricName as NSString,
-                    item.baselineValue,
-                    item.candidateValue,
-                    sign,
-                    item.delta
-                )
-                print(line)
-                if let reason = item.failureReason {
-                    print("       -> \(reason)")
-                }
-            }
-            print(String(repeating: "-", count: 78))
-
-            if !diffResult.regressedCaseIDs.isEmpty {
-                print("Regressed cases (PASS -> FAIL): \(diffResult.regressedCaseIDs.joined(separator: ", "))")
-            }
-            if !diffResult.fixedCaseIDs.isEmpty {
-                print("Fixed cases (FAIL -> PASS): \(diffResult.fixedCaseIDs.joined(separator: ", "))")
-            }
-
-            if diffResult.passed {
-                print("Regression Gate: PASSED")
-                exit(0)
-            } else {
-                printError("Regression Gate: FAILED (\(diffResult.failures.count) violation(s))")
-                exit(1)
-            }
+            printDiff(baseline: baseline, candidate: candidate, diffResult: diffResult)
+            exit(diffResult.passed ? 0 : 1)
         } catch {
             printError("Failed to diff reports: \(error.localizedDescription)")
             exit(1)
@@ -137,7 +137,11 @@ public struct DealRadarEvalMain {
     private static func runEval(args: [String]) async {
         var fixturePath: String?
         var backendRaw = "appleOnDevice"
+        var suiteRaw = "extraction"
         var outputPath: String?
+        var baselinePath: String?
+        var recordCachePath: String?
+        var replayCachePath: String?
         var providerRaw: String?
         var baseURL: String?
         var modelName: String?
@@ -145,49 +149,36 @@ public struct DealRadarEvalMain {
         var i = 0
         while i < args.count {
             let arg = args[i]
+            func requireValue(_ flag: String) -> String {
+                guard i + 1 < args.count else {
+                    printError("Missing value for \(flag)")
+                    exit(1)
+                }
+                let val = args[i + 1]
+                i += 2
+                return val
+            }
             switch arg {
             case "--fixture":
-                guard i + 1 < args.count else {
-                    printError("Missing value for --fixture")
-                    exit(1)
-                }
-                fixturePath = args[i + 1]
-                i += 2
+                fixturePath = requireValue(arg)
             case "--backend":
-                guard i + 1 < args.count else {
-                    printError("Missing value for --backend")
-                    exit(1)
-                }
-                backendRaw = args[i + 1]
-                i += 2
+                backendRaw = requireValue(arg)
+            case "--suite":
+                suiteRaw = requireValue(arg)
             case "--output":
-                guard i + 1 < args.count else {
-                    printError("Missing value for --output")
-                    exit(1)
-                }
-                outputPath = args[i + 1]
-                i += 2
+                outputPath = requireValue(arg)
+            case "--baseline":
+                baselinePath = requireValue(arg)
+            case "--record-cache":
+                recordCachePath = requireValue(arg)
+            case "--replay-cache":
+                replayCachePath = requireValue(arg)
             case "--provider":
-                guard i + 1 < args.count else {
-                    printError("Missing value for --provider")
-                    exit(1)
-                }
-                providerRaw = args[i + 1]
-                i += 2
+                providerRaw = requireValue(arg)
             case "--base-url":
-                guard i + 1 < args.count else {
-                    printError("Missing value for --base-url")
-                    exit(1)
-                }
-                baseURL = args[i + 1]
-                i += 2
+                baseURL = requireValue(arg)
             case "--model":
-                guard i + 1 < args.count else {
-                    printError("Missing value for --model")
-                    exit(1)
-                }
-                modelName = args[i + 1]
-                i += 2
+                modelName = requireValue(arg)
             default:
                 printError("Unknown option for run: \(arg)")
                 exit(1)
@@ -195,12 +186,17 @@ public struct DealRadarEvalMain {
         }
 
         guard let fixturePath else {
-            printError("Usage: DealRadarEval run --fixture <path> [--backend appleOnDevice|cloudAPI] [--output <report.json>]")
+            printError("Usage: DealRadarEval run --fixture <path> [--suite extraction|triage|all] [--backend appleOnDevice|applePCC|cloudAPI] [--output <report.json>]")
             exit(1)
         }
 
         guard let engineMode = AIEngineMode(rawValue: backendRaw) else {
             printError("Invalid --backend value '\(backendRaw)'. Expected appleOnDevice, applePCC, or cloudAPI.")
+            exit(1)
+        }
+
+        guard ["extraction", "triage", "all"].contains(suiteRaw) else {
+            printError("Invalid --suite value '\(suiteRaw)'. Expected extraction, triage, or all.")
             exit(1)
         }
 
@@ -230,48 +226,91 @@ public struct DealRadarEvalMain {
         let extractionCases = cases.filter { $0.kind == .extraction }
         let analyzer = AIAnalyzerService()
         let clock = ContinuousClock()
-        var predictions: [EvalPrediction] = []
-        predictions.reserveCapacity(extractionCases.count)
 
-        print("Running \(extractionCases.count) extraction cases on backend '\(engineMode.rawValue)'...")
-        for evalCase in extractionCases {
-            let imageURLs = evalCase.imageRelativePaths.map { relPath -> URL in
-                let mediaCandidate = fixtureDir.appendingPathComponent("media").appendingPathComponent(relPath)
-                if FileManager.default.fileExists(atPath: mediaCandidate.path) {
-                    return mediaCandidate
-                }
-                return fixtureDir.appendingPathComponent(relPath)
-            }
-
-            let input = DealAnalysisInput(
-                sender: evalCase.sender,
-                text: evalCase.text,
-                imageURLs: imageURLs,
-                receivedAt: evalCase.receivedAt,
-                sourceKind: evalCase.sourceKind,
-                userHint: evalCase.userHint
+        // Optional Stage-1 batch triage suite
+        if suiteRaw == "triage" || suiteRaw == "all" {
+            let textOnlyCases = extractionCases.filter { $0.imageRelativePaths.isEmpty }
+            print("Running Stage-1 batch triage on \(textOnlyCases.count) text cases (backend='\(engineMode.rawValue)')...")
+            let triageReport = await runTriageSuite(
+                cases: textOnlyCases,
+                analyzer: analyzer,
+                settings: settings,
+                engineMode: engineMode,
+                clock: clock
             )
+            printTriageSummary(triageReport)
+            if suiteRaw == "triage" {
+                return
+            }
+        }
 
-            let start = clock.now
+        // Stage-2 extraction suite (live or replay-cache)
+        var predictions: [EvalPrediction] = []
+        if let replayCachePath {
             do {
-                let result = try await analyzer.analyze(
-                    input: input,
-                    settings: settings,
-                    overrideMode: engineMode,
-                    skipStage1Triage: true
-                )
-                let elapsed = start.duration(to: clock.now)
-                let latencyMs = durationToMilliseconds(elapsed)
-                predictions.append(EvalPrediction(caseID: evalCase.id, result: result, latencyMs: latencyMs))
+                predictions = try EvalFixtureLoader.loadPredictions(from: URL(fileURLWithPath: replayCachePath))
+                print("Loaded \(predictions.count) cached predictions from \(replayCachePath) (offline replay).")
             } catch {
-                let elapsed = start.duration(to: clock.now)
-                let latencyMs = durationToMilliseconds(elapsed)
-                predictions.append(EvalPrediction(
-                    caseID: evalCase.id,
-                    isDeal: false,
-                    latencyMs: latencyMs,
-                    errorMessage: error.localizedDescription
-                ))
+                printError("Failed to load replay cache: \(error.localizedDescription)")
+                exit(1)
+            }
+        } else {
+            predictions.reserveCapacity(extractionCases.count)
+            print("Running \(extractionCases.count) extraction cases on backend '\(engineMode.rawValue)'...")
+            for evalCase in extractionCases {
+                let imageURLs = evalCase.imageRelativePaths.map { relPath -> URL in
+                    let mediaCandidate = fixtureDir.appendingPathComponent("media").appendingPathComponent(relPath)
+                    if FileManager.default.fileExists(atPath: mediaCandidate.path) {
+                        return mediaCandidate
+                    }
+                    return fixtureDir.appendingPathComponent(relPath)
+                }
+
+                let input = DealAnalysisInput(
+                    sender: evalCase.sender,
+                    text: evalCase.text,
+                    imageURLs: imageURLs,
+                    receivedAt: evalCase.receivedAt,
+                    sourceKind: evalCase.sourceKind,
+                    userHint: evalCase.userHint
+                )
+
+                let start = clock.now
+                do {
+                    let result = try await analyzer.analyze(
+                        input: input,
+                        settings: settings,
+                        overrideMode: engineMode,
+                        skipStage1Triage: true
+                    )
+                    let elapsed = start.duration(to: clock.now)
+                    let latencyMs = durationToMilliseconds(elapsed)
+                    predictions.append(EvalPrediction(caseID: evalCase.id, result: result, latencyMs: latencyMs))
+                } catch {
+                    let elapsed = start.duration(to: clock.now)
+                    let latencyMs = durationToMilliseconds(elapsed)
+                    predictions.append(EvalPrediction(
+                        caseID: evalCase.id,
+                        isDeal: false,
+                        latencyMs: latencyMs,
+                        errorMessage: error.localizedDescription
+                    ))
+                }
+            }
+        }
+
+        if let recordCachePath {
+            let cacheURL = URL(fileURLWithPath: recordCachePath)
+            do {
+                try FileManager.default.createDirectory(
+                    at: cacheURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try EvalFixtureLoader.writePredictions(predictions, to: cacheURL)
+                print("Prediction cache written to \(cacheURL.path)")
+            } catch {
+                printError("Failed to write prediction cache: \(error.localizedDescription)")
+                exit(1)
             }
         }
 
@@ -297,27 +336,139 @@ public struct DealRadarEvalMain {
                 exit(1)
             }
         }
+
+        if let baselinePath {
+            do {
+                let baseline = try EvalFixtureLoader.loadReport(from: URL(fileURLWithPath: baselinePath))
+                let diffResult = RegressionDiffer.diff(baseline: baseline, candidate: report)
+                print("")
+                printDiff(baseline: baseline, candidate: report, diffResult: diffResult)
+                if !diffResult.passed {
+                    exit(1)
+                }
+            } catch {
+                printError("Failed to load baseline report: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
     }
 
-    // MARK: - Helpers
+    private static func runTriageSuite(
+        cases: [ExtractionEvalCase],
+        analyzer: AIAnalyzerService,
+        settings: AppSettings,
+        engineMode: AIEngineMode,
+        clock: ContinuousClock
+    ) async -> EvalTriageMetricsReport {
+        let maxCount = engineMode == .cloudAPI ? settings.clampedCloudBatchSize : 6
+        let maxChars = engineMode == .cloudAPI ? settings.cloudBatchMaxChars : 1200
+        let chunks = AIAnalyzerService.makeDenseTriageChunks(
+            items: cases,
+            maxCount: maxCount,
+            maxChars: maxChars,
+            textLength: { $0.text.count }
+        )
+
+        var preds: [EvalTriagePrediction] = []
+        preds.reserveCapacity(cases.count)
+
+        for chunk in chunks {
+            let texts = chunk.map(\.text)
+            let start = clock.now
+            let verdicts: [Result<Bool, Error>]
+            switch engineMode {
+            case .appleOnDevice, .applePCC:
+                verdicts = await analyzer.triageChunkWithAppleOnDevice(texts: texts, settings: settings)
+            case .cloudAPI:
+                verdicts = await analyzer.triageChunkWithCloudAPI(texts: texts, settings: settings)
+            }
+            let elapsedMs = durationToMilliseconds(start.duration(to: clock.now))
+            let perItemMs = chunk.isEmpty ? 0.0 : elapsedMs / Double(chunk.count)
+
+            for (idx, evalCase) in chunk.enumerated() {
+                if idx < verdicts.count {
+                    switch verdicts[idx] {
+                    case .success(let isDeal):
+                        preds.append(EvalTriagePrediction(caseID: evalCase.id, isDeal: isDeal, latencyMs: perItemMs))
+                    case .failure(let err):
+                        preds.append(EvalTriagePrediction(
+                            caseID: evalCase.id,
+                            isDeal: false,
+                            latencyMs: perItemMs,
+                            errorMessage: err.localizedDescription
+                        ))
+                    }
+                } else {
+                    preds.append(EvalTriagePrediction(
+                        caseID: evalCase.id,
+                        isDeal: false,
+                        latencyMs: perItemMs,
+                        errorMessage: "Missing batch triage verdict"
+                    ))
+                }
+            }
+        }
+
+        return EvalScorer.scoreTriage(cases: cases, predictions: preds, backend: engineMode.rawValue)
+    }
+
+    // MARK: - Formatting Helpers
 
     private static func durationToMilliseconds(_ duration: Duration) -> Double {
         let components = duration.components
         return Double(components.seconds) * 1000.0 + Double(components.attoseconds) / 1e15
     }
 
+    private static func fmtOpt(_ value: Double?) -> String {
+        guard let value else { return "   N/A" }
+        return String(format: "%.4f", value)
+    }
+
+    private static func printTriageSummary(_ report: EvalTriageMetricsReport) {
+        print("Stage-1 Triage Summary [\(report.backend)]")
+        print("  Cases: \(report.evaluatedCases)/\(report.totalCases) (TP=\(report.truePositives), FP=\(report.falsePositives), TN=\(report.trueNegatives), FN=\(report.falseNegatives), InfraErr=\(report.infraErrorCount))")
+        print(String(format: "  Triage Precision / Recall / F1 : %.4f / %.4f / %.4f", report.triagePrecision, report.triageRecall, report.triageF1))
+        print("  Hard-Neg Rejection Rate        : \(fmtOpt(report.hardNegativeRejectionRate))")
+        print(String(format: "  Latency (avg / p95)            : %.1f ms / %.1f ms", report.avgLatencyMs, report.p95LatencyMs))
+        if !report.missedPositiveIDs.isEmpty {
+            print("  Missed positives (FN): \(report.missedPositiveIDs.joined(separator: ", "))")
+        }
+        if !report.falsePositiveIDs.isEmpty {
+            print("  False positives (FP): \(report.falsePositiveIDs.joined(separator: ", "))")
+        }
+        if !report.infraErrorIDs.isEmpty {
+            print("  Infra errors: \(report.infraErrorIDs.joined(separator: ", "))")
+        }
+    }
+
     private static func printSummary(_ report: EvalMetricsReport) {
         print("Evaluation Summary [\(report.backend)]")
-        print("  Cases: \(report.evaluatedCases)/\(report.totalCases) (TP=\(report.truePositives), FP=\(report.falsePositives), TN=\(report.trueNegatives), FN=\(report.falseNegatives))")
-        print(String(format: "  Deal Precision / Recall / F1 : %.4f / %.4f / %.4f", report.dealPrecision, report.dealRecall, report.dealF1))
-        print(String(format: "  OfferKind Accuracy           : %.4f", report.offerKindAccuracy))
-        print(String(format: "  Issuer Canonical Accuracy    : %.4f", report.issuerCanonicalAccuracy))
-        print(String(format: "  Domain Accuracy              : %.4f", report.domainAccuracy))
-        print(String(format: "  ExpireTime Accuracy          : %.4f", report.expireTimeAccuracy))
-        print(String(format: "  Action Hallucination Rate    : %.4f", report.actionHallucinationRate))
-        print(String(format: "  Campaign Target Accuracy     : %.4f", report.campaignTargetAccuracy))
-        print(String(format: "  Completion Notice F1         : %.4f", report.completionNoticeF1))
-        print(String(format: "  Avg Latency                  : %.1f ms", report.avgLatencyMs))
+        print("  Cases: \(report.evaluatedCases)/\(report.totalCases) (TP=\(report.truePositives), FP=\(report.falsePositives), TN=\(report.trueNegatives), FN=\(report.falseNegatives), InfraErr=\(report.infraErrorCount))")
+        print(String(format: "  Deal Precision / Recall / F1   : %.4f / %.4f / %.4f", report.dealPrecision, report.dealRecall, report.dealF1))
+        print("  Hard-Neg Rejection Rate        : \(fmtOpt(report.hardNegativeRejectionRate))")
+        print("  OfferKind Accuracy             : \(fmtOpt(report.offerKindAccuracy))")
+        print("  Issuer Canonical Accuracy      : \(fmtOpt(report.issuerCanonicalAccuracy))")
+        print("  Domain Accuracy                : \(fmtOpt(report.domainAccuracy))")
+        print("  StartTime Accuracy             : \(fmtOpt(report.startTimeAccuracy))")
+        print("  ExpireTime Accuracy            : \(fmtOpt(report.expireTimeAccuracy))")
+        print("  Action Recall                  : \(fmtOpt(report.actionRecall))")
+        print("  Action Hallucination Rate      : \(fmtOpt(report.actionHallucinationRate))")
+        print("  Campaign Target Accuracy       : \(fmtOpt(report.campaignTargetAccuracy))")
+        print("  Campaign Recurrence Accuracy   : \(fmtOpt(report.campaignRecurrenceAccuracy))")
+        print("  Campaign Tiers F1              : \(fmtOpt(report.campaignTiersF1))")
+        print("  Campaign Keywords Accuracy     : \(fmtOpt(report.campaignKeywordsAccuracy))")
+        print("  Completion Notice F1           : \(fmtOpt(report.completionNoticeF1))")
+        print("  Completion Hint Accuracy       : \(fmtOpt(report.completionHintAccuracy))")
+        print(String(format: "  Latency (avg / p50 / p95)      : %.1f / %.1f / %.1f ms", report.avgLatencyMs, report.p50LatencyMs, report.p95LatencyMs))
+
+        if !report.messageTypeBreakdown.isEmpty {
+            print("  Slice breakdown (messageType):")
+            for key in report.messageTypeBreakdown.keys.sorted() {
+                if let slice = report.messageTypeBreakdown[key] {
+                    print("    - \(key): \(slice.passed)/\(slice.total) passed (infraErr=\(slice.infraErrors))")
+                }
+            }
+        }
 
         let failedCases = report.diagnostics.filter { !$0.passed }
         if !failedCases.isEmpty {
@@ -328,15 +479,62 @@ public struct DealRadarEvalMain {
         }
     }
 
+    private static func printDiff(
+        baseline: EvalMetricsReport,
+        candidate: EvalMetricsReport,
+        diffResult: RegressionDiffResult
+    ) {
+        print("Regression Diff (baseline=\(baseline.backend) vs candidate=\(candidate.backend))")
+        print(String(repeating: "-", count: 84))
+        for item in diffResult.deltas {
+            let status = item.passed ? "PASS" : "FAIL"
+            let baseStr = item.baselineValue.map { String(format: "%7.4f", $0) } ?? "    N/A"
+            let candStr = item.candidateValue.map { String(format: "%7.4f", $0) } ?? "    N/A"
+            let deltaStr: String
+            if let d = item.delta {
+                deltaStr = String(format: "%@%.4f", d >= 0 ? "+" : "", d)
+            } else {
+                deltaStr = "N/A"
+            }
+            let line = String(
+                format: "[%@] %-28@ base=%@  cand=%@  delta=%@",
+                status,
+                item.metricName as NSString,
+                baseStr as NSString,
+                candStr as NSString,
+                deltaStr as NSString
+            )
+            print(line)
+            if let reason = item.failureReason {
+                print("       -> \(reason)")
+            }
+        }
+        print(String(repeating: "-", count: 84))
+
+        if !diffResult.regressedCaseIDs.isEmpty {
+            print("Regressed cases (PASS -> FAIL): \(diffResult.regressedCaseIDs.joined(separator: ", "))")
+        }
+        if !diffResult.fixedCaseIDs.isEmpty {
+            print("Fixed cases (FAIL -> PASS): \(diffResult.fixedCaseIDs.joined(separator: ", "))")
+        }
+
+        if diffResult.passed {
+            print("Regression Gate: PASSED")
+        } else {
+            printError("Regression Gate: FAILED (\(diffResult.failures.count) violation(s))")
+        }
+    }
+
     private static func printUsage() {
         let usage = """
         DealRadarEval — Offline AI Evaluation Harness
 
         Usage:
           DealRadarEval validate <fixture.jsonl>
+          DealRadarEval self-check <fixture.jsonl>
           DealRadarEval sanitize <text>
           DealRadarEval diff <baseline.json> <candidate.json>
-          DealRadarEval run --fixture <path> [--backend appleOnDevice|cloudAPI] [--output <report.json>]
+          DealRadarEval run --fixture <path> [--suite extraction|triage|all] [--backend appleOnDevice|applePCC|cloudAPI] [--baseline <baseline.json>] [--record-cache <cache.jsonl>] [--replay-cache <cache.jsonl>] [--output <report.json>]
         """
         print(usage)
     }

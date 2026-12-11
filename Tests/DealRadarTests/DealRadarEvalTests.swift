@@ -6,56 +6,95 @@ import Testing
 @Suite("DealRadar Offline AI Evaluation Harness Tests")
 struct DealRadarEvalTests {
 
-    private func goldenFixtureURL() -> URL {
+    private func fixturesDirectoryURL() -> URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // DealRadarTests
             .deletingLastPathComponent() // Tests
             .deletingLastPathComponent() // repo root
             .appendingPathComponent("EvalFixtures")
-            .appendingPathComponent("golden_v1.jsonl")
     }
 
-    // MARK: - Golden Fixture Loading & Coverage
+    // MARK: - Golden & Holdout Fixture Validation + Self-Check
 
-    @Test("Golden JSONL fixture loads cleanly and covers all domains, kinds, completion notices, and hard negatives")
-    func goldenFixtureLoadingAndCoverage() throws {
-        let url = goldenFixtureURL()
-        let cases = try EvalFixtureLoader.loadExtractionCases(from: url)
-        #expect(cases.count == 20)
+    @Test("Golden dev fixture (60 cases) and Holdout fixture (24 cases) are valid, PII-clean, disjoint, and pass Oracle/Null self-check")
+    func goldenAndHoldoutFixturesCoverageAndSelfCheck() throws {
+        let dir = fixturesDirectoryURL()
+        let goldenCases = try EvalFixtureLoader.loadExtractionCases(from: dir.appendingPathComponent("golden_v1.jsonl"))
+        let holdoutCases = try EvalFixtureLoader.loadExtractionCases(from: dir.appendingPathComponent("holdout_v1.jsonl"))
 
-        let summary = EvalFixtureLoader.validate(cases)
-        #expect(summary.isValid)
-        #expect(summary.duplicateIDs.isEmpty)
-        #expect(summary.positiveCases == 15)
-        #expect(summary.negativeCases == 5)
-        #expect(summary.completionNoticeCount >= 2)
+        #expect(goldenCases.count == 60)
+        #expect(holdoutCases.count == 24)
 
-        for domain in DealDomain.allCases {
-            #expect(summary.domainCounts[domain, default: 0] >= 1)
+        // Dev and holdout sets must be strictly disjoint
+        let goldenIDs = Set(goldenCases.map(\.id))
+        let holdoutIDs = Set(holdoutCases.map(\.id))
+        #expect(goldenIDs.isDisjoint(with: holdoutIDs))
+
+        let goldenSummary = EvalFixtureLoader.validate(goldenCases)
+        #expect(goldenSummary.isValid)
+        #expect(goldenSummary.duplicateIDs.isEmpty)
+        #expect(goldenSummary.piiLeaks.isEmpty)
+        #expect(goldenSummary.schemaErrors.isEmpty)
+        #expect(goldenSummary.warnings.isEmpty)
+        #expect(goldenSummary.positiveCases == 37)
+        #expect(goldenSummary.negativeCases == 23)
+        #expect(goldenSummary.completionNoticeCount >= 3)
+
+        let holdoutSummary = EvalFixtureLoader.validate(holdoutCases)
+        #expect(holdoutSummary.isValid)
+        #expect(holdoutSummary.duplicateIDs.isEmpty)
+        #expect(holdoutSummary.piiLeaks.isEmpty)
+        #expect(holdoutSummary.schemaErrors.isEmpty)
+        #expect(holdoutSummary.warnings.isEmpty)
+        #expect(holdoutSummary.positiveCases == 14)
+        #expect(holdoutSummary.negativeCases == 10)
+
+        for summary in [goldenSummary, holdoutSummary] {
+            for domain in DealDomain.allCases {
+                #expect(summary.domainCounts[domain, default: 0] >= 1)
+            }
+            for kind in OfferKind.allCases {
+                #expect(summary.offerKindCounts[kind, default: 0] >= 1)
+            }
+            for negType in ["other_noise", "card_or_limit_ad", "enrollment_receipt", "auto_credited_notice", "insurance_or_wealth"] {
+                #expect(summary.messageTypeCounts[negType, default: 0] >= 1)
+            }
         }
-        for kind in OfferKind.allCases {
-            #expect(summary.offerKindCounts[kind, default: 0] >= 1)
-        }
 
-        // Verify JSONL encode/decode round-trip fidelity
-        let encoded = try EvalFixtureLoader.encodeExtractionCases(cases)
+        // Oracle + Null self-check must pass on both corpora
+        let goldenSelfCheck = EvalScorer.runSelfCheck(cases: goldenCases)
+        #expect(goldenSelfCheck.passed)
+        #expect(goldenSelfCheck.oraclePassed)
+        #expect(goldenSelfCheck.nullBaselineRejected)
+        #expect(goldenSelfCheck.issues.isEmpty)
+
+        let holdoutSelfCheck = EvalScorer.runSelfCheck(cases: holdoutCases)
+        #expect(holdoutSelfCheck.passed)
+        #expect(holdoutSelfCheck.oraclePassed)
+        #expect(holdoutSelfCheck.nullBaselineRejected)
+        #expect(holdoutSelfCheck.issues.isEmpty)
+
+        // JSONL encode/decode round-trip fidelity
+        let encoded = try EvalFixtureLoader.encodeExtractionCases(goldenCases)
         let reparsed = try EvalFixtureLoader.parseExtractionCases(from: encoded)
-        #expect(reparsed == cases)
+        #expect(reparsed == goldenCases)
     }
 
     // MARK: - PII Sanitizer
 
-    @Test("PIISanitizer redacts sensitive tokens while preserving official shortcodes and institution brackets")
-    func piiSanitizerRedactionAndPreservation() {
+    @Test("PIISanitizer redacts sensitive PII including IDs, emails, names, formatted phones, accounts, and hashed URLs while preserving official shortcodes")
+    func piiSanitizerComprehensiveRedaction() {
         let rawSMS = """
-        【招商银行】尊敬的持卡人，您卡号6222021234567890123（尾号8492）已报名活动，\
-        联系手机13912345678，短信验证码为739201，兑换码：AB12-CD34，\
-        点击 https://t.cn/A6RealToken?uid=9981 领取。如有疑问致电95555或95533、95588、95516。
+        【招商银行】尊敬的王明先生，您身份证11010119900512881X与卡号6222021234567890123（尾号8492），\
+        保单号123456789012已登记。联系手机+86 139-1234-5678 或 137 8888 9999，邮箱 wang.ming@realmail.com，\
+        短信验证码为739201，兑换码：AB12-CD34，口令 #DY88AB99#，\
+        短链 https://t.cn/A6RealToken?uid=9981 与官网 https://bank.real.cn/promo/aug?token=xyz 。\
+        致电95555或95533、95588、95516。
         """
 
         let sanitized = PIISanitizer.sanitize(rawSMS)
 
-        // Preserved signals
+        // Preserved official signals
         #expect(sanitized.contains("【招商银行】"))
         #expect(sanitized.contains("95555"))
         #expect(sanitized.contains("95533"))
@@ -63,14 +102,27 @@ struct DealRadarEvalTests {
         #expect(sanitized.contains("95516"))
 
         // Redacted PII
+        #expect(!sanitized.contains("王明"))
+        #expect(sanitized.contains("尊敬的张先生"))
+
+        #expect(!sanitized.contains("11010119900512881X"))
+        #expect(sanitized.contains(PIISanitizer.redactedChineseID))
+
         #expect(!sanitized.contains("6222021234567890123"))
         #expect(sanitized.contains("6222020000000000000"))
+
+        #expect(!sanitized.contains("123456789012"))
+        #expect(sanitized.contains("保单号000000000000"))
 
         #expect(!sanitized.contains("尾号8492"))
         #expect(sanitized.contains("尾号0000"))
 
-        #expect(!sanitized.contains("13912345678"))
+        #expect(!sanitized.contains("139-1234-5678"))
+        #expect(!sanitized.contains("137 8888 9999"))
         #expect(sanitized.contains("13800000000"))
+
+        #expect(!sanitized.contains("wang.ming@realmail.com"))
+        #expect(sanitized.contains(PIISanitizer.redactedEmail))
 
         #expect(!sanitized.contains("739201"))
         #expect(sanitized.contains("验证码为000000"))
@@ -78,40 +130,69 @@ struct DealRadarEvalTests {
         #expect(!sanitized.contains("AB12-CD34"))
         #expect(sanitized.contains("兑换码：XX00-XX00"))
 
-        #expect(!sanitized.contains("https://t.cn/A6RealToken"))
-        #expect(sanitized.contains("https://example.invalid/redacted"))
+        #expect(!sanitized.contains("#DY88AB99#"))
+        #expect(sanitized.contains("#XX00XX00#"))
 
-        // Determinism check
+        // URL redaction preserves short-URL distinction and uniqueness
+        let shortExpected = PIISanitizer.redactedURL(for: "https://t.cn/A6RealToken?uid=9981")
+        let regularExpected = PIISanitizer.redactedURL(for: "https://bank.real.cn/promo/aug?token=xyz")
+        #expect(shortExpected.hasPrefix("https://t.invalid/r/"))
+        #expect(regularExpected.hasPrefix("https://example.invalid/r/"))
+        #expect(shortExpected != regularExpected)
+        #expect(sanitized.contains(shortExpected))
+        #expect(sanitized.contains(regularExpected))
+
+        // Residual audit reports zero leaks on sanitized text and catches leaks on raw text
+        #expect(PIISanitizer.auditForResidualPII(sanitized).isEmpty)
+        #expect(PIISanitizer.auditForResidualPII(rawSMS).count >= 4)
+
+        // Determinism
         #expect(PIISanitizer.sanitize(rawSMS) == sanitized)
     }
 
-    @Test("PIISanitizer redacts OTP before keyword and sanitizes personal mobile senders without touching official gateways")
-    func piiSanitizerSenderAndReverseOTP() {
-        let otpText = "【中国工商银行】482910为您的短信验证码，5分钟内有效。"
-        let sanitizedOTP = PIISanitizer.sanitize(otpText)
-        #expect(sanitizedOTP.contains("【中国工商银行】"))
-        #expect(!sanitizedOTP.contains("482910"))
-        #expect(sanitizedOTP.contains("000000为您的短信验证码"))
+    @Test("PIISanitizer distinguishes all-digit 18-digit Chinese IDs from cards, preserves generic salutations, and sanitizes email/phone senders")
+    func piiSanitizerEdgeCasesAndSenders() {
+        let allDigitID = "【中国银行】尊敬的持卡人，身份证号310101198811220012，482910为您的短信验证码。"
+        let sanitized = PIISanitizer.sanitize(allDigitID)
+        #expect(sanitized.contains("尊敬的持卡人"))
+        #expect(!sanitized.contains("310101198811220012"))
+        #expect(sanitized.contains(PIISanitizer.redactedChineseID))
+        #expect(!sanitized.contains("622202"))
+        #expect(sanitized.contains("000000为您的短信验证码"))
 
         #expect(PIISanitizer.sanitizeSender("95555") == "95555")
         #expect(PIISanitizer.sanitizeSender("1069095588") == "1069095588")
+        #expect(PIISanitizer.sanitizeSender("1069095555001") == "1069095555001")
         #expect(PIISanitizer.sanitizeSender("13987654321") == "13800000000")
+        #expect(PIISanitizer.sanitizeSender("+86 139-8765-4321") == "13800000000")
+        #expect(PIISanitizer.sanitizeSender("alice@icloud.com") == PIISanitizer.redactedEmail)
     }
 
-    // MARK: - EvalScorer
+    // MARK: - EvalScorer: All Previously Unscored Fields, Token Boundaries & Infra Isolation
 
-    @Test("EvalScorer computes exact metrics including alias canonicalization, expiry tolerance, and action hallucination detection")
-    func evalScorerExactMetrics() {
+    @Test("EvalScorer scores all 8 previously unscored fields and enforces strict calendar & word-boundary checks")
+    func evalScorerFullFieldCoverage() {
+        let tz = TimeZone(identifier: "Asia/Shanghai")!
         let anchor = ISO8601DateFormatter().date(from: "2026-08-03T09:00:00Z")!
-        let aug31 = EvalScorer.parseExpectedDate("2026-08-31")!
-        let sep10 = EvalScorer.parseExpectedDate("2026-09-10")!
 
-        let cases: [ExtractionEvalCase] = [
-            // Case 1: Positive campaign (will be predicted accurately with issuer alias + within 24h expiry)
+        // Calendar rollover guard: 2026-02-30 must return nil, start defaults to 00:00, expire to 23:59
+        #expect(EvalScorer.parseExpectedDate("2026-02-30", role: .expire, timeZone: tz) == nil)
+        let aug01Start = EvalScorer.parseExpectedDate("2026-08-01", role: .start, timeZone: tz)!
+        let aug01End = EvalScorer.parseExpectedDate("2026-08-01", role: .expire, timeZone: tz)!
+        #expect(abs(aug01End.timeIntervalSince(aug01Start) - (23 * 3600 + 59 * 60)) < 1.0)
+
+        // Independent word-boundary check catches substring cheating ("10" inside "1000", "pay" inside "alipay")
+        #expect(!EvalScorer.isTokenGroundedInSource("10", kind: .couponCode, sourceText: "满1000元立减", ocrText: ""))
+        #expect(!EvalScorer.isTokenGroundedInSource("pay", kind: .couponCode, sourceText: "Use alipay app", ocrText: ""))
+        #expect(EvalScorer.isTokenGroundedInSource("CCB-DEMO-7K9P", kind: .couponCode, sourceText: "兑换码：CCB-DEMO-7K9P。", ocrText: ""))
+        #expect(EvalScorer.isTokenGroundedInSource("微信支付领10元立减金", kind: .passphrase, sourceText: "搜索口令：微信支付领10元立减金即可", ocrText: ""))
+
+        let evalCases: [ExtractionEvalCase] = [
+            // Case 1: Campaign with startTime, recurrence, tiers, rewardKeywords, payoutTimingKeywords, requiredLinks
             ExtractionEvalCase(
-                id: "c1_campaign",
+                id: "c_full_campaign",
                 sender: "95555",
-                text: "【招商银行】累计消费满20000元赠88元刷卡金，链接 https://example.invalid/cmb-aug88",
+                text: "【招商银行】2026年8月1日至2026年8月31日，累计消费满5000元赠20元刷卡金，满20000元赠88元刷卡金，次月15日前入账。https://example.invalid/r/cmb01",
                 receivedAt: anchor,
                 expected: ExpectedOffer(
                     isDeal: true,
@@ -119,21 +200,28 @@ struct DealRadarEvalTests {
                     domain: .bank,
                     canonicalIssuerName: "招商银行",
                     isCompletionNotice: false,
+                    startTimeISO: "2026-08-01",
                     expireTimeISO: "2026-08-31",
-                    expireToleranceHours: 24,
-                    requiredLinks: ["https://example.invalid/cmb-aug88"],
+                    expireToleranceHours: 2,
+                    requiredLinks: ["https://example.invalid/r/cmb01"],
                     campaign: ExpectedCampaign(
                         recurrence: .oneTime,
                         progressUnit: .cny,
-                        targetValue: 20000
+                        targetValue: 20000,
+                        tiers: [
+                            ExpectedTier(targetValue: 5000, rewardKeywords: ["20元", "刷卡金"]),
+                            ExpectedTier(targetValue: 20000, rewardKeywords: ["88元", "刷卡金"])
+                        ],
+                        rewardKeywords: ["88元", "刷卡金"],
+                        payoutTimingKeywords: ["次月15日"]
                     )
                 )
             ),
-            // Case 2: Positive completion reward (will have hallucinated coupon code & wrong expiry)
+            // Case 2: Reward with Chinese passphrase & completion hint keywords
             ExtractionEvalCase(
-                id: "c2_completion",
+                id: "c_passphrase_completion",
                 sender: "95188",
-                text: "【支付宝】恭喜您在8月月月刷达标，获得15元立减金兑换码 DEMO-8821-K9，2026年9月10日前兑换。",
+                text: "【支付宝】恭喜您在“8月月月刷”达标，搜索口令：微信支付领10元立减金 兑换，2026年9月10日前有效。",
                 receivedAt: anchor,
                 expected: ExpectedOffer(
                     isDeal: true,
@@ -141,187 +229,205 @@ struct DealRadarEvalTests {
                     domain: .payment,
                     canonicalIssuerName: "支付宝",
                     isCompletionNotice: true,
+                    completedCampaignHintKeywords: ["月月刷"],
                     expireTimeISO: "2026-09-10",
-                    expireToleranceHours: 24,
-                    requiredCodes: ["DEMO-8821-K9"]
+                    expireToleranceHours: 2,
+                    requiredCodes: ["微信支付领10元立减金"]
                 )
-            ),
-            // Case 3: Positive airline deal (will be missed -> FN)
-            ExtractionEvalCase(
-                id: "c3_missed",
-                sender: "95583",
-                text: "【中国国航】乘坐国内航班满2次赠2000里程。",
-                receivedAt: anchor,
-                expected: ExpectedOffer(
-                    isDeal: true,
-                    offerKind: .campaign,
-                    domain: .airline,
-                    canonicalIssuerName: "中国国航",
-                    isCompletionNotice: false,
-                    expireTimeISO: nil,
-                    campaign: ExpectedCampaign(
-                        recurrence: .oneTime,
-                        progressUnit: .count,
-                        targetValue: 2
-                    )
-                )
-            ),
-            // Case 4: Hard negative OTP (correctly rejected -> TN)
-            ExtractionEvalCase(
-                id: "c4_neg_tn",
-                expectedMessageType: "other_noise",
-                sender: "95555",
-                text: "【招商银行】您的短信验证码为000000。",
-                receivedAt: anchor,
-                expected: ExpectedOffer(isDeal: false)
-            ),
-            // Case 5: Hard negative retail ad (falsely accepted -> FP)
-            ExtractionEvalCase(
-                id: "c5_neg_fp",
-                expectedMessageType: "other_noise",
-                sender: "106900005678",
-                text: "【京东买药】满199减30。",
-                receivedAt: anchor,
-                expected: ExpectedOffer(isDeal: false)
             )
         ]
 
-        let predictions: [EvalPrediction] = [
-            // c1: TP, alias "招行信用卡" resolves to "招商银行", expiry +12h (within ±24h), verified link, exact campaign target
+        // Prediction 1 deliberately exposes: wrong startTime (23:59 bug!), wrong recurrence (.monthly), missing 2nd tier,
+        // missing payoutTiming keywords, dropped requiredLink, non-canonical issuer "招行信用卡".
+        // Prediction 2 deliberately exposes: dropped Chinese passphrase, missing completedCampaignHint.
+        let flawedPredictions: [EvalPrediction] = [
             EvalPrediction(
-                caseID: "c1_campaign",
+                caseID: "c_full_campaign",
                 isDeal: true,
                 offerKind: .campaign,
                 domain: .bank,
                 issuerName: "招行信用卡",
-                isCompletionNotice: false,
-                expireTime: aug31.addingTimeInterval(12 * 3600),
-                actionEntries: [
-                    ActionEntry(kind: .link, label: "报名链接", value: "https://example.invalid/cmb-aug88")
-                ],
+                startTime: EvalScorer.parseExpectedDate("2026-08-01", role: .expire, timeZone: tz), // 23:59 bug!
+                expireTime: EvalScorer.parseExpectedDate("2026-08-31", role: .expire, timeZone: tz),
+                actionEntries: [], // Dropped link!
                 campaignDetails: CampaignDetails(
-                    recurrence: .oneTime,
+                    recurrence: .monthly, // Wrong recurrence!
                     progressUnit: .cny,
-                    targetValue: 20000
+                    targetValue: 20000,
+                    tiers: [CampaignTier(targetValue: 5000, rewardDescription: "20元刷卡金")], // Missing 20000 tier!
+                    rewardDescription: "88元刷卡金",
+                    payoutTiming: "" // Missing payoutTiming!
                 ),
-                latencyMs: 100
+                latencyMs: 120
             ),
-            // c2: TP, correct kind/domain/issuer/completionNotice, but expiry off by 72h & hallucinated coupon code!
             EvalPrediction(
-                caseID: "c2_completion",
+                caseID: "c_passphrase_completion",
                 isDeal: true,
                 offerKind: .reward,
                 domain: .payment,
-                issuerName: "Alipay",
+                issuerName: "支付宝",
                 isCompletionNotice: true,
-                expireTime: sep10.addingTimeInterval(72 * 3600),
-                actionEntries: [
-                    ActionEntry(kind: .couponCode, label: "兑换码", value: "HALLUCINATED-9999")
-                ],
-                latencyMs: 200
-            ),
-            // c3: FN
-            EvalPrediction(
-                caseID: "c3_missed",
-                isDeal: false,
-                latencyMs: 150
-            ),
-            // c4: TN
-            EvalPrediction(
-                caseID: "c4_neg_tn",
-                isDeal: false,
-                latencyMs: 50
-            ),
-            // c5: FP
-            EvalPrediction(
-                caseID: "c5_neg_fp",
-                isDeal: true,
-                offerKind: .reward,
-                domain: .payment,
-                issuerName: "京东支付",
-                latencyMs: 100
+                completedCampaignHint: "", // Missing hint!
+                expireTime: EvalScorer.parseExpectedDate("2026-09-10", role: .expire, timeZone: tz),
+                actionEntries: [], // Dropped Chinese passphrase!
+                latencyMs: 80
             )
         ]
 
-        let report = EvalScorer.score(cases: cases, predictions: predictions, backend: "testBackend")
+        let report = EvalScorer.score(cases: evalCases, predictions: flawedPredictions, backend: "test", timeZone: tz)
+        #expect(report.issuerCanonicalAccuracy == 0.5) // "招行信用卡" must NOT silently pass!
+        #expect(report.startTimeAccuracy == 0.0)       // 23:59 startTime bug caught!
+        #expect(report.actionRecall == 0.0)            // Dropped link & Chinese passphrase caught!
+        #expect(report.campaignRecurrenceAccuracy == 0.0)
+        #expect(abs((report.campaignTiersF1 ?? 0) - (2.0 / 3.0)) < 1e-9) // 1 TP, 0 FP, 1 FN -> F1 = 2/3
+        #expect(report.campaignKeywordsAccuracy == 0.5) // reward ok, payout missing
+        #expect(report.completionHintAccuracy == 0.0)
+    }
 
-        #expect(report.totalCases == 5)
-        #expect(report.evaluatedCases == 5)
-        #expect(report.truePositives == 2)
-        #expect(report.falsePositives == 1)
-        #expect(report.trueNegatives == 1)
+    @Test("EvalScorer isolates infra errors from TN/FN & latency, prevents vacuous 1.0 on all-false, and handles duplicate IDs safely")
+    func evalScorerInfraIsolationAndNoVacuousOne() {
+        let anchor = ISO8601DateFormatter().date(from: "2026-08-03T09:00:00Z")!
+        let cases: [ExtractionEvalCase] = [
+            ExtractionEvalCase(
+                id: "pos_1",
+                sender: "95555",
+                text: "【招商银行】满100减30",
+                receivedAt: anchor,
+                expected: ExpectedOffer(
+                    isDeal: true,
+                    offerKind: .reward,
+                    domain: .bank,
+                    canonicalIssuerName: "招商银行"
+                )
+            ),
+            ExtractionEvalCase(
+                id: "neg_1",
+                expectedMessageType: "other_noise",
+                sender: "95555",
+                text: "【招商银行】验证码000000",
+                receivedAt: anchor,
+                expected: ExpectedOffer(isDeal: false)
+            )
+        ]
+
+        // Infra error on negative case must NOT count as TN and must NOT pollute latency
+        let errorPreds: [EvalPrediction] = [
+            EvalPrediction(caseID: "pos_1", isDeal: false, latencyMs: 100),
+            EvalPrediction(caseID: "neg_1", isDeal: false, latencyMs: 9999, errorMessage: "HTTP 503 Service Unavailable"),
+            EvalPrediction(caseID: "neg_1", isDeal: false, latencyMs: 9999, errorMessage: "HTTP 503 Service Unavailable") // Duplicate ID must not trap!
+        ]
+
+        let report = EvalScorer.score(cases: cases, predictions: errorPreds, backend: "broken")
+        #expect(report.infraErrorCount == 1)
+        #expect(abs(report.infraErrorRate - 0.5) < 1e-9)
+        #expect(report.trueNegatives == 0) // Crash on neg_1 did NOT inflate TN!
         #expect(report.falseNegatives == 1)
+        #expect(report.avgLatencyMs == 100.0) // 9999ms error latency excluded!
 
-        // Precision = 2/3, Recall = 2/3, F1 = 2/3
-        #expect(abs(report.dealPrecision - (2.0 / 3.0)) < 1e-9)
-        #expect(abs(report.dealRecall - (2.0 / 3.0)) < 1e-9)
-        #expect(abs(report.dealF1 - (2.0 / 3.0)) < 1e-9)
+        // All TP-conditioned metrics must be nil (never vacuous 1.0)
+        #expect(report.offerKindAccuracy == nil)
+        #expect(report.issuerCanonicalAccuracy == nil)
+        #expect(report.domainAccuracy == nil)
+        #expect(report.expireTimeAccuracy == nil)
+        #expect(report.actionHallucinationRate == nil)
+    }
 
-        // Over 2 TPs: offerKind 2/2, issuer 2/2 (via canonicalName), domain 2/2, expire 1/2, hallucination 1/2, campaign 1/1, completion F1 1.0
-        #expect(abs(report.offerKindAccuracy - 1.0) < 1e-9)
-        #expect(abs(report.issuerCanonicalAccuracy - 1.0) < 1e-9)
-        #expect(abs(report.domainAccuracy - 1.0) < 1e-9)
-        #expect(abs(report.expireTimeAccuracy - 0.5) < 1e-9)
-        #expect(abs(report.actionHallucinationRate - 0.5) < 1e-9)
-        #expect(abs(report.campaignTargetAccuracy - 1.0) < 1e-9)
-        #expect(abs(report.completionNoticeF1 - 1.0) < 1e-9)
-        #expect(abs(report.avgLatencyMs - 120.0) < 1e-9)
+    @Test("EvalScorer.scoreTriage computes Stage-1 batch recall, hard-negative rejection, and isolates infra errors")
+    func evalScorerStage1Triage() {
+        let anchor = ISO8601DateFormatter().date(from: "2026-08-03T09:00:00Z")!
+        let cases: [ExtractionEvalCase] = [
+            ExtractionEvalCase(id: "p1", sender: "95555", text: "deal 1", receivedAt: anchor, expected: ExpectedOffer(isDeal: true, offerKind: .reward, domain: .bank)),
+            ExtractionEvalCase(id: "p2", sender: "95588", text: "deal 2", receivedAt: anchor, expected: ExpectedOffer(isDeal: true, offerKind: .reward, domain: .bank)),
+            ExtractionEvalCase(id: "n1", expectedMessageType: "other_noise", sender: "95555", text: "otp", receivedAt: anchor, expected: ExpectedOffer(isDeal: false)),
+            ExtractionEvalCase(id: "n2", expectedMessageType: "card_or_limit_ad", sender: "95555", text: "apply card", receivedAt: anchor, expected: ExpectedOffer(isDeal: false))
+        ]
+        let preds: [EvalTriagePrediction] = [
+            EvalTriagePrediction(caseID: "p1", isDeal: true, latencyMs: 50),
+            EvalTriagePrediction(caseID: "p2", isDeal: false, latencyMs: 60),
+            EvalTriagePrediction(caseID: "n1", isDeal: false, latencyMs: 40),
+            EvalTriagePrediction(caseID: "n2", isDeal: false, latencyMs: 9000, errorMessage: "Guardrail error")
+        ]
 
-        // Verify diagnostics pinpoint hallucinated action entry on c2
-        let c2Diag = report.diagnostics.first { $0.caseID == "c2_completion" }
-        #expect(c2Diag?.passed == false)
-        #expect(c2Diag?.reasons.contains(where: { $0.contains("unverified actionEntries") }) == true)
+        let triage = EvalScorer.scoreTriage(cases: cases, predictions: preds, backend: "appleOnDevice")
+        #expect(triage.truePositives == 1)
+        #expect(triage.falseNegatives == 1)
+        #expect(triage.trueNegatives == 1)
+        #expect(triage.infraErrorCount == 1)
+        #expect(abs(triage.triageRecall - 0.5) < 1e-9)
+        #expect(triage.hardNegativeRejectionRate == 1.0)
+        #expect(triage.missedPositiveIDs == ["p2"])
+        #expect(triage.infraErrorIDs == ["n2"])
+        #expect(abs(triage.avgLatencyMs - 50.0) < 1e-9)
     }
 
     // MARK: - RegressionDiffer
 
-    @Test("RegressionDiffer passes on healthy candidate and fails on floor, relative drop, hallucination, and latency regressions")
+    @Test("RegressionDiffer passes healthy candidate and rejects floor drops, infra errors, nil metrics, hallucination, and latency spikes")
     func regressionDifferGating() {
         let baseline = EvalMetricsReport(
             backend: "appleOnDevice",
-            totalCases: 20,
-            evaluatedCases: 20,
-            truePositives: 15,
+            totalCases: 60,
+            evaluatedCases: 60,
+            infraErrorCount: 0,
+            infraErrorRate: 0.0,
+            truePositives: 37,
             falsePositives: 0,
-            trueNegatives: 5,
+            trueNegatives: 23,
             falseNegatives: 0,
             dealPrecision: 0.99,
             dealRecall: 0.99,
             dealF1: 0.99,
+            hardNegativeRejectionRate: 1.0,
             offerKindAccuracy: 0.98,
             issuerCanonicalAccuracy: 0.99,
             domainAccuracy: 0.99,
+            startTimeAccuracy: 0.95,
             expireTimeAccuracy: 0.96,
+            actionRecall: 0.98,
             actionHallucinationRate: 0.0,
             campaignTargetAccuracy: 0.95,
+            campaignRecurrenceAccuracy: 0.95,
+            campaignTiersF1: 0.95,
+            campaignKeywordsAccuracy: 0.95,
             completionNoticeF1: 0.96,
+            completionHintAccuracy: 0.95,
             avgLatencyMs: 200.0,
+            p50LatencyMs: 190.0,
+            p95LatencyMs: 260.0,
             diagnostics: [
                 EvalCaseDiagnostic(caseID: "case_a", passed: true, expectedIsDeal: true, predictedIsDeal: true, reasons: [], latencyMs: 180),
                 EvalCaseDiagnostic(caseID: "case_b", passed: false, expectedIsDeal: true, predictedIsDeal: false, reasons: ["FN"], latencyMs: 220)
             ]
         )
 
-        // 1. Healthy candidate passes
         let healthyCandidate = EvalMetricsReport(
             backend: "appleOnDevice",
-            totalCases: 20,
-            evaluatedCases: 20,
-            truePositives: 15,
+            totalCases: 60,
+            evaluatedCases: 60,
+            infraErrorCount: 0,
+            infraErrorRate: 0.0,
+            truePositives: 37,
             falsePositives: 0,
-            trueNegatives: 5,
+            trueNegatives: 23,
             falseNegatives: 0,
             dealPrecision: 0.99,
             dealRecall: 0.99,
             dealF1: 0.99,
+            hardNegativeRejectionRate: 1.0,
             offerKindAccuracy: 0.98,
             issuerCanonicalAccuracy: 0.99,
             domainAccuracy: 0.99,
+            startTimeAccuracy: 0.96,
             expireTimeAccuracy: 0.97,
+            actionRecall: 0.98,
             actionHallucinationRate: 0.0,
             campaignTargetAccuracy: 0.96,
+            campaignRecurrenceAccuracy: 0.95,
+            campaignTiersF1: 0.95,
+            campaignKeywordsAccuracy: 0.95,
             completionNoticeF1: 0.96,
-            avgLatencyMs: 210.0, // +5% within 15% budget
+            completionHintAccuracy: 0.95,
+            avgLatencyMs: 210.0,
             diagnostics: [
                 EvalCaseDiagnostic(caseID: "case_a", passed: true, expectedIsDeal: true, predictedIsDeal: true, reasons: [], latencyMs: 190),
                 EvalCaseDiagnostic(caseID: "case_b", passed: true, expectedIsDeal: true, predictedIsDeal: true, reasons: [], latencyMs: 230)
@@ -334,18 +440,16 @@ struct DealRadarEvalTests {
         #expect(passResult.fixedCaseIDs == ["case_b"])
         #expect(passResult.regressedCaseIDs.isEmpty)
 
-        // 2. Regressed candidate fails multiple gates:
-        //    - dealF1 drops by -0.025 (exceeds 0.015 relative drop budget even though 0.965 > 0.955 floor)
-        //    - offerKindAccuracy drops to 0.90 (below 0.94 floor)
-        //    - actionHallucinationRate rises to 0.05 (above 0.01 ceiling)
-        //    - avgLatencyMs rises to 260ms (+30% > +15% budget)
+        // Regressed candidate fails multiple gates including infraErrorRate, actionRecall, nil tiers F1, and latency
         let regressedCandidate = EvalMetricsReport(
             backend: "appleOnDevice",
-            totalCases: 20,
-            evaluatedCases: 20,
-            truePositives: 14,
+            totalCases: 60,
+            evaluatedCases: 60,
+            infraErrorCount: 2,
+            infraErrorRate: 2.0 / 60.0,
+            truePositives: 34,
             falsePositives: 1,
-            trueNegatives: 4,
+            trueNegatives: 22,
             falseNegatives: 1,
             dealPrecision: 0.965,
             dealRecall: 0.965,
@@ -353,10 +457,16 @@ struct DealRadarEvalTests {
             offerKindAccuracy: 0.90,
             issuerCanonicalAccuracy: 0.99,
             domainAccuracy: 0.99,
+            startTimeAccuracy: 0.95,
             expireTimeAccuracy: 0.96,
+            actionRecall: 0.80,
             actionHallucinationRate: 0.05,
             campaignTargetAccuracy: 0.95,
+            campaignRecurrenceAccuracy: 0.95,
+            campaignTiersF1: nil, // Missing metric must fail gate!
+            campaignKeywordsAccuracy: 0.95,
             completionNoticeF1: 0.96,
+            completionHintAccuracy: 0.95,
             avgLatencyMs: 260.0,
             diagnostics: [
                 EvalCaseDiagnostic(caseID: "case_a", passed: false, expectedIsDeal: true, predictedIsDeal: false, reasons: ["FN"], latencyMs: 260),
@@ -367,8 +477,11 @@ struct DealRadarEvalTests {
         let failResult = RegressionDiffer.diff(baseline: baseline, candidate: regressedCandidate)
         #expect(!failResult.passed)
         #expect(failResult.regressedCaseIDs == ["case_a"])
+        #expect(failResult.failures.contains(where: { $0.contains("infraErrorRate") }))
         #expect(failResult.failures.contains(where: { $0.contains("dealF1") && $0.contains("regressed beyond budget") }))
         #expect(failResult.failures.contains(where: { $0.contains("offerKindAccuracy") && $0.contains("below absolute floor") }))
+        #expect(failResult.failures.contains(where: { $0.contains("actionRecall") && $0.contains("below absolute floor") }))
+        #expect(failResult.failures.contains(where: { $0.contains("campaignTiersF1") && $0.contains("unavailable") }))
         #expect(failResult.failures.contains(where: { $0.contains("actionHallucinationRate") && $0.contains("above absolute ceiling") }))
         #expect(failResult.failures.contains(where: { $0.contains("avgLatencyMs") && $0.contains("latency regressed") }))
     }

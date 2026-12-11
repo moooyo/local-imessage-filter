@@ -164,6 +164,7 @@ public struct EvalPrediction: Codable, Equatable, Sendable {
     public let issuerName: String
     public let isCompletionNotice: Bool
     public let completedCampaignHint: String
+    public let startTime: Date?
     public let expireTime: Date?
     public let actionEntries: [ActionEntry]
     public let campaignDetails: CampaignDetails?
@@ -173,6 +174,13 @@ public struct EvalPrediction: Codable, Equatable, Sendable {
     public let latencyMs: Double
     public let errorMessage: String?
 
+    public var isInfraError: Bool {
+        if let err = errorMessage {
+            return !err.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return false
+    }
+
     public init(
         caseID: String,
         isDeal: Bool,
@@ -181,6 +189,7 @@ public struct EvalPrediction: Codable, Equatable, Sendable {
         issuerName: String = "",
         isCompletionNotice: Bool = false,
         completedCampaignHint: String = "",
+        startTime: Date? = nil,
         expireTime: Date? = nil,
         actionEntries: [ActionEntry] = [],
         campaignDetails: CampaignDetails? = nil,
@@ -197,6 +206,7 @@ public struct EvalPrediction: Codable, Equatable, Sendable {
         self.issuerName = issuerName
         self.isCompletionNotice = isCompletionNotice
         self.completedCampaignHint = completedCampaignHint
+        self.startTime = startTime
         self.expireTime = expireTime
         self.actionEntries = actionEntries
         self.campaignDetails = campaignDetails
@@ -216,6 +226,7 @@ public struct EvalPrediction: Codable, Equatable, Sendable {
             issuerName: result.issuerName,
             isCompletionNotice: result.isCompletionNotice,
             completedCampaignHint: result.completedCampaignHint,
+            startTime: result.startTime,
             expireTime: result.expireTime,
             actionEntries: result.actionEntries,
             campaignDetails: result.campaignDetails,
@@ -228,12 +239,61 @@ public struct EvalPrediction: Codable, Equatable, Sendable {
     }
 }
 
+/// Stage-1 batch triage prediction for a single case.
+public struct EvalTriagePrediction: Codable, Equatable, Sendable {
+    public let caseID: String
+    public let isDeal: Bool
+    public let latencyMs: Double
+    public let errorMessage: String?
+
+    public var isInfraError: Bool {
+        if let err = errorMessage {
+            return !err.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return false
+    }
+
+    public init(caseID: String, isDeal: Bool, latencyMs: Double = 0, errorMessage: String? = nil) {
+        self.caseID = caseID
+        self.isDeal = isDeal
+        self.latencyMs = latencyMs
+        self.errorMessage = errorMessage
+    }
+}
+
+/// Aggregated Stage-1 triage metrics report.
+public struct EvalTriageMetricsReport: Codable, Equatable, Sendable {
+    public let backend: String
+    public let generatedAt: Date
+    public let totalCases: Int
+    public let evaluatedCases: Int
+    public let infraErrorCount: Int
+    public let truePositives: Int
+    public let falsePositives: Int
+    public let trueNegatives: Int
+    public let falseNegatives: Int
+    public let triagePrecision: Double
+    public let triageRecall: Double
+    public let triageF1: Double
+    public let hardNegativeRejectionRate: Double?
+    public let avgLatencyMs: Double
+    public let p95LatencyMs: Double
+    public let missedPositiveIDs: [String]
+    public let falsePositiveIDs: [String]
+    public let infraErrorIDs: [String]
+
+    public var infraErrorRate: Double {
+        totalCases > 0 ? Double(infraErrorCount) / Double(totalCases) : 0.0
+    }
+}
+
 /// Per-case failure diagnostic recorded during scoring.
 public struct EvalCaseDiagnostic: Codable, Equatable, Sendable {
     public let caseID: String
     public let passed: Bool
     public let expectedIsDeal: Bool
     public let predictedIsDeal: Bool
+    public let isInfraError: Bool
     public let reasons: [String]
     public let latencyMs: Double
 
@@ -242,6 +302,7 @@ public struct EvalCaseDiagnostic: Codable, Equatable, Sendable {
         passed: Bool,
         expectedIsDeal: Bool,
         predictedIsDeal: Bool,
+        isInfraError: Bool = false,
         reasons: [String],
         latencyMs: Double
     ) {
@@ -249,32 +310,67 @@ public struct EvalCaseDiagnostic: Codable, Equatable, Sendable {
         self.passed = passed
         self.expectedIsDeal = expectedIsDeal
         self.predictedIsDeal = predictedIsDeal
+        self.isInfraError = isInfraError
         self.reasons = reasons
         self.latencyMs = latencyMs
     }
 }
 
+/// Per-slice error breakdown (e.g. by expectedMessageType or domain).
+public struct EvalSliceBreakdown: Codable, Equatable, Sendable {
+    public let total: Int
+    public let passed: Int
+    public let infraErrors: Int
+
+    public var passRate: Double? {
+        let scored = total - infraErrors
+        return scored > 0 ? Double(passed) / Double(scored) : nil
+    }
+
+    public init(total: Int, passed: Int, infraErrors: Int) {
+        self.total = total
+        self.passed = passed
+        self.infraErrors = infraErrors
+    }
+}
+
 /// Aggregated evaluation metrics report produced by `EvalScorer`.
+/// TP-conditioned extraction metrics are optional (`Double?`) so 0-sample runs never produce vacuous `1.0` scores.
 public struct EvalMetricsReport: Codable, Equatable, Sendable {
     public let backend: String
     public let generatedAt: Date
     public let totalCases: Int
     public let evaluatedCases: Int
+    public let infraErrorCount: Int
+    public let infraErrorRate: Double
     public let truePositives: Int
     public let falsePositives: Int
     public let trueNegatives: Int
     public let falseNegatives: Int
+
     public let dealPrecision: Double
     public let dealRecall: Double
     public let dealF1: Double
-    public let offerKindAccuracy: Double
-    public let issuerCanonicalAccuracy: Double
-    public let domainAccuracy: Double
-    public let expireTimeAccuracy: Double
-    public let actionHallucinationRate: Double
-    public let campaignTargetAccuracy: Double
-    public let completionNoticeF1: Double
+    public let hardNegativeRejectionRate: Double?
+
+    public let offerKindAccuracy: Double?
+    public let issuerCanonicalAccuracy: Double?
+    public let domainAccuracy: Double?
+    public let startTimeAccuracy: Double?
+    public let expireTimeAccuracy: Double?
+    public let actionRecall: Double?
+    public let actionHallucinationRate: Double?
+    public let campaignTargetAccuracy: Double?
+    public let campaignRecurrenceAccuracy: Double?
+    public let campaignTiersF1: Double?
+    public let campaignKeywordsAccuracy: Double?
+    public let completionNoticeF1: Double?
+    public let completionHintAccuracy: Double?
+
     public let avgLatencyMs: Double
+    public let p50LatencyMs: Double
+    public let p95LatencyMs: Double
+    public let messageTypeBreakdown: [String: EvalSliceBreakdown]
     public let diagnostics: [EvalCaseDiagnostic]
 
     public init(
@@ -282,6 +378,8 @@ public struct EvalMetricsReport: Codable, Equatable, Sendable {
         generatedAt: Date = Date(),
         totalCases: Int,
         evaluatedCases: Int,
+        infraErrorCount: Int = 0,
+        infraErrorRate: Double = 0.0,
         truePositives: Int,
         falsePositives: Int,
         trueNegatives: Int,
@@ -289,20 +387,32 @@ public struct EvalMetricsReport: Codable, Equatable, Sendable {
         dealPrecision: Double,
         dealRecall: Double,
         dealF1: Double,
-        offerKindAccuracy: Double,
-        issuerCanonicalAccuracy: Double,
-        domainAccuracy: Double,
-        expireTimeAccuracy: Double,
-        actionHallucinationRate: Double,
-        campaignTargetAccuracy: Double,
-        completionNoticeF1: Double,
+        hardNegativeRejectionRate: Double? = nil,
+        offerKindAccuracy: Double?,
+        issuerCanonicalAccuracy: Double?,
+        domainAccuracy: Double?,
+        startTimeAccuracy: Double? = nil,
+        expireTimeAccuracy: Double?,
+        actionRecall: Double? = nil,
+        actionHallucinationRate: Double?,
+        campaignTargetAccuracy: Double?,
+        campaignRecurrenceAccuracy: Double? = nil,
+        campaignTiersF1: Double? = nil,
+        campaignKeywordsAccuracy: Double? = nil,
+        completionNoticeF1: Double?,
+        completionHintAccuracy: Double? = nil,
         avgLatencyMs: Double,
+        p50LatencyMs: Double = 0.0,
+        p95LatencyMs: Double = 0.0,
+        messageTypeBreakdown: [String: EvalSliceBreakdown] = [:],
         diagnostics: [EvalCaseDiagnostic] = []
     ) {
         self.backend = backend
         self.generatedAt = generatedAt
         self.totalCases = totalCases
         self.evaluatedCases = evaluatedCases
+        self.infraErrorCount = infraErrorCount
+        self.infraErrorRate = infraErrorRate
         self.truePositives = truePositives
         self.falsePositives = falsePositives
         self.trueNegatives = trueNegatives
@@ -310,14 +420,24 @@ public struct EvalMetricsReport: Codable, Equatable, Sendable {
         self.dealPrecision = dealPrecision
         self.dealRecall = dealRecall
         self.dealF1 = dealF1
+        self.hardNegativeRejectionRate = hardNegativeRejectionRate
         self.offerKindAccuracy = offerKindAccuracy
         self.issuerCanonicalAccuracy = issuerCanonicalAccuracy
         self.domainAccuracy = domainAccuracy
+        self.startTimeAccuracy = startTimeAccuracy
         self.expireTimeAccuracy = expireTimeAccuracy
+        self.actionRecall = actionRecall
         self.actionHallucinationRate = actionHallucinationRate
         self.campaignTargetAccuracy = campaignTargetAccuracy
+        self.campaignRecurrenceAccuracy = campaignRecurrenceAccuracy
+        self.campaignTiersF1 = campaignTiersF1
+        self.campaignKeywordsAccuracy = campaignKeywordsAccuracy
         self.completionNoticeF1 = completionNoticeF1
+        self.completionHintAccuracy = completionHintAccuracy
         self.avgLatencyMs = avgLatencyMs
+        self.p50LatencyMs = p50LatencyMs
+        self.p95LatencyMs = p95LatencyMs
+        self.messageTypeBreakdown = messageTypeBreakdown
         self.diagnostics = diagnostics
     }
 }
@@ -325,17 +445,17 @@ public struct EvalMetricsReport: Codable, Equatable, Sendable {
 /// Comparison delta for a single metric between baseline and candidate reports.
 public struct MetricDelta: Codable, Equatable, Sendable {
     public let metricName: String
-    public let baselineValue: Double
-    public let candidateValue: Double
-    public let delta: Double
+    public let baselineValue: Double?
+    public let candidateValue: Double?
+    public let delta: Double?
     public let passed: Bool
     public let failureReason: String?
 
     public init(
         metricName: String,
-        baselineValue: Double,
-        candidateValue: Double,
-        delta: Double,
+        baselineValue: Double?,
+        candidateValue: Double?,
+        delta: Double?,
         passed: Bool,
         failureReason: String? = nil
     ) {
@@ -348,7 +468,7 @@ public struct MetricDelta: Codable, Equatable, Sendable {
     }
 }
 
-/// Pass/fail regression gating thresholds (absolute floors + relative drop budgets).
+/// Pass/fail regression gating thresholds (absolute floors + absolute drop budgets).
 public struct EvalGateThresholds: Codable, Equatable, Sendable {
     // Absolute floors (higher is better)
     public let minDealPrecision: Double
@@ -357,15 +477,22 @@ public struct EvalGateThresholds: Codable, Equatable, Sendable {
     public let minOfferKindAccuracy: Double
     public let minIssuerCanonicalAccuracy: Double
     public let minDomainAccuracy: Double
+    public let minStartTimeAccuracy: Double
     public let minExpireTimeAccuracy: Double
+    public let minActionRecall: Double
     public let minCampaignTargetAccuracy: Double
+    public let minCampaignRecurrenceAccuracy: Double
+    public let minCampaignTiersF1: Double
+    public let minCampaignKeywordsAccuracy: Double
     public let minCompletionNoticeF1: Double
+    public let minCompletionHintAccuracy: Double
 
-    // Absolute ceiling (lower is better)
+    // Absolute ceilings (lower is better)
     public let maxActionHallucinationRate: Double
+    public let maxInfraErrorRate: Double
 
-    // Relative drop / increase budgets compared to baseline
-    public let maxRelativeAccuracyDrop: Double
+    // Absolute drop / increase budgets compared to baseline
+    public let maxAbsoluteAccuracyDrop: Double
     public let maxHallucinationIncrease: Double
     public let maxLatencyIncreaseRatio: Double
 
@@ -378,11 +505,18 @@ public struct EvalGateThresholds: Codable, Equatable, Sendable {
         minOfferKindAccuracy: Double = 0.94,
         minIssuerCanonicalAccuracy: Double = 0.96,
         minDomainAccuracy: Double = 0.97,
+        minStartTimeAccuracy: Double = 0.90,
         minExpireTimeAccuracy: Double = 0.93,
+        minActionRecall: Double = 0.95,
         minCampaignTargetAccuracy: Double = 0.92,
+        minCampaignRecurrenceAccuracy: Double = 0.90,
+        minCampaignTiersF1: Double = 0.88,
+        minCampaignKeywordsAccuracy: Double = 0.90,
         minCompletionNoticeF1: Double = 0.92,
+        minCompletionHintAccuracy: Double = 0.90,
         maxActionHallucinationRate: Double = 0.01,
-        maxRelativeAccuracyDrop: Double = 0.015,
+        maxInfraErrorRate: Double = 0.0,
+        maxAbsoluteAccuracyDrop: Double = 0.015,
         maxHallucinationIncrease: Double = 0.005,
         maxLatencyIncreaseRatio: Double = 0.15
     ) {
@@ -392,11 +526,18 @@ public struct EvalGateThresholds: Codable, Equatable, Sendable {
         self.minOfferKindAccuracy = minOfferKindAccuracy
         self.minIssuerCanonicalAccuracy = minIssuerCanonicalAccuracy
         self.minDomainAccuracy = minDomainAccuracy
+        self.minStartTimeAccuracy = minStartTimeAccuracy
         self.minExpireTimeAccuracy = minExpireTimeAccuracy
+        self.minActionRecall = minActionRecall
         self.minCampaignTargetAccuracy = minCampaignTargetAccuracy
+        self.minCampaignRecurrenceAccuracy = minCampaignRecurrenceAccuracy
+        self.minCampaignTiersF1 = minCampaignTiersF1
+        self.minCampaignKeywordsAccuracy = minCampaignKeywordsAccuracy
         self.minCompletionNoticeF1 = minCompletionNoticeF1
+        self.minCompletionHintAccuracy = minCompletionHintAccuracy
         self.maxActionHallucinationRate = maxActionHallucinationRate
-        self.maxRelativeAccuracyDrop = maxRelativeAccuracyDrop
+        self.maxInfraErrorRate = maxInfraErrorRate
+        self.maxAbsoluteAccuracyDrop = maxAbsoluteAccuracyDrop
         self.maxHallucinationIncrease = maxHallucinationIncrease
         self.maxLatencyIncreaseRatio = maxLatencyIncreaseRatio
     }
@@ -425,19 +566,30 @@ public struct RegressionDiffResult: Codable, Equatable, Sendable {
     }
 }
 
-/// Coverage and schema validation summary for a JSONL fixture file.
+/// Result of running the harness Oracle + Null self-check against a fixture set.
+public struct EvalSelfCheckResult: Equatable, Sendable {
+    public let passed: Bool
+    public let oraclePassed: Bool
+    public let nullBaselineRejected: Bool
+    public let issues: [String]
+}
+
+/// Coverage, PII-leak, and schema validation summary for a JSONL fixture file.
 public struct EvalFixtureValidationSummary: Equatable, Sendable {
     public let totalCases: Int
     public let positiveCases: Int
     public let negativeCases: Int
     public let domainCounts: [DealDomain: Int]
     public let offerKindCounts: [OfferKind: Int]
+    public let messageTypeCounts: [String: Int]
     public let completionNoticeCount: Int
     public let duplicateIDs: [String]
+    public let piiLeaks: [String]
+    public let schemaErrors: [String]
     public let warnings: [String]
 
     public var isValid: Bool {
-        totalCases > 0 && duplicateIDs.isEmpty
+        totalCases > 0 && duplicateIDs.isEmpty && piiLeaks.isEmpty && schemaErrors.isEmpty
     }
 }
 
@@ -456,7 +608,7 @@ public enum EvalFixtureError: Error, LocalizedError, Sendable {
     }
 }
 
-/// JSONL loader and writer for evaluation fixtures and JSON metrics reports.
+/// JSONL loader and writer for evaluation fixtures, prediction caches, and JSON metrics reports.
 public enum EvalFixtureLoader {
     public static func makeDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
@@ -520,6 +672,36 @@ public enum EvalFixtureLoader {
         try content.write(to: url, atomically: true, encoding: .utf8)
     }
 
+    public static func loadPredictions(from url: URL) throws -> [EvalPrediction] {
+        let content = try String(contentsOf: url, encoding: .utf8)
+        let decoder = makeDecoder()
+        var results: [EvalPrediction] = []
+        for (index, rawLine) in content.components(separatedBy: .newlines).enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            guard let data = trimmed.data(using: .utf8) else {
+                throw EvalFixtureError.invalidLine(lineNumber: index + 1, underlying: "Non-UTF8 prediction cache line")
+            }
+            results.append(try decoder.decode(EvalPrediction.self, from: data))
+        }
+        return results
+    }
+
+    public static func writePredictions(_ predictions: [EvalPrediction], to url: URL) throws {
+        let encoder = makeEncoder(prettyPrinted: false)
+        var lines: [String] = []
+        lines.reserveCapacity(predictions.count)
+        for item in predictions {
+            let data = try encoder.encode(item)
+            guard let line = String(data: data, encoding: .utf8) else {
+                throw EvalFixtureError.encodingFailed("Failed to encode prediction for \(item.caseID)")
+            }
+            lines.append(line)
+        }
+        let body = lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
+        try body.write(to: url, atomically: true, encoding: .utf8)
+    }
+
     public static func loadReport(from url: URL) throws -> EvalMetricsReport {
         let data = try Data(contentsOf: url)
         return try makeDecoder().decode(EvalMetricsReport.self, from: data)
@@ -537,33 +719,74 @@ public enum EvalFixtureLoader {
         var negativeCases = 0
         var domainCounts: [DealDomain: Int] = [:]
         var offerKindCounts: [OfferKind: Int] = [:]
+        var messageTypeCounts: [String: Int] = [:]
         var completionNoticeCount = 0
+        var piiLeaks: [String] = []
+        var schemaErrors: [String] = []
         var warnings: [String] = []
 
         for item in cases {
             if !seenIDs.insert(item.id).inserted {
                 duplicateIDs.append(item.id)
             }
+            messageTypeCounts[item.expectedMessageType, default: 0] += 1
+
+            let textLeaks = PIISanitizer.auditForResidualPII(item.text)
+            for leak in textLeaks {
+                piiLeaks.append("Case \(item.id) text: \(leak)")
+            }
+            let senderLeaks = PIISanitizer.auditForResidualPII(item.sender, isSender: true)
+            for leak in senderLeaks {
+                piiLeaks.append("Case \(item.id) sender: \(leak)")
+            }
+
             if item.expected.isDeal {
                 positiveCases += 1
+                if item.expectedMessageType != "actionable_deal" {
+                    schemaErrors.append("Case \(item.id): positive deal must have expectedMessageType='actionable_deal'")
+                }
                 if let domain = item.expected.domain {
                     domainCounts[domain, default: 0] += 1
                 } else {
-                    warnings.append("Case \(item.id): positive deal missing expected.domain")
+                    schemaErrors.append("Case \(item.id): positive deal missing expected.domain")
                 }
                 if let offerKind = item.expected.offerKind {
                     offerKindCounts[offerKind, default: 0] += 1
                 } else {
-                    warnings.append("Case \(item.id): positive deal missing expected.offerKind")
+                    schemaErrors.append("Case \(item.id): positive deal missing expected.offerKind")
                 }
                 if item.expected.isCompletionNotice == true {
                     completionNoticeCount += 1
                 }
                 if item.expected.offerKind == .campaign && item.expected.campaign == nil {
-                    warnings.append("Case \(item.id): campaign deal missing expected.campaign")
+                    schemaErrors.append("Case \(item.id): campaign deal missing expected.campaign")
+                }
+                if let startISO = item.expected.startTimeISO,
+                   EvalScorer.parseExpectedDate(startISO, role: .start) == nil {
+                    schemaErrors.append("Case \(item.id): invalid startTimeISO '\(startISO)'")
+                }
+                if let expireISO = item.expected.expireTimeISO,
+                   EvalScorer.parseExpectedDate(expireISO, role: .expire) == nil {
+                    schemaErrors.append("Case \(item.id): invalid expireTimeISO '\(expireISO)'")
+                }
+                // For text-only fixtures, every required code/link must actually appear in the input text.
+                if item.imageRelativePaths.isEmpty {
+                    for code in item.expected.requiredCodes {
+                        if !EvalScorer.isTokenGroundedInSource(code, kind: .couponCode, sourceText: item.text, ocrText: "") {
+                            schemaErrors.append("Case \(item.id): requiredCode '\(code)' not grounded in fixture text")
+                        }
+                    }
+                    for link in item.expected.requiredLinks {
+                        if !EvalScorer.isTokenGroundedInSource(link, kind: .link, sourceText: item.text, ocrText: "") {
+                            schemaErrors.append("Case \(item.id): requiredLink '\(link)' not grounded in fixture text")
+                        }
+                    }
                 }
             } else {
                 negativeCases += 1
+                if item.expectedMessageType == "actionable_deal" {
+                    schemaErrors.append("Case \(item.id): negative case cannot have expectedMessageType='actionable_deal'")
+                }
             }
         }
 
@@ -576,6 +799,10 @@ public enum EvalFixtureLoader {
         if negativeCases == 0 {
             warnings.append("No negative control cases found")
         }
+        let expectedNegTypes = ["other_noise", "card_or_limit_ad", "enrollment_receipt", "auto_credited_notice", "insurance_or_wealth"]
+        for negType in expectedNegTypes where messageTypeCounts[negType, default: 0] == 0 {
+            warnings.append("Missing hard-negative coverage for messageType: \(negType)")
+        }
 
         return EvalFixtureValidationSummary(
             totalCases: cases.count,
@@ -583,8 +810,11 @@ public enum EvalFixtureLoader {
             negativeCases: negativeCases,
             domainCounts: domainCounts,
             offerKindCounts: offerKindCounts,
+            messageTypeCounts: messageTypeCounts,
             completionNoticeCount: completionNoticeCount,
             duplicateIDs: duplicateIDs,
+            piiLeaks: piiLeaks,
+            schemaErrors: schemaErrors,
             warnings: warnings
         )
     }

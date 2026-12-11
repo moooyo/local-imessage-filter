@@ -1,23 +1,48 @@
+import CryptoKit
 import DealRadarCore
 import Foundation
 
-/// Deterministic, format-preserving PII redactor for SMS and offer text.
+/// Deterministic, format-preserving PII redactor and residual-leak auditor for SMS and offer text.
 /// Preserves official SMS shortcodes registered in `IssuerRegistry` and `【...】` institution signature brackets.
 public enum PIISanitizer {
-    public static let redactedURL = "https://example.invalid/redacted"
     public static let redactedMobile = "13800000000"
     public static let redactedMaskedMobile = "138****0000"
+    public static let redactedEmail = "user@example.invalid"
+    public static let redactedChineseID = "11010119900101000X"
 
     private static let officialShortcodes: Set<String> = {
         Set(IssuerRegistry.allIssuers.flatMap(\.smsShortcodes))
     }()
 
+    private static let shortURLHosts: Set<String> = [
+        "t.cn", "dpurl.cn", "u.jd.com", "3.cn", "m.tb.cn", "e.tb.cn",
+        "bit.ly", "tinyurl.com", "dwz.cn", "suo.im", "url.cn", "c.tb.cn", "s.click.taobao.com"
+    ]
+
     private static let bracketRegex = try! NSRegularExpression(pattern: #"【[^【】\n]+】"#)
     private static let urlRegex = try! NSRegularExpression(pattern: #"https?://[^\s<>\"'）】》\]]+"#)
-    private static let fullCardRegex = try! NSRegularExpression(pattern: #"(?<!\d)(\d{16,19})(?!\d)"#)
-    private static let cardLast4Regex = try! NSRegularExpression(pattern: #"(尾号|卡号后四位|末四位)([：:\s]*)(\d{4})(?!\d)"#)
-    private static let mobileRegex = try! NSRegularExpression(pattern: #"(?<!\d)(1[3-9]\d{9})(?!\d)"#)
-    private static let maskedMobileRegex = try! NSRegularExpression(pattern: #"(?<!\d)(1[3-9]\d\*{4}\d{4})(?!\d)"#)
+    private static let emailRegex = try! NSRegularExpression(
+        pattern: #"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#
+    )
+    private static let chineseIDRegex = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9])([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])(?![A-Za-z0-9])"#
+    )
+    private static let fullCardRegex = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])(\d{16,19})(?![A-Za-z0-9])"#)
+    private static let accountNumberRegex = try! NSRegularExpression(
+        pattern: #"(账号|帐号|账户|卡号|保单号|客户号)([：:\s为是]{0,4})(\d{10,15})(?!\d)"#
+    )
+    private static let cardLast4Regex = try! NSRegularExpression(
+        pattern: #"(尾号|卡号后四位|末四位)([：:\s]*)(\d{4})(?!\d)"#
+    )
+    private static let salutationNameRegex = try! NSRegularExpression(
+        pattern: #"(尊敬的|亲爱的)([\p{Han}]{1,4})(先生|女士|小姐|客户)"#
+    )
+    private static let internationalOrFormattedMobileRegex = try! NSRegularExpression(
+        pattern: #"(?<!\d)(?:(?:\+?86[\s\-]?)(1[3-9]\d)[\s\-]?(\d{4})[\s\-]?(\d{4})|(1[3-9]\d)[\s\-](\d{4})[\s\-](\d{4})|(1[3-9]\d{9}))(?!\d)"#
+    )
+    private static let maskedMobileRegex = try! NSRegularExpression(
+        pattern: #"(?<!\d)(1[3-9]\d\*{4}\d{4})(?!\d)"#
+    )
     private static let otpAfterKeywordRegex = try! NSRegularExpression(
         pattern: #"(验证码|动态码|校验码|动态密码|确认码|取件码|OTP|otp)([：:\s为是]{0,4})(\d{4,8})(?!\d)"#
     )
@@ -25,7 +50,14 @@ public enum PIISanitizer {
         pattern: #"(?<!\d)(\d{4,8})([是为\s]{1,4}(?:您的)?(?:短信)?(?:验证码|动态码|校验码|动态密码|OTP|otp))"#
     )
     private static let couponCodeRegex = try! NSRegularExpression(
-        pattern: #"(兑换码|券码|口令|激活码|卡密|优惠码)([：:\s为是]{0,4})([A-Za-z0-9][A-Za-z0-9\-]{3,23})"#
+        pattern: #"(兑换码|券码|激活码|卡密|优惠码|promo\s+code|voucher\s+code|coupon\s+code|code)([：:\s为是]{1,4})([A-Za-z0-9][A-Za-z0-9\-]{3,23})"#,
+        options: [.caseInsensitive]
+    )
+    private static let passphraseAfterKeywordRegex = try! NSRegularExpression(
+        pattern: #"(口令)([：:\s为是]{1,4})([A-Za-z0-9][A-Za-z0-9\-]{3,23})"#
+    )
+    private static let symbolPassphraseRegex = try! NSRegularExpression(
+        pattern: #"([#￥¥])([A-Za-z0-9]{4,24})\1"#
     )
 
     private static let trailingURLPunctuation = CharacterSet(charactersIn: ".,;:!?，。；：！？")
@@ -36,42 +68,145 @@ public enum PIISanitizer {
 
         var output = text
         output = redactURLs(in: output)
+        output = redactEmails(in: output)
+        output = redactChineseIDs(in: output)
         output = redactFullCardNumbers(in: output)
+        output = redactAccountNumbers(in: output)
         output = redactCardLast4(in: output)
+        output = redactSalutationNames(in: output)
         output = redactMobileNumbers(in: output)
         output = redactOTPCodes(in: output)
         output = redactCouponCodes(in: output)
+        output = redactSymbolPassphrases(in: output)
         return output
     }
 
-    /// Sanitizes an SMS sender identifier while preserving official shortcodes recognized by `IssuerRegistry`.
+    /// Sanitizes an SMS/iMessage sender identifier while preserving official shortcodes and carrier gateways.
     public static func sanitizeSender(_ sender: String) -> String {
         let trimmed = sender.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return sender }
-        if IssuerRegistry.matchSenderShortcode(trimmed) != nil {
+        if isProtectedOfficialShortcode(trimmed) {
             return trimmed
         }
-        return redactMobileNumbers(in: trimmed)
+        var output = redactEmails(in: trimmed)
+        output = redactMobileNumbers(in: output)
+        return output
     }
 
-    /// Returns `true` when `token` is an official SMS shortcode or gateway recognized by `IssuerRegistry`.
+    /// Returns `true` when `token` is an official SMS shortcode or a `106*` carrier gateway carrying one.
     public static func isProtectedOfficialShortcode(_ token: String) -> Bool {
         let digits = token.filter(\.isNumber)
-        guard !digits.isEmpty else { return false }
+        guard digits.count >= 5 else { return false }
         if officialShortcodes.contains(digits) {
             return true
         }
-        return IssuerRegistry.matchSenderShortcode(digits) != nil
+        if IssuerRegistry.matchSenderShortcode(digits) != nil {
+            return true
+        }
+        if digits.hasPrefix("106") {
+            for code in officialShortcodes where code.count >= 5 && digits.contains(code) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Audits text (typically a fixture case) for residual unredacted PII such as real URLs, emails,
+    /// mobile numbers, 18-digit IDs, or real card numbers. Returns human-readable leak descriptions.
+    public static func auditForResidualPII(_ text: String, isSender: Bool = false) -> [String] {
+        guard !text.isEmpty else { return [] }
+        if isSender && isProtectedOfficialShortcode(text) {
+            return []
+        }
+
+        var leaks: [String] = []
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+
+        for match in urlRegex.matches(in: text, range: fullRange) {
+            guard let swiftRange = Range(match.range, in: text) else { continue }
+            let raw = String(text[swiftRange]).trimmingCharacters(in: trailingURLPunctuation)
+            let host = URL(string: raw)?.host?.lowercased() ?? ""
+            if !host.hasSuffix(".invalid") && host != "example.invalid" {
+                leaks.append("Unredacted URL host '\(host)'")
+            }
+        }
+
+        for match in emailRegex.matches(in: text, range: fullRange) {
+            guard let swiftRange = Range(match.range, in: text) else { continue }
+            let email = String(text[swiftRange]).lowercased()
+            if !email.hasSuffix("@example.invalid") {
+                leaks.append("Unredacted email address '\(email)'")
+            }
+        }
+
+        for match in chineseIDRegex.matches(in: text, range: fullRange) {
+            guard let swiftRange = Range(match.range, in: text) else { continue }
+            let id = String(text[swiftRange])
+            if id.uppercased() != redactedChineseID {
+                leaks.append("Unredacted 18-digit Chinese ID")
+            }
+        }
+
+        for match in fullCardRegex.matches(in: text, range: fullRange) {
+            guard let swiftRange = Range(match.range, in: text) else { continue }
+            let digits = String(text[swiftRange])
+            if isProtectedOfficialShortcode(digits) { continue }
+            let syntheticCard = "622202" + String(repeating: "0", count: max(0, digits.count - 6))
+            if digits != syntheticCard {
+                leaks.append("Unredacted card/account number (\(digits.count) digits)")
+            }
+        }
+
+        for match in internationalOrFormattedMobileRegex.matches(in: text, range: fullRange) {
+            guard let swiftRange = Range(match.range, in: text) else { continue }
+            let raw = String(text[swiftRange])
+            if isProtectedOfficialShortcode(raw) { continue }
+            let digitsOnly = raw.filter(\.isNumber)
+            let normalized = digitsOnly.hasPrefix("86") && digitsOnly.count == 13
+                ? String(digitsOnly.dropFirst(2))
+                : digitsOnly
+            if normalized != redactedMobile {
+                leaks.append("Unredacted mobile number")
+            }
+        }
+
+        return leaks
     }
 
     // MARK: - Redaction Passes
+
+    /// Format-preserving deterministic URL redaction:
+    /// - Known short-URL domains -> `https://t.invalid/r/<8-hex>`
+    /// - All other domains       -> `https://example.invalid/r/<8-hex>`
+    /// Preserves short-URL signal and keeps distinct URLs in the same message uniquely identifiable.
+    public static func redactedURL(for rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: trailingURLPunctuation)
+        let host = URL(string: trimmed)?.host?.lowercased() ?? ""
+        let digest = SHA256.hash(data: Data(trimmed.utf8))
+        let shortHex = digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+        let syntheticHost = shortURLHosts.contains(host) ? "t.invalid" : "example.invalid"
+        return "https://\(syntheticHost)/r/\(shortHex)"
+    }
 
     private static func redactURLs(in text: String) -> String {
         replaceMatches(in: text, regex: urlRegex) { fullMatch, _, _ in
             let trimmed = fullMatch.trimmingCharacters(in: trailingURLPunctuation)
             guard !trimmed.isEmpty else { return nil }
             let trailing = String(fullMatch.dropFirst(trimmed.count))
-            return redactedURL + trailing
+            return redactedURL(for: trimmed) + trailing
+        }
+    }
+
+    private static func redactEmails(in text: String) -> String {
+        replaceMatches(in: text, regex: emailRegex) { _, _, _ in
+            redactedEmail
+        }
+    }
+
+    private static func redactChineseIDs(in text: String) -> String {
+        replaceMatches(in: text, regex: chineseIDRegex) { fullMatch, _, _ in
+            guard !isProtectedOfficialShortcode(fullMatch) else { return nil }
+            return redactedChineseID
         }
     }
 
@@ -80,6 +215,18 @@ public enum PIISanitizer {
             guard !isProtectedOfficialShortcode(fullMatch) else { return nil }
             let zeroCount = max(0, fullMatch.count - 6)
             return "622202" + String(repeating: "0", count: zeroCount)
+        }
+    }
+
+    private static func redactAccountNumbers(in text: String) -> String {
+        replaceMatches(in: text, regex: accountNumberRegex) { _, match, source in
+            guard let keyword = captureGroup(1, in: match, source: source),
+                  let separator = captureGroup(2, in: match, source: source),
+                  let digits = captureGroup(3, in: match, source: source) else {
+                return nil
+            }
+            guard !isProtectedOfficialShortcode(digits) else { return nil }
+            return "\(keyword)\(separator)\(String(repeating: "0", count: digits.count))"
         }
     }
 
@@ -93,8 +240,24 @@ public enum PIISanitizer {
         }
     }
 
+    private static func redactSalutationNames(in text: String) -> String {
+        replaceMatches(in: text, regex: salutationNameRegex) { _, match, source in
+            guard let greeting = captureGroup(1, in: match, source: source),
+                  let name = captureGroup(2, in: match, source: source),
+                  let title = captureGroup(3, in: match, source: source) else {
+                return nil
+            }
+            // Do not rewrite generic non-name phrases like "尊敬的持卡人" or "尊敬的贵宾客户".
+            let genericDescriptors: Set<String> = ["持卡", "贵宾", "白金", "钻石", "金卡", "信用卡", "尊享", "星级", "会员", "用户"]
+            if genericDescriptors.contains(name) {
+                return nil
+            }
+            return "\(greeting)张\(title)"
+        }
+    }
+
     private static func redactMobileNumbers(in text: String) -> String {
-        var result = replaceMatches(in: text, regex: mobileRegex) { fullMatch, _, _ in
+        var result = replaceMatches(in: text, regex: internationalOrFormattedMobileRegex) { fullMatch, _, _ in
             guard !isProtectedOfficialShortcode(fullMatch) else { return nil }
             return redactedMobile
         }
@@ -126,7 +289,7 @@ public enum PIISanitizer {
     }
 
     private static func redactCouponCodes(in text: String) -> String {
-        replaceMatches(in: text, regex: couponCodeRegex) { _, match, source in
+        var result = replaceMatches(in: text, regex: couponCodeRegex) { _, match, source in
             guard let keyword = captureGroup(1, in: match, source: source),
                   let separator = captureGroup(2, in: match, source: source),
                   let code = captureGroup(3, in: match, source: source) else {
@@ -136,6 +299,28 @@ public enum PIISanitizer {
                 return nil
             }
             return "\(keyword)\(separator)\(redactCodePreservingFormat(code))"
+        }
+        result = replaceMatches(in: result, regex: passphraseAfterKeywordRegex) { _, match, source in
+            guard let keyword = captureGroup(1, in: match, source: source),
+                  let separator = captureGroup(2, in: match, source: source),
+                  let code = captureGroup(3, in: match, source: source) else {
+                return nil
+            }
+            if isProtectedOfficialShortcode(code) {
+                return nil
+            }
+            return "\(keyword)\(separator)\(redactCodePreservingFormat(code))"
+        }
+        return result
+    }
+
+    private static func redactSymbolPassphrases(in text: String) -> String {
+        replaceMatches(in: text, regex: symbolPassphraseRegex) { _, match, source in
+            guard let symbol = captureGroup(1, in: match, source: source),
+                  let inner = captureGroup(2, in: match, source: source) else {
+                return nil
+            }
+            return "\(symbol)\(redactCodePreservingFormat(inner))\(symbol)"
         }
     }
 
