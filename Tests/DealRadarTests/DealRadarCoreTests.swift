@@ -478,5 +478,42 @@ struct DealRadarCoreTests {
         #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: "消息详情\n消费进阶享多倍福气值\n2026/12/10 20:10\n点击报名") == false)
         #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: "刷卡达标享好礼-消费5千返20元刷卡金（12月）") == true)
         #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: "12月31日前有效") == true)
+        #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: "南航联名卡 即日起至12.15 刷卡累计1500里程获赠500里程") == true)
+        #expect(AIAnalyzerService.parseDateString("2026.12.15") != nil)
+
+        #expect(ProgressUnit.fromModelOutput("里程") == .points)
+        #expect(ProgressUnit.fromModelOutput("points") == .points)
+        #expect(ProgressUnit.points.format(1500) == "1500 里程/分")
+    }
+
+    @Test("URLMetadataService parses OpenGraph HTML metadata and detects opaque app-redirect wrappers")
+    func urlMetadataParsing() {
+        let html = """
+        <html><head>
+        <title>活动详情页</title>
+        <meta property="og:title" content="中国农业银行满100减30立减活动" />
+        <meta property="og:description" content="即日起至12月31日使用农行信用卡消费满100元立减30元" />
+        </head><body><p>立即报名参与活动</p></body></html>
+        """
+        let meta = URLMetadataService.parseHTMLMetadata(
+            html,
+            originalURL: "https://example.bank.cn/promo",
+            finalURL: "https://example.bank.cn/promo"
+        )
+        #expect(meta.hasUsefulContent == true)
+        #expect(meta.isOpaqueAppRedirect == false)
+        #expect(meta.title == "中国农业银行满100减30立减活动")
+        #expect(meta.description.contains("满100元立减30元"))
+
+        let opaqueShell = "<html><head><title></title></head><body>m.abchina.com 全国24小时服务热线：95599 中国农业银行版权所有</body></html>"
+        let opaqueMeta = URLMetadataService.parseHTMLMetadata(
+            opaqueShell,
+            originalURL: "https://wx.abchina.com/webank/main-view/openTagForZHSes?id=abc",
+            finalURL: "https://wx.abchina.com/webank/main-view/openTagForZHSes?id=abc"
+        )
+        #expect(opaqueMeta.isOpaqueAppRedirect == true)
+        #expect(opaqueMeta.hasUsefulContent == false)
+        #expect(URLMetadataService.isMostlyBareURL("https://wx.abchina.com/webank/main-view/openTagForZHSes?id=abc") == true)
+        #expect(URLMetadataService.isMostlyBareURL("【中国农业银行】满100减30活动，点击 https://go.abchina.com/k/Adh 报名") == false)
     }
 }

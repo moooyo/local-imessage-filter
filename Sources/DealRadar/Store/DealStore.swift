@@ -1504,9 +1504,33 @@ public final class DealStore {
         let kind: SourceKind = persistedPaths.isEmpty ? .manualPaste : .manualImage
         let sender = sourceNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "手动录入" : sourceNote.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        // When user pastes a bare URL (no screenshot and minimal copy), fetch page metadata (HTTP + headless WKWebView).
+        var enrichedText = text
+        if persistedPaths.isEmpty,
+           URLMetadataService.isMostlyBareURL(text),
+           let url = URLMetadataService.extractFirstURL(from: text) {
+            let meta = await URLMetadataService.fetchMetadata(for: url)
+            if meta.hasUsefulContent {
+                enrichedText = "\(text)\n\n\(meta.combinedSummary)"
+            } else if meta.isOpaqueAppRedirect {
+                let placeholderDeal = DealItem(
+                    issuerName: url.host ?? "未注明机构",
+                    title: url.host ?? "活动链接",
+                    actionEntries: [ActionEntry(kind: .link, label: "活动链接", value: url.absoluteString, verifiedInSource: true)],
+                    sourceKind: .manualPaste,
+                    sender: sender,
+                    rawText: text
+                )
+                return .notDeal(
+                    reason: "该链接为 App 加密唤起页，网页本身不含活动文案。请返回补充粘贴活动标题，或直接拖入微信/银行卡片截图（链接已保留）。",
+                    candidate: placeholderDeal
+                )
+            }
+        }
+
         let input = DealAnalysisInput(
             sender: sender,
-            text: text,
+            text: enrichedText,
             imageURLs: persistedURLs,
             receivedAt: Date(),
             sourceKind: kind

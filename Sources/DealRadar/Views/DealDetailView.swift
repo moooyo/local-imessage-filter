@@ -636,6 +636,10 @@ struct DealDetailView: View {
 
     private var redemptionSection: some View {
         let displayEntries = normalizedDisplayEntries
+        let linkEntries = displayEntries.filter { $0.kind == .link }
+        let hasVisualQROrPoster = displayEntries.contains { $0.kind == .qrCode && $0.imagePath != nil }
+        let inlineQRLink: ActionEntry? = (linkEntries.count == 1 && !hasVisualQROrPoster) ? linkEntries.first : nil
+
         return VStack(alignment: .leading, spacing: 10) {
             Text(deal.offerKind == .campaign ? "报名与参与入口" : "领取与使用入口")
                 .font(.headline)
@@ -652,12 +656,46 @@ struct DealDetailView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(displayEntries.enumerated()), id: \.element.id) { index, entry in
-                        actionEntryRow(entry)
-                        if index < displayEntries.count - 1 {
-                            Divider()
-                                .padding(.leading, 40)
+                HStack(alignment: .center, spacing: 0) {
+                    VStack(spacing: 0) {
+                        ForEach(Array(displayEntries.enumerated()), id: \.element.id) { index, entry in
+                            actionEntryRow(entry, hasInlineQR: inlineQRLink?.id == entry.id)
+                            if index < displayEntries.count - 1 {
+                                Divider()
+                                    .padding(.leading, 40)
+                            }
+                        }
+                    }
+
+                    if let qrTarget = inlineQRLink,
+                       let qrImage = VisionOCRService.generateQRCodeImage(from: qrTarget.value, dimension: 220) {
+                        Divider()
+                            .padding(.vertical, 10)
+                        Button {
+                            qrPopoverEntryID = qrTarget.id
+                        } label: {
+                            VStack(spacing: 5) {
+                                Image(nsImage: qrImage)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 88, height: 88)
+                                    .padding(6)
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                Text("手机扫码")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.plain)
+                        .help("直接手机扫码打开，或点击放大二维码")
+                        .popover(isPresented: Binding(
+                            get: { qrPopoverEntryID == qrTarget.id },
+                            set: { if !$0 && qrPopoverEntryID == qrTarget.id { qrPopoverEntryID = nil } }
+                        ), arrowEdge: .bottom) {
+                            qrPopoverView(for: qrTarget.value, title: qrTarget.displayHost ?? "活动链接")
                         }
                     }
                 }
@@ -671,7 +709,7 @@ struct DealDetailView: View {
     }
 
     @ViewBuilder
-    private func actionEntryRow(_ entry: ActionEntry) -> some View {
+    private func actionEntryRow(_ entry: ActionEntry, hasInlineQR: Bool = false) -> some View {
         HStack(alignment: .center, spacing: 12) {
             if entry.kind == .qrCode, let imagePath = entry.imagePath, let nsImage = NSImage(contentsOfFile: imagePath) {
                 Button {
@@ -764,19 +802,21 @@ struct DealDetailView: View {
 
             case .link:
                 HStack(spacing: 6) {
-                    Button {
-                        qrPopoverEntryID = entry.id
-                    } label: {
-                        Image(systemName: "qrcode")
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-                    .help("生成二维码供手机扫码")
-                    .popover(isPresented: Binding(
-                        get: { qrPopoverEntryID == entry.id },
-                        set: { if !$0 && qrPopoverEntryID == entry.id { qrPopoverEntryID = nil } }
-                    ), arrowEdge: .bottom) {
-                        qrPopoverView(for: entry.value, title: entry.displayHost ?? "活动链接")
+                    if !hasInlineQR {
+                        Button {
+                            qrPopoverEntryID = entry.id
+                        } label: {
+                            Image(systemName: "qrcode")
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .help("生成二维码供手机扫码")
+                        .popover(isPresented: Binding(
+                            get: { qrPopoverEntryID == entry.id },
+                            set: { if !$0 && qrPopoverEntryID == entry.id { qrPopoverEntryID = nil } }
+                        ), arrowEdge: .bottom) {
+                            qrPopoverView(for: entry.value, title: entry.displayHost ?? "活动链接")
+                        }
                     }
 
                     Button {

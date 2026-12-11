@@ -176,7 +176,7 @@ private struct AFMDealExtraction {
     @Guide(description: "周期补充说明（如“每周三”“每月限1次”），无则留空")
     var recurrenceNote: String
 
-    @Guide(description: "仅 campaign 填写消费门槛单位：cny（满X元人民币，如满5000元/满2万元）、usd（满X美元）、count（仅明确写满X笔或X次时才填 count）、checklist（无具体数值）；reward 留空")
+    @Guide(description: "仅 campaign 填写消费门槛单位：cny（满X元人民币，如满5000元/满2万元）、usd（满X美元）、count（满X笔或X次）、points（累计X里程或X积分）、checklist（无具体数值）；reward 留空")
     var progressUnit: String
 
     @Guide(description: "仅 campaign 填写需要消费达标的任务门槛数值（如消费满20000元填 20000，满3笔填 3）。严禁填入奖励金额（如5元、88元）或单笔最高抵扣额；无消费门槛或 reward 必须填 0")
@@ -1095,7 +1095,7 @@ public final class AIAnalyzerService: Sendable {
           "offerKind": "campaign|reward",
           "recurrence": "one_time|daily|weekly|monthly",
           "recurrenceNote": "周期补充说明或空字符串",
-          "progressUnit": "cny|usd|count|checklist",
+          "progressUnit": "cny|usd|count|points|checklist",
           "targetValue": 0,
           "tiersSummary": ["5000:奖励说明"],
           "rewardDescription": "达标奖励说明",
@@ -1693,6 +1693,18 @@ public final class AIAnalyzerService: Sendable {
             var unit = ProgressUnit.fromModelOutput(progressUnitRaw)
             let cleanTarget = max(0, targetValue)
             let effectiveTarget = cleanTarget > 0 ? cleanTarget : (parsedTiers.map(\.targetValue).max() ?? 0)
+            // Detect mileage/points accumulation targets (e.g., "刷卡累计1500里程获赠500里程") so they show as miles/points rather than ¥.
+            let isMilesOrPointsTarget = combinedSource.range(
+                of: #"(累计|满|达|刷卡)\s*\d[\d,\.]*\s*(里程|积分|积点)"#,
+                options: .regularExpression
+            ) != nil
+            let hasMoneySpendTarget = combinedSource.range(
+                of: #"(累计|消费|单笔|实付)?\s*(满|达)\s*\d[\d,\.]*\s*(万|千)?\s*(元|美元|USD)"#,
+                options: .regularExpression
+            ) != nil
+            if effectiveTarget > 0 && isMilesOrPointsTarget && !hasMoneySpendTarget {
+                unit = .points
+            }
             // Sanity correction: bank spend targets like 1500 / 5000 / 30000 are currency amounts, not transaction counts.
             if unit == .count && effectiveTarget >= 200 {
                 unit = .cny
@@ -1948,14 +1960,14 @@ public final class AIAnalyzerService: Sendable {
     /// Checks whether screenshot OCR text actually states a deadline or active month (not merely a bare message header
     /// publish timestamp like "2026/12/10 20:10" or phone status-bar clock "20:47").
     public static func containsExplicitDeadlineOrMonthCue(in text: String) -> Bool {
-        let pattern = #"(\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|[（(]\d{1,2}月[）)]|(?<!每)\d{1,2}月(底|份|内|通过|消费|活动|截止|有效|前)|有效期|截止|前[可领下兑报名]|内有效|本月|月底|今日|今晚|明天|明日|周[一二三四五六日天]|星期[一二三四五六日天]|\d+天内|\d+小时内)"#
+        let pattern = #"(\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|(至|到|截止|[-~])\s*\d{1,2}\.\d{1,2}|\d{4}\.\d{1,2}\.\d{1,2}|[（(]\d{1,2}月[）)]|(?<!每)\d{1,2}月(底|份|内|通过|消费|活动|截止|有效|前)|有效期|截止|前[可领下兑报名]|内有效|本月|月底|今日|今晚|明天|明日|周[一二三四五六日天]|星期[一二三四五六日天]|\d+天内|\d+小时内)"#
         return text.range(of: pattern, options: .regularExpression) != nil
     }
 
     /// Checks whether the raw source text actually mentions a date, deadline, or relative time cue,
     /// preventing small on-device models from echoing the anchor timestamp as a fake expiration date.
     public static func containsExplicitTimeExpression(in text: String) -> Bool {
-        let pattern = #"(\d{4}[-/年]\d{1,2}|\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|(?<!每)\d{1,2}月(底|份|内|通过|消费|活动|截止|有效|前)|有效期为?\d{1,2}月|\d{1,2}:\d{2}|今天|今日|今晚|明天|明日|明晚|后天|本周|本周末|本月|月底|下周|下月|周[一二三四五六日天]|星期[一二三四五六日天]|截止|有效期|有效|前[可领下兑]|内有效|\d+天内|\d+小时内)"#
+        let pattern = #"(\d{4}[-/\.年]\d{1,2}|\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|(至|到|截止|[-~])\s*\d{1,2}\.\d{1,2}|(?<!每)\d{1,2}月(底|份|内|通过|消费|活动|截止|有效|前)|有效期为?\d{1,2}月|\d{1,2}:\d{2}|今天|今日|今晚|明天|明日|明晚|后天|本周|本周末|本月|月底|下周|下月|周[一二三四五六日天]|星期[一二三四五六日天]|截止|有效期|有效|前[可领下兑]|内有效|\d+天内|\d+小时内)"#
         return text.range(of: pattern, options: .regularExpression) != nil
     }
 
@@ -1970,8 +1982,10 @@ public final class AIAnalyzerService: Sendable {
             "yyyy-MM-dd HH:mm:ss",
             "yyyy-MM-dd HH:mm",
             "yyyy/MM/dd HH:mm",
+            "yyyy.MM.dd HH:mm",
             "yyyy-MM-dd",
-            "yyyy/MM/dd"
+            "yyyy/MM/dd",
+            "yyyy.MM.dd"
         ]
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -1979,7 +1993,7 @@ public final class AIAnalyzerService: Sendable {
         for format in formats {
             formatter.dateFormat = format
             if let date = formatter.date(from: trimmed) {
-                if format == "yyyy-MM-dd" || format == "yyyy/MM/dd" {
+                if format == "yyyy-MM-dd" || format == "yyyy/MM/dd" || format == "yyyy.MM.dd" {
                     return Calendar.current.date(bySettingHour: 23, minute: 59, second: 0, of: date) ?? date
                 }
                 return date

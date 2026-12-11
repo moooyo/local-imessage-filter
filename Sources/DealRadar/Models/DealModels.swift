@@ -147,6 +147,7 @@ public enum ProgressUnit: String, Codable, CaseIterable, Identifiable, Sendable 
     case cny = "cny"
     case usd = "usd"
     case count = "count"
+    case points = "points"
     case checklist = "checklist"
 
     public var id: String { rawValue }
@@ -156,6 +157,7 @@ public enum ProgressUnit: String, Codable, CaseIterable, Identifiable, Sendable 
         case .cny: "人民币 (¥)"
         case .usd: "美元 ($)"
         case .count: "消费笔数"
+        case .points: "里程 / 积分"
         case .checklist: "达标勾选"
         }
     }
@@ -167,6 +169,7 @@ public enum ProgressUnit: String, Codable, CaseIterable, Identifiable, Sendable 
         case .cny: return "¥\(numStr)"
         case .usd: return "$\(numStr)"
         case .count: return "\(numStr) 笔"
+        case .points: return "\(numStr) 里程/分"
         case .checklist: return value >= 1 ? "已达标" : "未达标"
         }
     }
@@ -175,6 +178,9 @@ public enum ProgressUnit: String, Codable, CaseIterable, Identifiable, Sendable 
         let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lowered.contains("usd") || lowered.contains("美元") || lowered.contains("$") {
             return .usd
+        }
+        if lowered.contains("point") || lowered.contains("mile") || lowered.contains("里程") || lowered.contains("积分") || lowered.contains("积点") {
+            return .points
         }
         if lowered.contains("count") || lowered.contains("笔") || lowered.contains("次") {
             return .count

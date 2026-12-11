@@ -66,7 +66,7 @@ This specification reflects the implemented native macOS SwiftUI interface built
   - Displays `达标奖励`, `发放时间 / 领取说明`, clickable `关联已收到的奖励` jump cards, and a prominent green **`已到账 · 完成活动`** button when in `待发奖`.
 - **Redemption Entries (`领取与使用入口` / `报名与参与入口`)**:
   - Monospace coupon codes/passphrases with `.glassProminent` `复制` → green `已复制 ✓`.
-  - Links displaying hostname + path + orange `短链接 · 打开前请核对` notice + native **`qrcode` popover** (`CIQRCodeGenerator`) + copy & `打开链接`.
+  - Links displaying hostname + path + orange `短链接 · 打开前请核对` notice + copy & `打开链接`. On **single-link** items without a poster image, an inline **`88 × 88pt` scannable QR card** (`手机扫码`, click to enlarge) is rendered directly on the right side of the Redemption card for zero-click phone scanning; multi-link items provide a per-row native `qrcode` popover button (`CIQRCodeGenerator`).
   - Embedded QR codes and poster/instruction images rendered directly as scannable thumbnails + `放大扫码` (`ImageLightboxSheet`) + decoded link actions.
   - Single concise `参与方式` note row (no artificial numbered step lists).
 - **Conditions & Original Source**: Bulleted terms list; image thumbnails + OCR toggle; `SelectableTextView` with floating Liquid Glass `仅扫描选中文本` capsule; collapsible `关联的重复推送 (N)`.
