@@ -68,12 +68,32 @@ public final class IOSDealStore {
 
     public func reloadDeals() {
         deals = (try? database.loadAllDeals()) ?? []
+        refreshWidgetSnapshot()
+    }
+
+    /// Atomically writes a lightweight JSON snapshot into the shared App Group container so WidgetKit
+    /// never opens a read-write SQLite connection under its strict memory limit.
+    public func refreshWidgetSnapshot() {
+        if let url = WidgetSnapshotStore.snapshotURL(appGroupIdentifier: Self.appGroupIdentifier) {
+            let snapshot = WidgetSnapshotStore.buildSnapshot(from: deals)
+            try? WidgetSnapshotStore.write(snapshot, to: url)
+        }
         WidgetCenter.shared.reloadAllTimelines()
     }
 
     public func onAppActive() async {
         await processPendingInboxTasks()
         await syncCoordinator.syncNow()
+    }
+
+    /// Handles silent CloudKit APNs pushes in the background so redemptions and Mac-offloaded results sync immediately.
+    public func handleRemoteNotification() async -> Bool {
+        let beforeCount = deals.count
+        let beforeUpdated = deals.map(\.updatedAt).max()
+        await syncCoordinator.syncNow()
+        reloadDeals()
+        let afterUpdated = deals.map(\.updatedAt).max()
+        return deals.count != beforeCount || afterUpdated != beforeUpdated
     }
 
     // MARK: - Filtered Collections
@@ -114,6 +134,7 @@ public final class IOSDealStore {
         try? database.upsertDeal(deals[idx])
         notifications.cancelReminders(for: dealID)
         syncCoordinator.enqueueLocalDirtyDeals()
+        refreshWidgetSnapshot()
         showToast("已标为已使用，双端提醒已取消")
     }
 
@@ -135,6 +156,7 @@ public final class IOSDealStore {
         deals[idx].userEdited = true
         try? database.upsertDeal(deals[idx])
         syncCoordinator.enqueueLocalDirtyDeals()
+        refreshWidgetSnapshot()
         showToast("活动进度已同步")
     }
 
@@ -251,6 +273,7 @@ public final class IOSDealStore {
                 }
             }
             syncCoordinator.enqueueLocalDirtyDeals()
+            refreshWidgetSnapshot()
             showToast(insertedCount > 0 ? "已收录 \(insertedCount) 条优惠并同步" : "已合并到已有优惠")
         } catch {
             showToast("识别失败：\(error.localizedDescription)")

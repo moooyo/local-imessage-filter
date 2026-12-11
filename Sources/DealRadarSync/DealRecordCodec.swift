@@ -49,10 +49,11 @@ public enum DealRecordCodec {
 
     /// Encodes a local `DealItem` into a `CKRecord` ready for `CKSyncEngine` upload.
     /// Local absolute image paths are stripped into content-addressed SHA-256 keys (`imageManifestJSON`),
-    /// and `imageAssets` is only written when the manifest changed to avoid redundant asset uploads.
+    /// and `imageAssets` is only written when the manifest differs from `previousImageManifest` to avoid redundant asset uploads.
     public static func encode(
         deal: DealItem,
         existingSystemFields: Data?,
+        previousImageManifest: Data? = nil,
         stagingDirectory: URL? = nil
     ) throws -> CKRecord {
         let record = makeBaseRecord(for: deal.id, systemFieldsData: existingSystemFields)
@@ -102,8 +103,8 @@ public enum DealRecordCodec {
         record["expireTime"] = deal.expireTime as CKRecordValue?
         record["payloadJSON"] = payloadData as CKRecordValue
 
-        let previousManifest = record["imageManifestJSON"] as? Data
-        if previousManifest != manifestData {
+        let effectivePreviousManifest = previousImageManifest ?? (record["imageManifestJSON"] as? Data)
+        if effectivePreviousManifest != manifestData {
             record["imageManifestJSON"] = manifestData as CKRecordValue
             record["imageAssets"] = preparedAssets.isEmpty ? nil : (preparedAssets as CKRecordValue)
         }

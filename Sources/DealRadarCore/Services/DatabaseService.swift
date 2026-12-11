@@ -62,7 +62,7 @@ public final class DatabaseService: @unchecked Sendable {
         try execute("PRAGMA busy_timeout = 3000;")
     }
 
-    private static let currentSchemaVersion = 5
+    private static let currentSchemaVersion = 6
 
     private func migrate() throws {
         try execute("""
@@ -109,8 +109,18 @@ public final class DatabaseService: @unchecked Sendable {
         try ensureColumnExists(table: "deals", column: "deleted_at", definition: "REAL")
         try ensureColumnExists(table: "deals", column: "sync_dirty", definition: "INTEGER NOT NULL DEFAULT 1")
         try ensureColumnExists(table: "deals", column: "ck_system_fields", definition: "BLOB")
+        try ensureColumnExists(table: "deals", column: "ck_image_manifest", definition: "BLOB")
         try ensureColumnExists(table: "deals", column: "user_edited", definition: "INTEGER NOT NULL DEFAULT 0")
         try ensureColumnExists(table: "deals", column: "source_kind", definition: "TEXT NOT NULL DEFAULT 'messages'")
+
+        // Durable outbox for iPhone -> Mac CloudKit RemoteInboxTask offloading (survives offline & app termination).
+        try execute("""
+        CREATE TABLE IF NOT EXISTS remote_inbox_outbox (
+            id TEXT PRIMARY KEY,
+            created_at REAL NOT NULL,
+            payload BLOB NOT NULL
+        );
+        """)
 
         // Relational child tables for indexed lookup by voucher code / link / campaign progress history.
         try execute("""
@@ -598,7 +608,8 @@ public final class DatabaseService: @unchecked Sendable {
 
     /// Soft-deletes a deal as a sync tombstone so deletions propagate across Mac & iPhone via CloudKit,
     /// while immediately hiding it from normal queries and FTS5 search.
-    public func deleteDeal(id: UUID, deletedAt: Date = Date()) throws {
+    /// Pass `markSyncDirty: false` when applying a deletion fetched from CloudKit to avoid push-back loops.
+    public func deleteDeal(id: UUID, deletedAt: Date = Date(), markSyncDirty: Bool = true) throws {
         try queue.sync {
             try execute("BEGIN IMMEDIATE;")
             do {
@@ -607,7 +618,7 @@ public final class DatabaseService: @unchecked Sendable {
                     existing.isDeleted = true
                     existing.deletedAt = deletedAt
                     existing.updatedAt = max(existing.updatedAt, deletedAt)
-                    try upsertDealSync(existing, manageTransaction: false, markSyncDirty: true)
+                    try upsertDealSync(existing, manageTransaction: false, markSyncDirty: markSyncDirty)
                 } else {
                     try deleteByDealIDSync(table: "deals_fts", dealID: dealID)
                 }
@@ -738,6 +749,162 @@ public final class DatabaseService: @unchecked Sendable {
             let count = Int(sqlite3_column_bytes(stmt, 0))
             return Data(bytes: bytes, count: count)
         }
+    }
+
+    /// Saves the last CloudKit-synced `imageManifestJSON` bytes for a deal so unchanged assets are not re-uploaded.
+    public func saveSyncedImageManifest(_ data: Data?, for dealID: UUID) throws {
+        try queue.sync {
+            let sql = "UPDATE deals SET ck_image_manifest = ?1 WHERE id = ?2;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            if let data {
+                bindBlob(stmt, index: 1, data: data)
+            } else {
+                sqlite3_bind_null(stmt, 1)
+            }
+            bindText(stmt, index: 2, value: dealID.uuidString)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
+    /// Loads the last CloudKit-synced `imageManifestJSON` bytes for a deal, if any.
+    public func loadSyncedImageManifest(for dealID: UUID) -> Data? {
+        queue.sync {
+            let sql = "SELECT ck_image_manifest FROM deals WHERE id = ?1 LIMIT 1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: dealID.uuidString)
+            guard sqlite3_step(stmt) == SQLITE_ROW, let bytes = sqlite3_column_blob(stmt, 0) else {
+                return nil
+            }
+            let count = Int(sqlite3_column_bytes(stmt, 0))
+            return Data(bytes: bytes, count: count)
+        }
+    }
+
+    // MARK: - Durable Remote Inbox Outbox
+
+    /// Persists an outbound `RemoteInboxTask` payload so iPhone -> Mac offloads survive offline periods and app termination.
+    public func saveOutboundInboxTaskPayload(id: UUID, createdAt: Date, payload: Data) throws {
+        try queue.sync {
+            let sql = """
+            INSERT INTO remote_inbox_outbox (id, created_at, payload)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(id) DO UPDATE SET
+                created_at = excluded.created_at,
+                payload = excluded.payload;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: id.uuidString)
+            sqlite3_bind_double(stmt, 2, createdAt.timeIntervalSince1970)
+            bindBlob(stmt, index: 3, data: payload)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
+    /// Loads all pending outbound inbox task payloads ordered oldest-first.
+    public func loadOutboundInboxTaskPayloads() throws -> [(id: UUID, payload: Data)] {
+        try queue.sync {
+            let sql = "SELECT id, payload FROM remote_inbox_outbox ORDER BY created_at ASC;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            var results: [(id: UUID, payload: Data)] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idStr = sqlite3_column_text(stmt, 0),
+                      let uuid = UUID(uuidString: String(cString: idStr)),
+                      let bytes = sqlite3_column_blob(stmt, 1) else {
+                    continue
+                }
+                let count = Int(sqlite3_column_bytes(stmt, 1))
+                results.append((uuid, Data(bytes: bytes, count: count)))
+            }
+            return results
+        }
+    }
+
+    /// Loads a single outbound inbox task payload by UUID.
+    public func loadOutboundInboxTaskPayload(id: UUID) -> Data? {
+        queue.sync {
+            let sql = "SELECT payload FROM remote_inbox_outbox WHERE id = ?1 LIMIT 1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: id.uuidString)
+            guard sqlite3_step(stmt) == SQLITE_ROW, let bytes = sqlite3_column_blob(stmt, 0) else {
+                return nil
+            }
+            let count = Int(sqlite3_column_bytes(stmt, 0))
+            return Data(bytes: bytes, count: count)
+        }
+    }
+
+    /// Removes an outbound inbox task once CloudKit confirms upload.
+    public func deleteOutboundInboxTask(id: UUID) throws {
+        try queue.sync {
+            let sql = "DELETE FROM remote_inbox_outbox WHERE id = ?1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: id.uuidString)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
+    /// Removes unreferenced files in `attachmentsDirectoryURL` that are no longer referenced by any live deal,
+    /// unsynced tombstone, or caller-supplied `extraReferencedPaths`. Skips recently created files to avoid races.
+    @discardableResult
+    public func purgeOrphanedAttachments(
+        extraReferencedPaths: Set<String> = [],
+        minAgeSeconds: TimeInterval = 300
+    ) -> Int {
+        let referencedNames: Set<String> = queue.sync {
+            var names = Set<String>()
+            for path in extraReferencedPaths {
+                names.insert(URL(fileURLWithPath: path).lastPathComponent)
+            }
+            let allDeals = (try? loadAllDealsSync(includeDeleted: true)) ?? []
+            for deal in allDeals {
+                for path in deal.imageFilePaths {
+                    names.insert(URL(fileURLWithPath: path).lastPathComponent)
+                }
+                for entry in deal.actionEntries {
+                    if let path = entry.imagePath {
+                        names.insert(URL(fileURLWithPath: path).lastPathComponent)
+                    }
+                }
+            }
+            return names
+        }
+
+        let dir = attachmentsDirectoryURL
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+
+        let now = Date()
+        var removed = 0
+        for fileURL in urls {
+            guard !referencedNames.contains(fileURL.lastPathComponent) else { continue }
+            if minAgeSeconds > 0,
+               let values = try? fileURL.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey]),
+               let fileDate = values.contentModificationDate ?? values.creationDate,
+               now.timeIntervalSince(fileDate) < minAgeSeconds {
+                continue
+            }
+            if (try? FileManager.default.removeItem(at: fileURL)) != nil {
+                removed += 1
+            }
+        }
+        return removed
     }
 
     /// Saves/loads serialized `CKSyncEngine.State` bytes in `kv_store`.
@@ -998,6 +1165,7 @@ public final class DatabaseService: @unchecked Sendable {
                 try execute("DELETE FROM deal_campaign_cycles;")
                 try execute("DELETE FROM deals;")
                 try execute("DELETE FROM scan_logs;")
+                try execute("DELETE FROM remote_inbox_outbox;")
                 try execute("DELETE FROM kv_store WHERE key = 'last_message_rowid';")
                 try execute("COMMIT;")
             } catch {

@@ -54,45 +54,21 @@ struct DealRadarWidgetProvider: TimelineProvider {
     }
 
     private func loadLiveEntry() -> DealRadarWidgetEntry? {
-        guard let groupDir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupIdentifier) else {
+        guard let snapshotURL = WidgetSnapshotStore.snapshotURL(appGroupIdentifier: Self.appGroupIdentifier),
+              let snapshot = WidgetSnapshotStore.read(from: snapshotURL) else {
             return nil
         }
-        let dbURL = groupDir.appendingPathComponent("dealradar.sqlite")
-        guard FileManager.default.fileExists(atPath: dbURL.path),
-              let db = try? DatabaseService(databaseURL: dbURL),
-              let deals = try? db.loadAllDeals() else {
-            return nil
-        }
-
-        let now = Date()
-        let pendingRewards = deals
-            .filter(\.isPendingReward)
-            .sorted { lhs, rhs in
-                switch (lhs.expireTime, rhs.expireTime) {
-                case let (a?, b?): return a < b
-                case (_?, nil): return true
-                case (nil, _?): return false
-                case (nil, nil): return lhs.discoveredAt > rhs.discoveredAt
-                }
-            }
-        let expiringSoon = deals.filter { $0.isExpiringWithin48Hours(now: now) }
-        let activeCampaigns = deals
-            .filter(\.isActiveCampaign)
-            .sorted { ($0.campaign?.progressFraction ?? 0) > ($1.campaign?.progressFraction ?? 0) }
-
-        let topReward = pendingRewards.first
-        let topCampaign = activeCampaigns.first
 
         return DealRadarWidgetEntry(
-            date: now,
-            pendingRewardsCount: pendingRewards.count,
-            expiringSoonCount: expiringSoon.count,
-            topRewardIssuer: topReward?.issuerName,
-            topRewardTitle: topReward?.title,
-            topCampaignIssuer: topCampaign?.issuerName,
-            topCampaignTitle: topCampaign?.title,
-            topCampaignFraction: topCampaign?.campaign?.progressFraction ?? 0,
-            topCampaignProgressText: topCampaign?.campaign?.progressSummaryText
+            date: snapshot.generatedAt,
+            pendingRewardsCount: snapshot.pendingRewardsCount,
+            expiringSoonCount: snapshot.expiringSoonCount,
+            topRewardIssuer: snapshot.topRewardIssuer,
+            topRewardTitle: snapshot.topRewardTitle,
+            topCampaignIssuer: snapshot.topCampaignIssuer,
+            topCampaignTitle: snapshot.topCampaignTitle,
+            topCampaignFraction: snapshot.topCampaignFraction,
+            topCampaignProgressText: snapshot.topCampaignProgressText
         )
     }
 }
