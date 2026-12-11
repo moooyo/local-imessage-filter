@@ -9,7 +9,23 @@ struct RescanSheet: View {
     @State private var customStartDate: Date = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
     @State private var customEndDate: Date = Date()
     @State private var selectedMode: RescanMode = .includeNotDeals
+    @State private var selectedWeChatLimit: WeChatReplayLimit = .latest1000
     @State private var estimatedCount: Int = 0
+
+    private enum WeChatReplayLimit: String, CaseIterable, Identifiable {
+        case latest200 = "最近 200 条"
+        case latest1000 = "最近 1000 条"
+        case unlimited = "时间段内全部"
+
+        var id: String { rawValue }
+        var maxMessages: Int? {
+            switch self {
+            case .latest200: 200
+            case .latest1000: 1000
+            case .unlimited: nil
+            }
+        }
+    }
 
     private var isWeChatReady: Bool {
         store.weChatConfig.hasValidDBKey && !store.weChatConfig.monitoredTargets.isEmpty
@@ -81,6 +97,13 @@ struct RescanSheet: View {
                                     .foregroundStyle(.orange)
                             }
                         }
+
+                        Picker("微信消息条数上限", selection: $selectedWeChatLimit) {
+                            ForEach(WeChatReplayLimit.allCases) { opt in
+                                Text(opt.rawValue).tag(opt)
+                            }
+                        }
+                        .pickerStyle(.menu)
                     }
                 }
 
@@ -179,7 +202,13 @@ struct RescanSheet: View {
                     .buttonStyle(.glass)
                 Button("开始扫描") {
                     let (start, end) = resolvedDateRange
-                    store.startCombinedRescan(from: start, to: end, mode: selectedMode, scope: selectedScope)
+                    store.startCombinedRescan(
+                        from: start,
+                        to: end,
+                        mode: selectedMode,
+                        scope: selectedScope,
+                        maxWeChatMessages: selectedWeChatLimit.maxMessages
+                    )
                     dismiss()
                 }
                 .buttonStyle(.glassProminent)

@@ -22,6 +22,8 @@ public struct DealRadarEvalMain {
             runDiff(args: rest)
         case "run":
             await runEval(args: rest)
+        case "wechat-replay":
+            await runWeChatReplay(args: rest)
         case "-h", "--help", "help":
             printUsage()
             exit(0)
@@ -539,7 +541,7 @@ public struct DealRadarEvalMain {
         print(usage)
     }
 
-    private static func printError(_ message: String) {
+    static func printError(_ message: String) {
         fputs("Error: \(message)\n", stderr)
     }
 }

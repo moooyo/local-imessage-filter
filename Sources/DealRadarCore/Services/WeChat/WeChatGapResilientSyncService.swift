@@ -34,6 +34,7 @@ public enum WeChatGapResilientSyncService {
     public static let defaultGapLookbackSeconds: TimeInterval = 72 * 3600
     public static let defaultGapTriggerIdleSeconds: TimeInterval = 120
     public static let imageDownloadGraceSeconds: TimeInterval = 90
+    public static let defaultGroupBurstSettleSeconds: TimeInterval = 20
 
     public static func fetchIncrementalBatch(
         config: WeChatSyncConfig,
@@ -43,6 +44,7 @@ public enum WeChatGapResilientSyncService {
         forceAllShards: Bool = false,
         gapLookbackSeconds: TimeInterval = defaultGapLookbackSeconds,
         gapTriggerIdleSeconds: TimeInterval = defaultGapTriggerIdleSeconds,
+        groupBurstSettleSeconds: TimeInterval = 0,
         decodeImages: Bool = false,
         now: Date = Date()
     ) async throws -> WeChatIncrementalSyncBatch {
@@ -180,6 +182,25 @@ public enum WeChatGapResilientSyncService {
             var maxSrv = cursor.lastServerID
             var blockedByPendingImage = false
 
+            // Live group burst settle: when a fresh group message arrived within `groupBurstSettleSeconds` (e.g. 20s),
+            // hold this talker briefly so a follow-up screenshot/path from the same sender lands in the same bundle!
+            if groupBurstSettleSeconds > 0 && target.category == .group {
+                let unseenNewest = candidates.last { $0.hasAnalyzableContent && !knownMessageIDs.contains($0.sourceMessageID) }
+                if let newest = unseenNewest, now.timeIntervalSince(newest.createTime) < groupBurstSettleSeconds {
+                    hasPendingImages = true
+                    cursorsToAdvance.append(WeChatSyncCursor(
+                        accountID: account.id,
+                        talker: target.username,
+                        lastSortSeq: cursor.lastSortSeq,
+                        lastCreateTime: cursor.lastCreateTime,
+                        lastServerID: cursor.lastServerID,
+                        baselineCreateTime: cursor.baselineCreateTime,
+                        updatedAt: cursor.updatedAt
+                    ))
+                    continue
+                }
+            }
+
             for msg in candidates {
                 let isImageMessage = (msg.msgType == 3 && msg.imageMD5 != nil)
                 let imageReady: Bool
@@ -281,20 +302,23 @@ public enum WeChatGapResilientSyncService {
     }
 
     /// Fetches all analyzable messages within `[from, to]` for all monitored WeChat targets in a single shard pass.
+    /// When `maxMessages` is provided, keeps the latest `maxMessages` (by `createTime DESC`) so users can safely
+    /// dry-run or bound large historical replays without scanning tens of thousands of older rows.
     public static func fetchReplayMessages(
         config: WeChatSyncConfig,
         from startDate: Date,
         to endDate: Date,
         reader: WeChatDatabaseReader,
-        decodeImages: Bool = false
-    ) async throws -> (account: WeChatAccountCandidate, accountID: String, messages: [WeChatDecodedMessage]) {
+        decodeImages: Bool = false,
+        maxMessages: Int? = nil
+    ) async throws -> (account: WeChatAccountCandidate, accountID: String, messages: [WeChatDecodedMessage], totalBeforeCap: Int) {
         let account = try WeChatDatabaseReader.resolveAccount(config: config)
         let creds = config.credentials(for: account.id)
         guard creds.hasValidDBKey else {
             throw WeChatReaderError.missingDatabaseKey
         }
         guard !config.monitoredTargets.isEmpty else {
-            return (account, account.id, [])
+            return (account, account.id, [], 0)
         }
         let rawKey = try WeChatSQLCipherDecryptor.parseRawKey(hex: creds.dbKeyHex)
 
@@ -307,15 +331,29 @@ public enum WeChatGapResilientSyncService {
             rawKey: rawKey,
             decodeImages: decodeImages
         )
-        let analyzable = rawMessages
-            .filter(\.hasAnalyzableContent)
-            .sorted { lhs, rhs in
-                if lhs.talker == rhs.talker && lhs.sortSeq != rhs.sortSeq {
-                    return lhs.sortSeq < rhs.sortSeq
-                }
-                if lhs.createTime != rhs.createTime { return lhs.createTime < rhs.createTime }
-                return lhs.sourceMessageID < rhs.sourceMessageID
+        let analyzableAll = rawMessages.filter(\.hasAnalyzableContent)
+        let totalBeforeCap = analyzableAll.count
+
+        let capped: [WeChatDecodedMessage]
+        if let maxMessages, maxMessages > 0, analyzableAll.count > maxMessages {
+            // Take the latest `maxMessages` by createTime DESC, then restore chronological/sortSeq order.
+            let newestFirst = analyzableAll.sorted { lhs, rhs in
+                if lhs.createTime != rhs.createTime { return lhs.createTime > rhs.createTime }
+                if lhs.sortSeq != rhs.sortSeq { return lhs.sortSeq > rhs.sortSeq }
+                return lhs.sourceMessageID > rhs.sourceMessageID
             }
-        return (account, account.id, analyzable)
+            capped = Array(newestFirst.prefix(maxMessages))
+        } else {
+            capped = analyzableAll
+        }
+
+        let ordered = capped.sorted { lhs, rhs in
+            if lhs.talker == rhs.talker && lhs.sortSeq != rhs.sortSeq {
+                return lhs.sortSeq < rhs.sortSeq
+            }
+            if lhs.createTime != rhs.createTime { return lhs.createTime < rhs.createTime }
+            return lhs.sourceMessageID < rhs.sourceMessageID
+        }
+        return (account, account.id, ordered, totalBeforeCap)
     }
 }

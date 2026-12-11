@@ -260,6 +260,18 @@ private struct AIEngineSettingsTab: View {
                         }
                     }
 
+                    Picker(
+                        "图片消息处理方式",
+                        selection: Binding(
+                            get: { store.settings.cloudVisionStrategy },
+                            set: { val in store.updateSettings { $0.cloudVisionStrategy = val } }
+                        )
+                    ) {
+                        ForEach(CloudVisionStrategy.allCases) { strategy in
+                            Text(strategy.displayName).tag(strategy)
+                        }
+                    }
+
                     Stepper(
                         value: Binding(
                             get: { store.settings.clampedCloudBatchSize },

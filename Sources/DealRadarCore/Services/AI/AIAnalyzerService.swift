@@ -73,7 +73,12 @@ public final class AIAnalyzerService: Sendable {
                 providerName: "Deterministic Transaction Guard"
             )
         }
-        let activeMode = overrideMode ?? settings.aiEngineMode
+        var activeMode = overrideMode ?? settings.aiEngineMode
+        if overrideMode == nil && activeMode == .cloudAPI && !input.imageURLs.isEmpty && settings.cloudVisionStrategy == .routeImagesToLocalAI {
+            if case .available = checkAppleAIAvailability() {
+                activeMode = .appleOnDevice
+            }
+        }
         async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
         async let qrTask = VisionOCRService.detectQRCodes(from: input.imageURLs)
         let ocrText = await ocrTask
@@ -120,7 +125,12 @@ public final class AIAnalyzerService: Sendable {
         settings: AppSettings,
         overrideMode: AIEngineMode? = nil
     ) async throws -> [DealAnalysisResult] {
-        let activeMode = overrideMode ?? settings.aiEngineMode
+        var activeMode = overrideMode ?? settings.aiEngineMode
+        if overrideMode == nil && activeMode == .cloudAPI && !input.imageURLs.isEmpty && settings.cloudVisionStrategy == .routeImagesToLocalAI {
+            if case .available = checkAppleAIAvailability() {
+                activeMode = .appleOnDevice
+            }
+        }
         async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
         async let qrTask = VisionOCRService.detectQRCodes(from: input.imageURLs)
         let ocrText = await ocrTask

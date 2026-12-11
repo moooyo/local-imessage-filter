@@ -219,7 +219,7 @@ extension AIAnalyzerService {
         // (avoids 3B URL/number hallucination) while keeping Stage-2A fast & isolated on rejected hard negatives.
         let resolvedKind = OfferKind.fromModelOutput(routed.offerKind.offerKindRaw)
         if resolvedKind == .campaign {
-            let campaignOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 420)
+            let campaignOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 768)
             let details: AFMCampaignExtraction = try await respondWithGuardrailFallback(
                 model: model,
                 instructions: instructions,
@@ -262,7 +262,7 @@ extension AIAnalyzerService {
                 providerName: providerLabel
             )
         } else {
-            let rewardOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 320)
+            let rewardOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 640)
             let details: AFMRewardExtraction = try await respondWithGuardrailFallback(
                 model: model,
                 instructions: instructions,

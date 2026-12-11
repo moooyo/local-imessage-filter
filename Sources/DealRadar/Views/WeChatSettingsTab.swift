@@ -55,13 +55,19 @@ struct WeChatSettingsTab: View {
     var body: some View {
         Form {
             Section("微信监听状态") {
-                Toggle("启用微信群 / 订阅号实时监听（含空档自动补拉）", isOn: $draftConfig.monitoringEnabled)
-                    .disabled(!draftConfig.hasValidDBKey || draftConfig.monitoredTargets.isEmpty)
+                Toggle("启用微信群 / 订阅号实时监听（含空档自动补拉）", isOn: Binding(
+                    get: { draftConfig.monitoringEnabled },
+                    set: { enabled in
+                        draftConfig.monitoringEnabled = enabled
+                        store.saveWeChatConfig(draftConfig, showSavedToast: false)
+                    }
+                ))
+                .disabled(!draftConfig.hasValidDBKey || draftConfig.monitoredTargets.isEmpty)
 
                 HStack(spacing: 10) {
                     let groupCount = draftConfig.monitoredTargets.filter { $0.category == .group }.count
                     let subCount = draftConfig.monitoredTargets.filter { $0.category == .subscription }.count
-                    Text("已选 \(groupCount) 个群 · \(subCount) 个订阅号")
+                    Text("已选 \(groupCount) 个群 · \(subCount) 个订阅号（勾选即自动保存）")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     if let summary = store.lastWeChatSyncSummary {
@@ -230,6 +236,7 @@ struct WeChatSettingsTab: View {
                                         Text(target.displayName)
                                         Button {
                                             draftConfig.monitoredTargets.removeAll { $0.username == target.username }
+                                            store.saveWeChatConfig(draftConfig, showSavedToast: false)
                                         } label: {
                                             Image(systemName: "xmark.circle.fill")
                                                 .foregroundStyle(.secondary)
@@ -403,6 +410,8 @@ struct WeChatSettingsTab: View {
         } else {
             draftConfig.monitoredTargets.removeAll { $0.username == session.username }
         }
+        // Auto-save target selection immediately so closing Settings never drops checked groups/subscriptions!
+        store.saveWeChatConfig(draftConfig, showSavedToast: false)
     }
 
     private func runConnectionTest() async {

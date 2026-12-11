@@ -1,0 +1,655 @@
+import Darwin
+import DealRadarCore
+import Foundation
+
+extension DealRadarEvalMain {
+    private enum ReplayPoolEvent: Sendable {
+        case triageCompleted(rejected: Int, hits: [WeChatMessageBundle], failed: [WeChatMessageBundle])
+        case extractionCompleted(
+            bundle: WeChatMessageBundle,
+            results: [DealAnalysisResult],
+            error: String?
+        )
+    }
+
+    static func runWeChatReplay(args: [String]) async {
+        setbuf(stdout, nil)
+
+        var fromISO = "2026-11-29T00:00:00+08:00"
+        var maxMessages = 1000
+        var baocodeProviderID = "llama-lan"
+        var concurrency = 16
+        var batchSize = 20
+        var writeLive = false
+        var fetchOnly = false
+        var appleSimple = false
+        var diagnoseApple = false
+
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--from":
+                if i + 1 < args.count { fromISO = args[i + 1]; i += 1 }
+            case "--limit":
+                if i + 1 < args.count, let n = Int(args[i + 1]) { maxMessages = n; i += 1 }
+            case "--baocode-provider":
+                if i + 1 < args.count { baocodeProviderID = args[i + 1]; i += 1 }
+            case "--concurrency":
+                if i + 1 < args.count, let n = Int(args[i + 1]) { concurrency = max(1, min(32, n)); i += 1 }
+            case "--batch-size":
+                if i + 1 < args.count, let n = Int(args[i + 1]) { batchSize = max(1, min(24, n)); i += 1 }
+            case "--write-live":
+                writeLive = true
+            case "--fetch-only":
+                fetchOnly = true
+            case "--apple-simple":
+                appleSimple = true
+            case "--diagnose-apple":
+                diagnoseApple = true
+            default:
+                break
+            }
+            i += 1
+        }
+
+        let isoParser = ISO8601DateFormatter()
+        isoParser.formatOptions = [.withInternetDateTime]
+        guard let startDate = isoParser.date(from: fromISO) else {
+            printError("Invalid --from ISO8601 date: \(fromISO)")
+            exit(1)
+        }
+        let endDate = Date()
+
+        guard let config = KeychainService.loadWeChatConfig() else {
+            printError("Could not load WeChatSyncConfig from macOS Keychain (`com.dealradar.wechat.config`).")
+            exit(1)
+        }
+        guard config.hasValidDBKey else {
+            printError("WeChat DB key in Keychain is missing or invalid.")
+            exit(1)
+        }
+        guard !config.monitoredTargets.isEmpty else {
+            printError("No monitored WeChat targets saved in Keychain.")
+            exit(1)
+        }
+
+        let providerCfg = loadBaoCodeProvider(id: baocodeProviderID)
+        var settings = AppSettings()
+        settings.aiEngineMode = .cloudAPI
+        settings.cloudProvider = .openAICompatible
+        settings.cloudBaseURL = providerCfg?.openAIBaseURL ?? "http://10.0.0.250:8080/v1"
+        settings.cloudModel = providerCfg?.model ?? "qwen4-35b-a3b-custom-sc117-ud-iq4-xs"
+        settings.cloudConcurrency = concurrency
+        settings.cloudBatchSize = batchSize
+        settings.cloudVisionStrategy = .ocrTextOnlyToCloud
+
+        setenv("DEALRADAR_SKIP_KEYCHAIN_LAN", "1", 1)
+        if let injectedKey = providerCfg?.apiKey, !injectedKey.isEmpty {
+            setenv("DEALRADAR_LAN_API_KEY", injectedKey, 1)
+        }
+
+        let analyzer = AIAnalyzerService()
+        print("=== DealRadar WeChat Vision-OCR -> 4090 Real-DB Replay Test ===")
+        print("Account: \(config.accountID) | Targets: \(config.monitoredTargets.count)")
+        print("Window: \(fromISO) -> \(isoParser.string(from: endDate)) | Cap: latest \(maxMessages) messages")
+        print("Engine: Local Vision OCR/QR -> \(settings.cloudModel) @ \(settings.cloudBaseURL) (concurrency=\(concurrency), batch=\(batchSize))")
+        print("Mode: \(writeLive ? "LIVE DB" : "ISOLATED SANDBOX (read-only cross-source dedup vs live deals)")")
+        print("")
+
+        let reader = WeChatDatabaseReader()
+        let fetchStart = Date()
+        let fetched: (account: WeChatAccountCandidate, accountID: String, messages: [WeChatDecodedMessage], totalBeforeCap: Int)
+        do {
+            fetched = try await WeChatGapResilientSyncService.fetchReplayMessages(
+                config: config,
+                from: startDate,
+                to: endDate,
+                reader: reader,
+                decodeImages: false,
+                maxMessages: maxMessages
+            )
+        } catch {
+            printError("Failed to read WeChat DB: \(error.localizedDescription)")
+            exit(1)
+        }
+        let fetchMs = Int(Date().timeIntervalSince(fetchStart) * 1000)
+
+        let bundles = WeChatMessageBundler.bundle(fetched.messages)
+        let multiMsgBundles = bundles.filter { $0.messages.count > 1 }
+        let textImageCombinedBundles = multiMsgBundles.filter { $0.hasImages && $0.messages.contains(where: { $0.imageMD5 == nil }) }
+        let imageBundles = bundles.filter(\.hasImages)
+
+        print("VFS Fetch: \(fetched.messages.count) msgs (of \(fetched.totalBeforeCap) total) in \(fetchMs) ms -> \(bundles.count) logical bundles (\(multiMsgBundles.count) multi-msg, \(textImageCombinedBundles.count) text+image, \(imageBundles.count) with images)")
+
+        if fetchOnly { return }
+
+        if appleSimple {
+            await runAppleSimpleTest(
+                messages: fetched.messages,
+                account: fetched.account,
+                config: config,
+                reader: reader,
+                analyzer: analyzer
+            )
+            return
+        }
+
+        if diagnoseApple {
+            await runDiagnoseAppleMissed(messages: fetched.messages, analyzer: analyzer)
+            return
+        }
+
+        let sandboxDir = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-wx-replay-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: sandboxDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandboxDir) }
+
+        let repo: DealRepository
+        do {
+            if writeLive {
+                repo = try DealRepository()
+            } else {
+                repo = try DealRepository(container: DatabaseContainer(databaseURL: sandboxDir.appendingPathComponent("sandbox.sqlite")))
+            }
+        } catch {
+            printError("Failed to initialize repository: \(error.localizedDescription)")
+            exit(1)
+        }
+
+        var activeDeals: [DealItem] = []
+        if let liveRepo = try? DealRepository(), let liveDeals = try? await liveRepo.loadAllDeals() {
+            activeDeals = liveDeals
+        }
+
+        // Phase 1: Parallel `.dat` decode + Apple Vision OCR/QR on all image bundles (~1-2s total!)
+        let ocrStart = Date()
+        var ocrByBundleID: [String: String] = [:]
+        var pathsByBundleID: [String: [String]] = [:]
+        var totalImageAttempts = 0
+        var totalImageDecoded = 0
+        var totalQRCodes = 0
+        let accountSnap = fetched.account
+
+        await withTaskGroup(of: (String, [String], String, Int, Int, Int).self) { ocrGroup in
+            for bundle in imageBundles {
+                ocrGroup.addTask {
+                    var persistedPaths: [String] = []
+                    var seen = Set<String>()
+                    var attempted = 0
+                    var decoded = 0
+                    for imgMsg in bundle.imageMessages {
+                        attempted += 1
+                        if let imgData = await reader.decodeImageData(for: imgMsg, account: accountSnap, config: config),
+                           let stored = try? await repo.attachments.ingestImageData(imgData) {
+                            decoded += 1
+                            if seen.insert(stored.fileURL.path).inserted {
+                                persistedPaths.append(stored.fileURL.path)
+                            }
+                        }
+                    }
+                    guard !persistedPaths.isEmpty else { return (bundle.primaryMessageID, [], "", attempted, decoded, 0) }
+                    let urls = persistedPaths.map { URL(fileURLWithPath: $0) }
+                    async let ocrTask = VisionOCRService.recognizeText(from: urls)
+                    async let qrTask = VisionOCRService.detectQRCodes(from: urls)
+                    let ocr = await ocrTask.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let qrs = await qrTask
+                    var combined = ocr
+                    if !qrs.isEmpty {
+                        combined += "\n【二维码】" + qrs.map(\.payload).joined(separator: " ")
+                    }
+                    return (bundle.primaryMessageID, persistedPaths, combined.trimmingCharacters(in: .whitespacesAndNewlines), attempted, decoded, qrs.count)
+                }
+            }
+            for await (id, paths, ocr, att, dec, qrCnt) in ocrGroup {
+                totalImageAttempts += att
+                totalImageDecoded += dec
+                totalQRCodes += qrCnt
+                pathsByBundleID[id] = paths
+                if !ocr.isEmpty { ocrByBundleID[id] = ocr }
+            }
+        }
+        let ocrSec = Date().timeIntervalSince(ocrStart)
+        print(String(format: "Local Vision OCR/QR: %d/%d .dat decoded, %d OCR bundles, %d QR codes in %.2fs",
+                     totalImageDecoded, totalImageAttempts, ocrByBundleID.count, totalQRCodes, ocrSec))
+
+        // Phase 2: Unified 16-way 4090 pool for ALL 444 bundles (Stage-1 dense batch triage + Stage-2 extraction)!
+        let ocrSnapshot = ocrByBundleID
+        let pathsSnapshot = pathsByBundleID
+        let triageTextFor: @Sendable (WeChatMessageBundle) -> String = { bundle in
+            if let ocr = ocrSnapshot[bundle.primaryMessageID], !ocr.isEmpty {
+                return bundle.formattedForAI + "\n【图片OCR】" + String(ocr.prefix(800))
+            }
+            return bundle.formattedForAI
+        }
+
+        let triageChunks = AIAnalyzerService.makeDenseTriageChunks(
+            items: bundles,
+            maxCount: settings.clampedCloudBatchSize,
+            maxChars: settings.cloudBatchMaxChars,
+            textLength: { triageTextFor($0).count }
+        )
+        print("Launching Unified 4090 Pool: \(triageChunks.count) dense triage chunks covering ALL \(bundles.count) bundles @ \(concurrency)x...")
+
+        let llmStart = Date()
+        let settingsSnap = settings
+        var triageRejected = 0
+        var triagePassed = 0
+        var triageFailed = 0
+        var completedBundles = 0
+        var lastProgressPrint = 0
+        var insertedDeals: [(deal: DealItem, bundle: WeChatMessageBundle, engine: String)] = []
+        var mergedCount = 0
+        var notDealCount = 0
+        var errorCount = 0
+        var sampleErrors: [String] = []
+
+        await withTaskGroup(of: ReplayPoolEvent.self) { group in
+            var nextChunkIdx = 0
+            var pendingStage2: [WeChatMessageBundle] = []
+            var active4090 = 0
+
+            func enqueueTriage(_ chunk: [WeChatMessageBundle], into group: inout TaskGroup<ReplayPoolEvent>) {
+                active4090 += 1
+                group.addTask {
+                    let items = chunk.map { (sender: $0.talkerDisplayName, text: triageTextFor($0)) }
+                    let verdicts = await analyzer.triageChunkWithCloudAPI(items: items, settings: settingsSnap)
+                    var rej = 0
+                    var hits: [WeChatMessageBundle] = []
+                    var failed: [WeChatMessageBundle] = []
+                    for (bundle, v) in zip(chunk, verdicts) {
+                        switch v {
+                        case .success(false): rej += 1
+                        case .success(true): hits.append(bundle)
+                        case .failure: failed.append(bundle)
+                        }
+                    }
+                    return .triageCompleted(rejected: rej, hits: hits, failed: failed)
+                }
+            }
+
+            func enqueueStage2(_ bundle: WeChatMessageBundle, into group: inout TaskGroup<ReplayPoolEvent>) {
+                active4090 += 1
+                let paths = pathsSnapshot[bundle.primaryMessageID] ?? []
+                group.addTask {
+                    let input = DealAnalysisInput(
+                        sender: bundle.talkerDisplayName,
+                        text: bundle.formattedForAI,
+                        imageURLs: paths.map { URL(fileURLWithPath: $0) },
+                        receivedAt: bundle.createTime,
+                        sourceKind: .wechat,
+                        sourceMessageID: bundle.primaryMessageID
+                    )
+                    do {
+                        let useMulti = !paths.isEmpty || bundle.messages.count > 1 || bundle.formattedForAI.count >= 120
+                        let res = useMulti
+                            ? try await analyzer.analyzeMultiple(input: input, settings: settingsSnap)
+                            : [try await analyzer.analyze(input: input, settings: settingsSnap, skipStage1Triage: true)]
+                        return .extractionCompleted(bundle: bundle, results: res, error: nil)
+                    } catch {
+                        return .extractionCompleted(bundle: bundle, results: [], error: error.localizedDescription)
+                    }
+                }
+            }
+
+            func fillPool(into group: inout TaskGroup<ReplayPoolEvent>) {
+                while active4090 < concurrency {
+                    if !pendingStage2.isEmpty {
+                        enqueueStage2(pendingStage2.removeFirst(), into: &group)
+                    } else if nextChunkIdx < triageChunks.count {
+                        let chunk = triageChunks[nextChunkIdx]
+                        nextChunkIdx += 1
+                        enqueueTriage(chunk, into: &group)
+                    } else {
+                        break
+                    }
+                }
+            }
+
+            fillPool(into: &group)
+
+            while let event = await group.next() {
+                active4090 -= 1
+                switch event {
+                case .triageCompleted(let rej, let hits, let failed):
+                    triageRejected += rej
+                    triagePassed += hits.count
+                    triageFailed += failed.count
+                    completedBundles += rej
+                    pendingStage2.append(contentsOf: hits)
+                    pendingStage2.append(contentsOf: failed)
+
+                case .extractionCompleted(let bundle, let results, let err):
+                    completedBundles += 1
+                    if let err {
+                        errorCount += 1
+                        if sampleErrors.count < 5 {
+                            sampleErrors.append("[\(bundle.talkerDisplayName)] \(err)")
+                        }
+                    } else {
+                        let positives = results.filter(\.isDeal)
+                        if positives.isEmpty {
+                            notDealCount += 1
+                        } else {
+                            let paths = pathsSnapshot[bundle.primaryMessageID] ?? []
+                            for (offerIdx, analyzed) in positives.enumerated() {
+                                let itemMsgID = positives.count > 1 ? "\(bundle.primaryMessageID)#\(offerIdx)" : bundle.primaryMessageID
+                                let input = DealAnalysisInput(
+                                    sender: bundle.talkerDisplayName,
+                                    text: bundle.formattedForAI,
+                                    imageURLs: paths.map { URL(fileURLWithPath: $0) },
+                                    receivedAt: bundle.createTime,
+                                    sourceKind: .wechat,
+                                    sourceMessageID: itemMsgID
+                                )
+                                let ingested = DealIngestionPipeline.ingest(
+                                    result: analyzed,
+                                    input: input,
+                                    persistedImagePaths: paths,
+                                    deals: &activeDeals,
+                                    duplicateHandling: .autoMerge,
+                                    notifyUser: false
+                                )
+                                switch ingested.action {
+                                case .inserted(let deal):
+                                    insertedDeals.append((deal, bundle, analyzed.providerName))
+                                case .mergedSimilar, .updatedExact, .duplicateFound:
+                                    mergedCount += 1
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if completedBundles - lastProgressPrint >= 60 || completedBundles == bundles.count {
+                    lastProgressPrint = completedBundles
+                    let elapsed = Date().timeIntervalSince(llmStart)
+                    let rate = elapsed > 0 ? Double(completedBundles) / elapsed : 0
+                    print(String(format: "  Progress: %d/%d bundles (%.1f bundles/s) | 4090 active=%d | deals=%d, merged=%d",
+                                 completedBundles, bundles.count, rate, active4090, insertedDeals.count, mergedCount))
+                }
+
+                fillPool(into: &group)
+            }
+        }
+
+        let llmSec = Date().timeIntervalSince(llmStart)
+        let totalSec = Date().timeIntervalSince(fetchStart)
+        print("")
+        print("=== Replay Summary (Vision OCR -> 4090) ===")
+        print(String(format: "VFS: %.2fs | Local OCR/QR: %.2fs | 4090 LLM: %.2fs | TOTAL: %.2fs (%.1f raw msgs/s)",
+                     Double(fetchMs) / 1000.0, ocrSec, llmSec, totalSec, Double(fetched.messages.count) / max(0.01, totalSec)))
+        print("Stage-1 Triage (4090): \(triagePassed) passed, \(triageRejected) filtered out, \(triageFailed) errors")
+        print("Deals Found: \(insertedDeals.count) unique new | \(mergedCount) deduplicated/merged | \(notDealCount) stage-2 non-deals | \(errorCount) errors")
+        if !sampleErrors.isEmpty {
+            print("Sample Errors:")
+            for e in sampleErrors { print("  ! \(e)") }
+        }
+
+        print("")
+        print("=== Extracted Unique Deals (\(insertedDeals.count)) ===")
+        let df = DateFormatter()
+        df.dateFormat = "MM-dd HH:mm"
+        for (idx, item) in insertedDeals.enumerated() {
+            let d = item.deal
+            let kindTag = d.offerKind == .campaign ? "活动" : "权益"
+            let bundleTag = item.bundle.messages.count > 1 ? " [合并\(item.bundle.messages.count)条\(item.bundle.hasImages ? "+图" : "")]" : (item.bundle.hasImages ? " [含图]" : "")
+            let expStr = d.expireTime.map { df.string(from: $0) } ?? (d.rawTimeText.isEmpty ? "无截止" : d.rawTimeText)
+            let actionsStr = d.actionEntries.prefix(2).compactMap { entry -> String? in
+                let val = entry.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if val.isEmpty && entry.imagePath != nil { return "附图海报" }
+                return val.isEmpty ? nil : "\(entry.kind.displayName):\(val.prefix(40))"
+            }.joined(separator: " | ")
+            print("\(idx + 1). [\(kindTag)][\(d.issuerName)] \(d.title)\(bundleTag)")
+            print("    来源: \(item.bundle.talkerDisplayName) (\(df.string(from: item.bundle.createTime))) | 置信度: \(Int(d.confidence * 100))% | 截止: \(expStr)")
+            if !d.benefitSummary.isEmpty {
+                print("    利益: \(d.benefitSummary)")
+            }
+            if !actionsStr.isEmpty {
+                print("    路径: \(actionsStr)")
+            }
+        }
+    }
+
+    private struct BaoCodeProviderConfig {
+        let openAIBaseURL: String
+        let model: String
+        let apiKey: String
+    }
+
+    private static func loadBaoCodeProvider(id: String) -> BaoCodeProviderConfig? {
+        let settingsURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/BaoCode/User/settings.json")
+        guard let data = try? Data(contentsOf: settingsURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let providers = root["models.providers"] as? [[String: Any]],
+              let match = providers.first(where: { ($0["id"] as? String) == id }),
+              let rawBase = match["baseUrl"] as? String, !rawBase.isEmpty else {
+            return nil
+        }
+        let cleanBase = rawBase.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let openAIBase = cleanBase.hasSuffix("/v1") ? cleanBase : "\(cleanBase)/v1"
+        let roles = match["roles"] as? [String: Any]
+        let models = match["models"] as? [[String: Any]]
+        let modelID = (roles?["main"] as? String)
+            ?? (models?.first?["id"] as? String)
+            ?? "qwen4-35b-a3b-custom-sc117-ud-iq4-xs"
+        var apiKey = ""
+        if let auth = match["auth"] as? [String: Any] {
+            apiKey = (auth["apiKey"] as? String) ?? (auth["token"] as? String) ?? (auth["value"] as? String) ?? ""
+        } else if let authStr = match["auth"] as? String {
+            apiKey = authStr
+        }
+        return BaoCodeProviderConfig(openAIBaseURL: openAIBase, model: modelID, apiKey: apiKey)
+    }
+
+    /// Evaluates pure Apple On-Device AI with 1-by-1 text processing + 2-case image filter:
+    /// (1) QR code image -> attach same sender's preceding 1-2 text messages within 180s;
+    /// (2) Promo poster image (OCR has promo keywords & not a pure receipt) -> analyze standalone;
+    /// All other images (memes, payment/repayment receipts, chat screenshots) are skipped deterministically.
+    private static func runAppleSimpleTest(
+        messages: [WeChatDecodedMessage],
+        account: WeChatAccountCandidate,
+        config: WeChatSyncConfig,
+        reader: WeChatDatabaseReader,
+        analyzer: AIAnalyzerService
+    ) async {
+        let start = Date()
+        var settings = AppSettings()
+        settings.aiEngineMode = .appleOnDevice
+
+        let sandboxDir = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-afm-simple-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: sandboxDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandboxDir) }
+        guard let repo = try? DealRepository(container: DatabaseContainer(databaseURL: sandboxDir.appendingPathComponent("s.sqlite"))) else {
+            return
+        }
+
+        let promoOCRKeywords = ["立减", "满减", "返现", "立减金", "消费券", "优惠券", "刷卡金", "抽奖", "里程", "积分", "活动期", "有效期", "达标", "领券", "福利", "专享", "好礼", "免费领", "回馈"]
+        let receiptOCRKeywords = ["交易详情", "账单详情", "支付成功", "付款成功", "还款成功", "转账成功", "交易单号", "商户单号", "当前状态", "收款方"]
+
+        // Partition 1-by-1: text messages vs image messages
+        let textMsgs = messages.filter { $0.imageMD5 == nil }
+        let imgMsgs = messages.filter { $0.imageMD5 != nil }
+
+        // Index text messages by `(talker, sender)` for QR-code lookback context!
+        var textBySender: [String: [WeChatDecodedMessage]] = [:]
+        for m in textMsgs {
+            let k = "\(m.talker)::\(m.senderUsername)"
+            textBySender[k, default: []].append(m)
+        }
+
+        // Pre-filter images using the exact 2-case rule (QR code OR promo poster)
+        var qrImageInputs: [(WeChatDecodedMessage, DealAnalysisInput)] = []
+        var posterImageInputs: [(WeChatDecodedMessage, DealAnalysisInput)] = []
+        var skippedImages = 0
+        var undecodedImages = 0
+
+        for imgMsg in imgMsgs {
+            guard let imgData = await reader.decodeImageData(for: imgMsg, account: account, config: config),
+                  let stored = try? await repo.attachments.ingestImageData(imgData) else {
+                undecodedImages += 1
+                continue
+            }
+            let url = stored.fileURL
+            async let ocrT = VisionOCRService.recognizeText(from: [url])
+            async let qrT = VisionOCRService.detectQRCodes(from: [url])
+            let ocr = await ocrT
+            let qrs = await qrT
+
+            if !qrs.isEmpty {
+                // Case 1: Image contains QR code -> attach same sender's preceding up to 2 text msgs within 180s
+                let k = "\(imgMsg.talker)::\(imgMsg.senderUsername)"
+                let prior = (textBySender[k] ?? []).filter {
+                    let delta = imgMsg.createTime.timeIntervalSince($0.createTime)
+                    return delta >= 0 && delta <= 180
+                }.suffix(2)
+                var textParts = prior.map(\.formattedForAI)
+                textParts.append(imgMsg.formattedForAI)
+                let input = DealAnalysisInput(
+                    sender: imgMsg.talkerDisplayName,
+                    text: textParts.joined(separator: "\n"),
+                    imageURLs: [url],
+                    receivedAt: imgMsg.createTime,
+                    sourceKind: .wechat,
+                    sourceMessageID: imgMsg.sourceMessageID
+                )
+                qrImageInputs.append((imgMsg, input))
+            } else {
+                let promoHits = promoOCRKeywords.filter { ocr.contains($0) }.count
+                let isReceipt = receiptOCRKeywords.contains { ocr.contains($0) }
+                // Case 2: Promo poster (strong promo OCR cues, not a pure payment/repayment receipt)
+                if promoHits >= 2 && !(isReceipt && promoHits < 4) {
+                    let input = DealAnalysisInput(
+                        sender: imgMsg.talkerDisplayName,
+                        text: imgMsg.formattedForAI,
+                        imageURLs: [url],
+                        receivedAt: imgMsg.createTime,
+                        sourceKind: .wechat,
+                        sourceMessageID: imgMsg.sourceMessageID
+                    )
+                    posterImageInputs.append((imgMsg, input))
+                } else {
+                    skippedImages += 1
+                }
+            }
+        }
+
+        print("=== Pure Apple AI (1-by-1 + 2-Case Image Filter) Test on \(messages.count) Real Messages ===")
+        print("Text msgs: \(textMsgs.count) | Images: \(imgMsgs.count) -> QR=\(qrImageInputs.count), Poster=\(posterImageInputs.count), SkippedNoise=\(skippedImages), Undecoded=\(undecodedImages)")
+
+        // Stage-1 Apple AI batch triage on 1-by-1 text messages (2-way concurrent, 6 per batch)
+        var textHits: [WeChatDecodedMessage] = []
+        var textFiltered = 0
+        let chunks = AIAnalyzerService.makeDenseTriageChunks(items: textMsgs, maxCount: 6, maxChars: 1100, textLength: { $0.formattedForAI.count })
+        let settingsSnap = settings
+        await withTaskGroup(of: (Int, [WeChatDecodedMessage], Int).self) { tGroup in
+            var nextIdx = 0
+            var active = 0
+            while nextIdx < chunks.count || active > 0 {
+                while active < 2 && nextIdx < chunks.count {
+                    let ci = nextIdx
+                    let chunk = chunks[ci]
+                    nextIdx += 1
+                    active += 1
+                    tGroup.addTask {
+                        let items = chunk.map { (sender: $0.talkerDisplayName, text: $0.formattedForAI) }
+                        let verdicts = await analyzer.triageChunkWithAppleOnDevice(items: items, settings: settingsSnap)
+                        var hits: [WeChatDecodedMessage] = []
+                        var rej = 0
+                        for (m, v) in zip(chunk, verdicts) {
+                            if case .success(false) = v { rej += 1 } else { hits.append(m) }
+                        }
+                        return (ci, hits, rej)
+                    }
+                }
+                if let (_, hits, rej) = await tGroup.next() {
+                    active -= 1
+                    textHits.append(contentsOf: hits)
+                    textFiltered += rej
+                }
+            }
+        }
+        print("Apple AI Stage-1 Text Triage: \(textHits.count) passed, \(textFiltered) filtered out")
+
+        var activeDeals: [DealItem] = []
+        var found: [(DealItem, String, String)] = []
+        var errors = 0
+        var stage2NonDeals = 0
+
+        // Stage-2: 2-way concurrent Apple AI extraction on text hits + Case 1 (QR) + Case 2 (Poster) images
+        var stage2Queue: [(tag: String, sender: String, input: DealAnalysisInput)] = textHits.map { m in
+            ("纯文本", m.talkerDisplayName, DealAnalysisInput(sender: m.talkerDisplayName, text: m.formattedForAI, receivedAt: m.createTime, sourceKind: .wechat, sourceMessageID: m.sourceMessageID))
+        }
+        for (m, inp) in qrImageInputs { stage2Queue.append(("二维码+前文", m.talkerDisplayName, inp)) }
+        for (m, inp) in posterImageInputs { stage2Queue.append(("活动海报", m.talkerDisplayName, inp)) }
+
+        await withTaskGroup(of: (String, String, DealAnalysisInput, Result<DealAnalysisResult, Error>).self) { s2Group in
+            var nextIdx = 0
+            var active = 0
+            while nextIdx < stage2Queue.count || active > 0 {
+                while active < 2 && nextIdx < stage2Queue.count {
+                    let item = stage2Queue[nextIdx]
+                    nextIdx += 1
+                    active += 1
+                    s2Group.addTask {
+                        do {
+                            let res = try await analyzer.analyze(input: item.input, settings: settingsSnap, skipStage1Triage: true)
+                            return (item.tag, item.sender, item.input, .success(res))
+                        } catch {
+                            return (item.tag, item.sender, item.input, .failure(error))
+                        }
+                    }
+                }
+                if let (tag, src, input, outcome) = await s2Group.next() {
+                    active -= 1
+                    switch outcome {
+                    case .success(let res):
+                        if res.isDeal {
+                            let ing = DealIngestionPipeline.ingest(result: res, input: input, persistedImagePaths: [], deals: &activeDeals, duplicateHandling: .autoMerge, notifyUser: false)
+                            if case .inserted(let d) = ing.action { found.append((d, src, tag)) }
+                        } else {
+                            stage2NonDeals += 1
+                        }
+                    case .failure:
+                        errors += 1
+                    }
+                }
+            }
+        }
+
+        let elapsed = Date().timeIntervalSince(start)
+        print(String(format: "Elapsed: %.2fs | Found: %d deals | Stage-2 Non-Deals: %d | Errors: %d", elapsed, found.count, stage2NonDeals, errors))
+        for (idx, (d, src, tag)) in found.enumerated() {
+            print("\(idx + 1). [\(tag)][\(d.offerKind == .campaign ? "活动" : "权益")][\(d.issuerName)] \(d.title) | 来源: \(src) | 利益: \(d.benefitSummary.prefix(50))")
+        }
+    }
+
+    private static func runDiagnoseAppleMissed(
+        messages: [WeChatDecodedMessage],
+        analyzer: AIAnalyzerService
+    ) async {
+        var settings = AppSettings()
+        settings.aiEngineMode = .appleOnDevice
+        let keywords = ["内购惠", "HB04", "汽车卡", "加油券", "浦发", "华夏", "万事达"]
+        let targets = messages.filter { msg in
+            let s = msg.formattedForAI
+            return keywords.contains { s.contains($0) }
+        }
+        print("=== Diagnosing \(targets.count) Target Messages on Apple AI ===")
+        for (idx, m) in targets.enumerated() {
+            let txt = m.formattedForAI
+            let snippet = txt.replacingOccurrences(of: "\n", with: " // ")
+            print("\n[\(idx + 1)] \(m.talkerDisplayName) | msgType=\(m.msgType) | text=\(snippet.prefix(160))")
+            let isPureTxn = AIAnalyzerService.isPureTransactionNotification(sender: m.talkerDisplayName, text: txt)
+            print("    PureTxnGuard: \(isPureTxn)")
+            let triage = await analyzer.triageChunkWithAppleOnDevice(items: [(sender: m.talkerDisplayName, text: txt)], settings: settings).first
+            print("    Stage-1 Triage: \(String(describing: triage))")
+            let input = DealAnalysisInput(sender: m.talkerDisplayName, text: txt, receivedAt: m.createTime, sourceKind: .wechat, sourceMessageID: m.sourceMessageID)
+            do {
+                let res = try await analyzer.analyze(input: input, settings: settings, skipStage1Triage: true)
+                print("    Stage-2 Result: isDeal=\(res.isDeal) | issuer=\(res.issuerName) | title=\(res.title) | conf=\(res.confidence) | reason=\(res.reason)")
+            } catch {
+                print("    Stage-2 ERROR: \(error.localizedDescription)")
+            }
+        }
+    }
+}

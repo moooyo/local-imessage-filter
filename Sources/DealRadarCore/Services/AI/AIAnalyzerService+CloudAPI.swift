@@ -150,6 +150,14 @@ enum CloudJSONSchemaSpec {
 }
 
 extension AIAnalyzerService {
+    static func resolveCloudAPIKey(for settings: AppSettings) -> String {
+        if settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint,
+           ProcessInfo.processInfo.environment["DEALRADAR_SKIP_KEYCHAIN_LAN"] == "1" {
+            return ProcessInfo.processInfo.environment["DEALRADAR_LAN_API_KEY"] ?? ""
+        }
+        return KeychainService.loadAPIKey(for: settings.cloudProvider)
+    }
+
     // MARK: - Cloud / LAN AI Connection & Triage
 
     public func testCloudConnection(settings: AppSettings, apiKey: String) async throws -> String {
@@ -232,7 +240,7 @@ extension AIAnalyzerService {
             return finalResults.map { $0 ?? .success(false) }
         }
 
-        let apiKey = KeychainService.loadAPIKey(for: settings.cloudProvider)
+        let apiKey = Self.resolveCloudAPIKey(for: settings)
         if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             let err = NSError(domain: "DealRadar.AI", code: 401, userInfo: [
                 NSLocalizedDescriptionKey: "尚未配置 \(settings.cloudProvider.displayName) 的 API Key，请前往「设置 → AI 引擎」填写"
@@ -338,7 +346,7 @@ extension AIAnalyzerService {
         settings: AppSettings,
         overrideKey: String? = nil
     ) async throws -> DealAnalysisResult {
-        let apiKey = overrideKey ?? KeychainService.loadAPIKey(for: settings.cloudProvider)
+        let apiKey = overrideKey ?? Self.resolveCloudAPIKey(for: settings)
         if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             throw NSError(domain: "DealRadar.AI", code: 401, userInfo: [
                 NSLocalizedDescriptionKey: "尚未配置 \(settings.cloudProvider.displayName) 的 API Key，请前往「设置 → AI 引擎」填写"
@@ -351,8 +359,11 @@ extension AIAnalyzerService {
 
         严格只返回符合指定 Schema 的合法 JSON 对象，不要包含 Markdown 代码块或任何多余说明；所有 JSON 字符串值内部严禁出现英文双引号 "（如需引号请改用「」）。
         """
-        // Volatile per-message anchorDate, feedbackExamples, userHint, and SMS/OCR go in XML-fenced User Role.
-        let userPrompt = buildCloudUserPromptBody(input: input, ocrText: ocrText)
+        // Volatile per-message anchorDate, feedbackExamples, userHint, OCR, and QR codes go in XML-fenced User Role.
+        let qrAppendix = detectedQRCodes.isEmpty
+            ? ""
+            : "\n\n【海报二维码识别结果】\n" + detectedQRCodes.map(\.payload).joined(separator: "\n")
+        let userPrompt = buildCloudUserPromptBody(input: input, ocrText: ocrText + qrAppendix)
 
         let payload: CloudExtractionPayload = try await withRetry(maxAttempts: 3) {
             let rawJSONString = try await self.invokeCloudProvider(
@@ -417,7 +428,7 @@ extension AIAnalyzerService {
         splitInstructions: String,
         settings: AppSettings
     ) async throws -> (cards: [(issuer: String, title: String, details: String)], fallbackSegments: [String]) {
-        let apiKey = KeychainService.loadAPIKey(for: settings.cloudProvider)
+        let apiKey = Self.resolveCloudAPIKey(for: settings)
         if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             return ([], [])
         }
@@ -451,7 +462,7 @@ extension AIAnalyzerService {
         prompt: String,
         settings: AppSettings
     ) async throws -> Bool {
-        let apiKey = KeychainService.loadAPIKey(for: settings.cloudProvider)
+        let apiKey = Self.resolveCloudAPIKey(for: settings)
         if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             return false
         }
@@ -476,7 +487,7 @@ extension AIAnalyzerService {
         ocrText: String,
         settings: AppSettings
     ) async throws -> ProgressUpdateResult {
-        let apiKey = KeychainService.loadAPIKey(for: settings.cloudProvider)
+        let apiKey = Self.resolveCloudAPIKey(for: settings)
         if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             throw NSError(domain: "DealRadar.AI", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先配置云端 API Key"])
         }
@@ -516,6 +527,9 @@ extension AIAnalyzerService {
         schemaName: String? = nil,
         jsonSchema: [String: Any]? = nil
     ) async throws -> String {
+        // When configured for text-only upstream (`ocrTextOnlyToCloud`), skip sending raw images (OCR + QR text
+        // is already embedded in `userText`) so LAN/text-only servers avoid wasted HTTP 400 vision roundtrips.
+        let effectiveImageURLs: [URL] = (settings.cloudVisionStrategy == .ocrTextOnlyToCloud) ? [] : imageURLs
         switch settings.cloudProvider {
         case .openAICompatible:
             return try await callOpenAICompatible(
@@ -524,7 +538,7 @@ extension AIAnalyzerService {
                 apiKey: apiKey,
                 systemPrompt: systemPrompt,
                 userText: userText,
-                imageURLs: imageURLs,
+                imageURLs: effectiveImageURLs,
                 isLocalOrLAN: settings.isLocalOrLANEndpoint,
                 maxTokens: maxTokens,
                 schemaName: schemaName,
@@ -537,7 +551,7 @@ extension AIAnalyzerService {
                 apiKey: apiKey,
                 systemPrompt: systemPrompt,
                 userText: userText,
-                imageURLs: imageURLs,
+                imageURLs: effectiveImageURLs,
                 maxTokens: maxTokens,
                 jsonSchema: jsonSchema
             )
@@ -548,7 +562,7 @@ extension AIAnalyzerService {
                 apiKey: apiKey,
                 systemPrompt: systemPrompt,
                 userText: userText,
-                imageURLs: imageURLs,
+                imageURLs: effectiveImageURLs,
                 maxTokens: maxTokens,
                 jsonSchema: jsonSchema
             )

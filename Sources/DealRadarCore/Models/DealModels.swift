@@ -907,6 +907,22 @@ public enum ExpiryReminderLeadTime: Int, Codable, CaseIterable, Identifiable, Se
     }
 }
 
+public enum CloudVisionStrategy: String, Codable, CaseIterable, Identifiable, Sendable {
+    case sendImagesAndOCR = "send_images_and_ocr"
+    case ocrTextOnlyToCloud = "ocr_text_only_to_cloud"
+    case routeImagesToLocalAI = "route_images_to_local_ai"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .sendImagesAndOCR: "发送原图 + 本地 OCR（支持视觉的上游）"
+        case .ocrTextOnlyToCloud: "本地 Vision OCR/二维码 → 纯文本发上游（推荐纯文本 4090）"
+        case .routeImagesToLocalAI: "含图消息改走本机 Apple AI"
+        }
+    }
+}
+
 public struct AppSettings: Codable, Equatable, Sendable {
     public var messagesMonitoringEnabled: Bool = true
     public var launchAtLogin: Bool = false
@@ -916,6 +932,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var cloudModel: String = CloudAPIProvider.openAICompatible.defaultModel
     public var cloudConcurrency: Int = 8
     public var cloudBatchSize: Int = 16
+    /// Controls how image-bearing messages are handled when `aiEngineMode == .cloudAPI`.
+    public var cloudVisionStrategy: CloudVisionStrategy = .sendImagesAndOCR
     public var cloudPrivacyAcknowledged: Bool = false
     public var enabledDomains: Set<DealDomain> = Set(DealDomain.allCases)
     public var userPreferencePrompt: String = ""
@@ -937,6 +955,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         cloudModel = try c.decodeIfPresent(String.self, forKey: .cloudModel) ?? CloudAPIProvider.openAICompatible.defaultModel
         cloudConcurrency = try c.decodeIfPresent(Int.self, forKey: .cloudConcurrency) ?? 8
         cloudBatchSize = try c.decodeIfPresent(Int.self, forKey: .cloudBatchSize) ?? 16
+        cloudVisionStrategy = try c.decodeIfPresent(CloudVisionStrategy.self, forKey: .cloudVisionStrategy) ?? .sendImagesAndOCR
         cloudPrivacyAcknowledged = try c.decodeIfPresent(Bool.self, forKey: .cloudPrivacyAcknowledged) ?? false
         enabledDomains = try c.decodeIfPresent(Set<DealDomain>.self, forKey: .enabledDomains) ?? Set(DealDomain.allCases)
         userPreferencePrompt = try c.decodeIfPresent(String.self, forKey: .userPreferencePrompt) ?? ""

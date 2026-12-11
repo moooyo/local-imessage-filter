@@ -447,6 +447,53 @@ public enum IssuerRegistry {
         return nil
     }
 
+    /// Scans freeform text (excluding `【微信群：...】` headers) for the strongest known issuer mention
+    /// (e.g., `"中行汽车卡"` -> `中国银行`, `"华夏xyk"` -> `华夏银行`), prioritizing `.bank`/`.airline` over
+    /// payment channels when both appear in the same message.
+    public static func findFirstKnownIssuer(in rawText: String) -> CanonicalIssuer? {
+        let stripped = rawText
+            .components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("【微信群：") }
+            .joined(separator: "\n")
+        let lowered = stripped.lowercased()
+        guard !lowered.isEmpty else { return nil }
+
+        let ambiguousTokens: Set<String> = ["bank", "pay", "visa", "app", "vip", "card"]
+        var bestBankOrAirline: (pos: Int, len: Int, issuer: CanonicalIssuer)?
+        var bestOther: (pos: Int, len: Int, issuer: CanonicalIssuer)?
+
+        for entry in allIssuers {
+            let candidates = [entry.canonicalName] + entry.aliases
+            for rawAlias in candidates {
+                let alias = rawAlias.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard alias.count >= 2, !ambiguousTokens.contains(alias) else { continue }
+                let hasNonASCII = alias.unicodeScalars.contains { !$0.isASCII }
+                guard hasNonASCII || alias.count >= 4 else { continue }
+                guard let range = lowered.range(of: alias) else { continue }
+                let pos = lowered.distance(from: lowered.startIndex, to: range.lowerBound)
+                let len = alias.count
+                if entry.domain == .bank || entry.domain == .airline {
+                    if let cur = bestBankOrAirline {
+                        if pos < cur.pos || (pos == cur.pos && len > cur.len) {
+                            bestBankOrAirline = (pos, len, entry)
+                        }
+                    } else {
+                        bestBankOrAirline = (pos, len, entry)
+                    }
+                } else {
+                    if let cur = bestOther {
+                        if pos < cur.pos || (pos == cur.pos && len > cur.len) {
+                            bestOther = (pos, len, entry)
+                        }
+                    } else {
+                        bestOther = (pos, len, entry)
+                    }
+                }
+            }
+        }
+        return bestBankOrAirline?.issuer ?? bestOther?.issuer
+    }
+
     /// Resolves a raw model-emitted issuer string into a canonical institution name and domain.
     /// Unknown institutions pass through untouched so the system stays open-world.
     public static func resolve(

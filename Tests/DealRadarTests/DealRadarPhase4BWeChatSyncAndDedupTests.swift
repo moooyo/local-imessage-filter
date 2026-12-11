@@ -603,4 +603,81 @@ struct DealRadarPhase4BWeChatSyncAndDedupTests {
         #expect(forcedAllBatch.scannedShardCount == 2)
         #expect(forcedAllBatch.skippedShardCount == 0)
     }
+
+    @Test("WeChatMessageBundler stitches same-sender text + follow-up screenshot + path across interleaved group chatter while isolating distinct cards and subscription articles")
+    func testGroupMessageBundler() {
+        let base = Date(timeIntervalSince1970: 1_786_600_000)
+        let m1 = WeChatDecodedMessage(
+            sourceMessageID: "wx:g1@chatroom:1", talker: "g1@chatroom", talkerDisplayName: "港卡群",
+            talkerCategory: .group, senderUsername: "wxid_alice", senderDisplayName: "Alice",
+            sortSeq: 10, serverID: 1, createTime: base, msgType: 1,
+            textContent: "汇丰Pulse刚出新活动，消费满5000返200港币"
+        )
+        // Interleaved chatter from Bob should NOT break Alice's text -> screenshot -> path sequence!
+        let mBob = WeChatDecodedMessage(
+            sourceMessageID: "wx:g1@chatroom:2", talker: "g1@chatroom", talkerDisplayName: "港卡群",
+            talkerCategory: .group, senderUsername: "wxid_bob", senderDisplayName: "Bob",
+            sortSeq: 11, serverID: 2, createTime: base.addingTimeInterval(8), msgType: 1,
+            textContent: "收到蹲一个"
+        )
+        let m2 = WeChatDecodedMessage(
+            sourceMessageID: "wx:g1@chatroom:3", talker: "g1@chatroom", talkerDisplayName: "港卡群",
+            talkerCategory: .group, senderUsername: "wxid_alice", senderDisplayName: "Alice",
+            sortSeq: 12, serverID: 3, createTime: base.addingTimeInterval(20), msgType: 3,
+            imageMD5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        )
+        let m3 = WeChatDecodedMessage(
+            sourceMessageID: "wx:g1@chatroom:4", talker: "g1@chatroom", talkerDisplayName: "港卡群",
+            talkerCategory: .group, senderUsername: "wxid_alice", senderDisplayName: "Alice",
+            sortSeq: 13, serverID: 4, createTime: base.addingTimeInterval(45), msgType: 1,
+            textContent: "路径：Reward+ App -> 登记活动"
+        )
+        // Two distinct subscription articles sent at the exact same second MUST stay separate!
+        let sub1 = WeChatDecodedMessage(
+            sourceMessageID: "wx:gh_cmb:10:item_0", talker: "gh_cmb", talkerDisplayName: "招行信用卡",
+            talkerCategory: .subscription, senderUsername: "gh_cmb", senderDisplayName: "招行信用卡",
+            sortSeq: 100, serverID: 10, createTime: base, msgType: 49, subType: 5,
+            title: "周三五折券", cardURL: "https://mp.weixin.qq.com/s?__biz=1&mid=1&idx=1"
+        )
+        let sub2 = WeChatDecodedMessage(
+            sourceMessageID: "wx:gh_cmb:10:item_1", talker: "gh_cmb", talkerDisplayName: "招行信用卡",
+            talkerCategory: .subscription, senderUsername: "gh_cmb", senderDisplayName: "招行信用卡",
+            sortSeq: 100, serverID: 10, createTime: base, msgType: 49, subType: 5,
+            title: "十元风暴", cardURL: "https://mp.weixin.qq.com/s?__biz=1&mid=1&idx=2"
+        )
+        // Two distinct rich cards forwarded by Alice within 10s MUST stay separate!
+        let cardA = WeChatDecodedMessage(
+            sourceMessageID: "wx:g1@chatroom:5", talker: "g1@chatroom", talkerDisplayName: "港卡群",
+            talkerCategory: .group, senderUsername: "wxid_alice", senderDisplayName: "Alice",
+            sortSeq: 20, serverID: 5, createTime: base.addingTimeInterval(400), msgType: 49, subType: 5,
+            title: "工行立减金", cardURL: "https://mp.weixin.qq.com/s?__biz=2&mid=1&idx=1"
+        )
+        let cardB = WeChatDecodedMessage(
+            sourceMessageID: "wx:g1@chatroom:6", talker: "g1@chatroom", talkerDisplayName: "港卡群",
+            talkerCategory: .group, senderUsername: "wxid_alice", senderDisplayName: "Alice",
+            sortSeq: 21, serverID: 6, createTime: base.addingTimeInterval(410), msgType: 49, subType: 5,
+            title: "建行消费券", cardURL: "https://mp.weixin.qq.com/s?__biz=3&mid=2&idx=1"
+        )
+
+        let bundles = WeChatMessageBundler.bundle([m1, mBob, m2, m3, sub1, sub2, cardA, cardB])
+        // Expected: Alice's 3-msg bundle + Bob's 1-msg bundle + sub1 + sub2 + cardA + cardB = 6 bundles!
+        #expect(bundles.count == 6)
+
+        let aliceBurst = bundles.first { $0.primaryMessageID == "wx:g1@chatroom:1" }
+        #expect(aliceBurst?.allSourceMessageIDs == ["wx:g1@chatroom:1", "wx:g1@chatroom:3", "wx:g1@chatroom:4"])
+        #expect(aliceBurst?.hasImages == true)
+        #expect(aliceBurst?.formattedForAI.contains("汇丰Pulse") == true)
+        #expect(aliceBurst?.formattedForAI.contains("Reward+ App") == true)
+        #expect(aliceBurst?.formattedForAI.contains("[附图片]") == true)
+
+        // Verify deterministic 2-case image relevance filter (QR code, promo poster, vs receipt/meme noise).
+        #expect(WeChatMessageBundler.classifyImageRelevance(ocrText: "", qrPayloads: ["https://wx.abchina.com/a"]) == .qrCode)
+        #expect(WeChatMessageBundler.classifyImageRelevance(ocrText: "工银信用卡岁末感恩礼 每日抽取微信立减金 活动期至12月31日", qrPayloads: []) == .promoPoster)
+        #expect(WeChatMessageBundler.classifyImageRelevance(ocrText: "银联交易详情 -¥21.00 交易单号 123456 支付成功", qrPayloads: []) == .noise)
+        #expect(WeChatMessageBundler.classifyImageRelevance(ocrText: "哈哈哈笑死我了", qrPayloads: []) == .noise)
+
+        // Verify `IssuerRegistry.findFirstKnownIssuer` recovers Chinese banks from WeChat shorthand.
+        #expect(IssuerRegistry.findFirstKnownIssuer(in: "【微信群：羊毛群】\n中行汽车卡消费满3000领30加油券")?.canonicalName == "中国银行")
+        #expect(IssuerRegistry.findFirstKnownIssuer(in: "【微信群：羊毛群】\n华夏xyk 领2次 https://content.cup.com.cn/a")?.canonicalName == "华夏银行")
+    }
 }
