@@ -1,4 +1,153 @@
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+/// JSON Schema factories compatible with Anthropic `output_config.format`, OpenAI `json_schema` (`strict: true`),
+/// and (via `toGeminiSchema`) Gemini `responseSchema`.
+enum CloudJSONSchemaSpec {
+    static func extraction() -> [String: Any] {
+        [
+            "type": "object",
+            "additionalProperties": false,
+            "properties": [
+                "messageType": [
+                    "type": "string",
+                    "enum": [
+                        "actionable_deal",
+                        "card_or_limit_ad",
+                        "enrollment_receipt",
+                        "auto_credited_notice",
+                        "insurance_or_wealth",
+                        "other_noise"
+                    ]
+                ],
+                "isDeal": ["type": "boolean"],
+                "offerKind": ["type": "string", "enum": ["campaign", "reward", ""]],
+                "recurrence": ["type": "string", "enum": ["one_time", "daily", "weekly", "monthly", ""]],
+                "recurrenceNote": ["type": "string"],
+                "progressUnit": ["type": "string", "enum": ["cny", "usd", "count", "points", "checklist", ""]],
+                "targetValue": ["type": "number"],
+                "tiersSummary": ["type": "array", "items": ["type": "string"]],
+                "rewardDescription": ["type": "string"],
+                "payoutTiming": ["type": "string"],
+                "isCompletionNotice": ["type": "boolean"],
+                "completedCampaignHint": ["type": "string"],
+                "confidence": ["type": "number"],
+                "reason": ["type": "string"],
+                "domain": ["type": "string", "enum": ["银行", "卡组织", "支付平台", "航司", ""]],
+                "issuerName": ["type": "string"],
+                "title": ["type": "string"],
+                "benefitSummary": ["type": "string"],
+                "conditions": ["type": "array", "items": ["type": "string"]],
+                "startTime": ["type": "string"],
+                "expireTime": ["type": "string"],
+                "rawTimeText": ["type": "string"],
+                "codesAndPassphrases": ["type": "array", "items": ["type": "string"]],
+                "links": ["type": "array", "items": ["type": "string"]],
+                "participationGuide": ["type": "string"]
+            ],
+            "required": [
+                "messageType", "isDeal", "offerKind", "recurrence", "recurrenceNote",
+                "progressUnit", "targetValue", "tiersSummary", "rewardDescription", "payoutTiming",
+                "isCompletionNotice", "completedCampaignHint", "confidence", "reason",
+                "domain", "issuerName", "title", "benefitSummary", "conditions",
+                "startTime", "expireTime", "rawTimeText", "codesAndPassphrases", "links",
+                "participationGuide"
+            ]
+        ]
+    }
+
+    static func batchTriage() -> [String: Any] {
+        [
+            "type": "object",
+            "additionalProperties": false,
+            "properties": [
+                "hits": ["type": "array", "items": ["type": "integer"]]
+            ],
+            "required": ["hits"]
+        ]
+    }
+
+    static func singleTriage() -> [String: Any] {
+        [
+            "type": "object",
+            "additionalProperties": false,
+            "properties": [
+                "isDeal": ["type": "boolean"]
+            ],
+            "required": ["isDeal"]
+        ]
+    }
+
+    static func offerSplit() -> [String: Any] {
+        [
+            "type": "object",
+            "additionalProperties": false,
+            "properties": [
+                "cards": [
+                    "type": "array",
+                    "items": [
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": [
+                            "issuerName": ["type": "string"],
+                            "title": ["type": "string"],
+                            "details": ["type": "string"]
+                        ],
+                        "required": ["issuerName", "title", "details"]
+                    ]
+                ]
+            ],
+            "required": ["cards"]
+        ]
+    }
+
+    static func duplicateVerdict() -> [String: Any] {
+        [
+            "type": "object",
+            "additionalProperties": false,
+            "properties": [
+                "isSameOffer": ["type": "boolean"]
+            ],
+            "required": ["isSameOffer"]
+        ]
+    }
+
+    static func progress() -> [String: Any] {
+        [
+            "type": "object",
+            "additionalProperties": false,
+            "properties": [
+                "currentValue": ["type": ["number", "null"]],
+                "targetValue": ["type": ["number", "null"]],
+                "isCompleted": ["type": "boolean"],
+                "summaryNote": ["type": "string"]
+            ],
+            "required": ["currentValue", "targetValue", "isCompleted", "summaryNote"]
+        ]
+    }
+
+    /// Converts a standard JSON Schema into Gemini's OpenAPI 3.0 `responseSchema` subset
+    /// (removes `additionalProperties` and converts `["number", "null"]` unions to `type: "number", nullable: true`).
+    static func toGeminiSchema(_ node: [String: Any]) -> [String: Any] {
+        var out: [String: Any] = [:]
+        for (key, value) in node {
+            if key == "additionalProperties" { continue }
+            if key == "type", let arr = value as? [String] {
+                let nonNull = arr.filter { $0 != "null" }
+                out["type"] = nonNull.first ?? "string"
+                if arr.contains("null") {
+                    out["nullable"] = true
+                }
+            } else if let dict = value as? [String: Any] {
+                out[key] = toGeminiSchema(dict)
+            } else {
+                out[key] = value
+            }
+        }
+        return out
+    }
+}
 
 extension AIAnalyzerService {
     // MARK: - Cloud / LAN AI Connection & Triage
@@ -14,16 +163,37 @@ extension AIAnalyzerService {
             receivedAt: Date(),
             sourceKind: .manualPaste
         )
-        let instructions = buildInstructions(settings: settings, anchorDate: Date(), userHint: nil)
         let result = try await analyzeWithCloudAPI(
             input: sample,
             ocrText: "",
             detectedQRCodes: [],
-            instructions: instructions,
             settings: settings,
             overrideKey: trimmedKey
         )
         return "连接成功（\(result.providerName)）"
+    }
+
+    /// Formats messages into XML-fenced `<msg>` blocks so internal newlines or numeric prefixes inside an SMS
+    /// can never corrupt batch index alignment or inject prompt instructions.
+    static func formatFencedBatchMessages(_ items: [(sender: String, text: String)]) -> String {
+        items.enumerated().map { idx, item in
+            let cleanText = item.text
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let senderAttr: String
+            if !item.sender.isEmpty {
+                let escapedSender = item.sender.replacingOccurrences(of: "\"", with: "")
+                if let grounded = IssuerRegistry.matchSenderShortcode(item.sender) {
+                    senderAttr = " sender=\"\(escapedSender)\" issuer_hint=\"\(grounded.canonicalName)\""
+                } else {
+                    senderAttr = " sender=\"\(escapedSender)\""
+                }
+            } else {
+                senderAttr = ""
+            }
+            return "<msg id=\"\(idx + 1)\"\(senderAttr)>\(cleanText)</msg>"
+        }.joined(separator: "\n")
     }
 
     /// Compact batch Stage-1 triage for Cloud / LAN AI APIs (`{"hits":[2,5]}`).
@@ -33,28 +203,39 @@ extension AIAnalyzerService {
         texts: [String],
         settings: AppSettings
     ) async -> [Result<Bool, Error>] {
-        guard !texts.isEmpty else { return [] }
+        await triageChunkWithCloudAPI(
+            items: texts.map { (sender: "", text: $0) },
+            settings: settings
+        )
+    }
+
+    /// Sender-aware batch Stage-1 triage for Cloud / LAN AI APIs preserving official bank shortcodes.
+    public func triageChunkWithCloudAPI(
+        items: [(sender: String, text: String)],
+        settings: AppSettings
+    ) async -> [Result<Bool, Error>] {
+        guard !items.isEmpty else { return [] }
         let apiKey = KeychainService.loadAPIKey(for: settings.cloudProvider)
         if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             let err = NSError(domain: "DealRadar.AI", code: 401, userInfo: [
                 NSLocalizedDescriptionKey: "尚未配置 \(settings.cloudProvider.displayName) 的 API Key，请前往「设置 → AI 引擎」填写"
             ])
-            return Array(repeating: .failure(err), count: texts.count)
+            return Array(repeating: .failure(err), count: items.count)
         }
 
-        if texts.count == 1 {
-            return [await singleTriageWithCloudAPI(text: texts[0], apiKey: apiKey, settings: settings)]
+        if items.count == 1 {
+            let singleBody = Self.formatFencedBatchMessages(items)
+            return [await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings)]
         }
 
+        // Keep system prompt static across batches of the same chunk size so prompt caching stays warm.
         let systemPrompt = """
         \(buildTriageInstructions(settings: settings))
-        下面共有 \(texts.count) 条带局部编号（1 到 \(texts.count)）的短信，请逐条独立判断。
-        只返回命中目标优惠的编号数组（全部非目标优惠时返回空数组 []）。严格只输出合法 JSON 对象，不要包含 Markdown 代码块或任何多余文字：
+        用户消息中包含若干条 `<msg id="N">...</msg>` 标签封装的独立短信，请逐条独立判断。
+        只返回命中目标优惠的 id 整数数组（全部非目标优惠时返回空数组 []）。严格只输出合法 JSON 对象：
         {"hits": [2, 5]}
         """
-        let userText = texts.enumerated()
-            .map { "\($0.offset + 1). \($0.element)" }
-            .joined(separator: "\n")
+        let userText = "<messages count=\"\(items.count)\">\n\(Self.formatFencedBatchMessages(items))\n</messages>"
 
         do {
             let raw = try await invokeCloudProvider(
@@ -63,25 +244,28 @@ extension AIAnalyzerService {
                 systemPrompt: systemPrompt,
                 userText: userText,
                 imageURLs: [],
-                maxTokens: max(80, texts.count * 8)
+                maxTokens: max(128, items.count * 10),
+                schemaName: "batch_triage",
+                jsonSchema: CloudJSONSchemaSpec.batchTriage()
             )
             let payload = try decodeJSONWithQuoteRepair(CloudBatchTriagePayload.self, from: raw)
             if let hits = payload.hits {
-                let hitSet = Set(hits.filter { $0 >= 1 && $0 <= texts.count })
-                return (1...texts.count).map { .success(hitSet.contains($0)) }
+                let hitSet = Set(hits.filter { $0 >= 1 && $0 <= items.count })
+                return (1...items.count).map { .success(hitSet.contains($0)) }
             }
-            if let items = payload.items {
+            if let mappedItems = payload.items {
                 var mapped: [Int: Bool] = [:]
-                for item in items where item.id >= 1 && item.id <= texts.count {
+                for item in mappedItems where item.id >= 1 && item.id <= items.count {
                     mapped[item.id] = item.isDeal
                 }
                 var results: [Result<Bool, Error>] = []
-                results.reserveCapacity(texts.count)
-                for idx in 0..<texts.count {
+                results.reserveCapacity(items.count)
+                for idx in 0..<items.count {
                     if let verdict = mapped[idx + 1] {
                         results.append(.success(verdict))
                     } else {
-                        results.append(await singleTriageWithCloudAPI(text: texts[idx], apiKey: apiKey, settings: settings))
+                        let singleBody = Self.formatFencedBatchMessages([items[idx]])
+                        results.append(await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings))
                     }
                 }
                 return results
@@ -89,9 +273,10 @@ extension AIAnalyzerService {
             throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "批量快筛缺少 hits 字段"])
         } catch {
             var results: [Result<Bool, Error>] = []
-            results.reserveCapacity(texts.count)
-            for text in texts {
-                results.append(await singleTriageWithCloudAPI(text: text, apiKey: apiKey, settings: settings))
+            results.reserveCapacity(items.count)
+            for item in items {
+                let singleBody = Self.formatFencedBatchMessages([item])
+                results.append(await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings))
             }
             return results
         }
@@ -114,7 +299,9 @@ extension AIAnalyzerService {
                     systemPrompt: systemPrompt,
                     userText: text,
                     imageURLs: [],
-                    maxTokens: 32
+                    maxTokens: 64,
+                    schemaName: "single_triage",
+                    jsonSchema: CloudJSONSchemaSpec.singleTriage()
                 )
                 return try self.decodeJSONWithQuoteRepair(CloudSingleTriagePayload.self, from: raw)
             }
@@ -130,7 +317,6 @@ extension AIAnalyzerService {
         input: DealAnalysisInput,
         ocrText: String,
         detectedQRCodes: [DetectedQRCode],
-        instructions: String,
         settings: AppSettings,
         overrideKey: String? = nil
     ) async throws -> DealAnalysisResult {
@@ -141,48 +327,25 @@ extension AIAnalyzerService {
             ])
         }
 
-        let promptBody = buildPromptBody(input: input, ocrText: ocrText)
-        let jsonInstruction = """
-        \(instructions)
+        // Static System Prompt (zero per-message timestamps/feedback -> maximizes Anthropic & OpenAI prompt cache hits).
+        let staticSystemPrompt = """
+        \(buildStaticSystemInstructions(settings: settings))
 
-        严格只返回合法 JSON 对象，不要包含 Markdown 代码块或任何多余说明；所有 JSON 字符串值内部严禁出现英文双引号 "（如需引号请改用「」），字段结构如下：
-        {
-          "messageType": "actionable_deal|card_or_limit_ad|enrollment_receipt|auto_credited_notice|insurance_or_wealth|other_noise",
-          "isDeal": true/false,
-          "offerKind": "campaign|reward",
-          "recurrence": "one_time|daily|weekly|monthly",
-          "recurrenceNote": "周期补充说明或空字符串",
-          "progressUnit": "cny|usd|count|points|checklist",
-          "targetValue": 0,
-          "tiersSummary": ["5000:奖励说明"],
-          "rewardDescription": "达标奖励说明",
-          "payoutTiming": "奖励发放时间或规则",
-          "isCompletionNotice": false,
-          "completedCampaignHint": "已达成的原活动名或空字符串",
-          "confidence": 0.0-1.0,
-          "reason": "一句话理由",
-          "domain": "银行|卡组织|支付平台|航司",
-          "issuerName": "规范机构名（如招商银行、中国农业银行、美国运通、Visa、万事达、微信支付、支付宝、抖音支付、云闪付、京东支付、美团支付、中国国航）",
-          "title": "精炼标题",
-          "benefitSummary": "核心优惠力度",
-          "conditions": ["条件1"],
-          "startTime": "YYYY-MM-DD HH:mm 或空字符串",
-          "expireTime": "YYYY-MM-DD HH:mm 或空字符串",
-          "rawTimeText": "原文时间描述",
-          "codesAndPassphrases": ["优惠码或口令"],
-          "links": ["完整URL"],
-          "participationGuide": "一句简明参与方式，不要分步编号，无则空字符串"
-        }
+        严格只返回符合指定 Schema 的合法 JSON 对象，不要包含 Markdown 代码块或任何多余说明；所有 JSON 字符串值内部严禁出现英文双引号 "（如需引号请改用「」）。
         """
+        // Volatile per-message anchorDate, feedbackExamples, userHint, and SMS/OCR go in XML-fenced User Role.
+        let userPrompt = buildCloudUserPromptBody(input: input, ocrText: ocrText)
 
         let payload: CloudExtractionPayload = try await withRetry(maxAttempts: 3) {
             let rawJSONString = try await self.invokeCloudProvider(
                 settings: settings,
                 apiKey: apiKey,
-                systemPrompt: jsonInstruction,
-                userText: promptBody,
+                systemPrompt: staticSystemPrompt,
+                userText: userPrompt,
                 imageURLs: input.imageURLs,
-                maxTokens: 1024
+                maxTokens: 1536,
+                schemaName: "deal_extraction",
+                jsonSchema: CloudJSONSchemaSpec.extraction()
             )
             return try self.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: rawJSONString)
         }
@@ -191,7 +354,7 @@ extension AIAnalyzerService {
             "auto_credited_notice", "insurance_or_wealth", "other_noise"
         ]
         let payloadType = payload.messageType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        let effectiveIsDeal = payload.isDeal && !nonActionableTypes.contains(payloadType)
+        let effectiveIsDeal = payload.isDeal && (payloadType.isEmpty || payloadType == "actionable_deal") && !nonActionableTypes.contains(payloadType)
 
         let providerLabel = settings.isLocalOrLANEndpoint
             ? "局域网 AI · \(settings.cloudModel)"
@@ -251,7 +414,9 @@ extension AIAnalyzerService {
             systemPrompt: jsonPrompt,
             userText: promptBody,
             imageURLs: imageURLs,
-            maxTokens: 768
+            maxTokens: 1024,
+            schemaName: "offer_split",
+            jsonSchema: CloudJSONSchemaSpec.offerSplit()
         )
         let payload = try decodeJSONWithQuoteRepair(CloudOfferSplitPayload.self, from: raw)
         if let cards = payload.cards, !cards.isEmpty {
@@ -279,7 +444,9 @@ extension AIAnalyzerService {
             systemPrompt: "\(instructions)\n严格只返回合法 JSON：{\"isSameOffer\": true} 或 {\"isSameOffer\": false}",
             userText: prompt,
             imageURLs: [],
-            maxTokens: 32
+            maxTokens: 64,
+            schemaName: "duplicate_verdict",
+            jsonSchema: CloudJSONSchemaSpec.duplicateVerdict()
         )
         return try decodeJSONWithQuoteRepair(VerdictJSON.self, from: raw).isSameOffer
     }
@@ -305,7 +472,9 @@ extension AIAnalyzerService {
             systemPrompt: jsonPrompt,
             userText: promptBody,
             imageURLs: imageURLs,
-            maxTokens: 256
+            maxTokens: 384,
+            schemaName: "progress_extraction",
+            jsonSchema: CloudJSONSchemaSpec.progress()
         )
         let payload = try decodeJSONWithQuoteRepair(CloudProgressPayload.self, from: raw)
         return ProgressUpdateResult(
@@ -325,7 +494,9 @@ extension AIAnalyzerService {
         systemPrompt: String,
         userText: String,
         imageURLs: [URL],
-        maxTokens: Int
+        maxTokens: Int,
+        schemaName: String? = nil,
+        jsonSchema: [String: Any]? = nil
     ) async throws -> String {
         switch settings.cloudProvider {
         case .openAICompatible:
@@ -337,7 +508,9 @@ extension AIAnalyzerService {
                 userText: userText,
                 imageURLs: imageURLs,
                 isLocalOrLAN: settings.isLocalOrLANEndpoint,
-                maxTokens: maxTokens
+                maxTokens: maxTokens,
+                schemaName: schemaName,
+                jsonSchema: jsonSchema
             )
         case .anthropic:
             return try await callAnthropic(
@@ -347,7 +520,8 @@ extension AIAnalyzerService {
                 systemPrompt: systemPrompt,
                 userText: userText,
                 imageURLs: imageURLs,
-                maxTokens: maxTokens
+                maxTokens: maxTokens,
+                jsonSchema: jsonSchema
             )
         case .gemini:
             return try await callGemini(
@@ -356,9 +530,65 @@ extension AIAnalyzerService {
                 apiKey: apiKey,
                 systemPrompt: systemPrompt,
                 userText: userText,
-                imageURLs: imageURLs
+                imageURLs: imageURLs,
+                maxTokens: maxTokens,
+                jsonSchema: jsonSchema
             )
         }
+    }
+
+    /// Builds the OpenAI-compatible request body (exposed internally for unit testing).
+    static func buildOpenAICompatibleBody(
+        model: String,
+        systemPrompt: String,
+        userPayload: Any,
+        maxTokens: Int,
+        isLocalOrLAN: Bool,
+        responseFormatMode: OpenAIResponseFormatMode,
+        schemaName: String?,
+        jsonSchema: [String: Any]?,
+        includeQwenNoThinking: Bool
+    ) -> [String: Any] {
+        var body: [String: Any] = [
+            "model": model,
+            "max_tokens": maxTokens,
+            "temperature": responseFormatMode == .plain ? 0.1 : 0,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userPayload]
+            ]
+        ]
+        switch responseFormatMode {
+        case .strictSchema:
+            if let schemaName, let jsonSchema {
+                body["response_format"] = [
+                    "type": "json_schema",
+                    "json_schema": [
+                        "name": schemaName,
+                        "strict": true,
+                        "schema": jsonSchema
+                    ]
+                ]
+            } else {
+                body["response_format"] = ["type": "json_object"]
+            }
+        case .jsonObject:
+            body["response_format"] = ["type": "json_object"]
+        case .plain:
+            break
+        }
+        // Only send Qwen-specific `chat_template_kwargs` on local/LAN endpoints running a Qwen model,
+        // avoiding HTTP 400 rejections on strict OpenAI-compatible proxies (LiteLLM, LM Studio, Ollama, etc.).
+        if includeQwenNoThinking && isLocalOrLAN && model.lowercased().contains("qwen") {
+            body["chat_template_kwargs"] = ["enable_thinking": false]
+        }
+        return body
+    }
+
+    enum OpenAIResponseFormatMode {
+        case strictSchema
+        case jsonObject
+        case plain
     }
 
     private func callOpenAICompatible(
@@ -369,47 +599,49 @@ extension AIAnalyzerService {
         userText: String,
         imageURLs: [URL],
         isLocalOrLAN: Bool,
-        maxTokens: Int = 1024
+        maxTokens: Int = 1536,
+        schemaName: String? = nil,
+        jsonSchema: [String: Any]? = nil
     ) async throws -> String {
         let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(base)/chat/completions") else {
             throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的 Base URL"])
         }
 
-        func sendRequest(includeImages: Bool, useJSONResponseFormat: Bool) async throws -> (Data, URLResponse) {
+        let normalizedImages: [(mimeType: String, base64: String)] = imageURLs.prefix(3).compactMap {
+            Self.encodeImageForCloudVision(at: $0)
+        }
+
+        func sendRequest(
+            includeImages: Bool,
+            formatMode: OpenAIResponseFormatMode,
+            includeQwenNoThinking: Bool
+        ) async throws -> (Data, URLResponse) {
             let userPayload: Any
-            if includeImages && !imageURLs.isEmpty {
+            if includeImages && !normalizedImages.isEmpty {
                 var blocks: [[String: Any]] = [["type": "text", "text": userText]]
-                for imageURL in imageURLs.prefix(3) {
-                    if let data = try? Data(contentsOf: imageURL) {
-                        let mime = mimeType(for: imageURL)
-                        blocks.append([
-                            "type": "image_url",
-                            "image_url": ["url": "data:\(mime);base64,\(data.base64EncodedString())"]
-                        ])
-                    }
+                for img in normalizedImages {
+                    blocks.append([
+                        "type": "image_url",
+                        "image_url": ["url": "data:\(img.mimeType);base64,\(img.base64)"]
+                    ])
                 }
                 userPayload = blocks
             } else {
                 userPayload = userText
             }
 
-            var body: [String: Any] = [
-                "model": model,
-                "max_tokens": maxTokens,
-                "temperature": useJSONResponseFormat ? 0 : 0.1,
-                "messages": [
-                    ["role": "system", "content": systemPrompt],
-                    ["role": "user", "content": userPayload]
-                ]
-            ]
-            if useJSONResponseFormat {
-                body["response_format"] = ["type": "json_object"]
-            }
-            if isLocalOrLAN {
-                // Disable thinking tokens on local llama.cpp/vLLM Qwen models for deterministic low-latency JSON.
-                body["chat_template_kwargs"] = ["enable_thinking": false]
-            }
+            let body = Self.buildOpenAICompatibleBody(
+                model: model,
+                systemPrompt: systemPrompt,
+                userPayload: userPayload,
+                maxTokens: maxTokens,
+                isLocalOrLAN: isLocalOrLAN,
+                responseFormatMode: formatMode,
+                schemaName: schemaName,
+                jsonSchema: jsonSchema,
+                includeQwenNoThinking: includeQwenNoThinking
+            )
 
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
@@ -422,17 +654,42 @@ extension AIAnalyzerService {
             return try await cloudURLSession.data(for: request)
         }
 
-        var includeImages = !imageURLs.isEmpty
-        var (data, response) = try await sendRequest(includeImages: includeImages, useJSONResponseFormat: true)
-        // If a text-only LAN server rejects image_url with HTTP 400/422, seamlessly retry with local OCR text only.
+        var includeImages = !normalizedImages.isEmpty
+        var formatMode: OpenAIResponseFormatMode = (schemaName != nil && jsonSchema != nil) ? .strictSchema : .jsonObject
+        var includeQwen = true
+
+        var (data, response) = try await sendRequest(
+            includeImages: includeImages,
+            formatMode: formatMode,
+            includeQwenNoThinking: includeQwen
+        )
+        // 1. If a text-only LAN server rejects `image_url`, seamlessly retry with local OCR text only.
         if includeImages, let http = response as? HTTPURLResponse, http.statusCode == 400 || http.statusCode == 422 {
             includeImages = false
-            (data, response) = try await sendRequest(includeImages: false, useJSONResponseFormat: true)
+            (data, response) = try await sendRequest(
+                includeImages: false,
+                formatMode: formatMode,
+                includeQwenNoThinking: includeQwen
+            )
         }
-        // If a proxy/server fails strict server-side JSON validation (e.g. HTTP 502 structured_output_failed),
-        // retry once without `response_format` and let client-side `extractJSONObject` parse it.
-        if let http = response as? HTTPURLResponse, (http.statusCode == 502 || http.statusCode == 400 || http.statusCode == 422) {
-            (data, response) = try await sendRequest(includeImages: includeImages, useJSONResponseFormat: false)
+        // 2. If server rejects `json_schema` or `chat_template_kwargs`, downgrade to `json_object` without custom kwargs.
+        if let http = response as? HTTPURLResponse, (http.statusCode == 400 || http.statusCode == 422 || http.statusCode == 502),
+           formatMode == .strictSchema || includeQwen {
+            formatMode = .jsonObject
+            includeQwen = false
+            (data, response) = try await sendRequest(
+                includeImages: includeImages,
+                formatMode: .jsonObject,
+                includeQwenNoThinking: false
+            )
+        }
+        // 3. Final fallback: plain text JSON without `response_format`.
+        if let http = response as? HTTPURLResponse, (http.statusCode == 400 || http.statusCode == 422 || http.statusCode == 502) {
+            (data, response) = try await sendRequest(
+                includeImages: includeImages,
+                formatMode: .plain,
+                includeQwenNoThinking: false
+            )
         }
         try validateHTTP(response: response, data: data)
 
@@ -445,38 +702,31 @@ extension AIAnalyzerService {
         return content
     }
 
-    private func callAnthropic(
-        baseURL: String,
+    /// Builds the Anthropic Messages API body using `output_config.format` (native structured outputs),
+    /// `output_config.effort = "low"`, and ephemeral prompt caching on the static system prompt.
+    /// Does NOT send `temperature`/`top_p` or forced `tool_choice` (rejected with 400 on Claude 5/5.5 models).
+    static func buildAnthropicRequestBody(
         model: String,
-        apiKey: String,
         systemPrompt: String,
-        userText: String,
-        imageURLs: [URL],
-        maxTokens: Int = 1024
-    ) async throws -> String {
-        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(base)/v1/messages") else {
-            throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的 Anthropic Base URL"])
+        contentBlocks: [[String: Any]],
+        maxTokens: Int,
+        jsonSchema: [String: Any]?
+    ) -> [String: Any] {
+        var outputConfig: [String: Any] = [
+            "effort": "low"
+        ]
+        if let jsonSchema {
+            outputConfig["format"] = [
+                "type": "json_schema",
+                "schema": jsonSchema
+            ]
         }
 
-        var contentBlocks: [[String: Any]] = []
-        for imageURL in imageURLs.prefix(3) {
-            if let data = try? Data(contentsOf: imageURL) {
-                contentBlocks.append([
-                    "type": "image",
-                    "source": [
-                        "type": "base64",
-                        "media_type": mimeType(for: imageURL),
-                        "data": data.base64EncodedString()
-                    ]
-                ])
-            }
-        }
-        contentBlocks.append(["type": "text", "text": userText])
-
-        let body: [String: Any] = [
+        return [
             "model": model,
-            "max_tokens": maxTokens,
+            // Provide sufficient headroom alongside adaptive thinking so structured JSON is never clipped.
+            "max_tokens": max(maxTokens, 2048),
+            "output_config": outputConfig,
             "system": [
                 [
                     "type": "text",
@@ -488,24 +738,96 @@ extension AIAnalyzerService {
                 ["role": "user", "content": contentBlocks]
             ]
         ]
+    }
+
+    private func callAnthropic(
+        baseURL: String,
+        model: String,
+        apiKey: String,
+        systemPrompt: String,
+        userText: String,
+        imageURLs: [URL],
+        maxTokens: Int = 1536,
+        jsonSchema: [String: Any]? = nil
+    ) async throws -> String {
+        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/v1/messages") else {
+            throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的 Anthropic Base URL"])
+        }
+
+        var contentBlocks: [[String: Any]] = []
+        for imageURL in imageURLs.prefix(3) {
+            if let img = Self.encodeImageForCloudVision(at: imageURL) {
+                contentBlocks.append([
+                    "type": "image",
+                    "source": [
+                        "type": "base64",
+                        "media_type": img.mimeType,
+                        "data": img.base64
+                    ]
+                ])
+            }
+        }
+        contentBlocks.append(["type": "text", "text": userText])
+
+        let body = Self.buildAnthropicRequestBody(
+            model: model,
+            systemPrompt: systemPrompt,
+            contentBlocks: contentBlocks,
+            maxTokens: maxTokens,
+            jsonSchema: jsonSchema
+        )
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 45
+        request.timeoutInterval = 60
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (data, response) = try await cloudURLSession.data(for: request)
         try validateHTTP(response: response, data: data)
 
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let blocks = root["content"] as? [[String: Any]],
-              let text = blocks.first(where: { ($0["type"] as? String) == "text" })?["text"] as? String else {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NSError(domain: "DealRadar.AI", code: 500, userInfo: [NSLocalizedDescriptionKey: "无法解析 Anthropic API 响应"])
         }
+        if let stopReason = root["stop_reason"] as? String {
+            if stopReason == "refusal" {
+                throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "Anthropic 模型拒绝处理该消息内容（stop_reason=refusal）"])
+            }
+            if stopReason == "max_tokens" {
+                throw NSError(domain: "DealRadar.AI", code: 500, userInfo: [NSLocalizedDescriptionKey: "Anthropic 响应因 max_tokens 被截断"])
+            }
+        }
+        guard let blocks = root["content"] as? [[String: Any]],
+              let text = blocks.first(where: { ($0["type"] as? String) == "text" })?["text"] as? String else {
+            throw NSError(domain: "DealRadar.AI", code: 500, userInfo: [NSLocalizedDescriptionKey: "无法解析 Anthropic API 文本内容"])
+        }
         return text
+    }
+
+    /// Builds the Gemini `generateContent` request body with `maxOutputTokens`, deterministic `temperature: 0`,
+    /// and OpenAPI-compatible `responseSchema` (exposed internally for unit testing).
+    static func buildGeminiRequestBody(
+        systemPrompt: String,
+        parts: [[String: Any]],
+        maxTokens: Int,
+        jsonSchema: [String: Any]?
+    ) -> [String: Any] {
+        var generationConfig: [String: Any] = [
+            "responseMimeType": "application/json",
+            "maxOutputTokens": maxTokens,
+            "temperature": 0
+        ]
+        if let jsonSchema {
+            generationConfig["responseSchema"] = CloudJSONSchemaSpec.toGeminiSchema(jsonSchema)
+        }
+        return [
+            "system_instruction": ["parts": [["text": systemPrompt]]],
+            "contents": [["role": "user", "parts": parts]],
+            "generationConfig": generationConfig
+        ]
     }
 
     private func callGemini(
@@ -514,7 +836,9 @@ extension AIAnalyzerService {
         apiKey: String,
         systemPrompt: String,
         userText: String,
-        imageURLs: [URL]
+        imageURLs: [URL],
+        maxTokens: Int = 1536,
+        jsonSchema: [String: Any]? = nil
     ) async throws -> String {
         guard let url = Self.buildGeminiEndpointURL(baseURL: baseURL, model: model) else {
             throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的 Gemini URL"])
@@ -522,25 +846,26 @@ extension AIAnalyzerService {
 
         var parts: [[String: Any]] = [["text": userText]]
         for imageURL in imageURLs.prefix(3) {
-            if let data = try? Data(contentsOf: imageURL) {
+            if let img = Self.encodeImageForCloudVision(at: imageURL) {
                 parts.append([
                     "inline_data": [
-                        "mime_type": mimeType(for: imageURL),
-                        "data": data.base64EncodedString()
+                        "mime_type": img.mimeType,
+                        "data": img.base64
                     ]
                 ])
             }
         }
 
-        let body: [String: Any] = [
-            "system_instruction": ["parts": [["text": systemPrompt]]],
-            "contents": [["role": "user", "parts": parts]],
-            "generationConfig": ["responseMimeType": "application/json"]
-        ]
+        let body = Self.buildGeminiRequestBody(
+            systemPrompt: systemPrompt,
+            parts: parts,
+            maxTokens: maxTokens,
+            jsonSchema: jsonSchema
+        )
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 45
+        request.timeoutInterval = 60
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -562,6 +887,47 @@ extension AIAnalyzerService {
     public static func buildGeminiEndpointURL(baseURL: String, model: String) -> URL? {
         let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return URL(string: "\(base)/v1beta/models/\(model):generateContent")
+    }
+
+    // MARK: - Cloud Vision Image Normalization
+
+    /// Normalizes any local image (including HEIC, HEIF, TIFF, PNG, WebP, JPEG) by applying EXIF orientation,
+    /// downscaling the longest edge to `maxPixelDimension` (default 1568px), and encoding as compact JPEG
+    /// so Cloud Vision APIs never reject HEIC/TIFF or exceed the 5 MB image ceiling.
+    static func encodeImageForCloudVision(
+        at url: URL,
+        maxPixelDimension: Int = 1568,
+        jpegQuality: Double = 0.82
+    ) -> (mimeType: String, base64: String)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelDimension
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
+        let mutableData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData as CFMutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        let encodeOptions: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: jpegQuality
+        ]
+        CGImageDestinationAddImage(destination, cgImage, encodeOptions as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            return nil
+        }
+        return ("image/jpeg", (mutableData as Data).base64EncodedString())
     }
 
     // MARK: - JSON Quote Repair, Retry & HTTP Utilities
@@ -701,7 +1067,8 @@ extension AIAnalyzerService {
         return output
     }
 
-    /// Retries transient API timeouts, 429/5xx HTTP failures, and malformed JSON responses with exponential backoff.
+    /// Retries transient API timeouts, 429/5xx HTTP failures, and malformed JSON responses with jittered
+    /// exponential backoff while immediately honoring `Task` cancellation.
     private func withRetry<T>(
         maxAttempts: Int = 3,
         baseDelayNanoseconds: UInt64 = 800_000_000,
@@ -710,7 +1077,7 @@ extension AIAnalyzerService {
         var lastError: Error?
         let attempts = max(1, maxAttempts)
         for attempt in 1...attempts {
-            if Task.isCancelled { throw CancellationError() }
+            try Task.checkCancellation()
             do {
                 return try await operation()
             } catch {
@@ -718,8 +1085,11 @@ extension AIAnalyzerService {
                 if attempt == attempts || !shouldRetry(error) {
                     throw error
                 }
-                let delay = baseDelayNanoseconds * UInt64(1 << (attempt - 1))
-                try? await Task.sleep(nanoseconds: delay)
+                let expDelay = baseDelayNanoseconds * UInt64(1 << (attempt - 1))
+                // Apply ±25% jitter to prevent synchronized 429 thundering herds across concurrent workers.
+                let jitterFactor = Double.random(in: 0.75...1.25)
+                let jitteredDelay = UInt64(Double(expDelay) * jitterFactor)
+                try await Task.sleep(nanoseconds: jitteredDelay)
             }
         }
         throw lastError ?? NSError(domain: "DealRadar.AI", code: 500, userInfo: [NSLocalizedDescriptionKey: "未知重试错误"])
@@ -728,8 +1098,8 @@ extension AIAnalyzerService {
     private func shouldRetry(_ error: Error) -> Bool {
         if error is CancellationError { return false }
         let nsError = error as NSError
-        // Do not retry auth/config errors (400/401/403/404).
-        if nsError.domain == "DealRadar.AI", [400, 401, 403, 404, 501, 503].contains(nsError.code) {
+        // Do not retry auth/config/refusal errors (400/401/403/404/422/501).
+        if nsError.domain == "DealRadar.AI", [400, 401, 403, 404, 422, 501, 503].contains(nsError.code) {
             return nsError.code == 503
         }
         return true
@@ -738,23 +1108,25 @@ extension AIAnalyzerService {
     private func validateHTTP(response: URLResponse, data: Data) throws {
         guard let http = response as? HTTPURLResponse else { return }
         guard (200..<300).contains(http.statusCode) else {
-            let bodySnippet = String(data: data, encoding: .utf8)?.prefix(240) ?? ""
+            let rawSnippet = String(data: data, encoding: .utf8)?.prefix(200) ?? ""
+            let safeSnippet = Self.scrubSecretsFromErrorSnippet(String(rawSnippet))
             let hint: String
             switch http.statusCode {
             case 401, 403: hint = "API Key 无效或无权限（HTTP \(http.statusCode)）"
             case 429: hint = "API 请求频率或额度超限（HTTP 429）"
-            default: hint = "API 请求失败（HTTP \(http.statusCode)）：\(bodySnippet)"
+            default: hint = "API 请求失败（HTTP \(http.statusCode)）：\(safeSnippet)"
             }
             throw NSError(domain: "DealRadar.AI", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: hint])
         }
     }
 
-    private func mimeType(for url: URL) -> String {
-        switch url.pathExtension.lowercased() {
-        case "jpg", "jpeg": "image/jpeg"
-        case "webp": "image/webp"
-        case "gif": "image/gif"
-        default: "image/png"
+    private static func scrubSecretsFromErrorSnippet(_ text: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?:sk-[A-Za-z0-9_\-]{12,}|Bearer\s+[A-Za-z0-9_\-\.]{12,}|AIza[0-9A-Za-z_\-]{20,})"#
+        ) else {
+            return text
         }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "[REDACTED_KEY]")
     }
 }

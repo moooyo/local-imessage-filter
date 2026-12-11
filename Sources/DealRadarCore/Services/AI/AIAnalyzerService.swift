@@ -87,7 +87,6 @@ public final class AIAnalyzerService: Sendable {
                 input: input,
                 ocrText: ocrText,
                 detectedQRCodes: detectedQRCodes,
-                instructions: instructions,
                 settings: settings
             )
         }
@@ -145,7 +144,6 @@ public final class AIAnalyzerService: Sendable {
                     input: input,
                     ocrText: ocrText,
                     detectedQRCodes: detectedQRCodes,
-                    instructions: instructions,
                     settings: settings
                 )
             }

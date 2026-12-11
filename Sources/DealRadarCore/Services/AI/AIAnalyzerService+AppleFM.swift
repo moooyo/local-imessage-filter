@@ -10,52 +10,64 @@ extension AIAnalyzerService {
         texts: [String],
         settings: AppSettings
     ) async -> [Result<Bool, Error>] {
-        guard !texts.isEmpty else { return [] }
+        await triageChunkWithAppleOnDevice(
+            items: texts.map { (sender: "", text: $0) },
+            settings: settings
+        )
+    }
+
+    /// Sender-aware dense batch Stage-1 triage for on-device Apple AI preserving official bank shortcodes
+    /// and fencing each message in `<msg id="N">...</msg>` tags so internal newlines cannot corrupt indexing.
+    public func triageChunkWithAppleOnDevice(
+        items: [(sender: String, text: String)],
+        settings: AppSettings
+    ) async -> [Result<Bool, Error>] {
+        guard !items.isEmpty else { return [] }
         let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
         guard model.isAvailable else {
             let err = NSError(domain: "DealRadar.AI", code: 503, userInfo: [
                 NSLocalizedDescriptionKey: "本机 Apple AI 当前不可用，请在系统设置中开启或切换至云端 AI API"
             ])
-            return Array(repeating: .failure(err), count: texts.count)
+            return Array(repeating: .failure(err), count: items.count)
         }
 
-        if texts.count == 1 {
-            return [await singleTriageWithAppleOnDevice(text: texts[0], model: model, settings: settings)]
+        if items.count == 1 {
+            let singleBody = Self.formatFencedBatchMessages(items)
+            return [await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings)]
         }
 
         let triageInstructions = buildTriageInstructions(settings: settings)
-            + "\n逐条输出 1 到 \(texts.count) 每条短信的判定结果，不得遗漏任何编号。"
-        let prompt = texts.enumerated()
-            .map { "\($0.offset + 1). \($0.element)" }
-            .joined(separator: "\n")
+            + "\n逐条输出 `<msg id=\"1\">` 到 `<msg id=\"\(items.count)\">` 每条短信的判定结果，不得遗漏任何编号。"
+        let prompt = Self.formatFencedBatchMessages(items)
 
         do {
             let session = LanguageModelSession(model: model, instructions: triageInstructions)
-            let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: max(96, texts.count * 32))
+            let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: max(96, items.count * 32))
             let response = try await session.respond(to: prompt, generating: AFMDenseBatchTriage.self, options: options)
 
             var mapped: [Int: Bool] = [:]
-            for item in response.content.items where item.id >= 1 && item.id <= texts.count {
+            for item in response.content.items where item.id >= 1 && item.id <= items.count {
                 mapped[item.id] = item.isDeal
             }
 
             var results: [Result<Bool, Error>] = []
-            results.reserveCapacity(texts.count)
-            for idx in 0..<texts.count {
+            results.reserveCapacity(items.count)
+            for idx in 0..<items.count {
                 if let verdict = mapped[idx + 1] {
                     results.append(.success(verdict))
                 } else {
-                    // Fallback for any omitted index so no message is ever silently skipped.
-                    results.append(await singleTriageWithAppleOnDevice(text: texts[idx], model: model, settings: settings))
+                    let singleBody = Self.formatFencedBatchMessages([items[idx]])
+                    results.append(await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings))
                 }
             }
             return results
         } catch {
             // Safety guardrail or transient error on one message in the batch: isolate by falling back per item.
             var results: [Result<Bool, Error>] = []
-            results.reserveCapacity(texts.count)
-            for text in texts {
-                results.append(await singleTriageWithAppleOnDevice(text: text, model: model, settings: settings))
+            results.reserveCapacity(items.count)
+            for item in items {
+                let singleBody = Self.formatFencedBatchMessages([item])
+                results.append(await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings))
             }
             return results
         }

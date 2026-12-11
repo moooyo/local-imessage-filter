@@ -184,14 +184,15 @@ extension DealStore {
                         func enqueueTriageChunk(_ chunk: [IncomingMessage], into group: inout TaskGroup<BatchPoolEvent>) {
                             activeTasks += 1
                             group.addTask {
+                                let triageItems = chunk.map { (sender: $0.sender, text: $0.text) }
                                 let verdicts: [Result<Bool, Error>] = if isCloudMode {
                                     await analyzer.triageChunkWithCloudAPI(
-                                        texts: chunk.map(\.text),
+                                        items: triageItems,
                                         settings: settingsSnapshot
                                     )
                                 } else {
                                     await analyzer.triageChunkWithAppleOnDevice(
-                                        texts: chunk.map(\.text),
+                                        items: triageItems,
                                         settings: settingsSnapshot
                                     )
                                 }

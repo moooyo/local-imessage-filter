@@ -373,14 +373,14 @@ public struct DealRadarEvalMain {
         preds.reserveCapacity(cases.count)
 
         for chunk in chunks {
-            let texts = chunk.map(\.text)
+            let triageItems = chunk.map { (sender: $0.sender, text: $0.text) }
             let start = clock.now
             let verdicts: [Result<Bool, Error>]
             switch engineMode {
             case .appleOnDevice, .applePCC:
-                verdicts = await analyzer.triageChunkWithAppleOnDevice(texts: texts, settings: settings)
+                verdicts = await analyzer.triageChunkWithAppleOnDevice(items: triageItems, settings: settings)
             case .cloudAPI:
-                verdicts = await analyzer.triageChunkWithCloudAPI(texts: texts, settings: settings)
+                verdicts = await analyzer.triageChunkWithCloudAPI(items: triageItems, settings: settings)
             }
             let elapsedMs = durationToMilliseconds(start.duration(to: clock.now))
             let perItemMs = chunk.isEmpty ? 0.0 : elapsedMs / Double(chunk.count)

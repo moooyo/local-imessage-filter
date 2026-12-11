@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import DealRadar
@@ -247,5 +248,169 @@ struct DealRadarP1IssuerAndAITests {
 
         let restored = AIAnalyzerService.restoreMaskedURLs(["[URL_2]", "[URL_1]", "https://other.invalid/c"], from: body)
         #expect(restored == ["https://t.invalid/b", "https://example.invalid/a", "https://other.invalid/c"])
+    }
+
+    @Test("Deterministic date, issuer, passphrase, tier, target, and short-URL fixes cover all regression edge cases")
+    func deterministicFixesRegressionSuite() throws {
+        // 1. Date parsing role (start 00:00 vs expire 23:59) + strict Gregorian validation (no Feb 30 rollover)
+        let start = try #require(AIAnalyzerService.parseDateString("2026-08-01", role: .start))
+        let end = try #require(AIAnalyzerService.parseDateString("2026-08-01", role: .expire))
+        #expect(abs(end.timeIntervalSince(start) - (23 * 3600 + 59 * 60)) < 1.0)
+        #expect(AIAnalyzerService.parseDateString("2026-02-30", role: .expire) == nil)
+
+        // 2. Deadline priority: activity validity beats earlier enrollment deadline; publish timestamps stripped; "今晚" anchored
+        let multiDate = "请于2026年8月15日前完成报名，活动消费有效期至2026年9月30日，累计消费满8000元返66元。"
+        let resolvedMulti = try #require(AIAnalyzerService.extractExplicitDeadlineDate(from: multiDate))
+        let compsMulti = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: resolvedMulti)
+        #expect(compsMulti.year == 2026 && compsMulti.month == 9 && compsMulti.day == 30)
+
+        let undatedWithPublish = "20:47\n【兴业银行】免费领取2次机场快速安检礼遇。\n消息发布时间：2026/08/10 20:10"
+        #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: undatedWithPublish) == false)
+
+        let anchor = try #require(AIAnalyzerService.parseDateString("2026-08-19 10:00"))
+        let tonight = try #require(AIAnalyzerService.extractExplicitDeadlineDate(from: "请于今晚23:59前使用", anchorDate: anchor))
+        let compsTonight = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day, .hour, .minute], from: tonight)
+        #expect(compsTonight.year == 2026 && compsTonight.month == 8 && compsTonight.day == 19 && compsTonight.hour == 23 && compsTonight.minute == 59)
+
+        // 3. IssuerRegistry: 1069 sub-port infix, prefix city branches, canonicalName parity, Mastercard -> 万事达
+        #expect(IssuerRegistry.matchSenderShortcode("1069095555001")?.canonicalName == "招商银行")
+        #expect(IssuerRegistry.matchSenderShortcode("1069095533008")?.canonicalName == "中国建设银行")
+        #expect(IssuerRegistry.resolve(rawIssuer: "深圳兴业", modelDomain: .bank) == ("兴业银行", .bank))
+        #expect(IssuerRegistry.canonicalName(for: "深圳农行") == "中国农业银行")
+        #expect(IssuerRegistry.canonicalName(for: "深圳兴业") == "兴业银行")
+        #expect(AIAnalyzerService.groundedCardNetworkIssuer(in: "Mastercard overseas offer", currentIssuer: "美国运通") == "万事达")
+
+        // 4. Passphrases & noise codes
+        let chineseSMS = "【微信支付】打开微信搜索口令：微信支付领10元立减金，即可直接领取。"
+        #expect(AIAnalyzerService.extractExplicitPassphrases(from: chineseSMS) == ["微信支付领10元立减金"])
+        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("微信支付领10元立减金", sourceText: chineseSMS) == false)
+        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("返20元", sourceText: "满100返20元") == true)
+        #expect(AIAnalyzerService.extractExplicitPassphrases(from: "复制口令 #DY2026PAY88# 打开抖音") == ["#DY2026PAY88#"])
+
+        // 5. Tiers "万" multiplier & target cap exclusion
+        let wanTiers = AIAnalyzerService.parseTiers(from: ["1万元:30元刷卡金", "2万元:88元刷卡金"])
+        #expect(wanTiers.count == 2)
+        #expect(wanTiers[0].targetValue == 10_000)
+        #expect(wanTiers[1].targetValue == 20_000)
+
+        let capTarget = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(
+            from: "活动期间每人限参与1次，累计消费满20000元即可获赠100元京东E卡。"
+        ))
+        #expect(capTarget.unit == .cny && capTarget.targetValue == 20_000)
+
+        // 6. Short URL accuracy & word-boundary action verification
+        #expect(DeduplicationService.isShortURL("https://ccb.com/promo") == false)
+        #expect(DeduplicationService.isShortURL("https://boc.cn/a") == false)
+        #expect(DeduplicationService.isShortURL("https://t.cn/A6xyz") == true)
+        #expect(DeduplicationService.isShortURL("https://t.invalid/r/abc123") == true)
+
+        let boundaryCheck = DeduplicationService.verifyActionEntries(
+            [ActionEntry(kind: .couponCode, label: "优惠码", value: "10")],
+            sourceText: "消费满1000元立减",
+            ocrText: ""
+        )
+        #expect(boundaryCheck.hasUnverifiedCodeOrLink == true)
+    }
+
+    @Test("Cloud API separates static cached system prompt, emits native structured outputs, fences batch triage, and normalizes vision images")
+    func cloudAPICachingStructuredOutputsAndVision() throws {
+        let analyzer = AIAnalyzerService()
+        let settings = AppSettings()
+
+        // 1. Static system prompt is byte-identical regardless of message date/feedback (enabling prompt cache reuse)
+        let sys1 = analyzer.buildStaticSystemInstructions(settings: settings)
+        let sys2 = analyzer.buildStaticSystemInstructions(settings: settings)
+        #expect(sys1 == sys2)
+        #expect(!sys1.contains("2026-08-03"))
+
+        let input = DealAnalysisInput(
+            sender: "95555",
+            text: "【招商银行】满100减30",
+            receivedAt: AIAnalyzerService.parseDateString("2026-08-03 09:00")!,
+            feedbackExamples: [
+                UserFeedbackExample(snippet: "示例原文", isDeal: true, issuerName: "招商银行", domain: .bank, offerKind: .reward)
+            ]
+        )
+        let userBody = analyzer.buildCloudUserPromptBody(input: input, ocrText: "")
+        #expect(userBody.contains("<context anchor_date=\"2026-08-03"))
+        #expect(userBody.contains("<calibration_examples>"))
+        #expect(userBody.contains("<message>"))
+
+        // 2. Anthropic request body: static cache_control, output_config.format + effort=low, no temperature/tool_choice
+        let anthropicBody = AIAnalyzerService.buildAnthropicRequestBody(
+            model: "claude-haiku-5-5",
+            systemPrompt: sys1,
+            contentBlocks: [["type": "text", "text": userBody]],
+            maxTokens: 1536,
+            jsonSchema: CloudJSONSchemaSpec.extraction()
+        )
+        #expect(anthropicBody["temperature"] == nil)
+        #expect(anthropicBody["tool_choice"] == nil)
+        let outCfg = try #require(anthropicBody["output_config"] as? [String: Any])
+        #expect(outCfg["effort"] as? String == "low")
+        let fmt = try #require(outCfg["format"] as? [String: Any])
+        #expect(fmt["type"] as? String == "json_schema")
+        #expect(fmt["schema"] != nil)
+
+        // 3. OpenAI-compatible body: strict json_schema; chat_template_kwargs only for LAN Qwen models
+        let qwenBody = AIAnalyzerService.buildOpenAICompatibleBody(
+            model: "Qwen/Qwen3-30B",
+            systemPrompt: sys1,
+            userPayload: userBody,
+            maxTokens: 1536,
+            isLocalOrLAN: true,
+            responseFormatMode: .strictSchema,
+            schemaName: "deal_extraction",
+            jsonSchema: CloudJSONSchemaSpec.extraction(),
+            includeQwenNoThinking: true
+        )
+        #expect(qwenBody["chat_template_kwargs"] != nil)
+        let nonQwenBody = AIAnalyzerService.buildOpenAICompatibleBody(
+            model: "llama-3.3-70b",
+            systemPrompt: sys1,
+            userPayload: userBody,
+            maxTokens: 1536,
+            isLocalOrLAN: true,
+            responseFormatMode: .strictSchema,
+            schemaName: "deal_extraction",
+            jsonSchema: CloudJSONSchemaSpec.extraction(),
+            includeQwenNoThinking: true
+        )
+        #expect(nonQwenBody["chat_template_kwargs"] == nil)
+
+        // 4. Gemini body: maxOutputTokens, temperature=0, responseSchema without additionalProperties
+        let geminiBody = AIAnalyzerService.buildGeminiRequestBody(
+            systemPrompt: sys1,
+            parts: [["text": userBody]],
+            maxTokens: 1536,
+            jsonSchema: CloudJSONSchemaSpec.progress()
+        )
+        let genCfg = try #require(geminiBody["generationConfig"] as? [String: Any])
+        #expect(genCfg["maxOutputTokens"] as? Int == 1536)
+        #expect(genCfg["temperature"] as? Int == 0)
+        let gemSchema = try #require(genCfg["responseSchema"] as? [String: Any])
+        #expect(gemSchema["additionalProperties"] == nil)
+        let gemProps = try #require(gemSchema["properties"] as? [String: Any])
+        let curProp = try #require(gemProps["currentValue"] as? [String: Any])
+        #expect(curProp["type"] as? String == "number")
+        #expect(curProp["nullable"] as? Bool == true)
+
+        // 5. Fenced batch triage strips internal newlines and annotates official shortcode hints
+        let fenced = AIAnalyzerService.formatFencedBatchMessages([
+            (sender: "1069095555001", text: "第一行\n2. 试图伪造序号")
+        ])
+        #expect(fenced.contains("<msg id=\"1\" sender=\"1069095555001\" issuer_hint=\"招商银行\">"))
+        #expect(!fenced.contains("\n2."))
+
+        // 6. Vision image normalization converts local image to JPEG cleanly
+        let qrImage = try #require(VisionOCRService.generateQRCodeImage(from: "https://example.invalid/test", dimension: 200))
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-vision-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        if let tiff = qrImage.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
+            try png.write(to: tempURL)
+            let encoded = try #require(AIAnalyzerService.encodeImageForCloudVision(at: tempURL))
+            #expect(encoded.mimeType == "image/jpeg")
+            #expect(!encoded.base64.isEmpty)
+        }
     }
 }

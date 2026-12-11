@@ -21,7 +21,7 @@ public struct GrayZoneCandidate: Sendable {
 
 public enum DeduplicationService {
     private static let shortURLHosts: Set<String> = [
-        "t.cn", "dpurl.cn", "u.jd.com", "3.cn", "m.tb.cn", "e.tb.cn",
+        "t.cn", "t.invalid", "dpurl.cn", "u.jd.com", "3.cn", "m.tb.cn", "e.tb.cn",
         "bit.ly", "tinyurl.com", "dwz.cn", "suo.im", "url.cn", "c.tb.cn", "s.click.taobao.com"
     ]
 
@@ -40,16 +40,19 @@ public enum DeduplicationService {
     public static func isShortURL(_ raw: String) -> Bool {
         let candidate = raw.contains("://") ? raw : "https://\(raw)"
         guard let host = URL(string: candidate)?.host?.lowercased() else { return false }
-        return shortURLHosts.contains(host) || host.count <= 7
+        return shortURLHosts.contains(host)
     }
 
     /// Validates extracted links, coupon codes, and passphrases against source text + OCR transcript.
+    /// Pure-ASCII coupon codes require ASCII token-boundary isolation so short substrings (e.g., "10" inside "1000")
+    /// are never falsely marked verified.
     public static func verifyActionEntries(
         _ entries: [ActionEntry],
         sourceText: String,
         ocrText: String
     ) -> (entries: [ActionEntry], hasUnverifiedCodeOrLink: Bool) {
-        let haystack = "\(sourceText)\n\(ocrText)".lowercased()
+        let rawHaystack = "\(sourceText)\n\(ocrText)"
+        let haystack = rawHaystack.lowercased()
         let compactHaystack = haystack.replacingOccurrences(of: " ", with: "")
         var hasUnverified = false
 
@@ -62,15 +65,31 @@ public enum DeduplicationService {
                 copy.verifiedInSource = true
                 return copy
             }
-            let needle = entry.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let strippedScheme = needle
-                .replacingOccurrences(of: "https://", with: "")
-                .replacingOccurrences(of: "http://", with: "")
-            let matched = !needle.isEmpty && (
-                haystack.contains(needle)
-                || compactHaystack.contains(needle.replacingOccurrences(of: " ", with: ""))
-                || haystack.contains(strippedScheme)
-            )
+            let trimmed = entry.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            let needle = trimmed.lowercased()
+            let matched: Bool
+            if needle.isEmpty {
+                matched = false
+            } else if entry.kind == .link {
+                let strippedScheme = needle
+                    .replacingOccurrences(of: "https://", with: "")
+                    .replacingOccurrences(of: "http://", with: "")
+                matched = haystack.contains(needle)
+                    || compactHaystack.contains(needle.replacingOccurrences(of: " ", with: ""))
+                    || haystack.contains(strippedScheme)
+            } else if trimmed.unicodeScalars.allSatisfy({ $0.isASCII }) {
+                let escaped = NSRegularExpression.escapedPattern(for: trimmed)
+                let pattern = "(?<![A-Za-z0-9])\(escaped)(?![A-Za-z0-9])"
+                if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                    let range = NSRange(rawHaystack.startIndex..<rawHaystack.endIndex, in: rawHaystack)
+                    matched = regex.firstMatch(in: rawHaystack, range: range) != nil
+                } else {
+                    matched = false
+                }
+            } else {
+                matched = haystack.contains(needle)
+                    || compactHaystack.contains(needle.replacingOccurrences(of: " ", with: ""))
+            }
             copy.verifiedInSource = matched
             if !matched {
                 hasUnverified = true

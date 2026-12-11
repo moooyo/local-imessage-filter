@@ -37,7 +37,16 @@ public struct MessageGroundingHints: Sendable, Equatable {
             lines.append("- 官方短号线索：\(senderIssuer.canonicalName)（\(senderIssuer.domain.displayName)）")
         }
         if !bracketSignatures.isEmpty {
-            lines.append("- 原文署名标签：\(bracketSignatures.prefix(3).joined(separator: "、"))")
+            let annotated = bracketSignatures.prefix(3).map { sig -> String in
+                if let resolved = IssuerRegistry.matchKnownIssuer(rawIssuer: sig) {
+                    if resolved.canonicalName != sig {
+                        return "\(sig)（规范机构：\(resolved.canonicalName) · \(resolved.domain.displayName)）"
+                    }
+                    return "\(sig)（\(resolved.domain.displayName)）"
+                }
+                return sig
+            }
+            lines.append("- 原文署名标签：\(annotated.joined(separator: "、"))")
         }
         if !extractedURLs.isEmpty {
             lines.append("- 原文精确链接：\(extractedURLs.prefix(4).joined(separator: " , "))")
@@ -345,7 +354,17 @@ public enum IssuerRegistry {
         return map
     }()
 
-    /// Looks up an official institution from an SMS sender string (e.g. `95555`, `+8695555`, `1069095555`).
+    private static let sortedShortcodes: [(code: String, issuer: CanonicalIssuer)] = {
+        shortcodeLookup
+            .map { (code: $0.key, issuer: $0.value) }
+            .sorted {
+                if $0.code.count != $1.code.count { return $0.code.count > $1.code.count }
+                return $0.code < $1.code
+            }
+    }()
+
+    /// Looks up an official institution from an SMS sender string
+    /// (e.g. `95555`, `+8695555`, `1069095555`, or sub-port gateways like `1069095555001`).
     public static func matchSenderShortcode(_ sender: String) -> CanonicalIssuer? {
         let digits = sender.filter(\.isNumber)
         guard digits.count >= 5 else { return nil }
@@ -359,13 +378,63 @@ public enum IssuerRegistry {
                 return matched
             }
         }
-        // Match official 5-digit bank/airline shortcodes embedded as a suffix of 1069/1065 carrier gateways
-        // (e.g., 1069095555 or 1065795588), requiring the carrier gateway prefix so random phone numbers never match.
+        // Match official 5-digit bank/airline/payment shortcodes embedded as a suffix or sub-port infix
+        // inside 1069/1065 carrier gateways (e.g. `1069095555`, `1069095555001`, `1069095533008`),
+        // requiring the `106` carrier prefix so arbitrary personal phone numbers never match.
         if digits.hasPrefix("106") {
-            for (code, issuer) in shortcodeLookup where digits.hasSuffix(code) {
-                return issuer
+            for entry in sortedShortcodes where digits.hasSuffix(entry.code) {
+                return entry.issuer
+            }
+            // Sub-port infix form: `106` + 1..4 gateway routing digits + official 5-digit code + 1..4 sub-port digits.
+            let afterPrefix = String(digits.dropFirst(3))
+            for entry in sortedShortcodes where entry.code.count >= 5 {
+                if let range = afterPrefix.range(of: entry.code) {
+                    let leadingCount = afterPrefix.distance(from: afterPrefix.startIndex, to: range.lowerBound)
+                    let trailingCount = afterPrefix.distance(from: range.upperBound, to: afterPrefix.endIndex)
+                    if leadingCount <= 5 && trailingCount <= 4 {
+                        return entry.issuer
+                    }
+                }
             }
         }
+        return nil
+    }
+
+    /// Resolves a raw issuer string against the canonical registry, returning `nil` when unseen.
+    public static func matchKnownIssuer(rawIssuer: String) -> CanonicalIssuer? {
+        let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let key = normalizeKey(trimmed)
+        if let exact = aliasLookup[key] {
+            return exact
+        }
+
+        // Handle both prefix and suffix regional branch variants
+        // (e.g., "深圳农行", "深圳兴业", "北京工行", "上海招行信用卡", "中国农业银行深圳市分行").
+        let strippedBranch = stripRegionalBranchAffixes(trimmed)
+        if let matched = aliasLookup[normalizeKey(strippedBranch)] {
+            return matched
+        }
+
+        // Preserve "香港/澳门" distinction for Bank of China (Hong Kong), etc.
+        if !trimmed.contains("香港") && !trimmed.contains("澳门") {
+            let branchShorthands: [(suffix: String, canonical: String)] = [
+                ("农行", "中国农业银行"),
+                ("中行", "中国银行"),
+                ("工行", "中国工商银行"),
+                ("建行", "中国建设银行"),
+                ("交行", "交通银行"),
+                ("招行", "招商银行"),
+                ("邮储", "中国邮政储蓄银行")
+            ]
+            for (suffix, canonical) in branchShorthands where trimmed.hasSuffix(suffix) {
+                if let entry = aliasLookup[normalizeKey(canonical)] {
+                    return entry
+                }
+            }
+        }
+
         return nil
     }
 
@@ -379,51 +448,18 @@ public enum IssuerRegistry {
         guard !trimmed.isEmpty else {
             return (modelDomain.displayName, modelDomain)
         }
-
-        let key = normalizeKey(trimmed)
-        if let exact = aliasLookup[key] {
-            return (exact.canonicalName, exact.domain)
+        if let known = matchKnownIssuer(rawIssuer: trimmed) {
+            return (known.canonicalName, known.domain)
         }
-
-        // Handle regional branch variants like "深圳农行", "北京工行", "上海招行信用卡", "中国农业银行深圳市分行".
-        let strippedBranch = stripRegionalBranchSuffix(trimmed)
-        if let matched = aliasLookup[normalizeKey(strippedBranch)] {
-            return (matched.canonicalName, matched.domain)
-        }
-
-        // Preserve "香港/海外" distinction for Bank of China (Hong Kong), etc.
-        if !trimmed.contains("香港") && !trimmed.contains("澳门") {
-            let branchShorthands: [(suffix: String, canonical: String)] = [
-                ("农行", "中国农业银行"),
-                ("中行", "中国银行"),
-                ("工行", "中国工商银行"),
-                ("建行", "中国建设银行"),
-                ("交行", "交通银行"),
-                ("招行", "招商银行"),
-                ("邮储", "中国邮政储蓄银行")
-            ]
-            for (suffix, canonical) in branchShorthands where trimmed.hasSuffix(suffix) {
-                if let entry = aliasLookup[normalizeKey(canonical)] {
-                    return (entry.canonicalName, entry.domain)
-                }
-            }
-        }
-
         return (trimmed, modelDomain)
     }
 
     /// Canonicalizes an issuer name for cross-deal comparison in deduplication and campaign matching.
+    /// Uses the exact same lookup path as `resolve(rawIssuer:modelDomain:)` so canonicalization never diverges.
     public static func canonicalName(for rawIssuer: String) -> String {
         let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        if let exact = aliasLookup[normalizeKey(trimmed)] {
-            return exact.canonicalName
-        }
-        let stripped = stripRegionalBranchSuffix(trimmed)
-        if let matched = aliasLookup[normalizeKey(stripped)] {
-            return matched.canonicalName
-        }
-        return trimmed
+        return matchKnownIssuer(rawIssuer: trimmed)?.canonicalName ?? trimmed
     }
 
     /// Extracts deterministic grounding evidence (official sender shortcode, `【signature】` headers, exact URLs)
@@ -465,14 +501,22 @@ public enum IssuerRegistry {
         )
     }
 
-    private static func stripRegionalBranchSuffix(_ raw: String) -> String {
-        var s = raw
+    private static func stripRegionalBranchAffixes(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let suffixes = ["信用卡中心", "信用卡", "借记卡", "总行", "分行", "支行"]
         for suffix in suffixes where s.hasSuffix(suffix) && s.count > suffix.count + 1 {
             s = String(s.dropLast(suffix.count))
         }
-        if let range = s.range(of: #"(北京|上海|深圳|广州|杭州|南京|成都|武汉|重庆|天津|苏州|厦门|宁波|青岛|大连|江苏|浙江|广东|福建|山东|四川|湖北|湖南|河南|河北|陕西|辽宁|安徽)[省市]?$"#, options: .regularExpression) {
-            let candidate = String(s[..<range.lowerBound])
+        let regionPattern = "(北京|上海|深圳|广州|杭州|南京|成都|武汉|重庆|天津|苏州|厦门|宁波|青岛|大连|江苏|浙江|广东|福建|山东|四川|湖北|湖南|河南|河北|陕西|辽宁|安徽)[省市]?"
+        if let suffixRange = s.range(of: "\(regionPattern)$", options: .regularExpression) {
+            let candidate = String(s[..<suffixRange.lowerBound])
+            if candidate.count >= 2 {
+                s = candidate
+            }
+        }
+        if !raw.contains("香港") && !raw.contains("澳门"),
+           let prefixRange = s.range(of: "^\(regionPattern)", options: .regularExpression) {
+            let candidate = String(s[prefixRange.upperBound...])
             if candidate.count >= 2 {
                 s = candidate
             }

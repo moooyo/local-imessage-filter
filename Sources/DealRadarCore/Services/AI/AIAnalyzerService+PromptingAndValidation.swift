@@ -1,5 +1,11 @@
 import Foundation
 
+/// Controls default time-of-day when parsing date-only strings (`YYYY-MM-DD`).
+public enum DateParseRole: Sendable {
+    case start
+    case expire
+}
+
 extension AIAnalyzerService {
     // MARK: - Prompting
 
@@ -29,16 +35,10 @@ extension AIAnalyzerService {
         return text
     }
 
-    func buildInstructions(
-        settings: AppSettings,
-        anchorDate: Date,
-        userHint: String?,
-        feedbackExamples: [UserFeedbackExample] = []
-    ) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "yyyy-MM-dd (EEEE) HH:mm"
-
+    /// Builds a 100% message-independent static system prompt so Cloud API prompt caching
+    /// (Anthropic `cache_control: ephemeral`, OpenAI automatic prefix cache) stays warm across batch scans.
+    /// Volatile per-message data (`anchorDate`, `feedbackExamples`, `userHint`) belongs in the User prompt.
+    func buildStaticSystemInstructions(settings: AppSettings) -> String {
         let enabledLabels = settings.enabledDomains.map { domain -> String in
             switch domain {
             case .bank: "各大商业银行（招行/建行/工行/中行/农行/交行/中信/平安/广发/浦发/兴业/光大/民生/邮储/汇丰等，分行归并至总行名如“中国农业银行”）"
@@ -52,14 +52,14 @@ extension AIAnalyzerService {
 
         var lines: [String] = [
             "你是一个运行在 Mac 上的个人权益与优惠筛选助手。请完整阅读整条消息（及图片），基于第一性原理自主思考判断：这是谁提供的权益、用户能否通过行动获得真实价值、以及它属于活动还是奖励。",
-            "基准时间：\(formatter.string(from: anchorDate))。仅当原文明确出现活动截止日期、月份（如“8月查看账单”“12月消费满100”“(12月)”“本月”“月底”均取该月最后一天 23:59）、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对有效期（如“今晚”“明天”“本周末”）时，才换算填写 startTime / expireTime；注意手机顶部状态栏时间（如 20:47）或消息发布时间（如消息详情下方 2026/12/10 20:10）不是活动截止时间，若未写明截止日期则 expireTime 必须返回空字符串，严禁填入基准时间或自行编造月底。",
-            "【第一性原理价值判断（勿局限于枚举词表）】关注机构范围：\(enabledLabels)，以及由上述机构出资、经第三方权益服务商代发给持卡人/会员的专属权益（例如龙腾出行代发的银行信用卡机场贵宾厅券码）。只要消息满足两条本质标准：① 属于上述机构或其合作方给予用户的真实好处或防过期权益提醒（含现金/立减/返现/券码/多倍积分/航司里程即将到期兑换提醒/机场贵宾厅/体检洁牙/接送机/观演门票/实物或红包兑换/任何新型礼遇）；② 用户需要主动报名、刷卡达标、点击领取、凭码兑换、预约使用或及时兑换以防过期浪费——一律判定 messageType = actionable_deal 且 isDeal = true。",
-            "【净增量价值原则（分期、透支、贷款与积分消费）】判断任何金融/积分活动，核心看用户是否获得额外的净新增收益：① 分期/贷款/透支类：如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“透支转账手续费5折”“查分期资格”“乐分易预授信”）或“借钱首期免息”诱导借贷，用户依然要付息或背债，一律判 card_or_limit_ad 且 isDeal = false；仅真正商城 0 息免息分期或免息叠加满减/净赚返现才判 true。② 积分/里程消费类：银行诱导消耗自有积分按常规比例抵扣消费（如“积分抵现金”“积分抵现/积分抵扣最高10%/20元”“1000积分抵1元”“积分当钱花”）或商城常规高积分换大米/牙膏等日用品，银行未额外补贴、用户无净增量收益，一律判 other_noise 且 isDeal = false；但如果附带**额外加赠/加送**（如积分兑里程加赠50%、积分抵现再送红包/立减金）、额外多赚积分（双倍/10倍积分、达标赠里程）、极低象征积分撬动高补贴（如6积分兑乘车券享10笔返现）或明确即将过期清零提醒（里程/积分到期提醒），必须保留判 true。",
-            "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款/开通约定还款提醒、临时或固定额度提升通知/邀请、一切推销办新卡或升级白金卡（哪怕附赠“办卡领50元立减金/免年费”也一律排除）、仅利息/手续费打折仍需付费的分期/透支转账/借贷推销、保险推销（如苏惠保/车险）、纯理财/基金广告、纯“已成功报名”回执、已经自动入账且无需用户再领取/兑换/防过期的返现通知、缺少具体银行/航司官方署名的“积分即将清除/积分到期换购商品”钓鱼诈骗短信（如【品兑好货】【用户通知】等诱导点击陌生短链），以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信等，除非由银行/卡组织/支付平台/航司直接发起）。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
+            "【时间换算规则】参考用户消息中提供的基准时间。仅当原文明确出现活动截止日期、月份（如“8月查看账单”“12月消费满100”“(12月)”“本月”“月底”均取该月最后一天 23:59）、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对有效期（如“今晚”取基准日当天 23:59，“明天”“本周末”按基准日换算）时，才换算填写 startTime / expireTime；注意手机顶部状态栏时间（如 20:47）或消息发布时间（如消息详情下方 2026/12/10 20:10）不是活动截止时间，若未写明截止日期则 expireTime 必须返回空字符串，严禁填入基准时间或自行编造月底。",
+            "【第一性原理价值判断（勿局限于枚举词表）】关注机构范围：\(enabledLabels)，以及由上述机构出资、经第三方权益服务商代发给持卡人/会员的专属权益（例如龙腾出行代发的银行信用卡机场贵宾厅券码）。只要消息满足两条本质标准：① 属于上述机构或其合作方给予用户的真实好处或防过期权益提醒（含现金/立减/返现/券码/多倍积分/航司里程即将到期兑换提醒/机场贵宾厅/快速安检/体检洁牙/接送机/观演门票/实物或红包兑换/任何新型礼遇）；② 用户需要主动报名、刷卡达标、点击领取、凭码兑换、预约使用或及时兑换以防过期浪费——一律判定 messageType = actionable_deal 且 isDeal = true。",
+            "【净增量价值原则（分期、透支、贷款与积分消费）】判断任何金融/积分活动，核心看用户是否获得额外的净新增收益：① 分期/贷款/透支类：如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“透支转账手续费5折”“查分期资格”“乐分易预授信”）或“借钱首期免息”诱导借贷，用户依然要付息或背债，一律判 card_or_limit_ad 且 isDeal = false；仅真正商城 0 息免息分期或免息叠加满减/净赚返现才判 true。② 积分/里程消费类：银行诱导消耗自有积分按常规比例抵扣消费（如“积分抵现金”“积分抵现/积分抵扣最高10%/20元”“1000积分抵1元”“积分当钱花”）或商城常规高积分换大米/牙膏/保温杯等普通商品，银行未额外补贴、用户无净增量收益，一律判 other_noise 且 isDeal = false；但如果附带**额外加赠/加送**（如积分兑里程加赠50%、积分抵现再送红包/立减金）、额外多赚积分（双倍/10倍积分、达标赠里程）、极低象征积分撬动高补贴（如6积分兑乘车券享10笔返现）或明确即将过期清零提醒（里程/积分到期提醒），必须保留判 true。",
+            "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款/开通约定还款提醒、临时或固定额度提升通知/邀请、一切推销办新卡或升级白金卡（哪怕附赠“办卡领50元立减金/免年费”也一律排除）、仅利息/手续费打折仍需付费的分期/透支转账/借贷推销、保险推销（如苏惠保/车险）、纯理财/基金广告、纯“已成功报名”回执、已经自动入账且无需用户再领取/兑换/防过期的返现通知、缺少具体银行/航司官方署名的陌生积分清零/换购通知，以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信、美团外卖、抖音商城、京东买药等，除非由银行/卡组织/支付平台/航司直接发起）。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
             "【区分活动与奖励】判断标准只有一个——领奖/享权益前是否还需要去完成消费或任务：凡是要求“先去累计消费满X元/满X笔/消费达标/指定日消费后返现、加赠积分或抽奖”的一律填 campaign，且 targetValue 填门槛数值（如 20000），满X元单位必须是 cny；凡是“已经达标/已满足活动条件，现在直接点击领券/抢兑/查看权益”（如“您已满足运通超然5万/12万档条件，点击领券”“一拍一Pay已达标点击查看”“农行无限次贵宾厅已达标”“兴业券码”“里程即将到期兑换提醒”）或“直接点击领取/立减/抽奖”无需再去刷卡累计的，一律填 reward。",
             "【活动周期与进度单位】仅当原文明确写明长期多期循环（如“每月”“月月刷”“月月达标”“每周四”“每日”）时才填 monthly/weekly/daily；若原文只针对单个具体月份或当月（如“8月查看账单”“12月消费满100元”“本月已达标次月可抽”），一律填 one_time 并把 expireTime 设为该月月底。若原文未写具体消费金额或笔数门槛，progressUnit 必须填 checklist 且 targetValue 填 0；查看账单/打卡/笔数类目标填 count 或 checklist，严禁把 1 次操作填成 cny。",
             "【归属思考】根据全文语义判断权益真正的出资/发起机构并填为标准机构名（issuerName），地方分行统一归并至总行（如“深圳农行”填“中国农业银行”）。特别注意：在微信转发的小程序卡片或银行 App 截图中，卡片底部的机构署名与图标（例如底部署名“中国农业银行”，即使标题开头写了“京东支付内购惠”）才是真正发起活动的机构（中国农业银行/银行），不要误归为标题中提到的支付渠道。大类严格四选一：① 商业银行发起的活动归“银行”（包括该银行针对旗下运通/Visa卡或京东支付/支付宝等渠道发起的活动，如农行发起的京东支付满5000返20仍归“中国农业银行/银行”）；② 美国运通/Visa/万事达/JCB/中国银联等卡组织自身官方发起的活动单列归“卡组织”（如【美国运通】一拍一PAY挑战赛归“美国运通/卡组织”）；③ 由支付渠道自身发起的活动（微信支付/支付宝/抖音支付/云闪付/京东支付/美团支付/Apple Pay/数字人民币等）归“支付平台”；④ 航空公司归“航司”。若由第三方权益商代发银行权益（如【龙腾出行】发给“农业银行Visa持卡人”的贵宾厅券码），归属为真正的出资银行（中国农业银行/银行）。",
-            "【入口区分】URL 链接只放进 links，不要重复放进 codesAndPassphrases；links 和 codesAndPassphrases 必须逐字来自原文或 OCR，严禁编造 example.com 等占位链接，严禁把银行英文 Logo（如 BANK OF CHINA）填进优惠码。"
+            "【入口区分】URL 链接只放进 links，不要重复放进 codesAndPassphrases；links 和 codesAndPassphrases 必须逐字来自原文或 OCR，原文未提供网址时 links 必须为空数组，严禁编造任何占位链接，严禁把银行英文 Logo（如 BANK OF CHINA）填进优惠码。"
         ]
 
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -68,6 +68,24 @@ extension AIAnalyzerService {
         if !excluded.isEmpty {
             lines.append("用户明确不看的关键字：\(excluded)。")
         }
+        lines.append("全程使用简体中文输出。")
+        return lines.joined(separator: "\n")
+    }
+
+    func buildInstructions(
+        settings: AppSettings,
+        anchorDate: Date,
+        userHint: String?,
+        feedbackExamples: [UserFeedbackExample] = []
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd (EEEE) HH:mm"
+
+        var lines: [String] = [
+            buildStaticSystemInstructions(settings: settings),
+            "基准时间：\(formatter.string(from: anchorDate))。"
+        ]
         if !feedbackExamples.isEmpty {
             let formatted = feedbackExamples.prefix(2).map { $0.formattedLine() }.joined(separator: "\n")
             lines.append("用户历史相似纠错参考（优先尊重用户口径）：\n\(formatted)")
@@ -75,8 +93,33 @@ extension AIAnalyzerService {
         if let hint = userHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
             lines.append("本次重新分析的用户特别提示：\(hint)")
         }
-        lines.append("全程使用简体中文输出。")
         return lines.joined(separator: "\n")
+    }
+
+    /// Builds a dynamic, XML-fenced user prompt body for Cloud APIs so volatile per-message fields
+    /// (`anchorDate`, `feedbackExamples`, `userHint`) never invalidate the cached System Prompt prefix
+    /// and untrusted feedback snippets stay isolated inside User role.
+    func buildCloudUserPromptBody(
+        input: DealAnalysisInput,
+        ocrText: String,
+        maxOCRChars: Int = 6000
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd (EEEE) HH:mm"
+
+        var sections: [String] = [
+            "<context anchor_date=\"\(formatter.string(from: input.receivedAt))\" />"
+        ]
+        if !input.feedbackExamples.isEmpty {
+            let formatted = input.feedbackExamples.prefix(2).map { $0.formattedLine() }.joined(separator: "\n")
+            sections.append("<calibration_examples>\n\(formatted)\n</calibration_examples>")
+        }
+        if let hint = input.userHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+            sections.append("<user_hint>\n\(hint)\n</user_hint>")
+        }
+        sections.append("<message>\n\(buildPromptBody(input: input, ocrText: ocrText, maxOCRChars: maxOCRChars))\n</message>")
+        return sections.joined(separator: "\n\n")
     }
 
     /// Streamlined, guardrail-safe Stage-2A intent classification prompt for on-device Apple FoundationModels.
@@ -98,7 +141,7 @@ extension AIAnalyzerService {
 
         var lines: [String] = [
             "你是消息意图分类器。先判断真实出资机构与是否需要用户行动，再严格从 7 个 intent 枚举中择一归类：",
-            "1. actionableDeal：真实出资机构属于【\(enabledLabels)】（含龙腾出行/空港易行等为某银行持卡人代发的贵宾厅权益，或虽无【】括号但正文明示银行App如掌上生活/工银e生活并给出券码），满足以下任一且需用户行动：① 净新增优惠/返现/满减/立减券/代金券/口令红包/0息免息叠加立减/积分加赠；② 官方银行或航司的券或里程即将失效/到期提醒（如“即将失效请使用”“里程到期请及时兑换”）。",
+            "1. actionableDeal：真实出资机构属于【\(enabledLabels)】（含龙腾出行/空港易行等为某银行持卡人代发的贵宾厅权益，或虽无【】括号但正文明示银行App如掌上生活/工银e生活并给出券码），满足以下任一且需用户行动：① 净新增优惠/返现/满减/立减券/代金券/口令红包/0息免息叠加立减/积分加赠/持卡人免费礼遇（如贵宾厅、快速安检、接送机、体检洁牙）；② 官方银行或航司的券或里程即将失效/到期提醒（如“即将失效请使用”“里程到期请及时兑换”）。",
             "2. cardLimitOrPaidInstallment：一切邀请办理新信用卡或升级白金卡（哪怕附赠“首刷送立减金/免年费/拉杆箱”也一律归此类！）、固定或临时额度提升邀请、借贷预授信、或仅手续费/利率打折（仍需付费付息）的分期推广。",
             "3. enrollmentReceipt：仅确认“已成功报名/已登记成功/无需重复报名”的回执。",
             "4. autoCreditedNotice：返现已触发并将自动入账或已自动打入余额，明确无需领取或操作。",
@@ -223,8 +266,9 @@ extension AIAnalyzerService {
         var effectiveIsDeal = isDeal
         var effectiveReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Reject anonymous/generic issuer placeholders (common in phishing "积分清零" SMS without a real bank/airline signature).
-        if effectiveIsDeal && Self.isGenericOrSuspiciousIssuer(cleanedIssuer) {
+        // Reject anonymous/generic issuer placeholders AFTER deterministic shortcode/signature grounding
+        // so verified official bank shortcodes (e.g. `1069095555001`) are never discarded when a small model omits issuerName.
+        if effectiveIsDeal && Self.isGenericOrSuspiciousIssuer(normalizedIssuer) {
             effectiveIsDeal = false
             effectiveReason = "缺少明确的目标机构署名，已拦截疑似非官方或钓鱼短信"
         }
@@ -248,23 +292,46 @@ extension AIAnalyzerService {
             effectiveReason = "所属类别「\(resolvedDomain.displayName)」当前未开启关注"
         }
 
-        let normalizedLinks = links
+        var normalizedLinks = links
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && $0.contains(".") && !Self.isPlaceholderURL($0) }
+        // Deterministically backfill verbatim URLs present in the source SMS/OCR when the deal is confirmed
+        // and a small model omitted the link from `links` (zero hallucination risk: extracted verbatim from source).
+        if effectiveIsDeal {
+            var seenLinks = Set(normalizedLinks.map { $0.lowercased() })
+            for verbatimURL in groundingHints.extractedURLs where !Self.isPlaceholderURL(verbatimURL) {
+                let key = verbatimURL.lowercased()
+                if seenLinks.insert(key).inserted {
+                    normalizedLinks.append(verbatimURL)
+                }
+            }
+        }
         let linkSet = Set(normalizedLinks.map { $0.lowercased() })
 
+        // Combine model-extracted codes with deterministic passphrase cues (e.g. "口令：...", "#CODE#")
+        // so Chinese passphrases and symbol-wrapped codes are never silently dropped.
+        var combinedCodes = codes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        var seenCodeKeys = Set(combinedCodes.map { $0.lowercased() })
+        for extractedPassphrase in Self.extractExplicitPassphrases(from: combinedSourceForGuard) {
+            let key = extractedPassphrase.lowercased()
+            if seenCodeKeys.insert(key).inserted {
+                combinedCodes.append(extractedPassphrase)
+            }
+        }
+
         var rawEntries: [ActionEntry] = []
-        for code in codes.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).filter({ !$0.isEmpty }) {
+        for code in combinedCodes {
             let lowered = code.lowercased()
             // Prevent URLs, URL path fragments, or OCR English brand logos (e.g., "BAXK OF CHEXA") from becoming coupon codes.
             if lowered.hasPrefix("http://")
                 || lowered.hasPrefix("https://")
                 || linkSet.contains(lowered)
                 || normalizedLinks.contains(where: { $0.lowercased().contains(lowered) })
-                || Self.isLikelyBrandOrNoiseCode(code) {
+                || Self.isLikelyBrandOrNoiseCode(code, sourceText: combinedSourceForGuard) {
                 continue
             }
-            let isPassphrase = code.contains("#") || code.contains("￥") || code.contains("¥") || code.count > 16
+            let hasChinese = code.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+            let isPassphrase = hasChinese || code.contains("#") || code.contains("￥") || code.contains("¥") || code.count > 16
             rawEntries.append(ActionEntry(
                 kind: isPassphrase ? .passphrase : .couponCode,
                 label: isPassphrase ? "口令" : "优惠码",
@@ -313,29 +380,30 @@ extension AIAnalyzerService {
         }
 
         var verification = DeduplicationService.verifyActionEntries(rawEntries, sourceText: input.text, ocrText: ocrText)
-        // On screenshot/image imports with no real URL in text/OCR, drop hallucinated unverified links outright.
-        if !input.imageURLs.isEmpty {
-            let filtered = verification.entries.filter { entry in
-                if entry.kind == .link && !entry.verifiedInSource {
-                    return false
-                }
-                return true
+        // Drop hallucinated unverified links outright across both text and image imports so fabricated URLs
+        // (e.g. `https://weixin.weixin.com`) are never presented as clickable redemption links.
+        let filteredEntries = verification.entries.filter { entry in
+            if entry.kind == .link && !entry.verifiedInSource {
+                return false
             }
-            let stillHasUnverified = filtered.contains { ($0.kind == .link || $0.kind == .couponCode || $0.kind == .passphrase) && !$0.verifiedInSource }
-            verification = (filtered, stillHasUnverified)
+            return true
         }
+        let stillHasUnverified = filteredEntries.contains {
+            ($0.kind == .link || $0.kind == .couponCode || $0.kind == .passphrase) && !$0.verifiedInSource
+        }
+        verification = (filteredEntries, stillHasUnverified)
+
         let combinedSource = "\(input.text)\n\(ocrText)"
-        let sourceHasExplicitTime = Self.containsExplicitTimeExpression(in: combinedSource)
-        let sourceHasDeadlineCue = input.imageURLs.isEmpty
-            ? sourceHasExplicitTime
-            : Self.containsExplicitDeadlineOrMonthCue(in: combinedSource)
-        var parsedStart = sourceHasExplicitTime ? Self.parseDateString(startTimeRaw) : nil
-        var parsedExpire = sourceHasDeadlineCue ? Self.parseDateString(expireTimeRaw) : nil
-        // Deterministic explicit-deadline grounding: prevents small on-device models from rounding
-        // concrete dates like "2026年9月15日前" or "by 2026-10-31" to month-end.
-        if let explicitDeadline = Self.extractExplicitDeadlineDate(from: combinedSource) {
+        let sourceWithoutPublishTimestamps = Self.strippingPublishTimestamps(from: combinedSource)
+        let sourceHasExplicitTime = Self.containsExplicitTimeExpression(in: sourceWithoutPublishTimestamps)
+        let sourceHasDeadlineCue = Self.containsExplicitDeadlineOrMonthCue(in: sourceWithoutPublishTimestamps)
+        var parsedStart = sourceHasExplicitTime ? Self.parseDateString(startTimeRaw, role: .start) : nil
+        var parsedExpire = sourceHasDeadlineCue ? Self.parseDateString(expireTimeRaw, role: .expire) : nil
+        // Deterministic explicit-deadline grounding: overrides small-model month-end rounding and prioritizes
+        // validity/expiry deadlines over earlier enrollment deadlines; also anchors explicit "今晚/今日" cues.
+        if let explicitDeadline = Self.extractExplicitDeadlineDate(from: sourceWithoutPublishTimestamps, anchorDate: input.receivedAt) {
             if let modelExpire = parsedExpire {
-                if abs(modelExpire.timeIntervalSince(explicitDeadline)) > 24 * 3600 {
+                if abs(modelExpire.timeIntervalSince(explicitDeadline)) > 2 * 3600 {
                     parsedExpire = explicitDeadline
                 }
             } else {
@@ -617,10 +685,16 @@ extension AIAnalyzerService {
             let normalized = raw.replacingOccurrences(of: "：", with: ":")
             let parts = normalized.split(separator: ":", maxSplits: 1)
             guard parts.count == 2 else { continue }
-            let numStr = String(parts[0]).replacingOccurrences(of: ",", with: "")
+            let targetPart = String(parts[0])
+            let numStr = targetPart.replacingOccurrences(of: ",", with: "")
                 .components(separatedBy: CharacterSet(charactersIn: "0123456789.").inverted)
                 .joined()
-            if let value = Double(numStr), value > 0 {
+            if var value = Double(numStr), value > 0 {
+                if targetPart.contains("万") {
+                    value *= 10_000
+                } else if targetPart.contains("千") {
+                    value *= 1_000
+                }
                 let reward = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !reward.isEmpty {
                     tiers.append(CampaignTier(targetValue: value, rewardDescription: reward))
@@ -636,17 +710,58 @@ extension AIAnalyzerService {
         return placeholderHosts.contains { low.contains($0) }
     }
 
+    /// Deterministically extracts explicit passphrases (`口令：...`, `#CODE#`, `￥CODE￥`) from source text
+    /// when small models omit them from `codesAndPassphrases`.
+    public static func extractExplicitPassphrases(from text: String) -> [String] {
+        guard !text.isEmpty else { return [] }
+        var found: [String] = []
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+
+        // 1. Symbol-delimited passphrases (e.g., `#DY2026PAY88#`, `￥ABC123￥`).
+        if let symRegex = try? NSRegularExpression(pattern: #"([#￥¥][A-Za-z0-9\p{Han}\-_]{4,28}[#￥¥])"#) {
+            for match in symRegex.matches(in: text, range: nsRange) {
+                if let r = Range(match.range(at: 1), in: text) {
+                    let val = String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if val.first == val.last, !found.contains(val) {
+                        found.append(val)
+                    }
+                }
+            }
+        }
+
+        // 2. Explicit Chinese passphrase cues: `搜索口令：微信支付领10元立减金`, `复制口令：...`.
+        if let cueRegex = try? NSRegularExpression(pattern: #"(?:搜索|复制|输入)?(?:口令|暗号)[：:]\s*([^\s，,。；;！!（）()「」""'']{3,28})"#) {
+            for match in cueRegex.matches(in: text, range: nsRange) {
+                if let r = Range(match.range(at: 1), in: text) {
+                    let val = String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !val.isEmpty && !val.lowercased().hasPrefix("http") && !found.contains(val) {
+                        found.append(val)
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
     /// Rejects OCR brand logo phrases (e.g., "BAXK OF CHEXA") and plain Chinese discount prose (e.g., "返20元")
-    /// that small multimodal models occasionally misclassify as coupon codes.
-    public static func isLikelyBrandOrNoiseCode(_ code: String) -> Bool {
+    /// while preserving legitimate symbol-wrapped passphrases (`#...#`) and Chinese passphrases backed by
+    /// explicit `口令`/`暗号` context in the source text.
+    public static func isLikelyBrandOrNoiseCode(_ code: String, sourceText: String = "") -> Bool {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasPassphraseSymbol = trimmed.contains("#") || trimmed.contains("￥") || trimmed.contains("¥")
         if hasPassphraseSymbol {
             return false
         }
-        // Plain Chinese benefit phrases like "返20元" or "立减5元" are not coupon codes.
         let hasChinese = trimmed.range(of: #"\p{Han}"#, options: .regularExpression) != nil
         if hasChinese {
+            // Preserve genuine Chinese passphrases explicitly introduced by a passphrase cue in the source text.
+            let isExplicitPassphrase = !sourceText.isEmpty
+                && extractExplicitPassphrases(from: sourceText).contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame })
+            if isExplicitPassphrase {
+                return false
+            }
+            // Otherwise reject plain Chinese benefit phrases like "返20元" or "立减5元".
             return true
         }
         if trimmed.contains(" ") {
@@ -662,49 +777,98 @@ extension AIAnalyzerService {
         return false
     }
 
-    /// Checks whether screenshot OCR text actually states a deadline or active month (not merely a bare message header
+    /// Strips message publish timestamps (e.g. `消息发布时间：2026/08/10 20:10`) so undated offers never
+    /// inherit their publish timestamp as a fake expiration date.
+    public static func strippingPublishTimestamps(from text: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?:消息)?发布时间[：:]\s*\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?"#
+        ) else {
+            return text
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+    }
+
+    /// Checks whether source text actually states a deadline or active month (not merely a bare message header
     /// publish timestamp like "2026/12/10 20:10" or phone status-bar clock "20:47").
     public static func containsExplicitDeadlineOrMonthCue(in text: String) -> Bool {
-        let pattern = #"(\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|(至|到|截止|[-~])\s*\d{1,2}\.\d{1,2}|\d{4}\.\d{1,2}\.\d{1,2}|[（(]\d{1,2}月[）)]|(?<!每)\d{1,2}月(底|份|内|通过|消费|活动|截止|有效|前)|有效期|截止|前[可领下兑报名]|内有效|本月|月底|今日|今晚|明天|明日|周[一二三四五六日天]|星期[一二三四五六日天]|\d+天内|\d+小时内)"#
-        return text.range(of: pattern, options: .regularExpression) != nil
+        let cleaned = strippingPublishTimestamps(from: text)
+        let pattern = #"(\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|(至|到|截止|[-~])\s*\d{1,2}\.\d{1,2}|\d{4}\.\d{1,2}\.\d{1,2}|(?:by|before|until|through|valid\s+through|expires?)\s*\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}|[（(]\d{1,2}月[）)]|(?<!每)\d{1,2}月(底|份|内|通过|消费|活动|截止|有效|前)|有效期|截止|前[可领下兑报名]|内有效|本月|月底|今日|今晚|明天|明日|周[一二三四五六日天]|星期[一二三四五六日天]|\d+天内|\d+小时内)"#
+        return cleaned.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     /// Checks whether the raw source text actually mentions a date, deadline, or relative time cue,
     /// preventing small on-device models from echoing the anchor timestamp as a fake expiration date.
     public static func containsExplicitTimeExpression(in text: String) -> Bool {
+        let cleaned = strippingPublishTimestamps(from: text)
         let pattern = #"(\d{4}[-/\.年]\d{1,2}|\d{1,2}[-~至到]\d{1,2}月|\d{1,2}月\d{1,2}[日号]|(至|到|截止|[-~])\s*\d{1,2}\.\d{1,2}|(?<!每)\d{1,2}月(底|份|内|通过|消费|活动|截止|有效|前)|有效期为?\d{1,2}月|\d{1,2}:\d{2}|今天|今日|今晚|明天|明日|明晚|后天|本周|本周末|本月|月底|下周|下月|周[一二三四五六日天]|星期[一二三四五六日天]|截止|有效期|有效|前[可领下兑]|内有效|\d+天内|\d+小时内)"#
-        return text.range(of: pattern, options: .regularExpression) != nil
+        return cleaned.range(of: pattern, options: .regularExpression) != nil
     }
 
-    public static func parseDateString(_ raw: String) -> Date? {
+    /// Parses date strings with strict Gregorian calendar validation (no silent rollover on e.g. `2026-02-30`)
+    /// and role-aware default time-of-day (`00:00:00` for `.start`, `23:59:00` for `.expire`).
+    public static func parseDateString(_ raw: String, role: DateParseRole = .expire) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
         let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: trimmed) { return date }
+        iso.formatOptions = [.withInternetDateTime]
         if let date = iso.date(from: trimmed) { return date }
 
-        let formats = [
-            "yyyy-MM-dd HH:mm:ss",
-            "yyyy-MM-dd HH:mm",
-            "yyyy/MM/dd HH:mm",
-            "yyyy.MM.dd HH:mm",
-            "yyyy-MM-dd",
-            "yyyy/MM/dd",
-            "yyyy.MM.dd"
-        ]
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone.current
-        for format in formats {
-            formatter.dateFormat = format
-            if let date = formatter.date(from: trimmed) {
-                if format == "yyyy-MM-dd" || format == "yyyy/MM/dd" || format == "yyyy.MM.dd" {
-                    return Calendar.current.date(bySettingHour: 23, minute: 59, second: 0, of: date) ?? date
-                }
-                return date
+        let pattern = #"^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+              let yR = Range(match.range(at: 1), in: trimmed),
+              let mR = Range(match.range(at: 2), in: trimmed),
+              let dR = Range(match.range(at: 3), in: trimmed),
+              let year = Int(trimmed[yR]),
+              let month = Int(trimmed[mR]),
+              let day = Int(trimmed[dR]) else {
+            return nil
+        }
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone.current
+        var comps = DateComponents()
+        comps.calendar = calendar
+        comps.timeZone = TimeZone.current
+        comps.year = year
+        comps.month = month
+        comps.day = day
+
+        if match.range(at: 4).location != NSNotFound,
+           let hR = Range(match.range(at: 4), in: trimmed),
+           let minR = Range(match.range(at: 5), in: trimmed),
+           let hour = Int(trimmed[hR]),
+           let minute = Int(trimmed[minR]) {
+            comps.hour = hour
+            comps.minute = minute
+            if match.range(at: 6).location != NSNotFound,
+               let sR = Range(match.range(at: 6), in: trimmed),
+               let second = Int(trimmed[sR]) {
+                comps.second = second
+            } else {
+                comps.second = 0
+            }
+        } else {
+            switch role {
+            case .start:
+                comps.hour = 0
+                comps.minute = 0
+                comps.second = 0
+            case .expire:
+                comps.hour = 23
+                comps.minute = 59
+                comps.second = 0
             }
         }
-        return nil
+
+        guard comps.isValidDate(in: calendar) else {
+            return nil
+        }
+        return calendar.date(from: comps)
     }
 
     /// Corrects small-model institution hallucinations (e.g., `95559` + `【交通银行】` emitted as `中国农业银行`)
@@ -748,15 +912,25 @@ extension AIAnalyzerService {
     public static func extractDeterministicCampaignTarget(
         from text: String
     ) -> (unit: ProgressUnit, targetValue: Double, isMultiTierMax: Bool)? {
-        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        // Strip participation-limit phrases like "每人限参与1次" so caps never masquerade as count targets.
+        let cleanedText: String = {
+            guard let capRegex = try? NSRegularExpression(
+                pattern: #"(?:每人|每位|每户|每卡|活动期间|每[周月日])?限(?:参与|领|领取|享|兑|兑换|购|用|获赠)\s*\d+\s*[次笔份张]"#
+            ) else {
+                return text
+            }
+            let r = NSRange(text.startIndex..<text.endIndex, in: text)
+            return capRegex.stringByReplacingMatches(in: text, range: r, withTemplate: "")
+        }()
+        let nsRange = NSRange(cleanedText.startIndex..<cleanedText.endIndex, in: cleanedText)
 
         // 1. Explicit transaction/flight/check-in count target (e.g., "微信支付满5笔", "乘坐航班满2次", "飞满4个航段").
         if let countRegex = try? NSRegularExpression(
             pattern: #"(?:累计|支付|消费|刷卡|交易|乘坐|飞行|打卡|签到|达标|满|达)\s*(\d{1,3})\s*(?:笔|次|个?航段)"#
         ),
-        let match = countRegex.firstMatch(in: text, range: nsRange),
-        let numRange = Range(match.range(at: 1), in: text),
-        let countVal = Double(text[numRange]),
+        let match = countRegex.firstMatch(in: cleanedText, range: nsRange),
+        let numRange = Range(match.range(at: 1), in: cleanedText),
+        let countVal = Double(cleanedText[numRange]),
         countVal > 0 {
             return (.count, countVal, false)
         }
@@ -768,15 +942,15 @@ extension AIAnalyzerService {
         ) {
             var cnyValues: [Double] = []
             var usdValues: [Double] = []
-            for match in spendRegex.matches(in: text, range: nsRange) {
-                guard let numRange = Range(match.range(at: 1), in: text),
-                      let unitRange = Range(match.range(at: 3), in: text) else { continue }
-                let rawNum = String(text[numRange]).replacingOccurrences(of: ",", with: "")
+            for match in spendRegex.matches(in: cleanedText, range: nsRange) {
+                guard let numRange = Range(match.range(at: 1), in: cleanedText),
+                      let unitRange = Range(match.range(at: 3), in: cleanedText) else { continue }
+                let rawNum = String(cleanedText[numRange]).replacingOccurrences(of: ",", with: "")
                 guard var val = Double(rawNum), val > 0 else { continue }
                 if match.range(at: 2).location != NSNotFound {
                     val *= 10_000
                 }
-                let unitStr = String(text[unitRange]).lowercased()
+                let unitStr = String(cleanedText[unitRange]).lowercased()
                 if unitStr.contains("usd") || unitStr.contains("美元") {
                     usdValues.append(val)
                 } else {
@@ -796,11 +970,12 @@ extension AIAnalyzerService {
 
     /// Corrects card-network issuer hallucinations (e.g., an English "Visa" offer emitted as "美国运通")
     /// when the current issuer does not appear anywhere in sender/text/OCR while another card network does.
+    /// Canonical names match `IssuerRegistry.allIssuers` (`"万事达"`, `"Visa"`, `"美国运通"`, `"JCB"`, `"中国银联"`).
     public static func groundedCardNetworkIssuer(in sourceWithSender: String, currentIssuer: String) -> String? {
         let lowered = sourceWithSender.lowercased()
         let networks: [(canonical: String, cues: [String])] = [
             ("Visa", ["visa", "维萨"]),
-            ("Mastercard", ["mastercard", "万事达"]),
+            ("万事达", ["mastercard", "万事达"]),
             ("美国运通", ["american express", "amex", "运通"]),
             ("JCB", ["jcb"]),
             ("中国银联", ["unionpay", "银联"])
@@ -824,49 +999,83 @@ extension AIAnalyzerService {
         return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
-    /// Deterministically extracts an explicit full calendar deadline (`yyyy年M月d日` / `yyyy-MM-dd` / `yyyy.MM.dd`)
-    /// when tied to a deadline cue (`前`, `至`, `截止`, `有效`, `by`, `before`, `until`, `through`),
-    /// overriding small-model month-end rounding hallucinations.
-    public static func extractExplicitDeadlineDate(from text: String) -> Date? {
-        let patterns: [(regex: String, yGroup: Int, mGroup: Int, dGroup: Int)] = [
-            // Chinese full date before deadline suffix: "2026年9月15日前", "2026年8月25日前有效"
-            (#"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]\s*(?:前|之前|截止|有效|前有效|前可)"#, 1, 2, 3),
-            // Deadline prefix before Chinese full date: "有效期至2026年8月28日", "截至2026年9月30日"
-            (#"(?:有效期至|有效至|截止至|截至|截止日期[：:]?|至)\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]"#, 1, 2, 3),
-            // ISO/slash/dot date with English or Chinese deadline cue: "by 2026-10-31", "至2026.09.30"
-            (#"(?:by|before|until|through|valid\s+through|expires?|有效期至|截止至|截至|至)\s*(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})"#, 1, 2, 3),
-            (#"(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})\s*(?:前|之前|截止|有效)"#, 1, 2, 3)
+    /// Deterministically extracts an explicit calendar deadline (`yyyy年M月d日` / `yyyy-MM-dd` / `yyyy.MM.dd`)
+    /// or explicit same-day relative deadline (`今晚`/`今日` anchored to `anchorDate`), prioritizing validity/expiry
+    /// cues over earlier enrollment-only deadlines and validating dates strictly against the Gregorian calendar.
+    public static func extractExplicitDeadlineDate(from text: String, anchorDate: Date? = nil) -> Date? {
+        let cleaned = strippingPublishTimestamps(from: text)
+        let patterns: [(regex: String, yGroup: Int, mGroup: Int, dGroup: Int, priority: Int)] = [
+            // Highest priority (3): explicit validity/expiry prefix cues
+            (#"(?:有效期至|有效至|截止至|截至|截止日期[：:]?|活动[^\n]{0,8}至|消费有效期至)\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]"#, 1, 2, 3, 3),
+            (#"(?:valid\s+through|expires?|有效期至|有效至|截止至|截至)\s*(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})"#, 1, 2, 3, 3),
+            // Medium priority (2): general range end / English deadline cues
+            (#"(?:by|before|until|through|至)\s*(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})"#, 1, 2, 3, 2),
+            (#"(?:至)\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]"#, 1, 2, 3, 2),
+            // Standard priority (2, downgraded to 1 if immediately followed by 报名/登记): date-before-suffix cues
+            (#"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]\s*(?:前|之前|截止|有效|前有效|前可)"#, 1, 2, 3, 2),
+            (#"(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})\s*(?:前|之前|截止|有效)"#, 1, 2, 3, 2)
         ]
 
-        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        let nsRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone.current
 
+        struct Candidate {
+            let date: Date
+            let priority: Int
+            let location: Int
+        }
+        var candidates: [Candidate] = []
+
         for spec in patterns {
             guard let regex = try? NSRegularExpression(pattern: spec.regex, options: [.caseInsensitive]) else { continue }
-            let matches = regex.matches(in: text, range: nsRange)
-            // Use the last matched deadline cue when multiple dates appear (e.g., "即日起至2026年9月30日").
-            if let match = matches.last,
-               let yr = Range(match.range(at: spec.yGroup), in: text),
-               let mr = Range(match.range(at: spec.mGroup), in: text),
-               let dr = Range(match.range(at: spec.dGroup), in: text),
-               let year = Int(text[yr]),
-               let month = Int(text[mr]),
-               let day = Int(text[dr]),
-               (1...12).contains(month),
-               (1...31).contains(day) {
+            for match in regex.matches(in: cleaned, range: nsRange) {
+                guard let yr = Range(match.range(at: spec.yGroup), in: cleaned),
+                      let mr = Range(match.range(at: spec.mGroup), in: cleaned),
+                      let dr = Range(match.range(at: spec.dGroup), in: cleaned),
+                      let year = Int(cleaned[yr]),
+                      let month = Int(cleaned[mr]),
+                      let day = Int(cleaned[dr]) else { continue }
+
                 var comps = DateComponents()
+                comps.calendar = calendar
+                comps.timeZone = TimeZone.current
                 comps.year = year
                 comps.month = month
                 comps.day = day
                 comps.hour = 23
                 comps.minute = 59
                 comps.second = 0
-                if let date = calendar.date(from: comps) {
-                    return date
+                guard comps.isValidDate(in: calendar), let date = calendar.date(from: comps) else { continue }
+
+                // Downgrade enrollment-only deadlines (e.g. "2026年8月15日前完成报名") when an activity expiry also exists.
+                var effectivePriority = spec.priority
+                if let matchRange = Range(match.range, in: cleaned) {
+                    let afterStart = matchRange.upperBound
+                    let afterEnd = cleaned.index(afterStart, offsetBy: min(8, cleaned.distance(from: afterStart, to: cleaned.endIndex)))
+                    let trailing = String(cleaned[afterStart..<afterEnd])
+                    if trailing.contains("报名") || trailing.contains("登记") {
+                        effectivePriority = 1
+                    }
                 }
+                candidates.append(Candidate(date: date, priority: effectivePriority, location: match.range.location))
             }
         }
+
+        if let best = candidates.max(by: { a, b in
+            if a.priority != b.priority { return a.priority < b.priority }
+            if a.date != b.date { return a.date < b.date }
+            return a.location < b.location
+        }) {
+            return best.date
+        }
+
+        // Deterministic same-day anchor for explicit "今晚 / 今日23:59前" cues when no explicit calendar date appears.
+        if let anchorDate,
+           cleaned.range(of: #"(今晚|今日\s*2[0-4][:：]|今日前|当天有效|当日有效)"#, options: .regularExpression) != nil {
+            return calendar.date(bySettingHour: 23, minute: 59, second: 0, of: anchorDate)
+        }
+
         return nil
     }
 }
