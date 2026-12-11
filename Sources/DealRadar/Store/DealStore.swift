@@ -632,59 +632,30 @@ public final class DealStore {
         }
     }
 
-    // MARK: - Way 2: Auto-Complete Related Campaigns on Reward/Completion Notice
+    // MARK: - Unified Deal Ingestion Side-Effects
 
     @discardableResult
-    private func autoCompleteMatchingCampaign(
-        for incoming: DealItem,
-        completionHint: String,
-        isCompletionNotice: Bool
+    private func applyIngestionSideEffects(
+        _ outcome: DealIngestionPipeline.Outcome,
+        notifyUser: Bool
     ) -> String? {
-        let textSignalsCompletion = isCompletionNotice
-            || incoming.rawText.contains("已达标")
-            || incoming.rawText.contains("达标档位")
-            || incoming.rawText.contains("活动达标")
-            || incoming.rawText.contains("已完成活动")
-
-        guard textSignalsCompletion else { return nil }
-        guard let matched = DeduplicationService.findMatchingActiveCampaign(
-            issuerName: incoming.issuerName,
-            completionHint: completionHint,
-            incomingTitle: incoming.title,
-            incomingRawText: incoming.rawText,
-            in: deals
-        ),
-        matched.id != incoming.id,
-        let idx = deals.firstIndex(where: { $0.id == matched.id }) else {
-            return nil
+        if let dealToPersist = outcome.dealToPersist {
+            try? database.upsertDeal(dealToPersist)
         }
-
-        var details = deals[idx].campaign ?? CampaignDetails(rewardDescription: deals[idx].benefitSummary)
-        let target = details.effectiveTarget
-        if target > 0 {
-            details.currentValue = max(details.currentValue, target)
+        if let completedCampaign = outcome.autoCompletedCampaign {
+            try? database.upsertDeal(completedCampaign)
+            if completedCampaign.status == .used {
+                notifications.cancelReminders(for: completedCampaign.id)
+            }
         }
-        let hasImmediateVoucher = incoming.offerKind == .reward && !incoming.actionEntries.isEmpty
-        details.stage = hasImmediateVoucher ? .completed : .awaitingPayout
-        if !details.linkedRewardDealIDs.contains(incoming.id) {
-            details.linkedRewardDealIDs.append(incoming.id)
+        if outcome.shouldNotifyNewDeal && notifyUser && settings.notifyNewDeals,
+           case .inserted(let deal) = outcome.action {
+            notifications.notifyNewDeal(deal)
         }
-        details.progressHistory.insert(
-            ProgressEntry(
-                valueAfter: details.currentValue,
-                note: "识别到达标消息「\(incoming.title)」，已自动标记达标",
-                sourceLabel: "达标消息自动完成"
-            ),
-            at: 0
-        )
-
-        deals[idx].campaign = details
-        if hasImmediateVoucher {
-            deals[idx].status = .used
-            notifications.cancelReminders(for: matched.id)
+        if let reminderDeal = outcome.dealToScheduleReminder {
+            notifications.scheduleExpiryReminder(for: reminderDeal, leadHours: settings.expiryReminderLeadTime.rawValue)
         }
-        try? database.upsertDeal(deals[idx])
-        return deals[idx].title
+        return outcome.autoCompletedCampaign?.title
     }
 
     // MARK: - Messages Auto-Monitoring
@@ -714,21 +685,31 @@ public final class DealStore {
         isMonitoringPollActive = true
         defer { isMonitoringPollActive = false }
 
-        let cursor = database.loadLastMessageRowID() ?? ((try? messagesReader.latestRowID()) ?? 0)
-        guard let newMessages = try? messagesReader.fetchMessages(afterRowID: cursor, limit: 50),
-              !newMessages.isEmpty else {
-            return
-        }
+        var cursor = database.loadLastMessageRowID() ?? ((try? messagesReader.latestRowID()) ?? 0)
+        let pageSize = 100
+        let maxPagesPerPoll = 10
 
-        var maxRowID = cursor
-        for message in newMessages {
-            maxRowID = max(maxRowID, message.rowID)
-            let outcome = await processIncomingMessage(message, rescanMode: .unscannedAndFailed, notifyUser: true)
-            if case .foundDeal = outcome {
-                globalErrorBanner = nil
+        for _ in 0..<maxPagesPerPoll {
+            guard settings.messagesMonitoringEnabled, scanProgress == nil else { break }
+            guard let newMessages = try? await messagesReader.fetchMessagesAsync(afterRowID: cursor, limit: pageSize),
+                  !newMessages.isEmpty else {
+                break
+            }
+
+            var maxRowID = cursor
+            for message in newMessages {
+                maxRowID = max(maxRowID, message.rowID)
+                let outcome = await processIncomingMessage(message, rescanMode: .unscannedAndFailed, notifyUser: true)
+                if case .foundDeal = outcome {
+                    globalErrorBanner = nil
+                }
+            }
+            cursor = maxRowID
+            try? database.saveLastMessageRowID(cursor)
+            if newMessages.count < pageSize {
+                break
             }
         }
-        try? database.saveLastMessageRowID(maxRowID)
     }
 
     // MARK: - Manual Batch Rescan
@@ -748,14 +729,20 @@ public final class DealStore {
         batchScanTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let messages = try messagesReader.fetchMessages(from: startDate, to: endDate, limit: 500_000)
+                scanProgress = ScanProgress(total: 0, completed: 0, newlyFound: 0, isPaused: false, statusLabel: "正在读取信息库…")
+                globalErrorBanner = nil
+                let messages = try await messagesReader.fetchMessagesAsync(from: startDate, to: endDate, limit: 500_000)
+                if Task.isCancelled {
+                    scanProgress = nil
+                    return
+                }
                 if messages.isEmpty {
+                    scanProgress = nil
                     showToast("所选时间范围内没有新消息")
                     return
                 }
 
                 scanProgress = ScanProgress(total: messages.count, completed: 0, newlyFound: 0, isPaused: false, statusLabel: "正在扫描")
-                globalErrorBanner = nil
 
                 var foundCount = 0
                 var analyzedCount = 0
@@ -1207,26 +1194,20 @@ public final class DealStore {
                                 sourceKind: entry.sourceKind,
                                 sourceMessageID: entry.sourceMessageID
                             )
-                            let candidate = buildDealItem(from: result, input: input, persistedImagePaths: entry.imageFilePaths)
-                            switch DeduplicationService.findDuplicate(for: candidate, in: deals) {
-                            case .unique:
-                                deals.insert(candidate, at: 0)
-                                try? database.upsertDeal(candidate)
+                            let ingested = DealIngestionPipeline.ingest(
+                                result: result,
+                                input: input,
+                                persistedImagePaths: entry.imageFilePaths,
+                                deals: &deals,
+                                duplicateHandling: .autoMerge,
+                                notifyUser: false
+                            )
+                            applyIngestionSideEffects(ingested, notifyUser: false)
+                            if case .inserted = ingested.action {
                                 newlyFoundCount += 1
-                                updated.linkedDealID = candidate.id
-                            case .exactMessage(let existing):
-                                updated.linkedDealID = existing.id
-                            case .similarDeal(let existing):
-                                if let idx = deals.firstIndex(where: { $0.id == existing.id }) {
-                                    var merged = DeduplicationService.merge(incoming: candidate, into: deals[idx])
-                                    if merged.status == .unused && !merged.isDone && merged.isExpiredOrStale() {
-                                        merged.status = .expired
-                                    }
-                                    deals[idx] = merged
-                                    try? database.upsertDeal(merged)
-                                }
-                                updated.linkedDealID = existing.id
                             }
+                            updated.aiReason = ingested.logReason
+                            updated.linkedDealID = ingested.linkedDealID
                             updated.outcome = .archived
                         } else {
                             updated.outcome = .notDeal
@@ -1355,10 +1336,16 @@ public final class DealStore {
 
         do {
             let result = try await aiAnalyzer.analyze(input: input, settings: settings)
-            let newDeal = buildDealItem(from: result, input: input, persistedImagePaths: [], parentDealID: parentDeal.id)
             if result.isDeal {
+                let newDeal = DealIngestionPipeline.buildDealItem(
+                    from: result,
+                    input: input,
+                    persistedImagePaths: [],
+                    parentDealID: parentDeal.id
+                )
                 deals.insert(newDeal, at: 0)
                 try? database.upsertDeal(newDeal)
+                notifications.scheduleExpiryReminder(for: newDeal, leadHours: settings.expiryReminderLeadTime.rawValue)
                 selectedDealID = newDeal.id
                 showToast("已从选中文本提取新\(newDeal.offerKind.displayName)")
             } else {
@@ -1387,14 +1374,24 @@ public final class DealStore {
             updatedEntry.providerName = result.providerName
 
             if result.isDeal {
-                let candidate = buildDealItem(from: result, input: input, persistedImagePaths: entry.imageFilePaths)
-                deals.insert(candidate, at: 0)
-                try? database.upsertDeal(candidate)
+                let ingested = DealIngestionPipeline.ingest(
+                    result: result,
+                    input: input,
+                    persistedImagePaths: entry.imageFilePaths,
+                    deals: &deals,
+                    duplicateHandling: .autoMerge,
+                    notifyUser: false
+                )
+                applyIngestionSideEffects(ingested, notifyUser: false)
+                updatedEntry.aiReason = ingested.logReason
                 updatedEntry.outcome = .archived
-                updatedEntry.linkedDealID = candidate.id
-                selectedDestination = candidate.offerKind == .campaign ? .activeCampaigns : .pendingRewards
-                selectedDealID = candidate.id
-                showToast("重新分析命中\(candidate.offerKind.displayName)，已收录")
+                updatedEntry.linkedDealID = ingested.linkedDealID
+                if let targetID = ingested.linkedDealID,
+                   let targetDeal = deals.first(where: { $0.id == targetID }) {
+                    selectedDestination = targetDeal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
+                    selectedDealID = targetDeal.id
+                    showToast("重新分析命中\(targetDeal.offerKind.displayName)，已收录")
+                }
             } else {
                 updatedEntry.outcome = .notDeal
                 showToast("重新分析结果仍为非目标优惠")
@@ -1542,8 +1539,9 @@ public final class DealStore {
 
             if validResults.isEmpty {
                 let first = results.first
-                let fallbackCandidate = first.map { buildDealItem(from: $0, input: input, persistedImagePaths: persistedPaths) }
-                    ?? DealItem(issuerName: "未注明机构", title: String(text.prefix(32)), rawText: text, imageFilePaths: persistedPaths)
+                let fallbackCandidate = first.map {
+                    DealIngestionPipeline.buildDealItem(from: $0, input: input, persistedImagePaths: persistedPaths)
+                } ?? DealItem(issuerName: "未注明机构", title: String(text.prefix(32)), rawText: text, imageFilePaths: persistedPaths)
                 let reason = first?.reason ?? ""
                 recordLog(
                     for: input,
@@ -1558,20 +1556,30 @@ public final class DealStore {
             }
 
             if validResults.count == 1, let result = validResults.first {
-                let candidate = buildDealItem(from: result, input: input, persistedImagePaths: persistedPaths)
-                switch DeduplicationService.findDuplicate(for: candidate, in: deals) {
-                case .unique:
-                    saveNewDealAndSelect(
-                        candidate,
-                        input: input,
-                        persistedPaths: persistedPaths,
-                        providerName: result.providerName,
-                        completionHint: result.completedCampaignHint,
-                        isCompletionNotice: result.isCompletionNotice
-                    )
-                    return .saved(candidate)
-                case .exactMessage(let existing), .similarDeal(let existing):
+                let ingested = DealIngestionPipeline.ingest(
+                    result: result,
+                    input: input,
+                    persistedImagePaths: persistedPaths,
+                    deals: &deals,
+                    duplicateHandling: .reportDuplicate,
+                    notifyUser: false
+                )
+                switch ingested.action {
+                case .inserted(let savedDeal):
+                    let completedTitle = applyIngestionSideEffects(ingested, notifyUser: false)
+                    recordLog(for: input, persistedPaths: persistedPaths, outcome: .archived, reason: savedDeal.aiReason, errorMessage: nil, providerName: result.providerName, linkedDealID: savedDeal.id)
+                    selectedDestination = savedDeal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
+                    selectedDealID = savedDeal.id
+                    if let completedTitle {
+                        showToast("已收录\(savedDeal.offerKind.displayName)，并自动完成活动「\(completedTitle)」")
+                    } else {
+                        showToast("已识别并收录\(savedDeal.offerKind.displayName)")
+                    }
+                    return .saved(savedDeal)
+                case .duplicateFound(let existing, let candidate):
                     return .duplicate(existing: existing, candidate: candidate)
+                case .updatedExact(let deal), .mergedSimilar(let deal):
+                    return .saved(deal)
                 }
             }
 
@@ -1583,21 +1591,23 @@ public final class DealStore {
                 if segInput.text.isEmpty {
                     segInput.text = "\(result.issuerName)：\(result.title)\n\(result.benefitSummary)"
                 }
-                var candidate = buildDealItem(from: result, input: segInput, persistedImagePaths: persistedPaths)
                 // Give each split card a distinct contentHash so two cards from the same image never collide on Level-1 hash.
-                candidate.contentHash = DeduplicationService.contentHash(
+                let segmentHash = DeduplicationService.contentHash(
                     text: "\(result.issuerName)#\(result.title)#\(idx)",
                     imagePaths: persistedPaths
                 )
-                switch DeduplicationService.findDuplicate(for: candidate, in: deals) {
-                case .unique:
-                    deals.insert(candidate, at: 0)
-                    try? database.upsertDeal(candidate)
-                    _ = autoCompleteMatchingCampaign(
-                        for: candidate,
-                        completionHint: result.completedCampaignHint,
-                        isCompletionNotice: result.isCompletionNotice
-                    )
+                let ingested = DealIngestionPipeline.ingest(
+                    result: result,
+                    input: segInput,
+                    persistedImagePaths: persistedPaths,
+                    deals: &deals,
+                    duplicateHandling: .reportDuplicate,
+                    notifyUser: false,
+                    contentHashOverride: segmentHash
+                )
+                switch ingested.action {
+                case .inserted(let savedDeal):
+                    applyIngestionSideEffects(ingested, notifyUser: false)
                     recordLog(
                         for: segInput,
                         persistedPaths: persistedPaths,
@@ -1605,11 +1615,10 @@ public final class DealStore {
                         reason: result.reason,
                         errorMessage: nil,
                         providerName: result.providerName,
-                        linkedDealID: candidate.id
+                        linkedDealID: savedDeal.id
                     )
-                    notifications.scheduleExpiryReminder(for: candidate, leadHours: settings.expiryReminderLeadTime.rawValue)
-                    savedDeals.append(candidate)
-                case .exactMessage, .similarDeal:
+                    savedDeals.append(savedDeal)
+                case .duplicateFound, .updatedExact, .mergedSimilar:
                     duplicateCount += 1
                 }
             }
@@ -1711,53 +1720,29 @@ public final class DealStore {
                 return false
             }
 
-            let candidate = buildDealItem(from: result, input: input, persistedImagePaths: message.attachmentPaths)
-            switch DeduplicationService.findDuplicate(for: candidate, in: deals) {
-            case .unique:
-                deals.insert(candidate, at: 0)
-                try? database.upsertDeal(candidate)
-                autoCompleteMatchingCampaign(
-                    for: candidate,
-                    completionHint: result.completedCampaignHint,
-                    isCompletionNotice: result.isCompletionNotice
-                )
-                recordLog(for: input, persistedPaths: message.attachmentPaths, outcome: .archived, reason: result.reason, errorMessage: nil, providerName: result.providerName, linkedDealID: candidate.id, updateMemoryList: !deferLogUIRefresh)
-                if notifyUser && settings.notifyNewDeals {
-                    notifications.notifyNewDeal(candidate)
-                }
-                notifications.scheduleExpiryReminder(for: candidate, leadHours: settings.expiryReminderLeadTime.rawValue)
+            let ingested = DealIngestionPipeline.ingest(
+                result: result,
+                input: input,
+                persistedImagePaths: message.attachmentPaths,
+                deals: &deals,
+                duplicateHandling: .autoMerge,
+                notifyUser: notifyUser
+            )
+            applyIngestionSideEffects(ingested, notifyUser: notifyUser)
+            recordLog(
+                for: input,
+                persistedPaths: message.attachmentPaths,
+                outcome: .archived,
+                reason: ingested.logReason,
+                errorMessage: nil,
+                providerName: result.providerName,
+                linkedDealID: ingested.linkedDealID,
+                updateMemoryList: !deferLogUIRefresh
+            )
+            if case .inserted = ingested.action {
                 return true
-            case .exactMessage(let existing):
-                if !existing.userEdited, let idx = deals.firstIndex(where: { $0.id == existing.id }) {
-                    var updated = candidate
-                    updated.id = existing.id
-                    updated.status = existing.status
-                    updated.isRead = existing.isRead
-                    updated.associatedSources = existing.associatedSources
-                    if let existingCampaign = existing.campaign, var newCampaign = updated.campaign {
-                        newCampaign.currentValue = existingCampaign.currentValue
-                        newCampaign.stage = existingCampaign.stage
-                        newCampaign.progressHistory = existingCampaign.progressHistory
-                        newCampaign.linkedRewardDealIDs = existingCampaign.linkedRewardDealIDs
-                        updated.campaign = newCampaign
-                    }
-                    deals[idx] = updated
-                    try? database.upsertDeal(updated)
-                }
-                recordLog(for: input, persistedPaths: message.attachmentPaths, outcome: .archived, reason: result.reason, errorMessage: nil, providerName: result.providerName, linkedDealID: existing.id, updateMemoryList: !deferLogUIRefresh)
-                return false
-            case .similarDeal(let existing):
-                if let idx = deals.firstIndex(where: { $0.id == existing.id }) {
-                    var merged = DeduplicationService.merge(incoming: candidate, into: deals[idx])
-                    if merged.status == .unused && !merged.isDone && merged.isExpiredOrStale() {
-                        merged.status = .expired
-                    }
-                    deals[idx] = merged
-                    try? database.upsertDeal(merged)
-                }
-                recordLog(for: input, persistedPaths: message.attachmentPaths, outcome: .archived, reason: "已自动合并到相似活动：\(existing.title)", errorMessage: nil, providerName: result.providerName, linkedDealID: existing.id, updateMemoryList: !deferLogUIRefresh)
-                return false
             }
+            return false
         case .failure(let error):
             recordLog(for: input, persistedPaths: message.attachmentPaths, outcome: .failed, reason: "", errorMessage: error.localizedDescription, providerName: fallbackProviderName, linkedDealID: nil, updateMemoryList: !deferLogUIRefresh)
             if settings.aiEngineMode == .cloudAPI && !suppressGlobalErrorBanner {
@@ -1789,82 +1774,6 @@ public final class DealStore {
         }
         let found = applyAnalysisResult(result, for: message, notifyUser: notifyUser, fallbackProviderName: activeEngineLabel)
         return found ? .foundDeal : .analyzedNoDeal
-    }
-
-    private func buildDealItem(
-        from result: DealAnalysisResult,
-        input: DealAnalysisInput,
-        persistedImagePaths: [String],
-        parentDealID: UUID? = nil
-    ) -> DealItem {
-        let hash = DeduplicationService.contentHash(text: input.text, imagePaths: persistedImagePaths)
-        let title = result.title.isEmpty ? String((input.text.isEmpty ? result.ocrText : input.text).prefix(32)) : result.title
-        let now = Date()
-        let isRecurringCampaign = result.offerKind == .campaign && (result.campaignDetails?.recurrence ?? .oneTime) != .oneTime
-        let status: DealStatus = {
-            if let expire = result.expireTime, expire < now { return .expired }
-            let staleDays = isRecurringCampaign ? DealItem.staleUndatedRecurringAgeDays : DealItem.staleUndatedAgeDays
-            if result.expireTime == nil && now.timeIntervalSince(input.receivedAt) > staleDays * 86_400 {
-                return .expired
-            }
-            return .unused
-        }()
-
-        return DealItem(
-            offerKind: result.offerKind,
-            campaign: result.campaignDetails,
-            issuerName: result.issuerName,
-            domain: result.domain,
-            title: title,
-            benefitSummary: result.benefitSummary,
-            conditions: result.conditions,
-            startTime: result.startTime,
-            expireTime: result.expireTime,
-            rawTimeText: result.rawTimeText,
-            actionEntries: result.actionEntries,
-            confidence: result.confidence,
-            needsReview: result.needsReview,
-            aiReason: result.reason,
-            status: status,
-            isRead: false,
-            sourceKind: input.sourceKind,
-            sender: input.sender,
-            sourceMessageID: input.sourceMessageID,
-            contentHash: hash,
-            rawText: input.text,
-            imageFilePaths: persistedImagePaths,
-            ocrText: result.ocrText,
-            discoveredAt: input.receivedAt,
-            userEdited: false,
-            associatedSources: [],
-            parentDealID: parentDealID
-        )
-    }
-
-    private func saveNewDealAndSelect(
-        _ deal: DealItem,
-        input: DealAnalysisInput,
-        persistedPaths: [String],
-        providerName: String,
-        completionHint: String,
-        isCompletionNotice: Bool
-    ) {
-        deals.insert(deal, at: 0)
-        try? database.upsertDeal(deal)
-        let completedTitle = autoCompleteMatchingCampaign(
-            for: deal,
-            completionHint: completionHint,
-            isCompletionNotice: isCompletionNotice
-        )
-        recordLog(for: input, persistedPaths: persistedPaths, outcome: .archived, reason: deal.aiReason, errorMessage: nil, providerName: providerName, linkedDealID: deal.id)
-        notifications.scheduleExpiryReminder(for: deal, leadHours: settings.expiryReminderLeadTime.rawValue)
-        selectedDestination = deal.offerKind == .campaign ? .activeCampaigns : .pendingRewards
-        selectedDealID = deal.id
-        if let completedTitle {
-            showToast("已收录\(deal.offerKind.displayName)，并自动完成活动「\(completedTitle)」")
-        } else {
-            showToast("已识别并收录\(deal.offerKind.displayName)")
-        }
     }
 
     private func recordLog(

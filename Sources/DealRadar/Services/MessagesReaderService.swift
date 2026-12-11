@@ -145,6 +145,18 @@ public final class MessagesReaderService: @unchecked Sendable {
         }
     }
 
+    public func fetchMessagesAsync(afterRowID: Int64, limit: Int = 200) async throws -> [IncomingMessage] {
+        try await Task.detached(priority: .userInitiated) {
+            try self.fetchMessages(afterRowID: afterRowID, limit: limit)
+        }.value
+    }
+
+    public func fetchMessagesAsync(from startDate: Date, to endDate: Date, limit: Int = 500_000) async throws -> [IncomingMessage] {
+        try await Task.detached(priority: .userInitiated) {
+            try self.fetchMessages(from: startDate, to: endDate, limit: limit)
+        }.value
+    }
+
     public func fetchMessages(from startDate: Date, to endDate: Date, limit: Int = 500_000) throws -> [IncomingMessage] {
         let isAllTime = startDate <= Date(timeIntervalSince1970: 0)
         return try withReadOnlyDB { db in
@@ -316,7 +328,15 @@ public final class MessagesReaderService: @unchecked Sendable {
     }
 
     private func readMessages(stmt: OpaquePointer?, db: OpaquePointer) -> [IncomingMessage] {
-        var messages: [IncomingMessage] = []
+        struct RawRow {
+            let rowID: Int64
+            let guid: String
+            let sender: String
+            let text: String
+            let date: Date
+        }
+
+        var rawRows: [RawRow] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             let rowID = sqlite3_column_int64(stmt, 0)
             let guid = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
@@ -335,48 +355,80 @@ public final class MessagesReaderService: @unchecked Sendable {
 
             let rawDate = sqlite3_column_int64(stmt, 5)
             let date = Self.date(fromAppleTimestamp: rawDate)
-            let attachments = fetchImageAttachments(forMessageRowID: rowID, db: db)
 
-            if text.isEmpty && attachments.isEmpty {
-                continue
-            }
-
-            messages.append(IncomingMessage(
+            rawRows.append(RawRow(
                 rowID: rowID,
                 guid: guid,
                 sender: sender.isEmpty ? "未知发件人" : sender,
                 text: text,
-                date: date,
+                date: date
+            ))
+        }
+
+        guard !rawRows.isEmpty else { return [] }
+
+        // Batch-load image attachments in chunks of 500 rowIDs to eliminate N+1 SQLite queries.
+        let attachmentsByRowID = fetchImageAttachmentsBatch(forMessageRowIDs: rawRows.map(\.rowID), db: db)
+
+        var messages: [IncomingMessage] = []
+        messages.reserveCapacity(rawRows.count)
+        for row in rawRows {
+            let attachments = attachmentsByRowID[row.rowID] ?? []
+            if row.text.isEmpty && attachments.isEmpty {
+                continue
+            }
+            messages.append(IncomingMessage(
+                rowID: row.rowID,
+                guid: row.guid,
+                sender: row.sender,
+                text: row.text,
+                date: row.date,
                 attachmentPaths: attachments
             ))
         }
         return messages
     }
 
-    private func fetchImageAttachments(forMessageRowID rowID: Int64, db: OpaquePointer) -> [String] {
-        let sql = """
-        SELECT a.filename, COALESCE(a.mime_type, '')
-        FROM attachment a
-        INNER JOIN message_attachment_join maj ON maj.attachment_id = a.ROWID
-        WHERE maj.message_id = ?1;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, rowID)
+    private func fetchImageAttachmentsBatch(forMessageRowIDs rowIDs: [Int64], db: OpaquePointer) -> [Int64: [String]] {
+        guard !rowIDs.isEmpty else { return [:] }
+        var result: [Int64: [String]] = [:]
+        let chunkSize = 500
+        let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "webp", "gif"]
 
-        var paths: [String] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let rawPath = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }) else { continue }
-            let mime = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
-            let expanded = (rawPath as NSString).expandingTildeInPath
-            let ext = (expanded as NSString).pathExtension.lowercased()
-            let isImage = mime.hasPrefix("image/") || ["png", "jpg", "jpeg", "heic", "webp", "gif"].contains(ext)
-            if isImage && FileManager.default.fileExists(atPath: expanded) {
-                paths.append(expanded)
+        var offset = 0
+        while offset < rowIDs.count {
+            let end = min(offset + chunkSize, rowIDs.count)
+            let slice = rowIDs[offset..<end]
+            offset = end
+
+            let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+            let sql = """
+            SELECT maj.message_id, a.filename, COALESCE(a.mime_type, '')
+            FROM attachment a
+            INNER JOIN message_attachment_join maj ON maj.attachment_id = a.ROWID
+            WHERE maj.message_id IN (\(placeholders));
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
+            defer { sqlite3_finalize(stmt) }
+
+            for (idx, rowID) in slice.enumerated() {
+                sqlite3_bind_int64(stmt, Int32(idx + 1), rowID)
+            }
+
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let messageID = sqlite3_column_int64(stmt, 0)
+                guard let rawPath = sqlite3_column_text(stmt, 1).map({ String(cString: $0) }) else { continue }
+                let mime = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? ""
+                let expanded = (rawPath as NSString).expandingTildeInPath
+                let ext = (expanded as NSString).pathExtension.lowercased()
+                let isImage = mime.hasPrefix("image/") || imageExtensions.contains(ext)
+                if isImage && FileManager.default.fileExists(atPath: expanded) {
+                    result[messageID, default: []].append(expanded)
+                }
             }
         }
-        return paths
+        return result
     }
 
     public static func appleNanoseconds(from date: Date) -> Int64 {

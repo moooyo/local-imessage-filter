@@ -41,10 +41,58 @@ public enum URLMetadataService {
         return remainder.count < 16
     }
 
+    /// Validates that a URL is a safe public HTTP(S) destination, blocking SSRF targets
+    /// (loopback, RFC 1918 private LANs, link-local / cloud metadata IPs, `.local`, and non-HTTP schemes).
+    public static func isSafeExternalURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return false
+        }
+        guard let rawHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !rawHost.isEmpty else {
+            return false
+        }
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+
+        if host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local")
+            || host.hasSuffix(".internal")
+            || host == "::1"
+            || host == "0:0:0:0:0:0:0:1"
+            || host == "::"
+            || host.hasPrefix("fe80:")
+            || host.hasPrefix("fc")
+            || host.hasPrefix("fd") {
+            return false
+        }
+
+        // Check IPv4 private / loopback / link-local / unspecified ranges.
+        let octets = host.split(separator: ".").compactMap { Int($0) }
+        if octets.count == 4 && octets.allSatisfy({ (0...255).contains($0) }) {
+            let (a, b) = (octets[0], octets[1])
+            if a == 0 || a == 10 || a == 127 { return false }
+            if a == 169 && b == 254 { return false }
+            if a == 172 && (16...31).contains(b) { return false }
+            if a == 192 && b == 168 { return false }
+            if a == 100 && (64...127).contains(b) { return false }
+        }
+        return true
+    }
+
     /// Two-tier URL metadata extraction:
     /// 1) Fast HTTP fetch parsing `<title>`, OpenGraph meta tags, and visible HTML text.
     /// 2) Native headless `WKWebView` JS render fallback when Tier 1 returns an empty SPA shell.
     public static func fetchMetadata(for url: URL) async -> FetchedURLMetadata {
+        guard isSafeExternalURL(url) else {
+            return FetchedURLMetadata(
+                originalURL: url.absoluteString,
+                finalURL: url.absoluteString,
+                title: "",
+                description: "",
+                bodySnippet: "",
+                isOpaqueAppRedirect: true
+            )
+        }
         let httpResult = await fetchViaHTTP(url: url)
         if httpResult.hasUsefulContent {
             return httpResult
@@ -173,6 +221,18 @@ public enum URLMetadataService {
             DispatchQueue.main.asyncAfter(deadline: .now() + 6.5) { [weak self] in
                 self?.extractAndFinish()
             }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction
+        ) async -> WKNavigationActionPolicy {
+            if let navURL = navigationAction.request.url,
+               navURL.absoluteString != "about:blank",
+               !URLMetadataService.isSafeExternalURL(navURL) {
+                return .cancel
+            }
+            return .allow
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

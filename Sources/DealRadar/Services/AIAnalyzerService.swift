@@ -550,7 +550,11 @@ public final class AIAnalyzerService: Sendable {
         2. issuerName 填该卡片真正的发起机构（微信转发卡片底部图标旁的名字如“中国农业银行”才是发起机构，即使标题里提到“京东支付”也填“中国农业银行”）。
         3. 绝对不要重复输出同一张卡片；忽略手机状态栏时间、聊天时间（如 01:32）和系统截屏限制提示。
         """
-        let promptBody = buildPromptBody(input: input, ocrText: ocrText)
+        let promptBody = buildPromptBody(
+            input: input,
+            ocrText: ocrText,
+            maxOCRChars: activeMode == .appleOnDevice ? 2400 : 6000
+        )
 
         func formatUniqueCards(_ cards: [(issuer: String, title: String, details: String)]) -> [String] {
             var keptNormTitles: [String] = []
@@ -904,7 +908,7 @@ public final class AIAnalyzerService: Sendable {
             providerLabel = "本机 Apple AI"
         }
 
-        let promptBody = buildPromptBody(input: input, ocrText: ocrText)
+        let promptBody = buildPromptBody(input: input, ocrText: ocrText, maxOCRChars: 2400)
 
         // Stage 1: Ultra-fast Bool-only AI triage for single real-time text messages (~250ms).
         if !skipStage1Triage && input.imageURLs.isEmpty && (input.userHint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
@@ -1364,8 +1368,7 @@ public final class AIAnalyzerService: Sendable {
         userText: String,
         imageURLs: [URL]
     ) async throws -> String {
-        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(base)/v1beta/models/\(model):generateContent?key=\(apiKey)") else {
+        guard let url = Self.buildGeminiEndpointURL(baseURL: baseURL, model: model) else {
             throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的 Gemini URL"])
         }
 
@@ -1391,6 +1394,7 @@ public final class AIAnalyzerService: Sendable {
         request.httpMethod = "POST"
         request.timeoutInterval = 45
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (data, response) = try await cloudURLSession.data(for: request)
@@ -1475,7 +1479,27 @@ public final class AIAnalyzerService: Sendable {
         return lines.joined(separator: "\n")
     }
 
-    private func buildPromptBody(input: DealAnalysisInput, ocrText: String) -> String {
+    /// Builds the Gemini REST endpoint URL without embedding the API key in the query string.
+    public static func buildGeminiEndpointURL(baseURL: String, model: String) -> URL? {
+        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return URL(string: "\(base)/v1beta/models/\(model):generateContent")
+    }
+
+    /// Truncates long OCR transcripts while preserving both the head (titles/issuer) and tail (deadlines/signatures),
+    /// preventing long promotional posters from overflowing the 8,192-token on-device context window.
+    public static func truncateOCRText(_ ocrText: String, maxChars: Int) -> String {
+        let trimmed = ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard maxChars > 0, trimmed.count > maxChars else { return trimmed }
+        let marker = "\n…[中间内容已省略]…\n"
+        let budget = max(0, maxChars - marker.count)
+        let headCount = Int(Double(budget) * 0.65)
+        let tailCount = max(0, budget - headCount)
+        let head = trimmed.prefix(headCount)
+        let tail = tailCount > 0 ? trimmed.suffix(tailCount) : ""
+        return "\(head)\(marker)\(tail)"
+    }
+
+    private func buildPromptBody(input: DealAnalysisInput, ocrText: String, maxOCRChars: Int = 6000) -> String {
         var sections: [String] = []
         if !input.sender.isEmpty {
             sections.append("来源/发件人：\(input.sender)")
@@ -1483,8 +1507,9 @@ public final class AIAnalyzerService: Sendable {
         if !input.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             sections.append("原始文本：\n\(input.text)")
         }
-        if !ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            sections.append("图片本地 OCR 识别文字（用于精确核对优惠码、链接和小字细节）：\n\(ocrText)")
+        let boundedOCR = Self.truncateOCRText(ocrText, maxChars: maxOCRChars)
+        if !boundedOCR.isEmpty {
+            sections.append("图片本地 OCR 识别文字（用于精确核对优惠码、链接和小字细节）：\n\(boundedOCR)")
         }
         return sections.joined(separator: "\n\n")
     }
