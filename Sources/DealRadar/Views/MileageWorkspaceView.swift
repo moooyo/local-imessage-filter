@@ -316,14 +316,14 @@ struct MileageAccountDetailView: View {
                     showWebScraperSheet = true
                 } label: {
                     Label(
-                        hasDirectAPI ? "重新登录 / 更新接口" : (account.sessionStatus == .active ? "打开官网页核对" : "登录并提取 Token"),
-                        systemImage: hasDirectAPI ? "key.fill" : "safari"
+                        hasDirectAPI ? "重新登录 / 续签 Token" : "登录提取 Token",
+                        systemImage: "key.fill"
                     )
                 }
                 .buttonStyle(.glassProminent)
                 .controlSize(.small)
 
-                if account.preset?.mileagePageURL != nil || hasDirectAPI {
+                if hasDirectAPI {
                     Button {
                         Task { await store.silentRefreshMileageAccount(account.id) }
                     } label: {
@@ -331,9 +331,9 @@ struct MileageAccountDetailView: View {
                             if isRefreshing {
                                 ProgressView().controlSize(.mini)
                             } else {
-                                Image(systemName: hasDirectAPI ? "bolt.horizontal.circle" : "arrow.clockwise")
+                                Image(systemName: "bolt.horizontal.circle")
                             }
-                            Text(isRefreshing ? "刷新中…" : (hasDirectAPI ? "直连 API 刷新（\(savedCredential?.endpoints.count ?? 0)接口）" : "一键静默刷新"))
+                            Text(isRefreshing ? "请求 API 中…" : "直连 API 刷新（\(savedCredential?.endpoints.count ?? 0)接口）")
                         }
                     }
                     .buttonStyle(.glass)
@@ -710,11 +710,8 @@ struct AirlineWebScraperSheet: View {
     @State private var currentURLString: String = ""
     @State private var isLoadingPage: Bool = false
     @State private var isExtracting: Bool = false
-    @State private var capturedSnapshot: ParsedMileageSnapshot?
     @State private var capturedCredential: AirlineAuthSessionCredential?
-    @State private var editableBalanceText: String = ""
-    @State private var editableTierText: String = ""
-    @State private var statusMessage: String = "请先在下方官网页面完成扫码或验证码登录，进入「我的里程 / 积分查询」页后点击右上角「提取 Token 与里程」。"
+    @State private var statusMessage: String = "在下方官方页面完成登录并进入「我的里程 / 积分」页，然后点击右上角「完成登录并保存 Token」。"
 
     var body: some View {
         VStack(spacing: 0) {
@@ -749,15 +746,15 @@ struct AirlineWebScraperSheet: View {
                 .controlSize(.small)
 
                 Button {
-                    Task { await captureCurrentPage() }
+                    Task { await saveTokenAndSyncAPI() }
                 } label: {
                     HStack(spacing: 5) {
                         if isExtracting {
                             ProgressView().controlSize(.mini)
                         } else {
-                            Image(systemName: "doc.text.viewfinder")
+                            Image(systemName: "key.fill")
                         }
-                        Text(isExtracting ? "正在解析…" : "抓取当前页里程")
+                        Text(isExtracting ? "提取 Token 并请求 API…" : "完成登录并保存 Token")
                     }
                 }
                 .buttonStyle(.glassProminent)
@@ -772,95 +769,60 @@ struct AirlineWebScraperSheet: View {
 
             Divider()
 
-            // Status / preview bar
-            if let snapshot = capturedSnapshot {
-                HStack(spacing: 12) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                    Text("识别余额：")
-                        .font(.caption.weight(.medium))
-                    TextField("余额", text: $editableBalanceText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 110)
-                        .monospacedDigit()
-                    Text(account.unitLabel)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if !snapshot.expiringBatches.isEmpty {
-                        Text("· 识别到 \(snapshot.expiringBatches.count) 批到期明细")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.orange)
-                    }
-                    if let cred = capturedCredential, cred.hasDirectAPIEndpoints {
-                        Label("已提取 \(cred.endpoints.count) 个 API · \(cred.cookies.count) Cookie", systemImage: "key.fill")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("确认入账并保存 Token") {
-                        commitCapturedSnapshot(snapshot)
-                    }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.small)
-                    .disabled(Double(editableBalanceText.replacingOccurrences(of: ",", with: "")) == nil)
+            // Status & diagnostic bar (pure Token/API flow — zero DOM scraping)
+            HStack(spacing: 8) {
+                if isLoadingPage || isExtracting {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "key.horizontal.fill")
+                        .foregroundStyle(Color.accentColor)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color.green.opacity(0.08))
-            } else {
-                HStack(spacing: 8) {
-                    if isLoadingPage {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "lock.shield")
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    Text(statusMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("复制脱敏接口") {
-                        Task {
-                            if let webView = webViewHolder.webView {
-                                let diag = await AirlineWebScraper.extractLiveRedactedDiagnostic(
-                                    from: webView,
-                                    issuerName: account.issuerName
-                                )
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(diag, forType: .string)
-                                statusMessage = "已复制实时脱敏接口结构（不含任何 Cookie、Token、余额或个人卡号），可直接发给助手适配。"
-                            } else if let diag = AirlineMileageAPIClient.sanitizedAPIDiagnostic(for: account.issuerName) {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(diag, forType: .string)
-                                statusMessage = "已复制已保存的脱敏接口结构。"
-                            }
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(Color.accentColor)
-                    Button("清除凭证与 Cookie") {
-                        Task {
-                            await AirlineWebScraper.clearSession(for: account.issuerName)
-                            AirlineWebScraper.clearLastCapturedURL(for: account.id)
-                            capturedCredential = nil
-                            try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .unlinked)
-                            if let portal = account.preset?.mileagePageURL ?? account.preset?.portalURL {
-                                webViewHolder.webView?.load(URLRequest(url: portal))
-                            } else {
-                                webViewHolder.webView?.reload()
-                            }
-                            statusMessage = "已清除本机 Keychain 凭证与 Cookie，请重新登录。"
-                        }
-                    }
-                    .buttonStyle(.borderless)
+                Text(statusMessage)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Spacer()
+                Button("复制脱敏接口") {
+                    Task {
+                        if let webView = webViewHolder.webView {
+                            let diag = await AirlineWebScraper.extractLiveRedactedDiagnostic(
+                                from: webView,
+                                issuerName: account.issuerName
+                            )
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(diag, forType: .string)
+                            statusMessage = "已复制实时脱敏接口结构（不含任何 Cookie、Token、余额或个人卡号），可直接发给我适配。"
+                        } else if let diag = AirlineMileageAPIClient.sanitizedAPIDiagnostic(for: account.issuerName) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(diag, forType: .string)
+                            statusMessage = "已复制已保存的脱敏接口结构。"
+                        }
+                    }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(.quaternary.opacity(0.3))
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(Color.accentColor)
+                Button("清除凭证与 Cookie") {
+                    Task {
+                        await AirlineWebScraper.clearSession(for: account.issuerName)
+                        AirlineWebScraper.clearLastCapturedURL(for: account.id)
+                        capturedCredential = nil
+                        try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .unlinked)
+                        if let portal = account.preset?.mileagePageURL ?? account.preset?.portalURL {
+                            webViewHolder.webView?.load(URLRequest(url: portal))
+                        } else {
+                            webViewHolder.webView?.reload()
+                        }
+                        statusMessage = "已清除本机 Keychain 凭证与 Cookie，请重新登录。"
+                    }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.quaternary.opacity(0.3))
 
             Divider()
 
@@ -876,55 +838,33 @@ struct AirlineWebScraperSheet: View {
         .frame(minWidth: 920, minHeight: 680)
     }
 
-    private func captureCurrentPage() async {
+    private func saveTokenAndSyncAPI() async {
         guard let webView = webViewHolder.webView else { return }
         isExtracting = true
         defer { isExtracting = false }
 
-        let payload = await AirlineWebScraper.extractPayload(from: webView, issuerName: account.issuerName)
-        capturedCredential = payload.capturedCredential
-        let snapshot = await store.aiAnalyzer.analyzeMileageSnapshot(
-            account: account,
-            text: payload.visibleText,
-            interceptedJSONBlobs: payload.interceptedJSONBlobs,
-            settings: store.settings
-        )
-        if snapshot.hasUsefulData {
-            capturedSnapshot = snapshot
-            editableBalanceText = snapshot.availableBalance.map { String(format: "%.0f", $0) } ?? ""
-            editableTierText = snapshot.tierName ?? account.tierName
-            if let cred = payload.capturedCredential, cred.hasDirectAPIEndpoints {
-                statusMessage = "已识别余额并提取 \(cred.endpoints.count) 个官方 API 与本地凭证，确认后后续将直接调 API 刷新。"
-            } else {
-                statusMessage = "已识别页面余额，请核对上方数字后点击「确认入账并保存 Token」。"
-            }
-        } else {
-            let epCount = payload.capturedCredential?.endpoints.count ?? 0
-            statusMessage = "当前页未检测到可用里程余额（捕获接口 \(payload.interceptedJSONBlobs.count) 条，有效端点 \(epCount) 个）。请切换到航司「我的里程 / 积分明细」页后再点一次。"
+        let (cred, rawCount) = await AirlineWebScraper.extractCredential(from: webView, issuerName: account.issuerName)
+        capturedCredential = cred
+        guard let cred else {
+            statusMessage = "尚未检测到登录 Cookie 或 Token，请确认已在下方页面完成登录。"
+            return
         }
-    }
 
-    private func commitCapturedSnapshot(_ snapshot: ParsedMileageSnapshot) {
-        let cleaned = editableBalanceText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
-        guard let val = Double(cleaned) else { return }
-        AirlineWebScraper.saveLastCapturedURL(webViewHolder.webView?.url, for: account.id)
-        if let cred = capturedCredential {
-            try? KeychainService.saveAirlineCredential(cred, for: account.issuerName)
+        AirlineWebScraper.saveLastCapturedURL(webView.url, for: account.id)
+        try? KeychainService.saveAirlineCredential(cred, for: account.issuerName)
+
+        guard cred.hasDirectAPIEndpoints else {
+            statusMessage = "已保存本机登录凭证（\(cred.cookies.count) 个 Cookie，拦截 \(rawCount) 条请求，暂无已识别的里程接口）。请进入「我的里程」页或点击右侧「复制脱敏接口」发给我适配。"
+            return
         }
-        let hasDirectAPI = capturedCredential?.hasDirectAPIEndpoints == true
-        store.recordMileageCheckpoint(
-            accountID: account.id,
-            balance: max(0, val),
-            asOf: Date(),
-            source: .webview,
-            tierName: editableTierText.isEmpty ? snapshot.tierName : editableTierText,
-            memberNumberMasked: snapshot.memberNumberMasked,
-            expiringBatches: snapshot.expiringBatches,
-            replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
-            note: snapshot.summaryNote.isEmpty ? (hasDirectAPI ? "登录提取 Token 并核对" : "官网会话核对") : snapshot.summaryNote,
-            sourceLabel: hasDirectAPI ? "Token / API 核对" : "官网会话抓取"
-        )
-        dismiss()
+
+        statusMessage = "已保存 Token 与 \(cred.endpoints.count) 个接口，正在直连 API 拉取最新里程…"
+        let synced = await store.silentRefreshMileageAccount(account.id)
+        if synced {
+            dismiss()
+        } else {
+            statusMessage = "已保存 Token（\(cred.cookies.count) Cookie · \(cred.endpoints.count) 接口），但直连 API 未能解析出数据。可点击右侧「复制脱敏接口」发给我精准适配。"
+        }
     }
 }
 

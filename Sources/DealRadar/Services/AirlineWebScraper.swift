@@ -83,9 +83,9 @@ public enum AirlineWebScraper {
       window.__dealRadarHooked = true;
       window.__dealRadarCapturedJSON = [];
       window.__dealRadarCapturedRequests = [];
-      const MAX_ITEMS = 30;
+      const MAX_ITEMS = 40;
       const MAX_CHARS = 120000;
-      const HINT_RE = /(mile|point|score|balance|expire|overdue|invalid|member|ffp|integral|phoenix|eastern|skypearl|juneyao|asiamiles|account)/i;
+      const HINT_RE = /(mile|point|score|balance|expire|overdue|invalid|member|ffp|integral|phoenix|eastern|skypearl|juneyao|asiamiles|account|user|profile|card|level|grade|info|query|bonus|segment|flight)/i;
 
       function resolveAbsURL(raw) {
         try { return new URL(String(raw || ''), window.location.href).href; }
@@ -202,115 +202,27 @@ public enum AirlineWebScraper {
         return config
     }
 
-    /// Reads visible page text, captured JSON payloads, and extracts a reusable `AirlineAuthSessionCredential`
-    /// (domain cookies from `WKHTTPCookieStore` + captured auth headers + verified mileage/expiry endpoints).
-    public static func extractPayload(
-        from webView: WKWebView,
-        issuerName: String? = nil
-    ) async -> AirlineWebCapturePayload {
-        let finalURL = webView.url?.absoluteString ?? ""
-        let visibleText = (try? await webView.evaluateJavaScript("document.body ? document.body.innerText : ''") as? String) ?? ""
-        let jsonBlobs = (try? await webView.evaluateJavaScript("Array.isArray(window.__dealRadarCapturedJSON) ? window.__dealRadarCapturedJSON : []") as? [String]) ?? []
-
-        var credential: AirlineAuthSessionCredential?
-        if let issuerName {
-            credential = await buildCredential(from: webView, issuerName: issuerName, finalURL: finalURL)
-        }
-
-        return AirlineWebCapturePayload(
-            finalURL: finalURL,
-            visibleText: visibleText,
-            interceptedJSONBlobs: jsonBlobs,
-            capturedCredential: credential
-        )
-    }
-
-    /// Exports a live, 100%-redacted API diagnostic report directly from the active `WKWebView`
-    /// (including endpoints whose JSON field names aren't recognized by our parser yet!)
-    /// with ZERO cookies, tokens, query values, balances, card numbers, or personal text.
-    public static func extractLiveRedactedDiagnostic(
+    /// Extracts the authenticated `AirlineAuthSessionCredential` (domain cookies from `WKHTTPCookieStore`,
+    /// intercepted `Authorization`/Token headers, web-storage token keys, and discovered official JSON API endpoints)
+    /// directly from the login WebView. Never scrapes rendered DOM text.
+    public static func extractCredential(
         from webView: WKWebView,
         issuerName: String
-    ) async -> String {
+    ) async -> (credential: AirlineAuthSessionCredential?, capturedRequestCount: Int) {
+        let finalURL = webView.url?.absoluteString ?? ""
         let rawRequests = (try? await webView.evaluateJavaScript(
             "Array.isArray(window.__dealRadarCapturedRequests) ? window.__dealRadarCapturedRequests : []"
         ) as? [[String: Any]]) ?? []
-        let allCookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
-        let allowedRoots = AirlineMileageAPIClient.allowedRootDomains(for: issuerName)
-        let matchingCookieCount = allCookies.filter { cookie in
-            let dom = cookie.domain.lowercased()
-            let cleanDom = dom.hasPrefix(".") ? String(dom.dropFirst()) : dom
-            return allowedRoots.isEmpty || allowedRoots.contains { cleanDom == $0 || cleanDom.hasSuffix(".\($0)") }
-        }.count
-
-        let safePageURL: String = {
-            guard let u = webView.url, var comps = URLComponents(url: u, resolvingAgainstBaseURL: false) else {
-                return "(none)"
-            }
-            if let items = comps.queryItems, !items.isEmpty {
-                comps.queryItems = items.map { URLQueryItem(name: $0.name, value: "<redacted>") }
-            }
-            return comps.string ?? u.absoluteString
-        }()
-
-        var lines: [String] = [
-            "Airline: \(issuerName)",
-            "PageURL: \(safePageURL)",
-            "DomainCookiesCount: \(matchingCookieCount) (all values redacted)",
-            "CapturedRequests: \(rawRequests.count)"
-        ]
-
-        var seenKeys = Set<String>()
-        var idx = 0
-        for req in rawRequests {
-            guard let urlStr = req["url"] as? String,
-                  let url = URL(string: urlStr),
-                  AirlineMileageAPIClient.isAllowedAirlineURL(url, for: issuerName),
-                  let responseText = req["responseText"] as? String else {
-                continue
-            }
-            let method = (req["method"] as? String)?.uppercased() ?? "GET"
-            let safeURL: String = {
-                guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return urlStr }
-                if let items = comps.queryItems, !items.isEmpty {
-                    comps.queryItems = items.map { URLQueryItem(name: $0.name, value: "<redacted>") }
-                }
-                return comps.string ?? urlStr
-            }()
-            let dedupKey = "\(method) \(safeURL)"
-            guard seenKeys.insert(dedupKey).inserted else { continue }
-            idx += 1
-
-            let rawHeaders = (req["headers"] as? [String: String]) ?? [:]
-            let headerNames = AirlineMileageAPIClient.sanitizeCapturedHeaders(rawHeaders).keys.sorted()
-            let body = (req["body"] as? String) ?? ""
-            let bodySchema = body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{")
-                ? AirlineMileageAPIClient.summarizeJSONSchema(from: body, maxDepth: 2)
-                : (body.isEmpty ? "" : "(form/text \(body.count) chars, redacted)")
-            let respSchema = AirlineMileageAPIClient.summarizeJSONSchema(from: responseText, maxDepth: 4)
-
-            lines.append("[\(idx)] \(method) \(safeURL)")
-            if !headerNames.isEmpty {
-                lines.append("    HeaderNames: \(headerNames.joined(separator: ", "))")
-            }
-            if !bodySchema.isEmpty {
-                lines.append("    ReqBodySchema: \(bodySchema)")
-            }
-            lines.append("    RespSchema: \(respSchema)")
-            if idx >= 12 { break }
-        }
-        return lines.joined(separator: "\n")
+        let cred = await buildCredential(from: webView, issuerName: issuerName, finalURL: finalURL, rawRequests: rawRequests)
+        return (cred, rawRequests.count)
     }
 
     private static func buildCredential(
         from webView: WKWebView,
         issuerName: String,
-        finalURL: String
+        finalURL: String,
+        rawRequests: [[String: Any]]
     ) async -> AirlineAuthSessionCredential? {
-        let rawRequests = (try? await webView.evaluateJavaScript(
-            "Array.isArray(window.__dealRadarCapturedRequests) ? window.__dealRadarCapturedRequests : []"
-        ) as? [[String: Any]]) ?? []
-
         // 1. Collect all domain-scoped cookies from the airline's isolated WKHTTPCookieStore.
         let allCookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
         let allowedRoots = AirlineMileageAPIClient.allowedRootDomains(for: issuerName)
@@ -326,9 +238,35 @@ public enum AirlineWebScraper {
             return StoredHTTPCookie(from: cookie)
         }
 
-        // 2. Filter captured XHR/Fetch requests down to official airline JSON endpoints that actually
+        // 2. Also inspect localStorage / sessionStorage for standard JWT/access-token keys used by Vue/Nuxt airline SPAs.
+        let storageTokens = (try? await webView.evaluateJavaScript("""
+        (function() {
+          const out = {};
+          const re = /(token|auth|jwt|access|ticket)/i;
+          for (const store of [window.localStorage, window.sessionStorage]) {
+            try {
+              if (!store) continue;
+              for (let i = 0; i < store.length; i++) {
+                const k = store.key(i);
+                if (!k || !re.test(k)) continue;
+                const v = store.getItem(k);
+                if (v && v.length >= 12 && v.length <= 4096) out[k] = v;
+              }
+            } catch (e) {}
+          }
+          return out;
+        })();
+        """) as? [String: String]) ?? [:]
+
+        // 3. Filter captured XHR/Fetch requests down to official airline JSON endpoints that actually
         //    returned mileage balance or expiry batch data (deduplicated by method + URL).
         var mergedAuthHeaders: [String: String] = [:]
+        for (k, v) in storageTokens {
+            let lk = k.lowercased()
+            if (lk == "token" || lk.contains("accesstoken") || lk.contains("access_token") || lk == "authorization") && mergedAuthHeaders["Authorization"] == nil {
+                mergedAuthHeaders["Authorization"] = v.lowercased().hasPrefix("bearer ") ? v : "Bearer \(v)"
+            }
+        }
         var endpointsByKey: [String: AirlineCapturedEndpoint] = [:]
 
         for req in rawRequests {
@@ -422,103 +360,80 @@ public enum AirlineWebScraper {
         )
     }
 
-    /// Fallback off-screen WebView refresh used ONLY when an airline page has no captured JSON API endpoints yet
-    /// (e.g., server-rendered HTML) or when direct `URLSession` replay needs an initial API discovery pass.
-    public static func silentRefresh(for account: MileageAccount, timeoutSeconds: Double = 18) async -> AirlineSilentScrapeOutcome {
-        guard let targetURL = preferredTargetURL(for: account) else {
-            return .failed("该航司尚未配置官网地址，请使用截图或手动校准")
-        }
-        let config = makeConfiguration(for: account.issuerName)
-        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 900), configuration: config)
-        webView.customUserAgent = desktopSafariUserAgent
-        let runner = SilentNavigationRunner()
-        webView.navigationDelegate = runner
+    /// Exports a live, 100%-redacted API diagnostic report directly from the active `WKWebView`
+    /// (including endpoints whose JSON field names aren't recognized by our parser yet!)
+    /// with ZERO cookies, tokens, query values, balances, card numbers, or personal text.
+    public static func extractLiveRedactedDiagnostic(
+        from webView: WKWebView,
+        issuerName: String
+    ) async -> String {
+        let rawRequests = (try? await webView.evaluateJavaScript(
+            "Array.isArray(window.__dealRadarCapturedRequests) ? window.__dealRadarCapturedRequests : []"
+        ) as? [[String: Any]]) ?? []
+        let allCookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        let allowedRoots = AirlineMileageAPIClient.allowedRootDomains(for: issuerName)
+        let matchingCookieCount = allCookies.filter { cookie in
+            let dom = cookie.domain.lowercased()
+            let cleanDom = dom.hasPrefix(".") ? String(dom.dropFirst()) : dom
+            return allowedRoots.isEmpty || allowedRoots.contains { cleanDom == $0 || cleanDom.hasSuffix(".\($0)") }
+        }.count
 
-        let loadSucceeded = await runner.load(url: targetURL, in: webView, timeoutSeconds: timeoutSeconds)
-        guard loadSucceeded else {
-            return .failed("加载 \(account.issuerName) 官网超时，请检查网络或打开登录窗手动刷新")
-        }
-
-        try? await Task.sleep(for: .seconds(3))
-        let payload = await extractPayload(from: webView, issuerName: account.issuerName)
-
-        let loweredURL = payload.finalURL.lowercased()
-        let looksLikeLoginURL = loweredURL.contains("login")
-            || loweredURL.contains("signin")
-            || loweredURL.contains("passport")
-            || loweredURL.contains("sso")
-            || loweredURL.contains("oauth")
-
-        let quickParse = AirlineMileageSMSExtractor.parseTextSnapshot(
-            payload.visibleText,
-            interceptedJSONBlobs: payload.interceptedJSONBlobs,
-            defaultIssuer: account.issuerName
-        )
-
-        if quickParse.hasUsefulData {
-            if let cred = payload.capturedCredential, cred.hasDirectAPIEndpoints {
-                try? KeychainService.saveAirlineCredential(cred, for: account.issuerName)
+        let safePageURL: String = {
+            guard let u = webView.url, var comps = URLComponents(url: u, resolvingAgainstBaseURL: false) else {
+                return "(none)"
             }
-            return .captured(payload)
-        }
-
-        if looksLikeLoginURL
-            || payload.visibleText.contains("扫码登录")
-            || payload.visibleText.contains("短信验证码登录")
-            || payload.visibleText.contains("会员登录")
-            || payload.visibleText.contains("请登录") {
-            return .sessionExpired(reason: "官网登录会话已过期，请点击「登录并抓取」重新扫码登录")
-        }
-
-        if !payload.visibleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !payload.interceptedJSONBlobs.isEmpty {
-            return .captured(payload)
-        }
-        return .sessionExpired(reason: "未能读取到里程数据，可能需要重新登录官网")
-    }
-}
-
-@MainActor
-private final class SilentNavigationRunner: NSObject, WKNavigationDelegate {
-    private var continuation: CheckedContinuation<Bool, Never>?
-    private var timeoutTask: Task<Void, Never>?
-
-    func load(url: URL, in webView: WKWebView, timeoutSeconds: Double) async -> Bool {
-        await withCheckedContinuation { cont in
-            self.continuation = cont
-            self.timeoutTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(timeoutSeconds))
-                self?.finish(false)
+            if let items = comps.queryItems, !items.isEmpty {
+                comps.queryItems = items.map { URLQueryItem(name: $0.name, value: "<redacted>") }
             }
-            webView.load(URLRequest(url: url))
-        }
-    }
+            return comps.string ?? u.absoluteString
+        }()
 
-    private func finish(_ result: Bool) {
-        timeoutTask?.cancel()
-        timeoutTask = nil
-        if let cont = continuation {
-            continuation = nil
-            cont.resume(returning: result)
-        }
-    }
+        var lines: [String] = [
+            "Airline: \(issuerName)",
+            "PageURL: \(safePageURL)",
+            "DomainCookiesCount: \(matchingCookieCount) (all values redacted)",
+            "CapturedRequests: \(rawRequests.count)"
+        ]
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        finish(true)
-    }
+        var seenKeys = Set<String>()
+        var idx = 0
+        for req in rawRequests {
+            guard let urlStr = req["url"] as? String,
+                  let url = URL(string: urlStr),
+                  AirlineMileageAPIClient.isAllowedAirlineURL(url, for: issuerName),
+                  let responseText = req["responseText"] as? String else {
+                continue
+            }
+            let method = (req["method"] as? String)?.uppercased() ?? "GET"
+            let safeURL: String = {
+                guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return urlStr }
+                if let items = comps.queryItems, !items.isEmpty {
+                    comps.queryItems = items.map { URLQueryItem(name: $0.name, value: "<redacted>") }
+                }
+                return comps.string ?? urlStr
+            }()
+            let dedupKey = "\(method) \(safeURL)"
+            guard seenKeys.insert(dedupKey).inserted else { continue }
+            idx += 1
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
-            return
-        }
-        finish(false)
-    }
+            let rawHeaders = (req["headers"] as? [String: String]) ?? [:]
+            let headerNames = AirlineMileageAPIClient.sanitizeCapturedHeaders(rawHeaders).keys.sorted()
+            let body = (req["body"] as? String) ?? ""
+            let bodySchema = body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{")
+                ? AirlineMileageAPIClient.summarizeJSONSchema(from: body, maxDepth: 2)
+                : (body.isEmpty ? "" : "(form/text \(body.count) chars, redacted)")
+            let respSchema = AirlineMileageAPIClient.summarizeJSONSchema(from: responseText, maxDepth: 4)
 
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
-            return
+            lines.append("[\(idx)] \(method) \(safeURL)")
+            if !headerNames.isEmpty {
+                lines.append("    HeaderNames: \(headerNames.joined(separator: ", "))")
+            }
+            if !bodySchema.isEmpty {
+                lines.append("    ReqBodySchema: \(bodySchema)")
+            }
+            lines.append("    RespSchema: \(respSchema)")
+            if idx >= 12 { break }
         }
-        finish(false)
+        return lines.joined(separator: "\n")
     }
 }

@@ -323,15 +323,14 @@ extension DealStore {
         return snapshot
     }
 
-    /// Refreshes mileage balance and expiry batches directly via `URLSession` using the device-local
-    /// Keychain Token/Cookie credential captured at login. Falls back to off-screen WebView only when
-    /// no direct JSON API endpoint has been discovered for that airline yet.
-    public func silentRefreshMileageAccount(_ accountID: UUID) async {
-        guard let account = await repository.loadMileageAccount(id: accountID) else { return }
+    /// Refreshes mileage balance and expiry batches purely via `URLSession` using the device-local
+    /// Keychain Token/Cookie credential captured during login (zero background WebView DOM scraping).
+    @discardableResult
+    public func silentRefreshMileageAccount(_ accountID: UUID) async -> Bool {
+        guard let account = await repository.loadMileageAccount(id: accountID) else { return false }
         refreshingMileageAccountID = accountID
         defer { refreshingMileageAccountID = nil }
 
-        // 1. Primary path: zero-WebView direct URLSession API replay using Keychain token/cookie.
         let previousVerified = account.verifiedBalance
         let hadPriorVerification = (account.verifiedAsOf != nil)
         let directOutcome = await AirlineMileageAPIClient.refreshDirectly(for: account)
@@ -355,7 +354,7 @@ extension DealStore {
                     }
                     notifications.reconcileMileageExpiryReminders(for: updated)
                     showToast("已直连 API 刷新 \(updated.issuerName)：\(updated.formattedBalance())（\(elapsedMs)ms）")
-                    return
+                    return true
                 }
             } else if !snapshot.expiringBatches.isEmpty {
                 if let updated = try? await repository.upsertParsedMileageExpiryBatches(
@@ -366,60 +365,23 @@ extension DealStore {
                 ) {
                     notifications.reconcileMileageExpiryReminders(for: updated)
                     showToast("已直连 API 更新 \(updated.issuerName) \(snapshot.expiringBatches.count) 条到期批次（\(elapsedMs)ms）")
-                    return
+                    return true
                 }
             }
+            return false
 
         case .tokenExpired(let reason):
             try? await repository.updateMileageSessionStatus(accountID: accountID, status: .expired)
             showToast(reason)
-            return
+            return false
 
-        case .needsWebLogin:
-            // No Keychain API endpoints yet: if user previously linked via WebView (HTML-only portal),
-            // allow one fallback pass; otherwise prompt interactive login to capture Token & API endpoints.
-            guard account.sessionStatus == .active else {
-                showToast("尚未保存 \(account.issuerName) 登录 Token 与接口，请先点击「登录并抓取」登录一次")
-                return
-            }
-
-        case .failed(let msg):
-            showToast(msg)
-            return
-        }
-
-        // 2. Fallback path for HTML-only portals without XHR JSON endpoints yet.
-        let outcome = await AirlineWebScraper.silentRefresh(for: account)
-        switch outcome {
-        case .captured(let payload):
-            let snapshot = await aiAnalyzer.analyzeMileageSnapshot(
-                account: account,
-                text: payload.visibleText,
-                interceptedJSONBlobs: payload.interceptedJSONBlobs,
-                settings: settings
-            )
-            if let balance = snapshot.availableBalance {
-                recordMileageCheckpoint(
-                    accountID: accountID,
-                    balance: balance,
-                    asOf: Date(),
-                    source: .webview,
-                    tierName: snapshot.tierName,
-                    memberNumberMasked: snapshot.memberNumberMasked,
-                    expiringBatches: snapshot.expiringBatches,
-                    replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
-                    note: snapshot.summaryNote.isEmpty ? "官网静默刷新" : snapshot.summaryNote,
-                    sourceLabel: "官网静默刷新"
-                )
-            } else {
-                try? await repository.updateMileageSessionStatus(accountID: accountID, status: .expired)
-                showToast("页面已打开但未识别到余额，请点击「登录并抓取」核对页面")
-            }
-        case .sessionExpired(let reason):
-            try? await repository.updateMileageSessionStatus(accountID: accountID, status: .expired)
+        case .needsWebLogin(let reason):
             showToast(reason)
+            return false
+
         case .failed(let msg):
             showToast(msg)
+            return false
         }
     }
 }
