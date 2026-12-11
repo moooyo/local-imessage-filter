@@ -177,27 +177,106 @@ struct AFMDuplicateVerdict {
 }
 
 @Generable
-struct AFMIntentAndKind {
-    @Guide(description: "先思考消息意图，六选一：actionable_deal（银行/卡组织/支付平台/航司发起的真实优惠、返现、满减、免息或净赚返现分期、立减金券码、贵宾厅或积分里程礼遇）、card_or_limit_ad（办新卡、升级卡、提额、仅利息或手续费打折的分期/贷款）、enrollment_receipt（纯已报名回执）、auto_credited_notice（无需操作的自动入账通知）、insurance_or_wealth（保险/理财/基金推广）、other_noise（验证码、动账/账单提醒、常规积分抵现、钓鱼短信、或非目标机构商品广告）")
-    var messageType: String
+enum AFMMessageIntent: String, Sendable {
+    case actionableDeal
+    case cardLimitOrPaidInstallment
+    case enrollmentReceipt
+    case autoCreditedNotice
+    case insuranceOrWealth
+    case nonTargetBrandPromo
+    case routinePointsOrAccountNoise
 
-    @Guide(description: "一句话简述判定理由")
+    var isActionable: Bool {
+        self == .actionableDeal
+    }
+}
+
+@Generable
+enum AFMDealDomain: String, Sendable {
+    case bank
+    case cardNetwork
+    case payment
+    case airline
+    case none
+
+    var domainRaw: String {
+        switch self {
+        case .bank: "银行"
+        case .cardNetwork: "卡组织"
+        case .payment: "支付平台"
+        case .airline: "航司"
+        case .none: ""
+        }
+    }
+}
+
+@Generable
+enum AFMOfferKind: String, Sendable {
+    case campaign
+    case reward
+    case none
+
+    var offerKindRaw: String {
+        switch self {
+        case .campaign: "campaign"
+        case .reward: "reward"
+        case .none: ""
+        }
+    }
+}
+
+@Generable
+enum AFMRecurrence: String, Sendable {
+    case oneTime
+    case daily
+    case weekly
+    case monthly
+
+    var recurrenceRaw: String {
+        switch self {
+        case .oneTime: "one_time"
+        case .daily: "daily"
+        case .weekly: "weekly"
+        case .monthly: "monthly"
+        }
+    }
+}
+
+@Generable
+enum AFMProgressUnit: String, Sendable {
+    case cny
+    case usd
+    case count
+    case points
+    case checklist
+
+    var progressUnitRaw: String {
+        rawValue
+    }
+}
+
+@Generable
+struct AFMIntentAndKind {
+    @Guide(description: "先识别这条消息真正出资/发起的机构名：地方分行归并至总行名；第三方权益商代发某银行持卡人礼遇时填出资银行名；若发自电信/外卖/电商/酒店/匿名通知则如实填原文署名")
+    var issuerName: String
+
+    @Guide(description: "用户当前是否还需要主动行动（去报名/去消费达标/点击领券/凭码兑换/及时兑换即将到期里程或券）？“已成功报名无需重复”或“已触发并自动入账无需操作”填 false")
+    var requiresUserAction: Bool
+
+    @Guide(description: "一句话说明归类依据：是否属于四类目标机构、是否带来净新增优惠或防过期提醒、以及是否需要用户行动")
     var reason: String
 
-    @Guide(description: "仅当 messageType 为 actionable_deal 时为 true，其余一律为 false")
-    var isDeal: Bool
+    @Guide(description: "严格七选一：actionableDeal（仅限银行/卡组织/支付平台/航司出资且需用户行动的真实优惠、券码立减、0息免息叠加立减、积分加赠、或官方航司/银行的里程券到期提醒）、cardLimitOrPaidInstallment（一切办新卡哪怕送办卡礼、升级白金卡、提额邀请、借贷预授信、手续费或利率打折的付息分期）、enrollmentReceipt（纯已报名/已登记成功回执，无需重复）、autoCreditedNotice（返现已触发并将自动入账或已打入余额，无需领取）、insuranceOrWealth（各类保险参保/投保/续保、理财、基金推广）、nonTargetBrandPromo（电信运营商、外卖、零售药房/电商商城如美团外卖/京东买药/抖音商城、酒店、票务、铁路等非四类机构促销）、routinePointsOrAccountNoise（验证码、消费动账、账单还款提醒、取件码、无官方机构署名的陌生积分兑换链接、或仅消耗自有积分按常规比例抵现/商城高积分换实物商品且无额外加赠补贴）")
+    var intent: AFMMessageIntent
+
+    @Guide(description: "仅当 intent 为 actionableDeal 时从 bank/cardNetwork/payment/airline 四选一；银行发起的支付渠道活动归 bank；非 actionableDeal 填 none")
+    var domain: AFMDealDomain
+
+    @Guide(description: "仅当 intent 为 actionableDeal 时二选一：需要用户先去累计消费满X元/满X笔/乘机满X次/每周每月刷卡达标后才发奖填 campaign；已经达标或已解锁奖励、已有兑换码或口令、直接点链接即领立减券、或里程/券即将到期提醒填 reward；非 actionableDeal 填 none")
+    var offerKind: AFMOfferKind
 
     @Guide(description: "判定置信度 0.0 到 1.0")
     var confidence: Double
-
-    @Guide(description: "所属大类四选一：银行、卡组织、支付平台、航司；非目标优惠留空")
-    var domain: String
-
-    @Guide(description: "规范发起机构名（如招商银行、中国农业银行、美国运通、微信支付、中国国航）；非目标优惠留空")
-    var issuerName: String
-
-    @Guide(description: "二选一：需先累计消费满X元/满X笔/报名刷卡达标后才发奖填 campaign；已达标直接领券/凭码兑换/到期提醒/直接立减填 reward；非目标优惠留空")
-    var offerKind: String
 }
 
 @Generable
@@ -256,14 +335,14 @@ struct AFMCampaignExtraction {
     @Guide(description: "原文时间描述片段，无则空字符串")
     var rawTimeText: String
 
-    @Guide(description: "周期四选一：one_time（一次性/单月）、daily（每日）、weekly（每周）、monthly（每月/月月刷）")
-    var recurrence: String
+    @Guide(description: "周期四选一：oneTime（一次性/单个具体月份）、daily（每日）、weekly（每周）、monthly（每月/月月刷）")
+    var recurrence: AFMRecurrence
 
     @Guide(description: "周期补充说明（如每周三、每月限1次），无则留空")
     var recurrenceNote: String
 
     @Guide(description: "任务门槛单位五选一：cny（满X元人民币）、usd（满X美元）、count（满X笔/次）、points（累计X里程/积分）、checklist（无具体数值门槛）")
-    var progressUnit: String
+    var progressUnit: AFMProgressUnit
 
     @Guide(description: "需要消费达标的任务门槛数值（如满20000元填 20000，满3笔填 3）。严禁填入奖励金额；无数值门槛填 0")
     var targetValue: Double
@@ -289,23 +368,23 @@ struct AFMCampaignExtraction {
 
 @Generable
 struct AFMDealExtraction {
-    @Guide(description: "先思考消息意图，六选一：actionable_deal（银行/卡组织、各类支付平台、或航司发起的真实优惠/返现/满减/免息分期或净赚返现分期/立减金券码/贵宾厅或积分里程礼遇）、card_or_limit_ad（办新卡、升级白金卡、临时/固定额度提升邀请、仅利息或手续费打折但用户仍需付费的现金分期/账单分期/贷款备用金）、enrollment_receipt（纯“已成功报名/无需重复报名”回执）、auto_credited_notice（已触发返现并提示“预计X日内自动入账”）、insurance_or_wealth（保险如苏惠保/车险、理财、基金推广）、other_noise（验证码、普通消费/账单/还款通知、或非银行/卡组织/支付平台/航司的普通商品/运营商广告）")
-    var messageType: String
+    @Guide(description: "先识别真正的发起/出资机构名（如招商银行、中国农业银行、美国运通、微信支付、中国国航；非目标优惠如实填署名或留空）")
+    var issuerName: String
+
+    @Guide(description: "用户当前是否还需要主动采取行动（报名/去刷卡达标/点击领券/凭码兑换/及时兑换即将到期里程）")
+    var requiresUserAction: Bool
 
     @Guide(description: "一句话简述判定理由")
     var reason: String
 
-    @Guide(description: "仅当 messageType 为 actionable_deal 时为 true，其余一律为 false")
-    var isDeal: Bool
+    @Guide(description: "消息核心意图七选一：actionableDeal、cardLimitOrPaidInstallment、enrollmentReceipt、autoCreditedNotice、insuranceOrWealth、nonTargetBrandPromo、routinePointsOrAccountNoise")
+    var intent: AFMMessageIntent
 
     @Guide(description: "判定置信度 0.0 到 1.0")
     var confidence: Double
 
-    @Guide(description: "所属大类，仅限四选一：银行（各大商业银行信用卡与借记卡）、卡组织（美国运通/Visa/万事达/JCB/中国银联官方活动）、支付平台（微信支付/支付宝/抖音支付/云闪付/京东支付/美团支付/Apple Pay/数字人民币等所有支付渠道）、航司；非目标优惠时返回空字符串")
-    var domain: String
-
-    @Guide(description: "规范的机构或卡组织名称，例如：招商银行、建设银行、中国银行、兴业银行、美国运通、微信支付、支付宝、抖音支付、云闪付、京东支付、中国国航；非目标优惠时返回空字符串")
-    var issuerName: String
+    @Guide(description: "所属大类：bank、cardNetwork、payment、airline；非目标优惠填 none")
+    var domain: AFMDealDomain
 
     @Guide(description: "精炼优惠标题（突出核心立减/返现/奖品金额）；非目标优惠时返回空字符串")
     var title: String
@@ -331,17 +410,17 @@ struct AFMDealExtraction {
     @Guide(description: "原文或图片中出现的精确活动链接或兑换 URL（严禁编造），无则返回空数组")
     var links: [String]
 
-    @Guide(description: "优惠形态二选一：只要需要用户先去“累计消费满X元/满X笔/刷卡达标/境外消费返%”之后才发奖（哪怕奖品叫刷卡金券或立减金）一律填 campaign；只有已经达标发来券码或点链接即可直接领取/兑换、无需先刷卡累计的才填 reward")
-    var offerKind: String
+    @Guide(description: "优惠形态：需先去累计消费满X元/满X笔/达标后才发奖填 campaign；已达标直接领券/凭码兑换/直接立减/里程到期提醒填 reward；非目标优惠填 none")
+    var offerKind: AFMOfferKind
 
-    @Guide(description: "仅 campaign 填写周期：one_time（一次性/某截止日前）、daily（每日）、weekly（每周）、monthly（每月）；reward 留空")
-    var recurrence: String
+    @Guide(description: "仅 campaign 填写周期：oneTime（一次性/某截止日前）、daily（每日）、weekly（每周）、monthly（每月）")
+    var recurrence: AFMRecurrence
 
     @Guide(description: "周期补充说明（如“每周三”“每月限1次”），无则留空")
     var recurrenceNote: String
 
-    @Guide(description: "仅 campaign 填写消费门槛单位：cny（满X元人民币，如满5000元/满2万元）、usd（满X美元）、count（满X笔或X次）、points（累计X里程或X积分）、checklist（无具体数值）；reward 留空")
-    var progressUnit: String
+    @Guide(description: "仅 campaign 填写消费门槛单位：cny、usd、count、points、checklist")
+    var progressUnit: AFMProgressUnit
 
     @Guide(description: "仅 campaign 填写需要消费达标的任务门槛数值（如消费满20000元填 20000，满3笔填 3）。严禁填入奖励金额（如5元、88元）或单笔最高抵扣额；无消费门槛或 reward 必须填 0")
     var targetValue: Double

@@ -79,6 +79,53 @@ extension AIAnalyzerService {
         return lines.joined(separator: "\n")
     }
 
+    /// Streamlined, guardrail-safe Stage-2A intent classification prompt for on-device Apple FoundationModels.
+    /// Keeps instructions concise and orthogonal so small on-device models accurately separate hard negatives
+    /// without being drowned out by field-extraction rules.
+    func buildIntentClassificationInstructions(
+        settings: AppSettings,
+        userHint: String?,
+        feedbackExamples: [UserFeedbackExample] = []
+    ) -> String {
+        let enabledLabels = settings.enabledDomains.map { domain -> String in
+            switch domain {
+            case .bank: "商业银行(bank)"
+            case .cardNetwork: "卡组织(cardNetwork: 运通/Visa/万事达/JCB/银联)"
+            case .payment: "支付平台(payment: 微信支付/支付宝/云闪付/抖音支付/京东支付/美团支付/Apple Pay)"
+            case .airline: "航空公司(airline)"
+            }
+        }.joined(separator: "、")
+
+        var lines: [String] = [
+            "你是消息意图分类器。先判断真实出资机构与是否需要用户行动，再严格从 7 个 intent 枚举中择一归类：",
+            "1. actionableDeal：真实出资机构属于【\(enabledLabels)】（含龙腾出行/空港易行等为某银行持卡人代发的贵宾厅权益，或虽无【】括号但正文明示银行App如掌上生活/工银e生活并给出券码），满足以下任一且需用户行动：① 净新增优惠/返现/满减/立减券/代金券/口令红包/0息免息叠加立减/积分加赠；② 官方银行或航司的券或里程即将失效/到期提醒（如“即将失效请使用”“里程到期请及时兑换”）。",
+            "2. cardLimitOrPaidInstallment：一切邀请办理新信用卡或升级白金卡（哪怕附赠“首刷送立减金/免年费/拉杆箱”也一律归此类！）、固定或临时额度提升邀请、借贷预授信、或仅手续费/利率打折（仍需付费付息）的分期推广。",
+            "3. enrollmentReceipt：仅确认“已成功报名/已登记成功/无需重复报名”的回执。",
+            "4. autoCreditedNotice：返现已触发并将自动入账或已自动打入余额，明确无需领取或操作。",
+            "5. insuranceOrWealth：各类保险参保/投保/续保（如惠民保/苏惠保/车险/意外险）、银行理财产品、基金申购推广。",
+            "6. nonTargetBrandPromo：非四类目标机构的商品或服务促销，如电信运营商（中国电信/移动/联通）、外卖餐饮（美团外卖）、零售药房与电商商城（京东买药/抖音商城）、酒店（希尔顿）、票务（淘票票）、铁路（12306）。注意：美团外卖/京东买药/抖音商城属于商品外卖零售(nonTargetBrandPromo)，只有明确写美团支付/京东支付/抖音支付才属支付平台。",
+            "7. routinePointsOrAccountNoise：验证码、消费动账、账单/还款提醒、取件码、无具体银行或航司官方署名的陌生积分兑换通知、或仅消耗用户自有积分按常规比例抵现/在积分商城用数万积分兑换实物商品（如日用品/保温杯/小家电，无额外加赠补贴）。",
+            "归属规则：地方分行归总行；第三方代发银行持卡人权益归出资银行(bank)；银行针对某支付渠道发起的活动归该银行(bank)；云闪付App活动归云闪付(payment)，中国银联官方活动归中国银联(cardNetwork)。",
+            "活动与奖励区分（关键）：① 只要领奖前必须先去累计消费满X元/满X笔/乘机满X次/每周每月刷卡达标，或报名后消费达标再发奖（哪怕奖品叫立减金/红包/E卡/里程），offerKind 必须为 campaign；② 只要已经达标（如“恭喜达标/已完成目标/奖励已解锁”）、已发来券码或口令、点击链接即可直接领取立减券、或里程/券即将到期提醒，offerKind 必须为 reward。"
+        ]
+
+        if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("用户偏好：\(settings.userPreferencePrompt)")
+        }
+        let excluded = settings.excludedKeywords.filter { !$0.isEmpty }.joined(separator: "、")
+        if !excluded.isEmpty {
+            lines.append("排除关键字：\(excluded)")
+        }
+        if !feedbackExamples.isEmpty {
+            let formatted = feedbackExamples.prefix(2).map { $0.formattedLine() }.joined(separator: "\n")
+            lines.append("用户历史纠错参考：\n\(formatted)")
+        }
+        if let hint = userHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+            lines.append("用户特别提示：\(hint)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     /// Truncates long OCR transcripts while preserving both the head (titles/issuer) and tail (deadlines/signatures),
     /// preventing long promotional posters from overflowing the 8,192-token on-device context window.
     public static func truncateOCRText(_ ocrText: String, maxChars: Int) -> String {

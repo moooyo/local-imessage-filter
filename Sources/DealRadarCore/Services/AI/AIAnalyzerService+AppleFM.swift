@@ -135,37 +135,29 @@ extension AIAnalyzerService {
             }
         }
 
-        // Stage 2A: Lightweight intent, issuer & offerKind routing pass.
-        // Short-circuits immediately on non-actionable noise (~75% fewer output tokens on rejected ads)
-        // and routes real deals to a dedicated Reward or Campaign schema to eliminate cross-field bleed.
-        let session = LanguageModelSession(model: model, instructions: instructions)
-        let routeOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 160)
+        // Stage 2A: Focused, strongly-typed `@Generable enum` intent, issuer, domain, & offerKind classification.
+        // Uses a concise classification-only instruction set so the 3B on-device model accurately rejects hard negatives
+        // without drowning in extraction rules, and short-circuits immediately on non-actionable messages.
+        let intentInstructions = buildIntentClassificationInstructions(
+            settings: settings,
+            userHint: input.userHint,
+            feedbackExamples: input.feedbackExamples
+        )
+        let routeOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 180)
+        let routed: AFMIntentAndKind = try await respondWithGuardrailFallback(
+            model: model,
+            instructions: intentInstructions,
+            promptBody: promptBody,
+            imageURLs: input.imageURLs,
+            generating: AFMIntentAndKind.self,
+            options: routeOptions
+        )
 
-        let routed: AFMIntentAndKind
-        if #available(macOS 27.0, iOS 27.0, *), model.capabilities.contains(.vision), !input.imageURLs.isEmpty {
-            let images = Array(input.imageURLs.prefix(3))
-            let response = try await session.respond(generating: AFMIntentAndKind.self, options: routeOptions) {
-                promptBody
-                for imageURL in images {
-                    Attachment(imageURL: imageURL)
-                }
-            }
-            routed = response.content
-        } else {
-            let response = try await session.respond(to: promptBody, generating: AFMIntentAndKind.self, options: routeOptions)
-            routed = response.content
-        }
-
-        let nonActionableTypes: Set<String> = [
-            "card_or_limit_ad", "card_apply_ad", "enrollment_receipt",
-            "auto_credited_notice", "insurance_or_wealth", "other_noise"
-        ]
-        let routedIsDeal = routed.isDeal && !nonActionableTypes.contains(routed.messageType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-
+        let routedIsDeal = routed.intent.isActionable && routed.domain != .none
         if !routedIsDeal {
             return finalizeResult(
                 isDeal: false,
-                offerKindRaw: routed.offerKind,
+                offerKindRaw: routed.offerKind.offerKindRaw,
                 recurrenceRaw: "",
                 recurrenceNote: "",
                 progressUnitRaw: "",
@@ -177,7 +169,7 @@ extension AIAnalyzerService {
                 completedCampaignHint: "",
                 confidence: routed.confidence,
                 reason: routed.reason,
-                domainRaw: routed.domain,
+                domainRaw: routed.domain.domainRaw,
                 issuerRaw: routed.issuerName,
                 title: "",
                 benefitSummary: "",
@@ -196,22 +188,27 @@ extension AIAnalyzerService {
             )
         }
 
-        // Stage 2B: Reuse the prefilled KV-cached session to extract only the fields belonging to the routed kind.
-        let resolvedKind = OfferKind.fromModelOutput(routed.offerKind)
+        // Stage 2B: Extract structured fields for confirmed deals using the proven full extraction instructions
+        // (avoids 3B URL/number hallucination) while keeping Stage-2A fast & isolated on rejected hard negatives.
+        let resolvedKind = OfferKind.fromModelOutput(routed.offerKind.offerKindRaw)
         if resolvedKind == .campaign {
             let campaignOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 420)
-            let details = try await session.respond(
-                to: "请基于上述原文与图片，提取该【消费/任务达标活动（campaign）】的完整结构化字段。严禁将奖励金额填入 targetValue。",
+            let details: AFMCampaignExtraction = try await respondWithGuardrailFallback(
+                model: model,
+                instructions: instructions,
+                promptBody: promptBody,
+                imageURLs: input.imageURLs,
                 generating: AFMCampaignExtraction.self,
                 options: campaignOptions
-            ).content
+            )
+            let restoredLinks = Self.restoreMaskedURLs(details.links, from: promptBody)
 
             return finalizeResult(
                 isDeal: true,
                 offerKindRaw: "campaign",
-                recurrenceRaw: details.recurrence,
+                recurrenceRaw: details.recurrence.recurrenceRaw,
                 recurrenceNote: details.recurrenceNote,
-                progressUnitRaw: details.progressUnit,
+                progressUnitRaw: details.progressUnit.progressUnitRaw,
                 targetValue: details.targetValue,
                 tiersSummary: details.tiersSummary,
                 rewardDescription: details.rewardDescription,
@@ -220,7 +217,7 @@ extension AIAnalyzerService {
                 completedCampaignHint: "",
                 confidence: routed.confidence,
                 reason: routed.reason,
-                domainRaw: routed.domain,
+                domainRaw: routed.domain.domainRaw,
                 issuerRaw: routed.issuerName,
                 title: details.title,
                 benefitSummary: details.benefitSummary,
@@ -229,7 +226,7 @@ extension AIAnalyzerService {
                 expireTimeRaw: details.expireTime,
                 rawTimeText: details.rawTimeText,
                 codes: details.codesAndPassphrases,
-                links: details.links,
+                links: restoredLinks,
                 participationGuide: details.participationGuide,
                 detectedQRCodes: detectedQRCodes,
                 input: input,
@@ -239,11 +236,15 @@ extension AIAnalyzerService {
             )
         } else {
             let rewardOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 320)
-            let details = try await session.respond(
-                to: "请基于上述原文与图片，提取该【即时奖励/券码/礼遇（reward）】的结构化字段。",
+            let details: AFMRewardExtraction = try await respondWithGuardrailFallback(
+                model: model,
+                instructions: instructions,
+                promptBody: promptBody,
+                imageURLs: input.imageURLs,
                 generating: AFMRewardExtraction.self,
                 options: rewardOptions
-            ).content
+            )
+            let restoredLinks = Self.restoreMaskedURLs(details.links, from: promptBody)
 
             return finalizeResult(
                 isDeal: true,
@@ -259,7 +260,7 @@ extension AIAnalyzerService {
                 completedCampaignHint: details.completedCampaignHint,
                 confidence: routed.confidence,
                 reason: routed.reason,
-                domainRaw: routed.domain,
+                domainRaw: routed.domain.domainRaw,
                 issuerRaw: routed.issuerName,
                 title: details.title,
                 benefitSummary: details.benefitSummary,
@@ -268,7 +269,7 @@ extension AIAnalyzerService {
                 expireTimeRaw: details.expireTime,
                 rawTimeText: details.rawTimeText,
                 codes: details.codesAndPassphrases,
-                links: details.links,
+                links: restoredLinks,
                 participationGuide: details.participationGuide,
                 detectedQRCodes: detectedQRCodes,
                 input: input,
@@ -276,6 +277,97 @@ extension AIAnalyzerService {
                 settings: settings,
                 providerName: providerLabel
             )
+        }
+    }
+
+    /// Executes an Apple FoundationModels guided-generation call and retries once with URLs masked to `[URL_N]`
+    /// if the on-device safety classifier raises a false-positive guardrail violation on benign financial links.
+    private func respondWithGuardrailFallback<T: Generable>(
+        model: SystemLanguageModel,
+        instructions: String,
+        promptBody: String,
+        imageURLs: [URL],
+        generating type: T.Type,
+        options: GenerationOptions
+    ) async throws -> T {
+        func runOnce(body: String) async throws -> T {
+            let session = LanguageModelSession(model: model, instructions: instructions)
+            if #available(macOS 27.0, iOS 27.0, *), model.capabilities.contains(.vision), !imageURLs.isEmpty {
+                let images = Array(imageURLs.prefix(3))
+                return try await session.respond(generating: type, options: options) {
+                    body
+                    for imageURL in images {
+                        Attachment(imageURL: imageURL)
+                    }
+                }.content
+            } else {
+                return try await session.respond(to: body, generating: type, options: options).content
+            }
+        }
+
+        do {
+            return try await runOnce(body: promptBody)
+        } catch {
+            guard Self.isGuardrailError(error) else {
+                throw error
+            }
+            let sanitized = Self.maskSensitiveTokensForGuardrailRetry(promptBody)
+            return try await runOnce(body: sanitized)
+        }
+    }
+
+    private static func isGuardrailError(_ error: Error) -> Bool {
+        if case LanguageModelSession.GenerationError.guardrailViolation = error {
+            return true
+        }
+        let desc = error.localizedDescription.lowercased()
+        return desc.contains("unsafe") || desc.contains("guardrail")
+    }
+
+    /// Masks URLs (`[URL_1]`, `[URL_2]`, ...) and card last-4 patterns so benign bank SMS links do not trigger
+    /// false-positive on-device safety refusals.
+    static func maskSensitiveTokensForGuardrailRetry(_ text: String) -> String {
+        var result = text
+        let urls = extractOrderedURLs(from: text)
+        for (idx, url) in urls.enumerated() {
+            result = result.replacingOccurrences(of: url, with: "[URL_\(idx + 1)]")
+        }
+        if let regex = try? NSRegularExpression(pattern: #"尾号\s*\d{4}"#) {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "信用卡")
+        }
+        return result
+    }
+
+    private static func extractOrderedURLs(from text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s<>\"'）】》\]]+"#) else {
+            return []
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        var urls: [String] = []
+        for match in regex.matches(in: text, range: range) {
+            if let r = Range(match.range, in: text) {
+                let cleaned = String(text[r]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?，。；：！？"))
+                if !cleaned.isEmpty && !urls.contains(cleaned) {
+                    urls.append(cleaned)
+                }
+            }
+        }
+        return urls
+    }
+
+    static func restoreMaskedURLs(_ extractedLinks: [String], from originalPromptBody: String) -> [String] {
+        let originals = extractOrderedURLs(from: originalPromptBody)
+        guard !originals.isEmpty else { return extractedLinks }
+        return extractedLinks.map { link in
+            let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("[URL_"), trimmed.hasSuffix("]") {
+                let inner = trimmed.dropFirst(5).dropLast(1)
+                if let idx = Int(inner), idx >= 1, idx <= originals.count {
+                    return originals[idx - 1]
+                }
+            }
+            return link
         }
     }
 
@@ -392,10 +484,11 @@ extension AIAnalyzerService {
 
         let promptBody = buildPromptBody(input: input, ocrText: ocrText)
         let session = LanguageModelSession(model: pcc, instructions: instructions)
+        let pccOptions = GenerationOptions(samplingMode: .greedy)
         let extracted: AFMDealExtraction
         if !input.imageURLs.isEmpty {
             let images = Array(input.imageURLs.prefix(3))
-            let response = try await session.respond(generating: AFMDealExtraction.self) {
+            let response = try await session.respond(generating: AFMDealExtraction.self, options: pccOptions) {
                 promptBody
                 for imageURL in images {
                     Attachment(imageURL: imageURL)
@@ -403,22 +496,18 @@ extension AIAnalyzerService {
             }
             extracted = response.content
         } else {
-            let response = try await session.respond(to: promptBody, generating: AFMDealExtraction.self)
+            let response = try await session.respond(to: promptBody, generating: AFMDealExtraction.self, options: pccOptions)
             extracted = response.content
         }
 
-        let nonActionableTypes: Set<String> = [
-            "card_or_limit_ad", "card_apply_ad", "enrollment_receipt",
-            "auto_credited_notice", "insurance_or_wealth", "other_noise"
-        ]
-        let extractedIsDeal = extracted.isDeal && !nonActionableTypes.contains(extracted.messageType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        let extractedIsDeal = extracted.intent.isActionable && extracted.domain != .none
 
         return finalizeResult(
             isDeal: extractedIsDeal,
-            offerKindRaw: extracted.offerKind,
-            recurrenceRaw: extracted.recurrence,
+            offerKindRaw: extracted.offerKind.offerKindRaw,
+            recurrenceRaw: extracted.recurrence.recurrenceRaw,
             recurrenceNote: extracted.recurrenceNote,
-            progressUnitRaw: extracted.progressUnit,
+            progressUnitRaw: extracted.progressUnit.progressUnitRaw,
             targetValue: extracted.targetValue,
             tiersSummary: extracted.tiersSummary,
             rewardDescription: extracted.rewardDescription,
@@ -427,7 +516,7 @@ extension AIAnalyzerService {
             completedCampaignHint: extracted.completedCampaignHint,
             confidence: extracted.confidence,
             reason: extracted.reason,
-            domainRaw: extracted.domain,
+            domainRaw: extracted.domain.domainRaw,
             issuerRaw: extracted.issuerName,
             title: extracted.title,
             benefitSummary: extracted.benefitSummary,

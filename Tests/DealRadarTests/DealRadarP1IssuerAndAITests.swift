@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import DealRadar
+@testable import DealRadarCore
 
 @Suite("DealRadar P1 Issuer Registry & AI Optimization Tests")
 struct DealRadarP1IssuerAndAITests {
@@ -212,5 +213,39 @@ struct DealRadarP1IssuerAndAITests {
             from: "累计消费满5000元赠20元刷卡金，满20000元赠88元刷卡金。"
         ))
         #expect(multiTierFallback.unit == .cny && multiTierFallback.targetValue == 20_000 && multiTierFallback.isMultiTierMax == true)
+    }
+
+    @Test("Typed @Generable enums and guardrail URL masking/restoration preserve domain semantics cleanly")
+    func typedGenerableEnumsAndGuardrailFallback() {
+        #expect(AFMMessageIntent.actionableDeal.isActionable == true)
+        #expect(AFMMessageIntent.cardLimitOrPaidInstallment.isActionable == false)
+        #expect(AFMMessageIntent.enrollmentReceipt.isActionable == false)
+        #expect(AFMMessageIntent.autoCreditedNotice.isActionable == false)
+        #expect(AFMMessageIntent.insuranceOrWealth.isActionable == false)
+        #expect(AFMMessageIntent.nonTargetBrandPromo.isActionable == false)
+        #expect(AFMMessageIntent.routinePointsOrAccountNoise.isActionable == false)
+
+        #expect(DealDomain.fromModelOutput(AFMDealDomain.bank.domainRaw) == .bank)
+        #expect(DealDomain.fromModelOutput(AFMDealDomain.cardNetwork.domainRaw) == .cardNetwork)
+        #expect(DealDomain.fromModelOutput(AFMDealDomain.payment.domainRaw) == .payment)
+        #expect(DealDomain.fromModelOutput(AFMDealDomain.airline.domainRaw) == .airline)
+        #expect(AFMDealDomain.none.domainRaw.isEmpty)
+
+        #expect(OfferKind.fromModelOutput(AFMOfferKind.campaign.offerKindRaw) == .campaign)
+        #expect(OfferKind.fromModelOutput(AFMOfferKind.reward.offerKindRaw) == .reward)
+        #expect(CampaignRecurrence.fromModelOutput(AFMRecurrence.oneTime.recurrenceRaw) == .oneTime)
+        #expect(CampaignRecurrence.fromModelOutput(AFMRecurrence.monthly.recurrenceRaw) == .monthly)
+        #expect(ProgressUnit.fromModelOutput(AFMProgressUnit.usd.progressUnitRaw) == .usd)
+        #expect(ProgressUnit.fromModelOutput(AFMProgressUnit.points.progressUnitRaw) == .points)
+
+        let body = "【招商银行】尾号1234点击 https://example.invalid/a 与 https://t.invalid/b 领取。"
+        let masked = AIAnalyzerService.maskSensitiveTokensForGuardrailRetry(body)
+        #expect(!masked.contains("https://example.invalid/a"))
+        #expect(!masked.contains("尾号1234"))
+        #expect(masked.contains("[URL_1]"))
+        #expect(masked.contains("[URL_2]"))
+
+        let restored = AIAnalyzerService.restoreMaskedURLs(["[URL_2]", "[URL_1]", "https://other.invalid/c"], from: body)
+        #expect(restored == ["https://t.invalid/b", "https://example.invalid/a", "https://other.invalid/c"])
     }
 }
