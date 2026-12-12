@@ -534,4 +534,276 @@ struct DealRadarP1IssuerAndAITests {
             sourceWithSender: "manual\n【南京银行】信用卡消费满500返20元"
         ) == false)
     }
+
+    @Test("shouldAttemptOfferSplit preserves WeChat text+QR/card pairings while splitting multi-issuer or 3+ text bundles")
+    func offerSplitPreservesSingleOfferWeChatPairings() {
+        let dummyImage = URL(fileURLWithPath: "/tmp/qr.jpg")
+
+        // 1. 2-message pairing: promo text + bare QR image -> keep intact (do NOT split).
+        let textPlusQR = DealAnalysisInput(
+            sender: "薅羊毛交流群",
+            text: """
+            【微信群：薅羊毛交流群】（同发送者连续消息：群友A，共 2 条）
+            [1] 招行消费达标领50元立减金，扫下面二维码报名
+            [2] [附图片]
+            """,
+            imageURLs: [dummyImage],
+            sourceKind: .wechat
+        )
+        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: textPlusQR, ocrText: "长按识别二维码") == false)
+
+        // 2. 2-message pairing: promo text + structured card (single URL) -> keep intact.
+        let textPlusCard = DealAnalysisInput(
+            sender: "薅羊毛交流群",
+            text: """
+            【微信群：薅羊毛交流群】（同发送者连续消息：群友A，共 2 条）
+            [1] 建行最新活动，点下面卡片去领20元
+            [2] 来源：中国建设银行 | 标题：建行生活满100减20 | 链接：https://ccb.com/promo/20
+            """,
+            sourceKind: .wechat
+        )
+        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: textPlusCard, ocrText: "") == false)
+
+        // 3. 3-message pairing: 2 short texts + 1 QR image (same bank) -> keep intact.
+        let twoTextsPlusQR = DealAnalysisInput(
+            sender: "薅羊毛交流群",
+            text: """
+            【微信群：薅羊毛交流群】（同发送者连续消息：群友A，共 3 条）
+            [1] 招行新出的活动
+            [2] 满1000返50立减金，扫码参加
+            [3] [附图片]
+            """,
+            imageURLs: [dummyImage],
+            sourceKind: .wechat
+        )
+        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: twoTextsPlusQR, ocrText: "") == false)
+
+        // 4. 2-message bundle with 2 distinct banks -> MUST split.
+        let twoBanks = DealAnalysisInput(
+            sender: "薅羊毛交流群",
+            text: """
+            【微信群：薅羊毛交流群】（同发送者连续消息：群友A，共 2 条）
+            [1] 招商银行满1000返50元立减金
+            [2] 建设银行满100减20元微信立减金
+            """,
+            sourceKind: .wechat
+        )
+        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: twoBanks, ocrText: "") == true)
+
+        // 5. 3 separate text offers from same bank -> MUST split.
+        let threeTextOffers = DealAnalysisInput(
+            sender: "薅羊毛交流群",
+            text: """
+            【微信群：薅羊毛交流群】（同发送者连续消息：群友A，共 3 条）
+            [1] 招商银行周三美食五折券
+            [2] 招商银行消费满1000返50元
+            [3] 招商银行掌上生活签到领10元
+            """,
+            sourceKind: .wechat
+        )
+        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: threeTextOffers, ocrText: "") == true)
+
+        // 6. Two distinct URLs -> MUST split.
+        let twoURLs = DealAnalysisInput(
+            sender: "薅羊毛交流群",
+            text: """
+            【微信群：薅羊毛交流群】（同发送者连续消息：群友A，共 2 条）
+            [1] 活动一 https://ccb.com/a
+            [2] 活动二 https://ccb.com/b
+            """,
+            sourceKind: .wechat
+        )
+        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: twoURLs, ocrText: "") == true)
+    }
+
+    @Test("Apple AI guardrail fallback masks URLs, drops vision attachments on image refusal, retries transient decoding, and restores inline URLs")
+    func appleAIGuardrailFallbackAndInlineURLRestoration() async throws {
+        let guardrailErr = NSError(domain: "FoundationModels", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Guardrail violation: unsafe content"
+        ])
+        let decodingErr = NSError(domain: "FoundationModels", code: 2, userInfo: [
+            NSLocalizedDescriptionKey: "Failed to parse generated content"
+        ])
+
+        // 1. Text-only guardrail refusal -> retries once with masked URL + card last-4.
+        var textAttempts: [(body: String, includeImages: Bool, expandTokens: Bool)] = []
+        let textRes: String = try await AIAnalyzerService.executeWithGuardrailFallback(
+            promptBody: "【招商银行】尾号1234点击 https://cmbchina.com/p/abc 领50元",
+            hasVisionAttachments: false
+        ) { body, includeImages, expandTokens in
+            textAttempts.append((body, includeImages, expandTokens))
+            if textAttempts.count == 1 { throw guardrailErr }
+            return "ok"
+        }
+        #expect(textRes == "ok")
+        #expect(textAttempts.count == 2)
+        #expect(textAttempts[1].body.contains("[URL_1]"))
+        #expect(!textAttempts[1].body.contains("尾号1234"))
+        #expect(textAttempts[1].includeImages == false)
+
+        // 2. Image attachment without maskable URLs trips vision guardrail -> immediately drops image for text+OCR fallback.
+        var imageOnlyAttempts: [(body: String, includeImages: Bool)] = []
+        let imgRes: String = try await AIAnalyzerService.executeWithGuardrailFallback(
+            promptBody: "【微信群】满100减20海报OCR文本",
+            hasVisionAttachments: true
+        ) { body, includeImages, _ in
+            imageOnlyAttempts.append((body, includeImages))
+            if includeImages { throw guardrailErr }
+            return "ocr-fallback"
+        }
+        #expect(imgRes == "ocr-fallback")
+        #expect(imageOnlyAttempts.count == 2)
+        #expect(imageOnlyAttempts[0].includeImages == true)
+        #expect(imageOnlyAttempts[1].includeImages == false)
+
+        // 3. Both URL and image present, image itself trips guardrail -> masked+image then masked text+OCR only.
+        var cascadeAttempts: [(body: String, includeImages: Bool)] = []
+        let cascadeRes: String = try await AIAnalyzerService.executeWithGuardrailFallback(
+            promptBody: "扫码领券 https://ccb.com/qr1",
+            hasVisionAttachments: true
+        ) { body, includeImages, _ in
+            cascadeAttempts.append((body, includeImages))
+            if includeImages { throw guardrailErr }
+            return "cascade-ok"
+        }
+        #expect(cascadeRes == "cascade-ok")
+        #expect(cascadeAttempts.count == 3)
+        #expect(cascadeAttempts[0].includeImages == true && cascadeAttempts[0].body.contains("https://ccb.com/qr1"))
+        #expect(cascadeAttempts[1].includeImages == true && cascadeAttempts[1].body.contains("[URL_1]"))
+        #expect(cascadeAttempts[2].includeImages == false && cascadeAttempts[2].body.contains("[URL_1]"))
+
+        // 4. Transient decoding failure retries once with expanded token budget.
+        var decodeAttempts: [Bool] = []
+        let decodeRes: String = try await AIAnalyzerService.executeWithGuardrailFallback(
+            promptBody: "招行活动",
+            hasVisionAttachments: false
+        ) { _, _, expandTokens in
+            decodeAttempts.append(expandTokens)
+            if !expandTokens { throw decodingErr }
+            return "decoded"
+        }
+        #expect(decodeRes == "decoded")
+        #expect(decodeAttempts == [false, true])
+
+        // 5. Inline `[URL_N]` restoration recovers URLs inside split offer details.
+        let original = "活动1 https://cmb.com/a 和活动2 https://ccb.com/b"
+        let restored = AIAnalyzerService.restoreMaskedURLsInText("报名链接：[URL_1]，备用：[URL_2]", from: original)
+        #expect(restored == "报名链接：https://cmb.com/a，备用：https://ccb.com/b")
+    }
+
+    @Test("ScanLogEntry.matchesFilter enforces channel, outcome, sender, and search isolation")
+    func scanLogEntryMatchesFilterSemantics() {
+        let smsEntry = ScanLogEntry(
+            sourceKind: .messages,
+            sender: "95555",
+            snippet: "【招商银行】消费提醒",
+            rawText: "【招商银行】您尾号1234消费50元",
+            outcome: .notDeal,
+            aiReason: "批量快筛判定为非目标优惠"
+        )
+        #expect(smsEntry.matchesFilter(channel: .wechat, outcome: nil, sender: nil, searchQuery: "") == false)
+        #expect(smsEntry.matchesFilter(channel: .manual, outcome: nil, sender: nil, searchQuery: "") == false)
+        #expect(smsEntry.matchesFilter(channel: .messages, outcome: .archived, sender: nil, searchQuery: "") == false)
+        #expect(smsEntry.matchesFilter(channel: .messages, outcome: .notDeal, sender: "95533", searchQuery: "") == false)
+        #expect(smsEntry.matchesFilter(channel: .messages, outcome: .notDeal, sender: "95555", searchQuery: "建行") == false)
+        #expect(smsEntry.matchesFilter(channel: .messages, outcome: .notDeal, sender: "95555", searchQuery: "招商银行") == true)
+        #expect(smsEntry.matchesFilter(channel: .all, outcome: nil, sender: nil, searchQuery: "") == true)
+    }
+
+    @Test("DealIngestionPipeline attaches companionSources atomically on insert, exact refresh, and similar merge")
+    func ingestionPipelineCompanionSourcesSingleWrite() {
+        let now = Date()
+        let baseResult = DealAnalysisResult(
+            isDeal: true,
+            offerKind: .reward,
+            confidence: 0.95,
+            reason: "招行立减金",
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "招行消费满100减20立减金",
+            benefitSummary: "满100减20元微信立减金",
+            conditions: [],
+            startTime: nil,
+            expireTime: now.addingTimeInterval(7 * 86400),
+            rawTimeText: "本周有效",
+            actionEntries: [],
+            needsReview: false,
+            ocrText: "",
+            providerName: "Test"
+        )
+        let input1 = DealAnalysisInput(
+            sender: "薅羊毛群",
+            text: "招行消费满100减20立减金",
+            receivedAt: now,
+            sourceKind: .wechat,
+            sourceMessageID: "wx:group:100"
+        )
+        let companion1 = AssociatedSource(
+            sourceKind: .wechat,
+            sender: "薅羊毛群",
+            sourceMessageID: "wx:group:101",
+            rawText: "[附图片]",
+            receivedAt: now.addingTimeInterval(5)
+        )
+        var deals: [DealItem] = []
+
+        // 1. Unique insert carries companionSources into both `deals` and `dealToPersist`.
+        let inserted = DealIngestionPipeline.ingest(
+            result: baseResult,
+            input: input1,
+            persistedImagePaths: [],
+            deals: &deals,
+            companionSources: [companion1],
+            now: now
+        )
+        #expect(deals.count == 1)
+        #expect(deals[0].associatedSources.map(\.sourceMessageID) == ["wx:group:101"])
+        #expect(inserted.dealToPersist?.associatedSources.map(\.sourceMessageID) == ["wx:group:101"])
+
+        // 2. Exact refresh appends new companion without duplicating existing one.
+        let companion2 = AssociatedSource(
+            sourceKind: .wechat,
+            sender: "薅羊毛群",
+            sourceMessageID: "wx:group:102",
+            rawText: "路径：掌上生活App",
+            receivedAt: now.addingTimeInterval(10)
+        )
+        let refreshed = DealIngestionPipeline.ingest(
+            result: baseResult,
+            input: input1,
+            persistedImagePaths: [],
+            deals: &deals,
+            companionSources: [companion1, companion2],
+            now: now
+        )
+        #expect(refreshed.dealToPersist?.associatedSources.map(\.sourceMessageID) == ["wx:group:101", "wx:group:102"])
+        #expect(deals[0].associatedSources.map(\.sourceMessageID) == ["wx:group:101", "wx:group:102"])
+
+        // 3. Similar deal merge carries incoming companionSources into the existing deal.
+        let input2 = DealAnalysisInput(
+            sender: "另一个群",
+            text: "招行消费满100减20立减金，名额有限",
+            receivedAt: now.addingTimeInterval(60),
+            sourceKind: .wechat,
+            sourceMessageID: "wx:group2:200"
+        )
+        let companion3 = AssociatedSource(
+            sourceKind: .wechat,
+            sender: "另一个群",
+            sourceMessageID: "wx:group2:201",
+            rawText: "扫码入口图",
+            receivedAt: now.addingTimeInterval(65)
+        )
+        let merged = DealIngestionPipeline.ingest(
+            result: baseResult,
+            input: input2,
+            persistedImagePaths: [],
+            deals: &deals,
+            companionSources: [companion3],
+            now: now
+        )
+        #expect(deals.count == 1)
+        #expect(merged.dealToPersist?.associatedSources.contains(where: { $0.sourceMessageID == "wx:group2:201" }) == true)
+        #expect(deals[0].associatedSources.contains(where: { $0.sourceMessageID == "wx:group2:201" }) == true)
+    }
 }

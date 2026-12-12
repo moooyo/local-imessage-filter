@@ -632,6 +632,15 @@ public final class DealStore {
         }
     }
 
+    func matchesCurrentScanLogFilters(_ entry: ScanLogEntry, ignoreOutcomeFilter: Bool = false) -> Bool {
+        entry.matchesFilter(
+            channel: scanLogChannelFilter,
+            outcome: ignoreOutcomeFilter ? nil : scanLogOutcomeFilter,
+            sender: scanLogSenderFilter,
+            searchQuery: scanLogSearchQuery
+        )
+    }
+
     public func reloadScanLogsFromDisk() async {
         let channel = scanLogChannelFilter
         let outcome = scanLogOutcomeFilter

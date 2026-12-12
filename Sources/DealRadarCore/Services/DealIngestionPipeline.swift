@@ -34,6 +34,7 @@ public enum DealIngestionPipeline {
         input: DealAnalysisInput,
         persistedImagePaths: [String],
         contentHashOverride: String? = nil,
+        companionSources: [AssociatedSource] = [],
         now: Date = Date()
     ) -> DealItem {
         let hash = contentHashOverride ?? DeduplicationService.contentHash(text: input.text, imagePaths: persistedImagePaths)
@@ -71,7 +72,7 @@ public enum DealIngestionPipeline {
             ocrText: result.ocrText,
             discoveredAt: input.receivedAt,
             userEdited: false,
-            associatedSources: []
+            associatedSources: companionSources
         )
     }
 
@@ -86,6 +87,7 @@ public enum DealIngestionPipeline {
         duplicateHandling: DuplicateHandling = .autoMerge,
         notifyUser: Bool = false,
         contentHashOverride: String? = nil,
+        companionSources: [AssociatedSource] = [],
         now: Date = Date()
     ) -> Outcome {
         let candidate = buildDealItem(
@@ -93,6 +95,7 @@ public enum DealIngestionPipeline {
             input: input,
             persistedImagePaths: persistedImagePaths,
             contentHashOverride: contentHashOverride,
+            companionSources: companionSources,
             now: now
         )
 
@@ -138,6 +141,9 @@ public enum DealIngestionPipeline {
                 updated.restoreEpoch = existing.restoreEpoch
                 updated.isRead = existing.isRead
                 updated.associatedSources = existing.associatedSources
+                for src in companionSources where !updated.associatedSources.contains(where: { $0.sourceMessageID == src.sourceMessageID }) {
+                    updated.associatedSources.append(src)
+                }
                 if let existingCampaign = existing.campaign, var newCampaign = updated.campaign {
                     newCampaign.periodKey = existingCampaign.periodKey
                     newCampaign.progressEvents = existingCampaign.progressEvents

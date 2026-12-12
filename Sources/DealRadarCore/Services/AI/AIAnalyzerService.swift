@@ -247,7 +247,8 @@ public final class AIAnalyzerService: Sendable {
                 receivedAt: input.receivedAt,
                 sourceKind: input.sourceKind,
                 sourceMessageID: input.sourceMessageID,
-                userHint: input.userHint
+                userHint: input.userHint,
+                feedbackExamples: input.feedbackExamples
             )
             do {
                 var res = try await analyze(
@@ -297,15 +298,38 @@ public final class AIAnalyzerService: Sendable {
             return true
         }
 
-        // 2. Multi-message WeChat group bundle (`[1] ... [2] ...`).
-        if trimmedText.contains("（同发送者连续消息：") || trimmedText.contains("\n[2] ") {
-            return true
-        }
-
-        // 3. Multiple distinct URLs in the same message (typical roundup / multi-card paste).
+        // 2. Multiple distinct URLs in the same message (typical roundup / multi-card paste).
         let grounding = IssuerRegistry.extractGroundingHints(sender: input.sender, text: trimmedText, ocrText: trimmedOCR)
         if grounding.extractedURLs.count >= 2 {
             return true
+        }
+
+        // 3. Multi-message WeChat group bundle (`[1] ... [2] ...`).
+        // Preserve single-offer pairings (1-2 description texts + 1 QR/poster image or 1 structured card/path note
+        // sharing at most one primary issuer and <= 1 URL) so on-device 3B does not split an offer away from its entry.
+        if trimmedText.contains("（同发送者连续消息：") || trimmedText.contains("（连续消息共 ") || trimmedText.contains("\n[2] ") {
+            let segmentBodies: [String] = trimmedText
+                .components(separatedBy: .newlines)
+                .compactMap { line in
+                    guard line.hasPrefix("["),
+                          let closeIdx = line.firstIndex(of: "]"),
+                          let num = Int(line[line.index(after: line.startIndex)..<closeIdx]),
+                          num >= 1 else {
+                        return nil
+                    }
+                    return line[line.index(after: closeIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            let nonImageSegments = segmentBodies.filter { $0 != "[附图片]" && !$0.isEmpty }
+            var distinctPrimaryIssuers = Set<String>()
+            for body in nonImageSegments {
+                if let issuer = IssuerRegistry.findFirstKnownIssuer(in: body),
+                   issuer.domain == .bank || issuer.domain == .airline || issuer.domain == .cardNetwork {
+                    distinctPrimaryIssuers.insert(issuer.canonicalName)
+                }
+            }
+            if distinctPrimaryIssuers.count >= 2 || nonImageSegments.count >= 3 {
+                return true
+            }
         }
 
         // 4. Numbered or multi-bullet roundup text (only when long enough to hold 2+ offers).

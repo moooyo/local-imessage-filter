@@ -94,11 +94,17 @@ extension AIAnalyzerService {
         settings: AppSettings
     ) async -> Result<Bool, Error> {
         let triageInstructions = buildTriageInstructions(settings: settings)
-        let session = LanguageModelSession(model: model, instructions: triageInstructions)
         let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 16)
         do {
-            let res = try await session.respond(to: text, generating: AFMTriageResult.self, options: options)
-            return .success(res.content.isDeal)
+            let res: AFMTriageResult = try await respondWithGuardrailFallback(
+                model: model,
+                instructions: triageInstructions,
+                promptBody: text,
+                imageURLs: [],
+                generating: AFMTriageResult.self,
+                options: options
+            )
+            return .success(res.isDeal)
         } catch {
             return .failure(error)
         }
@@ -134,9 +140,15 @@ extension AIAnalyzerService {
         // Stage 1: Ultra-fast Bool-only AI triage for single real-time text messages (~250ms).
         if !skipStage1Triage && input.imageURLs.isEmpty && (input.userHint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
             let triageInstructions = buildTriageInstructions(settings: settings)
-            let triageSession = LanguageModelSession(model: model, instructions: triageInstructions)
             let fastOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 16)
-            let triage = try await triageSession.respond(to: promptBody, generating: AFMTriageResult.self, options: fastOptions).content
+            let triage: AFMTriageResult = try await respondWithGuardrailFallback(
+                model: model,
+                instructions: triageInstructions,
+                promptBody: promptBody,
+                imageURLs: [],
+                generating: AFMTriageResult.self,
+                options: fastOptions
+            )
 
             if !triage.isDeal {
                 return DealAnalysisResult(
@@ -308,8 +320,12 @@ extension AIAnalyzerService {
         }
     }
 
-    /// Executes an Apple FoundationModels guided-generation call and retries once with URLs masked to `[URL_N]`
-    /// if the on-device safety classifier raises a false-positive guardrail violation on benign financial links.
+    /// Executes an Apple FoundationModels guided-generation call with deterministic guardrail & transient-decoding
+    /// recovery:
+    /// 1. Benign bank URLs / `尾号xxxx` that trigger a false-positive safety refusal are masked to `[URL_N]` / `信用卡`.
+    /// 2. Multimodal image attachments that trigger Apple's vision guardrail automatically fall back to pure masked
+    ///    text + local Vision OCR & decoded QR URLs (already embedded in `promptBody`).
+    /// 3. Transient guided-decoding boundary errors retry once with extra response-token headroom.
     private func respondWithGuardrailFallback<T: Generable>(
         model: SystemLanguageModel,
         instructions: String,
@@ -318,46 +334,64 @@ extension AIAnalyzerService {
         generating type: T.Type,
         options: GenerationOptions
     ) async throws -> T {
-        func runOnce(body: String) async throws -> T {
-            let session = LanguageModelSession(model: model, instructions: instructions)
+        let visionCapableImages: Bool = {
             if #available(macOS 27.0, iOS 27.0, *), model.capabilities.contains(.vision), !imageURLs.isEmpty {
+                return true
+            }
+            return false
+        }()
+
+        return try await Self.executeWithGuardrailFallback(
+            promptBody: promptBody,
+            hasVisionAttachments: visionCapableImages
+        ) { body, includeImages, expandTokens in
+            let effectiveOptions: GenerationOptions = expandTokens
+                ? GenerationOptions(
+                    samplingMode: .greedy,
+                    maximumResponseTokens: (options.maximumResponseTokens ?? 256) + 128
+                )
+                : options
+            let session = LanguageModelSession(model: model, instructions: instructions)
+            if includeImages, #available(macOS 27.0, iOS 27.0, *), model.capabilities.contains(.vision), !imageURLs.isEmpty {
                 let images = Array(imageURLs.prefix(3))
-                return try await session.respond(generating: type, options: options) {
+                return try await session.respond(generating: type, options: effectiveOptions) {
                     body
                     for imageURL in images {
                         Attachment(imageURL: imageURL)
                     }
                 }.content
             } else {
-                return try await session.respond(to: body, generating: type, options: options).content
+                return try await session.respond(to: body, generating: type, options: effectiveOptions).content
             }
         }
+    }
 
+    static func executeWithGuardrailFallback<T>(
+        promptBody: String,
+        hasVisionAttachments: Bool,
+        attempt: (_ body: String, _ includeImages: Bool, _ expandTokens: Bool) async throws -> T
+    ) async throws -> T {
         do {
-            return try await runOnce(body: promptBody)
+            return try await attempt(promptBody, hasVisionAttachments, false)
         } catch {
             if Self.isGuardrailError(error) {
                 let sanitized = Self.maskSensitiveTokensForGuardrailRetry(promptBody)
-                return try await runOnce(body: sanitized)
+                if hasVisionAttachments {
+                    if sanitized != promptBody {
+                        do {
+                            return try await attempt(sanitized, true, false)
+                        } catch let secondError where Self.isGuardrailError(secondError) {
+                            return try await attempt(sanitized, false, false)
+                        }
+                    }
+                    // No maskable text tokens changed; the image attachment itself tripped the vision guardrail.
+                    // Fall back to pure text + local Vision OCR/QR payloads.
+                    return try await attempt(sanitized, false, false)
+                }
+                return try await attempt(sanitized, false, false)
             }
             if Self.isTransientDecodingError(error) {
-                // On-device guided generation occasionally hits a transient decoding boundary error;
-                // retry once on a fresh session with slightly more token headroom.
-                let expandedOptions = GenerationOptions(
-                    samplingMode: .greedy,
-                    maximumResponseTokens: (options.maximumResponseTokens ?? 256) + 128
-                )
-                let session = LanguageModelSession(model: model, instructions: instructions)
-                if #available(macOS 27.0, iOS 27.0, *), model.capabilities.contains(.vision), !imageURLs.isEmpty {
-                    let images = Array(imageURLs.prefix(3))
-                    return try await session.respond(generating: type, options: expandedOptions) {
-                        promptBody
-                        for imageURL in images {
-                            Attachment(imageURL: imageURL)
-                        }
-                    }.content
-                }
-                return try await session.respond(to: promptBody, generating: type, options: expandedOptions).content
+                return try await attempt(promptBody, hasVisionAttachments, true)
             }
             throw error
         }
@@ -425,6 +459,18 @@ extension AIAnalyzerService {
         }
     }
 
+    /// Restores any inline `[URL_N]` placeholders inside free-text fields (e.g. split offer `details`)
+    /// after a guardrail-masked retry so downstream single-offer extraction sees the original URLs.
+    static func restoreMaskedURLsInText(_ text: String, from originalPromptBody: String) -> String {
+        let originals = extractOrderedURLs(from: originalPromptBody)
+        guard !originals.isEmpty, text.contains("[URL_") else { return text }
+        var restored = text
+        for (idx, url) in originals.enumerated() {
+            restored = restored.replacingOccurrences(of: "[URL_\(idx + 1)]", with: url)
+        }
+        return restored
+    }
+
     // MARK: - Multi-Offer Splitting, Duplicate Judge & Progress Extraction (Apple AI)
 
     func splitOffersWithAppleOnDevice(
@@ -434,20 +480,22 @@ extension AIAnalyzerService {
     ) async throws -> [(issuer: String, title: String, details: String)] {
         let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
         guard model.isAvailable else { return [] }
-        let session = LanguageModelSession(model: model, instructions: splitInstructions)
         let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 420)
-        let cards: [AFMOfferCard]
-        if #available(macOS 27.0, iOS 27.0, *), model.capabilities.contains(.vision), let firstImage = imageURLs.first {
-            let resp = try await session.respond(generating: AFMOfferSplit.self, options: options) {
-                promptBody
-                Attachment(imageURL: firstImage)
-            }
-            cards = resp.content.cards
-        } else {
-            let resp = try await session.respond(to: promptBody, generating: AFMOfferSplit.self, options: options)
-            cards = resp.content.cards
+        let split: AFMOfferSplit = try await respondWithGuardrailFallback(
+            model: model,
+            instructions: splitInstructions,
+            promptBody: promptBody,
+            imageURLs: Array(imageURLs.prefix(1)),
+            generating: AFMOfferSplit.self,
+            options: options
+        )
+        return split.cards.map {
+            (
+                $0.issuerName,
+                Self.restoreMaskedURLsInText($0.title, from: promptBody),
+                Self.restoreMaskedURLsInText($0.details, from: promptBody)
+            )
         }
-        return cards.map { ($0.issuerName, $0.title, $0.details) }
     }
 
     func splitOffersWithApplePCC(
@@ -479,9 +527,15 @@ extension AIAnalyzerService {
     ) async throws -> Bool {
         let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
         guard model.isAvailable else { return false }
-        let session = LanguageModelSession(model: model, instructions: instructions)
         let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 24)
-        let verdict = try await session.respond(to: prompt, generating: AFMDuplicateVerdict.self, options: options).content
+        let verdict: AFMDuplicateVerdict = try await respondWithGuardrailFallback(
+            model: model,
+            instructions: instructions,
+            promptBody: prompt,
+            imageURLs: [],
+            generating: AFMDuplicateVerdict.self,
+            options: options
+        )
         return verdict.isSameOffer
     }
 
@@ -495,17 +549,15 @@ extension AIAnalyzerService {
         guard model.isAvailable else {
             throw NSError(domain: "DealRadar.AI", code: 503, userInfo: [NSLocalizedDescriptionKey: "本机 Apple AI 当前不可用"])
         }
-        let session = LanguageModelSession(model: model, instructions: instructions)
         let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 160)
-        let extracted: AFMProgressExtraction
-        if #available(macOS 27.0, iOS 27.0, *), model.capabilities.contains(.vision), let firstImage = imageURLs.first {
-            extracted = try await session.respond(generating: AFMProgressExtraction.self, options: options) {
-                promptBody
-                Attachment(imageURL: firstImage)
-            }.content
-        } else {
-            extracted = try await session.respond(to: promptBody, generating: AFMProgressExtraction.self, options: options).content
-        }
+        let extracted: AFMProgressExtraction = try await respondWithGuardrailFallback(
+            model: model,
+            instructions: instructions,
+            promptBody: promptBody,
+            imageURLs: Array(imageURLs.prefix(1)),
+            generating: AFMProgressExtraction.self,
+            options: options
+        )
         return ProgressUpdateResult(
             currentValue: extracted.currentValue >= 0 ? extracted.currentValue : nil,
             targetValue: extracted.targetValue > 0 ? extracted.targetValue : nil,
@@ -536,7 +588,8 @@ extension AIAnalyzerService {
             ])
         }
 
-        let promptBody = buildPromptBody(input: input, ocrText: ocrText)
+        let enrichedOCR = Self.combineOCRWithQRPayloads(ocrText: ocrText, detectedQRCodes: detectedQRCodes)
+        let promptBody = buildPromptBody(input: input, ocrText: enrichedOCR)
         let session = LanguageModelSession(model: pcc, instructions: instructions)
         let pccOptions = GenerationOptions(samplingMode: .greedy)
         let extracted: AFMDealExtraction

@@ -609,6 +609,19 @@ public enum ScanLogChannelFilter: String, Codable, CaseIterable, Identifiable, H
         case .manual: "square.and.pencil"
         }
     }
+
+    public func matches(_ sourceKind: SourceKind) -> Bool {
+        switch self {
+        case .all:
+            true
+        case .wechat:
+            sourceKind == .wechat
+        case .messages:
+            sourceKind == .messages
+        case .manual:
+            sourceKind == .manualPaste || sourceKind == .manualImage || sourceKind == .snippetRescan
+        }
+    }
 }
 
 public struct AssociatedSource: Identifiable, Codable, Hashable, Sendable {
@@ -996,6 +1009,29 @@ public struct ScanLogEntry: Identifiable, Codable, Hashable, Sendable {
     public var displaySenderLabel: String {
         let trimmed = sender.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? sourceChannelKind.displayName : trimmed
+    }
+
+    /// Mirrors `DealRepository.loadScanLogs` SQL filtering so live in-memory list insertions
+    /// never inject rows from another channel, outcome, sender, or search query into the visible tab.
+    public func matchesFilter(
+        channel: ScanLogChannelFilter,
+        outcome: ScanOutcome?,
+        sender senderFilter: String?,
+        searchQuery: String
+    ) -> Bool {
+        guard channel.matches(sourceKind) else { return false }
+        if let outcome, self.outcome != outcome { return false }
+        if let senderFilter = senderFilter?.trimmingCharacters(in: .whitespacesAndNewlines), !senderFilter.isEmpty {
+            guard self.sender == senderFilter else { return false }
+        }
+        let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSearch.isEmpty {
+            let fields = [sender, snippet, rawText, aiReason, errorMessage ?? ""]
+            guard fields.contains(where: { $0.localizedCaseInsensitiveContains(trimmedSearch) }) else {
+                return false
+            }
+        }
+        return true
     }
 
     public init(

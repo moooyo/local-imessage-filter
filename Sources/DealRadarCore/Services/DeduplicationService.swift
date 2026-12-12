@@ -322,6 +322,15 @@ public enum DeduplicationService {
                 receivedAt: incoming.discoveredAt
             ))
         }
+        for companion in incoming.associatedSources {
+            let companionLinked = merged.associatedSources.contains {
+                ($0.sourceMessageID != nil && $0.sourceMessageID == companion.sourceMessageID)
+                || ($0.rawText == companion.rawText && !companion.rawText.isEmpty)
+            }
+            if !companionLinked {
+                merged.associatedSources.append(companion)
+            }
+        }
 
         if incoming.discoveredAt > merged.discoveredAt {
             merged.discoveredAt = incoming.discoveredAt

@@ -296,9 +296,12 @@ extension DealStore {
                                     }
                                     try? await repository.upsertScanLogs(rejectedLogs)
                                     if selectedDestination == .scanLog {
-                                        scanLogs.insert(contentsOf: rejectedLogs, at: 0)
-                                        if scanLogs.count > 500 {
-                                            scanLogs = Array(scanLogs.prefix(500))
+                                        let visibleRejected = rejectedLogs.filter { matchesCurrentScanLogFilters($0) }
+                                        if !visibleRejected.isEmpty {
+                                            scanLogs.insert(contentsOf: visibleRejected, at: 0)
+                                            if scanLogs.count > 500 {
+                                                scanLogs = Array(scanLogs.prefix(500))
+                                            }
                                         }
                                     }
                                 }

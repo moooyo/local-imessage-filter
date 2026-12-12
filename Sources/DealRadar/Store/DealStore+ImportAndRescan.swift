@@ -617,11 +617,13 @@ extension DealStore {
             failedScanLogsCount += 1
         }
         if updateMemoryList {
-            scanLogs.insert(entry, at: 0)
-            if scanLogs.count > 500 {
-                scanLogs = Array(scanLogs.prefix(500))
+            if matchesCurrentScanLogFilters(entry) {
+                scanLogs.insert(entry, at: 0)
+                if scanLogs.count > 500 {
+                    scanLogs = Array(scanLogs.prefix(500))
+                }
             }
-            if outcome == .failed {
+            if outcome == .failed && matchesCurrentScanLogFilters(entry, ignoreOutcomeFilter: true) {
                 failedScanLogs.insert(entry, at: 0)
             }
         }

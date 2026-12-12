@@ -1265,15 +1265,13 @@ extension DealStore {
                 var itemInput = input
                 itemInput.sourceMessageID = itemMsgID
 
-                var preview = DealIngestionPipeline.buildDealItem(
+                let preview = DealIngestionPipeline.buildDealItem(
                     from: analyzed,
                     input: itemInput,
                     persistedImagePaths: persistedImagePaths,
-                    contentHashOverride: itemHash
+                    contentHashOverride: itemHash,
+                    companionSources: companionSources
                 )
-                if !companionSources.isEmpty {
-                    preview.associatedSources.append(contentsOf: companionSources)
-                }
 
                 var mergedViaSemanticJudge = false
                 if case .unique = DeduplicationService.findDuplicate(for: preview, in: activeDeals) {
@@ -1301,15 +1299,10 @@ extension DealStore {
                     deals: &activeDeals,
                     duplicateHandling: .autoMerge,
                     notifyUser: notifyUser,
-                    contentHashOverride: itemHash
+                    contentHashOverride: itemHash,
+                    companionSources: companionSources
                 )
                 await applyIngestionSideEffects(ingested, notifyUser: notifyUser)
-                if !companionSources.isEmpty, var updatedDeal = ingested.dealToPersist {
-                    for src in companionSources where !updatedDeal.associatedSources.contains(where: { $0.sourceMessageID == src.sourceMessageID }) {
-                        updatedDeal.associatedSources.append(src)
-                    }
-                    _ = try? await repository.upsertLocalDeal(updatedDeal, origin: .localIngestion)
-                }
                 firstLinkedID = firstLinkedID ?? ingested.linkedDealID
                 logReasons.append(ingested.logReason)
                 if case .inserted = ingested.action {
