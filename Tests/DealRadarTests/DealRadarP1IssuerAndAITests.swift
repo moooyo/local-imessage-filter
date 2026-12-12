@@ -393,6 +393,27 @@ struct DealRadarP1IssuerAndAITests {
         let curProp = try #require(gemProps["currentValue"] as? [String: Any])
         #expect(curProp["type"] as? String == "number")
         #expect(curProp["nullable"] as? Bool == true)
+        #expect((curProp["description"] as? String)?.isEmpty == false)
+
+        // 4b. Every CloudJSONSchemaSpec.extraction() property carries a non-empty description
+        //     and static extractionFieldGuidance documents completion notices, payout timing, and count targets
+        let extSchema = CloudJSONSchemaSpec.extraction()
+        let extProps = try #require(extSchema["properties"] as? [String: Any])
+        let extRequired = try #require(extSchema["required"] as? [String])
+        for field in extRequired {
+            let prop = try #require(extProps[field] as? [String: Any], "Missing property \(field)")
+            let desc = prop["description"] as? String ?? ""
+            #expect(!desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Empty description for \(field)")
+        }
+        let gemExtSchema = CloudJSONSchemaSpec.toGeminiSchema(extSchema)
+        #expect(gemExtSchema["additionalProperties"] == nil)
+        let gemExtProps = try #require(gemExtSchema["properties"] as? [String: Any])
+        let gemCompletionProp = try #require(gemExtProps["isCompletionNotice"] as? [String: Any])
+        #expect((gemCompletionProp["description"] as? String)?.isEmpty == false)
+        #expect(CloudJSONSchemaSpec.extractionFieldGuidance.contains("isCompletionNotice"))
+        #expect(CloudJSONSchemaSpec.extractionFieldGuidance.contains("completedCampaignHint"))
+        #expect(CloudJSONSchemaSpec.extractionFieldGuidance.contains("payoutTiming"))
+        #expect(CloudJSONSchemaSpec.extractionFieldGuidance.contains("progressUnit"))
 
         // 5. Fenced batch triage strips internal newlines and annotates official shortcode hints
         let fenced = AIAnalyzerService.formatFencedBatchMessages([
