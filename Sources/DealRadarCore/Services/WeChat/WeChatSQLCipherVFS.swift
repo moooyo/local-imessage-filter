@@ -424,6 +424,9 @@ public enum WeChatSQLCipherVFS {
             if let dbPtr { sqlite3_close(dbPtr) }
             throw WeChatDecryptError.ioFailed("sqlite3_open_v2 failed (code \(rc))")
         }
+        // Keep SQLite's transient sort/temp B-trees strictly in RAM so large `ORDER BY` queries
+        // across 30k+ WeChat messages never spill to disk or fail with SQLITE_CANTOPEN (14) on this read-only VFS.
+        sqlite3_exec(openedDB, "PRAGMA temp_store = MEMORY;", nil, nil, nil)
         return (virtualPath, openedDB)
     }
 
