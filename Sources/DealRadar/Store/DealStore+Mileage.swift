@@ -27,8 +27,11 @@ extension DealStore {
             issuers.insert(canonical)
         }
         for issuer in issuers {
-            if let cred = KeychainService.loadAirlineCredential(for: issuer), cred.hasDirectAPIEndpoints {
-                counts[issuer] = cred.endpoints.count
+            if let cred = KeychainService.loadAirlineCredential(for: issuer) {
+                let count = cred.effectiveDirectAPIEndpoints.count
+                if count > 0 {
+                    counts[issuer] = count
+                }
             }
         }
         directAPIEndpointCountByIssuer = counts
@@ -261,29 +264,7 @@ extension DealStore {
         }
     }
 
-    // MARK: - Multi-Source Auto Ingestion (Messages SMS + Screenshot AI + WebView Silent Refresh)
-
-    /// Deterministic (<1ms) airline mileage SMS hook called non-exclusively from `DealStore+Scanning`.
-    @discardableResult
-    public func ingestMileageFromMessage(_ message: IncomingMessage) async -> Bool {
-        guard let snapshot = AirlineMileageSMSExtractor.extractFromSMS(
-            sender: message.sender,
-            text: message.text,
-            receivedAt: message.date
-        ) else {
-            return false
-        }
-        guard let (updated, mutated) = try? await repository.ingestAirlineMileageSMS(
-            snapshot: snapshot,
-            sourceMessageID: message.sourceMessageID,
-            receivedAt: message.date,
-            snippet: message.text
-        ), mutated else {
-            return false
-        }
-        notifications.reconcileMileageExpiryReminders(for: updated)
-        return true
-    }
+    // MARK: - Multi-Source Sync (Screenshot AI + Direct API Refresh)
 
     /// Parses a pasted text or App screenshot of an airline mileage screen and commits it as an authoritative checkpoint.
     public func analyzeAndApplyMileageFromInput(

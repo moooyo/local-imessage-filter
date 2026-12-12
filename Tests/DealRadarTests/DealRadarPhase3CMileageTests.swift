@@ -757,4 +757,303 @@ struct DealRadarPhase3CMileageTests {
         #expect(preserved.expiringBatches.count == 1)
         #expect(preserved.expiringBatches[0].milesAmount == 1200)
     }
+
+    @Test("Domain allowlist enforces two-label public suffixes (ANA ana.co.jp), expiry parser handles compact/ISO/epoch dates, and generic JSON prioritizes spendable balance")
+    func testDomainAllowlistDateFormatsAndBalancePriority() throws {
+        // 1. ANA domain allowlist must allow ana.co.jp and reject unrelated .co.jp domains.
+        #expect(AirlineMileageAPIClient.allowedRootDomains(for: "全日空") == ["ana.co.jp"])
+        #expect(AirlineMileageAPIClient.isAllowedAirlineURL(try #require(URL(string: "https://www.ana.co.jp/amc/api/balance")), for: "全日空") == true)
+        #expect(AirlineMileageAPIClient.isAllowedAirlineURL(try #require(URL(string: "https://evil.co.jp/api/balance")), for: "全日空") == false)
+        #expect(AirlineMileageAdapterRegistry.registrableRootDomain(forHost: "member.jal.co.jp") == "jal.co.jp")
+        #expect(AirlineMileageAdapterRegistry.registrableRootDomain(forHost: "ffp.airchina.com.cn") == "airchina.com.cn")
+        #expect(AirlineMileageAdapterRegistry.registrableRootDomain(forHost: "co.jp") == nil)
+
+        // 2. Expiry date parser supports compact YYYYMMDD / YYYYMM, datetime, ISO-8601, Unix seconds & ms, and rejects invalid dates.
+        let cal = CampaignCalendar.isoCalendar()
+        let compactFull = try #require(AirlineMileageSMSExtractor.parseExpiryDate("20261231"))
+        #expect(cal.dateComponents([.year, .month, .day], from: compactFull) == DateComponents(year: 2026, month: 12, day: 31))
+
+        let compactYM = try #require(AirlineMileageSMSExtractor.parseExpiryDate("202702"))
+        #expect(cal.dateComponents([.year, .month, .day], from: compactYM) == DateComponents(year: 2027, month: 2, day: 28))
+
+        let withTime = try #require(AirlineMileageSMSExtractor.parseExpiryDate("2026-12-31 23:59:59"))
+        #expect(cal.dateComponents([.year, .month, .day], from: withTime) == DateComponents(year: 2026, month: 12, day: 31))
+
+        let iso = try #require(AirlineMileageSMSExtractor.parseExpiryDate("2027-06-30T16:00:00.000+08:00"))
+        #expect(cal.dateComponents([.year, .month, .day], from: iso) == DateComponents(year: 2027, month: 6, day: 30))
+
+        // 2026-12-31T00:00:00Z = 1798675200
+        let epochSec = try #require(AirlineMileageSMSExtractor.parseExpiryDate(fromValue: 1_798_675_200))
+        #expect(cal.dateComponents([.year, .month, .day], from: epochSec) == DateComponents(year: 2026, month: 12, day: 31))
+        let epochMs = try #require(AirlineMileageSMSExtractor.parseExpiryDate(fromValue: 1_798_675_200_000 as Double))
+        #expect(cal.dateComponents([.year, .month, .day], from: epochMs) == DateComponents(year: 2026, month: 12, day: 31))
+
+        // Invalid calendar dates (Feb 30) and out-of-range epochs must return nil.
+        #expect(AirlineMileageSMSExtractor.parseExpiryDate("2026-02-30") == nil)
+        #expect(AirlineMileageSMSExtractor.parseExpiryDate("20260230") == nil)
+        #expect(AirlineMileageSMSExtractor.parseExpiryDate(fromValue: 12345) == nil)
+
+        // JSONP unwrapping
+        #expect(AirlineMileageSMSExtractor.unwrapJSONP(#"callback({"isLogin":true,"mileageBlance":8800});"#) == #"{"isLogin":true,"mileageBlance":8800}"#)
+
+        // 3. Generic JSON parser prioritizes spendable balance over larger lifetime/qualifying/frozen figures.
+        let noisyJSON = """
+        {
+          "totalLifetimeMileage": 950000,
+          "cumulativeMileage": 620000,
+          "qualifyingMileage": 80000,
+          "freezePoint": 5000,
+          "usablePoint": 12800
+        }
+        """
+        let snap = AirlineMileageSMSExtractor.parseTextSnapshot("", interceptedJSONBlobs: [noisyJSON], defaultIssuer: "厦门航空")
+        #expect(snap.availableBalance == 12_800)
+    }
+
+    @Test("Per-airline adapters parse official CA/MU/CZ/HO portal schemas, inject dynamic headers, supplement defaults, and detect airline auth expiry")
+    func testFourDomesticAirlineAdaptersEndToEnd() async throws {
+        let refDate = try #require(CampaignCalendar.isoCalendar().date(from: DateComponents(year: 2026, month: 12, day: 13)))
+
+        // --- 1. Air China (CA): official `mileageBlance` typo + `mileageExpiring` + `yuanEMemberLabel` + JSONP auth expiry ---
+        let caLoginInfoJSON = """
+        {
+          "status": "1",
+          "body": {
+            "memberNumber": "CA001234568848",
+            "mileageBlance": "54200",
+            "mileageExpiring": 1800,
+            "memberGrade": "GOLD",
+            "yuanEMemberLabel": 1
+          }
+        }
+        """
+        let caSnap = AirlineMileageAPIClient.parseResponsePayload(
+            caLoginInfoJSON,
+            for: "中国国航",
+            endpointURL: URL(string: "https://ffp.airchina.com.cn/apigateway/user/jsonapi/LoginInfo"),
+            referenceDate: refDate
+        )
+        #expect(caSnap.availableBalance == 54_200)
+        #expect(caSnap.tierName == "终身白金卡")
+        #expect(caSnap.memberNumberMasked == "****8848")
+        #expect(caSnap.expiringBatches.count == 1)
+        #expect(caSnap.expiringBatches[0].milesAmount == 1800)
+        #expect(AirChinaMileageAdapter().isAuthExpiredResponse(
+            statusCode: 200,
+            finalURL: URL(string: "https://ffp.airchina.com.cn/app/memberInfo"),
+            bodyText: #"callback({"isLogin":false})"#
+        ) == true)
+
+        // --- 2. China Eastern (MU): auto-supplemented official endpoints + `remainConumsePoint` typo + perpetual BUYPNT filter ---
+        final class MultiAirlineMockProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, String))?
+            nonisolated(unsafe) static var capturedHeadersByPath: [String: [String: String]] = [:]
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let path = request.url?.path ?? ""
+                Self.capturedHeadersByPath[path] = request.allHTTPHeaderFields ?? [:]
+                let (code, body) = Self.handler?(request) ?? (404, "{}")
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: code,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body.data(using: .utf8) ?? Data())
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MultiAirlineMockProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+
+        // MU credential with ONLY session cookies (no captured endpoints yet) -> adapter supplies defaults!
+        let muCred = AirlineAuthSessionCredential(
+            issuerName: "中国东方航空",
+            cookies: [
+                StoredHTTPCookie(name: "com.ceair.cesso", value: "sso_abc", domain: ".ceair.com"),
+                StoredHTTPCookie(name: "ceair.login.token", value: "tok_xyz", domain: ".ceair.com")
+            ],
+            endpoints: []
+        )
+        #expect(muCred.hasDirectAPIEndpoints == true)
+        #expect(muCred.effectiveDirectAPIEndpoints.count == 2)
+
+        MultiAirlineMockProtocol.capturedHeadersByPath = [:]
+        MultiAirlineMockProtocol.handler = { req in
+            switch req.url?.path {
+            case "/mumember/api/memberApi/member/retrieveCalcualteUpgradaPoint":
+                return (200, """
+                {
+                  "resultCode": "A200",
+                  "data": {
+                    "accountSummaryRes": {
+                      "tierCode": "GOL",
+                      "remainConumsePoint": 76500,
+                      "umPoint": 120000,
+                      "pointDetails": [
+                        { "pointFlag": "OLD", "points": 2100, "pointExpiryDate": "2026-12-31" }
+                      ],
+                      "pointSummaryDetails": [
+                        { "pointFlag": "OLD", "points": 2100, "pointExpiryDate": "2026-12-31" },
+                        { "pointFlag": "NEW", "pointType": "BUYPNT", "points": 5000, "pointExpiryDate": "2099-12-31" },
+                        { "pointFlag": "NEW", "pointType": "FLIGHT", "points": 74400, "pointExpiryDate": "2029-11-30" }
+                      ]
+                    }
+                  }
+                }
+                """)
+            case "/mumember/api/memberApi/authentication/searchUser":
+                return (200, #"{"resultCode":"A200","data":{"ffpNo":"612345679012","tier":"GOL"}}"#)
+            default:
+                return (404, "{}")
+            }
+        }
+        let muOutcome = await AirlineMileageAPIClient.refreshDirectly(
+            for: MileageAccount(issuerName: "中国东方航空"),
+            credentialOverride: muCred,
+            session: mockSession,
+            persistUpdatedCookies: false
+        )
+        if case .success(let snap, let count, _) = muOutcome {
+            #expect(count == 2)
+            #expect(snap.availableBalance == 76_500)
+            #expect(snap.tierName == "金卡")
+            #expect(snap.memberNumberMasked == "****9012")
+            // 2100 OLD (not double-counted) + 74400 NEW (BUYPNT perpetual filtered out) = 2 batches
+            #expect(snap.expiringBatches.count == 2)
+            #expect(snap.expiringBatches[0].milesAmount == 2100)
+            #expect(snap.expiringBatches[1].milesAmount == 74_400)
+        } else {
+            Issue.record("Expected MU adapter refresh success, got \(muOutcome)")
+        }
+
+        // --- 3. China Southern (CZ): auto-supplemented endpoints + SKYPEARL-CSRF header reflection + `usefulMileage` & `periodEndDate` + code "11" expiry ---
+        let czCred = AirlineAuthSessionCredential(
+            issuerName: "中国南方航空",
+            cookies: [
+                StoredHTTPCookie(name: "cs1246643sso", value: "cz_sso_1", domain: ".csair.com"),
+                StoredHTTPCookie(name: "SKYPEARL-CSRF", value: "csrf_9988", domain: "skypearl.csair.com")
+            ],
+            endpoints: []
+        )
+        #expect(czCred.effectiveDirectAPIEndpoints.count == 2)
+
+        MultiAirlineMockProtocol.capturedHeadersByPath = [:]
+        MultiAirlineMockProtocol.handler = { req in
+            switch req.url?.path {
+            case "/skypearl/common/top":
+                return (200, """
+                {
+                  "code": "00",
+                  "data": {
+                    "memberNo": "001234563344",
+                    "tierType": "YK",
+                    "loyaltyType": "PT",
+                    "memberAccrualInfo": { "usefulMileage": 38900 }
+                  }
+                }
+                """)
+            case "/skypearl/mileage/manage/query":
+                return (200, """
+                {
+                  "code": "00",
+                  "data": {
+                    "periodDataList": [
+                      { "periodEndDate": "2026-12-31", "expiringAmount": 4100, "reason": "" },
+                      { "periodEndDate": "2027-03-31", "expiringAmount": 0, "reason": "" }
+                    ]
+                  }
+                }
+                """)
+            default:
+                return (404, "{}")
+            }
+        }
+        let czOutcome = await AirlineMileageAPIClient.refreshDirectly(
+            for: MileageAccount(issuerName: "中国南方航空"),
+            credentialOverride: czCred,
+            session: mockSession,
+            persistUpdatedCookies: false
+        )
+        #expect(MultiAirlineMockProtocol.capturedHeadersByPath["/skypearl/common/top"]?["SKYPEARL-CSRF"] == "csrf_9988")
+        if case .success(let snap, _, _) = czOutcome {
+            #expect(snap.availableBalance == 38_900)
+            #expect(snap.tierName == "银卡")
+            #expect(snap.memberNumberMasked == "****3344")
+            #expect(snap.expiringBatches.count == 1)
+            #expect(snap.expiringBatches[0].milesAmount == 4100)
+        } else {
+            Issue.record("Expected CZ adapter refresh success, got \(czOutcome)")
+        }
+
+        // CZ code "11" must report `.tokenExpired`.
+        MultiAirlineMockProtocol.handler = { _ in (200, #"{"code":"11","msg":"no login"}"#) }
+        let czExpired = await AirlineMileageAPIClient.refreshDirectly(
+            for: MileageAccount(issuerName: "中国南方航空"),
+            credentialOverride: czCred,
+            session: mockSession,
+            persistUpdatedCookies: false
+        )
+        if case .tokenExpired = czExpired {} else {
+            Issue.record("Expected CZ code 11 to trigger .tokenExpired, got \(czExpired)")
+        }
+
+        // --- 4. Juneyao Air (HO): `usablePoint` + `expiringRecords` + `ChannelNo` header + `INVALID_TOKEN` expiry ---
+        let hoCred = AirlineAuthSessionCredential(
+            issuerName: "吉祥航空",
+            cookies: [StoredHTTPCookie(name: "HO_SESSION", value: "ho_sess_1", domain: ".juneyaoair.com")],
+            authHeaders: ["BlackBox": "td_bb_123"],
+            endpoints: []
+        )
+        #expect(hoCred.effectiveDirectAPIEndpoints.count == 3)
+
+        MultiAirlineMockProtocol.capturedHeadersByPath = [:]
+        MultiAirlineMockProtocol.handler = { req in
+            switch req.url?.path {
+            case "/api/accountbff/toQueryMemberRemainScore":
+                return (200, #"{"code":"SUCCESS","data":{"usablePoint":2460,"freezePoint":9999}}"#)
+            case "/api/accountbff/toCatchExpiringScore":
+                return (200, #"{"code":"SUCCESS","data":{"totalExpiringMiles":320,"expiringRecords":[{"miles":320,"expireDate":"2026-12-31"}]}}"#)
+            case "/api/user/accountBasicInfo":
+                return (200, #"{"code":"SUCCESS","data":{"ffpCardNo":"HO99887766","ffpLevelDesc":"金","ffpStarLevel":4}}"#)
+            default:
+                return (404, "{}")
+            }
+        }
+        let hoOutcome = await AirlineMileageAPIClient.refreshDirectly(
+            for: MileageAccount(issuerName: "吉祥航空"),
+            credentialOverride: hoCred,
+            session: mockSession,
+            persistUpdatedCookies: false
+        )
+        #expect(MultiAirlineMockProtocol.capturedHeadersByPath["/api/accountbff/toQueryMemberRemainScore"]?["ChannelNo"] == "B2C")
+        if case .success(let snap, let count, _) = hoOutcome {
+            #expect(count == 3)
+            #expect(snap.availableBalance == 2460)
+            #expect(snap.tierName == "金卡")
+            #expect(snap.memberNumberMasked == "****7766")
+            #expect(snap.expiringBatches.count == 1)
+            #expect(snap.expiringBatches[0].milesAmount == 320)
+        } else {
+            Issue.record("Expected HO adapter refresh success, got \(hoOutcome)")
+        }
+
+        // HO `INVALID_TOKEN` must report `.tokenExpired`.
+        MultiAirlineMockProtocol.handler = { _ in (200, #"{"code":"INVALID_TOKEN","msg":"expired"}"#) }
+        let hoExpired = await AirlineMileageAPIClient.refreshDirectly(
+            for: MileageAccount(issuerName: "吉祥航空"),
+            credentialOverride: hoCred,
+            session: mockSession,
+            persistUpdatedCookies: false
+        )
+        if case .tokenExpired = hoExpired {} else {
+            Issue.record("Expected HO INVALID_TOKEN to trigger .tokenExpired, got \(hoExpired)")
+        }
+    }
 }

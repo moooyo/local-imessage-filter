@@ -110,7 +110,7 @@ public enum AirlineMileageCatalog {
             mileagePageURLString: "https://ffp.airchina.com.cn/app/index/member/",
             keepAliveTip: "自入账当月起满 36 个自然月月底清零；白金卡期间免过期。临期可兑换机票、升舱或知音商城礼品。",
             smsShortcodes: ["95583"],
-            apiMatchHints: ["mileage", "phoenix", "ffp", "account", "expire", "point"]
+            apiMatchHints: ["logininfo", "memberinfo", "querymileageprefailure", "apigateway", "mileage", "phoenix", "ffp", "expire"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "中国东方航空",
@@ -118,11 +118,11 @@ public enum AirlineMileageCatalog {
             unitLabel: "积分",
             expiryPolicy: .rollingActivity,
             expiryMonths: 36,
-            portalURLString: "https://www.ceair.com/",
-            mileagePageURLString: "https://www.ceair.com/",
+            portalURLString: "https://www.ceair.com/easternmiles/zh/index.html",
+            mileagePageURLString: "https://www.ceair.com/easternmiles/zh/integralDetails.html",
             keepAliveTip: "2021年9月后入账积分为 36 个月滚动有效：任意一次乘机、信用卡转分或小额商城兑换即可全额续期 36 个月。",
             smsShortcodes: ["95530"],
-            apiMatchHints: ["point", "mile", "member", "easternmiles", "expire", "balance"]
+            apiMatchHints: ["mumember", "retrievecalcualteupgradapoint", "retrieveaccountsummary", "searchuser", "easternmiles", "point", "expire"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "中国南方航空",
@@ -131,10 +131,10 @@ public enum AirlineMileageCatalog {
             expiryPolicy: .fixedPerBatch,
             expiryMonths: 36,
             portalURLString: "https://skypearl.csair.com/skypearl/home.html?lang=zh",
-            mileagePageURLString: "https://skypearl.csair.com/skypearl/personal.html?lang=zh",
+            mileagePageURLString: "https://skypearl.csair.com/skypearl/mileage.html?lang=zh",
             keepAliveTip: "自入账当月起满 36 个月月底失效；明珠金/铂金卡期间免过期，普卡/银卡到期前可付费延期或提前兑换。",
             smsShortcodes: ["95539"],
-            apiMatchHints: ["skypearl", "mileage", "account", "expire", "balance", "csair"]
+            apiMatchHints: ["common/top", "mileage/manage/query", "skypearl", "mileage", "expire", "csair"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "吉祥航空",
@@ -142,11 +142,11 @@ public enum AirlineMileageCatalog {
             unitLabel: "积分",
             expiryPolicy: .fixedPerBatch,
             expiryMonths: 36,
-            portalURLString: "https://www.juneyaoair.com/home",
-            mileagePageURLString: "https://www.juneyaoair.com/home",
+            portalURLString: "https://www.juneyaoair.com/personalCenter/accountView",
+            mileagePageURLString: "https://www.juneyaoair.com/personalCenter/integral/integralDetail",
             keepAliveTip: "积分自入账当月起第 36 个自然月月底失效，1 积分可抵 1 元机票款，临期购票时直接抵扣最划算。",
             smsShortcodes: ["95520"],
-            apiMatchHints: ["member", "point", "score", "integral", "juneyao", "expire"]
+            apiMatchHints: ["toquerymemberremainscore", "tocatchexpiringscore", "accountbasicinfo", "accountasset", "accountbff", "juneyao", "expire"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "海南航空",
@@ -154,11 +154,11 @@ public enum AirlineMileageCatalog {
             unitLabel: "积分",
             expiryPolicy: .rollingActivity,
             expiryMonths: 24,
-            portalURLString: "https://ffp.hnair.com/",
-            mileagePageURLString: "https://ffp.hnair.com/",
+            portalURLString: "https://ffp.hnair.com/FFPClub/cn/home/index.html",
+            mileagePageURLString: "https://ffp.hnair.com/FFPClub/cn/home/index.html",
             keepAliveTip: "24 个月滚动有效：任意一次消费积分变动即可全额顺延 24 个月。",
             smsShortcodes: ["95339"],
-            apiMatchHints: ["ffp", "point", "mile", "expire"]
+            apiMatchHints: ["ffpclub", "ffp", "point", "mile", "expire"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "厦门航空",
@@ -170,7 +170,7 @@ public enum AirlineMileageCatalog {
             mileagePageURLString: "https://ffp.xiamenair.com/",
             keepAliveTip: "积分自入账之日起第 36 个自然月月底失效，可在厦航 App 兑换免票或升舱。",
             smsShortcodes: ["95557"],
-            apiMatchHints: ["egret", "point", "mile", "expire"]
+            apiMatchHints: ["ffpclub/getoutline", "user/mem/info", "egret", "point", "mile", "expire"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "国泰航空",

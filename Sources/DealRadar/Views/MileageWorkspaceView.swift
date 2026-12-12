@@ -851,7 +851,6 @@ struct AirlineWebScraperSheet: View {
     @State private var currentURLString: String = ""
     @State private var isLoadingPage: Bool = false
     @State private var isExtracting: Bool = false
-    @State private var capturedCredential: AirlineAuthSessionCredential?
     @State private var statusMessage: String = "在下方官方页面完成登录并进入「我的里程 / 积分」页，然后点击右上角「完成登录并保存 Token」。"
 
     var body: some View {
@@ -957,7 +956,6 @@ struct AirlineWebScraperSheet: View {
                     Task {
                         await AirlineWebScraper.clearSession(for: account.issuerName)
                         AirlineWebScraper.clearLastCapturedURL(for: account.id)
-                        capturedCredential = nil
                         store.refreshAirlineCredentialCache()
                         try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .unlinked)
                         if let portal = account.preset?.mileagePageURL ?? account.preset?.portalURL {
@@ -1049,7 +1047,6 @@ struct AirlineWebScraperSheet: View {
         defer { isExtracting = false }
 
         let (cred, rawCount) = await AirlineWebScraper.extractCredential(from: webView, issuerName: account.issuerName)
-        capturedCredential = cred
         guard let cred else {
             statusMessage = "尚未检测到登录 Cookie 或 Token，请确认已在下方页面完成登录。"
             return
@@ -1059,18 +1056,19 @@ struct AirlineWebScraperSheet: View {
         try? KeychainService.saveAirlineCredential(cred, for: account.issuerName)
         store.refreshAirlineCredentialCache()
 
-        guard cred.hasDirectAPIEndpoints else {
+        let effectiveCount = cred.effectiveDirectAPIEndpoints.count
+        guard effectiveCount > 0 else {
             statusMessage = "已保存本机登录凭证（\(cred.cookies.count) 个 Cookie，拦截 \(rawCount) 条请求，暂无已识别的里程接口）。请进入「我的里程」页或点击右侧「复制脱敏接口」用于接口适配反馈。"
             return
         }
 
         try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .active)
-        statusMessage = "已保存 Token 与 \(cred.endpoints.count) 个接口，正在直连 API 拉取最新里程…"
+        statusMessage = "已保存 Token 与 \(effectiveCount) 个接口，正在直连 API 拉取最新里程…"
         let synced = await store.silentRefreshMileageAccount(account.id)
         if synced {
             dismiss()
         } else {
-            statusMessage = "已保存 Token（\(cred.cookies.count) Cookie · \(cred.endpoints.count) 接口），但直连 API 未能解析出数据。可点击右侧「复制脱敏接口」用于接口精准适配反馈。"
+            statusMessage = "已保存 Token（\(cred.cookies.count) Cookie · \(effectiveCount) 接口），但直连 API 未能解析出数据。可点击右侧「复制脱敏接口」用于接口精准适配反馈。"
         }
     }
 }

@@ -119,8 +119,31 @@ public struct AirlineAuthSessionCredential: Codable, Hashable, Sendable {
         self.lastDirectRefreshAt = lastDirectRefreshAt
     }
 
+    /// Returns the deduplicated list of endpoints ready for direct replay: captured endpoints first
+    /// (preserving live request bodies / headers such as `BlackBox`), followed by any missing official
+    /// default endpoints supplied by the airline's adapter.
+    public var effectiveDirectAPIEndpoints: [AirlineCapturedEndpoint] {
+        guard !cookies.isEmpty || !authHeaders.isEmpty else { return [] }
+        var seen = Set<String>()
+        var combined: [AirlineCapturedEndpoint] = []
+        for ep in endpoints {
+            let key = "\(ep.method.uppercased()) \(ep.urlString)"
+            if seen.insert(key).inserted {
+                combined.append(ep)
+            }
+        }
+        let adapter = AirlineMileageAdapterRegistry.adapter(for: issuerName)
+        for defEP in adapter.defaultEndpoints(for: self) {
+            let key = "\(defEP.method.uppercased()) \(defEP.urlString)"
+            if seen.insert(key).inserted {
+                combined.append(defEP)
+            }
+        }
+        return combined
+    }
+
     public var hasDirectAPIEndpoints: Bool {
-        !endpoints.isEmpty && (!cookies.isEmpty || !authHeaders.isEmpty)
+        !effectiveDirectAPIEndpoints.isEmpty
     }
 
     /// Formats a standard `Cookie:` header matching the target URL's host, path, and expiry.
@@ -170,9 +193,10 @@ public enum AirlineMileageAPIClient {
     /// Allowed safe request header names captured from authenticated WebView XHR/Fetch calls.
     private static let allowedCapturedHeaderNames: Set<String> = [
         "authorization", "token", "x-token", "x-auth-token", "access-token", "accesstoken",
-        "x-access-token", "x-csrf-token", "x-xsrf-token", "csrf-token",
+        "x-access-token", "x-csrf-token", "x-xsrf-token", "csrf-token", "skypearl-csrf",
         "x-requested-with", "accept", "accept-language", "origin", "referer", "content-type",
-        "channel", "client-type", "app-id", "appid", "x-channel", "x-client"
+        "channel", "channelno", "client-type", "clientversion", "versioncode", "blackbox",
+        "app-id", "appid", "x-channel", "x-client"
     ]
 
     public static func sanitizeCapturedHeaders(_ rawHeaders: [String: String]) -> [String: String] {
@@ -181,7 +205,11 @@ public enum AirlineMileageAPIClient {
             let lk = k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let trimmedVal = v.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedVal.isEmpty, trimmedVal.count <= 4096 else { continue }
-            if allowedCapturedHeaderNames.contains(lk) || lk.hasPrefix("x-") || lk.contains("token") || lk.contains("auth") {
+            if allowedCapturedHeaderNames.contains(lk)
+                || lk.hasPrefix("x-")
+                || lk.contains("token")
+                || lk.contains("auth")
+                || lk.contains("csrf") {
                 // Never duplicate `Cookie` inside extraHeaders; cookies are managed cleanly via `StoredHTTPCookie`.
                 if lk == "cookie" || lk == "user-agent" || lk == "host" || lk == "content-length" { continue }
                 out[k] = trimmedVal
@@ -192,25 +220,7 @@ public enum AirlineMileageAPIClient {
 
     /// Root domains permitted for cookie collection and direct API replay per known airline.
     public static func allowedRootDomains(for issuerName: String) -> [String] {
-        let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
-        switch canonical {
-        case "中国国航": return ["airchina.com.cn", "airchina.com"]
-        case "中国东方航空": return ["ceair.com"]
-        case "中国南方航空": return ["csair.com"]
-        case "吉祥航空": return ["juneyaoair.com"]
-        case "海南航空": return ["hnair.com"]
-        case "厦门航空": return ["xiamenair.com"]
-        case "国泰航空": return ["cathaypacific.com", "asiamiles.com"]
-        default:
-            if let host = AirlineMileageCatalog.preset(for: canonical)?.portalURL?.host?.lowercased() {
-                let parts = host.split(separator: ".")
-                if parts.count >= 2 {
-                    return [parts.suffix(2).joined(separator: ".")]
-                }
-                return [host]
-            }
-            return []
-        }
+        AirlineMileageAdapterRegistry.adapter(for: issuerName).allowedRootDomains
     }
 
     public static func isAllowedAirlineURL(_ url: URL, for issuerName: String) -> Bool {
@@ -222,7 +232,32 @@ public enum AirlineMileageAPIClient {
         }
     }
 
-    /// Refreshes mileage balance and expiry batches directly via `URLSession` using the Keychain credential.
+    /// Parses a single airline JSON (or JSONP) payload using the airline's dedicated adapter first,
+    /// falling back to the generic deterministic JSON parser when the adapter does not recognize the payload.
+    public static func parseResponsePayload(
+        _ rawText: String,
+        for issuerName: String,
+        endpointURL: URL? = nil,
+        referenceDate: Date = Date()
+    ) -> ParsedMileageSnapshot {
+        let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
+        let unwrapped = AirlineMileageSMSExtractor.unwrapJSONP(rawText)
+        let adapter = AirlineMileageAdapterRegistry.adapter(for: canonical)
+        if let jsonData = unwrapped.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: jsonData),
+           let adapted = adapter.parseJSONResponse(obj, from: endpointURL, referenceDate: referenceDate) {
+            return adapted
+        }
+        return AirlineMileageSMSExtractor.parseTextSnapshot(
+            "",
+            interceptedJSONBlobs: [unwrapped],
+            defaultIssuer: canonical,
+            referenceDate: referenceDate
+        )
+    }
+
+    /// Refreshes mileage balance and expiry batches directly via `URLSession` using the Keychain credential
+    /// and the airline's registered `AirlineMileageAdapter`.
     public static func refreshDirectly(
         for account: MileageAccount,
         credentialOverride: AirlineAuthSessionCredential? = nil,
@@ -230,17 +265,22 @@ public enum AirlineMileageAPIClient {
         persistUpdatedCookies: Bool = true
     ) async -> AirlineDirectAPIRefreshOutcome {
         let startedAt = Date()
-        guard var credential = credentialOverride ?? KeychainService.loadAirlineCredential(for: account.issuerName),
-              credential.hasDirectAPIEndpoints else {
-            return .needsWebLogin(reason: "尚未保存该航司的登录 Token 与接口，请先点击「登录并抓取」登录一次")
+        guard var credential = credentialOverride ?? KeychainService.loadAirlineCredential(for: account.issuerName) else {
+            return .needsWebLogin(reason: "尚未保存该航司的登录 Token 与接口，请先点击「登录提取 Token」登录一次")
+        }
+        let targetEndpoints = credential.effectiveDirectAPIEndpoints
+        guard !targetEndpoints.isEmpty else {
+            return .needsWebLogin(reason: "尚未保存该航司的登录 Token 与接口，请先点击「登录提取 Token」登录一次")
         }
 
-        var collectedJSONBlobs: [String] = []
+        let adapter = AirlineMileageAdapterRegistry.adapter(for: account.issuerName)
+        let referenceDate = Date()
+        var parsedSnapshots: [ParsedMileageSnapshot] = []
         var authFailureDetected = false
         var lastErrorMessage: String?
         var succeededCount = 0
 
-        for endpoint in credential.endpoints {
+        for endpoint in targetEndpoints {
             guard let url = URL(string: endpoint.urlString),
                   isAllowedAirlineURL(url, for: account.issuerName) else {
                 continue
@@ -270,6 +310,7 @@ public enum AirlineMileageAPIClient {
             if let body = endpoint.requestBody, !body.isEmpty, endpoint.method != "GET" && endpoint.method != "HEAD" {
                 request.httpBody = body.data(using: .utf8)
             }
+            adapter.decorateRequest(&request, endpoint: endpoint, credential: credential)
 
             do {
                 let (data, response) = try await session.data(for: request)
@@ -302,12 +343,20 @@ public enum AirlineMileageAPIClient {
                     authFailureDetected = true
                     continue
                 }
-                if isAuthExpiredJSONResponse(trimmed) {
+                if adapter.isAuthExpiredResponse(statusCode: http.statusCode, finalURL: http.url, bodyText: trimmed)
+                    || isAuthExpiredJSONResponse(trimmed) {
                     authFailureDetected = true
                     continue
                 }
-                if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
-                    collectedJSONBlobs.append(trimmed)
+                let unwrapped = AirlineMileageSMSExtractor.unwrapJSONP(trimmed)
+                if unwrapped.hasPrefix("{") || unwrapped.hasPrefix("[") {
+                    let parsed = parseResponsePayload(
+                        unwrapped,
+                        for: account.issuerName,
+                        endpointURL: url,
+                        referenceDate: referenceDate
+                    )
+                    parsedSnapshots.append(parsed)
                     succeededCount += 1
                 }
             } catch {
@@ -317,13 +366,8 @@ public enum AirlineMileageAPIClient {
 
         let elapsedMs = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
 
-        if !collectedJSONBlobs.isEmpty {
-            let snapshot = AirlineMileageSMSExtractor.parseTextSnapshot(
-                "",
-                interceptedJSONBlobs: collectedJSONBlobs,
-                defaultIssuer: account.issuerName,
-                referenceDate: Date()
-            )
+        if !parsedSnapshots.isEmpty {
+            let snapshot = AirlineAdapterParsingHelpers.mergeSnapshots(parsedSnapshots, issuerName: account.issuerName)
             if snapshot.hasUsefulData {
                 if persistUpdatedCookies {
                     credential.lastDirectRefreshAt = Date()
@@ -334,12 +378,12 @@ public enum AirlineMileageAPIClient {
         }
 
         if authFailureDetected {
-            return .tokenExpired(reason: "\(account.issuerName) 登录 Token/Cookie 已过期，请点击「登录并抓取」重新扫码续签")
+            return .tokenExpired(reason: "\(account.issuerName) 登录 Token/Cookie 已过期，请点击「重新登录 / 续签 Token」重新登录")
         }
         if let lastErrorMessage {
             return .failed("直连 \(account.issuerName) 接口失败：\(lastErrorMessage)")
         }
-        return .tokenExpired(reason: "\(account.issuerName) 接口未返回有效里程数据，请点击「登录并抓取」重新登录更新接口")
+        return .tokenExpired(reason: "\(account.issuerName) 接口未返回有效里程数据，请重新登录更新接口")
     }
 
     /// Detects common Chinese & English airline API auth-failure JSON payloads.

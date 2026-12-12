@@ -3,21 +3,6 @@ import DealRadarCore
 import Foundation
 import WebKit
 
-/// Payload captured from an authenticated airline portal page inside a local `WKWebView`,
-/// including discovered JSON API requests for subsequent zero-WebView `URLSession` refreshes.
-public struct AirlineWebCapturePayload: Sendable {
-    public let finalURL: String
-    public let visibleText: String
-    public let interceptedJSONBlobs: [String]
-    public let capturedCredential: AirlineAuthSessionCredential?
-}
-
-public enum AirlineSilentScrapeOutcome: Sendable {
-    case captured(AirlineWebCapturePayload)
-    case sessionExpired(reason: String)
-    case failed(String)
-}
-
 /// Manages per-airline interactive login `WKWebsiteDataStore` sessions and extracts device-local
 /// Keychain `AirlineAuthSessionCredential`s (Cookies + Auth Tokens + discovered official JSON API endpoints)
 /// so subsequent refreshes run directly via `AirlineMileageAPIClient` over `URLSession` without launching WebView.
@@ -74,127 +59,186 @@ public enum AirlineWebScraper {
         await store.removeData(ofTypes: allTypes, modifiedSince: .distantPast)
     }
 
-    /// Passive XHR/Fetch observer injected at document start. Captures official mileage/expiry JSON responses
-    /// together with their request URL, HTTP method, safe request headers, and request body so DealRadar can
-    /// replay those exact endpoints directly via `URLSession` after login.
-    public static let passiveCaptureUserScriptSource: String = """
-    (function() {
-      if (window.__dealRadarHooked) return;
-      window.__dealRadarHooked = true;
-      window.__dealRadarCapturedJSON = [];
-      window.__dealRadarCapturedRequests = [];
-      const MAX_ITEMS = 40;
-      const MAX_CHARS = 120000;
-      const HINT_RE = /(mile|point|score|balance|expire|overdue|invalid|member|ffp|integral|phoenix|eastern|skypearl|juneyao|asiamiles|account|user|profile|card|level|grade|info|query|bonus|segment|flight)/i;
+    /// Builds the passive XHR/Fetch observer script injected at document start, dynamically incorporating
+    /// the target airline's preset `apiMatchHints` and adapter `endpointMatchPatterns`.
+    /// Serializes string, `URLSearchParams`, and text `FormData` request bodies and unwraps JSONP responses
+    /// so DealRadar can replay captured official endpoints directly via `URLSession` after login.
+    public static func passiveCaptureUserScriptSource(for issuerName: String) -> String {
+        let hints = AirlineMileageAdapterRegistry.captureMatchHints(for: issuerName)
+        let hintsJSON: String = {
+            if let data = try? JSONSerialization.data(withJSONObject: hints),
+               let str = String(data: data, encoding: .utf8) {
+                return str
+            }
+            return "[]"
+        }()
 
-      function resolveAbsURL(raw) {
-        try { return new URL(String(raw || ''), window.location.href).href; }
-        catch (e) { return String(raw || ''); }
-      }
+        return """
+        (function() {
+          if (window.__dealRadarHooked) return;
+          window.__dealRadarHooked = true;
+          window.__dealRadarCapturedRequests = [];
+          const MAX_ITEMS = 40;
+          const MAX_CHARS = 120000;
+          const BASE_HINT_RE = /(mile|point|score|balance|blance|expire|expiry|overdue|invalid|failure|member|ffp|integral|phoenix|eastern|skypearl|juneyao|asiamiles|account|user|profile|card|level|grade|info|query|bonus|segment|flight|mumember|accountbff|logininfo|common\\/top)/i;
+          const AIRLINE_HINTS = \(hintsJSON);
 
-      function normalizeHeaders(h) {
-        const out = {};
-        if (!h) return out;
-        try {
-          if (typeof h.forEach === 'function') {
-            h.forEach(function(v, k) { out[String(k)] = String(v); });
-          } else if (Array.isArray(h)) {
-            for (const pair of h) { if (pair && pair.length >= 2) out[String(pair[0])] = String(pair[1]); }
-          } else if (typeof h === 'object') {
-            for (const k of Object.keys(h)) { out[String(k)] = String(h[k]); }
+          function matchesHint(absURL, preview) {
+            if (BASE_HINT_RE.test(absURL) || BASE_HINT_RE.test(preview)) return true;
+            const lowerURL = absURL.toLowerCase();
+            const lowerPreview = preview.toLowerCase();
+            for (let i = 0; i < AIRLINE_HINTS.length; i++) {
+              const h = AIRLINE_HINTS[i];
+              if (h && (lowerURL.indexOf(h) !== -1 || lowerPreview.indexOf(h) !== -1)) return true;
+            }
+            return false;
           }
-        } catch (e) {}
-        return out;
-      }
 
-      function recordCandidate(meta, text) {
-        try {
-          if (!text || text.length > MAX_CHARS) return;
-          const trimmed = text.trim();
-          if (!(trimmed.startsWith('{') || trimmed.startsWith('['))) return;
-          const absURL = resolveAbsURL(meta.url);
-          if (!HINT_RE.test(absURL) && !HINT_RE.test(trimmed.slice(0, 2500))) return;
-          window.__dealRadarCapturedJSON.push(trimmed);
-          if (window.__dealRadarCapturedJSON.length > MAX_ITEMS) {
-            window.__dealRadarCapturedJSON.shift();
+          function resolveAbsURL(raw) {
+            try { return new URL(String(raw || ''), window.location.href).href; }
+            catch (e) { return String(raw || ''); }
           }
-          window.__dealRadarCapturedRequests.push({
-            url: absURL,
-            method: (meta.method || 'GET').toUpperCase(),
-            headers: meta.headers || {},
-            body: typeof meta.body === 'string' ? meta.body.slice(0, 8192) : '',
-            responseText: trimmed
-          });
-          if (window.__dealRadarCapturedRequests.length > MAX_ITEMS) {
-            window.__dealRadarCapturedRequests.shift();
-          }
-        } catch (e) {}
-      }
 
-      const origFetch = window.fetch;
-      if (origFetch) {
-        window.fetch = function() {
-          const arg0 = arguments[0];
-          const init = arguments[1] || {};
-          const isReq = arg0 && typeof arg0 === 'object' && typeof arg0.url === 'string';
-          const url = typeof arg0 === 'string' ? arg0 : (isReq ? arg0.url : '');
-          const method = (init.method || (isReq ? arg0.method : 'GET') || 'GET').toUpperCase();
-          const headers = normalizeHeaders(init.headers || (isReq ? arg0.headers : null));
-          const body = typeof init.body === 'string' ? init.body : '';
-          return origFetch.apply(this, arguments).then(function(resp) {
+          function normalizeHeaders(h) {
+            const out = {};
+            if (!h) return out;
             try {
-              const ct = (resp.headers && resp.headers.get('content-type')) || '';
-              if (ct.includes('json') || HINT_RE.test(url)) {
-                resp.clone().text().then(function(txt) {
-                  recordCandidate({ url: url, method: method, headers: headers, body: body }, txt);
-                }).catch(function() {});
+              if (typeof h.forEach === 'function') {
+                h.forEach(function(v, k) { out[String(k)] = String(v); });
+              } else if (Array.isArray(h)) {
+                for (const pair of h) { if (pair && pair.length >= 2) out[String(pair[0])] = String(pair[1]); }
+              } else if (typeof h === 'object') {
+                for (const k of Object.keys(h)) { out[String(k)] = String(h[k]); }
               }
             } catch (e) {}
-            return resp;
-          });
-        };
-      }
+            return out;
+          }
 
-      const origOpen = XMLHttpRequest.prototype.open;
-      const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
-      const origSend = XMLHttpRequest.prototype.send;
-      XMLHttpRequest.prototype.open = function(method, url) {
-        this.__dealRadarMethod = (method || 'GET').toUpperCase();
-        this.__dealRadarURL = url;
-        this.__dealRadarHeaders = {};
-        return origOpen.apply(this, arguments);
-      };
-      XMLHttpRequest.prototype.setRequestHeader = function(k, v) {
-        try {
-          if (!this.__dealRadarHeaders) this.__dealRadarHeaders = {};
-          this.__dealRadarHeaders[String(k)] = String(v);
-        } catch (e) {}
-        return origSetHeader.apply(this, arguments);
-      };
-      XMLHttpRequest.prototype.send = function(body) {
-        this.__dealRadarBody = typeof body === 'string' ? body : '';
-        this.addEventListener('load', function() {
-          try {
-            if (this.responseType === '' || this.responseType === 'text') {
-              recordCandidate({
-                url: this.__dealRadarURL || this.responseURL || '',
-                method: this.__dealRadarMethod || 'GET',
-                headers: this.__dealRadarHeaders || {},
-                body: this.__dealRadarBody || ''
-              }, this.responseText);
+          function serializeBody(body, headers) {
+            try {
+              if (!body) return '';
+              if (typeof body === 'string') return body.slice(0, 8192);
+              if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+                if (!headers['Content-Type'] && !headers['content-type']) {
+                  headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+                }
+                return body.toString().slice(0, 8192);
+              }
+              if (typeof FormData !== 'undefined' && body instanceof FormData) {
+                const params = new URLSearchParams();
+                body.forEach(function(val, key) {
+                  if (typeof val === 'string') params.append(key, val);
+                });
+                if (!headers['Content-Type'] && !headers['content-type']) {
+                  headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+                }
+                return params.toString().slice(0, 8192);
+              }
+            } catch (e) {}
+            return '';
+          }
+
+          function unwrapJSONP(trimmed) {
+            if (trimmed.startsWith('{') || trimmed.startsWith('[')) return trimmed;
+            const openIdx = trimmed.indexOf('(');
+            const closeIdx = trimmed.lastIndexOf(')');
+            if (openIdx > 0 && closeIdx > openIdx) {
+              const prefix = trimmed.slice(0, openIdx).trim();
+              if (/^[A-Za-z_$][A-Za-z0-9_$.]*$/.test(prefix)) {
+                const inner = trimmed.slice(openIdx + 1, closeIdx).trim();
+                if (inner.startsWith('{') || inner.startsWith('[')) return inner;
+              }
             }
-          } catch (e) {}
-        });
-        return origSend.apply(this, arguments);
-      };
-    })();
-    """
+            return '';
+          }
+
+          function recordCandidate(meta, text) {
+            try {
+              if (!text || text.length > MAX_CHARS) return;
+              const trimmed = text.trim();
+              const jsonBody = unwrapJSONP(trimmed);
+              if (!jsonBody) return;
+              const absURL = resolveAbsURL(meta.url);
+              if (!matchesHint(absURL, jsonBody.slice(0, 2500))) return;
+              window.__dealRadarCapturedRequests.push({
+                url: absURL,
+                method: (meta.method || 'GET').toUpperCase(),
+                headers: meta.headers || {},
+                body: typeof meta.body === 'string' ? meta.body.slice(0, 8192) : '',
+                responseText: jsonBody
+              });
+              if (window.__dealRadarCapturedRequests.length > MAX_ITEMS) {
+                window.__dealRadarCapturedRequests.shift();
+              }
+            } catch (e) {}
+          }
+
+          const origFetch = window.fetch;
+          if (origFetch) {
+            window.fetch = function() {
+              const arg0 = arguments[0];
+              const init = arguments[1] || {};
+              const isReq = arg0 && typeof arg0 === 'object' && typeof arg0.url === 'string';
+              const url = typeof arg0 === 'string' ? arg0 : (isReq ? arg0.url : '');
+              const method = (init.method || (isReq ? arg0.method : 'GET') || 'GET').toUpperCase();
+              const headers = normalizeHeaders(init.headers || (isReq ? arg0.headers : null));
+              const body = serializeBody(init.body, headers);
+              return origFetch.apply(this, arguments).then(function(resp) {
+                try {
+                  const ct = (resp.headers && resp.headers.get('content-type')) || '';
+                  if (ct.includes('json') || ct.includes('javascript') || matchesHint(resolveAbsURL(url), '')) {
+                    resp.clone().text().then(function(txt) {
+                      recordCandidate({ url: url, method: method, headers: headers, body: body }, txt);
+                    }).catch(function() {});
+                  }
+                } catch (e) {}
+                return resp;
+              });
+            };
+          }
+
+          const origOpen = XMLHttpRequest.prototype.open;
+          const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+          const origSend = XMLHttpRequest.prototype.send;
+          XMLHttpRequest.prototype.open = function(method, url) {
+            this.__dealRadarMethod = (method || 'GET').toUpperCase();
+            this.__dealRadarURL = url;
+            this.__dealRadarHeaders = {};
+            return origOpen.apply(this, arguments);
+          };
+          XMLHttpRequest.prototype.setRequestHeader = function(k, v) {
+            try {
+              if (!this.__dealRadarHeaders) this.__dealRadarHeaders = {};
+              this.__dealRadarHeaders[String(k)] = String(v);
+            } catch (e) {}
+            return origSetHeader.apply(this, arguments);
+          };
+          XMLHttpRequest.prototype.send = function(body) {
+            const headers = this.__dealRadarHeaders || {};
+            this.__dealRadarBody = serializeBody(body, headers);
+            this.addEventListener('load', function() {
+              try {
+                if (this.responseType === '' || this.responseType === 'text') {
+                  recordCandidate({
+                    url: this.__dealRadarURL || this.responseURL || '',
+                    method: this.__dealRadarMethod || 'GET',
+                    headers: headers,
+                    body: this.__dealRadarBody || ''
+                  }, this.responseText);
+                }
+              } catch (e) {}
+            });
+            return origSend.apply(this, arguments);
+          };
+        })();
+        """
+    }
 
     public static func makeConfiguration(for issuerName: String) -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = dataStore(for: issuerName)
         let script = WKUserScript(
-            source: passiveCaptureUserScriptSource,
+            source: passiveCaptureUserScriptSource(for: issuerName),
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false
         )
@@ -258,8 +302,9 @@ public enum AirlineWebScraper {
         })();
         """) as? [String: String]) ?? [:]
 
-        // 3. Filter captured XHR/Fetch requests down to official airline JSON endpoints that actually
-        //    returned mileage balance or expiry batch data (deduplicated by method + URL).
+        // 3. Filter captured XHR/Fetch requests down to official airline JSON endpoints recognized by
+        //    the airline's adapter or generic parser (deduplicated by method + URL).
+        let adapter = AirlineMileageAdapterRegistry.adapter(for: issuerName)
         var mergedAuthHeaders: [String: String] = [:]
         for (k, v) in storageTokens {
             let lk = k.lowercased()
@@ -283,19 +328,23 @@ public enum AirlineWebScraper {
 
             for (k, v) in safeHeaders {
                 let lk = k.lowercased()
-                if lk == "authorization" || lk.contains("token") || lk.contains("auth") {
+                if lk == "authorization" || lk.contains("token") || lk.contains("auth") || lk == "blackbox" || lk == "skypearl-csrf" {
                     mergedAuthHeaders[k] = v
                 }
             }
 
-            let parsed = AirlineMileageSMSExtractor.parseTextSnapshot(
-                "",
-                interceptedJSONBlobs: [responseText],
-                defaultIssuer: issuerName
+            let parsed = AirlineMileageAPIClient.parseResponsePayload(
+                responseText,
+                for: issuerName,
+                endpointURL: url
             )
-            // Keep endpoints that returned concrete mileage balance or expiry batches,
-            // or if none parsed yet, keep the strongest candidate endpoint matching mileage hints.
-            guard parsed.hasUsefulData else { continue }
+            let matchesAdapter = adapter.matchesKnownEndpoint(urlStr)
+            let hasProfileData = (parsed.tierName != nil || parsed.memberNumberMasked != nil)
+            // Keep endpoints that returned concrete mileage/profile data OR match a known official adapter path
+            // (so zero-expiry-batch responses like an empty `periodDataList` are still retained).
+            guard parsed.hasUsefulData || (matchesAdapter && (hasProfileData || !adapter.isAuthExpiredResponse(statusCode: 200, finalURL: url, bodyText: responseText))) else {
+                continue
+            }
 
             let contentType = safeHeaders.first(where: { $0.key.lowercased() == "content-type" })?.value
             let ep = AirlineCapturedEndpoint(
@@ -326,6 +375,26 @@ public enum AirlineWebScraper {
             }
         }
 
+        guard !storedCookies.isEmpty || !mergedAuthHeaders.isEmpty else {
+            return nil
+        }
+
+        // Supplement with known official adapter default endpoints if not already captured live.
+        let provisionalCredential = AirlineAuthSessionCredential(
+            issuerName: issuerName,
+            cookies: storedCookies,
+            authHeaders: mergedAuthHeaders,
+            userAgent: desktopSafariUserAgent,
+            endpoints: Array(endpointsByKey.values),
+            capturedAt: Date()
+        )
+        for defEP in adapter.defaultEndpoints(for: provisionalCredential) {
+            let key = "\(defEP.method) \(defEP.urlString)"
+            if endpointsByKey[key] == nil {
+                endpointsByKey[key] = defEP
+            }
+        }
+
         let sortedEndpoints = Array(endpointsByKey.values.sorted { lhs, rhs in
             if (lhs.parsedBalancePreview != nil) != (rhs.parsedBalancePreview != nil) {
                 return lhs.parsedBalancePreview != nil
@@ -334,11 +403,7 @@ public enum AirlineWebScraper {
                 return lhs.parsedBatchCount > rhs.parsedBatchCount
             }
             return lhs.capturedAt > rhs.capturedAt
-        }.prefix(5))
-
-        guard !storedCookies.isEmpty || !mergedAuthHeaders.isEmpty else {
-            return nil
-        }
+        }.prefix(6))
 
         let safePageURL: String? = {
             guard let u = URL(string: finalURL), u.scheme == "https" else { return nil }

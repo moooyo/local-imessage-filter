@@ -71,12 +71,15 @@ public enum AirlineMileageSMSExtractor {
         var memberMasked: String?
 
         // 1. Try structured JSON payloads captured from WebView XHR/Fetch first (highest accuracy).
+        var balancePriority = 0
         for blob in interceptedJSONBlobs {
-            if let jsonData = blob.data(using: .utf8),
+            let unwrapped = unwrapJSONP(blob)
+            if let jsonData = unwrapped.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: jsonData) {
                 extractFromJSONObject(
                     obj,
                     balance: &balance,
+                    balancePriority: &balancePriority,
                     batches: &batches,
                     tierName: &tierName,
                     memberMasked: &memberMasked,
@@ -287,29 +290,59 @@ public enum AirlineMileageSMSExtractor {
         return "****\(text[r])"
     }
 
+    /// Strips an optional JSONP wrapper such as `callback({...});` into raw JSON text.
+    public static func unwrapJSONP(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+            return trimmed
+        }
+        guard let openIdx = trimmed.firstIndex(of: "("),
+              let closeIdx = trimmed.lastIndex(of: ")"),
+              openIdx < closeIdx else {
+            return trimmed
+        }
+        let prefix = trimmed[..<openIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+        // Ensure prefix looks like a valid JS identifier / member access (e.g. `callback`, `jQuery123_456`).
+        guard !prefix.isEmpty,
+              prefix.range(of: #"^[A-Za-z_$][A-Za-z0-9_$.]*$"#, options: .regularExpression) != nil else {
+            return trimmed
+        }
+        let inner = trimmed[trimmed.index(after: openIdx)..<closeIdx]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if inner.hasPrefix("{") || inner.hasPrefix("[") {
+            return inner
+        }
+        return trimmed
+    }
+
     private static func extractFromJSONObject(
         _ obj: Any,
         balance: inout Double?,
+        balancePriority: inout Int,
         batches: inout [ParsedMileageExpiryBatch],
         tierName: inout String?,
         memberMasked: inout String?,
         referenceDate: Date
     ) {
         if let dict = obj as? [String: Any] {
-            // Pre-scan for an explicit expiry date key so expiry batch rows (e.g. `{"expireDate": ..., "mileage": 4200}`)
-            // never pollute top-level `availableBalance`.
+            // Pre-scan for an explicit expiry date key so expiry batch rows (e.g. `{"expireDate": ..., "mileage": 4200}`
+            // or `{"periodEndDate": ..., "expiringAmount": 3100}`) never pollute top-level `availableBalance`.
             var rowDate: Date?
             var rowMiles: Double?
             var isSummaryBalanceObject = false
             for (k, v) in dict {
                 let lk = k.lowercased()
                 let isMileageKey = lk.contains("mile") || lk.contains("point") || lk.contains("score")
-                    || lk.contains("integral") || lk.contains("amount") || lk.contains("balance")
-                let isExplicitExpiryDateKey = (lk.contains("expire") || lk.contains("invalid") || lk.contains("overdue"))
-                    && !isMileageKey
-                    && !lk.contains("tier") && !lk.contains("level") && !lk.contains("card")
-                if isExplicitExpiryDateKey, let s = v as? String {
-                    rowDate = rowDate ?? parseExpiryDate(s, referenceDate: referenceDate)
+                    || lk.contains("integral") || lk.contains("amount") || lk.contains("balance") || lk.contains("blance")
+                let isExplicitExpiryDateKey = (
+                    ((lk.contains("expire") || lk.contains("expiry") || lk.contains("invalid") || lk.contains("overdue") || lk.contains("failure"))
+                        && !isMileageKey)
+                    || lk == "periodenddate"
+                    || lk == "pointexpirydate"
+                    || lk == "duedate"
+                ) && !lk.contains("tier") && !lk.contains("level") && !lk.contains("card")
+                if isExplicitExpiryDateKey {
+                    rowDate = rowDate ?? parseExpiryDate(fromValue: v, referenceDate: referenceDate)
                 }
             }
             let hasExplicitExpiryDate = (rowDate != nil)
@@ -317,29 +350,55 @@ public enum AirlineMileageSMSExtractor {
             for (k, v) in dict {
                 let lk = k.lowercased()
                 let isMileageKey = lk.contains("mile") || lk.contains("point") || lk.contains("score")
-                    || lk.contains("integral") || lk.contains("amount") || lk.contains("balance")
-                let isExplicitExpiryMilesKey = lk.contains("expire") || lk.contains("invalid") || lk.contains("overdue")
+                    || lk.contains("integral") || lk.contains("amount") || lk.contains("balance") || lk.contains("blance")
+                let isExplicitExpiryMilesKey = lk.contains("expire") || lk.contains("expiring")
+                    || lk.contains("invalid") || lk.contains("overdue") || lk.contains("failure")
+                let isNonSpendableBalanceKey = lk.contains("freeze") || lk.contains("frozen")
+                    || lk.contains("cumul") || lk.contains("history") || lk.contains("lifetime")
+                    || lk.contains("accrued") || lk.contains("qualif") || lk.contains("elite")
+                    || lk.contains("upgrade") || lk.contains("tier") || lk.contains("level")
+                    || lk.contains("eqm") || lk.contains("eqp") || lk.contains("eqs") || lk.contains("eqr")
+                    || lk.contains("consume") && !lk.contains("remain")
+                    || lk.contains("conumse") && !lk.contains("remain")
+                    || lk.contains("redeem") || lk.contains("getpoint") || lk.contains("perpetual")
+                    || lk.hasPrefix("um") || lk.hasPrefix("uc") || lk.hasPrefix("up")
 
                 if isMileageKey {
                     if let n = numberValue(from: v), n >= 0, n <= 100_000_000 {
-                        let isSummaryKey = !isExplicitExpiryMilesKey && (
-                            lk.contains("avail") || lk.contains("usable")
-                                || (lk.contains("valid") && !lk.contains("invalid"))
-                                || lk.contains("total") || lk.contains("balance")
-                        )
-                        if isSummaryKey {
-                            isSummaryBalanceObject = true
-                            if balance == nil || n > (balance ?? 0) {
-                                balance = n
+                        let candidatePriority: Int
+                        if isExplicitExpiryMilesKey || isNonSpendableBalanceKey {
+                            candidatePriority = 0
+                        } else if lk.contains("avail") || lk.contains("usable") || lk.contains("useful")
+                            || lk.contains("remain") || lk == "mileageblance" || lk == "mileagebalance"
+                            || lk == "currentbalance" {
+                            // Tier 3: explicit spendable/available balance fields.
+                            candidatePriority = 3
+                        } else if (lk.contains("valid") && !lk.contains("invalid")) || lk.contains("balance") || lk.contains("blance") {
+                            // Tier 2: generic balance fields.
+                            candidatePriority = 2
+                        } else if !hasExplicitExpiryDate && (lk == "mileage" || lk == "points" || lk == "score") {
+                            // Tier 1: bare mileage/points/score outside expiry rows.
+                            candidatePriority = 1
+                        } else if lk.contains("total") && !hasExplicitExpiryDate {
+                            // Tier 1 (lowest): total balance only when no explicit available/usable balance exists.
+                            candidatePriority = 1
+                        } else {
+                            candidatePriority = 0
+                        }
+
+                        if candidatePriority > 0 {
+                            if candidatePriority >= 2 {
+                                isSummaryBalanceObject = true
                             }
-                        } else if !hasExplicitExpiryDate && !isExplicitExpiryMilesKey && (lk == "mileage" || lk == "points") {
-                            if balance == nil || n > (balance ?? 0) {
+                            if candidatePriority > balancePriority || (candidatePriority == balancePriority && (balance == nil || n > (balance ?? 0))) {
                                 balance = n
+                                balancePriority = candidatePriority
                             }
                         }
-                        // Prefer explicit `expireMileage` / `invalidMileage` / `overduePoints` for batch amount,
-                        // or generic `mileage`/`points`/`amount` inside an expiry batch row.
-                        if n > 0 && (!isSummaryKey || isExplicitExpiryMilesKey) {
+
+                        // Prefer explicit `expireMileage` / `expiringAmount` / `invalidMileage` for batch amount,
+                        // or generic `mileage`/`miles`/`points`/`amount` inside an expiry batch row.
+                        if n > 0 && (candidatePriority < 2 || isExplicitExpiryMilesKey) && !isNonSpendableBalanceKey {
                             if rowMiles == nil || isExplicitExpiryMilesKey {
                                 rowMiles = n
                             }
@@ -350,7 +409,7 @@ public enum AirlineMileageSMSExtractor {
                        s.range(of: #"(卡|金|银|白金|普|vip|gold|silver|platinum)"#, options: [.regularExpression, .caseInsensitive]) != nil {
                         tierName = s
                     }
-                } else if (lk.contains("cardno") || lk.contains("memberno") || lk.contains("ffpno")) && memberMasked == nil {
+                } else if (lk.contains("cardno") || lk.contains("memberno") || lk.contains("membernumber") || lk.contains("ffpno") || lk.contains("ffpcardno")) && memberMasked == nil {
                     if let s = v as? String {
                         let digits = s.filter(\.isNumber)
                         if digits.count >= 4 {
@@ -363,11 +422,27 @@ public enum AirlineMileageSMSExtractor {
                 batches = mergeBatches(batches, [ParsedMileageExpiryBatch(expireDate: d, milesAmount: m, note: "官网接口抓取")])
             }
             for (_, v) in dict {
-                extractFromJSONObject(v, balance: &balance, batches: &batches, tierName: &tierName, memberMasked: &memberMasked, referenceDate: referenceDate)
+                extractFromJSONObject(
+                    v,
+                    balance: &balance,
+                    balancePriority: &balancePriority,
+                    batches: &batches,
+                    tierName: &tierName,
+                    memberMasked: &memberMasked,
+                    referenceDate: referenceDate
+                )
             }
         } else if let arr = obj as? [Any] {
             for item in arr {
-                extractFromJSONObject(item, balance: &balance, batches: &batches, tierName: &tierName, memberMasked: &memberMasked, referenceDate: referenceDate)
+                extractFromJSONObject(
+                    item,
+                    balance: &balance,
+                    balancePriority: &balancePriority,
+                    batches: &batches,
+                    tierName: &tierName,
+                    memberMasked: &memberMasked,
+                    referenceDate: referenceDate
+                )
             }
         }
     }
@@ -387,15 +462,81 @@ public enum AirlineMileageSMSExtractor {
         return nil
     }
 
+    /// Parses an expiry date from an arbitrary JSON value (date string OR Unix epoch seconds / milliseconds).
+    public static func parseExpiryDate(fromValue value: Any?, referenceDate: Date = Date()) -> Date? {
+        guard let value else { return nil }
+        if let s = value as? String {
+            return parseExpiryDate(s, referenceDate: referenceDate)
+        }
+        if let n = numberValue(from: value) {
+            return parseEpochExpiryDate(n)
+        }
+        return nil
+    }
+
+    private static func parseEpochExpiryDate(_ rawEpoch: Double) -> Date? {
+        guard rawEpoch.isFinite else { return nil }
+        let seconds: Double
+        if rawEpoch >= 1_577_836_800_000 && rawEpoch <= 2_398_291_200_000 {
+            // 13-digit Unix milliseconds between 2020-01-01 and 2045-12-31.
+            seconds = rawEpoch / 1000.0
+        } else if rawEpoch >= 1_577_836_800 && rawEpoch <= 2_398_291_200 {
+            // 10-digit Unix seconds between 2020-01-01 and 2045-12-31.
+            seconds = rawEpoch
+        } else {
+            return nil
+        }
+        let date = Date(timeIntervalSince1970: seconds)
+        let cal = CampaignCalendar.isoCalendar()
+        let comps = cal.dateComponents([.year, .month, .day], from: date)
+        guard let y = comps.year, let m = comps.month, let d = comps.day,
+              (2020...2045).contains(y) else {
+            return nil
+        }
+        return cal.date(from: DateComponents(year: y, month: m, day: d, hour: 23, minute: 59, second: 59))
+    }
+
     public static func parseExpiryDate(_ raw: String, referenceDate: Date = Date()) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let cal = CampaignCalendar.isoCalendar()
 
-        // Full date: YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD / YYYY年M月D日
+        // Numeric Unix epoch encoded as a string (10-digit seconds or 13-digit milliseconds).
+        if trimmed.allSatisfy(\.isNumber), (trimmed.count == 10 || trimmed.count == 13),
+           let num = Double(trimmed),
+           let epochDate = parseEpochExpiryDate(num) {
+            return epochDate
+        }
+
+        // Compact 8-digit date: YYYYMMDD (e.g. "20261231").
+        if trimmed.count == 8, trimmed.allSatisfy(\.isNumber) {
+            let yStr = trimmed.prefix(4)
+            let mStr = trimmed.dropFirst(4).prefix(2)
+            let dStr = trimmed.suffix(2)
+            if let y = Int(yStr), let mo = Int(mStr), let d = Int(dStr),
+               (2020...2045).contains(y), (1...12).contains(mo), (1...31).contains(d),
+               let date = validatedEndOfDay(year: y, month: mo, day: d, calendar: cal) {
+                return date
+            }
+        }
+
+        // Compact 6-digit year-month: YYYYMM (e.g. "202612") -> end of that month.
+        if trimmed.count == 6, trimmed.allSatisfy(\.isNumber) {
+            let yStr = trimmed.prefix(4)
+            let mStr = trimmed.suffix(2)
+            if let y = Int(yStr), let mo = Int(mStr),
+               (2020...2045).contains(y), (1...12).contains(mo),
+               let firstDay = cal.date(from: DateComponents(year: y, month: mo, day: 1)),
+               let interval = cal.dateInterval(of: .month, for: firstDay) {
+                return interval.end.addingTimeInterval(-1)
+            }
+        }
+
+        // Full date with optional time/timezone suffix:
+        // YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD, YYYY-MM-DD HH:mm:ss, ISO-8601 (YYYY-MM-DDTHH:mm:ss.SSSZ), YYYY年M月D日
         let fullPatterns = [
-            #"^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})$"#,
-            #"^(\d{4})年(\d{1,2})月(\d{1,2})[日号]?$"#
+            #"^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})(?:[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"#,
+            #"^(\d{4})年(\d{1,2})月(\d{1,2})[日号]?(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?$"#
         ]
         for p in fullPatterns {
             if let regex = try? NSRegularExpression(pattern: p),
@@ -404,8 +545,9 @@ public enum AirlineMileageSMSExtractor {
                let mR = Range(m.range(at: 2), in: trimmed),
                let dR = Range(m.range(at: 3), in: trimmed),
                let y = Int(trimmed[yR]), let mo = Int(trimmed[mR]), let d = Int(trimmed[dR]),
-               (2020...2045).contains(y), (1...12).contains(mo), (1...31).contains(d) {
-                return cal.date(from: DateComponents(year: y, month: mo, day: d, hour: 23, minute: 59, second: 59))
+               (2020...2045).contains(y), (1...12).contains(mo), (1...31).contains(d),
+               let date = validatedEndOfDay(year: y, month: mo, day: d, calendar: cal) {
+                return date
             }
         }
 
@@ -427,6 +569,17 @@ public enum AirlineMileageSMSExtractor {
             }
         }
         return nil
+    }
+
+    private static func validatedEndOfDay(year: Int, month: Int, day: Int, calendar: Calendar) -> Date? {
+        guard let date = calendar.date(from: DateComponents(year: year, month: month, day: day, hour: 23, minute: 59, second: 59)) else {
+            return nil
+        }
+        let check = calendar.dateComponents([.year, .month, .day], from: date)
+        guard check.year == year, check.month == month, check.day == day else {
+            return nil
+        }
+        return date
     }
 
     private static func mergeBatches(
