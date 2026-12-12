@@ -81,6 +81,7 @@ public enum IssuerBrandCatalog {
         IssuerBrandStyle(canonicalName: "渣打银行", assetSlug: "sc", brandHex: 0x0072AA, shortMonogram: "渣"),
         IssuerBrandStyle(canonicalName: "恒生银行", assetSlug: "hangseng", brandHex: 0x008556, shortMonogram: "恒"),
         IssuerBrandStyle(canonicalName: "华兴银行", assetSlug: nil, brandHex: 0xC8102E, shortMonogram: "兴"),
+        IssuerBrandStyle(canonicalName: "汇立银行", assetSlug: nil, brandHex: 0x00A8E8, shortMonogram: "汇立"),
 
         // MARK: Card Networks (5)
         IssuerBrandStyle(canonicalName: "美国运通", assetSlug: "amex", brandHex: 0x006FCF, shortMonogram: "AE"),

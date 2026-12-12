@@ -635,4 +635,64 @@ struct DealRadarRegionAndSourceChannelTests {
         let afterRead = try await repo.queryDealSummaries(query: DealListQuery(destination: .pendingRewards), now: now)
         #expect(afterRead.allSatisfy { $0.isRead })
     }
+
+    @Test("Gray-market cashout/social-boost spam, cross-year expiry rollover, 5 new aliases, and future spend campaign promotion")
+    func spamGuardrailsYearRolloverAliasesAndCampaignPromotion() {
+        // 1. Gray-market cashout / scalper / social-boost spam
+        #expect(AIAnalyzerService.isGrayMarketOrSocialSpam(title: "万30收支付宝不分期", sourceText: "万30收支付宝不分期") == true)
+        #expect(AIAnalyzerService.isGrayMarketOrSocialSpam(title: "邮储208立减礼包", sourceText: "85出208致富宝邮政信用卡立减金，我会私发给你一个链接") == true)
+        #expect(AIAnalyzerService.isGrayMarketOrSocialSpam(title: "找搭子，抽至高333元红包", sourceText: "邀好友助力，点击助力同享奖励") == true)
+        #expect(AIAnalyzerService.isGrayMarketOrSocialSpam(title: "招行12月消费满2万返50", sourceText: "报名后12月消费满2万元返50元立减金") == false)
+
+        // 2. Cross-year month rollover (Dec 2026 anchor + "1月份活动" parsed as Jan 2026 -> rolls to Jan 2027)
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+        let dec2026 = cal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 12))!
+        let jan2026 = cal.date(from: DateComponents(year: 2026, month: 1, day: 31, hour: 23, minute: 59))!
+        let rolled = AIAnalyzerService.rollOverCrossYearExpiryIfNeeded(jan2026, anchorDate: dec2026, sourceText: "安徽建行私行客户1月份活动")
+        #expect(cal.component(.year, from: rolled) == 2027)
+        #expect(cal.component(.month, from: rolled) == 1)
+        // Explicit past year stays untouched
+        let pinned = AIAnalyzerService.rollOverCrossYearExpiryIfNeeded(jan2026, anchorDate: dec2026, sourceText: "有效期至2026年1月31日")
+        #expect(cal.component(.year, from: pinned) == 2026)
+
+        // 3. New aliases & region-only placeholder guard
+        #expect(IssuerRegistry.canonicalName(for: "中国浦发银行") == "浦发银行")
+        #expect(IssuerRegistry.canonicalName(for: "中国平安银行") == "平安银行")
+        #expect(IssuerRegistry.canonicalName(for: "财付通") == "微信支付")
+        #expect(IssuerRegistry.canonicalName(for: "WeLab Bank") == "汇立银行")
+        #expect(IssuerRegistry.canonicalName(for: "武汉工商信用卡") == "中国工商银行")
+        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("湖南信用卡") == true)
+
+        // 4. Future spend task promoted from reward -> campaign; already-earned stays reward
+        let ai = AIAnalyzerService()
+        let settings = AppSettings()
+        let futureTask = ai.finalizeResult(
+            isDeal: true, offerKindRaw: "reward", recurrenceRaw: "one_time", recurrenceNote: "",
+            progressUnitRaw: "cny", targetValue: 5000, tiersSummary: [], rewardDescription: "返20元刷卡金",
+            payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
+            confidence: 0.9, reason: "", domainRaw: "银行", issuerRaw: "中国农业银行",
+            title: "农行信用卡支付宝单笔消费满5000元返20元刷卡金",
+            benefitSummary: "单笔消费满5000元返20元刷卡金", conditions: [],
+            startTimeRaw: "", expireTimeRaw: "", rawTimeText: "", codes: [], links: [],
+            participationGuide: "", detectedQRCodes: [],
+            input: DealAnalysisInput(sender: "羊毛群", text: "农行信用卡支付宝单笔消费满5000元返20元刷卡金", sourceKind: .wechat),
+            ocrText: "", settings: settings, providerName: "test"
+        )
+        #expect(futureTask.offerKind == .campaign)
+
+        let alreadyEarned = ai.finalizeResult(
+            isDeal: true, offerKindRaw: "reward", recurrenceRaw: "one_time", recurrenceNote: "",
+            progressUnitRaw: "checklist", targetValue: 0, tiersSummary: [], rewardDescription: "",
+            payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
+            confidence: 0.9, reason: "", domainRaw: "银行", issuerRaw: "中国银行",
+            title: "中国银行投资进阶11月达标礼立减金已发放",
+            benefitSummary: "11月达标礼已发放至账户，请尽快领取", conditions: [],
+            startTimeRaw: "", expireTimeRaw: "", rawTimeText: "", codes: [], links: [],
+            participationGuide: "", detectedQRCodes: [],
+            input: DealAnalysisInput(sender: "羊毛群", text: "中国银行投资进阶11月达标礼立减金已发放", sourceKind: .wechat),
+            ocrText: "", settings: settings, providerName: "test"
+        )
+        #expect(alreadyEarned.offerKind == .reward)
+    }
 }

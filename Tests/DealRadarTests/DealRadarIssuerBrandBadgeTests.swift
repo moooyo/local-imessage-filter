@@ -7,10 +7,10 @@ import Testing
 @Suite("DealRadar Issuer Brand Badge & Logo Pack Tests")
 struct DealRadarIssuerBrandBadgeTests {
 
-    @Test("All 46 canonical issuers in IssuerRegistry have complete brand styles and unique asset slugs")
+    @Test("All 47 canonical issuers in IssuerRegistry have complete brand styles and unique asset slugs")
     func allCanonicalIssuersHaveBrandStyles() {
         let canonicalIssuers = IssuerRegistry.allIssuers
-        #expect(canonicalIssuers.count == 46)
+        #expect(canonicalIssuers.count == 47)
         #expect(IssuerBrandCatalog.allStyles.count == canonicalIssuers.count)
 
         var seenSlugs: Set<String> = []

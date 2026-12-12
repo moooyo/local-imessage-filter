@@ -125,7 +125,7 @@ public enum IssuerRegistry {
         CanonicalIssuer(
             canonicalName: "浦发银行",
             domain: .bank,
-            aliases: ["上海浦东发展银行", "浦发", "浦发信用卡", "浦大喜奔", "spdb"],
+            aliases: ["上海浦东发展银行", "中国浦发银行", "浦发", "浦发信用卡", "浦大喜奔", "spdb"],
             smsShortcodes: ["95528"]
         ),
         CanonicalIssuer(
@@ -137,7 +137,7 @@ public enum IssuerRegistry {
         CanonicalIssuer(
             canonicalName: "平安银行",
             domain: .bank,
-            aliases: ["平安", "中国平安", "平安信用卡", "平安口袋银行", "pab"],
+            aliases: ["平安", "中国平安", "中国平安银行", "平安信用卡", "平安口袋银行", "pab"],
             smsShortcodes: ["95511"]
         ),
         CanonicalIssuer(
@@ -200,6 +200,12 @@ public enum IssuerRegistry {
             aliases: ["广东华兴银行", "华兴"],
             smsShortcodes: []
         ),
+        CanonicalIssuer(
+            canonicalName: "汇立银行",
+            domain: .bank,
+            aliases: ["welab", "welab bank", "汇立"],
+            smsShortcodes: []
+        ),
 
         // MARK: Card Networks
         CanonicalIssuer(
@@ -237,7 +243,7 @@ public enum IssuerRegistry {
         CanonicalIssuer(
             canonicalName: "微信支付",
             domain: .payment,
-            aliases: ["wechat pay", "wechatpay", "微信立减金"],
+            aliases: ["wechat pay", "wechatpay", "微信立减金", "财付通", "tenpay"],
             smsShortcodes: []
         ),
         CanonicalIssuer(
@@ -455,7 +461,11 @@ public enum IssuerRegistry {
         }
 
         // Handle both prefix and suffix regional branch variants
-        // (e.g., "深圳农行", "深圳兴业", "北京工行", "上海招行信用卡", "中国农业银行深圳市分行").
+        // (e.g., "深圳农行", "武汉工商信用卡", "北京工行", "上海招行信用卡", "中国农业银行深圳市分行").
+        let prefixOnlyStripped = stripLeadingRegionPrefix(trimmed)
+        if prefixOnlyStripped != trimmed, let matched = aliasLookup[normalizeKey(prefixOnlyStripped)] {
+            return matched
+        }
         let strippedBranch = stripRegionalBranchAffixes(trimmed)
         if let matched = aliasLookup[normalizeKey(strippedBranch)] {
             return matched
@@ -641,6 +651,19 @@ public enum IssuerRegistry {
             bracketSignatures: signatures,
             extractedURLs: urls
         )
+    }
+
+    private static func stripLeadingRegionPrefix(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.contains("香港") && !s.contains("澳门") else { return s }
+        let regionPattern = "(北京|上海|深圳|广州|杭州|南京|成都|武汉|重庆|天津|苏州|厦门|宁波|青岛|大连|江苏|浙江|广东|福建|山东|四川|湖北|湖南|河南|河北|陕西|辽宁|安徽|黑龙江|吉林|山西|广西|云南|贵州|江西|海南|西藏|新疆|宁夏|青海|甘肃|内蒙古)[省市]?"
+        if let prefixRange = s.range(of: "^\(regionPattern)", options: .regularExpression) {
+            let candidate = String(s[prefixRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if candidate.count >= 2 {
+                return candidate
+            }
+        }
+        return s
     }
 
     private static func stripRegionalBranchAffixes(_ raw: String) -> String {

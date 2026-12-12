@@ -22,7 +22,7 @@ extension AIAnalyzerService {
         var text = """
         你是个人权益与优惠雷达的第一阶段【宽松初筛器】，请基于用户本质价值做第一性原理判断，不要局限于固定词汇表：
         只要短信或微信群/订阅号消息通知或分享了【\(enabled)】或其官方合作权益服务商（例如龙腾出行/空港易行等代发的银行贵宾厅或礼遇）提供的一项用户可主动领取、兑换、报名、抽奖、消费达标获取或直接享受的真实福利、礼遇、回馈、省钱机会（包括微信群友常用的口语简写，如「浦发抖音还款3000-20」「华夏xyk领2次」「中行汽车卡领30加油券」「工行满100减20」），或航司里程/银行积分即将到期兑换提醒，都必须判定 true。
-        仅明确排除（判定 false）：纯闲聊吐槽/提问（如「我也不显示浦发卡」「真羡慕」「怎么领不了」）、验证码、登录/动账/转账/余额/普通还款/约定还款/账单提醒（注意：带立减优惠的「还款3000-20」属于优惠活动，判定 true！）、不带任何赠礼的纯临时或固定提额通知（注意：明确写「提额送积分/立减金」或「个人养老金缴存送立减金」属于真实羊毛，判定 true！）、一切办新卡或升级卡推销（哪怕附赠办卡礼）、仅利息/手续费打折或借钱/贷款/乐分易/首期免息借贷推销、仅消耗用户自有积分的常规积分抵现/高积分换普通日用品、保险/理财推销、纯“已报名成功”回执、无需任何操作的自动入账通知、无具体银行/航司官方署名的“积分清零/积分到期换商品”钓鱼诈骗短信，以及与上述四类无关的酒店/票务/铁路/商品/快递/打车/政务/运营商广告。
+        仅明确排除（判定 false）：纯闲聊吐槽/提问（如「我也不显示浦发卡」「真羡慕」「怎么领不了」）、群内灰产套现/收单/黄牛代操广告（如「万30收支付宝」「85出208立减金」「私发链接代操作」）、拉人头好友助力/砍一刀/找搭子分享、验证码、登录/动账/转账/余额/普通还款/约定还款/账单提醒（注意：带立减优惠的「还款3000-20」属于优惠活动，判定 true！）、不带任何赠礼的纯临时或固定提额通知（注意：明确写「提额送积分/立减金」或「个人养老金缴存送立减金」属于真实羊毛，判定 true！）、一切办新卡或升级卡推销（哪怕附赠办卡礼）、仅利息/手续费打折或借钱/贷款/乐分易/首期免息借贷推销、仅消耗用户自有积分的常规积分抵现/高积分换普通日用品、保险/理财推销、纯“已报名成功”回执、无需任何操作的自动入账通知、无具体银行/航司官方署名的“积分清零/积分到期换商品”钓鱼诈骗短信，以及与上述四类无关的酒店/票务/铁路/商品/快递/打车/政务/运营商广告。
         原则：初筛宁宽勿严，拿不准或疑似目标机构相关权益一律判 true 交给下一阶段细审。
         """
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -418,6 +418,12 @@ extension AIAnalyzerService {
             effectiveReason = "常规消耗自有积分抵现或兑换普通商品，无额外净增量补贴"
         }
 
+        // Reject gray-market cashout/scalper ads ("万30收支付宝", "85出208", "代操作") and social-boost spam ("帮我助力", "找搭子").
+        if effectiveIsDeal && Self.isGrayMarketOrSocialSpam(title: cleanTitleForGuard, sourceText: combinedSourceForGuard) {
+            effectiveIsDeal = false
+            effectiveReason = "灰产收单/黄牛代操或好友助力拉人头骚扰消息，非官方真实优惠"
+        }
+
         // Reject contradictory ultra-low-confidence positive verdicts (e.g. model emits `isDeal=true, confidence=0.0`).
         let clampedConfidenceEarly = min(1.0, max(0.0, confidence))
         if effectiveIsDeal && clampedConfidenceEarly < 0.35 {
@@ -555,6 +561,16 @@ extension AIAnalyzerService {
                 parsedExpire = explicitDeadline
             }
         }
+        // Cross-year month rollover: when anchorDate is in Oct-Dec and an undated month reference
+        // (e.g. "1月份活动" / "2月底前") was parsed into the past earlier in the same calendar year,
+        // roll the expiration forward by +1 year unless that exact past 4-digit year appears in source text.
+        if let expire = parsedExpire {
+            parsedExpire = Self.rollOverCrossYearExpiryIfNeeded(
+                expire,
+                anchorDate: input.receivedAt,
+                sourceText: sourceWithoutPublishTimestamps
+            )
+        }
         // Never display a start time equal to or after the expiration time (common 3B artifact on "12月31日前").
         if let start = parsedStart, let expire = parsedExpire, start >= expire {
             parsedStart = nil
@@ -613,7 +629,16 @@ extension AIAnalyzerService {
                 of: #"(?:(?:报名[^\n]{0,12})?(?:乘坐|搭乘|实飞|飞行)[^\n]{0,16}(?:满|达)\s*\d+\s*(?:次|个?航段|段)|飞满\s*\d+\s*(?:次|个?航段|段)|(?:刷卡|乘机|定级|消费)?累计[^\n]{0,8}(?:满|达)?\s*\d[\d,\.]*\s*(?:万|千)?\s*(?:公里|里程|积分|个?航段))"#,
                 options: .regularExpression
             ) != nil
-            if isSpendEnrollmentCampaign || isEnglishSpendEnrollmentCampaign || isFlightOrMileageAccumulationCampaign {
+            let titleAndBenefit = "\(title) \(benefitSummary)"
+            let looksLikeAlreadyEarnedOrInstant = titleAndBenefit.range(
+                of: #"(已达标|已发放|已入账|已领取|已获得|待领取|领取提醒|即将过期|到期提醒|过期提醒|1分购|0元购|0\.01元)"#,
+                options: .regularExpression
+            ) != nil
+            let isFutureSpendOrTaskCampaign = !looksLikeAlreadyEarnedOrInstant && titleAndBenefit.range(
+                of: #"(?:(?:消费|刷卡|支付|交易)达标|(?:单笔(?:线上)?|累计)?(?:消费|刷卡)满\s*\d[\d,\.]*|每月累计|资产提升|升金有礼|消费排名)"#,
+                options: .regularExpression
+            ) != nil
+            if isSpendEnrollmentCampaign || isEnglishSpendEnrollmentCampaign || isFlightOrMileageAccumulationCampaign || isFutureSpendOrTaskCampaign {
                 resolvedOfferKind = .campaign
             }
         }
@@ -904,14 +929,68 @@ extension AIAnalyzerService {
             return true
         }
         // Reject unbranded generic center/notification placeholders (e.g. "积分服务中心", "权益中心提醒")
-        // unless they match a real institution in `IssuerRegistry`.
+        // and bare region+card placeholders (e.g. "湖南信用卡", "安徽储蓄卡") without a real bank name.
         if IssuerRegistry.matchKnownIssuer(rawIssuer: compact) == nil {
             let genericPatterns = ["服务中心", "权益中心", "积分中心", "兑换中心", "客服中心", "中心提醒", "官方通知"]
             if genericPatterns.contains(where: { compact.hasSuffix($0) || compact == $0 }) {
                 return true
             }
+            if compact.range(
+                of: #"^(?:北京|上海|深圳|广州|杭州|南京|成都|武汉|重庆|天津|苏州|厦门|宁波|青岛|大连|江苏|浙江|广东|福建|山东|四川|湖北|湖南|河南|河北|陕西|辽宁|安徽|黑龙江|吉林|山西|广西|云南|贵州|江西|海南|西藏|新疆|宁夏|青海|甘肃|内蒙古)[省市]?(?:信用卡|储蓄卡|借记卡|银行卡|卡)$"#,
+                options: .regularExpression
+            ) != nil {
+                return true
+            }
         }
         return false
+    }
+
+    /// Deterministically identifies gray-market POS cashout / scalper proxy ads ("万30收支付宝", "85出208立减金",
+    /// "私发链接代操作") and social-boost harassment ("帮我助力", "找搭子", "邀好友助力").
+    public static func isGrayMarketOrSocialSpam(title: String, sourceText: String) -> Bool {
+        let combined = "\(title)\n\(sourceText)"
+        let grayMarketPattern = #"(?:万\s*\d{1,3}\s*(?:收|出|扫|刷|代|收单|收支|收支付宝|收微信)|代操作|私发(?:给你)?一个?链接|私聊我办|\d{2,3}\s*出\s*\d{2,3}\s*(?:致富宝|支付宝|微信|立减|券))"#
+        if combined.range(of: grayMarketPattern, options: .regularExpression) != nil {
+            return true
+        }
+        let socialBoostPattern = #"(?:帮我助力|求助力|点一下助力|点击助力同享|邀好友助力|好友助力|找搭子|帮我点一下|砍一刀)"#
+        if combined.range(of: socialBoostPattern, options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+    /// Rolls a past Q1 expiration date (Jan–Mar) forward by +1 year when `anchorDate` is in Q4 (Oct–Dec)
+    /// and the source text does NOT explicitly specify that past 4-digit year.
+    public static func rollOverCrossYearExpiryIfNeeded(
+        _ expire: Date,
+        anchorDate: Date,
+        sourceText: String
+    ) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone.current
+        let anchorComps = calendar.dateComponents([.year, .month], from: anchorDate)
+        let expireComps = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: expire)
+        guard let anchorYear = anchorComps.year,
+              let anchorMonth = anchorComps.month,
+              let expireYear = expireComps.year,
+              let expireMonth = expireComps.month else {
+            return expire
+        }
+        guard anchorMonth >= 10,
+              expireYear == anchorYear,
+              expireMonth <= 3,
+              anchorDate.timeIntervalSince(expire) > 60 * 86_400 else {
+            return expire
+        }
+        // Only roll forward when the source text did NOT explicitly pin that exact past 4-digit year.
+        let explicitPastYearPattern = "\(expireYear)\\s*(?:年|[-/\\.])\\s*0?\(expireMonth)"
+        if sourceText.range(of: explicitPastYearPattern, options: .regularExpression) != nil {
+            return expire
+        }
+        var rolled = expireComps
+        rolled.year = expireYear + 1
+        return calendar.date(from: rolled) ?? expire
     }
 
     /// Detects LLM-hallucinated institution names on pure-text messages that carry no official SMS shortcode
