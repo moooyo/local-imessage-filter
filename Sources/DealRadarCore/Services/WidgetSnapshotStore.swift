@@ -82,6 +82,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
     public var expiringSoonCount: Int
     public var topRewardIssuer: String?
     public var topRewardTitle: String?
+    public var topCampaignID: UUID?
     public var topCampaignIssuer: String?
     public var topCampaignTitle: String?
     public var topCampaignFraction: Double
@@ -98,6 +99,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         expiringSoonCount: Int,
         topRewardIssuer: String? = nil,
         topRewardTitle: String? = nil,
+        topCampaignID: UUID? = nil,
         topCampaignIssuer: String? = nil,
         topCampaignTitle: String? = nil,
         topCampaignFraction: Double = 0,
@@ -113,6 +115,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         self.expiringSoonCount = expiringSoonCount
         self.topRewardIssuer = topRewardIssuer
         self.topRewardTitle = topRewardTitle
+        self.topCampaignID = topCampaignID
         self.topCampaignIssuer = topCampaignIssuer
         self.topCampaignTitle = topCampaignTitle
         self.topCampaignFraction = topCampaignFraction
@@ -131,6 +134,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         expiringSoonCount = try c.decode(Int.self, forKey: .expiringSoonCount)
         topRewardIssuer = try c.decodeIfPresent(String.self, forKey: .topRewardIssuer)
         topRewardTitle = try c.decodeIfPresent(String.self, forKey: .topRewardTitle)
+        topCampaignID = try c.decodeIfPresent(UUID.self, forKey: .topCampaignID)
         topCampaignIssuer = try c.decodeIfPresent(String.self, forKey: .topCampaignIssuer)
         topCampaignTitle = try c.decodeIfPresent(String.self, forKey: .topCampaignTitle)
         topCampaignFraction = try c.decodeIfPresent(Double.self, forKey: .topCampaignFraction) ?? 0
@@ -208,6 +212,7 @@ public enum WidgetSnapshotStore {
             expiringSoonCount: expiringSoon.count,
             topRewardIssuer: topReward?.issuerName,
             topRewardTitle: topReward?.title,
+            topCampaignID: topCampaign?.id,
             topCampaignIssuer: topCampaign?.issuerName,
             topCampaignTitle: topCampaign?.title,
             topCampaignFraction: topCampaign?.campaignProgressFraction ?? 0,

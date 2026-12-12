@@ -319,6 +319,7 @@ struct DealRadarSyncTests {
         #expect(snapshot.pendingRewardsCount == 1)
         #expect(snapshot.expiringSoonCount == 1)
         #expect(snapshot.topRewardIssuer == "招商银行")
+        #expect(snapshot.topCampaignID == campaign.id)
         #expect(snapshot.topCampaignTitle == "月月刷消费礼")
         #expect(snapshot.topCampaignFraction == 0.6)
         #expect(snapshot.activeCampaignSummaries.count == 1)
@@ -329,6 +330,7 @@ struct DealRadarSyncTests {
         let loaded = try #require(WidgetSnapshotStore.read(from: url))
         #expect(loaded.pendingRewardsCount == snapshot.pendingRewardsCount)
         #expect(loaded.topRewardTitle == snapshot.topRewardTitle)
+        #expect(loaded.topCampaignID == campaign.id)
         #expect(loaded.topCampaignProgressText == snapshot.topCampaignProgressText)
         #expect(loaded.activeCampaignSummaries == snapshot.activeCampaignSummaries)
     }

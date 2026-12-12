@@ -64,6 +64,7 @@ struct ContentView: View {
     @State private var selectedTab: IOSMainTab = .rewards
     @State private var selectedDealID: UUID?
     @State private var selectedMileageAccountID: UUID?
+    @State private var deepLinkTask: Task<Void, Never>?
 
     private var rootToastMessage: String? {
         (selectedDealID == nil && selectedMileageAccountID == nil) ? store.toastMessage : nil
@@ -169,36 +170,57 @@ struct ContentView: View {
 
     private func handleDeepLink(_ url: URL) {
         guard url.scheme?.lowercased() == "dealradar" else { return }
+        deepLinkTask?.cancel()
+        deepLinkTask = nil
+
         let host = url.host?.lowercased() ?? ""
+        let firstPathSegment = url.pathComponents.dropFirst().first ?? ""
+
         switch host {
         case "rewards":
             selectedDealID = nil
             selectedMileageAccountID = nil
             selectedTab = .rewards
+
         case "campaigns":
             selectedDealID = nil
             selectedMileageAccountID = nil
             selectedTab = .campaigns
+
         case "mileage":
             selectedDealID = nil
             selectedTab = .mileage
-            let rawID = url.pathComponents.dropFirst().first ?? ""
-            if let uuid = UUID(uuidString: rawID) {
-                selectedMileageAccountID = uuid
+            if let uuid = UUID(uuidString: firstPathSegment) {
+                deepLinkTask = Task {
+                    if let account = await store.repository.loadMileageAccount(id: uuid), !account.isDeleted {
+                        guard !Task.isCancelled else { return }
+                        selectedMileageAccountID = uuid
+                    } else {
+                        guard !Task.isCancelled else { return }
+                        selectedMileageAccountID = nil
+                        store.showToast("该航司账户已不存在或已移除")
+                    }
+                }
             } else {
                 selectedMileageAccountID = nil
             }
+
         case "deal":
-            let rawID = url.pathComponents.dropFirst().first ?? ""
-            if let uuid = UUID(uuidString: rawID) {
+            if let uuid = UUID(uuidString: firstPathSegment) {
                 selectedMileageAccountID = nil
-                Task {
-                    if let deal = await store.repository.loadDeal(id: uuid) {
+                deepLinkTask = Task {
+                    if let deal = await store.repository.loadDeal(id: uuid), !deal.isDeleted {
+                        guard !Task.isCancelled else { return }
                         selectedTab = deal.offerKind == .campaign ? .campaigns : .rewards
+                        selectedDealID = uuid
+                    } else {
+                        guard !Task.isCancelled else { return }
+                        selectedDealID = nil
+                        store.showToast("该优惠已不存在或已被删除")
                     }
-                    selectedDealID = uuid
                 }
             }
+
         default:
             break
         }

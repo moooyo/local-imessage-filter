@@ -82,9 +82,11 @@ struct DealRadarWidgetProvider: TimelineProvider {
             return nil
         }
 
-        let matchedCampaignID = snapshot.activeCampaignSummaries.first(where: {
-            $0.title == snapshot.topCampaignTitle && $0.issuerName == snapshot.topCampaignIssuer
-        })?.id ?? snapshot.activeCampaignSummaries.first?.id
+        let matchedCampaignID = snapshot.topCampaignID
+            ?? snapshot.activeCampaignSummaries.first(where: {
+                $0.title == snapshot.topCampaignTitle && $0.issuerName == snapshot.topCampaignIssuer
+            })?.id
+            ?? snapshot.activeCampaignSummaries.first?.id
 
         return DealRadarWidgetEntry(
             date: snapshot.generatedAt,
