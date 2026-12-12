@@ -94,15 +94,11 @@ private struct DetailColumnView: View {
                 MileageAccountDetailView(store: store, account: account)
                     .id(account.id)
             } else {
-                VStack(spacing: 10) {
-                    Image(systemName: "airplane.circle")
-                        .font(.system(size: 32, weight: .light))
-                        .foregroundStyle(.quaternary)
-                    Text("选择左侧航司查看里程明细")
-                        .font(.callout)
-                        .foregroundStyle(.tertiary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ContentUnavailableView(
+                    "选择左侧航司查看里程明细",
+                    systemImage: "airplane.circle",
+                    description: Text("查看可用里程、定级航段、过期批次与一键直连同步。")
+                )
             }
         } else if store.selectedDestination == .scanLog || store.selectedDestination == .failedLogs {
             let sourceLogs = store.selectedDestination == .failedLogs ? store.failedScanLogs : store.scanLogs
@@ -121,15 +117,11 @@ private struct DetailColumnView: View {
             DealDetailView(store: store, deal: deal)
                 .id(deal.id)
         } else {
-            VStack(spacing: 10) {
-                Image(systemName: "tag")
-                    .font(.system(size: 32, weight: .light))
-                    .foregroundStyle(.quaternary)
-                Text("选择左侧优惠查看详情")
-                    .font(.callout)
-                    .foregroundStyle(.tertiary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ContentUnavailableView(
+                "选择左侧优惠查看详情",
+                systemImage: "tag",
+                description: Text("查看活动规则、达标进度、券码与原始消息来源。")
+            )
         }
     }
 }
@@ -230,20 +222,23 @@ private struct ToastOverlayView: View {
     var body: some View {
         Group {
             if let toast = store.toast {
-                HStack(spacing: 10) {
-                    Text(toast.message)
-                        .font(.callout.weight(.medium))
-                    if toast.showsUndoDelete && store.recentlyDeletedDeal != nil {
-                        Button("撤销") {
-                            store.undoDeleteDeal()
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(toast.message)
+                            .font(.callout.weight(.medium))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .glassEffect(.regular, in: Capsule())
+
+                        if toast.showsUndoDelete && store.recentlyDeletedDeal != nil {
+                            Button("撤销") {
+                                store.undoDeleteDeal()
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.regular)
                         }
-                        .buttonStyle(.glassProminent)
-                        .controlSize(.small)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 9)
-                .glassEffect(.regular, in: Capsule())
                 .padding(.bottom, 18)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }

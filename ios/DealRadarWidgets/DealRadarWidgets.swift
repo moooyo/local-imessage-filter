@@ -19,6 +19,10 @@ struct DealRadarWidgetEntry: TimelineEntry {
         return text.contains("/")
     }
 
+    var clampedCampaignFraction: Double {
+        min(max(topCampaignFraction, 0), 1)
+    }
+
     var rewardsURL: URL {
         URL(string: "dealradar://rewards")!
     }
@@ -136,7 +140,8 @@ struct DealRadarWidgetView: View {
                         .lineLimit(1)
                     if entry.showsNumericProgress, let progress = entry.topCampaignProgressText {
                         HStack(spacing: 4) {
-                            ProgressView(value: entry.topCampaignFraction)
+                            ProgressView(value: entry.clampedCampaignFraction)
+                                .widgetAccentable()
                                 .frame(width: 36)
                             Text(progress)
                                 .font(.caption2)
@@ -179,7 +184,9 @@ struct DealRadarWidgetView: View {
                     if entry.expiringSoonCount > 0 {
                         Text("\(entry.expiringSoonCount) 临期")
                             .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
                             .foregroundStyle(.orange)
+                            .widgetAccentable()
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                             .fixedSize(horizontal: true, vertical: false)
@@ -188,6 +195,7 @@ struct DealRadarWidgetView: View {
                 Text("\(entry.pendingRewardsCount)")
                     .font(.largeTitle.bold())
                     .monospacedDigit()
+                    .widgetAccentable()
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .layoutPriority(1)
@@ -211,7 +219,8 @@ struct DealRadarWidgetView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .containerBackground(.fill.tertiary, for: .widget)
+            .accessibilityElement(children: .combine)
+            .containerBackground(.background, for: .widget)
             .widgetURL(entry.rewardsURL)
 
         default:
@@ -227,13 +236,16 @@ struct DealRadarWidgetView: View {
                             Text("\(entry.pendingRewardsCount)")
                                 .font(.title.bold())
                                 .monospacedDigit()
+                                .widgetAccentable()
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
                                 .layoutPriority(1)
                             if entry.expiringSoonCount > 0 {
                                 Text("\(entry.expiringSoonCount) 条即将过期")
                                     .font(.caption2.weight(.semibold))
+                                    .monospacedDigit()
                                     .foregroundStyle(.orange)
+                                    .widgetAccentable()
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.8)
                             }
@@ -286,7 +298,8 @@ struct DealRadarWidgetView: View {
                                 .lineLimit(2)
                             Spacer()
                             if entry.showsNumericProgress {
-                                ProgressView(value: entry.topCampaignFraction)
+                                ProgressView(value: entry.clampedCampaignFraction)
+                                    .widgetAccentable()
                             }
                             if let progressText = entry.topCampaignProgressText, !progressText.isEmpty {
                                 Text(progressText)
@@ -309,7 +322,7 @@ struct DealRadarWidgetView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .containerBackground(.fill.tertiary, for: .widget)
+            .containerBackground(.background, for: .widget)
         }
     }
 }
@@ -340,6 +353,7 @@ struct DealRadarSummaryWidget: Widget {
 struct DealRadarMileageEntry: TimelineEntry {
     let date: Date
     let totalTrackedMiles: Double
+    let totalTrackedSegments: Double
     let expiringWithin90Days: Double
     let accounts: [WidgetSnapshot.MileageAccountSummary]
 
@@ -347,9 +361,21 @@ struct DealRadarMileageEntry: TimelineEntry {
         URL(string: "dealradar://mileage")!
     }
 
+    func accountURL(for id: UUID) -> URL {
+        URL(string: "dealradar://mileage/\(id.uuidString)") ?? mileageURL
+    }
+
+    var nearestUrgentDays: Int? {
+        accounts
+            .compactMap(\.nextExpiryDays)
+            .filter { $0 <= 90 }
+            .min()
+    }
+
     static let placeholder = DealRadarMileageEntry(
         date: Date(),
         totalTrackedMiles: 86_500,
+        totalTrackedSegments: 14.5,
         expiringWithin90Days: 3_200,
         accounts: [
             WidgetSnapshot.MileageAccountSummary(
@@ -358,6 +384,7 @@ struct DealRadarMileageEntry: TimelineEntry {
                 programName: "凤凰知音",
                 unitLabel: "公里",
                 balance: 38_200,
+                qualifyingSegments: 8.5,
                 nextExpiryDays: 45,
                 nextExpiryMiles: 3_200
             ),
@@ -367,6 +394,7 @@ struct DealRadarMileageEntry: TimelineEntry {
                 programName: "东方万里行",
                 unitLabel: "积分",
                 balance: 24_800,
+                qualifyingSegments: 4,
                 nextExpiryDays: 260,
                 nextExpiryMiles: 24_800
             ),
@@ -376,6 +404,7 @@ struct DealRadarMileageEntry: TimelineEntry {
                 programName: "明珠俱乐部",
                 unitLabel: "公里",
                 balance: 18_500,
+                qualifyingSegments: 2,
                 nextExpiryDays: nil,
                 nextExpiryMiles: nil
             ),
@@ -385,6 +414,7 @@ struct DealRadarMileageEntry: TimelineEntry {
                 programName: "吉祥航空会员",
                 unitLabel: "积分",
                 balance: 5_000,
+                qualifyingSegments: 0,
                 nextExpiryDays: nil,
                 nextExpiryMiles: nil
             )
@@ -407,6 +437,7 @@ struct DealRadarMileageProvider: TimelineProvider {
         let entry = loadLiveEntry() ?? DealRadarMileageEntry(
             date: Date(),
             totalTrackedMiles: 0,
+            totalTrackedSegments: 0,
             expiringWithin90Days: 0,
             accounts: []
         )
@@ -425,10 +456,19 @@ struct DealRadarMileageProvider: TimelineProvider {
             copy.nextExpiryDays = acc.resolvedNextExpiryDays(now: now)
             return copy
         }
+        // Recompute expiring miles across midnight when account dates advance into the 90-day window.
+        let recomputedExpiring = refreshedAccounts.reduce(0.0) { sum, acc in
+            guard let days = acc.nextExpiryDays, days <= 90, let miles = acc.nextExpiryMiles else {
+                return sum
+            }
+            return sum + miles
+        }
+        let effectiveExpiring = max(snapshot.mileageExpiringWithin90Days, recomputedExpiring)
         return DealRadarMileageEntry(
             date: now,
             totalTrackedMiles: snapshot.totalTrackedMiles,
-            expiringWithin90Days: snapshot.mileageExpiringWithin90Days,
+            totalTrackedSegments: snapshot.totalTrackedSegments,
+            expiringWithin90Days: effectiveExpiring,
             accounts: refreshedAccounts
         )
     }
@@ -436,10 +476,19 @@ struct DealRadarMileageProvider: TimelineProvider {
 
 struct DealRadarMileageWidgetView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.widgetRenderingMode) private var renderingMode
     let entry: DealRadarMileageEntry
 
     private func formatNumber(_ val: Double) -> String {
         NumberFormatter.localizedString(from: NSNumber(value: val.rounded()), number: .decimal)
+    }
+
+    private func formatSegments(_ val: Double) -> String {
+        let rounded = (val * 10).rounded() / 10
+        if abs(rounded.rounded() - rounded) < 0.05 {
+            return "\(Int(rounded.rounded())) 航段"
+        }
+        return String(format: "%.1f 航段", rounded)
     }
 
     private func expiryLabel(days: Int) -> String {
@@ -461,6 +510,7 @@ struct DealRadarMileageWidgetView: View {
                     Spacer(minLength: 2)
                     Text(formatNumber(entry.totalTrackedMiles))
                         .monospacedDigit()
+                        .widgetAccentable()
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                         .layoutPriority(1)
@@ -485,13 +535,19 @@ struct DealRadarMileageWidgetView: View {
                     Text(top.issuerName)
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
-                    Text("\(formatNumber(top.balance)) \(top.unitLabel)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .layoutPriority(1)
+                    HStack(spacing: 4) {
+                        Text("\(formatNumber(top.balance)) \(top.unitLabel)")
+                            .monospacedDigit()
+                        if top.qualifyingSegments > 0 {
+                            Text("· \(formatSegments(top.qualifyingSegments))")
+                                .monospacedDigit()
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .layoutPriority(1)
                 } else {
                     Text("点击添加常旅客账户")
                         .font(.caption2)
@@ -500,6 +556,7 @@ struct DealRadarMileageWidgetView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
             .containerBackground(.clear, for: .widget)
             .widgetURL(entry.mileageURL)
 
@@ -512,24 +569,43 @@ struct DealRadarMileageWidgetView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                     Spacer(minLength: 2)
-                    if entry.expiringWithin90Days > 0 {
+                    if let days = entry.nearestUrgentDays {
+                        Text(compactExpiryLabel(days: days))
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(days <= 30 ? .red : .orange)
+                            .widgetAccentable()
+                            .fixedSize(horizontal: true, vertical: false)
+                    } else if entry.expiringWithin90Days > 0 {
                         Text("临期")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.orange)
+                            .widgetAccentable()
                             .fixedSize(horizontal: true, vertical: false)
                     }
                 }
-                Text(formatNumber(entry.totalTrackedMiles))
-                    .font(.title2.bold())
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .layoutPriority(1)
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(formatNumber(entry.totalTrackedMiles))
+                        .font(.title2.bold())
+                        .monospacedDigit()
+                        .widgetAccentable()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .layoutPriority(1)
+                    if entry.totalTrackedSegments > 0 {
+                        Text(formatSegments(entry.totalTrackedSegments))
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                }
 
                 Spacer(minLength: 2)
 
                 if entry.accounts.isEmpty {
-                    Text("添加三大航 + 吉祥追踪余额与过期")
+                    Text("添加常用航司追踪里程、航段与过期")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -551,7 +627,8 @@ struct DealRadarMileageWidgetView: View {
                     }
                 }
             }
-            .containerBackground(.fill.tertiary, for: .widget)
+            .accessibilityElement(children: .combine)
+            .containerBackground(.background, for: .widget)
             .widgetURL(entry.mileageURL)
 
         default:
@@ -566,17 +643,33 @@ struct DealRadarMileageWidgetView: View {
                     if entry.expiringWithin90Days > 0 {
                         Text("临期 \(formatNumber(entry.expiringWithin90Days))")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(renderingMode == .fullColor ? .orange : .primary)
                             .monospacedDigit()
+                            .widgetAccentable()
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
-                            .background(Color.orange.opacity(0.14), in: Capsule())
+                            .background {
+                                if renderingMode == .fullColor {
+                                    Capsule().fill(Color.orange.opacity(0.14))
+                                } else {
+                                    Capsule().strokeBorder(.primary.opacity(0.35), lineWidth: 0.75)
+                                }
+                            }
+                    }
+                    if entry.totalTrackedSegments > 0 {
+                        Text(formatSegments(entry.totalTrackedSegments))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
                     Text("总计 \(formatNumber(entry.totalTrackedMiles))")
                         .font(.caption.weight(.bold))
                         .monospacedDigit()
+                        .widgetAccentable()
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                         .layoutPriority(1)
@@ -584,7 +677,7 @@ struct DealRadarMileageWidgetView: View {
 
                 if entry.accounts.isEmpty {
                     Spacer()
-                    Text("尚未追踪航司里程，点击添加国航 / 东航 / 南航 / 吉祥")
+                    Text("尚未追踪航司里程，点击添加国航 / 东航 / 南航 / 吉祥 / 海航等账户")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -592,42 +685,56 @@ struct DealRadarMileageWidgetView: View {
                     let cols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
                     LazyVGrid(columns: cols, alignment: .leading, spacing: 8) {
                         ForEach(entry.accounts.prefix(4)) { acc in
-                            HStack(spacing: 6) {
-                                IssuerBrandBadge(issuerName: acc.issuerName, domain: .airline, size: 20)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    HStack(spacing: 3) {
-                                        Text(acc.issuerName)
-                                            .font(.caption2.weight(.semibold))
-                                            .lineLimit(1)
-                                        Spacer(minLength: 2)
-                                        if let days = acc.nextExpiryDays, days <= 90 {
-                                            Text(compactExpiryLabel(days: days))
+                            Link(destination: entry.accountURL(for: acc.id)) {
+                                HStack(spacing: 6) {
+                                    IssuerBrandBadge(issuerName: acc.issuerName, domain: .airline, size: 20)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        HStack(spacing: 3) {
+                                            Text(acc.issuerName)
                                                 .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(days <= 30 ? .red : .orange)
                                                 .lineLimit(1)
-                                                .fixedSize(horizontal: true, vertical: false)
+                                            Spacer(minLength: 2)
+                                            if let days = acc.nextExpiryDays, days <= 90 {
+                                                Text(compactExpiryLabel(days: days))
+                                                    .font(.caption2.weight(.semibold))
+                                                    .monospacedDigit()
+                                                    .foregroundStyle(days <= 30 ? .red : .orange)
+                                                    .widgetAccentable()
+                                                    .lineLimit(1)
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                            }
+                                        }
+                                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                                            Text(formatNumber(acc.balance))
+                                                .font(.caption.weight(.bold))
+                                                .monospacedDigit()
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.75)
+                                                .layoutPriority(1)
+                                            Text(acc.unitLabel)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.75)
+                                            if acc.qualifyingSegments > 0 {
+                                                Text("· \(formatSegments(acc.qualifyingSegments))")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                    .monospacedDigit()
+                                                    .lineLimit(1)
+                                                    .minimumScaleFactor(0.7)
+                                            }
                                         }
                                     }
-                                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                                        Text(formatNumber(acc.balance))
-                                            .font(.caption.weight(.bold))
-                                            .monospacedDigit()
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.75)
-                                            .layoutPriority(1)
-                                        Text(acc.unitLabel)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.75)
-                                    }
                                 }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
             }
-            .containerBackground(.fill.tertiary, for: .widget)
+            .containerBackground(.background, for: .widget)
             .widgetURL(entry.mileageURL)
         }
     }
@@ -641,7 +748,7 @@ struct DealRadarMileageWidget: Widget {
             DealRadarMileageWidgetView(entry: entry)
         }
         .configurationDisplayName("航司里程追踪")
-        .description("展示国航、东航、南航、吉祥等航司可用里程与临期倒计时。")
+        .description("展示常用航司可用里程、定级航段与临期倒计时。")
         .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular])
     }
 }

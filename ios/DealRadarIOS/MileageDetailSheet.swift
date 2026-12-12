@@ -68,6 +68,7 @@ struct IOSMileageTab: View {
                                      ? "\(account.programName) · \(account.formattedSegments())"
                                      : account.programName)
                                     .font(.caption)
+                                    .monospacedDigit()
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                 if account.sessionStatus == .active && store.directAPIEndpointCount(for: account.issuerName) > 0 {
@@ -104,6 +105,7 @@ struct IOSMileageTab: View {
                                     let expiryLabel = days < 0 ? "已到期" : (days == 0 ? "今日到期" : "\(days)天后过期")
                                     Text(expiryLabel)
                                         .font(.caption2.weight(.medium))
+                                        .monospacedDigit()
                                         .foregroundStyle(tint)
                                         .lineLimit(1)
                                 }
@@ -131,13 +133,15 @@ struct IOSMileageTab: View {
                         Button("一键添加三大航 + 吉祥") {
                             store.seedDomesticFourAirlines()
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.glassProminent)
                     }
                 }
             }
             .refreshable {
-                guard store.linkedMileageAccountCount > 0 else { return }
-                await store.refreshAllLinkedMileageAccounts(onlyDue: false, showToastFeedback: true)
+                await store.onAppActive()
+                if store.linkedMileageAccountCount > 0 {
+                    await store.refreshAllLinkedMileageAccounts(onlyDue: false, showToastFeedback: true)
+                }
             }
             .navigationTitle("航司里程")
             .toolbar {
@@ -196,6 +200,11 @@ struct IOSMileageTab: View {
     }
 }
 
+private enum MileageBalanceField: Hashable {
+    case amount
+    case note
+}
+
 struct IOSMileageDetailSheet: View {
     @Bindable var store: IOSDealStore
     let accountID: UUID
@@ -207,10 +216,11 @@ struct IOSMileageDetailSheet: View {
     @State private var noteText: String = ""
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var isAnalyzingPhoto = false
-    @FocusState private var isInputFocused: Bool
+    @FocusState private var focusedBalanceField: MileageBalanceField?
 
     @State private var showAllEvents = false
     @State private var showWebLoginSheet = false
+    @State private var showEditAccountSheet = false
 
     @State private var showAddBatch = false
     @State private var batchDate = Calendar.current.date(byAdding: .month, value: 3, to: Date()) ?? Date()
@@ -264,6 +274,7 @@ struct IOSMileageDetailSheet: View {
                                 }
                                 Text("\(liveAccount.expiryPolicy.displayName)\(liveAccount.expiryMonths > 0 ? "（\(liveAccount.expiryMonths) 个月）" : "")")
                                     .font(.caption)
+                                    .monospacedDigit()
                                     .foregroundStyle(.secondary)
                                 if !liveAccount.memberNumberMasked.isEmpty {
                                     Text("会员号 \(liveAccount.memberNumberMasked)")
@@ -303,13 +314,21 @@ struct IOSMileageDetailSheet: View {
                             if !liveAccount.events.isEmpty {
                                 Text(derived.formattedBreakdown(unitLabel: liveAccount.unitLabel))
                                     .font(.caption)
+                                    .monospacedDigit()
                                     .foregroundStyle(.secondary)
                             }
                             if let verifiedAsOf = liveAccount.verifiedAsOf {
                                 Text("上次核对：\(verifiedAsOf.formatted(date: .abbreviated, time: .shortened))")
                                     .font(.caption2)
+                                    .monospacedDigit()
                                     .foregroundStyle(.tertiary)
                             }
+                        }
+
+                        if !liveAccount.notes.isEmpty {
+                            Label(liveAccount.notes, systemImage: "note.text")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
 
                         if let tip = liveAccount.preset?.keepAliveTip, !tip.isEmpty {
@@ -324,35 +343,61 @@ struct IOSMileageDetailSheet: View {
                         let hasDirectAPI = endpointCount > 0
                         let isRefreshing = store.refreshingMileageAccountID == liveAccount.id
 
-                        Button {
-                            showWebLoginSheet = true
-                        } label: {
-                            Label(
-                                hasDirectAPI ? "重新登录 / 续签 Token" : "登录官网提取 Token",
-                                systemImage: "key.fill"
-                            )
-                        }
-
                         if hasDirectAPI {
                             Button {
                                 Task { await store.silentRefreshMileageAccount(liveAccount.id) }
                             } label: {
-                                HStack {
-                                    Label(
-                                        isRefreshing ? "正在直连 API 刷新…" : "直连 API 刷新（\(endpointCount) 接口）",
-                                        systemImage: "bolt.horizontal.circle"
-                                    )
+                                HStack(spacing: 8) {
                                     if isRefreshing {
-                                        Spacer()
                                         ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "bolt.horizontal.circle")
                                     }
+                                    Text(isRefreshing ? "正在直连 API 刷新…" : "直连 API 刷新（\(endpointCount) 接口）")
+                                        .font(.subheadline.weight(.semibold))
+                                        .monospacedDigit()
                                 }
+                                .frame(maxWidth: .infinity)
                             }
+                            .buttonStyle(.glassProminent)
                             .disabled(isRefreshing)
+
+                            Button {
+                                showWebLoginSheet = true
+                            } label: {
+                                Label("重新登录 / 续签 Token", systemImage: "key.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.glass)
+                        } else {
+                            Button {
+                                showWebLoginSheet = true
+                            } label: {
+                                Label("登录官网提取 Token", systemImage: "key.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.glassProminent)
                         }
                     }
 
                     Section("更新余额") {
+                        let commitBalanceUpdate: () -> Void = {
+                            guard let val = parsedAmountInput, isAmountInputValid else {
+                                focusedBalanceField = nil
+                                return
+                            }
+                            focusedBalanceField = nil
+                            if inputMode == 0 {
+                                store.recordMileageCheckpoint(accountID: liveAccount.id, balance: val, note: noteText)
+                            } else {
+                                store.addMileageDelta(accountID: liveAccount.id, signedDelta: val, note: noteText)
+                            }
+                            amountText = ""
+                            noteText = ""
+                        }
+
                         Picker("方式", selection: $inputMode) {
                             Text("设为准确余额").tag(0)
                             Text("记一笔 (+/-)").tag(1)
@@ -365,27 +410,22 @@ struct IOSMileageDetailSheet: View {
                                 text: $amountText
                             )
                             .keyboardType(inputMode == 0 ? .decimalPad : .numbersAndPunctuation)
-                            .focused($isInputFocused)
+                            .submitLabel(.done)
+                            .focused($focusedBalanceField, equals: .amount)
                             .textFieldStyle(.roundedBorder)
+                            .onSubmit(commitBalanceUpdate)
 
-                            Button("保存") {
-                                guard let val = parsedAmountInput, isAmountInputValid else { return }
-                                isInputFocused = false
-                                if inputMode == 0 {
-                                    store.recordMileageCheckpoint(accountID: liveAccount.id, balance: val, note: noteText)
-                                } else {
-                                    store.addMileageDelta(accountID: liveAccount.id, signedDelta: val, note: noteText)
-                                }
-                                amountText = ""
-                                noteText = ""
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(!isAmountInputValid)
+                            Button("保存", action: commitBalanceUpdate)
+                                .buttonStyle(.borderedProminent)
+                                .buttonBorderShape(.capsule)
+                                .disabled(!isAmountInputValid)
                         }
 
                         TextField("备注（如航班号 / 信用卡转分）", text: $noteText)
                             .font(.caption)
-                            .focused($isInputFocused)
+                            .submitLabel(.done)
+                            .focused($focusedBalanceField, equals: .note)
+                            .onSubmit(commitBalanceUpdate)
 
                         let analyzing = isAnalyzingPhoto
                         PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
@@ -453,8 +493,10 @@ struct IOSMileageDetailSheet: View {
                                             } label: {
                                                 Label("计入本次 API 新增 +\(liveAccount.formattedSegments(segGain))", systemImage: "bolt.horizontal.circle.fill")
                                                     .font(.caption.weight(.medium))
+                                                    .monospacedDigit()
                                             }
                                             .buttonStyle(.borderedProminent)
+                                            .buttonBorderShape(.capsule)
                                             .controlSize(.mini)
                                         }
 
@@ -465,6 +507,7 @@ struct IOSMileageDetailSheet: View {
                                                 .font(.caption.weight(.medium))
                                         }
                                         .buttonStyle(.borderedProminent)
+                                        .buttonBorderShape(.capsule)
                                         .controlSize(.mini)
                                     }
 
@@ -476,8 +519,10 @@ struct IOSMileageDetailSheet: View {
                                         } label: {
                                             Label("计入本次 API 新增 +\(liveAccount.formattedBalance(gain))", systemImage: "bolt.horizontal.circle.fill")
                                                 .font(.caption.weight(.medium))
+                                                .monospacedDigit()
                                         }
                                         .buttonStyle(.borderedProminent)
+                                        .buttonBorderShape(.capsule)
                                         .controlSize(.mini)
                                     }
                                 }
@@ -503,6 +548,7 @@ struct IOSMileageDetailSheet: View {
                                             .monospacedDigit()
                                         Text("\(expiryText) · \(batch.source.displayName)")
                                             .font(.caption2)
+                                            .monospacedDigit()
                                             .foregroundStyle(tint)
                                     }
                                     Spacer()
@@ -592,6 +638,7 @@ struct IOSMileageDetailSheet: View {
                                     HStack(spacing: 6) {
                                         Text(event.effectiveAt, format: .dateTime.month().day().hour().minute())
                                             .font(.caption2)
+                                            .monospacedDigit()
                                             .foregroundStyle(.tertiary)
                                         if !event.note.isEmpty {
                                             Text("· \(event.note)")
@@ -639,12 +686,17 @@ struct IOSMileageDetailSheet: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { dismiss() }
+                        Button(role: .close) { dismiss() }
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("编辑") {
+                            showEditAccountSheet = true
+                        }
                     }
                     ToolbarItemGroup(placement: .keyboard) {
                         Spacer()
                         Button("完成") {
-                            isInputFocused = false
+                            focusedBalanceField = nil
                         }
                     }
                 }
@@ -663,36 +715,46 @@ struct IOSMileageDetailSheet: View {
                         }
                     }
                 }
+                .sheet(isPresented: $showEditAccountSheet) {
+                    IOSEditMileageAccountSheet(store: store, account: liveAccount)
+                }
                 .sheet(isPresented: $showWebLoginSheet) {
                     IOSAirlineWebLoginSheet(store: store, account: liveAccount)
                 }
                 .sheet(isPresented: $showAddBatch) {
+                    let commitBatch: () -> Void = {
+                        guard let val = parsedBatchMiles else {
+                            isBatchMilesFocused = false
+                            return
+                        }
+                        isBatchMilesFocused = false
+                        store.saveMileageExpiryBatch(accountID: liveAccount.id, expireDate: batchDate, milesAmount: val)
+                        batchMilesText = ""
+                        showAddBatch = false
+                    }
                     NavigationStack {
                         Form {
                             DatePicker("到期日期", selection: $batchDate, displayedComponents: [.date])
                             TextField("数量（\(liveAccount.unitLabel)）", text: $batchMilesText)
                                 .keyboardType(.decimalPad)
+                                .submitLabel(.done)
                                 .focused($isBatchMilesFocused)
+                                .onSubmit(commitBatch)
                         }
                         .scrollDismissesKeyboard(.interactively)
                         .navigationTitle("添加过期批次")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
-                                Button("取消") {
+                                Button(role: .close) {
                                     isBatchMilesFocused = false
                                     showAddBatch = false
                                 }
                             }
                             ToolbarItem(placement: .confirmationAction) {
-                                Button("保存") {
-                                    guard let val = parsedBatchMiles else { return }
-                                    isBatchMilesFocused = false
-                                    store.saveMileageExpiryBatch(accountID: liveAccount.id, expireDate: batchDate, milesAmount: val)
-                                    batchMilesText = ""
-                                    showAddBatch = false
-                                }
-                                .disabled(parsedBatchMiles == nil)
+                                Button("保存", action: commitBatch)
+                                    .buttonStyle(.glassProminent)
+                                    .disabled(parsedBatchMiles == nil)
                             }
                             ToolbarItemGroup(placement: .keyboard) {
                                 Spacer()
@@ -708,28 +770,182 @@ struct IOSMileageDetailSheet: View {
                 ContentUnavailableView("该航司账户已移除", systemImage: "airplane.circle")
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("关闭") { dismiss() }
+                            Button(role: .close) { dismiss() }
                         }
                     }
             }
         }
-        .overlay(alignment: .bottom) {
-            Group {
-                if let toast = store.toastMessage {
-                    Text(toast)
-                        .font(.footnote.weight(.medium))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 20)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .iosFloatingToast(store.toastMessage)
+    }
+}
+
+private enum EditMileageField: Hashable {
+    case programName
+    case unitLabel
+    case tierName
+    case memberNumber
+    case qualifyingSegments
+    case qualifyingMiles
+    case notes
+}
+
+private struct IOSEditMileageAccountSheet: View {
+    @Bindable var store: IOSDealStore
+    let account: MileageAccount
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var programName: String
+    @State private var unitLabel: String
+    @State private var tierName: String
+    @State private var memberNumberMasked: String
+    @State private var qualifyingSegmentsText: String
+    @State private var qualifyingMilesText: String
+    @State private var expiryPolicy: MileageExpiryPolicy
+    @State private var expiryMonths: Int
+    @State private var notes: String
+    @FocusState private var focusedField: EditMileageField?
+
+    init(store: IOSDealStore, account: MileageAccount) {
+        self.store = store
+        self.account = account
+        _programName = State(initialValue: account.programName)
+        _unitLabel = State(initialValue: account.unitLabel)
+        _tierName = State(initialValue: account.tierName)
+        _memberNumberMasked = State(initialValue: account.memberNumberMasked)
+        let segStr = account.qualifyingSegments > 0
+            ? (abs(account.qualifyingSegments.rounded() - account.qualifyingSegments) < 0.05
+                ? "\(Int(account.qualifyingSegments.rounded()))"
+                : String(format: "%.1f", account.qualifyingSegments))
+            : ""
+        _qualifyingSegmentsText = State(initialValue: segStr)
+        _qualifyingMilesText = State(initialValue: account.qualifyingMiles > 0 ? String(format: "%.0f", account.qualifyingMiles) : "")
+        _expiryPolicy = State(initialValue: account.expiryPolicy)
+        _expiryMonths = State(initialValue: account.expiryMonths > 0 ? account.expiryMonths : 36)
+        _notes = State(initialValue: account.notes)
+    }
+
+    private func parseNonNegativeDouble(_ text: String) -> (isValid: Bool, value: Double) {
+        let cleaned = text
+            .replacingOccurrences(of: ",", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty { return (true, 0) }
+        guard let value = Double(cleaned), value.isFinite, value >= 0 else { return (false, 0) }
+        return (true, value)
+    }
+
+    var body: some View {
+        let parsedSegments = parseNonNegativeDouble(qualifyingSegmentsText)
+        let parsedMiles = parseNonNegativeDouble(qualifyingMilesText)
+        let isValid = parsedSegments.isValid && parsedMiles.isValid
+
+        NavigationStack {
+            Form {
+                Section("账户信息") {
+                    TextField("计划名称（如 凤凰知音 / 东方万里行）", text: $programName)
+                        .submitLabel(.next)
+                        .focused($focusedField, equals: .programName)
+                        .onSubmit { focusedField = .unitLabel }
+
+                    TextField("单位（如 里程 / 积分 / 公里）", text: $unitLabel)
+                        .submitLabel(.next)
+                        .focused($focusedField, equals: .unitLabel)
+                        .onSubmit { focusedField = .tierName }
+
+                    TextField("会员等级（如 普卡 / 银卡 / 金卡）", text: $tierName)
+                        .submitLabel(.next)
+                        .focused($focusedField, equals: .tierName)
+                        .onSubmit { focusedField = .memberNumber }
+
+                    TextField("脱敏卡号（如 ****8848）", text: $memberNumberMasked)
+                        .submitLabel(.next)
+                        .focused($focusedField, equals: .memberNumber)
+                        .onSubmit { focusedField = .qualifyingSegments }
+                }
+
+                Section("定级进度") {
+                    TextField("定级航段（如 8 或 12.5）", text: $qualifyingSegmentsText)
+                        .keyboardType(.decimalPad)
+                        .submitLabel(.next)
+                        .focused($focusedField, equals: .qualifyingSegments)
+                        .onSubmit { focusedField = .qualifyingMiles }
+                    if !parsedSegments.isValid {
+                        Text("请输入有效的非负航段数")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+
+                    TextField("定级里程 / 升级积分（可选）", text: $qualifyingMilesText)
+                        .keyboardType(.decimalPad)
+                        .submitLabel(.next)
+                        .focused($focusedField, equals: .qualifyingMiles)
+                        .onSubmit { focusedField = .notes }
+                    if !parsedMiles.isValid {
+                        Text("请输入有效的非负定级里程")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                Section("过期规则") {
+                    Picker("过期规则", selection: $expiryPolicy) {
+                        ForEach(MileageExpiryPolicy.allCases) { policy in
+                            Text(policy.displayName).tag(policy)
+                        }
+                    }
+
+                    Stepper(value: $expiryMonths, in: 6...120, step: 6) {
+                        Text("有效期 \(expiryMonths) 个月")
+                            .monospacedDigit()
+                    }
+                    .disabled(expiryPolicy == .never)
+                }
+
+                Section("备注") {
+                    TextField("备注（可选，如保级目标 / 关联信用卡）", text: $notes, axis: .vertical)
+                        .lineLimit(2...4)
+                        .submitLabel(.done)
+                        .focused($focusedField, equals: .notes)
+                        .onSubmit { focusedField = nil }
                 }
             }
-            .allowsHitTesting(false)
-            .animation(.snappy, value: store.toastMessage)
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("编辑「\(account.issuerName)」")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(role: .close) {
+                        focusedField = nil
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        guard isValid else { return }
+                        focusedField = nil
+                        store.updateMileageAccount(
+                            accountID: account.id,
+                            programName: programName,
+                            unitLabel: unitLabel,
+                            tierName: tierName,
+                            memberNumberMasked: memberNumberMasked,
+                            qualifyingSegments: parsedSegments.value,
+                            qualifyingMiles: parsedMiles.value,
+                            expiryPolicy: expiryPolicy,
+                            expiryMonths: expiryPolicy == .never ? 0 : expiryMonths,
+                            notes: notes
+                        )
+                        dismiss()
+                    }
+                    .buttonStyle(.glassProminent)
+                    .disabled(!isValid)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") {
+                        focusedField = nil
+                    }
+                }
+            }
         }
     }
 }
@@ -772,7 +988,9 @@ private struct IOSAddMileageSheet: View {
                                         .foregroundStyle(.green)
                                 }
                             }
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         .disabled(added)
                     }
                 }
@@ -781,7 +999,7 @@ private struct IOSAddMileageSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button(role: .close) { dismiss() }
                 }
             }
         }
@@ -799,6 +1017,7 @@ private struct IOSAirlineWebLoginSheet: View {
     @State private var activeURL: URL?
     @State private var urlInputText: String = ""
     @State private var currentURLString: String = ""
+    @State private var canGoBack: Bool = false
     @State private var isLoadingPage: Bool = false
     @State private var isExtracting: Bool = false
     @State private var useDesktopUserAgent: Bool = true
@@ -819,23 +1038,33 @@ private struct IOSAirlineWebLoginSheet: View {
                             navigateToInputURL()
                         }
 
-                    Button {
-                        webViewHolder.webView?.goBack()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                    }
-                    .disabled(activeURL == nil)
+                    GlassEffectContainer(spacing: 6) {
+                        HStack(spacing: 6) {
+                            Button {
+                                webViewHolder.webView?.goBack()
+                            } label: {
+                                Image(systemName: "chevron.left")
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                            .disabled(!canGoBack)
+                            .accessibilityLabel("返回上一页")
 
-                    Button {
-                        if activeURL == nil {
-                            navigateToInputURL()
-                        } else {
-                            webViewHolder.webView?.reload()
+                            Button {
+                                if activeURL == nil {
+                                    navigateToInputURL()
+                                } else {
+                                    webViewHolder.webView?.reload()
+                                }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                            .disabled(activeURL == nil && urlInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .accessibilityLabel("刷新网页")
                         }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
                     }
-                    .disabled(activeURL == nil && urlInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -901,6 +1130,7 @@ private struct IOSAirlineWebLoginSheet: View {
                                     activeURL = nil
                                     urlInputText = ""
                                     currentURLString = ""
+                                    canGoBack = false
                                 }
                                 statusMessage = "已清除本机 Keychain 凭证与 Cookie，请重新登录。"
                             }
@@ -909,6 +1139,9 @@ private struct IOSAirlineWebLoginSheet: View {
                         Image(systemName: "ellipsis.circle")
                             .font(.callout)
                     }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .accessibilityLabel("网页选项与切换桌面移动版")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -923,6 +1156,7 @@ private struct IOSAirlineWebLoginSheet: View {
                         useDesktopUserAgent: useDesktopUserAgent,
                         holder: webViewHolder,
                         currentURLString: $currentURLString,
+                        canGoBack: $canGoBack,
                         isLoading: $isLoadingPage
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -939,7 +1173,7 @@ private struct IOSAirlineWebLoginSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button(role: .close) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
@@ -952,6 +1186,7 @@ private struct IOSAirlineWebLoginSheet: View {
                                 .fontWeight(.semibold)
                         }
                     }
+                    .buttonStyle(.glassProminent)
                     .disabled(isExtracting || activeURL == nil)
                 }
             }
@@ -1034,10 +1269,11 @@ private struct IOSAirlineEmbeddedWebView: UIViewRepresentable {
     let useDesktopUserAgent: Bool
     let holder: IOSWebViewHolder
     @Binding var currentURLString: String
+    @Binding var canGoBack: Bool
     @Binding var isLoading: Bool
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(currentURLString: $currentURLString, isLoading: $isLoading)
+        Coordinator(currentURLString: $currentURLString, canGoBack: $canGoBack, isLoading: $isLoading)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -1049,6 +1285,7 @@ private struct IOSAirlineEmbeddedWebView: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
+        context.coordinator.observe(webView)
         holder.webView = webView
         webView.load(URLRequest(url: initialURL))
         return webView
@@ -1063,22 +1300,41 @@ private struct IOSAirlineEmbeddedWebView: UIViewRepresentable {
         }
     }
 
+    @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         @Binding var currentURLString: String
+        @Binding var canGoBack: Bool
         @Binding var isLoading: Bool
+        private var canGoBackObservation: NSKeyValueObservation?
 
-        init(currentURLString: Binding<String>, isLoading: Binding<Bool>) {
+        init(currentURLString: Binding<String>, canGoBack: Binding<Bool>, isLoading: Binding<Bool>) {
             _currentURLString = currentURLString
+            _canGoBack = canGoBack
             _isLoading = isLoading
+        }
+
+        func observe(_ webView: WKWebView) {
+            canGoBackObservation = webView.observe(\.canGoBack, options: [.initial, .new]) { [weak self] view, _ in
+                Task { @MainActor [weak self] in
+                    self?.canGoBack = view.canGoBack
+                }
+            }
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             isLoading = true
+            canGoBack = webView.canGoBack
+            currentURLString = webView.url?.absoluteString ?? ""
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            canGoBack = webView.canGoBack
             currentURLString = webView.url?.absoluteString ?? ""
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             isLoading = false
+            canGoBack = webView.canGoBack
             currentURLString = webView.url?.absoluteString ?? ""
         }
 
@@ -1086,12 +1342,14 @@ private struct IOSAirlineEmbeddedWebView: UIViewRepresentable {
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
             isLoading = false
+            canGoBack = webView.canGoBack
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
             isLoading = false
+            canGoBack = webView.canGoBack
         }
 
         func webView(

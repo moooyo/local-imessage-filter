@@ -4,6 +4,12 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct DealDetailView: View {
+    private static let timestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter
+    }()
+
     @Bindable var store: DealStore
     let deal: DealItem
 
@@ -18,6 +24,7 @@ struct DealDetailView: View {
     @State private var ruleCardLast4Text = ""
     @State private var ruleMinAmountText = ""
     @State private var showCompletedCycles = false
+    @State private var pendingDeleteCycle: CampaignCycleRecord?
     @State private var showNextPeriodPopover = false
     @State private var cycleEarnedAmountText = ""
     @State private var cycleEarnedSummaryText = ""
@@ -107,6 +114,7 @@ struct DealDetailView: View {
                 } label: {
                     Label("重新分析", systemImage: "sparkles")
                 }
+                .disabled(store.reanalyzingDealID == deal.id)
                 .help("使用 AI 重新分析此条内容")
                 .popover(isPresented: $showReanalyzePopover, arrowEdge: .bottom) {
                     reanalyzePopoverContent
@@ -148,6 +156,25 @@ struct DealDetailView: View {
                 ImageLightboxSheet(imagePath: path)
             }
         }
+        .alert(
+            "确认删除「\(pendingDeleteCycle?.periodKey ?? "")」归档记录？",
+            isPresented: Binding(
+                get: { pendingDeleteCycle != nil },
+                set: { if !$0 { pendingDeleteCycle = nil } }
+            )
+        ) {
+            Button("删除", role: .destructive) {
+                if let cycle = pendingDeleteCycle {
+                    store.deleteCampaignCycleRecord(deal.id, cycleID: cycle.id)
+                }
+                pendingDeleteCycle = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingDeleteCycle = nil
+            }
+        } message: {
+            Text("删除后该期达标记录及实得收益将从往期账本中移除。")
+        }
     }
 
     // MARK: - Header
@@ -167,15 +194,21 @@ struct DealDetailView: View {
                         Label("奖励（点击直接领取/使用）", systemImage: OfferKind.reward.symbolName)
                     }
                 } label: {
-                    Label(deal.offerKind.displayName, systemImage: deal.offerKind.symbolName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(deal.offerKind == .campaign ? Color.accentColor : .green)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            (deal.offerKind == .campaign ? Color.accentColor : Color.green).opacity(0.14),
-                            in: Capsule()
-                        )
+                    HStack(spacing: 4) {
+                        Image(systemName: deal.offerKind.symbolName)
+                        Text(deal.offerKind.displayName)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                            .opacity(0.7)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(deal.offerKind == .campaign ? Color.accentColor : .green)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        (deal.offerKind == .campaign ? Color.accentColor : Color.green).opacity(0.14),
+                        in: Capsule()
+                    )
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
@@ -342,7 +375,7 @@ struct DealDetailView: View {
                     } label: {
                         Label("归档并开启下一期", systemImage: "arrow.trianglehead.2.clockwise")
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                     .popover(isPresented: $showNextPeriodPopover, arrowEdge: .bottom) {
                         nextPeriodPopover(campaign: campaign)
@@ -384,12 +417,12 @@ struct DealDetailView: View {
                                 Button("入账") {
                                     store.confirmTransactionMatch(item.match.id)
                                 }
-                                .buttonStyle(.glassProminent)
+                                .buttonStyle(.borderedProminent)
                                 .controlSize(.mini)
                                 Button("忽略") {
                                     store.rejectTransactionMatch(item.match.id)
                                 }
-                                .buttonStyle(.glass)
+                                .buttonStyle(.bordered)
                                 .controlSize(.mini)
                             }
                             .padding(.horizontal, 10)
@@ -411,6 +444,7 @@ struct DealDetailView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
                 .controlSize(.small)
 
                 let hasNumericProgress = campaign.progressUnit != .checklist && campaign.effectiveTarget > 0
@@ -516,7 +550,7 @@ struct DealDetailView: View {
                         } label: {
                             Label("+1 航段", systemImage: "airplane.departure")
                         }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .fixedSize()
                     }
@@ -530,7 +564,7 @@ struct DealDetailView: View {
                         } label: {
                             Label("直接改 / 记一笔", systemImage: "plus.forwardslash.minus")
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                         .fixedSize()
                         .popover(isPresented: $showManualProgressPopover, arrowEdge: .bottom) {
@@ -543,7 +577,7 @@ struct DealDetailView: View {
                     } label: {
                         Label("粘贴截图 / 文本更新进度", systemImage: "photo.badge.checkmark")
                     }
-                    .buttonStyle(.glassProminent)
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .fixedSize()
 
@@ -560,7 +594,7 @@ struct DealDetailView: View {
                         } label: {
                             Label("一键达标", systemImage: "flag.checkered")
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                         .fixedSize()
                     }
@@ -624,7 +658,7 @@ struct DealDetailView: View {
                                         ruleMinAmountText = updated.minSingleAmount.map { formatPlainNumber($0) } ?? ""
                                         store.updateCampaignAutoMatchRules(deal.id, rules: updated)
                                     }
-                                    .buttonStyle(.glass)
+                                    .buttonStyle(.bordered)
                                     .controlSize(.small)
                                 }
                             }
@@ -819,15 +853,18 @@ struct DealDetailView: View {
 
                                     Spacer()
 
-                                    Button {
-                                        store.deleteCampaignCycleRecord(deal.id, cycleID: cycle.id)
+                                    Button(role: .destructive) {
+                                        pendingDeleteCycle = cycle
                                     } label: {
                                         Image(systemName: "trash")
                                             .font(.caption2)
+                                            .frame(width: 22, height: 22)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                     .foregroundStyle(.tertiary)
                                     .help("删除此期归档记录")
+                                    .accessibilityLabel("删除此期归档记录")
                                 }
                             }
                         }
@@ -888,6 +925,8 @@ struct DealDetailView: View {
             }
         }
         .frame(height: 8)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("活动进度 \(Int(min(1, max(0, totalFraction)) * 100))%")
     }
 
     private func checkpointCutoffPopover(event: CampaignProgressEvent, timezoneID: String) -> some View {
@@ -905,7 +944,7 @@ struct DealDetailView: View {
                     store.replaceCampaignCheckpointCutoff(deal.id, checkpointEventID: event.id, newAsOf: t1)
                     editingCutoffEventID = nil
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
 
                 Button("前日 23:59 (T+2)") {
@@ -913,7 +952,7 @@ struct DealDetailView: View {
                     store.replaceCampaignCheckpointCutoff(deal.id, checkpointEventID: event.id, newAsOf: t2)
                     editingCutoffEventID = nil
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
             }
 
@@ -925,15 +964,17 @@ struct DealDetailView: View {
                 Button("取消") {
                     editingCutoffEventID = nil
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
 
                 Button("应用") {
                     store.replaceCampaignCheckpointCutoff(deal.id, checkpointEventID: event.id, newAsOf: cutoffPickerDate)
                     editingCutoffEventID = nil
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(14)
@@ -963,8 +1004,9 @@ struct DealDetailView: View {
                 Button("取消") {
                     showNextPeriodPopover = false
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
 
                 Button("归档并重置") {
                     let parsed = Double(cycleEarnedAmountText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces))
@@ -976,8 +1018,9 @@ struct DealDetailView: View {
                     )
                     showNextPeriodPopover = false
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(14)
@@ -994,6 +1037,7 @@ struct DealDetailView: View {
                 Text("+ 累加一笔").tag(1)
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
 
             HStack {
                 Text(progressInputMode == 0 ? "当前累计" : "本次新增")
@@ -1017,7 +1061,8 @@ struct DealDetailView: View {
                 )
                 Spacer()
                 Button("取消") { showManualProgressPopover = false }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("保存") {
                     if let val = parsedProgressValue {
                         if progressInputMode == 0 {
@@ -1028,7 +1073,8 @@ struct DealDetailView: View {
                         showManualProgressPopover = false
                     }
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(parsedProgressValue == nil)
             }
         }
@@ -1061,7 +1107,7 @@ struct DealDetailView: View {
                         Button("已到账 · 完成活动") {
                             store.updateCampaignLifecycle(deal.id, lifecycle: .completed)
                         }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(.borderedProminent)
                         .tint(.green)
                         .controlSize(.small)
                     }
@@ -1345,7 +1391,7 @@ struct DealDetailView: View {
                     Label(isCopied ? "已复制" : "复制", systemImage: isCopied ? "checkmark" : "doc.on.doc")
                         .contentTransition(.symbolEffect(.replace))
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
                 .tint(isCopied ? .green : .accentColor)
                 .controlSize(.small)
                 .fixedSize()
@@ -1358,9 +1404,10 @@ struct DealDetailView: View {
                         } label: {
                             Image(systemName: "qrcode")
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                         .help("生成二维码供手机扫码")
+                        .accessibilityLabel("生成二维码")
                         .popover(isPresented: Binding(
                             get: { qrPopoverEntryID == entry.id },
                             set: { if !$0 && qrPopoverEntryID == entry.id { qrPopoverEntryID = nil } }
@@ -1375,15 +1422,16 @@ struct DealDetailView: View {
                         Image(systemName: copiedEntryID == entry.id ? "checkmark" : "doc.on.doc")
                             .contentTransition(.symbolEffect(.replace))
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                     .help("复制链接")
+                    .accessibilityLabel("复制链接")
 
                     if let url = entry.launchURL {
                         Button("打开链接") {
                             NSWorkspace.shared.open(url)
                         }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
                 }
@@ -1395,7 +1443,7 @@ struct DealDetailView: View {
                         Button("放大扫码") {
                             lightboxImagePath = imagePath
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
                     if !entry.value.isEmpty {
@@ -1405,15 +1453,16 @@ struct DealDetailView: View {
                             Image(systemName: copiedEntryID == entry.id ? "checkmark" : "doc.on.doc")
                                 .contentTransition(.symbolEffect(.replace))
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                         .help("复制二维码内容")
+                        .accessibilityLabel("复制二维码内容")
                     }
                     if let url = entry.launchURL {
                         Button("打开链接") {
                             NSWorkspace.shared.open(url)
                         }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
                 }
@@ -1539,26 +1588,31 @@ struct DealDetailView: View {
                         )
 
                     if !selectedSnippet.isEmpty {
-                        HStack {
-                            Text("已选中 \(selectedSnippet.count) 字")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button {
-                                let snippet = selectedSnippet
-                                selectedSnippet = ""
-                                Task {
-                                    await store.scanSelectedSnippet(snippet, from: deal)
+                        GlassEffectContainer(spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text("已选中 \(selectedSnippet.count) 字")
+                                    .font(.caption.weight(.medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .glassEffect(.regular, in: Capsule())
+
+                                Spacer()
+
+                                Button {
+                                    let snippet = selectedSnippet
+                                    selectedSnippet = ""
+                                    Task {
+                                        await store.scanSelectedSnippet(snippet, from: deal)
+                                    }
+                                } label: {
+                                    Label("仅扫描选中文本", systemImage: "text.viewfinder")
                                 }
-                            } label: {
-                                Label("仅扫描选中文本", systemImage: "text.viewfinder")
+                                .buttonStyle(.glassProminent)
+                                .controlSize(.small)
                             }
-                            .buttonStyle(.glassProminent)
-                            .controlSize(.small)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .glassEffect(.regular, in: Capsule())
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
 
@@ -1630,7 +1684,8 @@ struct DealDetailView: View {
             HStack {
                 Spacer()
                 Button("取消") { showReanalyzePopover = false }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("开始重新分析") {
                     let mode = reanalyzeEngineOverride
                     let hint = reanalyzeHint
@@ -1639,7 +1694,8 @@ struct DealDetailView: View {
                         await store.reanalyzeDeal(deal, overrideMode: mode, userHint: hint)
                     }
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(16)
@@ -1658,9 +1714,7 @@ struct DealDetailView: View {
     }
 
     private func formattedDate(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter.string(from: date)
+        Self.timestampFormatter.string(from: date)
     }
 
     private func formatPlainNumber(_ val: Double) -> String {
@@ -1720,12 +1774,6 @@ private struct ProgressImportSheet: View {
                         .lineLimit(1)
                 }
                 Spacer()
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.glass)
-                .controlSize(.small)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
@@ -1742,7 +1790,8 @@ private struct ProgressImportSheet: View {
                         parseTask = nil
                         isAnalyzing = false
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                     .padding(.top, 4)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1757,7 +1806,7 @@ private struct ProgressImportSheet: View {
                         } label: {
                             Label("读取剪贴板", systemImage: "doc.on.clipboard")
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
 
                         Button {
@@ -1765,7 +1814,7 @@ private struct ProgressImportSheet: View {
                         } label: {
                             Label("选择截图", systemImage: "photo")
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
 
@@ -1838,18 +1887,20 @@ private struct ProgressImportSheet: View {
                     HStack {
                         Spacer()
                         Button("取消") { dismiss() }
-                            .buttonStyle(.glass)
+                            .buttonStyle(.bordered)
+                            .keyboardShortcut(.cancelAction)
                         Button("解析并更新进度") {
                             runProgressParse()
                         }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                         .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && imageURLs.isEmpty)
                     }
                 }
                 .padding(20)
             }
         }
-        .frame(width: 480, height: 390)
+        .frame(minWidth: 460, idealWidth: 500, minHeight: 380, idealHeight: 430)
         .onAppear {
             // Only preload clipboard if it explicitly contains a screenshot image; avoid dumping unrelated clipboard text.
             let pasteboard = NSPasteboard.general
@@ -2132,7 +2183,8 @@ private struct DealEditSheet: View {
                 }
                 Spacer()
                 Button("取消") { dismiss() }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("保存") {
                     draft.issuerName = draft.issuerName.trimmingCharacters(in: .whitespacesAndNewlines)
                     draft.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2193,7 +2245,8 @@ private struct DealEditSheet: View {
                     onSave(draft, editedCurrentValue)
                     dismiss()
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(!canSave)
             }
             .padding()

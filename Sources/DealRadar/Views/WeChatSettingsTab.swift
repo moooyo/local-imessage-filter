@@ -52,6 +52,19 @@ struct WeChatSettingsTab: View {
         }
     }
 
+    private var cleanedDBKeyHex: String {
+        draftConfig.dbKeyHex.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var dbKeyValidationHint: String? {
+        guard !cleanedDBKeyHex.isEmpty, !draftConfig.hasValidDBKey else { return nil }
+        let hasInvalidChars = !cleanedDBKeyHex.allSatisfy(\.isHexDigit)
+        if hasInvalidChars {
+            return "数据库密钥需为 64 位十六进制字符（0-9、a-f），当前 \(cleanedDBKeyHex.count)/64 位且包含非十六进制字符"
+        }
+        return "数据库密钥需为 64 位十六进制字符（当前 \(cleanedDBKeyHex.count)/64 位）"
+    }
+
     var body: some View {
         Form {
             Section("微信监听状态") {
@@ -69,6 +82,7 @@ struct WeChatSettingsTab: View {
                     let subCount = draftConfig.monitoredTargets.filter { $0.category == .subscription }.count
                     Text("已选 \(groupCount) 个群 · \(subCount) 个订阅号（勾选即自动保存）")
                         .font(.caption.weight(.medium))
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                     if let summary = store.lastWeChatSyncSummary {
                         Text("· \(summary)")
@@ -91,14 +105,14 @@ struct WeChatSettingsTab: View {
                             Text(store.isWeChatPollingNow ? "同步中…" : "立即同步")
                         }
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(store.isWeChatPollingNow || !store.weChatConfig.hasValidDBKey || store.weChatConfig.monitoredTargets.isEmpty)
 
                     Button("历史回放…") {
                         store.showRescanSheet = true
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
 
@@ -131,7 +145,7 @@ struct WeChatSettingsTab: View {
                             draftConfig.accountID = first.id
                         }
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
 
@@ -152,7 +166,16 @@ struct WeChatSettingsTab: View {
                             Image(systemName: showDBKey ? "eye.slash" : "eye")
                         }
                         .buttonStyle(.borderless)
+                        .help(showDBKey ? "隐藏数据库密钥" : "显示数据库密钥")
+                        .accessibilityLabel(showDBKey ? "隐藏数据库密钥" : "显示数据库密钥")
                     }
+                }
+
+                if let hint = dbKeyValidationHint {
+                    Label(hint, systemImage: "exclamationmark.circle")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.orange)
                 }
 
                 LabeledContent("图片 V2 密钥 (可选)") {
@@ -172,6 +195,8 @@ struct WeChatSettingsTab: View {
                             Image(systemName: showImageKey ? "eye.slash" : "eye")
                         }
                         .buttonStyle(.borderless)
+                        .help(showImageKey ? "隐藏图片 V2 密钥" : "显示图片 V2 密钥")
+                        .accessibilityLabel(showImageKey ? "隐藏图片 V2 密钥" : "显示图片 V2 密钥")
                     }
                 }
 
@@ -195,14 +220,14 @@ struct WeChatSettingsTab: View {
                             Text(store.isLoadingWeChatSessions ? "解密测试中…" : "测试密钥并加载群/订阅号")
                         }
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(!draftConfig.hasValidDBKey || store.isLoadingWeChatSessions)
 
                     Button("保存并同步到 iCloud") {
                         store.saveWeChatConfig(draftConfig)
                     }
-                    .buttonStyle(.glassProminent)
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
 
                     Spacer()
@@ -218,16 +243,18 @@ struct WeChatSettingsTab: View {
                 if let status = connectionStatusText {
                     Text(status)
                         .font(.caption)
+                        .monospacedDigit()
                         .foregroundStyle(connectionStatusIsError ? .red : .green)
                 }
             }
 
             Section("选择要监听的微信群与订阅号") {
                 if store.weChatSessions.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 10) {
                         if !draftConfig.monitoredTargets.isEmpty {
                             Text("已从本地 / iCloud 恢复 \(draftConfig.monitoredTargets.count) 个已勾选监听会话：")
                                 .font(.caption.weight(.medium))
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
                             FlowLayout(spacing: 6) {
                                 ForEach(draftConfig.monitoredTargets) { target in
@@ -242,6 +269,8 @@ struct WeChatSettingsTab: View {
                                                 .foregroundStyle(.secondary)
                                         }
                                         .buttonStyle(.plain)
+                                        .help("移除「\(target.displayName)」")
+                                        .accessibilityLabel("移除监听会话 \(target.displayName)")
                                     }
                                     .font(.caption2)
                                     .padding(.horizontal, 8)
@@ -250,9 +279,13 @@ struct WeChatSettingsTab: View {
                                 }
                             }
                         }
-                        Text("填写数据库密钥并点击「测试密钥并加载群/订阅号」后，即可在此搜索并勾选微信群和订阅号。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        ContentUnavailableView(
+                            "尚未加载微信会话列表",
+                            systemImage: "ellipsis.message",
+                            description: Text("填写 64 位数据库密钥并点击「测试密钥并加载群/订阅号」后，即可在此搜索并勾选微信群和订阅号。")
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
                     }
                 } else {
                     HStack(spacing: 8) {
@@ -269,63 +302,89 @@ struct WeChatSettingsTab: View {
                             .frame(width: 170)
                     }
 
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 6) {
-                            ForEach(filteredSessions.prefix(200)) { session in
-                                let isSelected = monitoredUsernames.contains(session.username)
-                                HStack(spacing: 8) {
-                                    Toggle("", isOn: Binding(
-                                        get: { isSelected },
-                                        set: { checked in toggleTarget(session, checked: checked) }
-                                    ))
-                                    .labelsHidden()
-                                    .toggleStyle(.checkbox)
+                    if filteredSessions.isEmpty {
+                        ContentUnavailableView {
+                            Label("无匹配微信会话", systemImage: "magnifyingglass")
+                        } description: {
+                            Text("当前筛选或搜索条件下没有找到群或订阅号。")
+                        } actions: {
+                            Button("清除筛选") {
+                                pickerFilter = .all
+                                searchQuery = ""
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 160)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 4) {
+                                ForEach(filteredSessions.prefix(200)) { session in
+                                    let isSelected = monitoredUsernames.contains(session.username)
+                                    HStack(spacing: 8) {
+                                        Toggle("", isOn: Binding(
+                                            get: { isSelected },
+                                            set: { checked in toggleTarget(session, checked: checked) }
+                                        ))
+                                        .labelsHidden()
+                                        .toggleStyle(.checkbox)
 
-                                    Image(systemName: session.category.symbolName)
-                                        .foregroundStyle(session.category == .subscription ? .orange : .accentColor)
-                                        .frame(width: 16)
+                                        HStack(spacing: 8) {
+                                            Image(systemName: session.category.symbolName)
+                                                .foregroundStyle(session.category == .subscription ? .orange : .accentColor)
+                                                .frame(width: 16)
 
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(session.displayName)
-                                                .font(.callout.weight(.medium))
-                                                .lineLimit(1)
-                                            Text(session.category.displayName)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
-                                                .background(.quaternary.opacity(0.45), in: Capsule())
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                HStack(spacing: 6) {
+                                                    Text(session.displayName)
+                                                        .font(.callout.weight(.medium))
+                                                        .lineLimit(1)
+                                                    Text(session.category.displayName)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 1)
+                                                        .background(.quaternary.opacity(0.45), in: Capsule())
+                                                }
+                                                if !session.lastSummary.isEmpty {
+                                                    Text(session.lastSummary)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.tertiary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+
+                                            Spacer(minLength: 6)
+
+                                            if let ts = session.lastActivityAt {
+                                                Text(ts, format: .relative(presentation: .named))
+                                                    .font(.caption2)
+                                                    .monospacedDigit()
+                                                    .foregroundStyle(.tertiary)
+                                            }
                                         }
-                                        if !session.lastSummary.isEmpty {
-                                            Text(session.lastSummary)
-                                                .font(.caption2)
-                                                .foregroundStyle(.tertiary)
-                                                .lineLimit(1)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            toggleTarget(session, checked: !isSelected)
                                         }
-                                    }
 
-                                    Spacer(minLength: 6)
-
-                                    if let ts = session.lastActivityAt {
-                                        Text(ts, format: .relative(presentation: .named))
-                                            .font(.caption2)
-                                            .foregroundStyle(.tertiary)
+                                        Button("预览") {
+                                            previewSession = session
+                                            Task { await loadPreview(for: session) }
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.accentColor)
+                                        .help("预览该会话最近消息")
                                     }
-
-                                    Button("预览") {
-                                        previewSession = session
-                                        Task { await loadPreview(for: session) }
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .font(.caption2)
-                                    .foregroundStyle(Color.accentColor)
+                                    .padding(.vertical, 4)
+                                    .padding(.horizontal, 4)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.vertical, 3)
                             }
                         }
+                        .frame(minHeight: 160, maxHeight: 240)
                     }
-                    .frame(minHeight: 160, maxHeight: 220)
 
                     Text("新勾选的群或订阅号默认从当前最新消息开始增量监听；如需扫描之前几天的消息，请点击上方「历史回放…」。")
                         .font(.caption2)
@@ -350,23 +409,31 @@ struct WeChatSettingsTab: View {
                     Image(systemName: session.category.symbolName)
                     Text("最近消息预览 · \(session.displayName)")
                         .font(.headline)
+                        .lineLimit(1)
                     Spacer()
                     Button("关闭") { previewSession = nil }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .keyboardShortcut(.cancelAction)
                 }
                 Divider()
                 if isLoadingPreview {
                     ProgressView("正在解密读取…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let previewError {
-                    Text(previewError)
-                        .foregroundStyle(.red)
-                        .font(.callout)
+                    ContentUnavailableView(
+                        "预览读取失败",
+                        systemImage: "exclamationmark.triangle",
+                        description: Text(previewError)
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if previewMessages.isEmpty {
-                    Text("该会话暂无可解析的文本、图片或卡片消息。")
-                        .foregroundStyle(.secondary)
-                        .font(.callout)
+                    ContentUnavailableView(
+                        "暂无可解析消息",
+                        systemImage: "text.bubble",
+                        description: Text("该会话暂无可解析的文本、图片或卡片消息。")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 10) {
@@ -378,6 +445,7 @@ struct WeChatSettingsTab: View {
                                         Spacer()
                                         Text(msg.createTime.formatted(date: .abbreviated, time: .shortened))
                                             .font(.caption2)
+                                            .monospacedDigit()
                                             .foregroundStyle(.tertiary)
                                     }
                                     Text(msg.formattedForAI)
@@ -394,7 +462,7 @@ struct WeChatSettingsTab: View {
                 }
             }
             .padding(16)
-            .frame(width: 480, height: 360)
+            .frame(minWidth: 440, idealWidth: 520, minHeight: 320, idealHeight: 420)
         }
     }
 

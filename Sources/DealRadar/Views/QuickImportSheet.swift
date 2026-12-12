@@ -30,7 +30,7 @@ struct QuickImportSheet: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 540, height: 470)
+        .frame(minWidth: 500, idealWidth: 560, minHeight: 460, idealHeight: 520)
         .onAppear {
             inputText = store.quickImportInitialText
             imageURLs = store.quickImportInitialImageURLs
@@ -46,18 +46,13 @@ struct QuickImportSheet: View {
             Text("扫描录入")
                 .font(.headline)
             Spacer()
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.glass)
-            .controlSize(.small)
-            .accessibilityLabel("关闭")
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
+    }
+
+    private var isInputEmpty: Bool {
+        inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && imageURLs.isEmpty
     }
 
     private var inputFormView: some View {
@@ -72,7 +67,7 @@ struct QuickImportSheet: View {
                     } label: {
                         Label("读取剪贴板", systemImage: "doc.on.clipboard")
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
 
                     Button {
@@ -80,7 +75,7 @@ struct QuickImportSheet: View {
                     } label: {
                         Label("选择图片", systemImage: "photo.badge.plus")
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
 
@@ -105,6 +100,8 @@ struct QuickImportSheet: View {
                                                 .foregroundStyle(.white, .black.opacity(0.65))
                                         }
                                         .buttonStyle(.plain)
+                                        .help("移除此图片")
+                                        .accessibilityLabel("移除图片")
                                         .offset(x: 4, y: -4)
                                     }
                                     .padding(.top, 4)
@@ -167,13 +164,14 @@ struct QuickImportSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("开始识别") {
                     startAnalysis()
                 }
-                .buttonStyle(.glassProminent)
-                .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && imageURLs.isEmpty)
-                .keyboardShortcut(.return, modifiers: .command)
+                .buttonStyle(.borderedProminent)
+                .disabled(isInputEmpty)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
@@ -191,7 +189,8 @@ struct QuickImportSheet: View {
             Button("取消") {
                 cancelAnalysis()
             }
-            .buttonStyle(.glass)
+            .buttonStyle(.bordered)
+            .keyboardShortcut(.cancelAction)
             .padding(.top, 4)
         }
         .padding(32)
@@ -218,6 +217,7 @@ struct QuickImportSheet: View {
                     systemImage: "checkmark.circle.fill"
                 )
                 .font(.headline)
+                .monospacedDigit()
                 .foregroundStyle(saved.isEmpty ? Color.secondary : Color.green)
 
                 if !saved.isEmpty {
@@ -254,10 +254,12 @@ struct QuickImportSheet: View {
                 HStack {
                     Spacer()
                     Button("完成") { dismiss() }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                 }
             }
             .padding(20)
+            .onExitCommand { dismiss() }
 
         case .duplicate(let existing, let candidate):
             VStack(alignment: .leading, spacing: 14) {
@@ -273,18 +275,20 @@ struct QuickImportSheet: View {
 
                 HStack {
                     Button("返回修改") { self.outcome = nil }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
+                        .keyboardShortcut(.cancelAction)
                     Spacer()
                     Button("作为独立条目保存") {
                         store.commitManualDeal(candidate, mergeInto: nil)
                         dismiss()
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     Button("合并到已有活动") {
                         store.commitManualDeal(candidate, mergeInto: existing.id)
                         dismiss()
                     }
-                    .buttonStyle(.glassProminent)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
                 }
             }
             .padding(20)
@@ -307,10 +311,11 @@ struct QuickImportSheet: View {
 
                 HStack {
                     Button("返回编辑") { self.outcome = nil }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                     Spacer()
                     Button("放弃") { dismiss() }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
+                        .keyboardShortcut(.cancelAction)
                     Button("仍强制收录") {
                         var forced = candidate
                         forced.needsReview = true
@@ -322,7 +327,8 @@ struct QuickImportSheet: View {
                         store.commitManualDeal(forced, mergeInto: nil)
                         dismiss()
                     }
-                    .buttonStyle(.glassProminent)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
                 }
             }
             .padding(20)
@@ -345,9 +351,11 @@ struct QuickImportSheet: View {
                 HStack {
                     Spacer()
                     Button("返回") { self.outcome = nil }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
+                        .keyboardShortcut(.cancelAction)
                     Button("重试") { startAnalysis() }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                 }
             }
             .padding(20)
@@ -374,6 +382,7 @@ struct QuickImportSheet: View {
             if let expire = deal.expireTime {
                 Text("截止：\(expire.formatted(date: .abbreviated, time: .shortened))")
                     .font(.caption2)
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)

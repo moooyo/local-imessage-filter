@@ -31,29 +31,48 @@ struct DealRadarApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(after: .newItem) {
+                let isScanBusy = store.scanProgress != nil || store.isManualPollingNow || store.isWeChatPollingNow
+                let isDealSelectionInactive = store.selectedDestination == .mileage
+                    || store.selectedDestination == .scanLog
+                    || store.selectedDestination == .failedLogs
+                    || store.selectedDeal == nil
+
                 Button("粘贴并扫描录入") {
                     store.openQuickImportFromClipboard()
                 }
                 .keyboardShortcut("v", modifiers: [.command, .shift])
 
-                Button("手动重新扫描信息…") {
+                Button(isScanBusy ? "正在扫描新信息…" : "立即扫描新信息") {
+                    Task {
+                        await store.pollNewMessages(force: true)
+                        if store.weChatConfig.hasValidDBKey && !store.weChatConfig.monitoredTargets.isEmpty {
+                            await store.pollWeChatIncremental(forceGapLookback: true, notifyUser: true)
+                        }
+                    }
+                }
+                .disabled(store.permissionStatus != .authorized || isScanBusy)
+
+                Button(store.scanProgress != nil ? "正在重新扫描信息…" : "手动重新扫描信息…") {
                     store.showRescanSheet = true
                 }
                 .keyboardShortcut("r", modifiers: [.command])
+                .disabled(store.scanProgress != nil)
 
                 Button("扫描最近 1 年全部信息") {
                     let now = Date()
                     let start = Calendar.current.date(byAdding: .year, value: -1, to: now) ?? now
                     store.startManualRescan(from: start, to: now, mode: .unscannedAndFailed)
                 }
+                .disabled(store.permissionStatus != .authorized || store.scanProgress != nil)
 
                 Button("扫描全部历史信息") {
                     store.startManualRescan(from: .distantPast, to: Date(), mode: .unscannedAndFailed)
                 }
+                .disabled(store.permissionStatus != .authorized || store.scanProgress != nil)
 
                 Divider()
 
-                Button("标为已使用 / 已完成") {
+                Button(toggleDealDoneTitle) {
                     if let deal = store.selectedDeal {
                         if deal.isDone {
                             store.restoreDealToActive(deal.id)
@@ -63,12 +82,7 @@ struct DealRadarApp: App {
                     }
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
-                .disabled(
-                    store.selectedDestination == .mileage
-                        || store.selectedDestination == .scanLog
-                        || store.selectedDestination == .failedLogs
-                        || store.selectedDeal == nil
-                )
+                .disabled(isDealSelectionInactive)
 
                 Button("忽略此优惠") {
                     if let deal = store.selectedDeal, !deal.isIgnored {
@@ -76,12 +90,7 @@ struct DealRadarApp: App {
                     }
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
-                .disabled(
-                    store.selectedDestination == .mileage
-                        || store.selectedDestination == .scanLog
-                        || store.selectedDestination == .failedLogs
-                        || store.selectedDeal == nil
-                )
+                .disabled(isDealSelectionInactive || store.selectedDeal?.isIgnored == true)
 
                 Divider()
 
@@ -116,6 +125,16 @@ struct DealRadarApp: App {
         Settings {
             SettingsView(store: store)
         }
+    }
+
+    private var toggleDealDoneTitle: String {
+        guard let deal = store.selectedDeal else {
+            return "标为已使用 / 已完成"
+        }
+        if deal.isDone {
+            return "恢复为进行中"
+        }
+        return deal.offerKind == .campaign ? "标为已完成" : "标为已使用"
     }
 }
 

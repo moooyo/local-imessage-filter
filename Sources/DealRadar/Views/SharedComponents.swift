@@ -61,7 +61,7 @@ struct RegionScopeBadge: View {
         let tint: Color = isRegional ? .indigo : .secondary
         HStack(spacing: 3) {
             Image(systemName: isRegional ? "mappin.and.ellipse" : "globe.asia.australia")
-                .font(compact ? .system(size: 9, weight: .semibold) : .caption2)
+                .font(.caption2.weight(.semibold))
             Text(regionScope)
                 .lineLimit(1)
         }
@@ -75,6 +75,12 @@ struct RegionScopeBadge: View {
 }
 
 struct ExpiryBadge: View {
+    private static let monthDayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M月d日"
+        return formatter
+    }()
+
     let urgency: ExpiryUrgency
     let rawTimeText: String
 
@@ -100,9 +106,7 @@ struct ExpiryBadge: View {
         case .soon(let days):
             return ("\(days)天后到期", .orange, Color.orange.opacity(0.15))
         case .upcoming(let date):
-            let formatter = DateFormatter()
-            formatter.dateFormat = "M月d日"
-            return (formatter.string(from: date), .secondary, Color.secondary.opacity(0.12))
+            return (Self.monthDayFormatter.string(from: date), .secondary, Color.secondary.opacity(0.12))
         case .unknown:
             return (rawTimeText.isEmpty ? "未注明截止" : String(rawTimeText.prefix(8)), .secondary, Color.secondary.opacity(0.10))
         }
@@ -158,9 +162,12 @@ struct SystemStatusBanner: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption2.weight(.semibold))
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
+                    .help("关闭提示")
                     .accessibilityLabel("关闭提示")
                 }
             }
@@ -173,17 +180,17 @@ struct SystemStatusBanner: View {
                             Text(settingsLinkTitle)
                         }
                         .controlSize(.small)
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                     }
                     if let secondaryActionTitle, let secondaryAction {
                         Button(secondaryActionTitle, action: secondaryAction)
                             .controlSize(.small)
-                            .buttonStyle(.glass)
+                            .buttonStyle(.bordered)
                     }
                     if let primaryActionTitle, let primaryAction {
                         Button(primaryActionTitle, action: primaryAction)
                             .controlSize(.small)
-                            .buttonStyle(.glassProminent)
+                            .buttonStyle(.borderedProminent)
                     }
                 }
             }
@@ -231,6 +238,7 @@ struct ScanProgressCard: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
                 .help(progress.isPaused ? "继续扫描" : "暂停扫描")
+                .accessibilityLabel(progress.isPaused ? "继续扫描" : "暂停扫描")
 
                 Button(action: onCancel) {
                     Image(systemName: "xmark")
@@ -241,6 +249,7 @@ struct ScanProgressCard: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
                 .help("取消扫描")
+                .accessibilityLabel("取消扫描")
             }
 
             ProgressView(value: progress.fraction)
@@ -340,6 +349,7 @@ struct ImageLightboxSheet: View {
     let imagePath: String
     @Environment(\.dismiss) private var dismiss
     @State private var isActualSize = false
+    @State private var loadedImage: NSImage?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -348,25 +358,31 @@ struct ImageLightboxSheet: View {
                     .font(.headline)
                     .lineLimit(1)
                 Spacer()
-                Button {
-                    isActualSize.toggle()
-                } label: {
-                    Label(
-                        isActualSize ? "适应窗口宽度" : "100% 原图",
-                        systemImage: isActualSize ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
-                    )
-                }
-                .buttonStyle(.glass)
-                .controlSize(.small)
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button {
+                            isActualSize.toggle()
+                        } label: {
+                            Label(
+                                isActualSize ? "适应窗口宽度" : "100% 原图",
+                                systemImage: isActualSize ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+                            )
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
 
-                Button("关闭") { dismiss() }
-                    .buttonStyle(.glass)
+                        Button("关闭") { dismiss() }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                            .keyboardShortcut(.cancelAction)
+                    }
+                }
             }
             .padding()
 
             Divider()
 
-            if let image = NSImage(contentsOfFile: imagePath) {
+            if let image = loadedImage {
                 GeometryReader { proxy in
                     if isActualSize {
                         ScrollView([.horizontal, .vertical]) {
@@ -399,6 +415,9 @@ struct ImageLightboxSheet: View {
             } else {
                 ContentUnavailableView("无法加载原图", systemImage: "photo.badge.exclamationmark", description: Text("图片文件可能已被移动或删除"))
             }
+        }
+        .task(id: imagePath) {
+            loadedImage = NSImage(contentsOfFile: imagePath)
         }
         .frame(minWidth: 640, idealWidth: 820, minHeight: 480, idealHeight: 640)
     }

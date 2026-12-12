@@ -138,6 +138,7 @@ private struct ShareExtensionSheetView: View {
                     Text("更新活动进度").tag(SharedInboxTask.Intent.updateCampaignProgress)
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
 
                 if selectedIntent == .updateCampaignProgress {
                     if activeCampaigns.isEmpty {
@@ -159,7 +160,7 @@ private struct ShareExtensionSheetView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { onCancel() }
+                    Button(role: .close) { onCancel() }
                         .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {

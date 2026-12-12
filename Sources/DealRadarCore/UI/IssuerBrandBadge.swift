@@ -2,6 +2,9 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import SwiftUI
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
 
 /// Visual brand identity metadata for a canonical financial or travel issuer.
 public struct IssuerBrandStyle: Sendable, Hashable {
@@ -207,6 +210,18 @@ public struct IssuerBrandBadge: View {
     public let domain: DealDomain?
     public let size: CGFloat
 
+    #if canImport(WidgetKit)
+    @Environment(\.widgetRenderingMode) private var widgetRenderingMode
+    #endif
+
+    private var prefersMonochromeWidgetStyle: Bool {
+        #if canImport(WidgetKit)
+        widgetRenderingMode != .fullColor
+        #else
+        false
+        #endif
+    }
+
     public init(
         issuerName: String,
         domain: DealDomain? = nil,
@@ -223,7 +238,8 @@ public struct IssuerBrandBadge: View {
         let borderWidth = max(0.5, size * 0.03)
 
         Group {
-            if let slug = resolvedStyle?.assetSlug,
+            if !prefersMonochromeWidgetStyle,
+               let slug = resolvedStyle?.assetSlug,
                let cgImage = IssuerBrandCatalog.cgImage(forAssetSlug: slug) {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(Color.white)
@@ -240,23 +256,11 @@ public struct IssuerBrandBadge: View {
                             .strokeBorder(Color.primary.opacity(0.08), lineWidth: borderWidth)
                     }
             } else if let resolvedStyle {
-                Circle()
-                    .fill(resolvedStyle.brandColor.opacity(0.14))
-                    .overlay {
-                        Text(resolvedStyle.shortMonogram)
-                            .font(.system(
-                                size: monogramFontSize(for: resolvedStyle.shortMonogram),
-                                weight: .semibold,
-                                design: .rounded
-                            ))
-                            .foregroundStyle(resolvedStyle.brandColor)
-                            .minimumScaleFactor(0.6)
-                            .lineLimit(1)
-                    }
-                    .overlay {
-                        Circle()
-                            .strokeBorder(resolvedStyle.brandColor.opacity(0.24), lineWidth: borderWidth)
-                    }
+                monogramBadge(
+                    text: resolvedStyle.shortMonogram,
+                    tint: resolvedStyle.brandColor,
+                    borderWidth: borderWidth
+                )
             } else {
                 fallbackBadge(borderWidth: borderWidth)
             }
@@ -266,13 +270,42 @@ public struct IssuerBrandBadge: View {
     }
 
     @ViewBuilder
+    private func monogramBadge(text: String, tint: Color, borderWidth: CGFloat) -> some View {
+        let fillOpacity: Double = prefersMonochromeWidgetStyle ? 0.12 : 0.14
+        let strokeOpacity: Double = prefersMonochromeWidgetStyle ? 0.32 : 0.24
+        Circle()
+            .fill(prefersMonochromeWidgetStyle ? Color.primary.opacity(fillOpacity) : tint.opacity(fillOpacity))
+            .overlay {
+                Text(text)
+                    .font(.system(
+                        size: monogramFontSize(for: text),
+                        weight: .semibold,
+                        design: .rounded
+                    ))
+                    .foregroundStyle(prefersMonochromeWidgetStyle ? Color.primary : tint)
+                    .minimumScaleFactor(0.6)
+                    .lineLimit(1)
+            }
+            .overlay {
+                Circle()
+                    .strokeBorder(
+                        prefersMonochromeWidgetStyle ? Color.primary.opacity(strokeOpacity) : tint.opacity(strokeOpacity),
+                        lineWidth: borderWidth
+                    )
+            }
+    }
+
+    @ViewBuilder
     private func fallbackBadge(borderWidth: CGFloat) -> some View {
         let tint = IssuerBrandCatalog.fallbackTint(for: domain)
         let trimmed = issuerName.trimmingCharacters(in: .whitespacesAndNewlines)
         let isGenericDomainLabel = domain.map { $0.displayName == trimmed } ?? false
+        let fillColor = prefersMonochromeWidgetStyle ? Color.primary.opacity(0.12) : tint.opacity(0.14)
+        let foregroundColor = prefersMonochromeWidgetStyle ? Color.primary : tint
+        let strokeColor = prefersMonochromeWidgetStyle ? Color.primary.opacity(0.32) : tint.opacity(0.24)
 
         Circle()
-            .fill(tint.opacity(0.14))
+            .fill(fillColor)
             .overlay {
                 if !isGenericDomainLabel,
                    let monogram = IssuerBrandCatalog.fallbackMonogram(for: trimmed) {
@@ -282,18 +315,18 @@ public struct IssuerBrandBadge: View {
                             weight: .semibold,
                             design: .rounded
                         ))
-                        .foregroundStyle(tint)
+                        .foregroundStyle(foregroundColor)
                         .minimumScaleFactor(0.6)
                         .lineLimit(1)
                 } else {
                     Image(systemName: domain?.symbolName ?? "building.columns")
                         .font(.system(size: size * 0.48, weight: .semibold))
-                        .foregroundStyle(tint)
+                        .foregroundStyle(foregroundColor)
                 }
             }
             .overlay {
                 Circle()
-                    .strokeBorder(tint.opacity(0.24), lineWidth: borderWidth)
+                    .strokeBorder(strokeColor, lineWidth: borderWidth)
             }
     }
 

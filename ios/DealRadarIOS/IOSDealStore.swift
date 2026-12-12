@@ -100,6 +100,8 @@ public final class IOSDealStore {
         }
     }
 
+    public static let mileageAutoRefreshIntervalOptions: [Int] = [3, 6, 12, 24]
+
     public var syncStatus: CloudKitSyncStatus = .idle
     public var isProcessingInbox: Bool = false
     public var isImporting: Bool = false
@@ -107,6 +109,20 @@ public final class IOSDealStore {
     public var offloadAnalysisToMac: Bool = false {
         didSet {
             UserDefaults.standard.set(offloadAnalysisToMac, forKey: Self.offloadSettingKey)
+        }
+    }
+    public var mileageAutoRefreshEnabled: Bool = true {
+        didSet {
+            if !isSyncingSettings, oldValue != mileageAutoRefreshEnabled {
+                persistMileageAutoRefreshSettings()
+            }
+        }
+    }
+    public var mileageAutoRefreshIntervalHours: Int = 6 {
+        didSet {
+            if !isSyncingSettings, oldValue != mileageAutoRefreshIntervalHours {
+                persistMileageAutoRefreshSettings()
+            }
         }
     }
     public var toastMessage: String?
@@ -117,6 +133,8 @@ public final class IOSDealStore {
     public let syncCoordinator: CloudKitSyncCoordinator
     public let inboxQueue: SharedInboxQueue?
 
+    private var isSyncingSettings: Bool = false
+    private var settingsSaveTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var notificationSubscriberTask: Task<Void, Never>?
     private var widgetSubscriberTask: Task<Void, Never>?
@@ -193,6 +211,9 @@ public final class IOSDealStore {
             self.offloadAnalysisToMac = !aiAnalyzer.checkAppleAIAvailability().isAvailable
         }
 
+        let initialSettings = self.repository.loadSettingsSync()
+        self.applyLoadedSettings(initialSettings)
+
         notifications.requestAuthorizationIfPossible()
 
         startPersistentObservations()
@@ -203,6 +224,35 @@ public final class IOSDealStore {
             _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
             await self.refreshWidgetSnapshot()
             try? await self.syncCoordinator.start()
+        }
+    }
+
+    private static func normalizedAutoRefreshInterval(_ hours: Int) -> Int {
+        if mileageAutoRefreshIntervalOptions.contains(hours) {
+            return hours
+        }
+        return mileageAutoRefreshIntervalOptions.min(by: { abs($0 - hours) < abs($1 - hours) }) ?? 6
+    }
+
+    private func applyLoadedSettings(_ settings: AppSettings) {
+        isSyncingSettings = true
+        mileageAutoRefreshEnabled = settings.mileageAutoRefreshEnabled
+        mileageAutoRefreshIntervalHours = Self.normalizedAutoRefreshInterval(
+            settings.clampedMileageAutoRefreshIntervalHours
+        )
+        isSyncingSettings = false
+    }
+
+    private func persistMileageAutoRefreshSettings() {
+        let enabled = mileageAutoRefreshEnabled
+        let interval = Self.normalizedAutoRefreshInterval(mileageAutoRefreshIntervalHours)
+        let previousTask = settingsSaveTask
+        settingsSaveTask = Task { [repository] in
+            await previousTask?.value
+            var settings = await repository.loadSettings()
+            settings.mileageAutoRefreshEnabled = enabled
+            settings.mileageAutoRefreshIntervalHours = interval
+            try? await repository.saveSettings(settings)
         }
     }
 
@@ -636,6 +686,42 @@ public final class IOSDealStore {
         }
     }
 
+    public func updateMileageAccount(
+        accountID: UUID,
+        programName: String,
+        unitLabel: String,
+        tierName: String,
+        memberNumberMasked: String,
+        qualifyingSegments: Double,
+        qualifyingMiles: Double,
+        expiryPolicy: MileageExpiryPolicy,
+        expiryMonths: Int,
+        notes: String
+    ) {
+        Task { [weak self, repository, notifications] in
+            guard var account = await repository.loadMileageAccount(id: accountID) else { return }
+            let cleanProgram = programName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanUnit = unitLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            account.programName = cleanProgram.isEmpty ? account.programName : cleanProgram
+            account.unitLabel = cleanUnit.isEmpty ? "里程" : cleanUnit
+            account.tierName = tierName.trimmingCharacters(in: .whitespacesAndNewlines)
+            account.memberNumberMasked = memberNumberMasked.trimmingCharacters(in: .whitespacesAndNewlines)
+            account.qualifyingSegments = max(0, qualifyingSegments.isFinite ? qualifyingSegments : 0)
+            account.qualifyingMiles = max(0, qualifyingMiles.isFinite ? qualifyingMiles : 0)
+            account.expiryPolicy = expiryPolicy
+            account.expiryMonths = expiryPolicy == .never ? 0 : max(0, expiryMonths)
+            account.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+            do {
+                let saved = try await repository.upsertMileageAccount(account)
+                notifications.reconcileMileageExpiryReminders(for: saved)
+                await self?.refreshWidgetSnapshot()
+                self?.showToast("已保存「\(saved.issuerName)」账户信息")
+            } catch {
+                self?.showToast("保存失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
     public func deleteMileageAccount(_ accountID: UUID) {
         Task { [weak self, repository] in
             try? await repository.softDeleteMileageAccount(id: accountID)
@@ -856,11 +942,13 @@ public final class IOSDealStore {
 
     public func onAppActive() async {
         await startupTask?.value
+        await settingsSaveTask?.value
         refreshAirlineCredentialCache()
         _ = try? await repository.rolloverRecurringCampaignsIfNeeded()
         await processPendingInboxTasks()
         await syncCoordinator.syncNow()
         let settings = await repository.loadSettings()
+        applyLoadedSettings(settings)
         if settings.mileageAutoRefreshEnabled {
             _ = await refreshAllLinkedMileageAccounts(onlyDue: true, showToastFeedback: false)
         }
@@ -1276,14 +1364,28 @@ public final class IOSDealStore {
 }
 
 enum IOSFormatters {
-    /// Formats CNY earnings with decimal grouping and up to 2 fraction digits when non-whole.
-    static func formatCNY(_ value: Double) -> String {
+    private static let wholeFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
         formatter.usesGroupingSeparator = true
         formatter.minimumFractionDigits = 0
+        formatter.maximumFractionDigits = 0
+        return formatter
+    }()
+
+    private static let fractionalFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
+        formatter.minimumFractionDigits = 0
+        formatter.maximumFractionDigits = 2
+        return formatter
+    }()
+
+    /// Formats CNY earnings with decimal grouping and up to 2 fraction digits when non-whole.
+    static func formatCNY(_ value: Double) -> String {
         let isWhole = abs(value.truncatingRemainder(dividingBy: 1)) < 0.005
-        formatter.maximumFractionDigits = isWhole ? 0 : 2
+        let formatter = isWhole ? wholeFormatter : fractionalFormatter
         let numStr = formatter.string(from: NSNumber(value: value))
             ?? String(format: isWhole ? "%.0f" : "%.2f", value)
         return "¥\(numStr)"

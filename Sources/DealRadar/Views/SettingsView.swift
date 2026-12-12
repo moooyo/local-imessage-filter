@@ -9,37 +9,31 @@ struct SettingsView: View {
 
     var body: some View {
         TabView {
-            SourcesSettingsTab(store: store)
-                .tabItem {
-                    Label("信息来源", systemImage: "message")
-                }
+            Tab("信息来源", systemImage: "message") {
+                SourcesSettingsTab(store: store)
+            }
 
-            WeChatSettingsTab(store: store)
-                .tabItem {
-                    Label("微信监听", systemImage: "ellipsis.message")
-                }
+            Tab("微信监听", systemImage: "ellipsis.message") {
+                WeChatSettingsTab(store: store)
+            }
 
-            AIEngineSettingsTab(store: store)
-                .tabItem {
-                    Label("AI 引擎", systemImage: "sparkles")
-                }
+            Tab("AI 引擎", systemImage: "sparkles") {
+                AIEngineSettingsTab(store: store)
+            }
 
-            PreferencesSettingsTab(store: store)
-                .tabItem {
-                    Label("关注偏好", systemImage: "slider.horizontal.3")
-                }
+            Tab("关注偏好", systemImage: "slider.horizontal.3") {
+                PreferencesSettingsTab(store: store)
+            }
 
-            WalletSettingsTab(store: store)
-                .tabItem {
-                    Label("我的卡包", systemImage: "creditcard")
-                }
+            Tab("我的卡包", systemImage: "creditcard") {
+                WalletSettingsTab(store: store)
+            }
 
-            NotificationsAndDataSettingsTab(store: store)
-                .tabItem {
-                    Label("通知与数据", systemImage: "bell.badge")
-                }
+            Tab("通知与数据", systemImage: "bell.badge") {
+                NotificationsAndDataSettingsTab(store: store)
+            }
         }
-        .frame(width: 720, height: 580)
+        .frame(minWidth: 660, idealWidth: 740, minHeight: 540, idealHeight: 620)
         .overlay(alignment: .bottom) {
             Group {
                 if let toast = store.toast {
@@ -61,6 +55,8 @@ struct SettingsView: View {
 private struct SourcesSettingsTab: View {
     @Bindable var store: DealStore
 
+    private let mileageRefreshIntervals = [3, 6, 12, 24]
+
     var body: some View {
         Form {
             Section("macOS 信息（iMessage 与转发短信）") {
@@ -76,18 +72,47 @@ private struct SourcesSettingsTab: View {
                         Button("打开系统设置") {
                             MessagesReaderService.openFullDiskAccessSettings()
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                         Button("重新检测") {
                             store.refreshSystemStatus()
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
                 }
 
                 Text("将扫描「信息」App 中收到的全部信息，用于识别优惠活动；接收普通手机短信需在 iPhone 的「设置 → 信息 → 信息转发」中开启本台 Mac。")
                     .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("航司里程定时自动刷新") {
+                Toggle("定时刷新已绑定直连 API 的航司里程", isOn: Binding(
+                    get: { store.settings.mileageAutoRefreshEnabled },
+                    set: { enabled in
+                        store.setMileageAutoRefresh(enabled: enabled)
+                    }
+                ))
+
+                Picker("自动刷新间隔", selection: Binding(
+                    get: { nearestIntervalOption(store.settings.clampedMileageAutoRefreshIntervalHours) },
+                    set: { hours in
+                        store.setMileageAutoRefresh(
+                            enabled: store.settings.mileageAutoRefreshEnabled,
+                            intervalHours: hours
+                        )
+                    }
+                )) {
+                    ForEach(mileageRefreshIntervals, id: \.self) { hours in
+                        Text("每 \(hours) 小时").tag(hours)
+                    }
+                }
+                .disabled(!store.settings.mileageAutoRefreshEnabled)
+
+                Text("当前已绑定 \(store.linkedMileageAccountCount) 家航司直连 API 凭证；开启后将在后台按间隔自动检查并同步余额与定级航段。")
+                    .font(.caption)
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
 
@@ -99,7 +124,13 @@ private struct SourcesSettingsTab: View {
             }
         }
         .formStyle(.grouped)
-        .padding()
+    }
+
+    private func nearestIntervalOption(_ hours: Int) -> Int {
+        if mileageRefreshIntervals.contains(hours) {
+            return hours
+        }
+        return mileageRefreshIntervals.min(by: { abs($0 - hours) < abs($1 - hours) }) ?? 6
     }
 
     private var permissionLabel: String {
@@ -145,6 +176,7 @@ private struct AIEngineSettingsTab: View {
                         case .available(let modelName, let supportsVision, let contextSize):
                             Text("已就绪 · \(modelName)\(supportsVision ? "（支持读图）" : "") · \(contextSize) 上下文")
                                 .font(.caption)
+                                .monospacedDigit()
                                 .foregroundStyle(.green)
                         case .unavailable(let reason):
                             Text(reason)
@@ -241,7 +273,7 @@ private struct AIEngineSettingsTab: View {
                         Button("保存") {
                             persistAPIKey(showFeedback: true)
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(apiKeyInput == savedAPIKey)
                     }
@@ -286,17 +318,20 @@ private struct AIEngineSettingsTab: View {
                         }
                     }
 
-                    HStack {
+                    HStack(spacing: 10) {
                         Button {
                             testConnection()
                         } label: {
-                            if isTesting {
-                                ProgressView().controlSize(.small)
-                            } else {
+                            ZStack {
                                 Text("测试连接")
+                                    .opacity(isTesting ? 0 : 1)
+                                if isTesting {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                }
                             }
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .disabled(isTesting)
 
                         if let msg = testStatusMessage {
@@ -310,7 +345,6 @@ private struct AIEngineSettingsTab: View {
             }
         }
         .formStyle(.grouped)
-        .padding()
         .onAppear {
             selectedMode = store.settings.aiEngineMode
             let loaded = KeychainService.loadAPIKey(for: store.settings.cloudProvider)
@@ -433,7 +467,6 @@ private struct PreferencesSettingsTab: View {
             }
         }
         .formStyle(.grouped)
-        .padding()
         .onAppear {
             excludedInput = store.settings.excludedKeywords.joined(separator: ", ")
         }
@@ -458,6 +491,15 @@ private struct NotificationsAndDataSettingsTab: View {
     private var isSyncing: Bool {
         if case .syncing = store.cloudKitSyncStatus { return true }
         return false
+    }
+
+    private var hasAnyLocalDataToReset: Bool {
+        store.bucketCounts.allDeals > 0
+            || !store.userCards.isEmpty
+            || !store.mileageAccounts.isEmpty
+            || !store.scanLogs.isEmpty
+            || store.failedScanLogsCount > 0
+            || store.syncHealth.attachmentCount > 0
     }
 
     var body: some View {
@@ -488,6 +530,7 @@ private struct NotificationsAndDataSettingsTab: View {
                     HStack(spacing: 8) {
                         Text(cloudKitStatusText)
                             .font(.caption)
+                            .monospacedDigit()
                             .foregroundStyle(cloudKitStatusColor)
                             .lineLimit(2)
                             .multilineTextAlignment(.trailing)
@@ -495,7 +538,7 @@ private struct NotificationsAndDataSettingsTab: View {
                             Button(isSyncing ? "同步中…" : "立即同步") {
                                 Task { await store.triggerCloudKitSyncNow() }
                             }
-                            .buttonStyle(.glass)
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(isSyncing)
                         }
@@ -540,28 +583,35 @@ private struct NotificationsAndDataSettingsTab: View {
                             store.runAttachmentGarbageCollection()
                             scheduleDBSizeRefresh()
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .disabled(store.syncHealth.attachmentCount == 0)
                     }
                 }
 
                 HStack(spacing: 10) {
                     Button("导出 JSON") { exportData(asJSON: true) }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
+                        .disabled(store.bucketCounts.allDeals == 0)
                     Button("导出 Markdown") { exportData(asJSON: false) }
-                        .buttonStyle(.glass)
-                    Button("清空已过期") { showClearExpiredConfirm = true }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
+                        .disabled(store.bucketCounts.allDeals == 0)
+                    Button(store.bucketCounts.expired > 0 ? "清空已过期 (\(store.bucketCounts.expired))" : "清空已过期") {
+                        showClearExpiredConfirm = true
+                    }
+                    .buttonStyle(.bordered)
+                    .monospacedDigit()
+                    .disabled(store.bucketCounts.expired == 0)
                     Spacer()
                     Button("重置全部数据", role: .destructive) {
                         showResetConfirm = true
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .disabled(!hasAnyLocalDataToReset)
                 }
             }
         }
         .formStyle(.grouped)
-        .padding()
         .onAppear {
             refreshDBSize()
         }
@@ -659,8 +709,19 @@ private struct WalletSettingsTab: View {
     @State private var cardKind: CardKind = .credit
     @State private var networkInput: String = "银联"
     @State private var productNameInput: String = ""
+    @State private var cardPendingDeletion: UserCard?
 
     private let networkOptions = ["银联", "Visa", "Mastercard", "美国运通", "JCB", "其他"]
+
+    private var cleanLast4: String {
+        last4Input.filter(\.isNumber)
+    }
+
+    private var hasLast4ValidationWarning: Bool {
+        let trimmed = last4Input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return cleanLast4.count != 4 || trimmed.count != cleanLast4.count
+    }
 
     var body: some View {
         Form {
@@ -680,19 +741,21 @@ private struct WalletSettingsTab: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("\(card.issuerName) · *\(card.cardLast4)\(card.productName.isEmpty ? "" : "（\(card.productName)）")")
                                     .font(.callout.weight(.medium))
+                                    .monospacedDigit()
                                 Text([card.cardKind.displayName, card.network].compactMap { $0 }.joined(separator: " · "))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
                             Button(role: .destructive) {
-                                store.deleteUserCard(card.id)
+                                cardPendingDeletion = card
                             } label: {
                                 Image(systemName: "trash")
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(.secondary)
                             .help("移除此卡片")
+                            .accessibilityLabel("移除 \(card.issuerName) 尾号 \(card.cardLast4)")
                         }
                     }
                 }
@@ -702,8 +765,20 @@ private struct WalletSettingsTab: View {
                 HStack(spacing: 8) {
                     TextField("发卡银行（如 招商银行）", text: $issuerInput)
                     TextField("尾号 4 位", text: $last4Input)
-                        .frame(width: 90)
+                        .monospacedDigit()
+                        .frame(width: 96)
                 }
+
+                if hasLast4ValidationWarning {
+                    Label(
+                        "请输入 4 位纯数字卡尾号（当前已输入 \(cleanLast4.count)/4 位数字）",
+                        systemImage: "exclamationmark.circle"
+                    )
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.orange)
+                }
+
                 HStack(spacing: 8) {
                     Picker("卡种", selection: $cardKind) {
                         Text("信用卡").tag(CardKind.credit)
@@ -724,9 +799,10 @@ private struct WalletSettingsTab: View {
                 HStack {
                     Spacer()
                     Button("添加卡片") {
-                        let cleanLast4 = last4Input.filter(\.isNumber)
                         let cleanIssuer = issuerInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !cleanIssuer.isEmpty, cleanLast4.count == 4 else { return }
+                        guard !cleanIssuer.isEmpty, cleanLast4.count == 4, last4Input.trimmingCharacters(in: .whitespacesAndNewlines) == cleanLast4 else {
+                            return
+                        }
                         let card = UserCard(
                             issuerName: cleanIssuer,
                             cardLast4: cleanLast4,
@@ -739,12 +815,33 @@ private struct WalletSettingsTab: View {
                         last4Input = ""
                         productNameInput = ""
                     }
-                    .buttonStyle(.glassProminent)
-                    .disabled(issuerInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || last4Input.filter(\.isNumber).count != 4)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(
+                        issuerInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || cleanLast4.count != 4
+                            || last4Input.trimmingCharacters(in: .whitespacesAndNewlines) != cleanLast4
+                    )
                 }
             }
         }
         .formStyle(.grouped)
-        .padding()
+        .alert(
+            "确认移除此卡片？",
+            isPresented: Binding(
+                get: { cardPendingDeletion != nil },
+                set: { if !$0 { cardPendingDeletion = nil } }
+            ),
+            presenting: cardPendingDeletion
+        ) { card in
+            Button("移除卡片", role: .destructive) {
+                store.deleteUserCard(card.id)
+                cardPendingDeletion = nil
+            }
+            Button("取消", role: .cancel) {
+                cardPendingDeletion = nil
+            }
+        } message: { card in
+            Text("将从本地卡包移除「\(card.issuerName) · *\(card.cardLast4)」，后续动账短信将不再按此尾号自动匹配。")
+        }
     }
 }

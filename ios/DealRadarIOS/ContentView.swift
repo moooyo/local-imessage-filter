@@ -23,11 +23,51 @@ private enum ActiveRootSheet: Identifiable, Equatable {
     }
 }
 
+struct IOSFloatingToast: View {
+    let message: String?
+
+    var body: some View {
+        Group {
+            if let message {
+                Text(message)
+                    .font(.footnote.weight(.medium))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .glassEffect(.regular, in: Capsule())
+                    .accessibilityAddTraits(.isStaticText)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .allowsHitTesting(false)
+        .animation(.snappy, value: message)
+    }
+}
+
+extension View {
+    func iosFloatingToast(_ message: String?) -> some View {
+        safeAreaInset(edge: .bottom, spacing: 0) {
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: 0)
+                .overlay(alignment: .bottom) {
+                    IOSFloatingToast(message: message)
+                }
+                .allowsHitTesting(false)
+        }
+    }
+}
+
 struct ContentView: View {
     @Bindable var store: IOSDealStore
     @State private var selectedTab: IOSMainTab = .rewards
     @State private var selectedDealID: UUID?
     @State private var selectedMileageAccountID: UUID?
+
+    private var rootToastMessage: String? {
+        (selectedDealID == nil && selectedMileageAccountID == nil) ? store.toastMessage : nil
+    }
 
     private var activeSheetBinding: Binding<ActiveRootSheet?> {
         Binding(
@@ -60,24 +100,29 @@ struct ContentView: View {
         TabView(selection: $selectedTab) {
             Tab("待用", systemImage: "gift", value: IOSMainTab.rewards) {
                 PendingRewardsTab(store: store, selectedDealID: $selectedDealID)
+                    .iosFloatingToast(rootToastMessage)
             }
             .badge(store.bucketCounts.pendingRewards)
 
             Tab("活动", systemImage: "flag.2.crossed", value: IOSMainTab.campaigns) {
                 ActiveCampaignsTab(store: store, selectedDealID: $selectedDealID)
+                    .iosFloatingToast(rootToastMessage)
             }
             .badge(store.bucketCounts.activeCampaigns)
 
             Tab("里程", systemImage: "airplane.circle", value: IOSMainTab.mileage) {
                 IOSMileageTab(store: store, selectedAccountID: $selectedMileageAccountID)
+                    .iosFloatingToast(rootToastMessage)
             }
             .badge(store.mileageExpiringSoonAccountCount)
 
             Tab("同步", systemImage: "icloud", value: IOSMainTab.sync) {
                 SyncAndImportTab(store: store, selectedDealID: $selectedDealID)
+                    .iosFloatingToast(rootToastMessage)
             }
             .badge(store.pendingMacOffloadCount)
         }
+        .tabBarMinimizeBehavior(.onScrollDown)
         .sheet(item: activeSheetBinding) { sheet in
             switch sheet {
             case .deal(let dealID):
@@ -119,25 +164,6 @@ struct ContentView: View {
                 store.pendingDeepLinkURL = nil
                 handleDeepLink(url)
             }
-        }
-        .overlay(alignment: .bottom) {
-            Group {
-                if selectedDealID == nil && selectedMileageAccountID == nil,
-                   let toast = store.toastMessage {
-                    Text(toast)
-                        .font(.footnote.weight(.medium))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 84)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .allowsHitTesting(false)
-            .animation(.snappy, value: store.toastMessage)
         }
     }
 
@@ -231,6 +257,17 @@ private struct IOSFilterToolbarMenu: View {
         store.regionFilter.isActive || store.sourceFilter != nil
     }
 
+    private var filterSummary: String {
+        var parts: [String] = []
+        if store.regionFilter.isActive {
+            parts.append("地区：\(store.regionFilter.displayLabel)")
+        }
+        if let source = store.sourceFilter {
+            parts.append("来源：\(source.displayName)")
+        }
+        return parts.isEmpty ? "无筛选" : parts.joined(separator: "，")
+    }
+
     var body: some View {
         Menu {
             Menu("地区：\(store.regionFilter.displayLabel)") {
@@ -313,6 +350,81 @@ private struct IOSFilterToolbarMenu: View {
             Image(systemName: hasActiveFilter ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
         }
         .accessibilityLabel("筛选地区和来源")
+        .accessibilityValue(filterSummary)
+    }
+}
+
+private struct IOSActiveFilterStrip: View {
+    @Bindable var store: IOSDealStore
+
+    private var hasActiveFilter: Bool {
+        store.regionFilter.isActive || store.sourceFilter != nil
+    }
+
+    var body: some View {
+        if hasActiveFilter {
+            Section {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if store.regionFilter.isActive {
+                            Button {
+                                store.regionFilter = .all
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "mappin.and.ellipse")
+                                        .font(.caption2.weight(.semibold))
+                                    Text(store.regionFilter.displayLabel)
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.indigo.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除地区筛选：\(store.regionFilter.displayLabel)")
+                        }
+
+                        if let source = store.sourceFilter {
+                            Button {
+                                store.sourceFilter = nil
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: source.symbolName)
+                                        .font(.caption2.weight(.semibold))
+                                    Text(source.displayName)
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除来源筛选：\(source.displayName)")
+                        }
+
+                        Button("清除筛选") {
+                            store.regionFilter = .all
+                            store.sourceFilter = nil
+                        }
+                        .font(.caption.weight(.medium))
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.mini)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                .listRowBackground(Color.clear)
+            }
+        }
     }
 }
 
@@ -359,6 +471,13 @@ private struct IOSQuickImportToolbarButton: View {
 }
 
 private struct IOSExpiryBadge: View {
+    private static let monthDayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日"
+        return formatter
+    }()
+
     let urgency: ExpiryUrgency
     let rawTimeText: String
 
@@ -386,9 +505,7 @@ private struct IOSExpiryBadge: View {
         case .soon(let days):
             return ("\(days)天后到期", .orange, Color.orange.opacity(0.15))
         case .upcoming(let date):
-            let formatter = DateFormatter()
-            formatter.dateFormat = "M月d日"
-            return (formatter.string(from: date), .secondary, Color.secondary.opacity(0.12))
+            return (Self.monthDayFormatter.string(from: date), .secondary, Color.secondary.opacity(0.12))
         case .unknown:
             guard !rawTimeText.isEmpty else { return nil }
             return (rawTimeText, .secondary, Color.secondary.opacity(0.10))
@@ -401,10 +518,17 @@ private struct PendingRewardsTab: View {
     @Binding var selectedDealID: UUID?
     @Environment(\.openURL) private var openURL
 
+    private var hasActiveFilter: Bool {
+        store.regionFilter.isActive || store.sourceFilter != nil
+    }
+
     var body: some View {
         let items = store.pendingRewardSummaries
+        let hasSearch = !store.rewardsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         NavigationStack {
             List {
+                IOSActiveFilterStrip(store: store)
+
                 ForEach(items) { deal in
                     HStack(spacing: 12) {
                         Button {
@@ -422,6 +546,7 @@ private struct PendingRewardsTab: View {
                                 Text(deal.title)
                                     .font(.body.weight(.medium))
                                     .foregroundStyle(.primary)
+                                    .multilineTextAlignment(.leading)
                                     .lineLimit(2)
                                 if !deal.benefitSummary.isEmpty {
                                     Text(deal.benefitSummary)
@@ -457,11 +582,34 @@ private struct PendingRewardsTab: View {
             }
             .overlay {
                 if items.isEmpty {
-                    ContentUnavailableView(
-                        store.rewardsSearchQuery.isEmpty ? "暂无待领奖励" : "无匹配结果",
-                        systemImage: store.rewardsSearchQuery.isEmpty ? "gift" : "magnifyingglass",
-                        description: Text(store.rewardsSearchQuery.isEmpty ? "Mac 扫描到新券码或点右上角「+」粘贴/导入海报即可自动同步到这里。" : "请尝试更换关键词。")
-                    )
+                    if hasActiveFilter || hasSearch {
+                        ContentUnavailableView {
+                            Label(
+                                "无匹配结果",
+                                systemImage: hasSearch ? "magnifyingglass" : "line.3.horizontal.decrease.circle"
+                            )
+                        } description: {
+                            Text(
+                                hasActiveFilter
+                                    ? "当前筛选条件下没有匹配的待领奖励，可清除筛选或更换关键词。"
+                                    : "请尝试更换关键词。"
+                            )
+                        } actions: {
+                            if hasActiveFilter {
+                                Button("清除筛选") {
+                                    store.regionFilter = .all
+                                    store.sourceFilter = nil
+                                }
+                                .buttonStyle(.glassProminent)
+                            }
+                        }
+                    } else {
+                        ContentUnavailableView(
+                            "暂无待领奖励",
+                            systemImage: "gift",
+                            description: Text("Mac 扫描到新券码或点右上角「+」粘贴/导入海报即可自动同步到这里。")
+                        )
+                    }
                 }
             }
             .navigationTitle("待领奖励")
@@ -485,6 +633,7 @@ private struct PendingRewardsTab: View {
                 openURL(url)
             }
             .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
             .controlSize(.small)
         } else if let code = deal.primaryCodeValue, !code.isEmpty {
             Button("复制码") {
@@ -492,6 +641,7 @@ private struct PendingRewardsTab: View {
                 store.showToast("已复制：\(code)")
             }
             .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
             .controlSize(.small)
         }
     }
@@ -501,11 +651,18 @@ private struct ActiveCampaignsTab: View {
     @Bindable var store: IOSDealStore
     @Binding var selectedDealID: UUID?
 
+    private var hasActiveFilter: Bool {
+        store.regionFilter.isActive || store.sourceFilter != nil
+    }
+
     var body: some View {
         let items = store.activeCampaignSummaries
+        let hasSearch = !store.campaignsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         NavigationStack {
             List {
-                if !items.isEmpty && store.totalRecordedEarningsCNY > 0 && store.campaignsSearchQuery.isEmpty {
+                IOSActiveFilterStrip(store: store)
+
+                if !items.isEmpty && store.totalRecordedEarningsCNY > 0 && !hasSearch && !hasActiveFilter {
                     Section {
                         LabeledContent("历史累计实得收益") {
                             Text(IOSFormatters.formatCNY(store.totalRecordedEarningsCNY))
@@ -517,55 +674,62 @@ private struct ActiveCampaignsTab: View {
                 }
 
                 ForEach(items) { deal in
-                    VStack(alignment: .leading, spacing: 6) {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 6) {
-                                IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
-                                Text(deal.issuerName)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                Spacer(minLength: 4)
-                                IOSExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
-                                stagePill(for: deal)
-                            }
-
-                            VStack(alignment: .leading, spacing: 4) {
+                    Button {
+                        selectedDealID = deal.id
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ViewThatFits(in: .horizontal) {
                                 HStack(spacing: 6) {
                                     IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
                                     Text(deal.issuerName)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                     Spacer(minLength: 4)
-                                }
-                                HStack(spacing: 6) {
                                     IOSExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
                                     stagePill(for: deal)
                                 }
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
+                                        Text(deal.issuerName)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                    }
+                                    HStack(spacing: 6) {
+                                        IOSExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
+                                        stagePill(for: deal)
+                                    }
+                                }
                             }
+                            Text(deal.title)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(2)
+                            if (deal.progressUnit ?? .checklist) != .checklist && deal.effectiveTarget > 0 {
+                                ProgressView(value: deal.progressFraction)
+                                Text(deal.progressSummaryText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            } else if !deal.benefitSummary.isEmpty {
+                                Text(deal.benefitSummary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            IOSDealMetaFooter(deal: deal)
                         }
-                        Text(deal.title)
-                            .font(.body.weight(.medium))
-                            .lineLimit(2)
-                        if (deal.progressUnit ?? .checklist) != .checklist && deal.effectiveTarget > 0 {
-                            ProgressView(value: deal.progressFraction)
-                            Text(deal.progressSummaryText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        } else if !deal.benefitSummary.isEmpty {
-                            Text(deal.benefitSummary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        IOSDealMetaFooter(deal: deal)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                    .onTapGesture { selectedDealID = deal.id }
+                    .buttonStyle(.plain)
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button("完成") {
                             store.markAsUsed(deal.id, offerKind: .campaign)
@@ -585,18 +749,39 @@ private struct ActiveCampaignsTab: View {
             }
             .overlay {
                 if items.isEmpty {
-                    let earningsNote = store.totalRecordedEarningsCNY > 0
-                        ? "\n历史累计实得收益 \(IOSFormatters.formatCNY(store.totalRecordedEarningsCNY))"
-                        : ""
-                    ContentUnavailableView(
-                        store.campaignsSearchQuery.isEmpty ? "暂无进行中活动" : "无匹配活动",
-                        systemImage: store.campaignsSearchQuery.isEmpty ? "flag.2.crossed" : "magnifyingglass",
-                        description: Text(
-                            store.campaignsSearchQuery.isEmpty
-                                ? "在银行 App 截屏并点「分享 → 存入 DealRadar」，或点右上角「+」导入海报。\(earningsNote)"
-                                : "请尝试更换关键词。"
+                    if hasActiveFilter || hasSearch {
+                        ContentUnavailableView {
+                            Label(
+                                "无匹配结果",
+                                systemImage: hasSearch ? "magnifyingglass" : "line.3.horizontal.decrease.circle"
+                            )
+                        } description: {
+                            Text(
+                                hasActiveFilter
+                                    ? "当前筛选条件下没有匹配的进行中活动，可清除筛选或更换关键词。"
+                                    : "请尝试更换关键词。"
+                            )
+                        } actions: {
+                            if hasActiveFilter {
+                                Button("清除筛选") {
+                                    store.regionFilter = .all
+                                    store.sourceFilter = nil
+                                }
+                                .buttonStyle(.glassProminent)
+                            }
+                        }
+                    } else {
+                        let earningsNote = store.totalRecordedEarningsCNY > 0
+                            ? "\n历史累计实得收益 \(IOSFormatters.formatCNY(store.totalRecordedEarningsCNY))"
+                            : ""
+                        ContentUnavailableView(
+                            "暂无进行中活动",
+                            systemImage: "flag.2.crossed",
+                            description: Text(
+                                "在银行 App 截屏并点「分享 → 存入 DealRadar」，或点右上角「+」导入海报。\(earningsNote)"
+                            )
                         )
-                    )
+                    }
                 }
             }
             .navigationTitle("进行中活动")
@@ -687,13 +872,26 @@ private struct SyncAndImportTab: View {
 
                 Section("iCloud 私有同步与算力") {
                     Toggle("卸载 AI 识别给 Mac 后台代算", isOn: $store.offloadAnalysisToMac)
-                    LabeledContent("同步状态", value: syncStatusLabel)
-                    LabeledContent(
-                        "待同步本地变更",
-                        value: store.syncHealth.totalDirtyCount == 0 ? "全部已同步" : "\(store.syncHealth.totalDirtyCount) 条"
-                    )
-                    LabeledContent("等待 Mac 后台识别", value: "\(store.pendingMacOffloadCount) 条")
-                    LabeledContent("已收录优惠总数", value: "\(store.totalDealsCount)")
+                    LabeledContent("同步状态") {
+                        Text(syncStatusLabel)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("待同步本地变更") {
+                        Text(store.syncHealth.totalDirtyCount == 0 ? "全部已同步" : "\(store.syncHealth.totalDirtyCount) 条")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("等待 Mac 后台识别") {
+                        Text("\(store.pendingMacOffloadCount) 条")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("已收录优惠总数") {
+                        Text("\(store.totalDealsCount)")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
                     LabeledContent("本地附件缓存") {
                         Text("\(store.syncHealth.attachmentCount) 张 · \(ByteCountFormatter.string(fromByteCount: store.syncHealth.attachmentBytes, countStyle: .file))")
                             .monospacedDigit()
@@ -715,6 +913,21 @@ private struct SyncAndImportTab: View {
                     Button("清理孤立附件缓存") {
                         store.runAttachmentGarbageCollection()
                     }
+                }
+
+                Section {
+                    Toggle("自动刷新里程", isOn: $store.mileageAutoRefreshEnabled)
+                    if store.mileageAutoRefreshEnabled {
+                        Picker("刷新间隔", selection: $store.mileageAutoRefreshIntervalHours) {
+                            ForEach(IOSDealStore.mileageAutoRefreshIntervalOptions, id: \.self) { hours in
+                                Text("每 \(hours) 小时").tag(hours)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("里程自动刷新")
+                } footer: {
+                    Text("开启后，回到前台时会自动对已保存直连 Token 且超过间隔的航司账户进行静默刷新。")
                 }
 
                 if !store.syncHealth.outboxTasks.isEmpty {
@@ -753,12 +966,14 @@ private struct SyncAndImportTab: View {
                                         Text("包含 \(task.attachmentSHAs.count) 张图片")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
+                                            .monospacedDigit()
                                     }
                                     Spacer()
                                     if task.retryCount > 0 {
                                         Text("已重试 \(task.retryCount) 次")
                                             .font(.caption2)
                                             .foregroundStyle(.tertiary)
+                                            .monospacedDigit()
                                     }
                                 }
 
@@ -797,6 +1012,9 @@ private struct SyncAndImportTab: View {
                 }
             }
             .navigationTitle("同步与录入")
+            .refreshable {
+                await store.onAppActive()
+            }
             .onChange(of: selectedPhotoItem) { _, newItem in
                 guard let newItem else { return }
                 Task {
@@ -857,19 +1075,25 @@ private struct ArchivedDealsView: View {
 
     var body: some View {
         List(filteredItems) { deal in
-            HStack(spacing: 10) {
-                IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 24)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("\(deal.issuerName) · \(deal.isEffectivelyExpired() ? "已过期" : deal.lifecycle.displayName)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(deal.title)
-                        .font(.body)
+            Button {
+                selectedDealID = deal.id
+            } label: {
+                HStack(spacing: 10) {
+                    IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 24)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(deal.issuerName) · \(deal.isEffectivelyExpired() ? "已过期" : deal.lifecycle.displayName)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(deal.title)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Spacer()
                 }
-                Spacer()
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
-            .onTapGesture { selectedDealID = deal.id }
+            .buttonStyle(.plain)
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 Button("恢复") {
                     store.restoreAsUnused(deal.id, offerKind: deal.offerKind)
@@ -891,5 +1115,8 @@ private struct ArchivedDealsView: View {
         }
         .navigationTitle("已归档优惠")
         .searchable(text: $searchText, prompt: "搜索机构、标题或内容")
+        .refreshable {
+            await store.onAppActive()
+        }
     }
 }

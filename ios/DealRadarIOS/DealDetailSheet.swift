@@ -14,25 +14,19 @@ struct DealDetailSheet: View {
                     DealDetailContentView(store: store, dealID: nextID, isRootSheet: false)
                 }
         }
-        .overlay(alignment: .bottom) {
-            Group {
-                if let toast = store.toastMessage {
-                    Text(toast)
-                        .font(.footnote.weight(.medium))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 20)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .allowsHitTesting(false)
-            .animation(.snappy, value: store.toastMessage)
-        }
+        .iosFloatingToast(store.toastMessage)
     }
+}
+
+private enum ProgressInputField: Hashable {
+    case number
+    case note
+}
+
+private enum NextPeriodField: Hashable {
+    case earnedAmount
+    case earnedSummary
+    case note
 }
 
 private struct DealDetailContentView: View {
@@ -51,7 +45,7 @@ private struct DealDetailContentView: View {
     @State private var progressNoteText: String = ""
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var isUpdatingFromPhoto: Bool = false
-    @FocusState private var isProgressFieldFocused: Bool
+    @FocusState private var focusedProgressField: ProgressInputField?
 
     @State private var showAllLedgerEvents: Bool = false
     @State private var showAllPeriodEvents: Bool = false
@@ -62,7 +56,7 @@ private struct DealDetailContentView: View {
     @State private var cycleEarnedAmountText: String = ""
     @State private var cycleEarnedSummaryText: String = ""
     @State private var cycleNoteText: String = ""
-    @FocusState private var isCycleAmountFocused: Bool
+    @FocusState private var focusedNextPeriodField: NextPeriodField?
 
     @State private var copiedEntryID: UUID?
     @State private var copyResetTask: Task<Void, Never>?
@@ -146,14 +140,13 @@ private struct DealDetailContentView: View {
                 .toolbar {
                     if isRootSheet {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("关闭") { dismiss() }
+                            Button(role: .close) { dismiss() }
                         }
                     }
                     ToolbarItemGroup(placement: .keyboard) {
                         Spacer()
                         Button("完成") {
-                            isProgressFieldFocused = false
-                            isCycleAmountFocused = false
+                            focusedProgressField = nil
                         }
                     }
                 }
@@ -204,7 +197,7 @@ private struct DealDetailContentView: View {
                     .toolbar {
                         if isRootSheet {
                             ToolbarItem(placement: .cancellationAction) {
-                                Button("关闭") { dismiss() }
+                                Button(role: .close) { dismiss() }
                             }
                         }
                     }
@@ -213,7 +206,7 @@ private struct DealDetailContentView: View {
                     .toolbar {
                         if isRootSheet {
                             ToolbarItem(placement: .cancellationAction) {
-                                Button("关闭") { dismiss() }
+                                Button(role: .close) { dismiss() }
                             }
                         }
                     }
@@ -332,10 +325,12 @@ private struct DealDetailContentView: View {
                         systemImage: "clock"
                     )
                     .font(.caption.weight(.medium))
+                    .monospacedDigit()
                     .foregroundStyle(expiryTint(for: deal.expiryUrgency()))
                 } else if !deal.rawTimeText.isEmpty {
                     Label(deal.rawTimeText, systemImage: "clock")
                         .font(.caption)
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
             }
@@ -378,11 +373,13 @@ private struct DealDetailContentView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(derived.formattedBreakdown(unit: campaign.progressUnit, domain: deal.domain))
                                 .font(.caption)
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
                             HStack(spacing: 8) {
                                 if let asOf = derived.verifiedAsOf {
                                     Text("核对截至 \(asOf.formatted(date: .abbreviated, time: .shortened))")
                                         .font(.caption2)
+                                        .monospacedDigit()
                                         .foregroundStyle(.tertiary)
                                 }
                                 if derived.activeCheckpointID != nil && derived.estimatedDelta > 0.005 {
@@ -412,6 +409,7 @@ private struct DealDetailContentView: View {
                     if !campaign.progressEvents.isEmpty {
                         Text(derived.formattedBreakdown(unit: campaign.progressUnit, domain: deal.domain))
                             .font(.caption)
+                            .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -425,7 +423,7 @@ private struct DealDetailContentView: View {
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
             }
 
             if !campaign.tiers.isEmpty {
@@ -445,7 +443,9 @@ private struct DealDetailContentView: View {
                                     "\(campaign.progressUnit.format(tier.targetValue, domain: deal.domain)) · \(tier.rewardDescription)",
                                     systemImage: reached ? "checkmark.circle.fill" : "circle"
                                 )
-                                .font(.caption)
+                                .font(.caption.weight(reached ? .semibold : .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(reached ? .green : .primary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(
@@ -489,48 +489,54 @@ private struct DealDetailContentView: View {
                     }
                     return "当前累计进度"
                 }()
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Picker("方式", selection: $progressInputMode) {
-                        Text("记一笔 (+/-)").tag(0)
-                        Text("设为准确值").tag(1)
+                let commitProgress: () -> Void = {
+                    guard let num = parsedProgress, isProgressValid else {
+                        focusedProgressField = nil
+                        return
                     }
-                    .pickerStyle(.segmented)
-
-                    HStack(spacing: 8) {
-                        TextField(
-                            progressInputMode == 0 ? deltaPlaceholder : exactPlaceholder,
-                            text: $progressNumberText
-                        )
-                        .keyboardType(progressInputMode == 0 ? .numbersAndPunctuation : .decimalPad)
-                        .focused($isProgressFieldFocused)
-                        .textFieldStyle(.roundedBorder)
-
-                        Button("保存") {
-                            guard let num = parsedProgress, isProgressValid else { return }
-                            isProgressFieldFocused = false
-                            if progressInputMode == 0 {
-                                store.addCampaignProgressDelta(deal.id, delta: num, note: progressNoteText)
-                            } else {
-                                store.updateCampaignProgress(deal.id, currentValue: num, note: progressNoteText)
-                            }
-                            progressNumberText = ""
-                            progressNoteText = ""
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!isProgressValid)
+                    focusedProgressField = nil
+                    if progressInputMode == 0 {
+                        store.addCampaignProgressDelta(deal.id, delta: num, note: progressNoteText)
+                    } else {
+                        store.updateCampaignProgress(deal.id, currentValue: num, note: progressNoteText)
                     }
-
-                    TextField(
-                        deal.domain == .airline
-                            ? "备注（可选，如 CA1501 / 实飞航段）"
-                            : "备注（可选，如 微信消费）",
-                        text: $progressNoteText
-                    )
-                    .font(.caption)
-                    .focused($isProgressFieldFocused)
-                    .textFieldStyle(.roundedBorder)
+                    progressNumberText = ""
+                    progressNoteText = ""
                 }
+
+                Picker("方式", selection: $progressInputMode) {
+                    Text("记一笔 (+/-)").tag(0)
+                    Text("设为准确值").tag(1)
+                }
+                .pickerStyle(.segmented)
+
+                HStack(spacing: 8) {
+                    TextField(
+                        progressInputMode == 0 ? deltaPlaceholder : exactPlaceholder,
+                        text: $progressNumberText
+                    )
+                    .keyboardType(progressInputMode == 0 ? .numbersAndPunctuation : .decimalPad)
+                    .submitLabel(.done)
+                    .focused($focusedProgressField, equals: .number)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(commitProgress)
+
+                    Button("保存", action: commitProgress)
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .disabled(!isProgressValid)
+                }
+
+                TextField(
+                    deal.domain == .airline
+                        ? "备注（可选，如 CA1501 / 实飞航段）"
+                        : "备注（可选，如 微信消费）",
+                    text: $progressNoteText
+                )
+                .font(.caption)
+                .submitLabel(.done)
+                .focused($focusedProgressField, equals: .note)
+                .onSubmit(commitProgress)
             }
 
             let updatingPhoto = isUpdatingFromPhoto
@@ -555,7 +561,9 @@ private struct DealDetailContentView: View {
                     store.markCampaignTargetReached(deal.id, target: campaign.effectiveTarget)
                 } label: {
                     Label("一键达标（推进至待发奖）", systemImage: "flag.checkered")
+                        .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(.glass)
                 .tint(.green)
             }
         }
@@ -599,7 +607,9 @@ private struct DealDetailContentView: View {
                 } label: {
                     Label("已到账 · 完成活动", systemImage: "checkmark.seal.fill")
                         .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(.glassProminent)
                 .tint(.green)
             }
         }
@@ -676,6 +686,7 @@ private struct DealDetailContentView: View {
                             HStack(spacing: 6) {
                                 Text(item.effectiveAt, format: .dateTime.month().day().hour().minute())
                                     .font(.caption2)
+                                    .monospacedDigit()
                                     .foregroundStyle(.tertiary)
                                 if showAllPeriodEvents && item.periodKey != campaign.periodKey {
                                     Text("· \(item.periodKey)")
@@ -879,6 +890,9 @@ private struct DealDetailContentView: View {
             }
         }
         .frame(height: 8)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("活动进度")
+        .accessibilityValue("\(Int(min(1.0, max(0.0, totalFraction)) * 100))%")
     }
 
     // MARK: - Sheets
@@ -924,13 +938,14 @@ private struct DealDetailContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { editingCutoffEvent = nil }
+                    Button(role: .close) { editingCutoffEvent = nil }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("应用") {
                         store.replaceCampaignCheckpointCutoff(dealID, checkpointEventID: event.id, newAsOf: cutoffPickerDate)
                         editingCutoffEvent = nil
                     }
+                    .buttonStyle(.glassProminent)
                 }
             }
         }
@@ -961,14 +976,28 @@ private struct DealDetailContentView: View {
                 Section("本期实得收益（可选）") {
                     TextField("实得金额（¥，如 50）", text: $cycleEarnedAmountText)
                         .keyboardType(.decimalPad)
-                        .focused($isCycleAmountFocused)
+                        .submitLabel(.next)
+                        .focused($focusedNextPeriodField, equals: .earnedAmount)
+                        .onSubmit {
+                            focusedNextPeriodField = .earnedSummary
+                        }
                     if !parsedAmount.isValid {
                         Text("请输入有效的正数金额（可留空）")
                             .font(.caption2)
                             .foregroundStyle(.orange)
                     }
                     TextField("奖励说明（如 50元立减金 / 500里程）", text: $cycleEarnedSummaryText)
+                        .submitLabel(.next)
+                        .focused($focusedNextPeriodField, equals: .earnedSummary)
+                        .onSubmit {
+                            focusedNextPeriodField = .note
+                        }
                     TextField("备注（可选）", text: $cycleNoteText)
+                        .submitLabel(.done)
+                        .focused($focusedNextPeriodField, equals: .note)
+                        .onSubmit {
+                            focusedNextPeriodField = nil
+                        }
                 }
             }
             .scrollDismissesKeyboard(.interactively)
@@ -976,11 +1005,15 @@ private struct DealDetailContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { showNextPeriodSheet = false }
+                    Button(role: .close) {
+                        focusedNextPeriodField = nil
+                        showNextPeriodSheet = false
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("归档") {
                         guard parsedAmount.isValid else { return }
+                        focusedNextPeriodField = nil
                         store.advanceCampaignToNextPeriod(
                             dealID,
                             earnedValueCNY: parsedAmount.value,
@@ -989,12 +1022,13 @@ private struct DealDetailContentView: View {
                         )
                         showNextPeriodSheet = false
                     }
+                    .buttonStyle(.glassProminent)
                     .disabled(!parsedAmount.isValid)
                 }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("完成") {
-                        isCycleAmountFocused = false
+                        focusedNextPeriodField = nil
                     }
                 }
             }
@@ -1036,6 +1070,7 @@ private struct DealDetailContentView: View {
                                     .labelStyle(.iconOnly)
                             }
                             .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
                             .tint(isCopied ? .green : nil)
                             .controlSize(.small)
                             .accessibilityLabel("复制链接")
@@ -1044,6 +1079,7 @@ private struct DealDetailContentView: View {
                                 openURL(url)
                             }
                             .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
                             .controlSize(.small)
                         }
 
@@ -1076,6 +1112,7 @@ private struct DealDetailContentView: View {
                             Label(isCopied ? "已复制" : "复制", systemImage: isCopied ? "checkmark" : "doc.on.doc")
                         }
                         .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
                         .tint(isCopied ? .green : .accentColor)
                         .controlSize(.small)
                     }
@@ -1098,6 +1135,7 @@ private struct DealDetailContentView: View {
                                 Label(isCopied ? "已复制" : "复制", systemImage: isCopied ? "checkmark" : "doc.on.doc")
                             }
                             .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
                             .tint(isCopied ? .green : nil)
                             .controlSize(.small)
                         }
@@ -1152,14 +1190,17 @@ private struct DealDetailContentView: View {
             Section("同步海报 / 截图（\(cachedPosters.count)）") {
                 ForEach(cachedPosters) { poster in
                     VStack(alignment: .leading, spacing: 8) {
-                        Image(uiImage: poster.image)
-                            .resizable()
-                            .scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                zoomedPosterItem = poster
-                            }
+                        Button {
+                            zoomedPosterItem = poster
+                        } label: {
+                            Image(uiImage: poster.image)
+                                .resizable()
+                                .scaledToFit()
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("放大查看海报")
 
                         HStack {
                             Button {
@@ -1169,6 +1210,7 @@ private struct DealDetailContentView: View {
                                     .font(.caption)
                             }
                             .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
                             .controlSize(.small)
 
                             Spacer()
@@ -1182,7 +1224,9 @@ private struct DealDetailContentView: View {
                                     .font(.caption)
                             }
                             .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
                             .controlSize(.small)
+                            .accessibilityLabel("分享或保存海报")
                         }
                     }
                     .padding(.vertical, 4)
@@ -1210,6 +1254,7 @@ private struct DealDetailContentView: View {
                             .font(.caption)
                         LabeledContent("收录时间", value: deal.discoveredAt.formatted(date: .abbreviated, time: .shortened))
                             .font(.caption)
+                            .monospacedDigit()
                         if !deal.rawTimeText.isEmpty {
                             LabeledContent("原文时间", value: deal.rawTimeText)
                                 .font(.caption)
@@ -1359,7 +1404,7 @@ private struct ZoomablePosterSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button(role: .close) { dismiss() }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     let shareImage = Image(uiImage: poster.image)
@@ -1369,6 +1414,7 @@ private struct ZoomablePosterSheet: View {
                     ) {
                         Image(systemName: "square.and.arrow.up")
                     }
+                    .accessibilityLabel("分享海报")
                 }
             }
         }

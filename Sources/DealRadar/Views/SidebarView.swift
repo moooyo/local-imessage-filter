@@ -4,11 +4,11 @@ struct SidebarView: View {
     @Bindable var store: DealStore
 
     var body: some View {
-        VStack(spacing: 0) {
-            SidebarListView(store: store)
-            SidebarFooterView(store: store)
-        }
-        .navigationTitle("DealRadar")
+        SidebarListView(store: store)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                SidebarFooterView(store: store)
+            }
+            .navigationTitle("DealRadar")
     }
 }
 
@@ -217,10 +217,13 @@ private struct SidebarFooterView: View {
                 SettingsLink {
                     Image(systemName: "gearshape")
                         .font(.callout)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
                 .help("偏好设置 (⌘,)")
+                .accessibilityLabel("偏好设置")
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 10)

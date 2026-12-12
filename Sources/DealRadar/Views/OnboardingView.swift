@@ -7,8 +7,19 @@ struct OnboardingView: View {
     @State private var step: Int = 0
     @State private var selectedEngine: AIEngineMode = .appleOnDevice
     @State private var apiKeyInput: String = ""
-    @State private var testMessage: String?
-    @State private var isTesting = false
+    @State private var testStatus: ConnectionTestStatus = .idle
+
+    private enum ConnectionTestStatus: Equatable {
+        case idle
+        case testing
+        case succeeded(String)
+        case failed(String)
+
+        var isTesting: Bool {
+            if case .testing = self { return true }
+            return false
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -34,44 +45,57 @@ struct OnboardingView: View {
 
             Divider()
 
-            HStack {
-                if step > 0 {
-                    Button("上一步") {
-                        withAnimation(.snappy) { step -= 1 }
+            GlassEffectContainer(spacing: 10) {
+                HStack {
+                    if step > 0 {
+                        Button("上一步") {
+                            withAnimation(.snappy) { step -= 1 }
+                        }
+                        .buttonStyle(.glass)
+                        .keyboardShortcut(.cancelAction)
+                    } else if store.settings.hasCompletedOnboarding {
+                        Button("关闭") {
+                            dismiss()
+                        }
+                        .buttonStyle(.glass)
+                        .keyboardShortcut(.cancelAction)
                     }
-                    .buttonStyle(.glass)
-                }
 
-                Spacer()
+                    Spacer()
 
-                if step == 0 {
-                    Button("开始设置") {
-                        withAnimation(.snappy) { step = 1 }
-                    }
-                    .buttonStyle(.glassProminent)
-                } else if step == 1 {
-                    if store.permissionStatus == .authorized {
-                        Button("下一步") {
-                            withAnimation(.snappy) { step = 2 }
+                    if step == 0 {
+                        Button("开始设置") {
+                            withAnimation(.snappy) { step = 1 }
                         }
                         .buttonStyle(.glassProminent)
+                        .keyboardShortcut(.defaultAction)
+                    } else if step == 1 {
+                        if store.permissionStatus == .authorized {
+                            Button("下一步") {
+                                withAnimation(.snappy) { step = 2 }
+                            }
+                            .buttonStyle(.glassProminent)
+                            .keyboardShortcut(.defaultAction)
+                        } else {
+                            Button("暂不授权，先用粘贴录入") {
+                                withAnimation(.snappy) { step = 2 }
+                            }
+                            .buttonStyle(.glassProminent)
+                            .keyboardShortcut(.defaultAction)
+                        }
                     } else {
-                        Button("暂不授权，先用粘贴录入") {
-                            withAnimation(.snappy) { step = 2 }
+                        Button("完成并进入") {
+                            finishOnboarding()
                         }
                         .buttonStyle(.glassProminent)
+                        .keyboardShortcut(.defaultAction)
                     }
-                } else {
-                    Button("完成并进入") {
-                        finishOnboarding()
-                    }
-                    .buttonStyle(.glassProminent)
                 }
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 14)
         }
-        .frame(width: 640, height: 470)
+        .frame(minWidth: 600, idealWidth: 660, minHeight: 480, idealHeight: 540)
         .onAppear {
             store.refreshSystemStatus()
             selectedEngine = store.appleAIStatus.isAvailable ? .appleOnDevice : .cloudAPI
@@ -138,12 +162,12 @@ struct OnboardingView: View {
                 Button("打开系统设置") {
                     MessagesReaderService.openFullDiskAccessSettings()
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
 
                 Button("重新检测") {
                     store.refreshSystemStatus()
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
 
                 Spacer()
 
@@ -170,6 +194,7 @@ struct OnboardingView: View {
                     Text("自定义云端 AI API").tag(AIEngineMode.cloudAPI)
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
 
                 if selectedEngine == .appleOnDevice {
                     HStack(spacing: 12) {
@@ -198,15 +223,29 @@ struct OnboardingView: View {
                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 } else {
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "exclamationmark.shield.fill")
-                                .foregroundStyle(.red)
-                            Text("隐私提醒：启用云端 API 后，监控到的全部信息与粘贴图文将发往所配置的第三方服务器，可能包含个人隐私或验证码，存在数据泄露风险。")
-                                .font(.caption)
-                                .foregroundStyle(.primary)
+                        if store.settings.isLocalOrLANEndpoint {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "network.badge.shield.half.filled")
+                                    .foregroundStyle(.green)
+                                Text("局域网 / 本机接口：当前 Base URL 位于本机或内网，扫描内容与图文仅在局域网内流转，不会上传至公网第三方服务器。")
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                        } else {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.shield.fill")
+                                    .foregroundStyle(.red)
+                                Text("公网隐私提醒：启用公网云端 API 后，监控到的全部信息与粘贴图文将发往所配置的第三方服务器，可能包含个人隐私或验证码。如需数据不出内网，请改用本机 Apple AI 或局域网接口。")
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
                         }
-                        .padding(10)
-                        .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
 
                         Picker("服务商", selection: Binding(
                             get: { store.settings.cloudProvider },
@@ -218,6 +257,7 @@ struct OnboardingView: View {
                                     $0.cloudModel = provider.defaultModel
                                 }
                                 apiKeyInput = KeychainService.loadAPIKey(for: provider)
+                                testStatus = .idle
                             }
                         )) {
                             ForEach(CloudAPIProvider.allCases) { p in
@@ -247,35 +287,55 @@ struct OnboardingView: View {
                                 try? KeychainService.saveAPIKey(apiKeyInput, for: store.settings.cloudProvider)
                             }
 
-                            Button(isTesting ? "测试中…" : "测试连接") {
-                                try? KeychainService.saveAPIKey(apiKeyInput, for: store.settings.cloudProvider)
-                                isTesting = true
-                                testMessage = nil
-                                let cfg = store.settings
-                                let key = apiKeyInput
-                                Task {
-                                    do {
-                                        testMessage = try await store.aiAnalyzer.testCloudConnection(settings: cfg, apiKey: key)
-                                    } catch {
-                                        testMessage = error.localizedDescription
+                            Button {
+                                runCloudConnectionTest()
+                            } label: {
+                                ZStack {
+                                    Text("测试连接")
+                                        .opacity(testStatus.isTesting ? 0 : 1)
+                                    if testStatus.isTesting {
+                                        ProgressView()
+                                            .controlSize(.small)
                                     }
-                                    isTesting = false
                                 }
                             }
-                            .buttonStyle(.glass)
-                            .disabled(isTesting)
+                            .buttonStyle(.bordered)
+                            .disabled(testStatus.isTesting)
                         }
 
-                        if let testMessage {
-                            Text(testMessage)
+                        switch testStatus {
+                        case .idle, .testing:
+                            EmptyView()
+                        case .succeeded(let message):
+                            Label(message, systemImage: "checkmark.circle.fill")
                                 .font(.caption)
-                                .foregroundStyle(testMessage.contains("成功") ? .green : .red)
+                                .foregroundStyle(.green)
+                                .lineLimit(2)
+                        case .failed(let message):
+                            Label(message, systemImage: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
                                 .lineLimit(2)
                         }
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func runCloudConnectionTest() {
+        try? KeychainService.saveAPIKey(apiKeyInput, for: store.settings.cloudProvider)
+        testStatus = .testing
+        let cfg = store.settings
+        let key = apiKeyInput
+        Task {
+            do {
+                let message = try await store.aiAnalyzer.testCloudConnection(settings: cfg, apiKey: key)
+                testStatus = .succeeded(message)
+            } catch {
+                testStatus = .failed(error.localizedDescription)
+            }
         }
     }
 
@@ -296,6 +356,7 @@ struct OnboardingView: View {
         HStack(alignment: .top, spacing: 10) {
             Text("\(number)")
                 .font(.caption.weight(.bold))
+                .monospacedDigit()
                 .foregroundStyle(.white)
                 .frame(width: 20, height: 20)
                 .background(Color.accentColor, in: Circle())

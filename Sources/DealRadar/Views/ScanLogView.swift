@@ -41,6 +41,7 @@ struct ScanLogListView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
                 .controlSize(.small)
 
                 HStack(spacing: 8) {
@@ -143,7 +144,7 @@ struct ScanLogListView: View {
                                 store.scanLogSenderFilter = nil
                                 store.scanLogSearchQuery = ""
                             }
-                            .buttonStyle(.glass)
+                            .buttonStyle(.bordered)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if failedOnly {
@@ -190,7 +191,6 @@ struct ScanLogListView: View {
                     } label: {
                         Label("全部重试", systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(.glassProminent)
                     .disabled(store.failedScanLogs.isEmpty || store.scanProgress != nil)
                     .help("用当前 AI 引擎重新扫描所有失败记录")
                 }
@@ -200,8 +200,10 @@ struct ScanLogListView: View {
                         store.retryAllFailedLogs()
                     } label: {
                         Label("重试失败项 (\(store.failedScanLogsCount))", systemImage: "arrow.clockwise")
+                            .monospacedDigit()
                     }
                     .disabled(store.scanProgress != nil)
+                    .help("用当前 AI 引擎重新扫描所有失败记录")
                 }
             }
         }
@@ -254,6 +256,7 @@ private struct ScanLogRow: View {
                 Text(channel.shortLabel)
                 Text("·")
                 Text(entry.effectiveMessageDate, format: .dateTime.month().day().hour().minute())
+                    .monospacedDigit()
             }
             .font(.caption2)
             .foregroundStyle(.tertiary)
@@ -315,6 +318,7 @@ struct ScanLogDetailView: View {
                             }
                         }
                         .font(.caption)
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -324,7 +328,7 @@ struct ScanLogDetailView: View {
                         } label: {
                             Label("查看已收录优惠", systemImage: "arrow.up.right.square")
                         }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
                 }
@@ -357,6 +361,7 @@ struct ScanLogDetailView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("附带图片（\(validPaths.count)）")
                                 .font(.headline)
+                                .monospacedDigit()
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 10) {
                                     ForEach(validPaths, id: \.self) { path in
@@ -376,6 +381,7 @@ struct ScanLogDetailView: View {
                                             }
                                             .buttonStyle(.plain)
                                             .help("点击查看大图")
+                                            .accessibilityLabel("查看附带图片大图")
                                         }
                                     }
                                 }
@@ -414,7 +420,7 @@ struct ScanLogDetailView: View {
                             Button("重新分析") {
                                 runReanalyze()
                             }
-                            .buttonStyle(.glassProminent)
+                            .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                             .disabled(isReanalyzing)
                         }
@@ -436,14 +442,15 @@ struct ScanLogDetailView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 if isReanalyzing {
-                    ProgressView().controlSize(.small)
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("正在重新分析")
                 }
 
                 if entry.outcome == .failed {
                     Button("标为已核对") {
                         store.dismissFailedLog(entry)
                     }
-                    .buttonStyle(.glass)
                     .help("人工核对确认为非目标优惠后移出失败列表")
                 }
 
@@ -451,7 +458,7 @@ struct ScanLogDetailView: View {
                     Button("捞回为优惠") {
                         store.recoverLogEntryAsDeal(entry)
                     }
-                    .buttonStyle(.glassProminent)
+                    .help("将此条记录手动捞回为待核对优惠")
                 }
             }
         }

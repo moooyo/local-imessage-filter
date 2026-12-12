@@ -24,6 +24,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         public var programName: String
         public var unitLabel: String
         public var balance: Double
+        public var qualifyingSegments: Double
         public var nextExpiryDays: Int?
         public var nextExpiryDate: Date?
         public var nextExpiryMiles: Double?
@@ -34,6 +35,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
             programName: String,
             unitLabel: String,
             balance: Double,
+            qualifyingSegments: Double = 0,
             nextExpiryDays: Int? = nil,
             nextExpiryDate: Date? = nil,
             nextExpiryMiles: Double? = nil
@@ -43,6 +45,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
             self.programName = programName
             self.unitLabel = unitLabel
             self.balance = balance
+            self.qualifyingSegments = qualifyingSegments
             self.nextExpiryDays = nextExpiryDays
             self.nextExpiryDate = nextExpiryDate
             self.nextExpiryMiles = nextExpiryMiles
@@ -55,6 +58,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
             programName = try c.decode(String.self, forKey: .programName)
             unitLabel = try c.decode(String.self, forKey: .unitLabel)
             balance = try c.decode(Double.self, forKey: .balance)
+            qualifyingSegments = try c.decodeIfPresent(Double.self, forKey: .qualifyingSegments) ?? 0
             nextExpiryDays = try c.decodeIfPresent(Int.self, forKey: .nextExpiryDays)
             nextExpiryDate = try c.decodeIfPresent(Date.self, forKey: .nextExpiryDate)
             nextExpiryMiles = try c.decodeIfPresent(Double.self, forKey: .nextExpiryMiles)
@@ -84,6 +88,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
     public var topCampaignProgressText: String?
     public var activeCampaignSummaries: [ActiveCampaignSummary]
     public var totalTrackedMiles: Double
+    public var totalTrackedSegments: Double
     public var mileageExpiringWithin90Days: Double
     public var topMileageAccounts: [MileageAccountSummary]
 
@@ -99,6 +104,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         topCampaignProgressText: String? = nil,
         activeCampaignSummaries: [ActiveCampaignSummary] = [],
         totalTrackedMiles: Double = 0,
+        totalTrackedSegments: Double = 0,
         mileageExpiringWithin90Days: Double = 0,
         topMileageAccounts: [MileageAccountSummary] = []
     ) {
@@ -113,6 +119,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         self.topCampaignProgressText = topCampaignProgressText
         self.activeCampaignSummaries = activeCampaignSummaries
         self.totalTrackedMiles = totalTrackedMiles
+        self.totalTrackedSegments = totalTrackedSegments
         self.mileageExpiringWithin90Days = mileageExpiringWithin90Days
         self.topMileageAccounts = topMileageAccounts
     }
@@ -130,6 +137,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         topCampaignProgressText = try c.decodeIfPresent(String.self, forKey: .topCampaignProgressText)
         activeCampaignSummaries = try c.decodeIfPresent([ActiveCampaignSummary].self, forKey: .activeCampaignSummaries) ?? []
         totalTrackedMiles = try c.decodeIfPresent(Double.self, forKey: .totalTrackedMiles) ?? 0
+        totalTrackedSegments = try c.decodeIfPresent(Double.self, forKey: .totalTrackedSegments) ?? 0
         mileageExpiringWithin90Days = try c.decodeIfPresent(Double.self, forKey: .mileageExpiringWithin90Days) ?? 0
         topMileageAccounts = try c.decodeIfPresent([MileageAccountSummary].self, forKey: .topMileageAccounts) ?? []
     }
@@ -171,6 +179,7 @@ public enum WidgetSnapshotStore {
 
         let activeMileage = mileageAccounts.filter { !$0.isDeleted }
         let totalMiles = activeMileage.reduce(0) { $0 + $1.currentBalance }
+        let totalSegments = activeMileage.reduce(0) { $0 + $1.qualifyingSegments }
         let expiring90 = activeMileage.reduce(0) { $0 + $1.expiringMiles(withinDays: 90, now: now) }
         let sortedMileage = activeMileage.sorted { lhs, rhs in
             let lDays = lhs.nextExpiryBatch(now: now)?.daysUntilExpiry(now: now) ?? Int.max
@@ -186,6 +195,7 @@ public enum WidgetSnapshotStore {
                 programName: acc.programName,
                 unitLabel: acc.unitLabel,
                 balance: acc.currentBalance,
+                qualifyingSegments: acc.qualifyingSegments,
                 nextExpiryDays: next?.daysUntilExpiry(now: now),
                 nextExpiryDate: next?.expireDate,
                 nextExpiryMiles: next?.milesAmount
@@ -204,6 +214,7 @@ public enum WidgetSnapshotStore {
             topCampaignProgressText: topCampaign?.campaignProgressSummaryText,
             activeCampaignSummaries: Array(summaries),
             totalTrackedMiles: totalMiles,
+            totalTrackedSegments: totalSegments,
             mileageExpiringWithin90Days: expiring90,
             topMileageAccounts: Array(mileageSummaries)
         )

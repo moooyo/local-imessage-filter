@@ -139,6 +139,7 @@ struct DealListView: View {
                     Text("奖励").tag(OfferKind?.some(.reward))
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
                 .controlSize(.small)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -391,11 +392,11 @@ struct DealListView: View {
         Button(action: onRemove) {
             HStack(spacing: 3) {
                 Image(systemName: icon)
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                 Text(label)
                     .lineLimit(1)
                 Image(systemName: "xmark")
-                    .font(.system(size: 8, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .opacity(0.75)
             }
             .font(.caption2.weight(.medium))
@@ -406,6 +407,7 @@ struct DealListView: View {
         }
         .buttonStyle(.plain)
         .help("点击移除筛选")
+        .accessibilityLabel("移除筛选：\(label)")
     }
 
     @ViewBuilder
@@ -424,7 +426,7 @@ struct DealListView: View {
                     store.hideCompletedInOverview = false
                     store.onlyMyCardIssuers = false
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
             }
         } else if store.selectedDestination == .completed {
             ContentUnavailableView(
@@ -462,12 +464,12 @@ struct DealListView: View {
                         let start = Calendar.current.date(byAdding: .day, value: -7, to: now) ?? now
                         store.startManualRescan(from: start, to: now, mode: .unscannedAndFailed)
                     }
-                    .buttonStyle(.glassProminent)
+                    .buttonStyle(.borderedProminent)
                 }
                 Button("粘贴文本或海报") {
                     store.openQuickImportFromClipboard()
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
             }
         } else {
             ContentUnavailableView(

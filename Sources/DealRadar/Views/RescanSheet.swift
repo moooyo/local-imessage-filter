@@ -72,14 +72,14 @@ struct RescanSheet: View {
                                 Button("打开系统设置") {
                                     MessagesReaderService.openFullDiskAccessSettings()
                                 }
-                                .buttonStyle(.glass)
+                                .buttonStyle(.bordered)
                                 .controlSize(.small)
 
                                 Button("重新检测") {
                                     store.refreshSystemStatus()
                                     refreshEstimate()
                                 }
-                                .buttonStyle(.glass)
+                                .buttonStyle(.bordered)
                                 .controlSize(.small)
                             }
                         }
@@ -90,6 +90,7 @@ struct RescanSheet: View {
                             if isWeChatReady {
                                 Text("已配置密钥 · \(store.weChatConfig.monitoredTargets.count) 个已选群/订阅号")
                                     .font(.caption)
+                                    .monospacedDigit()
                                     .foregroundStyle(.green)
                             } else {
                                 Text("请先在「设置 → 微信监听」填写密钥并勾选群/订阅号")
@@ -104,6 +105,7 @@ struct RescanSheet: View {
                             }
                         }
                         .pickerStyle(.menu)
+                        .monospacedDigit()
                     }
                 }
 
@@ -114,6 +116,7 @@ struct RescanSheet: View {
                         }
                     }
                     .pickerStyle(.menu)
+                    .monospacedDigit()
 
                     if selectedRange == .custom {
                         DatePicker(
@@ -122,12 +125,14 @@ struct RescanSheet: View {
                             in: ...now,
                             displayedComponents: [.date, .hourAndMinute]
                         )
+                        .monospacedDigit()
                         DatePicker(
                             "结束时间",
                             selection: $customEndDate,
                             in: safeStart...now,
                             displayedComponents: [.date, .hourAndMinute]
                         )
+                        .monospacedDigit()
                     }
                 }
 
@@ -157,6 +162,7 @@ struct RescanSheet: View {
                                 ? "将回放 \(store.weChatConfig.monitoredTargets.count) 个已选微信群 / 订阅号在所选时间内的消息（自动跨源去重）"
                                 : "请先在「设置 → 微信监听」配置密钥并勾选监听会话")
                                 .font(.callout.weight(.medium))
+                                .monospacedDigit()
                                 .foregroundStyle(isWeChatReady ? Color.primary : Color.orange)
                         } else {
                             Text("所选时间内约有 \(estimatedCount) 条收到的信息\(selectedScope == .both && isWeChatReady ? " + \(store.weChatConfig.monitoredTargets.count) 个微信会话" : "")")
@@ -165,6 +171,7 @@ struct RescanSheet: View {
                             if estimatedCount > 0 {
                                 Text(estimatedDurationText)
                                     .font(.caption)
+                                    .monospacedDigit()
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -177,10 +184,12 @@ struct RescanSheet: View {
                             if store.settings.isLocalOrLANEndpoint {
                                 Text("当前使用局域网 AI（\(store.settings.clampedCloudBatchSize) 条/批 · \(store.settings.clampedCloudConcurrency) 路并发），数据不出内网。")
                                     .font(.caption)
+                                    .monospacedDigit()
                                     .foregroundStyle(.secondary)
                             } else {
                                 Text("当前使用云端 API（\(store.settings.cloudProvider.displayName) · \(store.settings.clampedCloudBatchSize) 条/批 · \(store.settings.clampedCloudConcurrency) 路并发），批量扫描将把消息发往第三方服务器并消耗额度。")
                                     .font(.caption)
+                                    .monospacedDigit()
                                     .foregroundStyle(.orange)
                             }
                         }
@@ -199,7 +208,8 @@ struct RescanSheet: View {
                 }
                 Spacer()
                 Button("取消") { dismiss() }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("开始扫描") {
                     let (start, end) = resolvedDateRange
                     store.startCombinedRescan(
@@ -211,14 +221,14 @@ struct RescanSheet: View {
                     )
                     dismiss()
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(!canStartScan)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 520)
-        .frame(minHeight: 460, idealHeight: 520, maxHeight: 680)
+        .frame(minWidth: 480, idealWidth: 520, minHeight: 460, idealHeight: 540, maxHeight: 700)
         .onAppear {
             clampCustomDates()
             refreshEstimate()

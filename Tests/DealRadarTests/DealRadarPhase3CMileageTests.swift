@@ -238,12 +238,16 @@ struct DealRadarPhase3CMileageTests {
         #expect(abs(mergedOnMac.currentBalance - 43_200) < 0.001)
         #expect(try await macRepo.loadDirtyMileageAccountIDs().isEmpty)
 
-        // 4. WidgetSnapshot includes mileage totals, 90-day expiring count, and top accounts, and round-trips JSON.
-        let snapshot = WidgetSnapshotStore.buildSnapshot(from: [], mileageAccounts: [mergedOnIOS], now: now)
+        // 4. WidgetSnapshot includes mileage totals, qualifying segments, 90-day expiring count, and top accounts, and round-trips JSON.
+        var widgetAccount = mergedOnIOS
+        widgetAccount.qualifyingSegments = 8.5
+        let snapshot = WidgetSnapshotStore.buildSnapshot(from: [], mileageAccounts: [widgetAccount], now: now)
         #expect(abs(snapshot.totalTrackedMiles - 43_200) < 0.001)
+        #expect(abs(snapshot.totalTrackedSegments - 8.5) < 0.001)
         #expect(abs(snapshot.mileageExpiringWithin90Days - 3500) < 0.001)
         #expect(snapshot.topMileageAccounts.count == 1)
         #expect(snapshot.topMileageAccounts[0].issuerName == "中国国航")
+        #expect(abs(snapshot.topMileageAccounts[0].qualifyingSegments - 8.5) < 0.001)
         #expect(snapshot.topMileageAccounts[0].nextExpiryDays == 40)
 
         let snapURL = iosDir.appendingPathComponent("widget-snapshot.json")

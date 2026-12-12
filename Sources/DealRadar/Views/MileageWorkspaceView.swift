@@ -24,17 +24,17 @@ struct MileageListView: View {
                 ContentUnavailableView {
                     Label("开始追踪航司里程", systemImage: "airplane.circle")
                 } description: {
-                    Text("支持国内三大航 + 吉祥航空（及任意常旅客计划），结合本机登录提取 Token 直连 API 同步与截图核对，统一监控余额与分批过期时间。")
+                    Text("支持国航、东航、南航、吉祥、海航、厦航、国泰、ANA 等常用航司，直连官方 API 同步可用里程、定级航段与分批过期时间。")
                 } actions: {
                     Button("一键添加三大航 + 吉祥") {
                         store.seedDomesticFourAirlines()
                     }
-                    .buttonStyle(.glassProminent)
+                    .buttonStyle(.borderedProminent)
 
                     Button("自定义添加航司") {
                         showAddSheet = true
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -298,6 +298,7 @@ struct MileageAccountDetailView: View {
     @State private var showScreenshotImportSheet = false
     @State private var showEditAccountSheet = false
     @State private var showDeleteAccountConfirm = false
+    @State private var pendingDeleteBatch: MileageExpiryBatch?
     @State private var showResolvedBatches = false
     @State private var showLedger = false
 
@@ -319,6 +320,23 @@ struct MileageAccountDetailView: View {
             .padding(24)
             .frame(maxWidth: 780, alignment: .leading)
         }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    showEditAccountSheet = true
+                } label: {
+                    Label("编辑账户", systemImage: "pencil")
+                }
+                .help("编辑账户信息、定级航段与过期规则")
+
+                Button(role: .destructive) {
+                    showDeleteAccountConfirm = true
+                } label: {
+                    Label("移除航司", systemImage: "trash")
+                }
+                .help("移除该航司里程账户")
+            }
+        }
         .sheet(isPresented: $showWebScraperSheet) {
             AirlineWebScraperSheet(store: store, account: account)
         }
@@ -335,6 +353,27 @@ struct MileageAccountDetailView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("将从追踪列表移除该航司里程账户及其到期批次记录。")
+        }
+        .alert(
+            "确认删除该到期批次？",
+            isPresented: Binding(
+                get: { pendingDeleteBatch != nil },
+                set: { if !$0 { pendingDeleteBatch = nil } }
+            )
+        ) {
+            Button("删除", role: .destructive) {
+                if let batch = pendingDeleteBatch {
+                    store.deleteMileageBatch(accountID: account.id, batchID: batch.id)
+                }
+                pendingDeleteBatch = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingDeleteBatch = nil
+            }
+        } message: {
+            if let batch = pendingDeleteBatch {
+                Text("将删除 \(batch.expireDate.formatted(date: .abbreviated, time: .omitted)) 到期的 \(account.formattedBalance(batch.milesAmount)) 批次记录。")
+            }
         }
     }
 
@@ -380,22 +419,6 @@ struct MileageAccountDetailView: View {
                     }
                 }
                 Spacer(minLength: 8)
-                Menu {
-                    Button("编辑账户", systemImage: "pencil") {
-                        showEditAccountSheet = true
-                    }
-                    Divider()
-                    Button("移除该航司", systemImage: "trash", role: .destructive) {
-                        showDeleteAccountConfirm = true
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("账户管理（编辑 / 移除）")
             }
 
             if let tip = account.preset?.keepAliveTip, !tip.isEmpty {
@@ -467,7 +490,7 @@ struct MileageAccountDetailView: View {
                         systemImage: "key.fill"
                     )
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
                 .controlSize(.small)
 
                 if hasDirectAPI {
@@ -483,7 +506,7 @@ struct MileageAccountDetailView: View {
                             Text(isRefreshing ? "请求 API 中…" : "直连 API 刷新（\(endpointCount)接口）")
                         }
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(isRefreshing)
                 }
@@ -493,7 +516,7 @@ struct MileageAccountDetailView: View {
                 } label: {
                     Label("粘贴截图 / 文本核对", systemImage: "photo.badge.checkmark")
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
 
                 Button {
@@ -504,7 +527,7 @@ struct MileageAccountDetailView: View {
                 } label: {
                     Label("手动校准 / 记一笔", systemImage: "plus.forwardslash.minus")
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
                 .popover(isPresented: $showManualPopover, arrowEdge: .bottom) {
                     manualBalancePopover
@@ -591,7 +614,7 @@ struct MileageAccountDetailView: View {
                                         } label: {
                                             Label("计入本次 API 新增 +\(account.formattedSegments(segGain))", systemImage: "bolt.horizontal.circle.fill")
                                         }
-                                        .buttonStyle(.glassProminent)
+                                        .buttonStyle(.borderedProminent)
                                         .controlSize(.mini)
                                         .fixedSize()
                                     }
@@ -605,7 +628,7 @@ struct MileageAccountDetailView: View {
                                     } label: {
                                         Label("+1 航段", systemImage: "plus.circle.fill")
                                     }
-                                    .buttonStyle(.glassProminent)
+                                    .buttonStyle(.borderedProminent)
                                     .controlSize(.mini)
                                     .fixedSize()
                                 }
@@ -616,7 +639,7 @@ struct MileageAccountDetailView: View {
                                     } label: {
                                         Label("计入本次 API 新增 +\(account.formattedBalance(gain))", systemImage: "bolt.horizontal.circle.fill")
                                     }
-                                    .buttonStyle(.glassProminent)
+                                    .buttonStyle(.borderedProminent)
                                     .controlSize(.mini)
                                     .fixedSize()
                                 }
@@ -624,7 +647,7 @@ struct MileageAccountDetailView: View {
                                 Button("查看详情与进度账本") {
                                     store.navigateToAirlineCampaign(row.id)
                                 }
-                                .buttonStyle(.glass)
+                                .buttonStyle(.bordered)
                                 .controlSize(.mini)
                                 .fixedSize()
                             }
@@ -665,7 +688,7 @@ struct MileageAccountDetailView: View {
                 } label: {
                     Label("添加过期批次", systemImage: "calendar.badge.plus")
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
                 .popover(isPresented: $showAddBatchPopover, arrowEdge: .bottom) {
                     addBatchPopover
@@ -717,19 +740,25 @@ struct MileageAccountDetailView: View {
                                     store.setMileageBatchResolved(accountID: account.id, batchID: batch.id, isResolved: true)
                                 } label: {
                                     Image(systemName: "checkmark.circle")
+                                        .frame(width: 22, height: 22)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .foregroundStyle(.green)
                                 .help("标为已处理 / 已消耗")
+                                .accessibilityLabel("标为已处理")
 
-                                Button {
-                                    store.deleteMileageBatch(accountID: account.id, batchID: batch.id)
+                                Button(role: .destructive) {
+                                    pendingDeleteBatch = batch
                                 } label: {
                                     Image(systemName: "trash")
+                                        .frame(width: 22, height: 22)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .foregroundStyle(.tertiary)
                                 .help("删除该批次")
+                                .accessibilityLabel("删除到期批次")
                             }
                         }
                         .padding(12)
@@ -779,20 +808,26 @@ struct MileageAccountDetailView: View {
                             } label: {
                                 Image(systemName: "arrow.uturn.backward")
                                     .font(.caption)
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(Color.accentColor)
                             .help("恢复为待处理")
+                            .accessibilityLabel("恢复为待处理")
 
-                            Button {
-                                store.deleteMileageBatch(accountID: account.id, batchID: batch.id)
+                            Button(role: .destructive) {
+                                pendingDeleteBatch = batch
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.caption)
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(.tertiary)
                             .help("删除该批次")
+                            .accessibilityLabel("删除到期批次")
                         }
                         .padding(10)
                         .background(.quaternary.opacity(0.18), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -883,6 +918,7 @@ struct MileageAccountDetailView: View {
                 Text("+/- 记一笔").tag(1)
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
             TextField(manualMode == 0 ? "当前可用\(account.unitLabel)" : "增减\(account.unitLabel)（扣减填负数）", text: $manualAmountText)
                 .textFieldStyle(.roundedBorder)
             TextField("备注（如 CA1831 航班入账 / 信用卡转分）", text: $manualNoteText)
@@ -890,7 +926,8 @@ struct MileageAccountDetailView: View {
             HStack {
                 Spacer()
                 Button("取消") { showManualPopover = false }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("保存") {
                     guard let val = parsed else { return }
                     if manualMode == 0 {
@@ -900,7 +937,8 @@ struct MileageAccountDetailView: View {
                     }
                     showManualPopover = false
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(parsed == nil)
             }
         }
@@ -921,13 +959,15 @@ struct MileageAccountDetailView: View {
             HStack {
                 Spacer()
                 Button("取消") { showAddBatchPopover = false }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("添加") {
                     guard let val = parsed, val > 0 else { return }
                     store.saveMileageExpiryBatch(accountID: account.id, expireDate: batchExpireDate, milesAmount: val, note: batchNoteText)
                     showAddBatchPopover = false
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled((parsed ?? 0) <= 0)
             }
         }
@@ -948,7 +988,9 @@ struct AirlineWebScraperSheet: View {
     @State private var urlInputText: String = ""
     @State private var currentURLString: String = ""
     @State private var isLoadingPage: Bool = false
+    @State private var canGoBack: Bool = false
     @State private var isExtracting: Bool = false
+    @State private var showClearSessionConfirm: Bool = false
     @State private var statusMessage: String = "在下方官方页面完成登录并进入「我的里程 / 积分」页，然后点击右上角「完成登录并保存 Token」。"
 
     var body: some View {
@@ -969,47 +1011,56 @@ struct AirlineWebScraperSheet: View {
                 }
                 .frame(minWidth: 260, maxWidth: .infinity)
 
-                Button {
-                    webViewHolder.webView?.goBack()
-                } label: {
-                    Image(systemName: "chevron.left")
-                }
-                .buttonStyle(.glass)
-                .controlSize(.small)
-                .disabled(activeURL == nil)
-
-                Button {
-                    if activeURL == nil {
-                        navigateToInputURL()
-                    } else {
-                        webViewHolder.webView?.reload()
-                    }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.glass)
-                .controlSize(.small)
-                .disabled(activeURL == nil && urlInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                Button {
-                    Task { await saveTokenAndSyncAPI() }
-                } label: {
-                    HStack(spacing: 5) {
-                        if isExtracting {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "key.fill")
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button {
+                            webViewHolder.webView?.goBack()
+                        } label: {
+                            Image(systemName: "chevron.left")
                         }
-                        Text(isExtracting ? "提取 Token 并请求 API…" : "完成登录并保存 Token")
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .disabled(!canGoBack)
+                        .help("返回上一页")
+                        .accessibilityLabel("返回上一页")
+
+                        Button {
+                            if activeURL == nil {
+                                navigateToInputURL()
+                            } else {
+                                webViewHolder.webView?.reload()
+                            }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .disabled(activeURL == nil && urlInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .help("刷新页面")
+                        .accessibilityLabel("刷新页面")
+
+                        Button {
+                            Task { await saveTokenAndSyncAPI() }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isExtracting {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "key.fill")
+                                }
+                                Text(isExtracting ? "提取 Token 并请求 API…" : "完成登录并保存 Token")
+                            }
+                        }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.small)
+                        .disabled(isExtracting || activeURL == nil)
+
+                        Button("关闭") { dismiss() }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                            .keyboardShortcut(.cancelAction)
                     }
                 }
-                .buttonStyle(.glassProminent)
-                .controlSize(.small)
-                .disabled(isExtracting || activeURL == nil)
-
-                Button("关闭") { dismiss() }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
             }
             .padding(12)
 
@@ -1050,23 +1101,8 @@ struct AirlineWebScraperSheet: View {
                 .foregroundStyle(Color.accentColor)
                 .disabled(activeURL == nil && store.directAPIEndpointCount(for: account.issuerName) == 0)
 
-                Button("清除凭证与 Cookie") {
-                    Task {
-                        await AirlineWebScraper.clearSession(for: account.issuerName)
-                        AirlineWebScraper.clearLastCapturedURL(for: account.id)
-                        store.refreshAirlineCredentialCache()
-                        try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .unlinked)
-                        if let portal = account.preset?.mileagePageURL ?? account.preset?.portalURL {
-                            activeURL = portal
-                            urlInputText = portal.absoluteString
-                            webViewHolder.webView?.load(URLRequest(url: portal))
-                        } else {
-                            activeURL = nil
-                            urlInputText = ""
-                            currentURLString = ""
-                        }
-                        statusMessage = "已清除本机 Keychain 凭证与 Cookie，请重新登录。"
-                    }
+                Button("清除凭证与 Cookie", role: .destructive) {
+                    showClearSessionConfirm = true
                 }
                 .buttonStyle(.borderless)
                 .font(.caption)
@@ -1084,7 +1120,8 @@ struct AirlineWebScraperSheet: View {
                     initialURL: initialURL,
                     holder: webViewHolder,
                     currentURLString: $currentURLString,
-                    isLoading: $isLoadingPage
+                    isLoading: $isLoadingPage,
+                    canGoBack: $canGoBack
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -1097,6 +1134,30 @@ struct AirlineWebScraperSheet: View {
             }
         }
         .frame(minWidth: 920, minHeight: 680)
+        .alert("确认清除「\(account.issuerName)」的登录凭证？", isPresented: $showClearSessionConfirm) {
+            Button("清除", role: .destructive) {
+                Task {
+                    await AirlineWebScraper.clearSession(for: account.issuerName)
+                    AirlineWebScraper.clearLastCapturedURL(for: account.id)
+                    store.refreshAirlineCredentialCache()
+                    try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .unlinked)
+                    if let portal = account.preset?.mileagePageURL ?? account.preset?.portalURL {
+                        activeURL = portal
+                        urlInputText = portal.absoluteString
+                        webViewHolder.webView?.load(URLRequest(url: portal))
+                    } else {
+                        activeURL = nil
+                        urlInputText = ""
+                        currentURLString = ""
+                    }
+                    canGoBack = false
+                    statusMessage = "已清除本机 Keychain 凭证与 Cookie，请重新登录。"
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除本机 Keychain 中保存的 Token、已识别接口缓存以及浏览器 Cookie，下次需要重新登录。")
+        }
         .onAppear {
             if let preferred = AirlineWebScraper.preferredTargetURL(for: account) {
                 activeURL = preferred
@@ -1182,9 +1243,10 @@ private struct AirlineEmbeddedWebView: NSViewRepresentable {
     let holder: WebViewHolder
     @Binding var currentURLString: String
     @Binding var isLoading: Bool
+    @Binding var canGoBack: Bool
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(currentURLString: $currentURLString, isLoading: $isLoading)
+        Coordinator(currentURLString: $currentURLString, isLoading: $isLoading, canGoBack: $canGoBack)
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -1203,32 +1265,38 @@ private struct AirlineEmbeddedWebView: NSViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         @Binding var currentURLString: String
         @Binding var isLoading: Bool
+        @Binding var canGoBack: Bool
 
-        init(currentURLString: Binding<String>, isLoading: Binding<Bool>) {
+        init(currentURLString: Binding<String>, isLoading: Binding<Bool>, canGoBack: Binding<Bool>) {
             _currentURLString = currentURLString
             _isLoading = isLoading
+            _canGoBack = canGoBack
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             isLoading = true
             currentURLString = webView.url?.absoluteString ?? ""
+            canGoBack = webView.canGoBack
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             isLoading = false
             currentURLString = webView.url?.absoluteString ?? ""
+            canGoBack = webView.canGoBack
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
             isLoading = false
+            canGoBack = webView.canGoBack
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
             isLoading = false
+            canGoBack = webView.canGoBack
         }
 
         // Open `target="_blank"` links in the same embedded WebView so airline login popups stay inside the sheet.
@@ -1317,7 +1385,8 @@ private struct EditMileageAccountSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("保存") {
                     var updated = account
                     let cleanProgram = programName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1335,12 +1404,13 @@ private struct EditMileageAccountSheet: View {
                     store.updateMileageAccount(updated)
                     dismiss()
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 440, height: 430)
+        .frame(minWidth: 440, idealWidth: 460, minHeight: 450, idealHeight: 500)
     }
 }
 
@@ -1380,6 +1450,7 @@ private struct AddMileageAccountSheet: View {
                 Button("关闭") { dismiss() }
                     .buttonStyle(.glass)
                     .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 14)
@@ -1400,7 +1471,7 @@ private struct AddMileageAccountSheet: View {
                                 )
                                 .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(.glassProminent)
+                            .buttonStyle(.borderedProminent)
                             .disabled(allFeaturedFourAdded)
 
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 8)], spacing: 8) {
@@ -1470,7 +1541,7 @@ private struct AddMileageAccountSheet: View {
                                     )
                                     dismiss()
                                 }
-                                .buttonStyle(.glassProminent)
+                                .buttonStyle(.borderedProminent)
                                 .disabled(customIssuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCustomBalanceInvalid)
                             }
                             if isCustomBalanceInvalid {
@@ -1516,12 +1587,6 @@ private struct MileageSnapshotImportSheet: View {
                         .lineLimit(1)
                 }
                 Spacer()
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.glass)
-                .controlSize(.small)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
@@ -1531,14 +1596,15 @@ private struct MileageSnapshotImportSheet: View {
             if isAnalyzing {
                 VStack(spacing: 12) {
                     ProgressView().controlSize(.large)
-                    Text("正在识别里程余额与分批到期时间…")
+                    Text("正在识别里程余额、定级航段与分批到期时间…")
                         .font(.headline)
                     Button("取消") {
                         parseTask?.cancel()
                         parseTask = nil
                         isAnalyzing = false
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                     .padding(.top, 4)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1553,7 +1619,7 @@ private struct MileageSnapshotImportSheet: View {
                         } label: {
                             Label("读取剪贴板", systemImage: "doc.on.clipboard")
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
 
                         Button {
@@ -1561,7 +1627,7 @@ private struct MileageSnapshotImportSheet: View {
                         } label: {
                             Label("选择截图", systemImage: "photo")
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
 
@@ -1634,18 +1700,20 @@ private struct MileageSnapshotImportSheet: View {
                     HStack {
                         Spacer()
                         Button("取消") { dismiss() }
-                            .buttonStyle(.glass)
+                            .buttonStyle(.bordered)
+                            .keyboardShortcut(.cancelAction)
                         Button("识别并更新余额") {
                             runMileageParse()
                         }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                         .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && imageURLs.isEmpty)
                     }
                 }
                 .padding(20)
             }
         }
-        .frame(width: 480, height: 390)
+        .frame(minWidth: 460, idealWidth: 500, minHeight: 380, idealHeight: 430)
         .onAppear {
             let pasteboard = NSPasteboard.general
             if let image = NSImage(pasteboard: pasteboard), let url = store.persistTempImage(image) {
