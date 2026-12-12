@@ -1175,6 +1175,8 @@ public struct MileageAccountRow: DealRadarGRDBRow {
     public var verifiedAsOf: Date?
     public var estimatedDelta: Double
     public var currentBalance: Double
+    public var qualifyingSegments: Double
+    public var qualifyingMiles: Double
     public var lastActivityAt: Date?
     public var lastSyncSource: String
     public var sessionStatus: String
@@ -1197,6 +1199,8 @@ public struct MileageAccountRow: DealRadarGRDBRow {
         case verifiedAsOf = "verified_as_of"
         case estimatedDelta = "estimated_delta"
         case currentBalance = "current_balance"
+        case qualifyingSegments = "qualifying_segments"
+        case qualifyingMiles = "qualifying_miles"
         case lastActivityAt = "last_activity_at"
         case lastSyncSource = "last_sync_source"
         case sessionStatus = "session_status"
@@ -1220,6 +1224,8 @@ public struct MileageAccountRow: DealRadarGRDBRow {
         self.verifiedAsOf = account.verifiedAsOf
         self.estimatedDelta = account.estimatedDelta
         self.currentBalance = account.currentBalance
+        self.qualifyingSegments = max(0, account.qualifyingSegments)
+        self.qualifyingMiles = max(0, account.qualifyingMiles)
         self.lastActivityAt = account.lastActivityAt
         self.lastSyncSource = account.lastSyncSource.rawValue
         self.sessionStatus = account.sessionStatus.rawValue

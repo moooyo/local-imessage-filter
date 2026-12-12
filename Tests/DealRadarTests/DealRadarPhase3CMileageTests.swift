@@ -701,7 +701,7 @@ struct DealRadarPhase3CMileageTests {
         let schema = CloudJSONSchemaSpec.mileageSnapshot()
         let props = try #require(schema["properties"] as? [String: Any])
         let required = try #require(schema["required"] as? [String])
-        #expect(Set(required) == ["availableBalance", "tierName", "expiringBatches", "summaryNote"])
+        #expect(Set(required) == ["availableBalance", "qualifyingSegments", "qualifyingMiles", "tierName", "expiringBatches", "summaryNote"])
         for field in required {
             let prop = try #require(props[field] as? [String: Any])
             let desc = prop["description"] as? String ?? ""
@@ -882,7 +882,7 @@ struct DealRadarPhase3CMileageTests {
             endpoints: []
         )
         #expect(muCred.hasDirectAPIEndpoints == true)
-        #expect(muCred.effectiveDirectAPIEndpoints.count == 2)
+        #expect(muCred.effectiveDirectAPIEndpoints.count == 3)
 
         MultiAirlineMockProtocol.capturedHeadersByPath = [:]
         MultiAirlineMockProtocol.handler = { req in
@@ -908,6 +908,8 @@ struct DealRadarPhase3CMileageTests {
                   }
                 }
                 """)
+            case "/mumember/api/memberApi/member/calculateRetain":
+                return (200, #"{"resultCode":"A200","data":{"ucPoint":12.5,"upPoint":28000,"umPoint":18500}}"#)
             case "/mumember/api/memberApi/authentication/searchUser":
                 return (200, #"{"resultCode":"A200","data":{"ffpNo":"612345679012","tier":"GOL"}}"#)
             default:
@@ -921,8 +923,10 @@ struct DealRadarPhase3CMileageTests {
             persistUpdatedCookies: false
         )
         if case .success(let snap, let count, _) = muOutcome {
-            #expect(count == 2)
+            #expect(count == 3)
             #expect(snap.availableBalance == 76_500)
+            #expect(snap.qualifyingSegments == 12.5)
+            #expect(snap.qualifyingMiles == 28_000)
             #expect(snap.tierName == "金卡")
             #expect(snap.memberNumberMasked == "****9012")
             // 2100 OLD (not double-counted) + 74400 NEW (BUYPNT perpetual filtered out) = 2 batches
@@ -933,7 +937,7 @@ struct DealRadarPhase3CMileageTests {
             Issue.record("Expected MU adapter refresh success, got \(muOutcome)")
         }
 
-        // --- 3. China Southern (CZ): auto-supplemented endpoints + SKYPEARL-CSRF header reflection + `usefulMileage` & `periodEndDate` + code "11" expiry ---
+        // --- 3. China Southern (CZ): auto-supplemented endpoints + SKYPEARL-CSRF header reflection + `usefulMileage`, `currentUpgradeSegment`, `periodEndDate` + code "11" expiry ---
         let czCred = AirlineAuthSessionCredential(
             issuerName: "中国南方航空",
             cookies: [
@@ -955,7 +959,11 @@ struct DealRadarPhase3CMileageTests {
                     "memberNo": "001234563344",
                     "tierType": "YK",
                     "loyaltyType": "PT",
-                    "memberAccrualInfo": { "usefulMileage": 38900 }
+                    "memberAccrualInfo": {
+                      "usefulMileage": 38900,
+                      "currentUpgradeSegment": 18,
+                      "currentUpgradeMileage": 42500
+                    }
                   }
                 }
                 """)
@@ -984,6 +992,8 @@ struct DealRadarPhase3CMileageTests {
         #expect(MultiAirlineMockProtocol.capturedHeadersByPath["/skypearl/common/top"]?["SKYPEARL-CSRF"] == "csrf_9988")
         if case .success(let snap, _, _) = czOutcome {
             #expect(snap.availableBalance == 38_900)
+            #expect(snap.qualifyingSegments == 18)
+            #expect(snap.qualifyingMiles == 42_500)
             #expect(snap.tierName == "银卡")
             #expect(snap.memberNumberMasked == "****3344")
             #expect(snap.expiringBatches.count == 1)
@@ -1004,14 +1014,14 @@ struct DealRadarPhase3CMileageTests {
             Issue.record("Expected CZ code 11 to trigger .tokenExpired, got \(czExpired)")
         }
 
-        // --- 4. Juneyao Air (HO): `usablePoint` + `expiringRecords` + `ChannelNo` header + `INVALID_TOKEN` expiry ---
+        // --- 4. Juneyao Air (HO): `usablePoint` + `expiringRecords` + `toQuerySegmentDetail` (`segment`) + `ChannelNo` header + `INVALID_TOKEN` expiry ---
         let hoCred = AirlineAuthSessionCredential(
             issuerName: "吉祥航空",
             cookies: [StoredHTTPCookie(name: "HO_SESSION", value: "ho_sess_1", domain: ".juneyaoair.com")],
             authHeaders: ["BlackBox": "td_bb_123"],
             endpoints: []
         )
-        #expect(hoCred.effectiveDirectAPIEndpoints.count == 3)
+        #expect(hoCred.effectiveDirectAPIEndpoints.count == 5)
 
         MultiAirlineMockProtocol.capturedHeadersByPath = [:]
         MultiAirlineMockProtocol.handler = { req in
@@ -1020,6 +1030,10 @@ struct DealRadarPhase3CMileageTests {
                 return (200, #"{"code":"SUCCESS","data":{"usablePoint":2460,"freezePoint":9999}}"#)
             case "/api/accountbff/toCatchExpiringScore":
                 return (200, #"{"code":"SUCCESS","data":{"totalExpiringMiles":320,"expiringRecords":[{"miles":320,"expireDate":"2026-12-31"}]}}"#)
+            case "/api/accountbff/toQuerySegmentDetail":
+                return (200, #"{"code":"SUCCESS","data":{"segment":9}}"#)
+            case "/api/user/accountLevelDetail":
+                return (200, #"{"code":"SUCCESS","data":{"proGradeInfo":{"gradingSegment":9,"proSegment":15},"upGradeInfo":{"nextLevelSegment":20}}}"#)
             case "/api/user/accountBasicInfo":
                 return (200, #"{"code":"SUCCESS","data":{"ffpCardNo":"HO99887766","ffpLevelDesc":"金","ffpStarLevel":4}}"#)
             default:
@@ -1034,8 +1048,9 @@ struct DealRadarPhase3CMileageTests {
         )
         #expect(MultiAirlineMockProtocol.capturedHeadersByPath["/api/accountbff/toQueryMemberRemainScore"]?["ChannelNo"] == "B2C")
         if case .success(let snap, let count, _) = hoOutcome {
-            #expect(count == 3)
+            #expect(count == 5)
             #expect(snap.availableBalance == 2460)
+            #expect(snap.qualifyingSegments == 9)
             #expect(snap.tierName == "金卡")
             #expect(snap.memberNumberMasked == "****7766")
             #expect(snap.expiringBatches.count == 1)
@@ -1125,13 +1140,13 @@ struct DealRadarPhase3CMileageTests {
             Issue.record("Expected HU state==0 to trigger .tokenExpired, got \(huExpired)")
         }
 
-        // --- 2. Xiamen Air (MF): `queryAnnualCumulative` (`generalBalance`) + `queryPointValidDateList` (`validDate`/`balance`) + `user/mem/info` ---
+        // --- 2. Xiamen Air (MF): `queryAnnualCumulative` (`generalBalance`) + `queryPointValidDateList` + `egretClub/my/egret/info` + `user/mem/info` ---
         let mfCred = AirlineAuthSessionCredential(
             issuerName: "厦门航空",
             cookies: [StoredHTTPCookie(name: "MF_TOKEN", value: "mf_tok", domain: ".xiamenair.com")],
             endpoints: []
         )
-        #expect(mfCred.effectiveDirectAPIEndpoints.count == 3)
+        #expect(mfCred.effectiveDirectAPIEndpoints.count == 4)
 
         SecondaryMockProtocol.handler = { req in
             switch req.url?.path {
@@ -1139,6 +1154,8 @@ struct DealRadarPhase3CMileageTests {
                 return (200, #"{"code":0,"result":{"generalBalance":41200,"expiringPoint":1500,"expiringDate":"2026-12-31"}}"#)
             case "/user/points/queryPointValidDateList":
                 return (200, #"{"code":0,"result":[{"validDate":"2026-12-31","balance":1500},{"validDate":"2027-06-30","balance":6200}]}"#)
+            case "/user/egretClub/my/egret/info":
+                return (200, #"{"code":0,"result":{"memberDetail":{"grdType":"银卡","thisYearRatingPoints":16800,"flightSegment":7}}}"#)
             case "/user/mem/info":
                 return (200, #"{"code":0,"result":{"cardNo":"MF8800112233","cardLevelName":"银卡"}}"#)
             default:
@@ -1152,8 +1169,10 @@ struct DealRadarPhase3CMileageTests {
             persistUpdatedCookies: false
         )
         if case .success(let snap, let count, _) = mfOutcome {
-            #expect(count == 3)
+            #expect(count == 4)
             #expect(snap.availableBalance == 41_200)
+            #expect(snap.qualifyingSegments == 7)
+            #expect(snap.qualifyingMiles == 16_800)
             #expect(snap.tierName == "银卡")
             #expect(snap.memberNumberMasked == "****2233")
             #expect(snap.expiringBatches.count == 2)
@@ -1163,15 +1182,17 @@ struct DealRadarPhase3CMileageTests {
             Issue.record("Expected MF adapter refresh success, got \(mfOutcome)")
         }
 
-        // --- 3. Cathay Pacific (CX): `asiaMiles` (ignores `clubPoints`), paired `awardMilesExpiryInfo`, and `activityBucketInfo` ---
+        // --- 3. Cathay Pacific (CX): `asiaMiles` + `clubPoints` + `lifeStatusSectors` + expiry ---
         let cxProfileJSON = #"{"data":{"profile":{"membershipNumber":"1760123456","asiaMiles":88500,"clubPoints":420,"tierCode":"SL"}}}"#
         let cxProfileSnap = AirlineMileageAPIClient.parseResponsePayload(cxProfileJSON, for: "国泰航空", referenceDate: refDate)
         #expect(cxProfileSnap.availableBalance == 88_500)
+        #expect(cxProfileSnap.qualifyingMiles == 420)
         #expect(cxProfileSnap.tierName == "银卡")
         #expect(cxProfileSnap.memberNumberMasked == "****3456")
 
         let cxDetailsJSON = """
         {
+          "lifeStatusSectors": 14,
           "awardMilesExpiryInfo": {
             "firstExpiryDate": "2027-03-31",
             "firstExpiryMiles": 4000,
@@ -1185,6 +1206,7 @@ struct DealRadarPhase3CMileageTests {
         }
         """
         let cxDetailsSnap = AirlineMileageAPIClient.parseResponsePayload(cxDetailsJSON, for: "国泰航空", referenceDate: refDate)
+        #expect(cxDetailsSnap.qualifyingSegments == 14)
         #expect(cxDetailsSnap.expiringBatches.count == 2)
         #expect(cxDetailsSnap.expiringBatches[0].milesAmount == 4000)
         #expect(cxDetailsSnap.expiringBatches[1].milesAmount == 84_500)
@@ -1194,7 +1216,7 @@ struct DealRadarPhase3CMileageTests {
             bodyText: #"{"errors":[{"code":"401","message":"Session expired"}]}"#
         ) == true)
 
-        // --- 4. ANA: `amcmember/api/v1/member` (`mileBalance`, ignores `premiumPoints`/`skyCoin`) + `client_id` header allowlist + `loginStatus == "3"` ---
+        // --- 4. ANA: `amcmember/api/v1/member` (`mileBalance`, `flightCount`, `premiumPoints`) + `client_id` header allowlist + `loginStatus == "3"` ---
         let sanitizedANAHeaders = AirlineMileageAPIClient.sanitizeCapturedHeaders([
             "client_id": "cid_123",
             "client_secret": "csec_456",
@@ -1212,6 +1234,7 @@ struct DealRadarPhase3CMileageTests {
               "amcNumber": "3123456789",
               "serviceStatus": "PLT",
               "mileBalance": 63200,
+              "flightCount": 11,
               "premiumPoints": 52000,
               "skyCoin": 15000,
               "expiringMilesList": [
@@ -1228,6 +1251,8 @@ struct DealRadarPhase3CMileageTests {
             referenceDate: refDate
         )
         #expect(anaSnap.availableBalance == 63_200)
+        #expect(anaSnap.qualifyingSegments == 11)
+        #expect(anaSnap.qualifyingMiles == 52_000)
         #expect(anaSnap.tierName == "白金卡")
         #expect(anaSnap.memberNumberMasked == "****6789")
         #expect(anaSnap.expiringBatches.count == 1)
@@ -1237,6 +1262,46 @@ struct DealRadarPhase3CMileageTests {
             finalURL: nil,
             bodyText: #"{"loginStatus":"3"}"#
         ) == true)
+
+        // --- 5. Text/OCR qualifying segment extraction + GRDB v9 persistence + CloudKit E2EE round-trip ---
+        let ocrSnap = AirlineMileageSMSExtractor.parseTextSnapshot(
+            "中国国航 凤凰知音白金卡 当前可用里程 58,200 公里，定级航段：14.5 航段，定级里程 36,000 公里",
+            defaultIssuer: "中国国航",
+            referenceDate: refDate
+        )
+        #expect(ocrSnap.availableBalance == 58_200)
+        #expect(ocrSnap.qualifyingSegments == 14.5)
+        #expect(ocrSnap.qualifyingMiles == 36_000)
+
+        let (repo, dir) = try makeTempRepository(label: "segments-v9")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let seeded = try await repo.seedPresetMileageAccounts([AirlineMileageCatalog.featuredDomesticFour[0]])
+        let accID = try #require(seeded.first?.id)
+        let saved = try await repo.appendMileageCheckpoint(
+            accountID: accID,
+            balance: 58_200,
+            asOf: refDate,
+            source: .webview,
+            qualifyingSegments: 14.5,
+            qualifyingMiles: 36_000
+        )
+        #expect(saved.qualifyingSegments == 14.5)
+        #expect(saved.qualifyingMiles == 36_000)
+        #expect(saved.formattedSegments() == "14.5 航段")
+
+        let ck = try MileageRecordCodec.encode(account: saved, existingSystemFields: nil)
+        let decoded = try MileageRecordCodec.decode(record: ck)
+        #expect(decoded.qualifyingSegments == 14.5)
+        #expect(decoded.qualifyingMiles == 36_000)
+
+        let segOnlyUpdated = try await repo.updateMileageQualification(
+            accountID: accID,
+            qualifyingSegments: 16,
+            qualifyingMiles: 40_000,
+            source: .webview
+        )
+        #expect(segOnlyUpdated.qualifyingSegments == 16)
+        #expect(segOnlyUpdated.formattedSegments() == "16 航段")
 
         // --- 5. Scheduled auto-refresh throttling & batch summary formatting ---
         var schedCred = huCred

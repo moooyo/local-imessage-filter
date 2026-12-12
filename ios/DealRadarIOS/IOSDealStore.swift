@@ -24,6 +24,7 @@ public final class IOSDealStore {
     public var mileageAccounts: [MileageAccount] = []
     public var directAPIEndpointCountByIssuer: [String: Int] = [:]
     public var recentAPIMileageGainByAccountID: [UUID: Double] = [:]
+    public var recentAPISegmentGainByAccountID: [UUID: Double] = [:]
     public var refreshingMileageAccountID: UUID?
     public var isBatchRefreshingMileage: Bool = false
     public var inspectedDealID: UUID?
@@ -385,6 +386,10 @@ public final class IOSDealStore {
         mileageAccounts.reduce(0) { $0 + $1.currentBalance }
     }
 
+    public var totalTrackedSegments: Double {
+        mileageAccounts.reduce(0) { $0 + $1.qualifyingSegments }
+    }
+
     public var totalMilesExpiringWithin90Days: Double {
         let now = Date()
         return mileageAccounts.reduce(0) { $0 + $1.expiringMiles(withinDays: 90, now: now) }
@@ -432,6 +437,16 @@ public final class IOSDealStore {
         )
     }
 
+    public func creditRecentAPISegmentsToCampaign(accountID: UUID, dealID: UUID) {
+        guard let gain = recentAPISegmentGainByAccountID.removeValue(forKey: accountID), gain > 0 else { return }
+        let issuer = mileageAccounts.first(where: { $0.id == accountID })?.issuerName ?? "航司"
+        addCampaignProgressDelta(
+            dealID,
+            delta: gain,
+            note: "\(issuer) 直连 API 同步新增航段"
+        )
+    }
+
     @discardableResult
     public func silentRefreshMileageAccount(_ accountID: UUID, showToastFeedback: Bool = true) async -> Bool {
         let outcome = await runDirectRefreshForMileageAccount(accountID, showToastFeedback: showToastFeedback)
@@ -454,12 +469,18 @@ public final class IOSDealStore {
         }
 
         let previousVerified = account.verifiedBalance
+        let previousSegments = account.qualifyingSegments
         let hadPriorVerification = (account.verifiedAsOf != nil)
         let outcome = await AirlineMileageAPIClient.refreshDirectly(for: account)
         refreshAirlineCredentialCache()
         switch outcome {
         case .success(let snapshot, let endpointCount, let elapsedMs):
             try? await repository.updateMileageSessionStatus(accountID: accountID, status: .active)
+            if let newSeg = snapshot.qualifyingSegments,
+               (hadPriorVerification || previousSegments > 0),
+               newSeg - previousSegments > 0.05 {
+                recentAPISegmentGainByAccountID[accountID] = newSeg - previousSegments
+            }
             if let balance = snapshot.availableBalance {
                 if let updated = try? await repository.appendMileageCheckpoint(
                     accountID: accountID,
@@ -468,6 +489,8 @@ public final class IOSDealStore {
                     source: .webview,
                     tierName: snapshot.tierName,
                     memberNumberMasked: snapshot.memberNumberMasked,
+                    qualifyingSegments: snapshot.qualifyingSegments,
+                    qualifyingMiles: snapshot.qualifyingMiles,
                     expiringBatches: snapshot.expiringBatches,
                     replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
                     note: "iPhone 直连 API 刷新（\(endpointCount) 个接口 · \(elapsedMs)ms）",
@@ -478,7 +501,32 @@ public final class IOSDealStore {
                     }
                     notifications.reconcileMileageExpiryReminders(for: updated)
                     if showToastFeedback {
-                        showToast("已刷新 \(updated.issuerName)：\(updated.formattedBalance())")
+                        let segText = snapshot.qualifyingSegments != nil ? " · \(updated.formattedSegments())" : ""
+                        showToast("已刷新 \(updated.issuerName)：\(updated.formattedBalance())\(segText)")
+                    }
+                    return outcome
+                }
+            } else if snapshot.qualifyingSegments != nil || snapshot.qualifyingMiles != nil {
+                if var updated = try? await repository.updateMileageQualification(
+                    accountID: accountID,
+                    qualifyingSegments: snapshot.qualifyingSegments,
+                    qualifyingMiles: snapshot.qualifyingMiles,
+                    tierName: snapshot.tierName,
+                    memberNumberMasked: snapshot.memberNumberMasked,
+                    source: .webview
+                ) {
+                    if !snapshot.expiringBatches.isEmpty,
+                       let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
+                           snapshot.expiringBatches,
+                           accountID: accountID,
+                           source: .webview,
+                           replaceBatchesFromSameSource: true
+                       ) {
+                        updated = withBatches
+                    }
+                    notifications.reconcileMileageExpiryReminders(for: updated)
+                    if showToastFeedback {
+                        showToast("已更新 \(updated.issuerName)：\(updated.formattedSegments())")
                     }
                     return outcome
                 }
@@ -697,13 +745,16 @@ public final class IOSDealStore {
                 source: .screenshot,
                 tierName: snapshot.tierName,
                 memberNumberMasked: snapshot.memberNumberMasked,
+                qualifyingSegments: snapshot.qualifyingSegments,
+                qualifyingMiles: snapshot.qualifyingMiles,
                 expiringBatches: snapshot.expiringBatches,
                 replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
                 note: snapshot.summaryNote,
                 sourceLabel: "iPhone 截图识别"
             ) {
                 notifications.reconcileMileageExpiryReminders(for: updated)
-                showToast("已识别更新：\(updated.formattedBalance())")
+                let segText = snapshot.qualifyingSegments != nil ? " · \(updated.formattedSegments())" : ""
+                showToast("已识别更新：\(updated.formattedBalance())\(segText)")
             }
         } else if let delta = snapshot.signedDelta {
             if var (updated, _) = try? await repository.appendMileageDelta(
@@ -713,6 +764,17 @@ public final class IOSDealStore {
                 note: snapshot.summaryNote,
                 sourceLabel: "iPhone 截图识别变动"
             ) {
+                if snapshot.qualifyingSegments != nil || snapshot.qualifyingMiles != nil,
+                   let withQual = try? await repository.updateMileageQualification(
+                       accountID: accountID,
+                       qualifyingSegments: snapshot.qualifyingSegments,
+                       qualifyingMiles: snapshot.qualifyingMiles,
+                       tierName: snapshot.tierName,
+                       memberNumberMasked: snapshot.memberNumberMasked,
+                       source: .screenshot
+                   ) {
+                    updated = withQual
+                }
                 if !snapshot.expiringBatches.isEmpty,
                    let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
                        snapshot.expiringBatches,
@@ -724,6 +786,27 @@ public final class IOSDealStore {
                 notifications.reconcileMileageExpiryReminders(for: updated)
                 let sign = delta >= 0 ? "+" : ""
                 showToast("已识别变动：\(sign)\(updated.formattedBalance(delta))")
+            }
+        } else if snapshot.qualifyingSegments != nil || snapshot.qualifyingMiles != nil {
+            if var updated = try? await repository.updateMileageQualification(
+                accountID: accountID,
+                qualifyingSegments: snapshot.qualifyingSegments,
+                qualifyingMiles: snapshot.qualifyingMiles,
+                tierName: snapshot.tierName,
+                memberNumberMasked: snapshot.memberNumberMasked,
+                source: .screenshot
+            ) {
+                if !snapshot.expiringBatches.isEmpty,
+                   let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
+                       snapshot.expiringBatches,
+                       accountID: accountID,
+                       source: .screenshot,
+                       replaceBatchesFromSameSource: true
+                   ) {
+                    updated = withBatches
+                }
+                notifications.reconcileMileageExpiryReminders(for: updated)
+                showToast("已识别更新：\(updated.formattedSegments())")
             }
         } else if !snapshot.expiringBatches.isEmpty {
             if let updated = try? await repository.upsertParsedMileageExpiryBatches(

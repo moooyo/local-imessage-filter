@@ -9,6 +9,10 @@ extension DealStore {
         mileageAccounts.reduce(0) { $0 + $1.currentBalance }
     }
 
+    public var totalTrackedSegments: Double {
+        mileageAccounts.reduce(0) { $0 + $1.qualifyingSegments }
+    }
+
     public var mileageExpiringSoonAccountCount: Int {
         let now = Date()
         return mileageAccounts.filter { $0.expiringMiles(withinDays: 90, now: now) > 0 }.count
@@ -74,6 +78,18 @@ extension DealStore {
             dealID,
             delta: gain,
             note: "\(issuer) 直连 API 同步新增里程"
+        )
+    }
+
+    /// Credits the positive qualifying-segment delta observed during the latest Direct API refresh onto
+    /// an active airline flight-segment challenge campaign.
+    public func creditRecentAPISegmentsToCampaign(accountID: UUID, dealID: UUID) {
+        guard let gain = recentAPISegmentGainByAccountID.removeValue(forKey: accountID), gain > 0 else { return }
+        let issuer = mileageAccounts.first(where: { $0.id == accountID })?.issuerName ?? "航司"
+        addCampaignProgressDelta(
+            dealID,
+            delta: gain,
+            note: "\(issuer) 直连 API 同步新增航段"
         )
     }
 
@@ -296,13 +312,16 @@ extension DealStore {
                 source: inputSource,
                 tierName: snapshot.tierName,
                 memberNumberMasked: snapshot.memberNumberMasked,
+                qualifyingSegments: snapshot.qualifyingSegments,
+                qualifyingMiles: snapshot.qualifyingMiles,
                 expiringBatches: snapshot.expiringBatches,
                 replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
                 note: snapshot.summaryNote,
                 sourceLabel: imageURLs.isEmpty ? "文本解析" : "截图识别"
             ) {
                 notifications.reconcileMileageExpiryReminders(for: updated)
-                showToast("已更新 \(updated.issuerName)：\(updated.formattedBalance())")
+                let segSuffix = snapshot.qualifyingSegments != nil ? " · \(updated.formattedSegments())" : ""
+                showToast("已更新 \(updated.issuerName)：\(updated.formattedBalance())\(segSuffix)")
             }
         } else if let delta = snapshot.signedDelta {
             if var (updated, _) = try? await repository.appendMileageDelta(
@@ -313,6 +332,17 @@ extension DealStore {
                 note: snapshot.summaryNote,
                 sourceLabel: imageURLs.isEmpty ? "文本解析变动" : "截图识别变动"
             ) {
+                if snapshot.qualifyingSegments != nil || snapshot.qualifyingMiles != nil,
+                   let withQual = try? await repository.updateMileageQualification(
+                       accountID: accountID,
+                       qualifyingSegments: snapshot.qualifyingSegments,
+                       qualifyingMiles: snapshot.qualifyingMiles,
+                       tierName: snapshot.tierName,
+                       memberNumberMasked: snapshot.memberNumberMasked,
+                       source: inputSource
+                   ) {
+                    updated = withQual
+                }
                 if !snapshot.expiringBatches.isEmpty,
                    let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
                        snapshot.expiringBatches,
@@ -324,6 +354,27 @@ extension DealStore {
                 notifications.reconcileMileageExpiryReminders(for: updated)
                 let sign = delta >= 0 ? "+" : ""
                 showToast("已记录 \(updated.issuerName) \(sign)\(updated.formattedBalance(delta))")
+            }
+        } else if snapshot.qualifyingSegments != nil || snapshot.qualifyingMiles != nil {
+            if var updated = try? await repository.updateMileageQualification(
+                accountID: accountID,
+                qualifyingSegments: snapshot.qualifyingSegments,
+                qualifyingMiles: snapshot.qualifyingMiles,
+                tierName: snapshot.tierName,
+                memberNumberMasked: snapshot.memberNumberMasked,
+                source: inputSource
+            ) {
+                if !snapshot.expiringBatches.isEmpty,
+                   let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
+                       snapshot.expiringBatches,
+                       accountID: accountID,
+                       source: inputSource,
+                       replaceBatchesFromSameSource: inputSource == .screenshot
+                   ) {
+                    updated = withBatches
+                }
+                notifications.reconcileMileageExpiryReminders(for: updated)
+                showToast("已更新 \(updated.issuerName)：\(updated.formattedSegments())")
             }
         } else if !snapshot.expiringBatches.isEmpty {
             if let updated = try? await repository.upsertParsedMileageExpiryBatches(
@@ -365,12 +416,18 @@ extension DealStore {
         }
 
         let previousVerified = account.verifiedBalance
+        let previousSegments = account.qualifyingSegments
         let hadPriorVerification = (account.verifiedAsOf != nil)
         let directOutcome = await AirlineMileageAPIClient.refreshDirectly(for: account)
         refreshAirlineCredentialCache()
         switch directOutcome {
         case .success(let snapshot, let endpointCount, let elapsedMs):
             try? await repository.updateMileageSessionStatus(accountID: accountID, status: .active)
+            if let newSeg = snapshot.qualifyingSegments,
+               (hadPriorVerification || previousSegments > 0),
+               newSeg - previousSegments > 0.05 {
+                recentAPISegmentGainByAccountID[accountID] = newSeg - previousSegments
+            }
             if let balance = snapshot.availableBalance {
                 if let updated = try? await repository.appendMileageCheckpoint(
                     accountID: accountID,
@@ -379,6 +436,8 @@ extension DealStore {
                     source: .webview,
                     tierName: snapshot.tierName,
                     memberNumberMasked: snapshot.memberNumberMasked,
+                    qualifyingSegments: snapshot.qualifyingSegments,
+                    qualifyingMiles: snapshot.qualifyingMiles,
                     expiringBatches: snapshot.expiringBatches,
                     replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
                     note: "直连 API 刷新（\(endpointCount) 个接口 · \(elapsedMs)ms）",
@@ -389,7 +448,32 @@ extension DealStore {
                     }
                     notifications.reconcileMileageExpiryReminders(for: updated)
                     if showToastFeedback {
-                        showToast("已直连 API 刷新 \(updated.issuerName)：\(updated.formattedBalance())（\(elapsedMs)ms）")
+                        let segText = snapshot.qualifyingSegments != nil ? " · \(updated.formattedSegments())" : ""
+                        showToast("已直连 API 刷新 \(updated.issuerName)：\(updated.formattedBalance())\(segText)（\(elapsedMs)ms）")
+                    }
+                    return directOutcome
+                }
+            } else if snapshot.qualifyingSegments != nil || snapshot.qualifyingMiles != nil {
+                if var updated = try? await repository.updateMileageQualification(
+                    accountID: accountID,
+                    qualifyingSegments: snapshot.qualifyingSegments,
+                    qualifyingMiles: snapshot.qualifyingMiles,
+                    tierName: snapshot.tierName,
+                    memberNumberMasked: snapshot.memberNumberMasked,
+                    source: .webview
+                ) {
+                    if !snapshot.expiringBatches.isEmpty,
+                       let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
+                           snapshot.expiringBatches,
+                           accountID: accountID,
+                           source: .webview,
+                           replaceBatchesFromSameSource: true
+                       ) {
+                        updated = withBatches
+                    }
+                    notifications.reconcileMileageExpiryReminders(for: updated)
+                    if showToastFeedback {
+                        showToast("已直连 API 更新 \(updated.issuerName)：\(updated.formattedSegments())（\(elapsedMs)ms）")
                     }
                     return directOutcome
                 }

@@ -265,6 +265,14 @@ enum CloudJSONSchemaSpec {
                     "type": ["number", "null"],
                     "description": "当前可用里程/积分总数（纯数字，严禁把卡号、年份、定级航段当成可用余额；无法确定填 null）"
                 ],
+                "qualifyingSegments": [
+                    "type": ["number", "null"],
+                    "description": "当前已累计定级航段数（纯数字，可含 0.5 小数；严禁把升级目标航段当成当前已完成航段；无法确定填 null）"
+                ],
+                "qualifyingMiles": [
+                    "type": ["number", "null"],
+                    "description": "当前已累计定级里程/升级积分/会籍积分（纯数字；无法确定填 null）"
+                ],
                 "tierName": [
                     "type": "string",
                     "description": "会员等级名称，如 普卡、银卡、金卡、白金卡，未知填空字符串"
@@ -276,10 +284,10 @@ enum CloudJSONSchemaSpec {
                 ],
                 "summaryNote": [
                     "type": "string",
-                    "description": "一句简短简体中文摘要，说明识别到的里程余额或到期批次"
+                    "description": "一句简短简体中文摘要，说明识别到的里程余额、航段或到期批次"
                 ]
             ],
-            "required": ["availableBalance", "tierName", "expiringBatches", "summaryNote"]
+            "required": ["availableBalance", "qualifyingSegments", "qualifyingMiles", "tierName", "expiringBatches", "summaryNote"]
         ]
     }
 

@@ -151,6 +151,8 @@ extension DealRepository {
         source: MileageSyncSource,
         tierName: String? = nil,
         memberNumberMasked: String? = nil,
+        qualifyingSegments: Double? = nil,
+        qualifyingMiles: Double? = nil,
         expiringBatches: [ParsedMileageExpiryBatch] = [],
         replaceBatchesFromSameSource: Bool = false,
         note: String = "",
@@ -189,6 +191,12 @@ extension DealRepository {
             if let memberNumberMasked, !memberNumberMasked.isEmpty {
                 account.memberNumberMasked = memberNumberMasked
             }
+            if let qualifyingSegments, qualifyingSegments.isFinite, qualifyingSegments >= 0 {
+                account.qualifyingSegments = qualifyingSegments
+            }
+            if let qualifyingMiles, qualifyingMiles.isFinite, qualifyingMiles >= 0 {
+                account.qualifyingMiles = qualifyingMiles
+            }
             let truncatedAsOf = CampaignProgressEvent.truncateToWholeSecond(asOf)
             if account.lastActivityAt == nil || (truncatedAsOf > (account.lastActivityAt ?? .distantPast) && abs(balance - previousVerified) > 0.5) {
                 account.lastActivityAt = truncatedAsOf
@@ -216,6 +224,50 @@ extension DealRepository {
                 }
             }
 
+            try Self.markMileageDirty(accountID: accountID, dirty: true, in: db)
+            return try Self.hydrateMileageAccount(id: accountID, in: db) ?? account
+        }
+        broadcast(.mileageAccountsChanged(ids: [accountID], origin: .localUser))
+        return updated
+    }
+
+    /// Updates qualifying flight segments and/or qualifying miles independently when a snapshot
+    /// reports elite qualification progress without a new spendable mileage balance checkpoint.
+    @discardableResult
+    public func updateMileageQualification(
+        accountID: UUID,
+        qualifyingSegments: Double? = nil,
+        qualifyingMiles: Double? = nil,
+        tierName: String? = nil,
+        memberNumberMasked: String? = nil,
+        source: MileageSyncSource
+    ) async throws -> MileageAccount {
+        let nodeID = self.nodeID
+        let updated: MileageAccount = try await dbPool.write { db in
+            guard var account = try Self.hydrateMileageAccount(id: accountID, in: db) else {
+                throw DealRepositoryError.dealNotFound(accountID)
+            }
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+            if let qualifyingSegments, qualifyingSegments.isFinite, qualifyingSegments >= 0 {
+                account.qualifyingSegments = qualifyingSegments
+            }
+            if let qualifyingMiles, qualifyingMiles.isFinite, qualifyingMiles >= 0 {
+                account.qualifyingMiles = qualifyingMiles
+            }
+            if let tierName, !tierName.isEmpty {
+                account.tierName = tierName
+            }
+            if let memberNumberMasked, !memberNumberMasked.isEmpty {
+                account.memberNumberMasked = memberNumberMasked
+            }
+            account.lastSyncSource = source
+            if source == .webview {
+                account.sessionStatus = .active
+            }
+            account.updatedAt = now
+            account.hlcTimestamp = hlc.encodedString
+            try MileageAccountRow(from: account).save(db)
             try Self.markMileageDirty(accountID: accountID, dirty: true, in: db)
             return try Self.hydrateMileageAccount(id: accountID, in: db) ?? account
         }
@@ -839,6 +891,8 @@ extension DealRepository {
             verifiedAsOf: row.verifiedAsOf,
             estimatedDelta: row.estimatedDelta,
             currentBalance: row.currentBalance,
+            qualifyingSegments: row.qualifyingSegments,
+            qualifyingMiles: row.qualifyingMiles,
             lastActivityAt: row.lastActivityAt,
             lastSyncSource: MileageSyncSource(rawValue: row.lastSyncSource) ?? .manual,
             sessionStatus: MileageSessionStatus(rawValue: row.sessionStatus) ?? .unlinked,

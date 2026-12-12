@@ -10,19 +10,27 @@ struct GenerableMileageSnapshot {
     @Guide(description: "当前可用里程/积分总数（纯数字，无法确定时为 -1）")
     var availableBalance: Double
 
+    @Guide(description: "当前已累计定级航段数（纯数字，可含 0.5 小数，无法确定时为 -1）")
+    var qualifyingSegments: Double
+
+    @Guide(description: "当前已累计定级里程/升级积分（纯数字，无法确定时为 -1）")
+    var qualifyingMiles: Double
+
     @Guide(description: "会员等级名称，如 普卡、银卡、金卡、白金卡，未知填空")
     var tierName: String
 
     @Guide(description: "即将到期批次列表，每项格式严格为 'YYYY-MM-DD:数量'，例如 '2026-12-31:3200'；无到期批次时为空数组")
     var expiringBatches: [String]
 
-    @Guide(description: "简短中文摘要，说明抓取到的余额或到期信息")
+    @Guide(description: "简短中文摘要，说明抓取到的余额、航段或到期信息")
     var summaryNote: String
 }
 #endif
 
 struct CloudMileageSnapshotPayload: Decodable {
     let availableBalance: Double?
+    let qualifyingSegments: Double?
+    let qualifyingMiles: Double?
     let tierName: String?
     let expiringBatches: [String]?
     let summaryNote: String?
@@ -35,6 +43,8 @@ extension AIAnalyzerService {
     static func mergeMileageSnapshot(
         deterministic: ParsedMileageSnapshot,
         availableBalance: Double?,
+        qualifyingSegments: Double? = nil,
+        qualifyingMiles: Double? = nil,
         tierName: String?,
         expiringBatches: [String],
         summaryNote: String?
@@ -44,6 +54,16 @@ extension AIAnalyzerService {
            let balance = availableBalance,
            balance.isFinite, balance >= 0, balance <= 100_000_000 {
             merged.availableBalance = balance
+        }
+        if merged.qualifyingSegments == nil,
+           let segments = qualifyingSegments,
+           segments.isFinite, segments >= 0, segments <= 5000 {
+            merged.qualifyingSegments = segments
+        }
+        if merged.qualifyingMiles == nil,
+           let qMiles = qualifyingMiles,
+           qMiles.isFinite, qMiles >= 0, qMiles <= 100_000_000 {
+            merged.qualifyingMiles = qMiles
         }
         if (merged.tierName ?? "").isEmpty,
            let tier = tierName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -127,15 +147,17 @@ extension AIAnalyzerService {
             let systemPrompt = """
             你是精准的航司里程账单解析器，严禁编造原文或截图中未出现的数字或日期。
             严格只返回合法 JSON 对象，不要包含 Markdown 代码块或任何多余说明：
-            {"availableBalance": 数字或null, "tierName": "等级或空字符串", "expiringBatches": ["YYYY-MM-DD:数量"], "summaryNote": "简短中文摘要"}
+            {"availableBalance": 数字或null, "qualifyingSegments": 数字或null, "qualifyingMiles": 数字或null, "tierName": "等级或空字符串", "expiringBatches": ["YYYY-MM-DD:数量"], "summaryNote": "简短中文摘要"}
             字段规范：
             - availableBalance：当前可用总里程/积分（纯数字，严禁把卡号、年份、定级航段当成可用余额；无法确定填 null）。
+            - qualifyingSegments：当前已累计定级航段数（纯数字，可含小数如 8.5；严禁把目标升级航段当成已完成航段；无法确定填 null）。
+            - qualifyingMiles：当前已累计定级里程/升级积分/会籍积分（纯数字，无法确定填 null）。
             - tierName：会员等级（如 普卡/银卡/金卡/白金卡，未知填空字符串）。
             - expiringBatches：即将过期的里程批次，每条严格输出 'YYYY-MM-DD:数量'（若只写了年月如 2026年12月，输出当月最后一天如 '2026-12-31:数量'）；无到期批次为空数组。
             - summaryNote：一句简洁简体中文摘要。
             """
             let bodyText = truncated.isEmpty
-                ? "请直接读取截图中的可用里程余额、会员等级与即将到期里程批次。"
+                ? "请直接读取截图中的可用里程余额、定级航段、会员等级与即将到期里程批次。"
                 : "原文 / OCR 识别文字：\n\(truncated)"
             let userPrompt = """
             目标航司：\(account.issuerName)（\(account.programName)，单位：\(account.unitLabel)）。
@@ -156,6 +178,8 @@ extension AIAnalyzerService {
                 return Self.mergeMileageSnapshot(
                     deterministic: deterministic,
                     availableBalance: payload.availableBalance,
+                    qualifyingSegments: payload.qualifyingSegments,
+                    qualifyingMiles: payload.qualifyingMiles,
                     tierName: payload.tierName,
                     expiringBatches: payload.expiringBatches ?? [],
                     summaryNote: payload.summaryNote
@@ -175,8 +199,10 @@ extension AIAnalyzerService {
             目标航司：\(account.issuerName)（\(account.programName)，单位：\(account.unitLabel)）。
             请只提取原文中明确出现的：
             1) 当前可用总里程/积分（纯数字，不要把卡号、年份、定级航段当成可用余额；不确定填 -1）
-            2) 会员等级（如 普卡/银卡/金卡/白金卡）
-            3) 即将过期的里程批次，每条严格输出 'YYYY-MM-DD:数量'（若只写了年月如 2026年12月，输出当月最后一天如 '2026-12-31:数量'）
+            2) 当前已累计定级航段数（纯数字，可含小数；不确定填 -1）
+            3) 当前已累计定级里程/升级积分（纯数字；不确定填 -1）
+            4) 会员等级（如 普卡/银卡/金卡/白金卡）
+            5) 即将过期的里程批次，每条严格输出 'YYYY-MM-DD:数量'（若只写了年月如 2026年12月，输出当月最后一天如 '2026-12-31:数量'）
 
             原文：
             \(truncated)
@@ -188,6 +214,8 @@ extension AIAnalyzerService {
                 return Self.mergeMileageSnapshot(
                     deterministic: deterministic,
                     availableBalance: gen.availableBalance >= 0 ? gen.availableBalance : nil,
+                    qualifyingSegments: gen.qualifyingSegments >= 0 ? gen.qualifyingSegments : nil,
+                    qualifyingMiles: gen.qualifyingMiles >= 0 ? gen.qualifyingMiles : nil,
                     tierName: gen.tierName,
                     expiringBatches: gen.expiringBatches,
                     summaryNote: gen.summaryNote

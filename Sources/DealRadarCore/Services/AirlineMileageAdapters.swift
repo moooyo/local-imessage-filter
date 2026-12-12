@@ -222,11 +222,13 @@ enum AirlineAdapterParsingHelpers {
     }
 
     /// Merges multiple per-endpoint snapshots collected in a single refresh cycle.
-    /// Preserves the first non-nil authoritative balance, tier, and masked card number,
+    /// Preserves the first non-nil authoritative balance, qualifying segments/miles, tier, and masked card number,
     /// and unions expiry batches deduplicated by calendar day.
     static func mergeSnapshots(_ snapshots: [ParsedMileageSnapshot], issuerName: String) -> ParsedMileageSnapshot {
         var balance: Double?
         var delta: Double?
+        var qualifyingSegments: Double?
+        var qualifyingMiles: Double?
         var tierName: String?
         var memberMasked: String?
         var allBatches: [ParsedMileageExpiryBatch] = []
@@ -237,6 +239,12 @@ enum AirlineAdapterParsingHelpers {
             }
             if delta == nil, let d = snap.signedDelta {
                 delta = d
+            }
+            if qualifyingSegments == nil, let seg = snap.qualifyingSegments {
+                qualifyingSegments = seg
+            }
+            if qualifyingMiles == nil, let qm = snap.qualifyingMiles {
+                qualifyingMiles = qm
             }
             if (tierName ?? "").isEmpty, let t = snap.tierName, !t.isEmpty {
                 tierName = t
@@ -252,6 +260,12 @@ enum AirlineAdapterParsingHelpers {
         if let balance {
             parts.append("余额 \(Int(balance.rounded()))")
         }
+        if let qualifyingSegments {
+            let segStr = abs(qualifyingSegments.rounded() - qualifyingSegments) < 0.05
+                ? "\(Int(qualifyingSegments.rounded()))"
+                : String(format: "%.1f", qualifyingSegments)
+            parts.append("\(segStr) 航段")
+        }
         if !mergedBatches.isEmpty {
             parts.append("\(mergedBatches.count) 批到期明细")
         }
@@ -263,6 +277,8 @@ enum AirlineAdapterParsingHelpers {
             memberNumberMasked: memberMasked,
             availableBalance: balance,
             signedDelta: delta,
+            qualifyingSegments: qualifyingSegments,
+            qualifyingMiles: qualifyingMiles,
             expiringBatches: mergedBatches,
             summaryNote: parts.joined(separator: " · ")
         )
@@ -322,6 +338,19 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.number(from: body["mileageBalance"])
             ?? AirlineAdapterParsingHelpers.number(from: body["availableMileage"])
 
+        let qualifyingSegments = AirlineAdapterParsingHelpers.number(from: body["qualifyingSegments"])
+            ?? AirlineAdapterParsingHelpers.number(from: body["upgradeSegments"])
+            ?? AirlineAdapterParsingHelpers.number(from: body["yearSegment"])
+            ?? AirlineAdapterParsingHelpers.number(from: body["segmentCount"])
+            ?? AirlineAdapterParsingHelpers.number(from: body["eliteSegments"])
+            ?? AirlineAdapterParsingHelpers.number(from: body["flightSegments"])
+            ?? AirlineAdapterParsingHelpers.number(from: body["segments"])
+
+        let qualifyingMiles = AirlineAdapterParsingHelpers.number(from: body["qualifyingMileage"])
+            ?? AirlineAdapterParsingHelpers.number(from: body["upgradeMileage"])
+            ?? AirlineAdapterParsingHelpers.number(from: body["yearMileage"])
+            ?? AirlineAdapterParsingHelpers.number(from: body["eliteMileage"])
+
         let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
             AirlineAdapterParsingHelpers.string(from: body["memberNumber"])
                 ?? AirlineAdapterParsingHelpers.string(from: body["cardNo"])
@@ -379,6 +408,8 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             tierName: tierName,
             memberNumberMasked: memberMasked,
             availableBalance: balance,
+            qualifyingSegments: qualifyingSegments,
+            qualifyingMiles: qualifyingMiles,
             expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
         )
         return snap.hasUsefulData ? snap : nil
@@ -408,12 +439,15 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
     public let endpointMatchPatterns = [
         "/mumember/api/memberapi/member/retrievecalcualteupgradapoint",
         "/mumember/api/memberapi/member/retrieveaccountsummary",
+        "/mumember/api/memberapi/member/calculateretain",
+        "/mumember/api/memberapi/member/calculateupgrade",
         "/mumember/api/memberapi/authentication/searchuser",
         "/mumember/api/memberapi/member/querypointactivitydetail",
         "/portal/v3/member/searchuser"
     ]
 
     public static let accountSummaryURL = "https://www.ceair.com/mumember/api/memberApi/member/retrieveCalcualteUpgradaPoint"
+    public static let calculateRetainURL = "https://www.ceair.com/mumember/api/memberApi/member/calculateRetain"
     public static let searchUserURL = "https://www.ceair.com/mumember/api/memberApi/authentication/searchUser"
 
     public init() {}
@@ -431,6 +465,13 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
                 requestBody: "{}",
                 contentType: "application/json;charset=UTF-8",
                 extraHeaders: ["Referer": "https://www.ceair.com/easternmiles/zh/integralDetails.html"]
+            ),
+            AirlineCapturedEndpoint(
+                urlString: Self.calculateRetainURL,
+                method: "POST",
+                requestBody: "{}",
+                contentType: "application/json;charset=UTF-8",
+                extraHeaders: ["Referer": "https://www.ceair.com/easternmiles/zh/index.html"]
             ),
             AirlineCapturedEndpoint(
                 urlString: Self.searchUserURL,
@@ -475,6 +516,12 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.number(from: summary["remainConsumePoint"])
             ?? AirlineAdapterParsingHelpers.number(from: summary["availablePoint"])
             ?? AirlineAdapterParsingHelpers.number(from: summary["usablePoint"])
+
+        // `calculateRetain` / `calculateUpgrade` returns EQS (`ucPoint`) and EQP (`upPoint`).
+        let qualifyingSegments = AirlineAdapterParsingHelpers.number(from: dataDict["ucPoint"])
+            ?? AirlineAdapterParsingHelpers.number(from: summary["ucPoint"])
+        let qualifyingMiles = AirlineAdapterParsingHelpers.number(from: dataDict["upPoint"])
+            ?? AirlineAdapterParsingHelpers.number(from: summary["upPoint"])
 
         let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
             AirlineAdapterParsingHelpers.string(from: dataDict["ffpNo"])
@@ -551,6 +598,8 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
             tierName: tierName,
             memberNumberMasked: memberMasked,
             availableBalance: balance,
+            qualifyingSegments: qualifyingSegments,
+            qualifyingMiles: qualifyingMiles,
             expiringBatches: batches
         )
         return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
@@ -669,6 +718,11 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.number(from: data["usefulMileage"])
             ?? AirlineAdapterParsingHelpers.number(from: data["availableMileage"])
 
+        let qualifyingSegments = AirlineAdapterParsingHelpers.number(from: accrual?["currentUpgradeSegment"])
+            ?? AirlineAdapterParsingHelpers.number(from: data["currentUpgradeSegment"])
+        let qualifyingMiles = AirlineAdapterParsingHelpers.number(from: accrual?["currentUpgradeMileage"])
+            ?? AirlineAdapterParsingHelpers.number(from: data["currentUpgradeMileage"])
+
         let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
             AirlineAdapterParsingHelpers.string(from: data["memberNo"])
         )
@@ -701,6 +755,8 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
             tierName: tierName,
             memberNumberMasked: memberMasked,
             availableBalance: balance,
+            qualifyingSegments: qualifyingSegments,
+            qualifyingMiles: qualifyingMiles,
             expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
         )
         return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
@@ -735,6 +791,7 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
     public let endpointMatchPatterns = [
         "/api/accountbff/toquerymemberremainscore",
         "/api/accountbff/tocatchexpiringscore",
+        "/api/accountbff/toquerysegmentdetail",
         "/api/user/accountbasicinfo",
         "/api/user/accountasset",
         "/api/user/accountleveldetail"
@@ -742,6 +799,8 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
 
     public static let remainScoreURL = "https://www.juneyaoair.com/api/accountbff/toQueryMemberRemainScore"
     public static let expiringScoreURL = "https://www.juneyaoair.com/api/accountbff/toCatchExpiringScore"
+    public static let segmentDetailURL = "https://www.juneyaoair.com/api/accountbff/toQuerySegmentDetail"
+    public static let levelDetailURL = "https://www.juneyaoair.com/api/user/accountLevelDetail"
     public static let basicInfoURL = "https://www.juneyaoair.com/api/user/accountBasicInfo"
 
     public init() {}
@@ -770,6 +829,20 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
                 urlString: Self.expiringScoreURL,
                 method: "POST",
                 requestBody: expiryBody,
+                contentType: "application/json",
+                extraHeaders: headers
+            ),
+            AirlineCapturedEndpoint(
+                urlString: Self.segmentDetailURL,
+                method: "POST",
+                requestBody: emptyBody,
+                contentType: "application/json",
+                extraHeaders: headers
+            ),
+            AirlineCapturedEndpoint(
+                urlString: Self.levelDetailURL,
+                method: "POST",
+                requestBody: emptyBody,
                 contentType: "application/json",
                 extraHeaders: headers
             ),
@@ -830,6 +903,12 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
         let balance = AirlineAdapterParsingHelpers.number(from: data["usablePoint"])
             ?? AirlineAdapterParsingHelpers.number(from: data["score"])
 
+        // `toQuerySegmentDetail` returns rolling 12-month `segment`; `accountLevelDetail` returns `proGradeInfo.gradingSegment`.
+        let proGrade = data["proGradeInfo"] as? [String: Any]
+        let qualifyingSegments = AirlineAdapterParsingHelpers.number(from: data["segment"])
+            ?? AirlineAdapterParsingHelpers.number(from: proGrade?["gradingSegment"])
+            ?? AirlineAdapterParsingHelpers.number(from: data["gradingSegment"])
+
         let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
             AirlineAdapterParsingHelpers.string(from: data["ffpCardNo"])
                 ?? AirlineAdapterParsingHelpers.string(from: data["cardNo"])
@@ -862,6 +941,7 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
             tierName: tierName,
             memberNumberMasked: memberMasked,
             availableBalance: balance,
+            qualifyingSegments: qualifyingSegments,
             expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
         )
         return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
@@ -944,6 +1024,15 @@ public struct HainanAirMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.number(from: memberDict["availablePoints"])
             ?? AirlineAdapterParsingHelpers.number(from: memberDict["usablePoints"])
 
+        let qualifyingSegments = AirlineAdapterParsingHelpers.number(from: memberDict["qualifyingSegments"])
+            ?? AirlineAdapterParsingHelpers.number(from: memberDict["upgradeSegments"])
+            ?? AirlineAdapterParsingHelpers.number(from: memberDict["flightSegment"])
+            ?? AirlineAdapterParsingHelpers.number(from: memberDict["segment"])
+            ?? AirlineAdapterParsingHelpers.number(from: memberDict["segments"])
+        let qualifyingMiles = AirlineAdapterParsingHelpers.number(from: memberDict["qualifyingPoints"])
+            ?? AirlineAdapterParsingHelpers.number(from: memberDict["upgradePoints"])
+            ?? AirlineAdapterParsingHelpers.number(from: memberDict["qualifyingMileage"])
+
         let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
             AirlineAdapterParsingHelpers.string(from: memberDict["CID"])
                 ?? AirlineAdapterParsingHelpers.string(from: memberDict["cid"])
@@ -972,6 +1061,8 @@ public struct HainanAirMileageAdapter: AirlineMileageAdapter {
             tierName: tierName,
             memberNumberMasked: memberMasked,
             availableBalance: balance,
+            qualifyingSegments: qualifyingSegments,
+            qualifyingMiles: qualifyingMiles,
             expiringBatches: batches
         )
         return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
@@ -991,12 +1082,14 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
     public let endpointMatchPatterns = [
         "/user/points/queryannualcumulative",
         "/user/points/querypointvaliddatelist",
+        "/user/egretclub/my/egret/info",
         "/user/mem/info",
         "/user/ffpclub/getoutline"
     ]
 
     public static let annualCumulativeURL = "https://ffp.xiamenair.com/user/points/queryAnnualCumulative"
     public static let validDateListURL = "https://ffp.xiamenair.com/user/points/queryPointValidDateList"
+    public static let egretInfoURL = "https://ffp.xiamenair.com/user/egretClub/my/egret/info"
     public static let memberInfoURL = "https://ffp.xiamenair.com/user/mem/info?requireToken=true"
 
     public init() {}
@@ -1015,6 +1108,11 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
             ),
             AirlineCapturedEndpoint(
                 urlString: Self.validDateListURL,
+                method: "GET",
+                extraHeaders: headers
+            ),
+            AirlineCapturedEndpoint(
+                urlString: Self.egretInfoURL,
                 method: "GET",
                 extraHeaders: headers
             ),
@@ -1072,18 +1170,30 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
             )
         }
 
-        // Case B: `queryAnnualCumulative`, `user/mem/info`, or `FfpClub/getOutline` (`result` or `data` dictionary).
+        // Case B: `queryAnnualCumulative`, `egretClub/my/egret/info`, `user/mem/info`, or `FfpClub/getOutline`.
         let payload = (root["result"] as? [String: Any])
             ?? (root["data"] as? [String: Any])
             ?? root
+        let memberDetail = (payload["memberDetail"] as? [String: Any]) ?? payload
 
         let balance = AirlineAdapterParsingHelpers.number(from: payload["generalBalance"])
             ?? AirlineAdapterParsingHelpers.number(from: payload["availablePoint"])
             ?? AirlineAdapterParsingHelpers.number(from: payload["usablePoint"])
             ?? AirlineAdapterParsingHelpers.number(from: payload["pointBalance"])
 
+        let qualifyingSegments = AirlineAdapterParsingHelpers.number(from: memberDetail["qualifyingSegments"])
+            ?? AirlineAdapterParsingHelpers.number(from: memberDetail["upgradeSegment"])
+            ?? AirlineAdapterParsingHelpers.number(from: memberDetail["flightSegment"])
+            ?? AirlineAdapterParsingHelpers.number(from: memberDetail["segment"])
+            ?? AirlineAdapterParsingHelpers.number(from: payload["segment"])
+
+        let qualifyingMiles = AirlineAdapterParsingHelpers.number(from: memberDetail["thisYearRatingPoints"])
+            ?? AirlineAdapterParsingHelpers.number(from: memberDetail["ratingPoints"])
+            ?? AirlineAdapterParsingHelpers.number(from: payload["qualifyingPoints"])
+
         let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
             AirlineAdapterParsingHelpers.string(from: payload["cardNo"])
+                ?? AirlineAdapterParsingHelpers.string(from: memberDetail["cardNo"])
                 ?? AirlineAdapterParsingHelpers.string(from: payload["ffpNo"])
                 ?? AirlineAdapterParsingHelpers.string(from: payload["cid"])
                 ?? AirlineAdapterParsingHelpers.string(from: payload["memberNo"])
@@ -1092,6 +1202,7 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
         let rawTier = AirlineAdapterParsingHelpers.string(from: payload["cardLevelName"])
             ?? AirlineAdapterParsingHelpers.string(from: payload["levelName"])
             ?? AirlineAdapterParsingHelpers.string(from: payload["tierName"])
+            ?? AirlineAdapterParsingHelpers.string(from: memberDetail["grdType"])
             ?? AirlineAdapterParsingHelpers.string(from: payload["cardLevel"])
         let tierName = rawTier.flatMap(mapTier)
 
@@ -1111,6 +1222,8 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
             tierName: tierName,
             memberNumberMasked: memberMasked,
             availableBalance: balance,
+            qualifyingSegments: qualifyingSegments,
+            qualifyingMiles: qualifyingMiles,
             expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
         )
         return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
@@ -1185,11 +1298,20 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
             ?? (data["memberProfile"] as? [String: Any])
             ?? data
 
-        // Strictly use `asiaMiles` / `awardMiles` — never `clubPoints`, `statusPoints`, or `lifeStatusMiles`.
+        // Strictly use `asiaMiles` / `awardMiles` for spendable balance; capture `clubPoints`/`statusPoints` & sectors as qualification metrics.
         let balance = AirlineAdapterParsingHelpers.number(from: profile["asiaMiles"])
             ?? AirlineAdapterParsingHelpers.number(from: data["asiaMiles"])
             ?? AirlineAdapterParsingHelpers.number(from: profile["awardMiles"])
             ?? AirlineAdapterParsingHelpers.number(from: data["availableMiles"])
+
+        let qualifyingSegments = AirlineAdapterParsingHelpers.number(from: profile["qualifyingSectors"])
+            ?? AirlineAdapterParsingHelpers.number(from: data["qualifyingSectors"])
+            ?? AirlineAdapterParsingHelpers.number(from: data["sectors"])
+            ?? AirlineAdapterParsingHelpers.number(from: data["lifeStatusSectors"])
+        let qualifyingMiles = AirlineAdapterParsingHelpers.number(from: profile["clubPoints"])
+            ?? AirlineAdapterParsingHelpers.number(from: data["clubPoints"])
+            ?? AirlineAdapterParsingHelpers.number(from: profile["statusPoints"])
+            ?? AirlineAdapterParsingHelpers.number(from: data["statusPoints"])
 
         let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
             AirlineAdapterParsingHelpers.string(from: profile["membershipNumber"])
@@ -1261,6 +1383,8 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
             tierName: tierName,
             memberNumberMasked: memberMasked,
             availableBalance: balance,
+            qualifyingSegments: qualifyingSegments,
+            qualifyingMiles: qualifyingMiles,
             expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
         )
         return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
@@ -1327,13 +1451,20 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
             ?? (data["memberInfo"] as? [String: Any])
             ?? data
 
-        // Extract spendable AMC miles only; ignore `premiumPoint`, `skyCoin`, and `lifetimeMiles`.
+        // Extract spendable AMC miles only; record `premiumPoints` & flight counts separately as qualification metrics.
         let balance = AirlineAdapterParsingHelpers.number(from: member["mileBalance"])
             ?? AirlineAdapterParsingHelpers.number(from: member["availableMiles"])
             ?? AirlineAdapterParsingHelpers.number(from: member["currentMiles"])
             ?? AirlineAdapterParsingHelpers.number(from: member["mileageBalance"])
             ?? AirlineAdapterParsingHelpers.number(from: member["totalMiles"])
             ?? AirlineAdapterParsingHelpers.number(from: member["miles"])
+
+        let qualifyingSegments = AirlineAdapterParsingHelpers.number(from: member["flightCount"])
+            ?? AirlineAdapterParsingHelpers.number(from: member["boardingCount"])
+            ?? AirlineAdapterParsingHelpers.number(from: member["qualifyingSegments"])
+            ?? AirlineAdapterParsingHelpers.number(from: member["segments"])
+        let qualifyingMiles = AirlineAdapterParsingHelpers.number(from: member["premiumPoints"])
+            ?? AirlineAdapterParsingHelpers.number(from: member["premiumPoint"])
 
         let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
             AirlineAdapterParsingHelpers.string(from: member["amcNumber"])
@@ -1381,6 +1512,8 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
             tierName: tierName,
             memberNumberMasked: memberMasked,
             availableBalance: balance,
+            qualifyingSegments: qualifyingSegments,
+            qualifyingMiles: qualifyingMiles,
             expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
         )
         return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil

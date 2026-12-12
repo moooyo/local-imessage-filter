@@ -122,7 +122,7 @@ public enum AirlineMileageCatalog {
             mileagePageURLString: "https://www.ceair.com/easternmiles/zh/integralDetails.html",
             keepAliveTip: "2021年9月后入账积分为 36 个月滚动有效：任意一次乘机、信用卡转分或小额商城兑换即可全额续期 36 个月。",
             smsShortcodes: ["95530"],
-            apiMatchHints: ["mumember", "retrievecalcualteupgradapoint", "retrieveaccountsummary", "searchuser", "easternmiles", "point", "expire"]
+            apiMatchHints: ["mumember", "retrievecalcualteupgradapoint", "calculateretain", "calculateupgrade", "retrieveaccountsummary", "searchuser", "easternmiles", "point", "expire"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "中国南方航空",
@@ -146,7 +146,7 @@ public enum AirlineMileageCatalog {
             mileagePageURLString: "https://www.juneyaoair.com/personalCenter/integral/integralDetail",
             keepAliveTip: "积分自入账当月起第 36 个自然月月底失效，1 积分可抵 1 元机票款，临期购票时直接抵扣最划算。",
             smsShortcodes: ["95520"],
-            apiMatchHints: ["toquerymemberremainscore", "tocatchexpiringscore", "accountbasicinfo", "accountasset", "accountbff", "juneyao", "expire"]
+            apiMatchHints: ["toquerymemberremainscore", "tocatchexpiringscore", "toquerysegmentdetail", "accountleveldetail", "accountbasicinfo", "accountasset", "accountbff", "juneyao", "expire"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "海南航空",
@@ -170,7 +170,7 @@ public enum AirlineMileageCatalog {
             mileagePageURLString: "https://ffp.xiamenair.com/scoreDetail",
             keepAliveTip: "积分自入账之日起第 36 个自然月月底失效，可在厦航 App 兑换免票或升舱。",
             smsShortcodes: ["95557"],
-            apiMatchHints: ["queryannualcumulative", "querypointvaliddatelist", "ffpclub/getoutline", "user/mem/info", "egret", "point", "expire"]
+            apiMatchHints: ["queryannualcumulative", "querypointvaliddatelist", "egretclub/my/egret/info", "ffpclub/getoutline", "user/mem/info", "egret", "point", "expire"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "国泰航空",
@@ -369,6 +369,8 @@ public struct MileageAccount: Identifiable, Codable, Hashable, Sendable {
     public var verifiedAsOf: Date?
     public var estimatedDelta: Double
     public var currentBalance: Double
+    public var qualifyingSegments: Double
+    public var qualifyingMiles: Double
     public var lastActivityAt: Date?
     public var lastSyncSource: MileageSyncSource
     public var sessionStatus: MileageSessionStatus
@@ -393,6 +395,8 @@ public struct MileageAccount: Identifiable, Codable, Hashable, Sendable {
         verifiedAsOf: Date? = nil,
         estimatedDelta: Double = 0,
         currentBalance: Double? = nil,
+        qualifyingSegments: Double = 0,
+        qualifyingMiles: Double = 0,
         lastActivityAt: Date? = nil,
         lastSyncSource: MileageSyncSource = .manual,
         sessionStatus: MileageSessionStatus = .unlinked,
@@ -420,6 +424,8 @@ public struct MileageAccount: Identifiable, Codable, Hashable, Sendable {
         self.verifiedAsOf = verifiedAsOf.map(CampaignProgressEvent.truncateToWholeSecond)
         self.estimatedDelta = estimatedDelta
         self.currentBalance = max(0, currentBalance ?? (verifiedBalance + estimatedDelta))
+        self.qualifyingSegments = max(0, qualifyingSegments)
+        self.qualifyingMiles = max(0, qualifyingMiles)
         self.lastActivityAt = lastActivityAt.map(CampaignProgressEvent.truncateToWholeSecond)
         self.lastSyncSource = lastSyncSource
         self.sessionStatus = sessionStatus
@@ -430,6 +436,34 @@ public struct MileageAccount: Identifiable, Codable, Hashable, Sendable {
         self.updatedAt = updatedAt
         self.hlcTimestamp = hlcTimestamp
         self.isDeleted = isDeleted
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        issuerName = try c.decode(String.self, forKey: .issuerName)
+        programName = try c.decode(String.self, forKey: .programName)
+        unitLabel = try c.decode(String.self, forKey: .unitLabel)
+        memberNumberMasked = try c.decode(String.self, forKey: .memberNumberMasked)
+        tierName = try c.decode(String.self, forKey: .tierName)
+        expiryPolicy = try c.decode(MileageExpiryPolicy.self, forKey: .expiryPolicy)
+        expiryMonths = try c.decode(Int.self, forKey: .expiryMonths)
+        verifiedBalance = try c.decode(Double.self, forKey: .verifiedBalance)
+        verifiedAsOf = try c.decodeIfPresent(Date.self, forKey: .verifiedAsOf)
+        estimatedDelta = try c.decode(Double.self, forKey: .estimatedDelta)
+        currentBalance = try c.decode(Double.self, forKey: .currentBalance)
+        qualifyingSegments = max(0, try c.decodeIfPresent(Double.self, forKey: .qualifyingSegments) ?? 0)
+        qualifyingMiles = max(0, try c.decodeIfPresent(Double.self, forKey: .qualifyingMiles) ?? 0)
+        lastActivityAt = try c.decodeIfPresent(Date.self, forKey: .lastActivityAt)
+        lastSyncSource = try c.decode(MileageSyncSource.self, forKey: .lastSyncSource)
+        sessionStatus = try c.decode(MileageSessionStatus.self, forKey: .sessionStatus)
+        notes = try c.decode(String.self, forKey: .notes)
+        batches = try c.decode([MileageExpiryBatch].self, forKey: .batches)
+        events = try c.decode([MileageEvent].self, forKey: .events)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        hlcTimestamp = try c.decodeIfPresent(String.self, forKey: .hlcTimestamp)
+        isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
     }
 
     public var preset: AirlineMileageProgramPreset? {
@@ -540,6 +574,20 @@ public struct MileageAccount: Identifiable, Codable, Hashable, Sendable {
         let formatted = NumberFormatter.localizedString(from: NSNumber(value: v), number: .decimal)
         return "\(formatted) \(unitLabel)"
     }
+
+    public func formattedSegments(_ value: Double? = nil) -> String {
+        let v = max(0, value ?? qualifyingSegments)
+        if abs(v.rounded() - v) < 0.05 {
+            return "\(Int(v.rounded())) 航段"
+        }
+        return String(format: "%.1f 航段", v)
+    }
+
+    public func formattedQualifyingMiles(_ value: Double? = nil) -> String {
+        let v = max(0, value ?? qualifyingMiles).rounded()
+        let formatted = NumberFormatter.localizedString(from: NSNumber(value: v), number: .decimal)
+        return "\(formatted) 定级\(unitLabel)"
+    }
 }
 
 // MARK: - Parsed Snapshot (Shared by Deterministic Text/JSON Parser & AI Vision)
@@ -563,6 +611,8 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
     public var memberNumberMasked: String?
     public var availableBalance: Double?
     public var signedDelta: Double?
+    public var qualifyingSegments: Double?
+    public var qualifyingMiles: Double?
     public var expiringBatches: [ParsedMileageExpiryBatch]
     public var summaryNote: String
 
@@ -573,6 +623,8 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
         memberNumberMasked: String? = nil,
         availableBalance: Double? = nil,
         signedDelta: Double? = nil,
+        qualifyingSegments: Double? = nil,
+        qualifyingMiles: Double? = nil,
         expiringBatches: [ParsedMileageExpiryBatch] = [],
         summaryNote: String = ""
     ) {
@@ -582,12 +634,18 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
         self.memberNumberMasked = memberNumberMasked
         self.availableBalance = availableBalance
         self.signedDelta = signedDelta
+        self.qualifyingSegments = qualifyingSegments.map { max(0, $0) }
+        self.qualifyingMiles = qualifyingMiles.map { max(0, $0) }
         self.expiringBatches = expiringBatches
         self.summaryNote = summaryNote
     }
 
     public var hasUsefulData: Bool {
-        availableBalance != nil || signedDelta != nil || !expiringBatches.isEmpty
+        availableBalance != nil
+            || signedDelta != nil
+            || qualifyingSegments != nil
+            || qualifyingMiles != nil
+            || !expiringBatches.isEmpty
     }
 }
 
@@ -637,9 +695,11 @@ public enum MileageSyncMergeService {
             merged.isDeleted = !liveIsStrictlyNewer
         }
 
-        // Preserve non-empty metadata across devices.
+        // Preserve non-empty metadata and qualification metrics across devices.
         if merged.tierName.isEmpty && !other.tierName.isEmpty { merged.tierName = other.tierName }
         if merged.memberNumberMasked.isEmpty && !other.memberNumberMasked.isEmpty { merged.memberNumberMasked = other.memberNumberMasked }
+        if merged.qualifyingSegments == 0 && other.qualifyingSegments > 0 { merged.qualifyingSegments = other.qualifyingSegments }
+        if merged.qualifyingMiles == 0 && other.qualifyingMiles > 0 { merged.qualifyingMiles = other.qualifyingMiles }
         if let la = local.lastActivityAt, let ra = remote.lastActivityAt {
             merged.lastActivityAt = max(la, ra)
         } else {

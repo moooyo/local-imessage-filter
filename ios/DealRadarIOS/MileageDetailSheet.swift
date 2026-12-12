@@ -20,6 +20,15 @@ struct IOSMileageTab: View {
                                 .font(.headline)
                                 .monospacedDigit()
                         }
+                        if store.totalTrackedSegments > 0 {
+                            let segs = store.totalTrackedSegments
+                            let segStr = abs(segs.rounded() - segs) < 0.05 ? "\(Int(segs.rounded())) 航段" : String(format: "%.1f 航段", segs)
+                            LabeledContent("总定级航段") {
+                                Text(segStr)
+                                    .font(.subheadline.weight(.semibold))
+                                    .monospacedDigit()
+                            }
+                        }
                         let exp90 = store.totalMilesExpiringWithin90Days
                         if exp90 > 0 {
                             LabeledContent("90 天内即将过期") {
@@ -55,7 +64,9 @@ struct IOSMileageTab: View {
                                             .background(Color.accentColor.opacity(0.14), in: Capsule())
                                     }
                                 }
-                                Text(account.programName)
+                                Text(account.qualifyingSegments > 0
+                                     ? "\(account.programName) · \(account.formattedSegments())"
+                                     : account.programName)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -263,13 +274,32 @@ struct IOSMileageDetailSheet: View {
                             }
                         }
 
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("当前可用余额")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text(liveAccount.formattedBalance())
-                                .font(.title.bold())
-                                .monospacedDigit()
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .top, spacing: 20) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("当前可用余额")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Text(liveAccount.formattedBalance())
+                                        .font(.title2.bold())
+                                        .monospacedDigit()
+                                }
+                                Divider().frame(height: 38)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("定级航段")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Text(liveAccount.formattedSegments())
+                                        .font(.title3.bold())
+                                        .monospacedDigit()
+                                    if liveAccount.qualifyingMiles > 0 {
+                                        Text(liveAccount.formattedQualifyingMiles())
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .monospacedDigit()
+                                    }
+                                }
+                            }
                             if !liveAccount.events.isEmpty {
                                 Text(derived.formattedBreakdown(unitLabel: liveAccount.unitLabel))
                                     .font(.caption)
@@ -417,6 +447,17 @@ struct IOSMileageDetailSheet: View {
                                     .buttonStyle(.plain)
 
                                     if row.progressUnit == .count {
+                                        if let segGain = store.recentAPISegmentGainByAccountID[liveAccount.id], segGain > 0 {
+                                            Button {
+                                                store.creditRecentAPISegmentsToCampaign(accountID: liveAccount.id, dealID: row.id)
+                                            } label: {
+                                                Label("计入本次 API 新增 +\(liveAccount.formattedSegments(segGain))", systemImage: "bolt.horizontal.circle.fill")
+                                                    .font(.caption.weight(.medium))
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .controlSize(.mini)
+                                        }
+
                                         Button {
                                             store.addCampaignProgressDelta(row.id, delta: 1, note: "实飞 +1 航段")
                                         } label: {

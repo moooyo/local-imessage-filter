@@ -66,6 +66,8 @@ public enum AirlineMileageSMSExtractor {
     ) -> ParsedMileageSnapshot {
         var balance: Double?
         var delta: Double?
+        var qualifyingSegments: Double?
+        var qualifyingMiles: Double?
         var batches: [ParsedMileageExpiryBatch] = []
         var tierName: String?
         var memberMasked: String?
@@ -80,6 +82,8 @@ public enum AirlineMileageSMSExtractor {
                     obj,
                     balance: &balance,
                     balancePriority: &balancePriority,
+                    qualifyingSegments: &qualifyingSegments,
+                    qualifyingMiles: &qualifyingMiles,
                     batches: &batches,
                     tierName: &tierName,
                     memberMasked: &memberMasked,
@@ -97,6 +101,12 @@ public enum AirlineMileageSMSExtractor {
         }
         if delta == nil {
             delta = extractDelta(from: text, nsRange: nsRange)
+        }
+        if qualifyingSegments == nil {
+            qualifyingSegments = extractQualifyingSegments(from: text, nsRange: nsRange)
+        }
+        if qualifyingMiles == nil {
+            qualifyingMiles = extractQualifyingMiles(from: text, nsRange: nsRange)
         }
         let textBatches = extractExpiryBatches(from: text, nsRange: nsRange, referenceDate: referenceDate)
         if !textBatches.isEmpty {
@@ -122,6 +132,12 @@ public enum AirlineMileageSMSExtractor {
             let sign = delta >= 0 ? "+" : "-"
             summaryParts.append("\(sign)\(Int(abs(delta).rounded()))")
         }
+        if let qualifyingSegments {
+            let segStr = abs(qualifyingSegments.rounded() - qualifyingSegments) < 0.05
+                ? "\(Int(qualifyingSegments.rounded()))"
+                : String(format: "%.1f", qualifyingSegments)
+            summaryParts.append("\(segStr) 航段")
+        }
         if !batches.isEmpty {
             summaryParts.append("\(batches.count) 批到期明细")
         }
@@ -133,6 +149,8 @@ public enum AirlineMileageSMSExtractor {
             memberNumberMasked: memberMasked,
             availableBalance: balance,
             signedDelta: delta,
+            qualifyingSegments: qualifyingSegments,
+            qualifyingMiles: qualifyingMiles,
             expiringBatches: batches,
             summaryNote: summaryParts.joined(separator: " · ")
         )
@@ -270,6 +288,39 @@ public enum AirlineMileageSMSExtractor {
         return mergeBatches([], found)
     }
 
+    private static func extractQualifyingSegments(from text: String, nsRange: NSRange) -> Double? {
+        let patterns = [
+            #"(?:定级航段|升级航段|当前航段|有效航段|本年(?:度)?航段|近12个(?:自然)?月(?:内)?定级航段(?:数)?|已飞航段|EQS)[：:\s]*(?:为)?\s*(\d+(?:\.\d+)?)\s*(?:个)?(?:航段|段|次)?"#,
+            #"(\d+(?:\.\d+)?)\s*(?:个)?(?:定级航段|升级航段)"#
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+            if let match = regex.firstMatch(in: text, range: nsRange),
+               let r = Range(match.range(at: 1), in: text),
+               let val = Double(String(text[r])),
+               val.isFinite, val >= 0, val <= 5000 {
+                return val
+            }
+        }
+        return nil
+    }
+
+    private static func extractQualifyingMiles(from text: String, nsRange: NSRange) -> Double? {
+        let patterns = [
+            #"(?:定级里程|升级里程|定级积分|定级点数|会籍积分|EQM|EQP)[：:\s]*(?:为)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:公里|里程|积分|点|分)?"#
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+            if let match = regex.firstMatch(in: text, range: nsRange),
+               let r = Range(match.range(at: 1), in: text),
+               let val = Double(String(text[r]).replacingOccurrences(of: ",", with: "")),
+               val.isFinite, val >= 0, val <= 100_000_000 {
+                return val
+            }
+        }
+        return nil
+    }
+
     private static func extractTierName(from text: String, nsRange: NSRange) -> String? {
         let pattern = #"(终身白金卡|白金卡|黑金卡|金卡|银卡|普卡|翡翠卡|贵宾会员|尊享会员)"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
@@ -319,6 +370,8 @@ public enum AirlineMileageSMSExtractor {
         _ obj: Any,
         balance: inout Double?,
         balancePriority: inout Int,
+        qualifyingSegments: inout Double?,
+        qualifyingMiles: inout Double?,
         batches: inout [ParsedMileageExpiryBatch],
         tierName: inout String?,
         memberMasked: inout String?,
@@ -403,6 +456,19 @@ public enum AirlineMileageSMSExtractor {
                                 rowMiles = n
                             }
                         }
+
+                        // Capture qualifying miles/points separately when explicitly labeled.
+                        if qualifyingMiles == nil && !isExplicitExpiryMilesKey
+                            && (lk.contains("qualif") || lk.contains("upgrade") || lk == "uppoint" || lk == "clubpoints" || lk == "statuspoints" || lk.contains("premiumpoint") || lk.contains("ratingpoint"))
+                            && !lk.contains("segment") && !lk.contains("sector") && !lk.contains("percent") && !lk.contains("next") && !lk.contains("need") {
+                            qualifyingMiles = n
+                        }
+                    }
+                } else if qualifyingSegments == nil
+                    && (lk.contains("segment") || lk.contains("sector") || lk == "ucpoint" || lk == "flightcount" || lk == "boardingcount")
+                    && !lk.contains("next") && !lk.contains("need") && !lk.contains("target") && !lk.contains("levelup") && !lk.contains("prosegment") && !lk.contains("percent") {
+                    if let n = numberValue(from: v), n >= 0, n <= 5000 {
+                        qualifyingSegments = n
                     }
                 } else if (lk.contains("tier") || lk.contains("level") || lk.contains("grade") || lk.contains("cardtype")) && tierName == nil {
                     if let s = v as? String, !s.isEmpty, s.count <= 16,
@@ -426,6 +492,8 @@ public enum AirlineMileageSMSExtractor {
                     v,
                     balance: &balance,
                     balancePriority: &balancePriority,
+                    qualifyingSegments: &qualifyingSegments,
+                    qualifyingMiles: &qualifyingMiles,
                     batches: &batches,
                     tierName: &tierName,
                     memberMasked: &memberMasked,
@@ -438,6 +506,8 @@ public enum AirlineMileageSMSExtractor {
                     item,
                     balance: &balance,
                     balancePriority: &balancePriority,
+                    qualifyingSegments: &qualifyingSegments,
+                    qualifyingMiles: &qualifyingMiles,
                     batches: &batches,
                     tierName: &tierName,
                     memberMasked: &memberMasked,

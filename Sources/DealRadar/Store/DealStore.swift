@@ -41,6 +41,7 @@ public final class DealStore {
     public var mileageAccounts: [MileageAccount] = []
     public var activeAirlineCampaigns: [DealSummaryRow] = []
     public var recentAPIMileageGainByAccountID: [UUID: Double] = [:]
+    public var recentAPISegmentGainByAccountID: [UUID: Double] = [:]
     public var directAPIEndpointCountByIssuer: [String: Int] = [:]
     public var selectedMileageAccountID: UUID?
     public var refreshingMileageAccountID: UUID?

@@ -11,6 +11,7 @@ public enum SchemaMigrations {
     public static let v6MigrationID = "v6_wechat_cursor_baseline"
     public static let v7MigrationID = "v7_wechat_cursor_baseline_backfill"
     public static let v8MigrationID = "v8_deal_region_scope_and_scanlog_index"
+    public static let v9MigrationID = "v9_mileage_qualifying_segments"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -87,6 +88,14 @@ public enum SchemaMigrations {
                     )
                 }
             }
+        }
+        migrator.registerMigration(v9MigrationID) { db in
+            try db.execute(sql: """
+            ALTER TABLE mileage_accounts
+            ADD COLUMN qualifying_segments REAL NOT NULL DEFAULT 0 CHECK (qualifying_segments >= 0);
+            ALTER TABLE mileage_accounts
+            ADD COLUMN qualifying_miles REAL NOT NULL DEFAULT 0 CHECK (qualifying_miles >= 0);
+            """)
         }
         return migrator
     }

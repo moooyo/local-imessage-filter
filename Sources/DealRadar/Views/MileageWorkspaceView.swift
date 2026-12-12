@@ -142,6 +142,10 @@ struct MileageListView: View {
 
     private var summaryStrip: some View {
         let total = NumberFormatter.localizedString(from: NSNumber(value: store.totalTrackedMiles.rounded()), number: .decimal)
+        let totalSegments = store.totalTrackedSegments
+        let segStr = abs(totalSegments.rounded() - totalSegments) < 0.05
+            ? "\(Int(totalSegments.rounded()))"
+            : String(format: "%.1f", totalSegments)
         let exp90 = store.totalMilesExpiringWithin90Days
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
@@ -151,6 +155,17 @@ struct MileageListView: View {
                 Text(total)
                     .font(.headline.weight(.bold))
                     .monospacedDigit()
+            }
+            if totalSegments > 0 {
+                Divider().frame(height: 24).opacity(0.4)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("定级航段")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("\(segStr) 段")
+                        .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
+                }
             }
             Spacer()
             if exp90 > 0 {
@@ -223,6 +238,16 @@ private struct MileageAccountRow: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color.secondary.opacity(0.10), in: Capsule())
+
+                if account.qualifyingSegments > 0 {
+                    Text(account.formattedSegments())
+                        .font(.caption2.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                }
 
                 if account.sessionStatus == .active {
                     Circle().fill(Color.green).frame(width: 6, height: 6)
@@ -393,7 +418,7 @@ struct MileageAccountDetailView: View {
     private var balanceAndActionsCard: some View {
         let derived = account.derivedBalance
         return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .top, spacing: 24) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("当前可用余额")
                         .font(.caption.weight(.medium))
@@ -401,6 +426,21 @@ struct MileageAccountDetailView: View {
                     Text(account.formattedBalance())
                         .font(.system(size: 32, weight: .bold, design: .rounded))
                         .monospacedDigit()
+                }
+                Divider().frame(height: 44).opacity(0.35)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("定级航段")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Text(account.formattedSegments())
+                        .font(.system(size: 24, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                    if account.qualifyingMiles > 0 {
+                        Text(account.formattedQualifyingMiles())
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                 }
                 Spacer()
                 if let asOf = derived.verifiedAsOf {
@@ -482,6 +522,7 @@ struct MileageAccountDetailView: View {
     private var airlineCampaignsCard: some View {
         let campaigns = store.activeAirlineCampaigns(for: account.issuerName)
         let pendingGain = store.recentAPIMileageGainByAccountID[account.id]
+        let pendingSegmentGain = store.recentAPISegmentGainByAccountID[account.id]
         return VStack(alignment: .leading, spacing: 10) {
             FlowLayout(spacing: 8, lineSpacing: 4) {
                 Label("进行中的航司活动（\(campaigns.count)）", systemImage: "airplane.departure")
@@ -544,6 +585,17 @@ struct MileageAccountDetailView: View {
 
                             FlowLayout(spacing: 8, lineSpacing: 6) {
                                 if row.progressUnit == .count {
+                                    if let segGain = pendingSegmentGain, segGain > 0 {
+                                        Button {
+                                            store.creditRecentAPISegmentsToCampaign(accountID: account.id, dealID: row.id)
+                                        } label: {
+                                            Label("计入本次 API 新增 +\(account.formattedSegments(segGain))", systemImage: "bolt.horizontal.circle.fill")
+                                        }
+                                        .buttonStyle(.glassProminent)
+                                        .controlSize(.mini)
+                                        .fixedSize()
+                                    }
+
                                     Button {
                                         store.addCampaignProgressDelta(
                                             row.id,
@@ -1205,6 +1257,8 @@ private struct EditMileageAccountSheet: View {
     @State private var unitLabel: String
     @State private var tierName: String
     @State private var memberNumberMasked: String
+    @State private var qualifyingSegmentsText: String
+    @State private var qualifyingMilesText: String
     @State private var expiryPolicy: MileageExpiryPolicy
     @State private var expiryMonths: Int
 
@@ -1215,6 +1269,13 @@ private struct EditMileageAccountSheet: View {
         _unitLabel = State(initialValue: account.unitLabel)
         _tierName = State(initialValue: account.tierName)
         _memberNumberMasked = State(initialValue: account.memberNumberMasked)
+        let segStr = account.qualifyingSegments > 0
+            ? (abs(account.qualifyingSegments.rounded() - account.qualifyingSegments) < 0.05
+                ? "\(Int(account.qualifyingSegments.rounded()))"
+                : String(format: "%.1f", account.qualifyingSegments))
+            : ""
+        _qualifyingSegmentsText = State(initialValue: segStr)
+        _qualifyingMilesText = State(initialValue: account.qualifyingMiles > 0 ? String(format: "%.0f", account.qualifyingMiles) : "")
         _expiryPolicy = State(initialValue: account.expiryPolicy)
         _expiryMonths = State(initialValue: account.expiryMonths > 0 ? account.expiryMonths : 36)
     }
@@ -1237,6 +1298,8 @@ private struct EditMileageAccountSheet: View {
                 TextField("单位（如 里程 / 积分 / 公里）", text: $unitLabel)
                 TextField("会员等级（如 普卡 / 银卡 / 金卡）", text: $tierName)
                 TextField("脱敏卡号（如 ****8848）", text: $memberNumberMasked)
+                TextField("定级航段（如 8 或 12.5）", text: $qualifyingSegmentsText)
+                TextField("定级里程 / 升级积分（可选）", text: $qualifyingMilesText)
 
                 Picker("过期规则", selection: $expiryPolicy) {
                     ForEach(MileageExpiryPolicy.allCases) { p in
@@ -1263,6 +1326,10 @@ private struct EditMileageAccountSheet: View {
                     updated.unitLabel = cleanUnit.isEmpty ? "里程" : cleanUnit
                     updated.tierName = tierName.trimmingCharacters(in: .whitespacesAndNewlines)
                     updated.memberNumberMasked = memberNumberMasked.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanSeg = qualifyingSegmentsText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    updated.qualifyingSegments = max(0, Double(cleanSeg) ?? 0)
+                    let cleanQM = qualifyingMilesText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    updated.qualifyingMiles = max(0, Double(cleanQM) ?? 0)
                     updated.expiryPolicy = expiryPolicy
                     updated.expiryMonths = expiryPolicy == .never ? 0 : expiryMonths
                     store.updateMileageAccount(updated)
@@ -1273,7 +1340,7 @@ private struct EditMileageAccountSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 440, height: 370)
+        .frame(width: 440, height: 430)
     }
 }
 
