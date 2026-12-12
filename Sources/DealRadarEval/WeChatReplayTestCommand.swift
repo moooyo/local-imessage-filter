@@ -1009,7 +1009,7 @@ extension DealRadarEvalMain {
         }
         print("=== Recover Scan Logs (\(entries.count)/\(targetIDs.count) loaded, dryRun=\(dryRun)) ===")
 
-        var settings = (try? await repo.loadSettings()) ?? AppSettings()
+        var settings = await repo.loadSettings()
         settings.aiEngineMode = .cloudAPI
         settings.cloudProvider = .openAICompatible
         settings.cloudBaseURL = baseURL

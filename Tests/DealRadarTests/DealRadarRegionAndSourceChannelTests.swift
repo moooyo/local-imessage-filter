@@ -323,4 +323,79 @@ struct DealRadarRegionAndSourceChannelTests {
         #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: true, messageType: "other_noise") == false)
         #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: false, messageType: "actionable_deal") == false)
     }
+
+    @Test("shouldAttemptOfferSplit skips single SMS/WeChat cards and runs on bundles, multi-URL, or posters")
+    func offerSplitGatingSkipsSingleMessages() {
+        let singleCard = DealAnalysisInput(
+            sender: "招商银行信用卡",
+            text: "【微信订阅号：招商银行信用卡】\n标题：招行12月消费满2万返50元立减金\n链接：https://cmbt.cn/abc123",
+            sourceKind: .wechat
+        )
+        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: singleCard, ocrText: "") == false)
+
+        let multiBundle = DealAnalysisInput(
+            sender: "羊毛群",
+            text: "【微信群：羊毛群】（同发送者连续消息：用户A，共 2 条）\n[1] 建行满100减20\n[2] 农行满200返30",
+            sourceKind: .wechat
+        )
+        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: multiBundle, ocrText: "") == true)
+
+        let multiURL = DealAnalysisInput(
+            sender: "手动录入",
+            text: "活动1 https://ccb.com/a\n活动2 https://abchina.com/b",
+            sourceKind: .manualPaste
+        )
+        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: multiURL, ocrText: "") == true)
+
+        let posterWithOCR = DealAnalysisInput(
+            sender: "手动录入",
+            text: "",
+            imageURLs: [URL(fileURLWithPath: "/tmp/poster.jpg")],
+            sourceKind: .manualImage
+        )
+        #expect(AIAnalyzerService.shouldAttemptOfferSplit(
+            input: posterWithOCR,
+            ocrText: String(repeating: "农行信用卡满减活动规则说明与参与方式详情内容", count: 5)
+        ) == true)
+    }
+
+    @Test("MessageGroundingHints exposes verified official URL domain issuer in prompt")
+    func groundingHintsIncludeOfficialURLDomain() {
+        let hints = IssuerRegistry.extractGroundingHints(
+            sender: "通天马牌VIP服务群",
+            text: "标题：赢大疆运动相机 链接：https://n.95508.com/u/IO0SC12O0",
+            ocrText: ""
+        )
+        #expect(hints.urlHostIssuer?.canonicalName == "广发银行")
+        #expect(hints.formattedForPrompt().contains("链接官方域名归属：广发银行（银行）"))
+    }
+
+    @Test("Near-identical title merges across 31-day enrollment vs. voucher expiry gap")
+    func identicalTitleMergesAcrossEnrollmentAndVoucherExpiryGap() {
+        let base = Date()
+        let dec31 = Calendar.current.date(byAdding: .day, value: 19, to: base)!
+        let jan31 = Calendar.current.date(byAdding: .day, value: 50, to: base)!
+
+        let existing = DealItem(
+            offerKind: .campaign,
+            issuerName: "中国农业银行",
+            title: "农行信用卡12月消费满2万返30元刷卡金",
+            benefitSummary: "报名后12月累计消费满2万元获30元刷卡金券",
+            expireTime: jan31,
+            discoveredAt: base
+        )
+        let incoming = DealItem(
+            offerKind: .reward,
+            issuerName: "中国农业银行",
+            title: "农行信用卡12月消费满2万返30元刷卡金",
+            benefitSummary: "12月消费满2万元得30元刷卡金",
+            expireTime: dec31,
+            discoveredAt: base.addingTimeInterval(3600)
+        )
+        if case .similarDeal(let matched) = DeduplicationService.findDuplicate(for: incoming, in: [existing], now: base) {
+            #expect(matched.id == existing.id)
+        } else {
+            Issue.record("Expected identical-title 12/31 vs 01/31 campaign pair to merge")
+        }
+    }
 }

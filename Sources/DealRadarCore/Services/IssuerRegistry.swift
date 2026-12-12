@@ -24,11 +24,12 @@ public struct CanonicalIssuer: Sendable, Hashable {
 /// Deterministic grounding hints extracted from sender metadata and raw text before LLM inference.
 public struct MessageGroundingHints: Sendable, Equatable {
     public let senderIssuer: CanonicalIssuer?
+    public let urlHostIssuer: CanonicalIssuer?
     public let bracketSignatures: [String]
     public let extractedURLs: [String]
 
     public var isEmpty: Bool {
-        senderIssuer == nil && bracketSignatures.isEmpty && extractedURLs.isEmpty
+        senderIssuer == nil && urlHostIssuer == nil && bracketSignatures.isEmpty && extractedURLs.isEmpty
     }
 
     public func formattedForPrompt() -> String {
@@ -44,6 +45,9 @@ public struct MessageGroundingHints: Sendable, Equatable {
             } else {
                 lines.append("- 官方短号线索：\(senderIssuer.canonicalName)（\(senderIssuer.domain.displayName)）")
             }
+        }
+        if let urlHostIssuer, senderIssuer?.canonicalName != urlHostIssuer.canonicalName {
+            lines.append("- 链接官方域名归属：\(urlHostIssuer.canonicalName)（\(urlHostIssuer.domain.displayName)）")
         }
         if !bracketSignatures.isEmpty {
             let annotated = bracketSignatures.prefix(3).map { sig -> String in
@@ -610,8 +614,11 @@ public enum IssuerRegistry {
             }
         }
 
+        let urlHostIssuer = urls.isEmpty ? nil : matchOfficialURLHost(in: urls.joined(separator: " "))
+
         return MessageGroundingHints(
             senderIssuer: senderIssuer,
+            urlHostIssuer: urlHostIssuer,
             bracketSignatures: signatures,
             extractedURLs: urls
         )

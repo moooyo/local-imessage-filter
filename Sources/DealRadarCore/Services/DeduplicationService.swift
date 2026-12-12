@@ -223,6 +223,14 @@ public enum DeduplicationService {
                     return .similarDeal(existing)
                 }
             }
+
+            // Near-identical same-issuer title tolerance for enrollment-deadline vs. coupon-validity gap
+            // (e.g., 12/31 spend deadline vs. 01/31 voucher expiry on the exact same 12月满2万返30 campaign).
+            if sameIssuer && withinTimeWindow && !conflictingAmounts && !conflictingMonth
+                && titleSimilarity >= 0.85
+                && areExpiryWindowsClose(candidate.expireTime, existing.expireTime, maxGapDays: 45) {
+                return .similarDeal(existing)
+            }
         }
 
         return .unique
@@ -484,12 +492,12 @@ public enum DeduplicationService {
         return result
     }
 
-    private static func areExpiryWindowsClose(_ a: Date?, _ b: Date?) -> Bool {
+    private static func areExpiryWindowsClose(_ a: Date?, _ b: Date?, maxGapDays: Double = 3) -> Bool {
         switch (a, b) {
         case (nil, nil):
             return true
         case let (d1?, d2?):
-            return abs(d1.timeIntervalSince(d2)) <= 3 * 24 * 3600
+            return abs(d1.timeIntervalSince(d2)) <= maxGapDays * 24 * 3600
         default:
             return true
         }
