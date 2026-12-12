@@ -10,7 +10,7 @@ enum CloudJSONSchemaSpec {
     /// still follow the exact same field definitions as Apple FoundationModels `@Guide` annotations.
     static let extractionFieldGuidance: String = """
     【JSON 字段填写规范】
-    - messageType：严格六选一（actionable_deal / card_or_limit_ad / enrollment_receipt / auto_credited_notice / insurance_or_wealth / other_noise）；isDeal 仅在 actionable_deal 时为 true，非目标优惠时其余字符串字段填空字符串、数组填空数组、targetValue 填 0。
+    - messageType：严格六选一（actionable_deal / card_or_limit_ad / enrollment_receipt / auto_credited_notice / insurance_or_wealth / other_noise）；isDeal 仅在 actionable_deal 时为 true，非目标优惠时其余字符串字段填空字符串、数组填空数组、targetValue 填 0。特别注意：活动达标/中奖后发来兑换码、券码，或提醒用户在截止日前登录 App 领取/兑换的奖励，必须填 actionable_deal（绝不是 auto_credited_notice）。
     - offerKind：campaign（需要报名/受邀、累计消费满X元或满X笔、多档阶梯、乘机满X次、每日/每周/每月周期循环、资产提升/排名赛等需追踪进度的任务）或 reward（已达标可领奖、已有兑换码/口令、直接点击领券、里程/券到期提醒，以及无报名/无累计/无周期的单笔消费/充值/还款即时满减、随机立减、即减或单笔直接返现）；非目标优惠填空字符串。
     - recurrence / recurrenceNote：仅 campaign 填写（one_time 一次性或单个具体月份 / daily / weekly / monthly，recurrenceNote 填周期补充如「每周五」「每月限1次」，one_time 或非 campaign 留空）。
     - progressUnit / targetValue：仅 campaign 填写（cny 满X元人民币 / usd 满X美元 / count 满X笔、次或航段 / points 累计X里程或积分 / checklist 无具体数值门槛且 targetValue=0）；严禁把奖励金额填入 targetValue。若任务以消费笔数或次数计数（如「满6笔（每笔满20元）」「每日满1笔（单笔满10元）」），progressUnit 必须填 count、targetValue 填笔数（如 6、1），不要把单笔最低金额或笔数×金额乘积当作门槛，单笔限制放入 conditions。
@@ -28,7 +28,7 @@ enum CloudJSONSchemaSpec {
             "properties": [
                 "messageType": [
                     "type": "string",
-                    "description": "消息意图六选一：actionable_deal（目标机构出资且需用户行动的真实优惠/防过期提醒）、card_or_limit_ad（办新卡/升级卡/提额/付息分期或借贷）、enrollment_receipt（纯已报名回执）、auto_credited_notice（已自动入账无需操作）、insurance_or_wealth（保险/理财/基金）、other_noise（验证码/动账/账单/晒单/闲聊/常规积分抵现/非目标品牌促销）",
+                    "description": "消息意图六选一：actionable_deal（目标机构出资且需用户行动的真实优惠/防过期提醒，含达标后发兑换码或需登录App领取的奖励）、card_or_limit_ad（办新卡/升级卡/提额/付息分期或借贷）、enrollment_receipt（纯已报名回执）、auto_credited_notice（仅限明确自动入账且无需任何操作/无需领取的通知）、insurance_or_wealth（保险/理财/基金）、other_noise（验证码/动账/账单/晒单/闲聊/常规积分抵现/非目标品牌促销）",
                     "enum": [
                         "actionable_deal",
                         "card_or_limit_ad",
@@ -532,7 +532,7 @@ extension AIAnalyzerService {
         let enrichedOCR = Self.combineOCRWithQRPayloads(ocrText: ocrText, detectedQRCodes: detectedQRCodes)
         let userPrompt = buildCloudUserPromptBody(input: input, ocrText: enrichedOCR)
 
-        let payload: CloudExtractionPayload = try await withRetry(maxAttempts: 3) {
+        var payload: CloudExtractionPayload = try await withRetry(maxAttempts: 3) {
             let rawJSONString = try await self.invokeCloudProvider(
                 settings: settings,
                 apiKey: apiKey,
@@ -545,8 +545,39 @@ extension AIAnalyzerService {
             )
             return try self.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: rawJSONString)
         }
-        let payloadType = payload.messageType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        let effectiveIsDeal = Self.isActionableCloudVerdict(isDeal: payload.isDeal, messageType: payload.messageType)
+        var payloadType = payload.messageType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        var effectiveIsDeal = Self.isActionableCloudVerdict(isDeal: payload.isDeal, messageType: payload.messageType)
+
+        // Completion-reward recall hardening: quantized KV caches (e.g. 4-bit TurboQuant) occasionally misfile
+        // an explicit campaign-completion reward carrying a redemption code or manual claim deadline as
+        // `auto_credited_notice`. Run a single focused verification pass only on that exact contradiction.
+        if !effectiveIsDeal && Self.isUnmistakableCompletionRewardWithManualAction(
+            sender: input.sender,
+            sourceText: "\(input.text)\n\(enrichedOCR)"
+        ) {
+            let verificationPrompt = """
+            \(userPrompt)
+
+            <verification_note>
+            请重新核对：原文包含活动达标后发来的兑换码/券码或限时主动领取/兑换提示，且未声明自动入账无需操作。此类达标领奖通知不属于 auto_credited_notice；若确需用户主动领取或凭码兑换，请判为 actionable_deal（isDeal=true、offerKind=reward、isCompletionNotice=true）并完整提取优惠码、原活动简称与截止时间。
+            </verification_note>
+            """
+            if let retriedRaw = try? await self.invokeCloudProvider(
+                settings: settings,
+                apiKey: apiKey,
+                systemPrompt: staticSystemPrompt,
+                userText: verificationPrompt,
+                imageURLs: input.imageURLs,
+                maxTokens: 1536,
+                schemaName: "deal_extraction",
+                jsonSchema: CloudJSONSchemaSpec.extraction()
+            ),
+               let retriedPayload = try? self.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: retriedRaw) {
+                payload = retriedPayload
+                payloadType = payload.messageType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                effectiveIsDeal = Self.isActionableCloudVerdict(isDeal: payload.isDeal, messageType: payload.messageType)
+            }
+        }
         let rawReason = payload.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedReason: String = {
             if !rawReason.isEmpty { return rawReason }

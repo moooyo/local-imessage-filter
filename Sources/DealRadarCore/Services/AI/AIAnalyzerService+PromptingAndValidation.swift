@@ -413,9 +413,12 @@ extension AIAnalyzerService {
             effectiveReason = "运营商流量/漫游推广不属于银行、卡组织、支付平台或航司优惠"
         }
 
-        // Reject personal "already credited / already claimed" bragging posts (not pending rewards or expiry alerts).
+        // Reject personal "already credited / already claimed" bragging posts (not pending rewards, completion codes, or expiry alerts).
         let cleanTitleForGuard = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasModelRedemptionCodes = codes.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if effectiveIsDeal
+            && !isCompletionNotice
+            && !hasModelRedemptionCodes
             && (cleanTitleForGuard.contains("已到账") || cleanTitleForGuard.contains("已领取"))
             && !cleanTitleForGuard.contains("待领") && !cleanTitleForGuard.contains("即将过期")
             && !cleanTitleForGuard.contains("到期") && !cleanTitleForGuard.contains("提醒") {
@@ -1105,6 +1108,34 @@ extension AIAnalyzerService {
         var rolled = expireComps
         rolled.year = expireYear + 1
         return calendar.date(from: rolled) ?? expire
+    }
+
+    /// Detects unmistakable campaign-completion reward notifications that deliver an explicit redemption code
+    /// or require manual claiming before a deadline (with zero auto-credited / no-action phrases),
+    /// used to guard against quantized-KV false rejections (`auto_credited_notice`).
+    public static func isUnmistakableCompletionRewardWithManualAction(
+        sender: String,
+        sourceText: String
+    ) -> Bool {
+        let trimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        // Never rescue true auto-credited notices, personal bragging posts, or excluded ad/noise classes.
+        let excludedPattern = #"(?:自动入账|自动打入|已自动|无需任何操作|无需手动领取|无需领取|无需操作|已领取成功|刚才已领|美滋滋|办新卡|升级白金|提额|分期|借款|贷款|保险|理财|基金|验证码)"#
+        if trimmed.range(of: excludedPattern, options: .regularExpression) != nil {
+            return false
+        }
+
+        // Must carry an explicit campaign-completion cue AND an explicit redemption code or manual claim/redeem prompt.
+        guard hasExplicitCompletionNoticeCue(in: trimmed) else { return false }
+        let manualClaimOrCodePattern = #"(?:(?:兑换码|券码|激活码)[^\n]{0,6}[A-Za-z0-9\-]{5,}|请于[^\n]{0,24}(?:领取|兑换)|请登录[^\n]{0,24}(?:领取|兑换)|点击领取)"#
+        guard trimmed.range(of: manualClaimOrCodePattern, options: .regularExpression) != nil else {
+            return false
+        }
+
+        // Must be grounded to a known target institution (either via official SMS shortcode or text mention).
+        return IssuerRegistry.matchSenderShortcode(sender) != nil
+            || IssuerRegistry.findFirstKnownIssuer(in: trimmed) != nil
     }
 
     /// Detects LLM-hallucinated institution names on pure-text messages that carry no official SMS shortcode

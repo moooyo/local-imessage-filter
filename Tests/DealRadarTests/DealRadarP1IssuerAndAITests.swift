@@ -1001,4 +1001,55 @@ struct DealRadarP1IssuerAndAITests {
         #expect(linkActions.isEmpty)
         #expect(qrActions.map(\.value) == ["https://syx6.dmsp.ccb.com/e/ccb_gjb/j1WuhPwmIepltSpTeONDkw"])
     }
+
+    @Test("Completion-reward manual-action detector rescues code/claim notices without touching auto-credited notices or brag posts")
+    func completionRewardRecallHardeningGuard() {
+        // True completion-with-code & completion-with-manual-claim notices -> true
+        #expect(AIAnalyzerService.isUnmistakableCompletionRewardWithManualAction(
+            sender: "95528",
+            sourceText: "【浦发银行】恭喜您已在“8月月月享消费达标”活动中完成目标，获赠50元京东E卡兑换码 SPDB-WIN-2026，请于2026年9月20日前在浦大喜奔App领取。"
+        ) == true)
+        #expect(AIAnalyzerService.isUnmistakableCompletionRewardWithManualAction(
+            sender: "95188",
+            sourceText: "【支付宝】恭喜您在“8月月月刷”活动中达标档位2，获得15元立减金兑换码 DEMO-8821-K9，请于2026年9月10日前在支付宝卡包兑换。"
+        ) == true)
+        #expect(AIAnalyzerService.isUnmistakableCompletionRewardWithManualAction(
+            sender: "95530",
+            sourceText: "【中国东方航空】恭喜您在“暑期飞行挑战赛”中已达标，1000东方万里行积分奖励已解锁，请登录东航App权益中心点击领取。"
+        ) == true)
+
+        // True auto-credited notices, personal brag posts, and unbranded messages -> false
+        #expect(AIAnalyzerService.isUnmistakableCompletionRewardWithManualAction(
+            sender: "95588",
+            sourceText: "【中国工商银行】您参与的“笔笔返”活动已触发5.00元刷卡金返现，预计3个工作日内自动入账至您的信用卡账户，无需任何操作。"
+        ) == false)
+        #expect(AIAnalyzerService.isUnmistakableCompletionRewardWithManualAction(
+            sender: "95559",
+            sourceText: "【交通银行】您参与的最红星期五返现12.50元已触发，预计5个工作日内自动入账至您的信用卡，无需手动领取。"
+        ) == false)
+        #expect(AIAnalyzerService.isUnmistakableCompletionRewardWithManualAction(
+            sender: "玩卡交流群",
+            sourceText: "【微信群：玩卡交流群】\n招商银行50元刷卡金已到账，刚才已领取成功美滋滋"
+        ) == false)
+
+        // `finalizeResult` bragging guard must never kill a completion-code reward even if the model puts "已到账" in title.
+        let analyzer = AIAnalyzerService()
+        let completionWithCreditedTitle = analyzer.finalizeResult(
+            isDeal: true, offerKindRaw: "reward", recurrenceRaw: "", recurrenceNote: "",
+            progressUnitRaw: "", targetValue: 0, tiersSummary: [], rewardDescription: "",
+            payoutTiming: "", isCompletionNotice: true, completedCampaignHint: "8月月月享",
+            confidence: 0.95, reason: "", domainRaw: "银行", issuerRaw: "浦发银行",
+            title: "浦发8月月月享50元E卡兑换码已到账", benefitSummary: "凭码 SPDB-WIN-2026 领取",
+            conditions: [], startTimeRaw: "", expireTimeRaw: "2026-09-20", rawTimeText: "2026年9月20日前",
+            codes: ["SPDB-WIN-2026"], links: [], participationGuide: "", detectedQRCodes: [],
+            input: DealAnalysisInput(
+                sender: "95528",
+                text: "【浦发银行】恭喜您已在“8月月月享消费达标”活动中完成目标，获赠50元京东E卡兑换码 SPDB-WIN-2026，请于2026年9月20日前在浦大喜奔App领取。",
+                sourceKind: .messages
+            ),
+            ocrText: "", settings: AppSettings(), providerName: "Test"
+        )
+        #expect(completionWithCreditedTitle.isDeal == true)
+        #expect(completionWithCreditedTitle.isCompletionNotice == true)
+    }
 }
