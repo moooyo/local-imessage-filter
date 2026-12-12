@@ -11,6 +11,8 @@ public enum AirlineWebScraper {
     private static let lastURLDefaultsPrefix = "com.dealradar.mileage.lastCapturedURL."
 
     public static let desktopSafariUserAgent = AirlineMileageAPIClient.defaultDesktopSafariUserAgent
+    public static let mobileSafariUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
     public static func lastCapturedURL(for accountID: UUID) -> URL? {
         guard let raw = UserDefaults.standard.string(forKey: lastURLDefaultsPrefix + accountID.uuidString),
@@ -380,12 +382,15 @@ public enum AirlineWebScraper {
             return nil
         }
 
+        let activeUserAgent = (webView.customUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? desktopSafariUserAgent
+
         // Supplement with known official adapter default endpoints if not already captured live.
         let provisionalCredential = AirlineAuthSessionCredential(
             issuerName: issuerName,
             cookies: storedCookies,
             authHeaders: mergedAuthHeaders,
-            userAgent: desktopSafariUserAgent,
+            userAgent: activeUserAgent,
             endpoints: Array(endpointsByKey.values),
             capturedAt: Date()
         )
@@ -419,7 +424,7 @@ public enum AirlineWebScraper {
             issuerName: issuerName,
             cookies: storedCookies,
             authHeaders: mergedAuthHeaders,
-            userAgent: desktopSafariUserAgent,
+            userAgent: activeUserAgent,
             endpoints: sortedEndpoints,
             lastPageURLString: safePageURL,
             capturedAt: Date()

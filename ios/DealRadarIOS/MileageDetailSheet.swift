@@ -100,7 +100,9 @@ struct IOSMileageTab: View {
                             .layoutPriority(1)
                         }
                         .padding(.vertical, 3)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button("移除", role: .destructive) {
                             pendingDeleteAccount = account
@@ -758,6 +760,7 @@ private struct IOSAirlineWebLoginSheet: View {
     @State private var currentURLString: String = ""
     @State private var isLoadingPage: Bool = false
     @State private var isExtracting: Bool = false
+    @State private var useDesktopUserAgent: Bool = true
     @State private var statusMessage: String = "在下方官网完成登录并进入「我的里程 / 积分」页，再点击右上角「保存 Token」。"
 
     var body: some View {
@@ -811,6 +814,23 @@ private struct IOSAirlineWebLoginSheet: View {
                         .lineLimit(2)
                     Spacer()
                     Menu {
+                        Button(
+                            useDesktopUserAgent ? "切换为移动版网页" : "切换为桌面版网页（推荐）",
+                            systemImage: useDesktopUserAgent ? "iphone" : "desktopcomputer"
+                        ) {
+                            useDesktopUserAgent.toggle()
+                            let targetUA = useDesktopUserAgent
+                                ? AirlineWebScraper.desktopSafariUserAgent
+                                : AirlineWebScraper.mobileSafariUserAgent
+                            if let webView = webViewHolder.webView {
+                                webView.customUserAgent = targetUA
+                                webView.reload()
+                            }
+                            statusMessage = useDesktopUserAgent
+                                ? "已切换为桌面版网页（更易捕获 PC 端 JSON 接口），正在刷新…"
+                                : "已切换为移动版网页（适配竖屏浏览），正在刷新…"
+                        }
+                        Divider()
                         Button("复制脱敏接口结构", systemImage: "doc.on.doc") {
                             Task {
                                 if let webView = webViewHolder.webView {
@@ -859,6 +879,7 @@ private struct IOSAirlineWebLoginSheet: View {
                     IOSAirlineEmbeddedWebView(
                         issuerName: account.issuerName,
                         initialURL: initialURL,
+                        useDesktopUserAgent: useDesktopUserAgent,
                         holder: webViewHolder,
                         currentURLString: $currentURLString,
                         isLoading: $isLoadingPage
@@ -969,6 +990,7 @@ private final class IOSWebViewHolder {
 private struct IOSAirlineEmbeddedWebView: UIViewRepresentable {
     let issuerName: String
     let initialURL: URL
+    let useDesktopUserAgent: Bool
     let holder: IOSWebViewHolder
     @Binding var currentURLString: String
     @Binding var isLoading: Bool
@@ -980,7 +1002,10 @@ private struct IOSAirlineEmbeddedWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let config = AirlineWebScraper.makeConfiguration(for: issuerName)
         let webView = WKWebView(frame: .zero, configuration: config)
-        webView.customUserAgent = AirlineWebScraper.desktopSafariUserAgent
+        webView.customUserAgent = useDesktopUserAgent
+            ? AirlineWebScraper.desktopSafariUserAgent
+            : AirlineWebScraper.mobileSafariUserAgent
+        webView.allowsBackForwardNavigationGestures = true
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         holder.webView = webView
@@ -988,7 +1013,14 @@ private struct IOSAirlineEmbeddedWebView: UIViewRepresentable {
         return webView
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        let desiredUA = useDesktopUserAgent
+            ? AirlineWebScraper.desktopSafariUserAgent
+            : AirlineWebScraper.mobileSafariUserAgent
+        if uiView.customUserAgent != desiredUA {
+            uiView.customUserAgent = desiredUA
+        }
+    }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         @Binding var currentURLString: String
