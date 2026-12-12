@@ -461,8 +461,13 @@ extension DealRadarEvalMain {
 
                             var firstLinkedID: UUID?
                             var logReasons: [String] = []
+                            let bundleContentHash = DeduplicationService.contentHash(
+                                text: bundle.canonicalContentForHash,
+                                imagePaths: persistedPaths
+                            )
                             for (offerIdx, analyzed) in positives.enumerated() {
                                 let itemMsgID = positives.count > 1 ? "\(bundle.primaryMessageID)#\(offerIdx)" : bundle.primaryMessageID
+                                let itemHash = positives.count > 1 ? "\(bundleContentHash)#\(offerIdx)" : bundleContentHash
                                 let input = DealAnalysisInput(
                                     sender: bundle.talkerDisplayName,
                                     text: bundle.formattedForAI,
@@ -477,7 +482,8 @@ extension DealRadarEvalMain {
                                     persistedImagePaths: persistedPaths,
                                     deals: &activeDeals,
                                     duplicateHandling: .autoMerge,
-                                    notifyUser: false
+                                    notifyUser: false,
+                                    contentHashOverride: itemHash
                                 )
                                 firstLinkedID = firstLinkedID ?? ingested.linkedDealID
                                 logReasons.append(ingested.logReason)
@@ -822,5 +828,124 @@ extension DealRadarEvalMain {
                 print("    Stage-2 ERROR: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// Cleans up existing live WeChat deals in `dealradar.sqlite`:
+    /// 1. Soft-deletes verified false positives (generic/POS issuers, bragging "已到账/已领取", new-card onboarding, loan disbursement).
+    /// 2. Canonicalizes issuer names & fixes bank-mislabeled-as-payment attributions.
+    /// 3. Deterministically merges duplicate clusters via the upgraded `DeduplicationService`, preserving all provenance & attachments.
+    static func runWeChatCleanup(args: [String]) async {
+        setbuf(stdout, nil)
+        let dryRun = args.contains("--dry-run")
+        guard let repo = try? DealRepository(),
+              let allDeals = try? await repo.loadAllDeals() else {
+            printError("Failed to load live DealRepository")
+            exit(1)
+        }
+        let wechatDeals = allDeals.filter { $0.sourceKind == .wechat }
+        print("=== DealRadar Live WeChat Cleanup (\(dryRun ? "DRY RUN" : "APPLYING LIVE")) ===")
+        print("Loaded \(wechatDeals.count) active WeChat deals (out of \(allDeals.count) total active deals)")
+
+        var falsePositives: [(DealItem, String)] = []
+        var kept: [DealItem] = []
+
+        for var deal in wechatDeals {
+            // 1. Canonicalize issuer + fix payment-channel misattribution when title explicitly names a bank.
+            let resolved = IssuerRegistry.resolve(rawIssuer: deal.issuerName, modelDomain: deal.domain)
+            deal.issuerName = resolved.issuerName
+            deal.domain = resolved.domain
+            if deal.domain == .payment,
+               let bankInTitle = IssuerRegistry.findFirstKnownIssuer(in: deal.title),
+               bankInTitle.domain == .bank {
+                deal.issuerName = bankInTitle.canonicalName
+                deal.domain = .bank
+            }
+            // Handle "中银聚实惠" specifically (中银 == 中国银行)
+            if deal.domain == .payment && deal.title.contains("中银") {
+                deal.issuerName = "中国银行"
+                deal.domain = .bank
+            }
+
+            // 2. Identify verified false positives
+            let title = deal.title
+            let benefit = deal.benefitSummary
+            let combo = "\(title) \(benefit)"
+            var fpReason: String?
+            if AIAnalyzerService.isGenericOrSuspiciousIssuer(deal.issuerName) {
+                fpReason = "占位或非目标POS收单机构 (\(deal.issuerName))"
+            } else if deal.issuerName == "京东金融" {
+                fpReason = "非目标机构 (京东金融)"
+            } else if (title.contains("已到账") || title.contains("已领取"))
+                && !title.contains("待领") && !title.contains("到期") && !title.contains("过期") {
+                fpReason = "已到账/已领取晒单记录"
+            } else if title.contains("新客礼") || (combo.contains("新户启卡") && !combo.contains("老户")) {
+                fpReason = "办新卡新户推销"
+            } else if combo.contains("放款≥") || (combo.contains("惠农分期") && combo.contains("放款")) {
+                fpReason = "需办理大额分期放款"
+            }
+
+            if let fpReason {
+                falsePositives.append((deal, fpReason))
+            } else {
+                kept.append(deal)
+            }
+        }
+
+        print("\n--- False Positives To Soft-Delete: \(falsePositives.count) ---")
+        for (d, r) in falsePositives {
+            print("  - [\(d.issuerName)] \(d.title)  =>  \(r)")
+        }
+
+        // 3. Deterministic deduplication pass (prefer higher confidence, explicit expiry, links, and earlier discovery as winner).
+        let sortedCandidates = kept.sorted { lhs, rhs in
+            let lScore = (lhs.confidence * 10) + (lhs.expireTime != nil ? 2 : 0) + (lhs.actionEntries.contains(where: { $0.kind == .link }) ? 2 : 0) + Double(lhs.imageFilePaths.count)
+            let rScore = (rhs.confidence * 10) + (rhs.expireTime != nil ? 2 : 0) + (rhs.actionEntries.contains(where: { $0.kind == .link }) ? 2 : 0) + Double(rhs.imageFilePaths.count)
+            if abs(lScore - rScore) > 0.05 { return lScore > rScore }
+            return lhs.discoveredAt < rhs.discoveredAt
+        }
+
+        var winners: [DealItem] = []
+        var mergedPairs: [(loser: DealItem, winnerTitle: String)] = []
+        var updatedWinners = Set<UUID>()
+        let now = Date()
+
+        for candidate in sortedCandidates {
+            switch DeduplicationService.findDuplicate(for: candidate, in: winners, now: now) {
+            case .unique:
+                winners.append(candidate)
+            case .exactMessage(let existing), .similarDeal(let existing):
+                if let idx = winners.firstIndex(where: { $0.id == existing.id }) {
+                    winners[idx] = DeduplicationService.merge(incoming: candidate, into: winners[idx])
+                    updatedWinners.insert(winners[idx].id)
+                    mergedPairs.append((candidate, winners[idx].title))
+                }
+            }
+        }
+
+        print("\n--- Duplicate Deals To Merge & Soft-Delete: \(mergedPairs.count) ---")
+        for (loser, wTitle) in mergedPairs {
+            print("  - [\(loser.issuerName)] \(loser.title)  ==>  \(wTitle)")
+        }
+
+        print("\nSummary: \(wechatDeals.count) -> \(winners.count) clean unique WeChat deals (removed \(falsePositives.count) false positives + merged \(mergedPairs.count) duplicates)")
+
+        guard !dryRun else { return }
+
+        // Persist canonicalized / merged winners and soft-delete losers + false positives cleanly!
+        let originalByID = Dictionary(uniqueKeysWithValues: wechatDeals.map { ($0.id, $0) })
+        var persistedUpdates = 0
+        for winner in winners {
+            let orig = originalByID[winner.id]
+            let issuerChanged = orig?.issuerName != winner.issuerName || orig?.domain != winner.domain
+            if issuerChanged || updatedWinners.contains(winner.id) {
+                _ = try? await repo.upsertLocalDeal(winner, origin: .maintenance)
+                persistedUpdates += 1
+            }
+        }
+        let idsToDelete = falsePositives.map(\.0.id) + mergedPairs.map(\.loser.id)
+        if !idsToDelete.isEmpty {
+            _ = try? await repo.softDeleteDeals(ids: idsToDelete, origin: .maintenance)
+        }
+        print("Applied live: updated \(persistedUpdates) winner deals, soft-deleted \(idsToDelete.count) deals cleanly.")
     }
 }

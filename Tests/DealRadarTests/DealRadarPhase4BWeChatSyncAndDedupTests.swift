@@ -676,8 +676,65 @@ struct DealRadarPhase4BWeChatSyncAndDedupTests {
         #expect(WeChatMessageBundler.classifyImageRelevance(ocrText: "银联交易详情 -¥21.00 交易单号 123456 支付成功", qrPayloads: []) == .noise)
         #expect(WeChatMessageBundler.classifyImageRelevance(ocrText: "哈哈哈笑死我了", qrPayloads: []) == .noise)
 
-        // Verify `IssuerRegistry.findFirstKnownIssuer` recovers Chinese banks from WeChat shorthand.
+        // Verify `IssuerRegistry.findFirstKnownIssuer` & `matchOfficialURLHost` + alias normalization.
         #expect(IssuerRegistry.findFirstKnownIssuer(in: "【微信群：羊毛群】\n中行汽车卡消费满3000领30加油券")?.canonicalName == "中国银行")
         #expect(IssuerRegistry.findFirstKnownIssuer(in: "【微信群：羊毛群】\n华夏xyk 领2次 https://content.cup.com.cn/a")?.canonicalName == "华夏银行")
+        #expect(IssuerRegistry.matchOfficialURLHost(in: "https://rmb.pingan.com.cn/t/5dyYl")?.canonicalName == "平安银行")
+        #expect(IssuerRegistry.matchOfficialURLHost(in: "https://m.jiniutech.com/qs/huaxing/benefit")?.canonicalName == "华兴银行")
+        #expect(IssuerRegistry.canonicalName(for: "中国平安") == "平安银行")
+        #expect(IssuerRegistry.canonicalName(for: "Alipay HK") == "AlipayHK")
+
+        // Verify upgraded Level-2 dedup: merges same-month cross-week reposts with paraphrased titles,
+        // while keeping distinct spend tiers (`满2万返30` vs `满5万返100`) and distinct months (`11月` vs `12月`) separate!
+        let dec1 = Date(timeIntervalSince1970: 1_796_083_200)
+        let dec9 = dec1.addingTimeInterval(8 * 86_400)
+        let dec31 = dec1.addingTimeInterval(30 * 86_400)
+        let icbcA = DealItem(
+            offerKind: .reward, issuerName: "中国工商银行", domain: .bank,
+            title: "刷卡金天天抽 至高得8.8元刷卡金", benefitSummary: "每日参与刷卡金抽奖，最高可获得8.8元刷卡金",
+            expireTime: dec31, sourceKind: .wechat, discoveredAt: dec1
+        )
+        let icbcB = DealItem(
+            offerKind: .reward, issuerName: "中国工商银行", domain: .bank,
+            title: "工行刷卡金天天抽 最高8.8元", benefitSummary: "参与每日抽奖，最高可获得8.8元刷卡金",
+            expireTime: dec31, sourceKind: .wechat, discoveredAt: dec9
+        )
+        if case .similarDeal = DeduplicationService.findDuplicate(for: icbcB, in: [icbcA], now: dec9) {
+            // Expected merge!
+        } else {
+            Issue.record("Cross-week same-issuer paraphrased deal with matching 8.8元 benefit should merge")
+        }
+
+        let abc2w = DealItem(
+            offerKind: .campaign, issuerName: "中国农业银行", domain: .bank,
+            title: "农行信用卡12月消费满2万返30元刷卡金", benefitSummary: "12月累计消费满2万元返30元刷卡金",
+            expireTime: dec31, sourceKind: .wechat, discoveredAt: dec1
+        )
+        let abc5w = DealItem(
+            offerKind: .campaign, issuerName: "中国农业银行", domain: .bank,
+            title: "农行信用卡12月消费满5万返100元刷卡金", benefitSummary: "12月累计消费满5万元返100元刷卡金",
+            expireTime: dec31, sourceKind: .wechat, discoveredAt: dec9
+        )
+        if case .unique = DeduplicationService.findDuplicate(for: abc5w, in: [abc2w], now: dec9) {
+            // Expected distinct tiers!
+        } else {
+            Issue.record("Distinct spend tiers (满2万返30 vs 满5万返100) must NOT falsely merge")
+        }
+
+        let bocNov = DealItem(
+            offerKind: .campaign, issuerName: "中国银行", domain: .bank,
+            title: "中国银行尊享升金有礼（11月）", benefitSummary: "报名参与尊享升金有礼活动",
+            sourceKind: .wechat, discoveredAt: dec1
+        )
+        let bocDec = DealItem(
+            offerKind: .campaign, issuerName: "中国银行", domain: .bank,
+            title: "中国银行尊享升金有礼（12月）", benefitSummary: "报名参与尊享升金有礼活动",
+            sourceKind: .wechat, discoveredAt: dec9
+        )
+        if case .unique = DeduplicationService.findDuplicate(for: bocDec, in: [bocNov], now: dec9) {
+            // Expected distinct monthly periods!
+        } else {
+            Issue.record("Distinct monthly period titles (11月 vs 12月) must NOT merge")
+        }
     }
 }

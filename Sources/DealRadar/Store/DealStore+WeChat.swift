@@ -1212,7 +1212,8 @@ extension DealStore {
                     persistedImagePaths: persistedImagePaths,
                     deals: &activeDeals,
                     duplicateHandling: .autoMerge,
-                    notifyUser: notifyUser
+                    notifyUser: notifyUser,
+                    contentHashOverride: itemHash
                 )
                 await applyIngestionSideEffects(ingested, notifyUser: notifyUser)
                 if !companionSources.isEmpty, var updatedDeal = ingested.dealToPersist {

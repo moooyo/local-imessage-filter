@@ -161,8 +161,9 @@ public enum DeduplicationService {
             }()
             let closeExpiry = areExpiryWindowsClose(candidate.expireTime, existing.expireTime)
             // When both deals share the same explicit expiry date (e.g., Dec 31), reminders sent months apart still merge.
+            // Same-month reposts in WeChat groups are common across 2-4 weeks, so use a 30-day window.
             let withinTimeWindow = bothExplicitCloseExpiry
-                || abs(candidate.discoveredAt.timeIntervalSince(existing.discoveredAt)) <= 14 * 24 * 3600
+                || abs(candidate.discoveredAt.timeIntervalSince(existing.discoveredAt)) <= 30 * 24 * 3600
 
             // Shared canonical link check (including canonicalized WeChat `mp.weixin.qq.com` article URLs!).
             // Require issuer agreement AND meaningful title/benefit overlap so multi-offer roundup articles
@@ -171,19 +172,34 @@ public enum DeduplicationService {
             let sharedLinks = candidateLinks.intersection(existingLinks)
             let sharedWeChatArticle = sharedLinks.contains { $0.hasPrefix("mp.weixin.qq.com/s") }
             let benefitSimilarity = jaccardBigrams(normalize(candidate.benefitSummary), normalize(existing.benefitSummary))
+            let conflictingAmounts = hasConflictingKeyNumbers(candidate, existing)
+            let conflictingMonth = hasConflictingPeriodMonth(candidate, existing)
+
             if sharedWeChatArticle
                 && (sameIssuer || candidateIssuer.isEmpty || existingIssuer.isEmpty)
+                && !conflictingAmounts && !conflictingMonth
                 && (titleSimilarity >= 0.25 || benefitSimilarity >= 0.35)
                 && closeExpiry && withinTimeWindow {
                 return .similarDeal(existing)
             }
-            if !sharedLinks.isEmpty && (sameIssuer || candidateIssuer.isEmpty) && titleSimilarity >= 0.45 && closeExpiry && withinTimeWindow {
+            let sharedSpecificActivityLink = sharedLinks.contains { !Self.isGenericPortalLink($0) }
+            if sharedSpecificActivityLink
+                && (sameIssuer || candidateIssuer.isEmpty)
+                && !conflictingAmounts && !conflictingMonth
+                && (titleSimilarity >= 0.25 || benefitSimilarity >= 0.30)
+                && closeExpiry && withinTimeWindow {
+                return .similarDeal(existing)
+            }
+            if !sharedLinks.isEmpty
+                && (sameIssuer || candidateIssuer.isEmpty)
+                && !conflictingAmounts && !conflictingMonth
+                && titleSimilarity >= 0.45 && closeExpiry && withinTimeWindow {
                 return .similarDeal(existing)
             }
 
             // Cross-source campaign structural equivalence (e.g., WeChat group poster/card vs Bank SMS vs Manual paste):
             // same canonical issuer + both campaigns + same numeric progress unit & target within 1% + overlapping benefit/title.
-            if sameIssuer && closeExpiry && withinTimeWindow,
+            if sameIssuer && closeExpiry && withinTimeWindow && !conflictingAmounts && !conflictingMonth,
                candidate.offerKind == .campaign, existing.offerKind == .campaign,
                let candCamp = candidate.campaign, let existCamp = existing.campaign,
                candCamp.progressUnit != .checklist,
@@ -192,15 +208,20 @@ public enum DeduplicationService {
                 let existTarget = existCamp.effectiveTarget
                 if candTarget > 0 && existTarget > 0
                     && abs(candTarget - existTarget) / max(candTarget, existTarget) <= 0.01 {
-                    let benefitSimilarity = jaccardBigrams(normalize(candidate.benefitSummary), normalize(existing.benefitSummary))
                     if titleSimilarity >= 0.25 || benefitSimilarity >= 0.35 {
                         return .similarDeal(existing)
                     }
                 }
             }
 
-            if sameIssuer && titleSimilarity >= 0.55 && closeExpiry && withinTimeWindow {
-                return .similarDeal(existing)
+            // Same-issuer semantic match via title OR title+high-benefit overlap, strictly guarded against merging
+            // different spend/reward tiers (e.g. 满2万返30 vs 满5万返100) or different monthly periods (11月 vs 12月).
+            if sameIssuer && closeExpiry && withinTimeWindow && !conflictingAmounts && !conflictingMonth {
+                if titleSimilarity >= 0.55
+                    || (titleSimilarity >= 0.28 && benefitSimilarity >= 0.62)
+                    || (titleSimilarity >= 0.35 && benefitSimilarity >= 0.45) {
+                    return .similarDeal(existing)
+                }
             }
         }
 
@@ -469,5 +490,65 @@ public enum DeduplicationService {
         default:
             return true
         }
+    }
+
+    private static func isGenericPortalLink(_ token: String) -> Bool {
+        let genericPrefixes = [
+            "wx.abchina.com/webank/main-view",
+            "content.cup.com.cn/uciweb/outputweb/coupon",
+            "z.cib.com.cn/single-card/dhome",
+            "wap.cgbchina.com.cn/mdpapi"
+        ]
+        return genericPrefixes.contains { token.hasPrefix($0) }
+    }
+
+    /// Detects conflicting explicit spend/reward numeric tiers (e.g. `满2万返30` vs `满5万返100`, `满20返10` vs `满5000返20`)
+    /// so distinct offers from the same bank with similar wording never falsely collapse into one.
+    private static func hasConflictingKeyNumbers(_ a: DealItem, _ b: DealItem) -> Bool {
+        let numsA = extractDealKeyAmounts(from: "\(a.title) \(a.benefitSummary)")
+        let numsB = extractDealKeyAmounts(from: "\(b.title) \(b.benefitSummary)")
+        guard !numsA.isEmpty, !numsB.isEmpty else { return false }
+        // If both specify explicit monetary/reward amounts and share ZERO overlapping amounts, treat as distinct tiers!
+        return numsA.isDisjoint(with: numsB)
+    }
+
+    private static func extractDealKeyAmounts(from text: String) -> Set<Int> {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(\d+(?:\.\d+)?)\s*(万)?\s*(?:元|块|港币|港元|hkd|美元|usd|积分|豆|里程|分钱|折)"#,
+            options: [.caseInsensitive]
+        ) else {
+            return []
+        }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        var out = Set<Int>()
+        for match in regex.matches(in: text, range: nsRange) {
+            guard let numR = Range(match.range(at: 1), in: text),
+                  var val = Double(text[numR]), val > 0 else { continue }
+            if match.range(at: 2).location != NSNotFound {
+                val *= 10_000
+            }
+            // Scale by 100 so `8.8元` -> 880, `0.62元` -> 62, `2万` -> 2000000
+            out.insert(Int((val * 100).rounded()))
+        }
+        return out
+    }
+
+    /// Prevents merging two explicitly distinct monthly periods (e.g. `11月活动` vs `12月活动`).
+    private static func hasConflictingPeriodMonth(_ a: DealItem, _ b: DealItem) -> Bool {
+        func extractMonths(_ title: String) -> Set<Int> {
+            guard let regex = try? NSRegularExpression(pattern: #"(?<!\d)(1[0-2]|[1-9])月"#) else { return [] }
+            let range = NSRange(title.startIndex..<title.endIndex, in: title)
+            var out = Set<Int>()
+            for m in regex.matches(in: title, range: range) {
+                if let r = Range(m.range(at: 1), in: title), let v = Int(title[r]) {
+                    out.insert(v)
+                }
+            }
+            return out
+        }
+        let mA = extractMonths(a.title)
+        let mB = extractMonths(b.title)
+        guard mA.count == 1, mB.count == 1 else { return false }
+        return mA != mB
     }
 }

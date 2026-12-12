@@ -80,6 +80,7 @@ public enum IssuerBrandCatalog {
         IssuerBrandStyle(canonicalName: "汇丰银行", assetSlug: "hsbc", brandHex: 0xDB0011, shortMonogram: "汇"),
         IssuerBrandStyle(canonicalName: "渣打银行", assetSlug: "sc", brandHex: 0x0072AA, shortMonogram: "渣"),
         IssuerBrandStyle(canonicalName: "恒生银行", assetSlug: "hangseng", brandHex: 0x008556, shortMonogram: "恒"),
+        IssuerBrandStyle(canonicalName: "华兴银行", assetSlug: nil, brandHex: 0xC8102E, shortMonogram: "兴"),
 
         // MARK: Card Networks (5)
         IssuerBrandStyle(canonicalName: "美国运通", assetSlug: "amex", brandHex: 0x006FCF, shortMonogram: "AE"),
@@ -91,6 +92,7 @@ public enum IssuerBrandCatalog {
         // MARK: Payment Platforms (8)
         IssuerBrandStyle(canonicalName: "微信支付", assetSlug: "wechatpay", brandHex: 0x07C160, shortMonogram: "微"),
         IssuerBrandStyle(canonicalName: "支付宝", assetSlug: "alipay", brandHex: 0x1677FF, shortMonogram: "支"),
+        IssuerBrandStyle(canonicalName: "AlipayHK", assetSlug: nil, brandHex: 0x0066FF, shortMonogram: "HK"),
         IssuerBrandStyle(canonicalName: "云闪付", assetSlug: "cloudquickpass", brandHex: 0xE60012, shortMonogram: "云"),
         IssuerBrandStyle(canonicalName: "抖音支付", assetSlug: "douyinpay", brandHex: 0x161823, shortMonogram: "抖"),
         IssuerBrandStyle(canonicalName: "京东支付", assetSlug: "jdpay", brandHex: 0xE1251B, shortMonogram: "京"),

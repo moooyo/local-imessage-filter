@@ -58,7 +58,7 @@ extension AIAnalyzerService {
             "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款/开通约定还款提醒、临时或固定额度提升通知/邀请、一切推销办新卡或升级白金卡（哪怕附赠“办卡领50元立减金/免年费”也一律排除）、仅利息/手续费打折仍需付费的分期/透支转账/借贷推销、保险推销（如苏惠保/车险）、纯理财/基金广告、纯“已成功报名”回执、已经自动入账且无需用户再领取/兑换/防过期的返现通知、缺少具体银行/航司官方署名的陌生积分清零/换购通知，以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信、美团外卖、抖音商城、京东买药等，除非由银行/卡组织/支付平台/航司直接发起）。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
             "【区分活动与奖励】判断标准只有一个——领奖/享权益前是否还需要去完成消费或任务：凡是要求“先去累计消费满X元/满X笔/消费达标/指定日消费后返现、加赠积分或抽奖”的一律填 campaign，且 targetValue 填门槛数值（如 20000），满X元单位必须是 cny；凡是“已经达标/已满足活动条件，现在直接点击领券/抢兑/查看权益”（如“您已满足运通超然5万/12万档条件，点击领券”“一拍一Pay已达标点击查看”“农行无限次贵宾厅已达标”“兴业券码”“里程即将到期兑换提醒”）或“直接点击领取/立减/抽奖”无需再去刷卡累计的，一律填 reward。",
             "【活动周期与进度单位】仅当原文明确写明长期多期循环（如“每月”“月月刷”“月月达标”“每周四”“每日”）时才填 monthly/weekly/daily；若原文只针对单个具体月份或当月（如“8月查看账单”“12月消费满100元”“本月已达标次月可抽”），一律填 one_time 并把 expireTime 设为该月月底。若原文未写具体消费金额或笔数门槛，progressUnit 必须填 checklist 且 targetValue 填 0；查看账单/打卡/笔数类目标填 count 或 checklist，严禁把 1 次操作填成 cny。",
-            "【群聊与截图 OCR 净化规则】群友晒的支付成功/消费账单/信用卡还款/转账凭证/卡面照片（如「交易详情 -¥21」「信用卡还款 ¥3000」「支付成功」但未介绍可参与的公共优惠活动）一律判定 isDeal=false（messageType=other_noise）；严禁把手机状态栏时间、信号电量或界面编号（如 16:52、5G、0E）误抽为优惠码或口令；若图片 OCR 存在明显形近错别字（如「市减券」「消贵」「还效」「详竹」），输出标题和利益摘要时自动纠偏为正常中文；issuerName 必须填具体中文品牌/银行名，严禁输出 bank/payment/airline/cloudfinance 等英文占位词。",
+            "【群聊与截图 OCR 净化规则】群友晒的支付成功/消费账单/信用卡还款/转账凭证/卡面照片/“刷卡金已到账”“立减金已领取”炫耀晒单（未提供待领取或可参与公共活动）一律判定 isDeal=false（messageType=other_noise）；办理新卡新客礼（如“新户启卡礼”）和需办理大额分期放款的活动一律判定 isDeal=false；严禁把手机状态栏时间、信号电量或界面编号（如 16:52、5G、0E）误抽为优惠码或口令；若图片 OCR 存在明显形近错别字（如「市减券」「消贵」「还效」「详竹」），输出标题和利益摘要时自动纠偏为正常中文；issuerName 必须填具体中文品牌/银行名，严禁输出 bank/payment/airline/未知银行/星驿付/中付/银盛 等占位或 POS 机收单机构名；若微信支付发来“你有多张优惠券即将过期”且其中包含任意一张银行信用卡/储蓄卡/支付平台立减金，即使列表第一张是零食外卖券也必须判定 isDeal=true 并提取其中目标银行/支付券。",
             "【归属思考】根据全文语义判断权益真正的出资/发起机构并填为标准机构名（issuerName），地方分行统一归并至总行（如“深圳农行”填“中国农业银行”）。特别注意：在微信转发的小程序卡片或银行 App 截图中，卡片底部的机构署名与图标（例如底部署名“中国农业银行”，即使标题开头写了“京东支付内购惠”）才是真正发起活动的机构（中国农业银行/银行），不要误归为标题中提到的支付渠道。大类严格四选一：① 商业银行发起的活动归“银行”（包括该银行针对旗下运通/Visa卡或京东支付/支付宝等渠道发起的活动，如农行发起的京东支付满5000返20仍归“中国农业银行/银行”）；② 美国运通/Visa/万事达/JCB/中国银联等卡组织自身官方发起的活动单列归“卡组织”（如【美国运通】一拍一PAY挑战赛归“美国运通/卡组织”）；③ 由支付渠道自身发起的活动（微信支付/支付宝/抖音支付/云闪付/京东支付/美团支付/Apple Pay/数字人民币等）归“支付平台”；④ 航空公司归“航司”。若由第三方权益商代发银行权益（如【龙腾出行】发给“农业银行Visa持卡人”的贵宾厅券码），归属为真正的出资银行（中国农业银行/银行）。",
             "【入口区分】URL 链接只放进 links，不要重复放进 codesAndPassphrases；links 和 codesAndPassphrases 必须逐字来自原文或 OCR，原文未提供网址时 links 必须为空数组，严禁编造任何占位链接，严禁把银行英文 Logo（如 BANK OF CHINA）填进优惠码。"
         ]
@@ -280,9 +280,19 @@ extension AIAnalyzerService {
                 sourceWithSender: sourceWithSender
             )
         if effectiveIsDeal && needsIssuerRecovery && confidence >= 0.35,
-           let recovered = IssuerRegistry.findFirstKnownIssuer(in: "\(input.text)\n\(ocrText)") {
+           let recovered = IssuerRegistry.findFirstKnownIssuer(in: "\(input.text)\n\(ocrText)")
+                ?? IssuerRegistry.matchOfficialURLHost(in: sourceWithSender) {
             normalizedIssuer = recovered.canonicalName
             resolvedDomain = recovered.domain
+        }
+
+        // Fix payment-channel misattribution when the title itself explicitly names a bank
+        // (e.g. `交通银行信用卡微信支付立减金6.18元` or `中银聚实惠-月度礼` attributed to `微信支付`).
+        if effectiveIsDeal && resolvedDomain == .payment,
+           let bankInTitle = IssuerRegistry.findFirstKnownIssuer(in: title),
+           bankInTitle.domain == .bank {
+            normalizedIssuer = bankInTitle.canonicalName
+            resolvedDomain = .bank
         }
 
         // Reject anonymous/generic issuer placeholders AFTER deterministic shortcode/signature/text grounding
@@ -290,6 +300,16 @@ extension AIAnalyzerService {
         if effectiveIsDeal && Self.isGenericOrSuspiciousIssuer(normalizedIssuer) {
             effectiveIsDeal = false
             effectiveReason = "缺少明确的目标机构署名，已拦截疑似非官方或钓鱼短信"
+        }
+
+        // Reject personal "already credited / already claimed" bragging posts (not pending rewards or expiry alerts).
+        let cleanTitleForGuard = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if effectiveIsDeal
+            && (cleanTitleForGuard.contains("已到账") || cleanTitleForGuard.contains("已领取"))
+            && !cleanTitleForGuard.contains("待领") && !cleanTitleForGuard.contains("即将过期")
+            && !cleanTitleForGuard.contains("到期") && !cleanTitleForGuard.contains("提醒") {
+            effectiveIsDeal = false
+            effectiveReason = "个人返现已到账/已领取记录，非待参与或待领取优惠"
         }
 
         // Reject hallucinated institution attributions on pure-text messages (no poster logos) when neither
@@ -791,7 +811,8 @@ extension AIAnalyzerService {
         let blocked: Set<String> = [
             "银行", "信用卡", "卡组织", "支付平台", "航司", "航空公司",
             "用户通知", "系统通知", "扣除提示", "余额变动", "积分通知",
-            "品兑好货", "积分商城", "未知", "未知机构", "未注明机构", "其他"
+            "品兑好货", "积分商城", "未知", "未知银行", "未知机构", "未注明机构", "其他",
+            "星驿付", "中付", "银盛", "云银（中付/银盛）", "云银", "拉卡拉", "盛付通", "合利宝", "嘉联支付"
         ]
         if blocked.contains(compact) {
             return true
@@ -816,6 +837,11 @@ extension AIAnalyzerService {
         sourceWithSender: String
     ) -> Bool {
         if let senderIssuer = hints.senderIssuer, senderIssuer.canonicalName == issuer {
+            return false
+        }
+        // Official bank/payment URL host in forwarded WeChat links (e.g. `rmb.pingan.com.cn`, `/huaxing/`) grounds the issuer!
+        if let urlIssuer = IssuerRegistry.matchOfficialURLHost(in: sourceWithSender),
+           urlIssuer.canonicalName == issuer {
             return false
         }
         let lowered = sourceWithSender.lowercased()

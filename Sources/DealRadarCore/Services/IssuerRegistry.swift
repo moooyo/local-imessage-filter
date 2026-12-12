@@ -133,7 +133,7 @@ public enum IssuerRegistry {
         CanonicalIssuer(
             canonicalName: "平安银行",
             domain: .bank,
-            aliases: ["平安", "平安信用卡", "平安口袋银行", "pab"],
+            aliases: ["平安", "中国平安", "平安信用卡", "平安口袋银行", "pab"],
             smsShortcodes: ["95511"]
         ),
         CanonicalIssuer(
@@ -190,6 +190,12 @@ public enum IssuerRegistry {
             aliases: ["恒生", "恒生中国", "hang seng"],
             smsShortcodes: []
         ),
+        CanonicalIssuer(
+            canonicalName: "华兴银行",
+            domain: .bank,
+            aliases: ["广东华兴银行", "华兴"],
+            smsShortcodes: []
+        ),
 
         // MARK: Card Networks
         CanonicalIssuer(
@@ -235,6 +241,12 @@ public enum IssuerRegistry {
             domain: .payment,
             aliases: ["alipay", "蚂蚁支付宝"],
             smsShortcodes: ["95188"]
+        ),
+        CanonicalIssuer(
+            canonicalName: "AlipayHK",
+            domain: .payment,
+            aliases: ["alipayhk", "alipay hk", "alipay+", "支付宝hk", "支付宝香港"],
+            smsShortcodes: []
         ),
         CanonicalIssuer(
             canonicalName: "云闪付",
@@ -492,6 +504,39 @@ public enum IssuerRegistry {
             }
         }
         return bestBankOrAirline?.issuer ?? bestOther?.issuer
+    }
+
+    /// Grounds an institution directly from official bank/payment URL domains present in a forwarded link
+    /// (e.g., `rmb.pingan.com.cn` -> `平安银行`, `syx6.dmsp.ccb.com` -> `中国建设银行`, `/qs/huaxing/` -> `华兴银行`)
+    /// so link-only WeChat forwards are never falsely rejected as anonymous phishing.
+    public static func matchOfficialURLHost(in rawText: String) -> CanonicalIssuer? {
+        let lowered = rawText.lowercased()
+        let hostRules: [(needle: String, canonical: String)] = [
+            ("pingan.com.cn", "平安银行"),
+            ("abchina.com", "中国农业银行"),
+            ("ccb.com", "中国建设银行"),
+            ("icbc.com.cn", "中国工商银行"),
+            ("boc.cn", "中国银行"),
+            ("cmbchina.com", "招商银行"),
+            ("bankcomm.com", "交通银行"),
+            ("cgbchina.com.cn", "广发银行"),
+            ("cib.com.cn", "兴业银行"),
+            ("ecitic.com", "中信银行"),
+            ("citicbank.com", "中信银行"),
+            ("spdb.com.cn", "浦发银行"),
+            ("cebbank.com", "中国光大银行"),
+            ("cmbc.com.cn", "中国民生银行"),
+            ("psbc.com", "中国邮政储蓄银行"),
+            ("hxb.com.cn", "华夏银行"),
+            ("ghbank.com.cn", "华兴银行"),
+            ("/huaxing/", "华兴银行")
+        ]
+        for rule in hostRules where lowered.contains(rule.needle) {
+            if let entry = matchKnownIssuer(rawIssuer: rule.canonical) {
+                return entry
+            }
+        }
+        return nil
     }
 
     /// Resolves a raw model-emitted issuer string into a canonical institution name and domain.
