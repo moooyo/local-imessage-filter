@@ -167,6 +167,32 @@ struct ScanLogListView: View {
                         ForEach(displayedLogs) { entry in
                             ScanLogRow(entry: entry)
                                 .tag(entry.id)
+                                .contextMenu {
+                                    Button("用当前引擎重新分析", systemImage: "sparkles") {
+                                        Task {
+                                            await store.reanalyzeLogEntry(entry, overrideMode: nil, userHint: nil)
+                                        }
+                                    }
+                                    if entry.outcome != .archived {
+                                        Button("手动捞回为优惠", systemImage: "tray.and.arrow.up") {
+                                            store.recoverLogEntryAsDeal(entry)
+                                        }
+                                    }
+                                    if entry.outcome == .failed {
+                                        Button("标为已核对", systemImage: "checkmark.circle") {
+                                            store.dismissFailedLog(entry)
+                                        }
+                                    }
+                                    let textToCopy = entry.rawText.isEmpty ? entry.snippet : entry.rawText
+                                    if !textToCopy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        Divider()
+                                        Button("复制原始内容", systemImage: "doc.on.doc") {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(textToCopy, forType: .string)
+                                            store.showToast("已复制扫描记录原文")
+                                        }
+                                    }
+                                }
                         }
                     }
                     .listStyle(.inset)
@@ -382,6 +408,19 @@ struct ScanLogDetailView: View {
                                             .buttonStyle(.plain)
                                             .help("点击查看大图")
                                             .accessibilityLabel("查看附带图片大图")
+                                            .contextMenu {
+                                                Button("放大查看", systemImage: "arrow.up.left.and.arrow.down.right") {
+                                                    lightboxImagePath = path
+                                                }
+                                                Button("复制图片", systemImage: "doc.on.doc") {
+                                                    NSPasteboard.general.clearContents()
+                                                    NSPasteboard.general.writeObjects([nsImage])
+                                                    store.showToast("已复制图片")
+                                                }
+                                                Button("在访达中显示", systemImage: "folder") {
+                                                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                                                }
+                                            }
                                         }
                                     }
                                 }

@@ -9,6 +9,8 @@ struct IOSMileageTab: View {
     @Binding var selectedAccountID: UUID?
     @State private var showAddSheet = false
     @State private var pendingDeleteAccount: MileageAccount?
+    @State private var quickLoginAccount: MileageAccount?
+    @State private var quickEditAccount: MileageAccount?
 
     var body: some View {
         NavigationStack {
@@ -116,6 +118,24 @@ struct IOSMileageTab: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        if store.directAPIEndpointCount(for: account.issuerName) > 0 {
+                            Button("直连 API 刷新", systemImage: "bolt.horizontal.circle") {
+                                Task { await store.silentRefreshMileageAccount(account.id) }
+                            }
+                            .disabled(store.refreshingMileageAccountID == account.id || store.isBatchRefreshingMileage)
+                        }
+                        Button("登录 / 续签 Token", systemImage: "key.fill") {
+                            quickLoginAccount = account
+                        }
+                        Button("编辑账户", systemImage: "pencil") {
+                            quickEditAccount = account
+                        }
+                        Divider()
+                        Button("移除该航司", systemImage: "trash", role: .destructive) {
+                            pendingDeleteAccount = account
+                        }
+                    }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button("移除", role: .destructive) {
                             pendingDeleteAccount = account
@@ -174,6 +194,12 @@ struct IOSMileageTab: View {
                 IOSAddMileageSheet(store: store)
                     .presentationDetents([.medium, .large])
             }
+            .sheet(item: $quickLoginAccount) { account in
+                IOSAirlineWebLoginSheet(store: store, account: account)
+            }
+            .sheet(item: $quickEditAccount) { account in
+                IOSEditMileageAccountSheet(store: store, account: account)
+            }
             .confirmationDialog(
                 "确认删除？",
                 isPresented: Binding(
@@ -226,6 +252,7 @@ struct IOSMileageDetailSheet: View {
     @State private var batchDate = Calendar.current.date(byAdding: .month, value: 3, to: Date()) ?? Date()
     @State private var batchMilesText = ""
     @FocusState private var isBatchMilesFocused: Bool
+    @State private var pendingDeleteBatch: MileageExpiryBatch?
 
     private var parsedAmountInput: Double? {
         let cleaned = amountText
@@ -322,6 +349,28 @@ struct IOSMileageDetailSheet: View {
                                     .font(.caption2)
                                     .monospacedDigit()
                                     .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .contextMenu {
+                            Button("复制可用余额", systemImage: "doc.on.doc") {
+                                let balance = liveAccount.formattedBalance()
+                                UIPasteboard.general.string = balance
+                                store.showToast("已复制：\(balance)")
+                            }
+                            if liveAccount.qualifyingSegments > 0 {
+                                Button("复制定级航段", systemImage: "airplane") {
+                                    let segments = liveAccount.formattedSegments()
+                                    UIPasteboard.general.string = segments
+                                    store.showToast("已复制：\(segments)")
+                                }
+                            }
+                            if !liveAccount.memberNumberMasked.isEmpty {
+                                Button("复制会员号", systemImage: "person.text.rectangle") {
+                                    UIPasteboard.general.string = liveAccount.memberNumberMasked
+                                    store.showToast("已复制：\(liveAccount.memberNumberMasked)")
+                                }
                             }
                         }
 
@@ -558,10 +607,22 @@ struct IOSMileageDetailSheet: View {
                                         .foregroundStyle(days <= 90 ? tint : .primary)
                                         .layoutPriority(1)
                                 }
+                                .contentShape(Rectangle())
+                                .contextMenu {
+                                    if batch.source != .derivedRolling {
+                                        Button("标为已处理", systemImage: "checkmark.circle.fill") {
+                                            store.setMileageBatchResolved(accountID: liveAccount.id, batchID: batch.id, isResolved: true)
+                                        }
+                                        Divider()
+                                        Button("删除", systemImage: "trash", role: .destructive) {
+                                            pendingDeleteBatch = batch
+                                        }
+                                    }
+                                }
                                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                     if batch.source != .derivedRolling {
                                         Button("删除", role: .destructive) {
-                                            store.deleteMileageBatch(accountID: liveAccount.id, batchID: batch.id)
+                                            pendingDeleteBatch = batch
                                         }
                                         Button("已处理") {
                                             store.setMileageBatchResolved(accountID: liveAccount.id, batchID: batch.id, isResolved: true)
@@ -649,6 +710,19 @@ struct IOSMileageDetailSheet: View {
                                     }
                                 }
                                 .opacity(event.isExcluded || isSuperseded ? 0.55 : 1.0)
+                                .contentShape(Rectangle())
+                                .contextMenu {
+                                    Button(
+                                        event.isExcluded ? "恢复计入" : "排除此条流水",
+                                        systemImage: event.isExcluded ? "arrow.uturn.backward" : "minus.circle"
+                                    ) {
+                                        store.setMileageEventExcluded(
+                                            accountID: liveAccount.id,
+                                            eventID: event.id,
+                                            isExcluded: !event.isExcluded
+                                        )
+                                    }
+                                }
                                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                     Button(event.isExcluded ? "恢复" : "排除") {
                                         store.setMileageEventExcluded(
@@ -720,6 +794,25 @@ struct IOSMileageDetailSheet: View {
                 }
                 .sheet(isPresented: $showWebLoginSheet) {
                     IOSAirlineWebLoginSheet(store: store, account: liveAccount)
+                }
+                .confirmationDialog(
+                    "确认删除过期批次？",
+                    isPresented: Binding(
+                        get: { pendingDeleteBatch != nil },
+                        set: { if !$0 { pendingDeleteBatch = nil } }
+                    ),
+                    titleVisibility: .visible,
+                    presenting: pendingDeleteBatch
+                ) { batch in
+                    Button("删除", role: .destructive) {
+                        store.deleteMileageBatch(accountID: liveAccount.id, batchID: batch.id)
+                        pendingDeleteBatch = nil
+                    }
+                    Button("取消", role: .cancel) {
+                        pendingDeleteBatch = nil
+                    }
+                } message: { batch in
+                    Text("删除 \(batch.expireDate.formatted(date: .abbreviated, time: .omitted)) 到期的 \(liveAccount.formattedBalance(batch.milesAmount)) 批次记录后将同步移除。")
                 }
                 .sheet(isPresented: $showAddBatch) {
                     let commitBatch: () -> Void = {
@@ -1008,6 +1101,20 @@ private struct IOSAddMileageSheet: View {
 
 // MARK: - iOS Embedded Persistent WKWebView Login & Token Extractor Sheet
 
+private struct WebBackHistoryItem: Identifiable, Equatable {
+    let id: Int
+    let backListIndex: Int
+    let title: String
+    let urlString: String
+
+    var displayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let host = URL(string: urlString)?.host, !host.isEmpty { return host }
+        return urlString.isEmpty ? "上一页" : urlString
+    }
+}
+
 private struct IOSAirlineWebLoginSheet: View {
     @Bindable var store: IOSDealStore
     let account: MileageAccount
@@ -1018,9 +1125,11 @@ private struct IOSAirlineWebLoginSheet: View {
     @State private var urlInputText: String = ""
     @State private var currentURLString: String = ""
     @State private var canGoBack: Bool = false
+    @State private var backHistoryItems: [WebBackHistoryItem] = []
     @State private var isLoadingPage: Bool = false
     @State private var isExtracting: Bool = false
     @State private var useDesktopUserAgent: Bool = true
+    @State private var showClearSessionConfirm: Bool = false
     @State private var statusMessage: String = "在下方官网完成登录并进入「我的里程 / 积分」页，再点击右上角「保存 Token」。"
 
     var body: some View {
@@ -1040,15 +1149,36 @@ private struct IOSAirlineWebLoginSheet: View {
 
                     GlassEffectContainer(spacing: 6) {
                         HStack(spacing: 6) {
-                            Button {
-                                webViewHolder.webView?.goBack()
+                            Menu {
+                                ForEach(backHistoryItems) { item in
+                                    Button {
+                                        if let webView = webViewHolder.webView {
+                                            let list = webView.backForwardList.backList
+                                            if item.backListIndex >= 0,
+                                               item.backListIndex < list.count,
+                                               list[item.backListIndex].url.absoluteString == item.urlString {
+                                                webView.go(to: list[item.backListIndex])
+                                            } else if let matched = list.last(where: { $0.url.absoluteString == item.urlString }) {
+                                                webView.go(to: matched)
+                                            }
+                                        }
+                                    } label: {
+                                        Text(item.displayTitle)
+                                        if !item.urlString.isEmpty {
+                                            Text(URL(string: item.urlString)?.host ?? item.urlString)
+                                        }
+                                    }
+                                }
                             } label: {
                                 Image(systemName: "chevron.left")
+                            } primaryAction: {
+                                webViewHolder.webView?.goBack()
                             }
                             .buttonStyle(.glass)
                             .controlSize(.small)
                             .disabled(!canGoBack)
                             .accessibilityLabel("返回上一页")
+                            .accessibilityHint("长按可选择历史页面")
 
                             Button {
                                 if activeURL == nil {
@@ -1117,23 +1247,7 @@ private struct IOSAirlineWebLoginSheet: View {
                             }
                         }
                         Button("清除本机凭证与 Cookie", systemImage: "trash", role: .destructive) {
-                            Task {
-                                await AirlineWebScraper.clearSession(for: account.issuerName)
-                                AirlineWebScraper.clearLastCapturedURL(for: account.id)
-                                store.refreshAirlineCredentialCache()
-                                try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .unlinked)
-                                if let portal = account.preset?.mileagePageURL ?? account.preset?.portalURL {
-                                    activeURL = portal
-                                    urlInputText = portal.absoluteString
-                                    webViewHolder.webView?.load(URLRequest(url: portal))
-                                } else {
-                                    activeURL = nil
-                                    urlInputText = ""
-                                    currentURLString = ""
-                                    canGoBack = false
-                                }
-                                statusMessage = "已清除本机 Keychain 凭证与 Cookie，请重新登录。"
-                            }
+                            showClearSessionConfirm = true
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
@@ -1157,6 +1271,7 @@ private struct IOSAirlineWebLoginSheet: View {
                         holder: webViewHolder,
                         currentURLString: $currentURLString,
                         canGoBack: $canGoBack,
+                        backHistoryItems: $backHistoryItems,
                         isLoading: $isLoadingPage
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1189,6 +1304,35 @@ private struct IOSAirlineWebLoginSheet: View {
                     .buttonStyle(.glassProminent)
                     .disabled(isExtracting || activeURL == nil)
                 }
+            }
+            .confirmationDialog(
+                "确认清除本机凭证与 Cookie？",
+                isPresented: $showClearSessionConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("清除凭证与 Cookie", role: .destructive) {
+                    Task {
+                        await AirlineWebScraper.clearSession(for: account.issuerName)
+                        AirlineWebScraper.clearLastCapturedURL(for: account.id)
+                        store.refreshAirlineCredentialCache()
+                        try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .unlinked)
+                        if let portal = account.preset?.mileagePageURL ?? account.preset?.portalURL {
+                            activeURL = portal
+                            urlInputText = portal.absoluteString
+                            webViewHolder.webView?.load(URLRequest(url: portal))
+                        } else {
+                            activeURL = nil
+                            urlInputText = ""
+                            currentURLString = ""
+                            canGoBack = false
+                            backHistoryItems = []
+                        }
+                        statusMessage = "已清除本机 Keychain 凭证与 Cookie，请重新登录。"
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将删除本机保存的「\(account.issuerName)」直连 Token 与网页 Cookie，需重新登录官网。")
             }
             .onAppear {
                 if let preferred = AirlineWebScraper.preferredTargetURL(for: account) {
@@ -1270,10 +1414,16 @@ private struct IOSAirlineEmbeddedWebView: UIViewRepresentable {
     let holder: IOSWebViewHolder
     @Binding var currentURLString: String
     @Binding var canGoBack: Bool
+    @Binding var backHistoryItems: [WebBackHistoryItem]
     @Binding var isLoading: Bool
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(currentURLString: $currentURLString, canGoBack: $canGoBack, isLoading: $isLoading)
+        Coordinator(
+            currentURLString: $currentURLString,
+            canGoBack: $canGoBack,
+            backHistoryItems: $backHistoryItems,
+            isLoading: $isLoading
+        )
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -1304,37 +1454,69 @@ private struct IOSAirlineEmbeddedWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         @Binding var currentURLString: String
         @Binding var canGoBack: Bool
+        @Binding var backHistoryItems: [WebBackHistoryItem]
         @Binding var isLoading: Bool
         private var canGoBackObservation: NSKeyValueObservation?
+        private var urlObservation: NSKeyValueObservation?
 
-        init(currentURLString: Binding<String>, canGoBack: Binding<Bool>, isLoading: Binding<Bool>) {
+        init(
+            currentURLString: Binding<String>,
+            canGoBack: Binding<Bool>,
+            backHistoryItems: Binding<[WebBackHistoryItem]>,
+            isLoading: Binding<Bool>
+        ) {
             _currentURLString = currentURLString
             _canGoBack = canGoBack
+            _backHistoryItems = backHistoryItems
             _isLoading = isLoading
         }
 
         func observe(_ webView: WKWebView) {
             canGoBackObservation = webView.observe(\.canGoBack, options: [.initial, .new]) { [weak self] view, _ in
                 Task { @MainActor [weak self] in
-                    self?.canGoBack = view.canGoBack
+                    self?.syncBackHistory(from: view)
                 }
+            }
+            urlObservation = webView.observe(\.url, options: [.new]) { [weak self] view, _ in
+                Task { @MainActor [weak self] in
+                    self?.syncBackHistory(from: view)
+                }
+            }
+        }
+
+        private func syncBackHistory(from webView: WKWebView) {
+            canGoBack = webView.canGoBack
+            let items = webView.backForwardList.backList
+                .enumerated()
+                .reversed()
+                .prefix(10)
+                .map { idx, item in
+                    WebBackHistoryItem(
+                        id: idx,
+                        backListIndex: idx,
+                        title: item.title ?? "",
+                        urlString: item.url.absoluteString
+                    )
+                }
+            if backHistoryItems != items {
+                backHistoryItems = items
             }
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             isLoading = true
-            canGoBack = webView.canGoBack
+            syncBackHistory(from: webView)
             currentURLString = webView.url?.absoluteString ?? ""
         }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-            canGoBack = webView.canGoBack
+            syncBackHistory(from: webView)
             currentURLString = webView.url?.absoluteString ?? ""
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             isLoading = false
-            canGoBack = webView.canGoBack
+            syncBackHistory(from: webView)
             currentURLString = webView.url?.absoluteString ?? ""
         }
 
@@ -1342,14 +1524,14 @@ private struct IOSAirlineEmbeddedWebView: UIViewRepresentable {
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
             isLoading = false
-            canGoBack = webView.canGoBack
+            syncBackHistory(from: webView)
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
             isLoading = false
-            canGoBack = webView.canGoBack
+            syncBackHistory(from: webView)
         }
 
         func webView(

@@ -642,9 +642,13 @@ private struct DealListRow: View {
                     NSWorkspace.shared.open(url)
                 }
             }
-            if deal.primaryCodeValue != nil || deal.primaryLaunchURL != nil {
-                Divider()
+            Button("复制标题与摘要", systemImage: "text.badge.plus") {
+                let text = deal.benefitSummary.isEmpty
+                    ? "[\(deal.issuerName)] \(deal.title)"
+                    : "[\(deal.issuerName)] \(deal.title) — \(deal.benefitSummary)"
+                onCopyCode(text)
             }
+            Divider()
             if isActive {
                 Button(deal.offerKind == .campaign ? "标为已完成" : "标为已使用", systemImage: "checkmark.circle.fill", action: onMarkUsed)
                 Button("忽略", systemImage: "eye.slash", action: onIgnore)

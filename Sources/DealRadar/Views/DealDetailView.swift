@@ -811,6 +811,25 @@ struct DealDetailView: View {
                                     .help(item.isExcluded ? "恢复计入此条记录" : "排除此条记录并重算进度")
                                 }
                                 .opacity(item.isExcluded || isSuperseded ? 0.55 : 1.0)
+                                .contentShape(Rectangle())
+                                .contextMenu {
+                                    if item.kind == .checkpoint && !item.isExcluded {
+                                        Button("调整快照截止时间", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90") {
+                                            cutoffPickerDate = item.asOf ?? item.effectiveAt
+                                            editingCutoffEventID = item.id
+                                        }
+                                    }
+                                    Button(
+                                        item.isExcluded ? "恢复计入此条记录" : "排除此条记录",
+                                        systemImage: item.isExcluded ? "arrow.uturn.backward" : "minus.circle"
+                                    ) {
+                                        store.setCampaignProgressEventExcluded(
+                                            deal.id,
+                                            eventID: item.id,
+                                            isExcluded: !item.isExcluded
+                                        )
+                                    }
+                                }
                             }
                         }
                         .padding(.top, 6)
@@ -865,6 +884,12 @@ struct DealDetailView: View {
                                     .foregroundStyle(.tertiary)
                                     .help("删除此期归档记录")
                                     .accessibilityLabel("删除此期归档记录")
+                                }
+                                .contentShape(Rectangle())
+                                .contextMenu {
+                                    Button("删除此期归档记录", systemImage: "trash", role: .destructive) {
+                                        pendingDeleteCycle = cycle
+                                    }
                                 }
                             }
                         }
@@ -1474,6 +1499,24 @@ struct DealDetailView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
+        .contentShape(Rectangle())
+        .contextMenu {
+            if !entry.value.isEmpty {
+                Button("复制\(entry.kind.displayName)", systemImage: "doc.on.doc") {
+                    copyToPasteboard(entry.value, entryID: entry.id)
+                }
+            }
+            if let url = entry.launchURL {
+                Button("打开链接", systemImage: "safari") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            if let imagePath = entry.imagePath {
+                Button("放大扫码", systemImage: "qrcode.viewfinder") {
+                    lightboxImagePath = imagePath
+                }
+            }
+        }
     }
 
     private func qrPopoverView(for text: String, title: String) -> some View {
@@ -1563,6 +1606,19 @@ struct DealDetailView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .help("点击查看大图")
+                                .contextMenu {
+                                    Button("放大查看", systemImage: "arrow.up.left.and.arrow.down.right") {
+                                        lightboxImagePath = path
+                                    }
+                                    Button("复制图片", systemImage: "doc.on.doc") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.writeObjects([image])
+                                        store.showToast("已复制海报图片")
+                                    }
+                                    Button("在访达中显示", systemImage: "folder") {
+                                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                                    }
+                                }
                             }
                         }
                     }

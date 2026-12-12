@@ -329,44 +329,46 @@ struct WeChatSettingsTab: View {
                                         .labelsHidden()
                                         .toggleStyle(.checkbox)
 
-                                        HStack(spacing: 8) {
-                                            Image(systemName: session.category.symbolName)
-                                                .foregroundStyle(session.category == .subscription ? .orange : .accentColor)
-                                                .frame(width: 16)
-
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                HStack(spacing: 6) {
-                                                    Text(session.displayName)
-                                                        .font(.callout.weight(.medium))
-                                                        .lineLimit(1)
-                                                    Text(session.category.displayName)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                        .padding(.horizontal, 5)
-                                                        .padding(.vertical, 1)
-                                                        .background(.quaternary.opacity(0.45), in: Capsule())
-                                                }
-                                                if !session.lastSummary.isEmpty {
-                                                    Text(session.lastSummary)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.tertiary)
-                                                        .lineLimit(1)
-                                                }
-                                            }
-
-                                            Spacer(minLength: 6)
-
-                                            if let ts = session.lastActivityAt {
-                                                Text(ts, format: .relative(presentation: .named))
-                                                    .font(.caption2)
-                                                    .monospacedDigit()
-                                                    .foregroundStyle(.tertiary)
-                                            }
-                                        }
-                                        .contentShape(Rectangle())
-                                        .onTapGesture {
+                                        Button {
                                             toggleTarget(session, checked: !isSelected)
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: session.category.symbolName)
+                                                    .foregroundStyle(session.category == .subscription ? .orange : .accentColor)
+                                                    .frame(width: 16)
+
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    HStack(spacing: 6) {
+                                                        Text(session.displayName)
+                                                            .font(.callout.weight(.medium))
+                                                            .lineLimit(1)
+                                                        Text(session.category.displayName)
+                                                            .font(.caption2)
+                                                            .foregroundStyle(.secondary)
+                                                            .padding(.horizontal, 5)
+                                                            .padding(.vertical, 1)
+                                                            .background(.quaternary.opacity(0.45), in: Capsule())
+                                                    }
+                                                    if !session.lastSummary.isEmpty {
+                                                        Text(session.lastSummary)
+                                                            .font(.caption2)
+                                                            .foregroundStyle(.tertiary)
+                                                            .lineLimit(1)
+                                                    }
+                                                }
+
+                                                Spacer(minLength: 6)
+
+                                                if let ts = session.lastActivityAt {
+                                                    Text(ts, format: .relative(presentation: .named))
+                                                        .font(.caption2)
+                                                        .monospacedDigit()
+                                                        .foregroundStyle(.tertiary)
+                                                }
+                                            }
+                                            .contentShape(Rectangle())
                                         }
+                                        .buttonStyle(.plain)
 
                                         Button("预览") {
                                             previewSession = session
@@ -380,6 +382,18 @@ struct WeChatSettingsTab: View {
                                     .padding(.vertical, 4)
                                     .padding(.horizontal, 4)
                                     .contentShape(Rectangle())
+                                    .contextMenu {
+                                        Button(
+                                            isSelected ? "取消监听此会话" : "监听此会话",
+                                            systemImage: isSelected ? "checkmark.circle.badge.xmark" : "checkmark.circle"
+                                        ) {
+                                            toggleTarget(session, checked: !isSelected)
+                                        }
+                                        Button("预览最近消息", systemImage: "eye") {
+                                            previewSession = session
+                                            Task { await loadPreview(for: session) }
+                                        }
+                                    }
                                 }
                             }
                         }

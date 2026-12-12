@@ -66,6 +66,7 @@ private struct DealDetailContentView: View {
     @State private var isSourceExpanded: Bool = false
     @State private var showOCRText: Bool = false
     @State private var showDeleteConfirmation: Bool = false
+    @State private var pendingDeleteCycle: CampaignCycleRecord?
 
     private var qrEntriesSignature: [String] {
         guard let deal = liveDeal else { return [] }
@@ -191,6 +192,25 @@ private struct DealDetailContentView: View {
                     Button("取消", role: .cancel) {}
                 } message: {
                     Text("删除后将从所有设备同步移除。")
+                }
+                .confirmationDialog(
+                    "确认删除该周期记录？",
+                    isPresented: Binding(
+                        get: { pendingDeleteCycle != nil },
+                        set: { if !$0 { pendingDeleteCycle = nil } }
+                    ),
+                    titleVisibility: .visible,
+                    presenting: pendingDeleteCycle
+                ) { cycle in
+                    Button("删除", role: .destructive) {
+                        store.deleteCampaignCycleRecord(deal.id, cycleID: cycle.id)
+                        pendingDeleteCycle = nil
+                    }
+                    Button("取消", role: .cancel) {
+                        pendingDeleteCycle = nil
+                    }
+                } message: { cycle in
+                    Text("删除「\(cycle.periodKey)」周期记录后将从所有设备同步移除。")
                 }
             } else if isLoading {
                 ProgressView("加载详情…")
@@ -712,6 +732,25 @@ private struct DealDetailContentView: View {
                             }
                         }
                         .opacity(item.isExcluded || isSuperseded ? 0.55 : 1.0)
+                        .contentShape(Rectangle())
+                        .contextMenu {
+                            if item.kind == .checkpoint && !item.isExcluded {
+                                Button("调整截止时间", systemImage: "clock.arrow.circlepath") {
+                                    cutoffPickerDate = item.asOf ?? item.effectiveAt
+                                    editingCutoffEvent = item
+                                }
+                            }
+                            Button(
+                                item.isExcluded ? "恢复计入" : "排除此条记录",
+                                systemImage: item.isExcluded ? "arrow.uturn.backward" : "minus.circle"
+                            ) {
+                                store.setCampaignProgressEventExcluded(
+                                    deal.id,
+                                    eventID: item.id,
+                                    isExcluded: !item.isExcluded
+                                )
+                            }
+                        }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(item.isExcluded ? "恢复" : "排除") {
                                 store.setCampaignProgressEventExcluded(
@@ -807,9 +846,15 @@ private struct DealDetailContentView: View {
                                 .monospacedDigit()
                         }
                     }
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        Button("删除周期记录", systemImage: "trash", role: .destructive) {
+                            pendingDeleteCycle = cycle
+                        }
+                    }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button("删除", role: .destructive) {
-                            store.deleteCampaignCycleRecord(deal.id, cycleID: cycle.id)
+                            pendingDeleteCycle = cycle
                         }
                     }
                 }
@@ -1089,6 +1134,21 @@ private struct DealDetailContentView: View {
                         }
                     }
                     .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        Button("打开链接", systemImage: "safari") {
+                            openURL(url)
+                        }
+                        Button("复制链接", systemImage: "doc.on.doc") {
+                            copyEntry(entry.value, id: entry.id, toast: "已复制链接")
+                        }
+                        if entry.kind == .qrCode, let qrImage = cachedQRCodes[entry.id] {
+                            Button("复制二维码图片", systemImage: "qrcode") {
+                                UIPasteboard.general.image = qrImage
+                                store.showToast("已复制二维码图片")
+                            }
+                        }
+                    }
                 } else if entry.kind == .couponCode || entry.kind == .passphrase {
                     let isCopied = copiedEntryID == entry.id
                     HStack(alignment: .center, spacing: 10) {
@@ -1103,7 +1163,6 @@ private struct DealDetailContentView: View {
                             }
                             Text(entry.value)
                                 .font(.system(.body, design: .monospaced).weight(.semibold))
-                                .textSelection(.enabled)
                         }
                         Spacer(minLength: 6)
                         Button {
@@ -1117,6 +1176,15 @@ private struct DealDetailContentView: View {
                         .controlSize(.small)
                     }
                     .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        Button(
+                            entry.kind == .passphrase ? "复制口令" : "复制券码",
+                            systemImage: "doc.on.doc"
+                        ) {
+                            copyEntry(entry.value, id: entry.id, toast: "已复制：\(entry.value)")
+                        }
+                    }
                 } else if entry.kind == .qrCode,
                           !entry.value.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
@@ -1144,6 +1212,18 @@ private struct DealDetailContentView: View {
                         }
                     }
                     .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        Button("复制二维码内容", systemImage: "doc.on.doc") {
+                            copyEntry(entry.value, id: entry.id, toast: "已复制二维码内容")
+                        }
+                        if let qrImage = cachedQRCodes[entry.id] {
+                            Button("复制二维码图片", systemImage: "qrcode") {
+                                UIPasteboard.general.image = qrImage
+                                store.showToast("已复制二维码图片")
+                            }
+                        }
+                    }
                 } else if !entry.value.isEmpty {
                     VStack(alignment: .leading, spacing: 3) {
                         if !entry.label.isEmpty {
@@ -1201,6 +1281,15 @@ private struct DealDetailContentView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("放大查看海报")
+                        .contextMenu {
+                            Button("放大预览", systemImage: "arrow.up.left.and.arrow.down.right") {
+                                zoomedPosterItem = poster
+                            }
+                            Button("复制图片", systemImage: "doc.on.doc") {
+                                UIPasteboard.general.image = poster.image
+                                store.showToast("已复制海报图片")
+                            }
+                        }
 
                         HStack {
                             Button {
@@ -1377,7 +1466,7 @@ private struct ZoomablePosterSheet: View {
                             width: proxy.size.width * scale,
                             height: proxy.size.height * scale
                         )
-                        .gesture(
+                        .simultaneousGesture(
                             MagnifyGesture()
                                 .onChanged { value in
                                     scale = min(4.0, max(1.0, lastScale * value.magnification))
@@ -1394,6 +1483,19 @@ private struct ZoomablePosterSheet: View {
                                 } else {
                                     scale = 2.2
                                     lastScale = 2.2
+                                }
+                            }
+                        }
+                        .contextMenu {
+                            Button("复制海报图片", systemImage: "doc.on.doc") {
+                                UIPasteboard.general.image = poster.image
+                            }
+                            if scale > 1.01 {
+                                Button("重置缩放", systemImage: "arrow.down.right.and.arrow.up.left") {
+                                    withAnimation(.snappy) {
+                                        scale = 1.0
+                                        lastScale = 1.0
+                                    }
                                 }
                             }
                         }

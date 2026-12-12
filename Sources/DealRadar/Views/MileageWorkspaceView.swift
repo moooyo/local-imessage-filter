@@ -9,6 +9,9 @@ import WebKit
 struct MileageListView: View {
     @Bindable var store: DealStore
     @State private var showAddSheet = false
+    @State private var quickWebLoginAccount: MileageAccount?
+    @State private var quickImportAccount: MileageAccount?
+    @State private var quickEditAccount: MileageAccount?
     @State private var pendingDeleteAccount: MileageAccount?
 
     var body: some View {
@@ -46,12 +49,24 @@ struct MileageListView: View {
                     )
                     .tag(account.id)
                     .contextMenu {
-                        Button("直连 API 刷新余额") {
+                        Button("直连 API 刷新余额", systemImage: "bolt.horizontal.circle") {
                             Task { await store.silentRefreshMileageAccount(account.id) }
                         }
                         .disabled(!hasDirectAPI || store.refreshingMileageAccountID == account.id)
+                        Button(
+                            hasDirectAPI ? "重新登录 / 续签 Token" : "登录提取 Token",
+                            systemImage: "key.fill"
+                        ) {
+                            quickWebLoginAccount = account
+                        }
+                        Button("粘贴截图 / 文本核对", systemImage: "photo.badge.checkmark") {
+                            quickImportAccount = account
+                        }
+                        Button("编辑账户", systemImage: "pencil") {
+                            quickEditAccount = account
+                        }
                         Divider()
-                        Button("移除该航司", role: .destructive) {
+                        Button("移除该航司", systemImage: "trash", role: .destructive) {
                             pendingDeleteAccount = account
                         }
                     }
@@ -118,6 +133,15 @@ struct MileageListView: View {
         }
         .sheet(isPresented: $showAddSheet) {
             AddMileageAccountSheet(store: store)
+        }
+        .sheet(item: $quickWebLoginAccount) { account in
+            AirlineWebScraperSheet(store: store, account: account)
+        }
+        .sheet(item: $quickImportAccount) { account in
+            MileageSnapshotImportSheet(store: store, account: account)
+        }
+        .sheet(item: $quickEditAccount) { account in
+            EditMileageAccountSheet(store: store, account: account)
         }
         .alert(
             "确认移除「\(pendingDeleteAccount?.issuerName ?? "")」？",
@@ -472,6 +496,28 @@ struct MileageAccountDetailView: View {
                         .foregroundStyle(.tertiary)
                 }
             }
+            .contentShape(Rectangle())
+            .contextMenu {
+                Button("复制当前可用余额", systemImage: "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(account.formattedBalance(), forType: .string)
+                    store.showToast("已复制：\(account.formattedBalance())")
+                }
+                if account.qualifyingSegments > 0 {
+                    Button("复制定级航段", systemImage: "airplane") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(account.formattedSegments(), forType: .string)
+                        store.showToast("已复制：\(account.formattedSegments())")
+                    }
+                }
+                if !account.memberNumberMasked.isEmpty {
+                    Button("复制卡号", systemImage: "creditcard") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(account.memberNumberMasked, forType: .string)
+                        store.showToast("已复制：\(account.memberNumberMasked)")
+                    }
+                }
+            }
 
             if !account.events.isEmpty {
                 Text(derived.formattedBreakdown(unitLabel: account.unitLabel))
@@ -763,6 +809,18 @@ struct MileageAccountDetailView: View {
                         }
                         .padding(12)
                         .background(.quaternary.opacity(0.30), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(Rectangle())
+                        .contextMenu {
+                            if batch.source != .derivedRolling {
+                                Button("标为已处理 / 已消耗", systemImage: "checkmark.circle") {
+                                    store.setMileageBatchResolved(accountID: account.id, batchID: batch.id, isResolved: true)
+                                }
+                                Divider()
+                                Button("删除该批次", systemImage: "trash", role: .destructive) {
+                                    pendingDeleteBatch = batch
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -832,6 +890,16 @@ struct MileageAccountDetailView: View {
                         .padding(10)
                         .background(.quaternary.opacity(0.18), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .opacity(0.75)
+                        .contentShape(Rectangle())
+                        .contextMenu {
+                            Button("恢复为待处理", systemImage: "arrow.uturn.backward") {
+                                store.setMileageBatchResolved(accountID: account.id, batchID: batch.id, isResolved: false)
+                            }
+                            Divider()
+                            Button("删除该批次", systemImage: "trash", role: .destructive) {
+                                pendingDeleteBatch = batch
+                            }
+                        }
                     }
                 }
                 .padding(.top, 4)
@@ -899,6 +967,15 @@ struct MileageAccountDetailView: View {
                         .help(ev.isExcluded ? "恢复计入" : "排除此条流水")
                     }
                     .opacity(ev.isExcluded || isSuperseded ? 0.55 : 1.0)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        Button(
+                            ev.isExcluded ? "恢复计入此条流水" : "排除此条流水",
+                            systemImage: ev.isExcluded ? "arrow.uturn.backward" : "minus.circle"
+                        ) {
+                            store.setMileageEventExcluded(accountID: account.id, eventID: ev.id, isExcluded: !ev.isExcluded)
+                        }
+                    }
                 }
             }
             .padding(.top, 8)
@@ -989,6 +1066,7 @@ struct AirlineWebScraperSheet: View {
     @State private var currentURLString: String = ""
     @State private var isLoadingPage: Bool = false
     @State private var canGoBack: Bool = false
+    @State private var backHistoryItems: [MacWebBackHistoryItem] = []
     @State private var isExtracting: Bool = false
     @State private var showClearSessionConfirm: Bool = false
     @State private var statusMessage: String = "在下方官方页面完成登录并进入「我的里程 / 积分」页，然后点击右上角「完成登录并保存 Token」。"
@@ -1013,15 +1091,26 @@ struct AirlineWebScraperSheet: View {
 
                 GlassEffectContainer(spacing: 8) {
                     HStack(spacing: 8) {
-                        Button {
-                            webViewHolder.webView?.goBack()
+                        Menu {
+                            ForEach(backHistoryItems) { item in
+                                Button(item.displayTitle) {
+                                    if let webView = webViewHolder.webView {
+                                        let list = webView.backForwardList.backList
+                                        if item.backListIndex < list.count {
+                                            webView.go(to: list[item.backListIndex])
+                                        }
+                                    }
+                                }
+                            }
                         } label: {
                             Image(systemName: "chevron.left")
+                        } primaryAction: {
+                            webViewHolder.webView?.goBack()
                         }
                         .buttonStyle(.glass)
                         .controlSize(.small)
                         .disabled(!canGoBack)
-                        .help("返回上一页")
+                        .help("点击返回上一页，长按查看历史页面")
                         .accessibilityLabel("返回上一页")
 
                         Button {
@@ -1121,7 +1210,8 @@ struct AirlineWebScraperSheet: View {
                     holder: webViewHolder,
                     currentURLString: $currentURLString,
                     isLoading: $isLoadingPage,
-                    canGoBack: $canGoBack
+                    canGoBack: $canGoBack,
+                    backHistoryItems: $backHistoryItems
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -1151,6 +1241,7 @@ struct AirlineWebScraperSheet: View {
                         currentURLString = ""
                     }
                     canGoBack = false
+                    backHistoryItems = []
                     statusMessage = "已清除本机 Keychain 凭证与 Cookie，请重新登录。"
                 }
             }
@@ -1237,6 +1328,12 @@ private final class WebViewHolder {
     weak var webView: WKWebView?
 }
 
+private struct MacWebBackHistoryItem: Identifiable, Hashable {
+    let id: Int
+    let backListIndex: Int
+    let displayTitle: String
+}
+
 private struct AirlineEmbeddedWebView: NSViewRepresentable {
     let issuerName: String
     let initialURL: URL
@@ -1244,9 +1341,15 @@ private struct AirlineEmbeddedWebView: NSViewRepresentable {
     @Binding var currentURLString: String
     @Binding var isLoading: Bool
     @Binding var canGoBack: Bool
+    @Binding var backHistoryItems: [MacWebBackHistoryItem]
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(currentURLString: $currentURLString, isLoading: $isLoading, canGoBack: $canGoBack)
+        Coordinator(
+            currentURLString: $currentURLString,
+            isLoading: $isLoading,
+            canGoBack: $canGoBack,
+            backHistoryItems: $backHistoryItems
+        )
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -1255,6 +1358,7 @@ private struct AirlineEmbeddedWebView: NSViewRepresentable {
         webView.customUserAgent = AirlineWebScraper.desktopSafariUserAgent
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
+        context.coordinator.observe(webView)
         holder.webView = webView
         webView.load(URLRequest(url: initialURL))
         return webView
@@ -1266,37 +1370,68 @@ private struct AirlineEmbeddedWebView: NSViewRepresentable {
         @Binding var currentURLString: String
         @Binding var isLoading: Bool
         @Binding var canGoBack: Bool
+        @Binding var backHistoryItems: [MacWebBackHistoryItem]
+        private var canGoBackObservation: NSKeyValueObservation?
 
-        init(currentURLString: Binding<String>, isLoading: Binding<Bool>, canGoBack: Binding<Bool>) {
+        init(
+            currentURLString: Binding<String>,
+            isLoading: Binding<Bool>,
+            canGoBack: Binding<Bool>,
+            backHistoryItems: Binding<[MacWebBackHistoryItem]>
+        ) {
             _currentURLString = currentURLString
             _isLoading = isLoading
             _canGoBack = canGoBack
+            _backHistoryItems = backHistoryItems
+        }
+
+        deinit {
+            canGoBackObservation?.invalidate()
+        }
+
+        func observe(_ webView: WKWebView) {
+            canGoBackObservation = webView.observe(\.canGoBack, options: [.new]) { [weak self] view, _ in
+                Task { @MainActor [weak self] in
+                    self?.syncBackHistory(from: view)
+                }
+            }
+        }
+
+        @MainActor
+        private func syncBackHistory(from webView: WKWebView) {
+            canGoBack = webView.canGoBack
+            let list = webView.backForwardList.backList
+            backHistoryItems = list.enumerated().reversed().prefix(10).map { idx, item in
+                let rawTitle = item.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let label = rawTitle.isEmpty ? (item.url.host ?? item.url.absoluteString) : rawTitle
+                return MacWebBackHistoryItem(id: idx, backListIndex: idx, displayTitle: label)
+            }
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             isLoading = true
             currentURLString = webView.url?.absoluteString ?? ""
-            canGoBack = webView.canGoBack
+            syncBackHistory(from: webView)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             isLoading = false
             currentURLString = webView.url?.absoluteString ?? ""
-            canGoBack = webView.canGoBack
+            syncBackHistory(from: webView)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
             isLoading = false
-            canGoBack = webView.canGoBack
+            syncBackHistory(from: webView)
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
             isLoading = false
-            canGoBack = webView.canGoBack
+            syncBackHistory(from: webView)
         }
 
         // Open `target="_blank"` links in the same embedded WebView so airline login popups stay inside the sheet.

@@ -517,6 +517,7 @@ private struct PendingRewardsTab: View {
     @Bindable var store: IOSDealStore
     @Binding var selectedDealID: UUID?
     @Environment(\.openURL) private var openURL
+    @State private var pendingDeleteDeal: DealSummaryRow?
 
     private var hasActiveFilter: Bool {
         store.regionFilter.isActive || store.sourceFilter != nil
@@ -563,6 +564,33 @@ private struct PendingRewardsTab: View {
 
                         quickActionButton(for: deal)
                     }
+                    .contextMenu {
+                        if let url = deal.primaryLaunchURL {
+                            Button("打开链接", systemImage: "safari") {
+                                openURL(url)
+                            }
+                        }
+                        if let code = deal.primaryCodeValue, !code.isEmpty {
+                            Button("复制券码", systemImage: "doc.on.doc") {
+                                UIPasteboard.general.string = code
+                                store.showToast("已复制：\(code)")
+                            }
+                        }
+                        Button("查看详情", systemImage: "doc.text.magnifyingglass") {
+                            selectedDealID = deal.id
+                        }
+                        Divider()
+                        Button("标为已使用", systemImage: "checkmark.circle.fill") {
+                            store.markAsUsed(deal.id, offerKind: .reward)
+                        }
+                        Button("忽略", systemImage: "eye.slash") {
+                            store.markAsIgnored(deal.id, offerKind: .reward)
+                        }
+                        Divider()
+                        Button("删除", systemImage: "trash", role: .destructive) {
+                            pendingDeleteDeal = deal
+                        }
+                    }
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button("已使用") {
                             store.markAsUsed(deal.id, offerKind: .reward)
@@ -575,7 +603,7 @@ private struct PendingRewardsTab: View {
                         }
                         .tint(.orange)
                         Button("删除", role: .destructive) {
-                            store.deleteDeal(deal.id)
+                            pendingDeleteDeal = deal
                         }
                     }
                 }
@@ -623,6 +651,25 @@ private struct PendingRewardsTab: View {
             .refreshable {
                 await store.onAppActive()
             }
+            .confirmationDialog(
+                "确认删除？",
+                isPresented: Binding(
+                    get: { pendingDeleteDeal != nil },
+                    set: { if !$0 { pendingDeleteDeal = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: pendingDeleteDeal
+            ) { deal in
+                Button("删除", role: .destructive) {
+                    store.deleteDeal(deal.id)
+                    pendingDeleteDeal = nil
+                }
+                Button("取消", role: .cancel) {
+                    pendingDeleteDeal = nil
+                }
+            } message: { deal in
+                Text("删除「\(deal.title)」后将从所有设备同步移除。")
+            }
         }
     }
 
@@ -650,6 +697,8 @@ private struct PendingRewardsTab: View {
 private struct ActiveCampaignsTab: View {
     @Bindable var store: IOSDealStore
     @Binding var selectedDealID: UUID?
+    @Environment(\.openURL) private var openURL
+    @State private var pendingDeleteDeal: DealSummaryRow?
 
     private var hasActiveFilter: Bool {
         store.regionFilter.isActive || store.sourceFilter != nil
@@ -730,6 +779,38 @@ private struct ActiveCampaignsTab: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        if deal.domain == .airline && deal.progressUnit == .count && deal.effectiveTarget > 0 {
+                            Button("+1 航段", systemImage: "airplane.departure") {
+                                store.addCampaignProgressDelta(deal.id, delta: 1, note: "实飞 +1 航段")
+                            }
+                        }
+                        if let url = deal.primaryLaunchURL {
+                            Button("打开链接", systemImage: "safari") {
+                                openURL(url)
+                            }
+                        }
+                        if let code = deal.primaryCodeValue, !code.isEmpty {
+                            Button("复制券码", systemImage: "doc.on.doc") {
+                                UIPasteboard.general.string = code
+                                store.showToast("已复制：\(code)")
+                            }
+                        }
+                        Button("查看详情", systemImage: "doc.text.magnifyingglass") {
+                            selectedDealID = deal.id
+                        }
+                        Divider()
+                        Button("标为已完成", systemImage: "checkmark.circle.fill") {
+                            store.markAsUsed(deal.id, offerKind: .campaign)
+                        }
+                        Button("忽略", systemImage: "eye.slash") {
+                            store.markAsIgnored(deal.id, offerKind: .campaign)
+                        }
+                        Divider()
+                        Button("删除", systemImage: "trash", role: .destructive) {
+                            pendingDeleteDeal = deal
+                        }
+                    }
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button("完成") {
                             store.markAsUsed(deal.id, offerKind: .campaign)
@@ -742,7 +823,7 @@ private struct ActiveCampaignsTab: View {
                         }
                         .tint(.orange)
                         Button("删除", role: .destructive) {
-                            store.deleteDeal(deal.id)
+                            pendingDeleteDeal = deal
                         }
                     }
                 }
@@ -794,6 +875,25 @@ private struct ActiveCampaignsTab: View {
             }
             .refreshable {
                 await store.onAppActive()
+            }
+            .confirmationDialog(
+                "确认删除？",
+                isPresented: Binding(
+                    get: { pendingDeleteDeal != nil },
+                    set: { if !$0 { pendingDeleteDeal = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: pendingDeleteDeal
+            ) { deal in
+                Button("删除", role: .destructive) {
+                    store.deleteDeal(deal.id)
+                    pendingDeleteDeal = nil
+                }
+                Button("取消", role: .cancel) {
+                    pendingDeleteDeal = nil
+                }
+            } message: { deal in
+                Text("删除「\(deal.title)」后将从所有设备同步移除。")
             }
         }
     }
@@ -942,6 +1042,7 @@ private struct SyncAndImportTab: View {
                         }
 
                         ForEach(store.syncHealth.outboxTasks) { task in
+                            let preview = task.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text(task.sourceNote.isEmpty ? "iPhone 卸载任务" : task.sourceNote)
@@ -955,7 +1056,6 @@ private struct SyncAndImportTab: View {
                                         .background(outboxStateColor(task.state).opacity(0.14), in: Capsule())
                                 }
 
-                                let preview = task.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
                                 HStack(spacing: 6) {
                                     if !preview.isEmpty {
                                         Text(preview)
@@ -982,6 +1082,26 @@ private struct SyncAndImportTab: View {
                                         .font(.caption2)
                                         .foregroundStyle(.orange)
                                         .lineLimit(2)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                            .contextMenu {
+                                if task.state == .failed {
+                                    Button("立即重试", systemImage: "arrow.clockwise") {
+                                        Task { await store.retryOutboxTask(id: task.id) }
+                                    }
+                                }
+                                if !preview.isEmpty {
+                                    Button("复制内容", systemImage: "doc.on.doc") {
+                                        UIPasteboard.general.string = preview
+                                        store.showToast("已复制队列文本")
+                                    }
+                                }
+                                if task.state == .failed || !preview.isEmpty {
+                                    Divider()
+                                }
+                                Button("取消该任务", systemImage: "trash", role: .destructive) {
+                                    store.cancelOutboxTask(id: task.id)
                                 }
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -1062,6 +1182,7 @@ private struct ArchivedDealsView: View {
     @Bindable var store: IOSDealStore
     @Binding var selectedDealID: UUID?
     @State private var searchText: String = ""
+    @State private var pendingDeleteDeal: DealSummaryRow?
 
     private var filteredItems: [DealSummaryRow] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1094,13 +1215,25 @@ private struct ArchivedDealsView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                Button("查看详情", systemImage: "doc.text.magnifyingglass") {
+                    selectedDealID = deal.id
+                }
+                Button("恢复为待处理", systemImage: "arrow.uturn.backward") {
+                    store.restoreAsUnused(deal.id, offerKind: deal.offerKind)
+                }
+                Divider()
+                Button("删除", systemImage: "trash", role: .destructive) {
+                    pendingDeleteDeal = deal
+                }
+            }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 Button("恢复") {
                     store.restoreAsUnused(deal.id, offerKind: deal.offerKind)
                 }
                 .tint(.blue)
                 Button("删除", role: .destructive) {
-                    store.deleteDeal(deal.id)
+                    pendingDeleteDeal = deal
                 }
             }
         }
@@ -1117,6 +1250,25 @@ private struct ArchivedDealsView: View {
         .searchable(text: $searchText, prompt: "搜索机构、标题或内容")
         .refreshable {
             await store.onAppActive()
+        }
+        .confirmationDialog(
+            "确认删除？",
+            isPresented: Binding(
+                get: { pendingDeleteDeal != nil },
+                set: { if !$0 { pendingDeleteDeal = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeleteDeal
+        ) { deal in
+            Button("删除", role: .destructive) {
+                store.deleteDeal(deal.id)
+                pendingDeleteDeal = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingDeleteDeal = nil
+            }
+        } message: { deal in
+            Text("删除「\(deal.title)」后将从所有设备同步移除。")
         }
     }
 }
