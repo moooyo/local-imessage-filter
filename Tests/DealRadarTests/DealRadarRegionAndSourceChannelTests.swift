@@ -823,6 +823,30 @@ struct DealRadarRegionAndSourceChannelTests {
         let hints = IssuerRegistry.extractGroundingHints(sender: "羊毛群", text: "[附图片]", ocrText: enrichedOCR)
         #expect(hints.urlHostIssuer?.canonicalName == "中国建设银行")
         #expect(hints.formattedForPrompt().contains("链接官方域名归属：中国建设银行（银行）"))
+        #expect(!hints.bracketSignatures.contains("海报二维码识别结果"))
+
+        // Synthetic WeChat group wrapper headers must never pollute bracketSignatures as official institution names,
+        // while known official subscription accounts unwrap cleanly to the canonical issuer signature.
+        let groupHints = IssuerRegistry.extractGroundingHints(
+            sender: "港卡交流群",
+            text: "【微信群：港卡交流群】\nWeLab Bank 12月消费返现活动：满3000港币返150港币。",
+            ocrText: ""
+        )
+        #expect(groupHints.bracketSignatures.isEmpty)
+
+        let officialSubHints = IssuerRegistry.extractGroundingHints(
+            sender: "中国南方航空",
+            text: "【微信订阅号：中国南方航空】\n12月会员日机票立减券开抢",
+            ocrText: ""
+        )
+        #expect(officialSubHints.bracketSignatures == ["中国南方航空"])
+
+        let genericSubHints = IssuerRegistry.extractGroundingHints(
+            sender: "羊毛精选",
+            text: "【微信订阅号：羊毛精选】\n【招商银行】满100减20",
+            ocrText: ""
+        )
+        #expect(genericSubHints.bracketSignatures == ["招商银行"])
 
         // Even if Apple AI emitted generic "银行" on a bare QR image with empty printed OCR, finalizeResult grounds it to 中国建设银行.
         let ai = AIAnalyzerService()

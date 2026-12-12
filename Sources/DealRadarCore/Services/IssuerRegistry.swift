@@ -643,7 +643,23 @@ public enum IssuerRegistry {
             let nsRange = NSRange(combined.startIndex..<combined.endIndex, in: combined)
             for match in regex.matches(in: combined, range: nsRange) {
                 if match.numberOfRanges >= 2, let r = Range(match.range(at: 1), in: combined) {
-                    let sig = String(combined[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawSig = String(combined[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    // Skip synthetic DealRadar wrapper headers (`【微信群：...】`, `【海报二维码识别结果】`) so group names
+                    // and QR labels are never presented to the LLM as official institution signatures.
+                    if rawSig.hasPrefix("微信群：") || rawSig.hasPrefix("微信群:") || rawSig == "海报二维码识别结果" {
+                        continue
+                    }
+                    let sig: String
+                    if rawSig.hasPrefix("微信订阅号：") || rawSig.hasPrefix("微信订阅号:") {
+                        let stripped = rawSig
+                            .replacingOccurrences(of: "微信订阅号：", with: "")
+                            .replacingOccurrences(of: "微信订阅号:", with: "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard matchKnownIssuer(rawIssuer: stripped) != nil else { continue }
+                        sig = stripped
+                    } else {
+                        sig = rawSig
+                    }
                     if !sig.isEmpty && !signatures.contains(sig) {
                         signatures.append(sig)
                     }
