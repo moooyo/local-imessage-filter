@@ -959,12 +959,49 @@ extension DealStore {
             return .skipped
         }
 
-        // Decode ALL constituent `.dat` images directly in memory and ingest into `AttachmentStore` (or reuse pre-ingested paths).
+        let shouldRunLocalImagePreFilter = bundle.talkerCategory == .group
+            && (settings.aiEngineMode == .appleOnDevice || settings.cloudVisionStrategy == .routeImagesToLocalAI)
+
+        // Decode `.dat` images and run the deterministic 2-case group image pre-filter BEFORE ingesting into
+        // `AttachmentStore`, so memes and payment/repayment receipts NEVER touch disk storage and Vision OCR/QR
+        // only runs ONCE per kept image!
         var persistedImagePaths: [String] = []
+        var precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
+
         if let preIngestedImagePaths {
             persistedImagePaths = preIngestedImagePaths
-        } else {
-            var seenPaths = Set<String>()
+            if !persistedImagePaths.isEmpty && shouldRunLocalImagePreFilter {
+                let urls = persistedImagePaths.map { URL(fileURLWithPath: $0) }
+                async let ocrT = VisionOCRService.recognizeText(from: urls)
+                async let qrT = VisionOCRService.detectQRCodes(from: urls)
+                let ocr = await ocrT
+                let qrs = await qrT
+                let imgKind = WeChatMessageBundler.classifyImageRelevance(ocrText: ocr, qrPayloads: qrs.map(\.payload))
+                if imgKind == .noise {
+                    let textWithoutImgMarker = bundle.messages
+                        .filter { $0.imageMD5 == nil && $0.decodedImagePath == nil }
+                        .map(\.formattedForAI)
+                        .joined(separator: "\n")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if textWithoutImgMarker.isEmpty || bundle.messages.count == 1 {
+                        let noiseInput = DealAnalysisInput(
+                            sender: bundle.talkerDisplayName,
+                            text: bundle.formattedForAI,
+                            imageURLs: [],
+                            receivedAt: bundle.createTime,
+                            sourceKind: .wechat,
+                            sourceMessageID: bundle.primaryMessageID
+                        )
+                        let hash = DeduplicationService.contentHash(text: bundle.canonicalContentForHash, imagePaths: persistedImagePaths)
+                        return .stage1Rejected(input: noiseInput, contentHash: hash, persistedPaths: [])
+                    }
+                    persistedImagePaths = []
+                } else {
+                    precomputedOCR = (ocrText: ocr, qrCodes: qrs)
+                }
+            }
+        } else if !bundle.imageMessages.isEmpty {
+            var decodedPayloads: [Data] = []
             for imgMsg in bundle.imageMessages {
                 let imgData: Data?
                 if let existingPath = imgMsg.decodedImagePath {
@@ -975,43 +1012,82 @@ extension DealStore {
                 } else {
                     imgData = nil
                 }
-                if let imgData, let stored = try? await repository.attachments.ingestImageData(imgData) {
-                    if seenPaths.insert(stored.fileURL.path).inserted {
-                        persistedImagePaths.append(stored.fileURL.path)
-                    }
+                if let imgData {
+                    decodedPayloads.append(imgData)
                 }
             }
-        }
 
-        // Deterministic 2-case image pre-filter for group images on Apple On-Device AI (or dedicated local image lane):
-        // Keep ONLY images with a QR code OR activity-poster OCR; drop memes & payment/repayment receipts immediately!
-        if !persistedImagePaths.isEmpty && bundle.talkerCategory == .group
-            && (settings.aiEngineMode == .appleOnDevice || settings.cloudVisionStrategy == .routeImagesToLocalAI) {
-            let urls = persistedImagePaths.map { URL(fileURLWithPath: $0) }
-            async let ocrT = VisionOCRService.recognizeText(from: urls)
-            async let qrT = VisionOCRService.detectQRCodes(from: urls)
-            let ocr = await ocrT
-            let qrs = await qrT
-            let imgKind = WeChatMessageBundler.classifyImageRelevance(ocrText: ocr, qrPayloads: qrs.map(\.payload))
-            if imgKind == .noise {
-                let textWithoutImgMarker = bundle.messages
-                    .filter { $0.imageMD5 == nil && $0.decodedImagePath == nil }
-                    .map(\.formattedForAI)
-                    .joined(separator: "\n")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if textWithoutImgMarker.isEmpty || bundle.messages.count == 1 {
-                    let noiseInput = DealAnalysisInput(
-                        sender: bundle.talkerDisplayName,
-                        text: bundle.formattedForAI,
-                        imageURLs: [],
-                        receivedAt: bundle.createTime,
-                        sourceKind: .wechat,
-                        sourceMessageID: bundle.primaryMessageID
-                    )
-                    let hash = DeduplicationService.contentHash(text: bundle.canonicalContentForHash, imagePaths: persistedImagePaths)
-                    return .stage1Rejected(input: noiseInput, contentHash: hash, persistedPaths: [])
+            if !decodedPayloads.isEmpty && shouldRunLocalImagePreFilter {
+                let scratchDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("dealradar-wx-imgfilter-\(UUID().uuidString)", isDirectory: true)
+                try? FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: scratchDir) }
+
+                var scratchURLs: [URL] = []
+                var dataByScratchPath: [String: Data] = [:]
+                for (idx, data) in decodedPayloads.enumerated() {
+                    let tmpURL = scratchDir.appendingPathComponent("img_\(idx).bin")
+                    if (try? data.write(to: tmpURL, options: .atomic)) != nil {
+                        scratchURLs.append(tmpURL)
+                        dataByScratchPath[tmpURL.path] = data
+                    }
                 }
-                persistedImagePaths = []
+
+                if !scratchURLs.isEmpty {
+                    async let ocrT = VisionOCRService.recognizeText(from: scratchURLs)
+                    async let qrT = VisionOCRService.detectQRCodes(from: scratchURLs)
+                    let ocr = await ocrT
+                    let qrs = await qrT
+                    let imgKind = WeChatMessageBundler.classifyImageRelevance(ocrText: ocr, qrPayloads: qrs.map(\.payload))
+                    if imgKind == .noise {
+                        let textWithoutImgMarker = bundle.messages
+                            .filter { $0.imageMD5 == nil && $0.decodedImagePath == nil }
+                            .map(\.formattedForAI)
+                            .joined(separator: "\n")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if textWithoutImgMarker.isEmpty || bundle.messages.count == 1 {
+                            let noiseInput = DealAnalysisInput(
+                                sender: bundle.talkerDisplayName,
+                                text: bundle.formattedForAI,
+                                imageURLs: [],
+                                receivedAt: bundle.createTime,
+                                sourceKind: .wechat,
+                                sourceMessageID: bundle.primaryMessageID
+                            )
+                            let hash = DeduplicationService.contentHash(text: bundle.canonicalContentForHash, imagePaths: [])
+                            return .stage1Rejected(input: noiseInput, contentHash: hash, persistedPaths: [])
+                        }
+                    } else {
+                        // Passed 2-case filter (`.qrCode` or `.promoPoster`): ingest into AttachmentStore & remap QR paths.
+                        var seenPaths = Set<String>()
+                        var scratchToPersisted: [String: String] = [:]
+                        for tmpURL in scratchURLs {
+                            if let data = dataByScratchPath[tmpURL.path],
+                               let stored = try? await repository.attachments.ingestImageData(data) {
+                                scratchToPersisted[tmpURL.path] = stored.fileURL.path
+                                if seenPaths.insert(stored.fileURL.path).inserted {
+                                    persistedImagePaths.append(stored.fileURL.path)
+                                }
+                            }
+                        }
+                        let remappedQRs = qrs.map { qr in
+                            DetectedQRCode(
+                                payload: qr.payload,
+                                imagePath: scratchToPersisted[qr.imagePath] ?? qr.imagePath
+                            )
+                        }
+                        precomputedOCR = (ocrText: ocr, qrCodes: remappedQRs)
+                    }
+                }
+            } else {
+                var seenPaths = Set<String>()
+                for imgData in decodedPayloads {
+                    if let stored = try? await repository.attachments.ingestImageData(imgData) {
+                        if seenPaths.insert(stored.fileURL.path).inserted {
+                            persistedImagePaths.append(stored.fileURL.path)
+                        }
+                    }
+                }
             }
         }
 
@@ -1056,9 +1132,18 @@ extension DealStore {
             let useMultiOffer = !persistedImagePaths.isEmpty || bundle.messages.count > 1 || aiText.count >= 120
             let results: [DealAnalysisResult]
             if useMultiOffer {
-                results = try await analyzer.analyzeMultiple(input: input, settings: settings)
+                results = try await analyzer.analyzeMultiple(
+                    input: input,
+                    settings: settings,
+                    precomputedOCR: precomputedOCR
+                )
             } else {
-                results = [try await analyzer.analyze(input: input, settings: settings, skipStage1Triage: true)]
+                results = [try await analyzer.analyze(
+                    input: input,
+                    settings: settings,
+                    skipStage1Triage: true,
+                    precomputedOCR: precomputedOCR
+                )]
             }
             return .analyzed(input: input, contentHash: contentHash, persistedPaths: persistedImagePaths, results: results)
         } catch {

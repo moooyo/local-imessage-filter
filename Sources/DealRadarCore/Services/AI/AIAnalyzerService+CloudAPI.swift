@@ -371,10 +371,8 @@ extension AIAnalyzerService {
         严格只返回符合指定 Schema 的合法 JSON 对象，不要包含 Markdown 代码块或任何多余说明；所有 JSON 字符串值内部严禁出现英文双引号 "（如需引号请改用「」）。
         """
         // Volatile per-message anchorDate, feedbackExamples, userHint, OCR, and QR codes go in XML-fenced User Role.
-        let qrAppendix = detectedQRCodes.isEmpty
-            ? ""
-            : "\n\n【海报二维码识别结果】\n" + detectedQRCodes.map(\.payload).joined(separator: "\n")
-        let userPrompt = buildCloudUserPromptBody(input: input, ocrText: ocrText + qrAppendix)
+        let enrichedOCR = Self.combineOCRWithQRPayloads(ocrText: ocrText, detectedQRCodes: detectedQRCodes)
+        let userPrompt = buildCloudUserPromptBody(input: input, ocrText: enrichedOCR)
 
         let payload: CloudExtractionPayload = try await withRetry(maxAttempts: 3) {
             let rawJSONString = try await self.invokeCloudProvider(

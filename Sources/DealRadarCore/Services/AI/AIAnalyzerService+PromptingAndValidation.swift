@@ -245,10 +245,11 @@ extension AIAnalyzerService {
         var resolvedDomain = resolved.domain
         var normalizedIssuer = resolved.issuerName
 
-        // Deterministic issuer grounding: if an official SMS shortcode or recognized 【signature】 proves
-        // the real institution while the small model hallucinated an unmentioned institution, override it.
-        let sourceWithSender = "\(input.sender)\n\(input.text)\n\(ocrText)"
-        let groundingHints = IssuerRegistry.extractGroundingHints(sender: input.sender, text: input.text, ocrText: ocrText)
+        // Deterministic issuer grounding: if an official SMS shortcode, recognized 【signature】, or QR/link
+        // official bank URL host proves the real institution, override small-model misattribution.
+        let ocrWithQR = Self.combineOCRWithQRPayloads(ocrText: ocrText, detectedQRCodes: detectedQRCodes)
+        let sourceWithSender = "\(input.sender)\n\(input.text)\n\(ocrWithQR)"
+        let groundingHints = IssuerRegistry.extractGroundingHints(sender: input.sender, text: input.text, ocrText: ocrWithQR)
         if let grounded = Self.groundedCanonicalIssuer(
             hints: groundingHints,
             sourceWithSender: sourceWithSender,

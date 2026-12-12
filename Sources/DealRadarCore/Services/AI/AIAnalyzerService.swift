@@ -46,11 +46,24 @@ public final class AIAnalyzerService: Sendable {
         return false
     }
 
+    public static func combineOCRWithQRPayloads(ocrText: String, detectedQRCodes: [DetectedQRCode]) -> String {
+        guard !detectedQRCodes.isEmpty else { return ocrText }
+        let payloads = detectedQRCodes
+            .map { $0.payload.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !payloads.isEmpty else { return ocrText }
+        let block = "【海报二维码识别结果】\n" + payloads.joined(separator: "\n")
+        return ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? block
+            : "\(ocrText)\n\n\(block)"
+    }
+
     public func analyze(
         input: DealAnalysisInput,
         settings: AppSettings,
         overrideMode: AIEngineMode? = nil,
-        skipStage1Triage: Bool = true
+        skipStage1Triage: Bool = true,
+        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
     ) async throws -> DealAnalysisResult {
         // Zero-cost deterministic short-circuit for pure transaction/balance/credit-limit SMS (zero AI tokens, zero false positives).
         if input.imageURLs.isEmpty && Self.isPureTransactionNotification(sender: input.sender, text: input.text) {
@@ -79,10 +92,17 @@ public final class AIAnalyzerService: Sendable {
                 activeMode = .appleOnDevice
             }
         }
-        async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
-        async let qrTask = VisionOCRService.detectQRCodes(from: input.imageURLs)
-        let ocrText = await ocrTask
-        let detectedQRCodes = await qrTask
+        let ocrText: String
+        let detectedQRCodes: [DetectedQRCode]
+        if let precomputedOCR {
+            ocrText = precomputedOCR.ocrText
+            detectedQRCodes = precomputedOCR.qrCodes
+        } else {
+            async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
+            async let qrTask = VisionOCRService.detectQRCodes(from: input.imageURLs)
+            ocrText = await ocrTask
+            detectedQRCodes = await qrTask
+        }
         let instructions = buildInstructions(
             settings: settings,
             anchorDate: input.receivedAt,
@@ -123,7 +143,8 @@ public final class AIAnalyzerService: Sendable {
     public func analyzeMultiple(
         input: DealAnalysisInput,
         settings: AppSettings,
-        overrideMode: AIEngineMode? = nil
+        overrideMode: AIEngineMode? = nil,
+        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
     ) async throws -> [DealAnalysisResult] {
         var activeMode = overrideMode ?? settings.aiEngineMode
         if overrideMode == nil && activeMode == .cloudAPI && !input.imageURLs.isEmpty && settings.cloudVisionStrategy == .routeImagesToLocalAI {
@@ -131,10 +152,17 @@ public final class AIAnalyzerService: Sendable {
                 activeMode = .appleOnDevice
             }
         }
-        async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
-        async let qrTask = VisionOCRService.detectQRCodes(from: input.imageURLs)
-        let ocrText = await ocrTask
-        let detectedQRCodes = await qrTask
+        let ocrText: String
+        let detectedQRCodes: [DetectedQRCode]
+        if let precomputedOCR {
+            ocrText = precomputedOCR.ocrText
+            detectedQRCodes = precomputedOCR.qrCodes
+        } else {
+            async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
+            async let qrTask = VisionOCRService.detectQRCodes(from: input.imageURLs)
+            ocrText = await ocrTask
+            detectedQRCodes = await qrTask
+        }
 
         let segments = await splitIntoOfferSegments(
             input: input,
@@ -243,7 +271,13 @@ public final class AIAnalyzerService: Sendable {
         }
 
         if results.isEmpty {
-            let fallback = try await analyze(input: input, settings: settings, overrideMode: activeMode, skipStage1Triage: true)
+            let fallback = try await analyze(
+                input: input,
+                settings: settings,
+                overrideMode: activeMode,
+                skipStage1Triage: true,
+                precomputedOCR: (ocrText: ocrText, qrCodes: detectedQRCodes)
+            )
             return [fallback]
         }
         return results

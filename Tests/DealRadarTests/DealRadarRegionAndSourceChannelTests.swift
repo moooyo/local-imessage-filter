@@ -813,4 +813,38 @@ struct DealRadarRegionAndSourceChannelTests {
         #expect(merged.imageFilePaths == ["/tmp/qr.jpg"])
         #expect(merged.associatedSources.count == 1)
     }
+
+    @Test("Bare QR code URL payloads ground official bank domain for Apple On-Device AI prompts and finalizeResult")
+    func qrPayloadGroundsOfficialBankHost() {
+        let qr = DetectedQRCode(payload: "https://mobile.ccb.com/e_report/outlink/index.html?id=1", imagePath: "/tmp/qr.jpg")
+        let enrichedOCR = AIAnalyzerService.combineOCRWithQRPayloads(ocrText: "", detectedQRCodes: [qr])
+        #expect(enrichedOCR.contains("https://mobile.ccb.com/e_report/outlink/index.html?id=1"))
+
+        let hints = IssuerRegistry.extractGroundingHints(sender: "羊毛群", text: "[附图片]", ocrText: enrichedOCR)
+        #expect(hints.urlHostIssuer?.canonicalName == "中国建设银行")
+        #expect(hints.formattedForPrompt().contains("链接官方域名归属：中国建设银行（银行）"))
+
+        // Even if Apple AI emitted generic "银行" on a bare QR image with empty printed OCR, finalizeResult grounds it to 中国建设银行.
+        let ai = AIAnalyzerService()
+        let result = ai.finalizeResult(
+            isDeal: true, offerKindRaw: "reward", recurrenceRaw: "one_time", recurrenceNote: "",
+            progressUnitRaw: "checklist", targetValue: 0, tiersSummary: [], rewardDescription: "",
+            payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
+            confidence: 0.85, reason: "", domainRaw: "银行", issuerRaw: "银行",
+            title: "建行扫码领立减金", benefitSummary: "扫码可领10元立减金", conditions: [],
+            startTimeRaw: "", expireTimeRaw: "", rawTimeText: "", codes: [], links: [],
+            participationGuide: "", detectedQRCodes: [qr],
+            input: DealAnalysisInput(
+                sender: "羊毛群",
+                text: "扫码领10元立减金",
+                imageURLs: [URL(fileURLWithPath: "/tmp/qr.jpg")],
+                sourceKind: .wechat,
+                sourceMessageID: "wx:1@chatroom:200"
+            ),
+            ocrText: "", settings: AppSettings(), providerName: "apple"
+        )
+        #expect(result.isDeal == true)
+        #expect(result.issuerName == "中国建设银行")
+        #expect(result.domain == .bank)
+    }
 }

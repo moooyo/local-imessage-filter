@@ -128,7 +128,8 @@ extension AIAnalyzerService {
             providerLabel = "本机 Apple AI"
         }
 
-        let promptBody = buildPromptBody(input: input, ocrText: ocrText, maxOCRChars: 2400)
+        let enrichedOCR = Self.combineOCRWithQRPayloads(ocrText: ocrText, detectedQRCodes: detectedQRCodes)
+        let promptBody = buildPromptBody(input: input, ocrText: enrichedOCR, maxOCRChars: 2400)
 
         // Stage 1: Ultra-fast Bool-only AI triage for single real-time text messages (~250ms).
         if !skipStage1Triage && input.imageURLs.isEmpty && (input.userHint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
