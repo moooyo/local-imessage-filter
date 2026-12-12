@@ -51,6 +51,7 @@ public enum DealIngestionPipeline {
             domain: result.domain,
             title: title,
             benefitSummary: result.benefitSummary,
+            regionScope: result.regionScope,
             conditions: result.conditions,
             startTime: result.startTime,
             expireTime: result.expireTime,

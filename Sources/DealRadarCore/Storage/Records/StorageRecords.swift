@@ -115,6 +115,7 @@ public struct DealRow: DealRadarMutableGRDBRow {
     public var issuerName: String
     public var title: String
     public var benefitSummary: String
+    public var regionScope: String
     public var conditionsJSON: String
     public var conditions: String
     public var actionValues: String
@@ -150,6 +151,7 @@ public struct DealRow: DealRadarMutableGRDBRow {
         case issuerName = "issuer_name"
         case title
         case benefitSummary = "benefit_summary"
+        case regionScope = "region_scope"
         case conditionsJSON = "conditions_json"
         case conditions
         case actionValues = "action_values"
@@ -186,6 +188,7 @@ public struct DealRow: DealRadarMutableGRDBRow {
         issuerName: String,
         title: String,
         benefitSummary: String = "",
+        regionScope: String = RegionExtractor.nationalScope,
         conditionsJSON: String = "[]",
         conditions: String = "",
         actionValues: String = "",
@@ -220,6 +223,7 @@ public struct DealRow: DealRadarMutableGRDBRow {
         self.issuerName = issuerName
         self.title = title
         self.benefitSummary = benefitSummary
+        self.regionScope = RegionExtractor.normalize(regionScope)
         self.conditionsJSON = conditionsJSON
         self.conditions = conditions
         self.actionValues = actionValues

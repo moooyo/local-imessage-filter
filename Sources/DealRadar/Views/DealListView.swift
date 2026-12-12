@@ -1,4 +1,5 @@
 import AppKit
+import DealRadarCore
 import SwiftUI
 
 struct DealListView: View {
@@ -7,6 +8,16 @@ struct DealListView: View {
     private var showsEarningsStrip: Bool {
         (store.selectedDestination == .activeCampaigns || store.selectedDestination == .completed)
             && store.totalRecordedEarningsCNY > 0
+    }
+
+    private var hideCompletedEffective: Bool {
+        store.hideCompletedInOverview && (store.selectedDestination == .allDeals || store.isIssuerDestination)
+    }
+
+    private var hasActiveListFilters: Bool {
+        store.sourceFilter != nil
+            || store.regionFilter.isActive
+            || hideCompletedEffective
     }
 
     var body: some View {
@@ -53,6 +64,10 @@ struct DealListView: View {
                 .padding(.vertical, 8)
             }
 
+            if hasActiveListFilters {
+                activeFilterStrip
+            }
+
             Group {
                 if store.dealSummaries.isEmpty {
                     emptyStateView
@@ -86,6 +101,8 @@ struct DealListView: View {
         .searchable(text: $store.searchQuery, placement: .toolbar, prompt: "搜索机构、活动、奖励或券码")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                regionFilterMenu
+
                 Menu {
                     Picker("排序方式", selection: $store.sortOrder) {
                         ForEach(DealSortOrder.allCases) { order in
@@ -93,23 +110,21 @@ struct DealListView: View {
                         }
                     }
                     Divider()
-                    Picker("信息来源", selection: $store.sourceFilter) {
-                        Text("全部来源").tag(SourceKind?.none)
-                        Text("信息").tag(SourceKind?.some(.messages))
-                        Text("微信").tag(SourceKind?.some(.wechat))
-                        Text("粘贴文本").tag(SourceKind?.some(.manualPaste))
-                        Text("粘贴图片").tag(SourceKind?.some(.manualImage))
-                        Text("划词摘录").tag(SourceKind?.some(.snippetRescan))
+                    Picker("来源渠道", selection: $store.sourceFilter) {
+                        Text("全部来源").tag(DealSourceFilter?.none)
+                        ForEach(DealSourceFilter.allCases) { filter in
+                            Text(filter.displayName).tag(DealSourceFilter?.some(filter))
+                        }
                     }
                     if store.selectedDestination == .allDeals || store.isIssuerDestination {
                         Divider()
                         Toggle("隐藏已完成 / 已使用", isOn: $store.hideCompletedInOverview)
                     }
                 } label: {
-                    let hasActiveFilter = store.sourceFilter != nil || (store.hideCompletedInOverview && (store.selectedDestination == .allDeals || store.isIssuerDestination))
+                    let hasActiveFilter = store.sourceFilter != nil || hideCompletedEffective
                     Label("筛选", systemImage: hasActiveFilter ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                 }
-                .help("排序与筛选")
+                .help("排序与来源筛选")
 
                 Button {
                     store.showRescanSheet = true
@@ -128,9 +143,122 @@ struct DealListView: View {
         }
     }
 
+    private var regionFilterMenu: some View {
+        Menu {
+            Button {
+                store.regionFilter = .all
+            } label: {
+                if store.regionFilter == .all {
+                    Label("全部地区", systemImage: "checkmark")
+                } else {
+                    Text("全部地区")
+                }
+            }
+
+            Button {
+                store.regionFilter = .nationalOnly
+            } label: {
+                if store.regionFilter == .nationalOnly {
+                    Label("仅全国通用", systemImage: "checkmark")
+                } else {
+                    Text("仅全国通用")
+                }
+            }
+
+            if let activeName = store.regionFilter.selectedRegionName {
+                Divider()
+                Toggle("同时包含全国通用优惠", isOn: Binding(
+                    get: { store.regionFilter.includesNational },
+                    set: { includeNat in
+                        store.regionFilter = .region(name: activeName, includeNational: includeNat)
+                    }
+                ))
+            }
+
+            if !store.availableRegionCounts.isEmpty {
+                Divider()
+                ForEach(store.availableRegionCounts) { item in
+                    let isSelected = store.regionFilter.selectedRegionName == item.regionScope
+                    let includeNat = store.regionFilter.includesNational
+                    Button {
+                        store.regionFilter = .region(name: item.regionScope, includeNational: includeNat)
+                    } label: {
+                        let label = "\(item.regionScope)（\(item.activeCount)）"
+                        if isSelected {
+                            Label(label, systemImage: "checkmark")
+                        } else {
+                            Text(label)
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label(
+                store.regionFilter.isActive ? store.regionFilter.displayLabel : "地区",
+                systemImage: store.regionFilter.isActive ? "mappin.circle.fill" : "mappin.and.ellipse"
+            )
+        }
+        .help("按适用地区筛选（未注明地区的优惠默认归为全国）")
+    }
+
+    private var activeFilterStrip: some View {
+        HStack(spacing: 6) {
+            FlowLayout(spacing: 5, lineSpacing: 4) {
+                if let source = store.sourceFilter {
+                    dismissibleChip(source.displayName, icon: source.symbolName, tint: .accentColor) {
+                        store.sourceFilter = nil
+                    }
+                }
+                if store.regionFilter.isActive {
+                    dismissibleChip(store.regionFilter.displayLabel, icon: "mappin.and.ellipse", tint: .indigo) {
+                        store.regionFilter = .all
+                    }
+                }
+                if hideCompletedEffective {
+                    dismissibleChip("仅未完成", icon: "eye.slash", tint: .secondary) {
+                        store.hideCompletedInOverview = false
+                    }
+                }
+            }
+            Spacer(minLength: 4)
+            Text("\(store.dealSummaries.count) 条")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .monospacedDigit()
+                .fixedSize()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.03))
+        .overlay(alignment: .bottom) {
+            Divider().opacity(0.5)
+        }
+    }
+
+    private func dismissibleChip(_ label: String, icon: String, tint: Color, onRemove: @escaping () -> Void) -> some View {
+        Button(action: onRemove) {
+            HStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 9, weight: .semibold))
+                Text(label)
+                    .lineLimit(1)
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .opacity(0.75)
+            }
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(tint.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("点击移除筛选")
+    }
+
     @ViewBuilder
     private var emptyStateView: some View {
-        if !store.searchQuery.isEmpty || store.sourceFilter != nil || (store.supportsOfferKindFilter && store.offerKindFilter != nil) || (store.hideCompletedInOverview && (store.selectedDestination == .allDeals || store.isIssuerDestination)) {
+        if !store.searchQuery.isEmpty || store.sourceFilter != nil || store.regionFilter.isActive || (store.supportsOfferKindFilter && store.offerKindFilter != nil) || hideCompletedEffective {
             ContentUnavailableView {
                 Label("无匹配结果", systemImage: "magnifyingglass")
             } description: {
@@ -139,6 +267,7 @@ struct DealListView: View {
                 Button("清除筛选") {
                     store.searchQuery = ""
                     store.sourceFilter = nil
+                    store.regionFilter = .all
                     store.offerKindFilter = nil
                     store.hideCompletedInOverview = false
                 }
@@ -321,12 +450,31 @@ private struct DealListRow: View {
                     .lineLimit(1)
             }
 
-            HStack(spacing: 6) {
-                Text(deal.offerKind.displayName)
-                Text("·")
-                Label(deal.sourceKind.displayName, systemImage: deal.sourceKind.symbolName)
-                Spacer()
+            HStack(spacing: 5) {
+                let channel = deal.sourceChannelKind
+                Image(systemName: channel.symbolName)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(channel.tintColor)
+                Text(deal.displaySenderLabel)
+                    .lineLimit(1)
+                    .foregroundStyle(.secondary)
+                if deal.associatedSourceCount > 0 {
+                    Text("+\(deal.associatedSourceCount)")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 0.5)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .monospacedDigit()
+                        .fixedSize()
+                }
+                if deal.isRegionalScope {
+                    RegionScopeBadge(regionScope: deal.regionScope, compact: true)
+                }
+                Spacer(minLength: 4)
                 Text(deal.discoveredAt, format: .relative(presentation: .named))
+                    .lineLimit(1)
+                    .fixedSize()
             }
             .font(.caption2)
             .foregroundStyle(.tertiary)

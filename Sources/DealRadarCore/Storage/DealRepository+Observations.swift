@@ -26,6 +26,23 @@ extension DealRepository {
         }
     }
 
+    public func fetchAvailableRegionCounts(now: Date = Date()) async throws -> [RegionCountProjection] {
+        try await dbPool.read { db in
+            try Self.fetchAvailableRegionCounts(in: db, now: now)
+        }
+    }
+
+    /// Reactive GRDB ValueObservation stream of non-national regional scopes present in active deals,
+    /// sorted by active deal count descending so region filter pickers only surface relevant regions.
+    public nonisolated func observeAvailableRegionCounts(
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) -> AsyncThrowingStream<[RegionCountProjection], Error> {
+        let observation = ValueObservation.trackingConstantRegion { db in
+            try Self.fetchAvailableRegionCounts(in: db, now: nowProvider())
+        }
+        return makeStream(from: observation)
+    }
+
     public func fetchDealDetail(id: UUID) async throws -> DealDetailProjection? {
         let attachments = self.attachments
         return try await dbPool.read { db in
@@ -193,6 +210,10 @@ extension DealRepository {
         d.user_edited,
         d.needs_review,
         d.source_kind,
+        d.sender,
+        d.source_message_id,
+        d.region_scope,
+        (SELECT COUNT(*) FROM associated_sources s WHERE s.deal_id = d.id) AS associated_source_count,
         cr.recurrence,
         cr.progress_unit,
         cr.verified_value,
@@ -282,8 +303,37 @@ extension DealRepository {
         }
 
         if let sourceFilter = query.sourceFilter {
-            whereClauses.append("d.source_kind = :sourceKind")
-            params["sourceKind"] = sourceFilter.rawValue
+            switch sourceFilter {
+            case .messages:
+                whereClauses.append("d.source_kind = 'messages'")
+            case .wechatAll:
+                whereClauses.append("d.source_kind = 'wechat'")
+            case .wechatGroup:
+                whereClauses.append("d.source_kind = 'wechat' AND COALESCE(d.source_message_id, '') LIKE '%@chatroom%'")
+            case .wechatSubscription:
+                whereClauses.append("d.source_kind = 'wechat' AND COALESCE(d.source_message_id, '') NOT LIKE '%@chatroom%'")
+            case .manual:
+                whereClauses.append("d.source_kind IN ('manualPaste', 'manualImage', 'snippetRescan')")
+            }
+        }
+
+        switch query.regionFilter {
+        case .all:
+            break
+        case .nationalOnly:
+            whereClauses.append("d.region_scope = :nationalScope")
+            params["nationalScope"] = RegionExtractor.nationalScope
+        case .region(let name, let includeNational):
+            let matchedValues = RegionExtractor.matchingRegionValues(for: name, includeNational: includeNational)
+            if !matchedValues.isEmpty {
+                var placeholders: [String] = []
+                for (idx, val) in matchedValues.enumerated() {
+                    let key = "regionVal_\(idx)"
+                    placeholders.append(":\(key)")
+                    params[key] = val
+                }
+                whereClauses.append("d.region_scope IN (\(placeholders.joined(separator: ", ")))")
+            }
         }
 
         let trimmedSearch = query.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -331,6 +381,33 @@ extension DealRepository {
         """
 
         return try DealSummaryRow.fetchAll(db, sql: sql, arguments: StatementArguments(params))
+    }
+
+    internal static func fetchAvailableRegionCounts(
+        in db: Database,
+        now: Date
+    ) throws -> [RegionCountProjection] {
+        let expiredExpr = DealExpirationSQL.isEffectivelyExpiredSQL(nowExpr: ":now")
+        let sql = """
+        SELECT
+            d.region_scope,
+            COUNT(*) AS active_count
+        FROM deals d
+        LEFT JOIN campaign_rules cr ON cr.deal_id = d.id
+        WHERE d.is_deleted = 0
+          AND d.region_scope != :nationalScope
+          AND NOT \(expiredExpr)
+        GROUP BY d.region_scope
+        ORDER BY active_count DESC, d.region_scope ASC
+        """
+        return try RegionCountProjection.fetchAll(
+            db,
+            sql: sql,
+            arguments: [
+                "now": now.timeIntervalSince1970,
+                "nationalScope": RegionExtractor.nationalScope
+            ]
+        )
     }
 
     internal static func fetchMenuBarHighlights(

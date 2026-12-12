@@ -1,65 +1,147 @@
 import AppKit
+import DealRadarCore
 import SwiftUI
 
 struct ScanLogListView: View {
     @Bindable var store: DealStore
     var failedOnly: Bool = false
-    @State private var outcomeFilter: ScanOutcome?
-    @State private var searchQuery: String = ""
 
-    private var hasActiveFilter: Bool {
-        (!failedOnly && outcomeFilter != nil) || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var activeCounts: ScanLogChannelCounts {
+        failedOnly ? store.failedScanLogChannelCounts : store.scanLogChannelCounts
     }
 
-    private var filteredLogs: [ScanLogEntry] {
-        let base: [ScanLogEntry]
-        if failedOnly {
-            base = store.failedScanLogs
-        } else if let outcomeFilter {
-            base = store.scanLogs.filter { $0.outcome == outcomeFilter }
-        } else {
-            base = store.scanLogs
-        }
+    private var displayedLogs: [ScanLogEntry] {
+        failedOnly ? store.failedScanLogs : store.scanLogs
+    }
 
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return base }
-        return base.filter { entry in
-            entry.sender.localizedCaseInsensitiveContains(query)
-                || entry.snippet.localizedCaseInsensitiveContains(query)
-                || entry.rawText.localizedCaseInsensitiveContains(query)
-                || entry.aiReason.localizedCaseInsensitiveContains(query)
-                || (entry.errorMessage?.localizedCaseInsensitiveContains(query) ?? false)
+    private var currentChannelTotalCount: Int {
+        switch store.scanLogChannelFilter {
+        case .all: activeCounts.all
+        case .wechat: activeCounts.wechat
+        case .messages: activeCounts.messages
+        case .manual: activeCounts.manual
         }
+    }
+
+    private var hasActiveFilter: Bool {
+        store.scanLogChannelFilter != .all
+            || (!failedOnly && store.scanLogOutcomeFilter != nil)
+            || store.scanLogSenderFilter != nil
+            || !store.scanLogSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
         VStack(spacing: 0) {
             WorkspaceBannerStack(store: store)
 
-            if !failedOnly {
-                Picker("筛选", selection: $outcomeFilter) {
-                    Text("全部").tag(ScanOutcome?.none)
-                    ForEach(ScanOutcome.allCases) { outcome in
-                        Text(outcome.displayName).tag(ScanOutcome?.some(outcome))
+            VStack(spacing: 6) {
+                Picker("渠道", selection: $store.scanLogChannelFilter) {
+                    ForEach(ScanLogChannelFilter.allCases) { channel in
+                        Text(channel.displayName).tag(channel)
                     }
                 }
                 .pickerStyle(.segmented)
                 .controlSize(.small)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+
+                HStack(spacing: 8) {
+                    if !failedOnly {
+                        Menu {
+                            Button("全部状态") { store.scanLogOutcomeFilter = nil }
+                            Divider()
+                            ForEach(ScanOutcome.allCases) { outcome in
+                                Button {
+                                    store.scanLogOutcomeFilter = outcome
+                                } label: {
+                                    if store.scanLogOutcomeFilter == outcome {
+                                        Label(outcome.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(outcome.displayName)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(store.scanLogOutcomeFilter?.displayName ?? "全部状态")
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8, weight: .semibold))
+                            }
+                            .font(.caption)
+                            .foregroundStyle(store.scanLogOutcomeFilter == nil ? .secondary : Color.accentColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                (store.scanLogOutcomeFilter == nil ? Color.secondary : Color.accentColor).opacity(0.10),
+                                in: Capsule()
+                            )
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+
+                    if !store.scanLogAvailableSenders.isEmpty {
+                        Menu {
+                            Button("全部来源") { store.scanLogSenderFilter = nil }
+                            Divider()
+                            ForEach(store.scanLogAvailableSenders, id: \.self) { sender in
+                                Button {
+                                    store.scanLogSenderFilter = sender
+                                } label: {
+                                    if store.scanLogSenderFilter == sender {
+                                        Label(sender, systemImage: "checkmark")
+                                    } else {
+                                        Text(sender)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(store.scanLogSenderFilter ?? "全部发件人")
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8, weight: .semibold))
+                            }
+                            .font(.caption)
+                            .foregroundStyle(store.scanLogSenderFilter == nil ? .secondary : Color.accentColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                (store.scanLogSenderFilter == nil ? Color.secondary : Color.accentColor).opacity(0.10),
+                                in: Capsule()
+                            )
+                            .frame(maxWidth: 145, alignment: .leading)
+                        }
+                        .menuStyle(.borderlessButton)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text(countCaption)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            Divider()
+                .opacity(0.5)
 
             Group {
-                if filteredLogs.isEmpty {
+                if displayedLogs.isEmpty {
                     if hasActiveFilter {
                         ContentUnavailableView {
                             Label("无匹配扫描记录", systemImage: "magnifyingglass")
                         } description: {
-                            Text("尝试更换关键词，或清除当前的筛选条件。")
+                            Text("当前筛选条件下没有记录，可切换渠道或清除筛选。")
                         } actions: {
                             Button("清除筛选") {
-                                outcomeFilter = nil
-                                searchQuery = ""
+                                store.scanLogChannelFilter = .all
+                                store.scanLogOutcomeFilter = nil
+                                store.scanLogSenderFilter = nil
+                                store.scanLogSearchQuery = ""
                             }
                             .buttonStyle(.glass)
                         }
@@ -81,36 +163,9 @@ struct ScanLogListView: View {
                     }
                 } else {
                     List(selection: $store.selectedLogID) {
-                        ForEach(filteredLogs) { entry in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(entry.sender.isEmpty ? entry.sourceKind.displayName : entry.sender)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    outcomeBadge(entry.outcome)
-                                }
-                                Text(entry.snippet)
-                                    .font(.callout)
-                                    .lineLimit(2)
-                                if !entry.aiReason.isEmpty {
-                                    Text(entry.aiReason)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                } else if let err = entry.errorMessage {
-                                    Text(err)
-                                        .font(.caption)
-                                        .foregroundStyle(.red)
-                                        .lineLimit(1)
-                                }
-                                Text(entry.timestamp, format: .dateTime.month().day().hour().minute())
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.vertical, 4)
-                            .tag(entry.id)
+                        ForEach(displayedLogs) { entry in
+                            ScanLogRow(entry: entry)
+                                .tag(entry.id)
                         }
                     }
                     .listStyle(.inset)
@@ -118,7 +173,7 @@ struct ScanLogListView: View {
             }
         }
         .navigationTitle(failedOnly ? "识别失败" : "扫描记录")
-        .searchable(text: $searchQuery, placement: .toolbar, prompt: "搜索发件人、内容或判定说明")
+        .searchable(text: $store.scanLogSearchQuery, placement: .toolbar, prompt: "搜索发件人、内容或判定说明")
         .onAppear {
             Task {
                 await store.reloadScanLogsFromDisk()
@@ -152,6 +207,60 @@ struct ScanLogListView: View {
         }
     }
 
+    private var countCaption: String {
+        let shown = displayedLogs.count
+        if store.scanLogOutcomeFilter == nil && store.scanLogSenderFilter == nil && store.scanLogSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if currentChannelTotalCount > shown {
+                return "最近 \(shown) / \(currentChannelTotalCount) 条"
+            }
+            return "\(currentChannelTotalCount) 条"
+        }
+        return "\(shown) 条"
+    }
+}
+
+private struct ScanLogRow: View {
+    let entry: ScanLogEntry
+
+    var body: some View {
+        let channel = entry.sourceChannelKind
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: channel.symbolName)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(channel.tintColor)
+                Text(entry.displaySenderLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                outcomeBadge(entry.outcome)
+            }
+            Text(entry.snippet)
+                .font(.callout)
+                .lineLimit(2)
+            if !entry.aiReason.isEmpty {
+                Text(entry.aiReason)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else if let err = entry.errorMessage {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+            }
+            HStack(spacing: 5) {
+                Text(channel.shortLabel)
+                Text("·")
+                Text(entry.effectiveMessageDate, format: .dateTime.month().day().hour().minute())
+            }
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 4)
+    }
+
     private func outcomeBadge(_ outcome: ScanOutcome) -> some View {
         let color: Color = switch outcome {
         case .archived: .green
@@ -180,13 +289,33 @@ struct ScanLogDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(entry.sender.isEmpty ? entry.sourceKind.displayName : entry.sender)
-                            .font(.title3.weight(.semibold))
-                        Text("\(entry.sourceKind.displayName) · \(entry.timestamp.formatted(date: .abbreviated, time: .shortened)) · \(entry.providerName)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        FlowLayout(spacing: 6, lineSpacing: 4) {
+                            SourceChannelPill(
+                                channel: entry.sourceChannelKind,
+                                sender: entry.displaySenderLabel
+                            )
+                            if !entry.providerName.isEmpty {
+                                Text(entry.providerName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.secondary.opacity(0.10), in: Capsule())
+                            }
+                        }
+                        HStack(spacing: 10) {
+                            if let msgDate = entry.messageDate {
+                                Text("消息时间：\(msgDate.formatted(date: .abbreviated, time: .shortened))")
+                                Text("·")
+                                Text("扫描于 \(entry.timestamp.formatted(date: .abbreviated, time: .shortened))")
+                            } else {
+                                Text("扫描时间：\(entry.timestamp.formatted(date: .abbreviated, time: .shortened))")
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                     Spacer()
                     if let linkedID = entry.linkedDealID {

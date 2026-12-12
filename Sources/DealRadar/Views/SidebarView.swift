@@ -193,13 +193,17 @@ private struct SidebarFooterView: View {
         if store.permissionStatus != .authorized {
             return .orange
         }
-        return store.settings.messagesMonitoringEnabled ? .green : .secondary
+        return (store.isMessagesMonitoringActive || store.isWeChatMonitoringActive) ? .green : .secondary
     }
 
     private var statusSummaryText: String {
         if store.permissionStatus != .authorized {
-            return "未授权信息权限"
+            return "未授权完全磁盘访问"
         }
-        return store.settings.messagesMonitoringEnabled ? "监控中 · \(store.activeEngineLabel)" : "监控已暂停"
+        let channels = store.activeMonitoringChannelsSummary
+        if channels.isEmpty {
+            return "监控已暂停"
+        }
+        return "\(channels) · \(store.activeEngineLabel)"
     }
 }

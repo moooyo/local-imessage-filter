@@ -17,6 +17,7 @@ public final class IOSDealStore {
     public var activeCampaignSummaries: [DealSummaryRow] = []
     public var activeAirlineCampaigns: [DealSummaryRow] = []
     public var archivedSummaries: [DealSummaryRow] = []
+    public var availableRegionCounts: [RegionCountProjection] = []
     public var bucketCounts: SidebarBucketCounts = .zero
     public var earningsSummary: CampaignEarningsSummary = .zero
     public var syncHealth: SyncHealthProjection = .empty
@@ -37,6 +38,22 @@ public final class IOSDealStore {
         didSet {
             if oldValue != campaignsSearchQuery {
                 restartCampaignsObservation(debounced: true)
+            }
+        }
+    }
+    public var regionFilter: DealRegionFilter = .all {
+        didSet {
+            if oldValue != regionFilter {
+                restartRewardsObservation(debounced: false)
+                restartCampaignsObservation(debounced: false)
+            }
+        }
+    }
+    public var sourceFilter: DealSourceFilter? {
+        didSet {
+            if oldValue != sourceFilter {
+                restartRewardsObservation(debounced: false)
+                restartCampaignsObservation(debounced: false)
             }
         }
     }
@@ -66,6 +83,7 @@ public final class IOSDealStore {
     private var airlineCampaignsObservationTask: Task<Void, Never>?
     private var archivedObservationTask: Task<Void, Never>?
     private var bucketObservationTask: Task<Void, Never>?
+    private var regionCountsObservationTask: Task<Void, Never>?
     private var earningsObservationTask: Task<Void, Never>?
     private var syncHealthObservationTask: Task<Void, Never>?
     private var mileageObservationTask: Task<Void, Never>?
@@ -202,6 +220,16 @@ public final class IOSDealStore {
             } catch {}
         }
 
+        regionCountsObservationTask?.cancel()
+        regionCountsObservationTask = Task { [weak self, repository] in
+            do {
+                for try await counts in repository.observeAvailableRegionCounts() {
+                    if Task.isCancelled { break }
+                    self?.availableRegionCounts = counts
+                }
+            } catch {}
+        }
+
         archivedObservationTask?.cancel()
         archivedObservationTask = Task { [weak self, repository] in
             do {
@@ -231,7 +259,9 @@ public final class IOSDealStore {
         let query = DealListQuery(
             destination: .pendingRewards,
             searchQuery: rewardsSearchQuery,
-            sortOrder: .expiringSoon
+            sortOrder: .expiringSoon,
+            sourceFilter: sourceFilter,
+            regionFilter: regionFilter
         )
         rewardsObservationTask = Task { [weak self, repository] in
             if debounced {
@@ -252,7 +282,9 @@ public final class IOSDealStore {
         let query = DealListQuery(
             destination: .activeCampaigns,
             searchQuery: campaignsSearchQuery,
-            sortOrder: .newest
+            sortOrder: .newest,
+            sourceFilter: sourceFilter,
+            regionFilter: regionFilter
         )
         campaignsObservationTask = Task { [weak self, repository] in
             if debounced {

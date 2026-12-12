@@ -54,6 +54,7 @@ extension DealStore {
             updated.domain = result.domain
             if !result.title.isEmpty { updated.title = result.title }
             if !result.benefitSummary.isEmpty { updated.benefitSummary = result.benefitSummary }
+            updated.regionScope = result.regionScope
             updated.conditions = result.conditions
             updated.startTime = result.startTime
             updated.expireTime = result.expireTime

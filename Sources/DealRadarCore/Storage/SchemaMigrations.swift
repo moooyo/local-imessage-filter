@@ -10,6 +10,7 @@ public enum SchemaMigrations {
     public static let v5MigrationID = "v5_wechat_source_and_cursors"
     public static let v6MigrationID = "v6_wechat_cursor_baseline"
     public static let v7MigrationID = "v7_wechat_cursor_baseline_backfill"
+    public static let v8MigrationID = "v8_deal_region_scope_and_scanlog_index"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -47,6 +48,45 @@ public enum SchemaMigrations {
             SET baseline_create_time = last_create_time
             WHERE baseline_create_time = 0 AND last_create_time > 0;
             """)
+        }
+        migrator.registerMigration(v8MigrationID) { db in
+            try db.execute(sql: """
+            ALTER TABLE deals
+            ADD COLUMN region_scope TEXT NOT NULL DEFAULT '全国';
+            CREATE INDEX idx_deals_region ON deals(region_scope) WHERE is_deleted = 0;
+            CREATE INDEX idx_scan_logs_source_ts ON scan_logs(source_kind, timestamp DESC);
+            CREATE INDEX idx_scan_logs_source_outcome_ts ON scan_logs(source_kind, outcome, timestamp DESC);
+            """)
+
+            // Backfill canonical regional scopes for all existing deals.
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT id, issuer_name, title, benefit_summary, conditions, raw_text, ocr_text FROM deals"
+            )
+            for row in rows {
+                let id: String = row["id"]
+                let issuerName: String = row["issuer_name"]
+                let title: String = row["title"]
+                let benefitSummary: String = row["benefit_summary"]
+                let conditionsRaw: String = row["conditions"]
+                let rawText: String = row["raw_text"]
+                let ocrText: String = row["ocr_text"]
+                let conditions = conditionsRaw.isEmpty ? [] : conditionsRaw.components(separatedBy: "\n")
+                let region = RegionExtractor.extract(
+                    issuerName: issuerName,
+                    title: title,
+                    benefitSummary: benefitSummary,
+                    conditions: conditions,
+                    rawText: rawText,
+                    ocrText: ocrText
+                )
+                if region != RegionExtractor.nationalScope {
+                    try db.execute(
+                        sql: "UPDATE deals SET region_scope = ? WHERE id = ?",
+                        arguments: [region, id]
+                    )
+                }
+            }
         }
         return migrator
     }

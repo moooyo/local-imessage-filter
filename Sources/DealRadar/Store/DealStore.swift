@@ -32,6 +32,7 @@ public final class DealStore {
     public var dealSummaries: [DealSummaryRow] = []
     public var bucketCounts: SidebarBucketCounts = .zero
     public var sidebarIssuerCounts: [SidebarIssuerCount] = []
+    public var availableRegionCounts: [RegionCountProjection] = []
     public var selectedDealDetail: DealDetailProjection?
     public var menuBarHighlights: [DealSummaryRow] = []
     public var pendingTransactionMatchProjections: [PendingTransactionMatchProjection] = []
@@ -59,6 +60,39 @@ public final class DealStore {
     public var scanLogs: [ScanLogEntry] = []
     public var failedScanLogs: [ScanLogEntry] = []
     public var failedScanLogsCount: Int = 0
+    public var scanLogAvailableSenders: [String] = []
+    public var scanLogChannelCounts: ScanLogChannelCounts = .zero
+    public var failedScanLogChannelCounts: ScanLogChannelCounts = .zero
+
+    public var scanLogChannelFilter: ScanLogChannelFilter = .all {
+        didSet {
+            if oldValue != scanLogChannelFilter {
+                scanLogSenderFilter = nil
+                scheduleScanLogReload(debounced: false)
+            }
+        }
+    }
+    public var scanLogOutcomeFilter: ScanOutcome? {
+        didSet {
+            if oldValue != scanLogOutcomeFilter {
+                scheduleScanLogReload(debounced: false)
+            }
+        }
+    }
+    public var scanLogSenderFilter: String? {
+        didSet {
+            if oldValue != scanLogSenderFilter {
+                scheduleScanLogReload(debounced: false)
+            }
+        }
+    }
+    public var scanLogSearchQuery: String = "" {
+        didSet {
+            if oldValue != scanLogSearchQuery {
+                scheduleScanLogReload(debounced: true)
+            }
+        }
+    }
     public var settings: AppSettings = AppSettings()
     public var userCards: [UserCard] = []
 
@@ -94,9 +128,16 @@ public final class DealStore {
             }
         }
     }
-    public var sourceFilter: SourceKind? {
+    public var sourceFilter: DealSourceFilter? {
         didSet {
             if oldValue != sourceFilter {
+                restartDealSummariesObservation(debounced: false)
+            }
+        }
+    }
+    public var regionFilter: DealRegionFilter = .all {
+        didSet {
+            if oldValue != regionFilter {
                 restartDealSummariesObservation(debounced: false)
             }
         }
@@ -151,6 +192,8 @@ public final class DealStore {
     private var summariesObservationTask: Task<Void, Never>?
     private var bucketObservationTask: Task<Void, Never>?
     private var issuerObservationTask: Task<Void, Never>?
+    private var regionCountsObservationTask: Task<Void, Never>?
+    private var scanLogReloadTask: Task<Void, Never>?
     private var detailObservationTask: Task<Void, Never>?
     private var menuBarObservationTask: Task<Void, Never>?
     private var pendingMatchesObservationTask: Task<Void, Never>?
@@ -334,6 +377,16 @@ public final class DealStore {
             } catch {}
         }
 
+        regionCountsObservationTask?.cancel()
+        regionCountsObservationTask = Task { [weak self, repository] in
+            do {
+                for try await counts in repository.observeAvailableRegionCounts() {
+                    if Task.isCancelled { break }
+                    self?.availableRegionCounts = counts
+                }
+            } catch {}
+        }
+
         menuBarObservationTask?.cancel()
         menuBarObservationTask = Task { [weak self, repository] in
             do {
@@ -364,6 +417,7 @@ public final class DealStore {
             searchQuery: searchQuery,
             sortOrder: sortOrder,
             sourceFilter: sourceFilter,
+            regionFilter: regionFilter,
             offerKindFilter: supportsOfferKindFilter ? offerKindFilter : nil,
             hideCompletedInOverview: hideCompletedInOverview
         )
@@ -497,10 +551,82 @@ public final class DealStore {
         }
     }
 
+    private func scheduleScanLogReload(debounced: Bool) {
+        scanLogReloadTask?.cancel()
+        scanLogReloadTask = Task { [weak self] in
+            if debounced {
+                try? await Task.sleep(nanoseconds: 140_000_000)
+                if Task.isCancelled { return }
+            }
+            await self?.reloadScanLogsFromDisk()
+        }
+    }
+
     public func reloadScanLogsFromDisk() async {
-        scanLogs = (try? await repository.loadAllScanLogs()) ?? scanLogs
-        failedScanLogs = (try? await repository.loadFailedScanLogs()) ?? failedScanLogs
-        failedScanLogsCount = await repository.countFailedScanLogs()
+        let channel = scanLogChannelFilter
+        let outcome = scanLogOutcomeFilter
+        let sender = scanLogSenderFilter
+        let search = scanLogSearchQuery
+        let isFailedView = (selectedDestination == .failedLogs)
+
+        async let logsResult = repository.loadScanLogs(
+            channel: channel,
+            outcome: outcome,
+            sender: sender,
+            searchQuery: search,
+            limit: 500
+        )
+        async let failedResult = repository.loadFailedScanLogs(
+            channel: channel,
+            sender: sender,
+            searchQuery: search
+        )
+        async let sendersResult = repository.loadScanLogSenders(
+            channel: channel,
+            failedOnly: isFailedView
+        )
+        async let allChannelCountsResult = repository.loadScanLogChannelCounts(failedOnly: false)
+        async let failedChannelCountsResult = repository.loadScanLogChannelCounts(failedOnly: true)
+        async let failedTotalCountResult = repository.countFailedScanLogs()
+
+        scanLogs = (try? await logsResult) ?? scanLogs
+        failedScanLogs = (try? await failedResult) ?? failedScanLogs
+        scanLogAvailableSenders = (try? await sendersResult) ?? scanLogAvailableSenders
+        scanLogChannelCounts = (try? await allChannelCountsResult) ?? scanLogChannelCounts
+        failedScanLogChannelCounts = (try? await failedChannelCountsResult) ?? failedScanLogChannelCounts
+        failedScanLogsCount = await failedTotalCountResult
+
+        if selectedDestination == .scanLog {
+            if let selectedLogID, !scanLogs.contains(where: { $0.id == selectedLogID }) {
+                self.selectedLogID = scanLogs.first?.id
+            }
+        } else if selectedDestination == .failedLogs {
+            if let selectedLogID, !failedScanLogs.contains(where: { $0.id == selectedLogID }) {
+                self.selectedLogID = failedScanLogs.first?.id
+            }
+        }
+    }
+
+    public var isWeChatMonitoringActive: Bool {
+        permissionStatus == .authorized
+            && weChatConfig.monitoringEnabled
+            && weChatConfig.hasValidDBKey
+            && !weChatConfig.monitoredTargets.isEmpty
+    }
+
+    public var isMessagesMonitoringActive: Bool {
+        permissionStatus == .authorized && settings.messagesMonitoringEnabled
+    }
+
+    public var activeMonitoringChannelsSummary: String {
+        var parts: [String] = []
+        if isMessagesMonitoringActive {
+            parts.append("短信")
+        }
+        if isWeChatMonitoringActive {
+            parts.append("微信(\(weChatConfig.monitoredTargets.count))")
+        }
+        return parts.joined(separator: " + ")
     }
 
     public func refreshSystemStatus() {
@@ -663,10 +789,12 @@ public final class DealStore {
     public func openDeal(id dealID: UUID, destination: SidebarDestination) {
         let hadActiveFilters = !searchQuery.isEmpty
             || sourceFilter != nil
+            || regionFilter.isActive
             || offerKindFilter != nil
             || hideCompletedInOverview
         searchQuery = ""
         sourceFilter = nil
+        regionFilter = .all
         offerKindFilter = nil
         hideCompletedInOverview = false
 

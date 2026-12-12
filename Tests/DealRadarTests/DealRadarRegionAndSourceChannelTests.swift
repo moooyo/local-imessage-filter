@@ -1,0 +1,278 @@
+import DealRadarCore
+import Foundation
+import Testing
+
+@Suite("Region Extractor, Source Channel Attribution & SQL Scan Log Separation")
+struct DealRadarRegionAndSourceChannelTests {
+
+    private func makeTempRepo() throws -> (DealRepository, URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-region-ui-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dbURL = dir.appendingPathComponent("dealradar.sqlite")
+        let repo = try DealRepository(databaseURL: dbURL)
+        return (repo, dir)
+    }
+
+    @Test("RegionExtractor defaults unspecified and national-brand deals to 全国")
+    func regionExtractorNationalDefaults() {
+        #expect(RegionExtractor.extract(
+            issuerName: "广发银行",
+            title: "广发信用卡云闪付满3000减30",
+            benefitSummary: "每月各享1次机会"
+        ) == "全国")
+
+        #expect(RegionExtractor.extract(
+            issuerName: "上海银行",
+            title: "上海银行12月信用卡消费满6000元领券包",
+            benefitSummary: "最高累计可领24张"
+        ) == "全国")
+
+        #expect(RegionExtractor.extract(
+            issuerName: "中国建设银行",
+            title: "建行信用卡消费达标抽刘德华巡回演唱会上海站购票名额"
+        ) == "全国")
+
+        #expect(RegionExtractor.extract(
+            issuerName: "四川航空",
+            title: "川航付费机上餐食预定权益"
+        ) == "全国")
+
+        #expect(RegionExtractor.extract(
+            issuerName: "招商银行",
+            title: "招行掌上生活消费达标领立减金",
+            conditions: ["全国通用，不限地区持卡人参与"],
+            rawText: "北京分行转发提醒"
+        ) == "全国")
+
+        // WeChat group header containing "港卡" must NOT tag a mainland national campaign as 香港
+        #expect(RegionExtractor.extract(
+            issuerName: "招商银行",
+            title: "招商银行「十元风暴」年度活动",
+            rawText: "【微信群：和宇哥一起薅港卡羊毛】\n标题：年度大戏！招行十元风暴来了"
+        ) == "全国")
+
+        // Bank employee referral footer ("建行廊坊分行...为您推荐了一款热门活动") must NOT tag a national promo as 廊坊
+        #expect(RegionExtractor.extract(
+            issuerName: "中国建设银行",
+            title: "建行惠省钱10元小券包",
+            rawText: "【微信群：VIP群】\n标题：惠省钱10元小券包2026\n摘要：建行廊坊分行个人金融部张倩为您推荐了一款热门活动"
+        ) == "全国")
+
+        // Multi-message WeChat bundle must NOT leak another deal's regional tag into a national deal
+        #expect(RegionExtractor.extract(
+            issuerName: "浦发银行",
+            title: "浦发借记卡盒马满50减5（每月1次）",
+            rawText: "【微信群：VIP群】（同发送者连续消息：用户A，共 3 条）\n[1] 山东工行转账活动\n[2] 浦发借记卡盒马满50减5"
+        ) == "全国")
+    }
+
+    @Test("RegionExtractor detects provinces, cities, branches, districts, HK, and overseas")
+    func regionExtractorRegionalHits() {
+        #expect(RegionExtractor.extract(issuerName: "中国工商银行", title: "苏州工行：支付宝收款满10000减20") == "苏州")
+        #expect(RegionExtractor.extract(issuerName: "中国工商银行", title: "工商银行上海分行微信转账活动") == "上海")
+        #expect(RegionExtractor.extract(issuerName: "中信银行", title: "中信银行信用卡支付宝还款满减优惠（苏州）") == "苏州")
+        #expect(RegionExtractor.extract(
+            issuerName: "中国农业银行",
+            title: "农行信用卡云闪付京东E卡满减优惠",
+            benefitSummary: "限北京地区信用卡用户"
+        ) == "北京")
+        #expect(RegionExtractor.extract(issuerName: "中国农业银行", title: "安徽农行银联信用卡线上消费满18减3") == "安徽")
+        #expect(RegionExtractor.extract(issuerName: "交通银行", title: "交通银行买单吧12月宁波分行消费礼遇季") == "宁波")
+        #expect(RegionExtractor.extract(issuerName: "四川银行", title: "四川银行成都分行「悦享有礼」") == "成都")
+        #expect(RegionExtractor.extract(issuerName: "中国农业银行", title: "黑龙江农行信用卡「哇宝日日返」") == "黑龙江")
+        #expect(RegionExtractor.extract(issuerName: "中国工商银行", title: "工行信用卡爱购广西消费达标领3+5立减金") == "广西")
+        #expect(RegionExtractor.extract(issuerName: "AlipayHK", title: "AlipayHK 消费立减 HK$20") == "香港")
+        #expect(RegionExtractor.extract(issuerName: "中国农业银行", title: "农行Visa卡境外消费三重汇率补贴至高10%") == "境外")
+        #expect(RegionExtractor.extract(issuerName: "微信支付", title: "第三期南山区入境消费券") == "深圳")
+        #expect(RegionExtractor.extract(issuerName: "中国建设银行", title: "建设银行湘江支行「尊享有礼」") == "湖南")
+    }
+
+    @Test("RegionExtractor hierarchical matching connects cities and parent provinces")
+    func regionHierarchicalMatching() {
+        let szWithNat = RegionExtractor.matchingRegionValues(for: "深圳", includeNational: true)
+        #expect(szWithNat.contains("深圳"))
+        #expect(szWithNat.contains("广东"))
+        #expect(szWithNat.contains("全国"))
+        #expect(!szWithNat.contains("广州"))
+
+        let gdOnly = RegionExtractor.matchingRegionValues(for: "广东", includeNational: false)
+        #expect(gdOnly.contains("广东"))
+        #expect(gdOnly.contains("深圳"))
+        #expect(gdOnly.contains("广州"))
+        #expect(!gdOnly.contains("全国"))
+    }
+
+    @Test("SourceChannelKind separates WeChat groups from WeChat official accounts and SMS")
+    func sourceChannelResolution() {
+        #expect(SourceChannelKind.resolve(sourceKind: .wechat, sourceMessageID: "wx:12345@chatroom:99") == .wechatGroup)
+        #expect(SourceChannelKind.resolve(sourceKind: .wechat, sourceMessageID: "wx:gh_abcdef:99") == .wechatSubscription)
+        #expect(SourceChannelKind.resolve(sourceKind: .wechat, sourceMessageID: "wx:jinsuiqqcard:3318674") == .wechatSubscription)
+        #expect(SourceChannelKind.resolve(sourceKind: .messages, sourceMessageID: "msg-1") == .messages)
+        #expect(SourceChannelKind.resolve(sourceKind: .manualImage, sourceMessageID: nil) == .manualImage)
+    }
+
+    @Test("DealItem decodes legacy JSON without regionScope as 全国")
+    func dealItemDecodesMissingRegionScope() throws {
+        let deal = DealItem(issuerName: "招商银行", title: "十元风暴")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(deal)
+        var json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        json.removeValue(forKey: "regionScope")
+        let stripped = try JSONSerialization.data(withJSONObject: json)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(DealItem.self, from: stripped)
+        #expect(decoded.regionScope == "全国")
+    }
+
+    @Test("SQL-pushed DealListQuery filters by source channel and region hierarchy and projects metadata")
+    func sqlPushedSourceAndRegionFiltering() async throws {
+        let (repo, dir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let now = Date()
+        let groupDeal = DealItem(
+            offerKind: .reward,
+            issuerName: "中国农业银行",
+            title: "深圳农行云闪付立减",
+            benefitSummary: "满100减20",
+            regionScope: "深圳",
+            sourceKind: .wechat,
+            sender: "羊毛交流群",
+            sourceMessageID: "wx:998877@chatroom:101",
+            discoveredAt: now,
+            associatedSources: [
+                AssociatedSource(sourceKind: .wechat, sender: "羊毛二群", sourceMessageID: "wx:112233@chatroom:102", rawText: "转发", receivedAt: now)
+            ]
+        )
+        let subDeal = DealItem(
+            offerKind: .reward,
+            issuerName: "中国农业银行",
+            title: "广东农行全省消费券",
+            benefitSummary: "满200减30",
+            regionScope: "广东",
+            sourceKind: .wechat,
+            sender: "农业银行信用卡",
+            sourceMessageID: "wx:jinsuiqqcard:201",
+            discoveredAt: now
+        )
+        let smsNationalDeal = DealItem(
+            offerKind: .reward,
+            issuerName: "招商银行",
+            title: "招行全国立减金",
+            benefitSummary: "10元立减金",
+            regionScope: "全国",
+            sourceKind: .messages,
+            sender: "95555",
+            sourceMessageID: "sms-301",
+            discoveredAt: now
+        )
+        let hkDeal = DealItem(
+            offerKind: .reward,
+            issuerName: "AlipayHK",
+            title: "AlipayHK 消费券",
+            benefitSummary: "满50减10",
+            regionScope: "香港",
+            sourceKind: .wechat,
+            sender: "港卡群",
+            sourceMessageID: "wx:hk@chatroom:401",
+            discoveredAt: now
+        )
+
+        for d in [groupDeal, subDeal, smsNationalDeal, hkDeal] {
+            _ = try await repo.upsertLocalDeal(d)
+        }
+
+        // Source channel separation: group vs subscription vs messages
+        let groupRows = try await repo.queryDealSummaries(query: DealListQuery(destination: .pendingRewards, sourceFilter: .wechatGroup), now: now)
+        #expect(groupRows.count == 2)
+        let szRow = try #require(groupRows.first(where: { $0.id == groupDeal.id }))
+        #expect(szRow.sender == "羊毛交流群")
+        #expect(szRow.sourceChannelKind == .wechatGroup)
+        #expect(szRow.regionScope == "深圳")
+        #expect(szRow.associatedSourceCount == 1)
+
+        let subRows = try await repo.queryDealSummaries(query: DealListQuery(destination: .pendingRewards, sourceFilter: .wechatSubscription), now: now)
+        #expect(subRows.map(\.id) == [subDeal.id])
+        #expect(subRows.first?.sourceChannelKind == .wechatSubscription)
+
+        let smsRows = try await repo.queryDealSummaries(query: DealListQuery(destination: .pendingRewards, sourceFilter: .messages), now: now)
+        #expect(smsRows.map(\.id) == [smsNationalDeal.id])
+
+        // Hierarchical region filter: 深圳 + 全国 -> matches 深圳 + 广东 + 全国 (excludes 香港)
+        let szWithNat = try await repo.queryDealSummaries(
+            query: DealListQuery(destination: .pendingRewards, regionFilter: .region(name: "深圳", includeNational: true)),
+            now: now
+        )
+        #expect(Set(szWithNat.map(\.id)) == Set([groupDeal.id, subDeal.id, smsNationalDeal.id]))
+
+        // Province filter without national: 广东 -> matches 广东 + 深圳 (excludes 全国 & 香港)
+        let gdOnly = try await repo.queryDealSummaries(
+            query: DealListQuery(destination: .pendingRewards, regionFilter: .region(name: "广东", includeNational: false)),
+            now: now
+        )
+        #expect(Set(gdOnly.map(\.id)) == Set([groupDeal.id, subDeal.id]))
+
+        // National only
+        let natOnly = try await repo.queryDealSummaries(
+            query: DealListQuery(destination: .pendingRewards, regionFilter: .nationalOnly),
+            now: now
+        )
+        #expect(natOnly.map(\.id) == [smsNationalDeal.id])
+
+        // Available non-national region counts
+        let regionCounts = try await repo.fetchAvailableRegionCounts(now: now)
+        #expect(Set(regionCounts.map(\.regionScope)) == Set(["深圳", "广东", "香港"]))
+    }
+
+    @Test("SQL-pushed Scan Log channel filter keeps SMS logs visible behind 550+ WeChat logs")
+    func sqlPushedScanLogChannelSeparation() async throws {
+        let (repo, dir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let base = Date()
+        var entries: [ScanLogEntry] = []
+        // 5 older SMS logs
+        for i in 0..<5 {
+            entries.append(ScanLogEntry(
+                timestamp: base.addingTimeInterval(Double(-2000 - i)),
+                messageDate: base.addingTimeInterval(Double(-2000 - i)),
+                sourceKind: .messages,
+                sender: "95588",
+                snippet: "工行短信 \(i)",
+                rawText: "工行短信原文 \(i)",
+                outcome: .notDeal
+            ))
+        }
+        // 550 newer WeChat logs (would completely crowd out SMS in a global LIMIT 500 query)
+        for i in 0..<550 {
+            entries.append(ScanLogEntry(
+                timestamp: base.addingTimeInterval(Double(i)),
+                messageDate: base.addingTimeInterval(Double(i)),
+                sourceKind: .wechat,
+                sender: "羊毛群",
+                sourceMessageID: "wx:1@chatroom:\(i)",
+                snippet: "群聊消息 \(i)",
+                rawText: "群聊原文 \(i)",
+                outcome: .notDeal
+            ))
+        }
+        try await repo.upsertScanLogs(entries)
+
+        let counts = try await repo.loadScanLogChannelCounts(failedOnly: false)
+        #expect(counts.all == 555)
+        #expect(counts.wechat == 550)
+        #expect(counts.messages == 5)
+        #expect(counts.manual == 0)
+
+        let smsLogs = try await repo.loadScanLogs(channel: .messages, limit: 500)
+        #expect(smsLogs.count == 5)
+        #expect(smsLogs.allSatisfy { $0.sourceKind == .messages })
+
+        let smsSenders = try await repo.loadScanLogSenders(channel: .messages)
+        #expect(smsSenders == ["95588"])
+    }
+}

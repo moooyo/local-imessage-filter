@@ -331,6 +331,9 @@ public enum DeduplicationService {
             if merged.benefitSummary.isEmpty && !incoming.benefitSummary.isEmpty {
                 merged.benefitSummary = incoming.benefitSummary
             }
+            if merged.regionScope == RegionExtractor.nationalScope && incoming.regionScope != RegionExtractor.nationalScope {
+                merged.regionScope = incoming.regionScope
+            }
             let existingValues = Set(merged.actionEntries.map { normalize($0.value) })
             for entry in incoming.actionEntries where !existingValues.contains(normalize(entry.value)) {
                 merged.actionEntries.append(entry)

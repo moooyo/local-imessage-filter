@@ -1943,25 +1943,142 @@ public actor DealRepository {
     }
 
     public func loadAllScanLogs(limit: Int = 500) async throws -> [ScanLogEntry] {
+        try await loadScanLogs(channel: .all, outcome: nil, sender: nil, searchQuery: "", limit: limit)
+    }
+
+    /// SQL-pushed filtered scan log query so high-volume channels (e.g. 25,000+ WeChat logs)
+    /// never crowd out SMS or manual logs in the display window.
+    public func loadScanLogs(
+        channel: ScanLogChannelFilter = .all,
+        outcome: ScanOutcome? = nil,
+        sender: String? = nil,
+        searchQuery: String = "",
+        limit: Int = 500
+    ) async throws -> [ScanLogEntry] {
         let attachments = self.attachments
         return try await dbPool.read { db in
-            let rows = try ScanLogRow
-                .order(ScanLogRow.CodingKeys.timestamp.desc)
-                .limit(limit)
-                .fetchAll(db)
+            var whereClauses: [String] = []
+            var params: [String: (any DatabaseValueConvertible)?] = [:]
+
+            switch channel {
+            case .all:
+                break
+            case .wechat:
+                whereClauses.append("source_kind = 'wechat'")
+            case .messages:
+                whereClauses.append("source_kind = 'messages'")
+            case .manual:
+                whereClauses.append("source_kind IN ('manualPaste', 'manualImage', 'snippetRescan')")
+            }
+
+            if let outcome {
+                whereClauses.append("outcome = :outcome")
+                params["outcome"] = outcome.rawValue
+            }
+
+            if let sender = sender?.trimmingCharacters(in: .whitespacesAndNewlines), !sender.isEmpty {
+                whereClauses.append("sender = :sender")
+                params["sender"] = sender
+            }
+
+            let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedSearch.isEmpty {
+                whereClauses.append("""
+                (
+                    sender LIKE :likePattern ESCAPE '\\' OR
+                    snippet LIKE :likePattern ESCAPE '\\' OR
+                    raw_text LIKE :likePattern ESCAPE '\\' OR
+                    ai_reason LIKE :likePattern ESCAPE '\\' OR
+                    COALESCE(error_message, '') LIKE :likePattern ESCAPE '\\'
+                )
+                """)
+                params["likePattern"] = SchemaMigrations.escapedLikePattern(for: trimmedSearch)
+            }
+
+            let whereSQL = whereClauses.isEmpty ? "" : "WHERE \(whereClauses.joined(separator: " AND "))"
+            params["limit"] = max(1, limit)
+            let sql = """
+            SELECT *
+            FROM scan_logs
+            \(whereSQL)
+            ORDER BY COALESCE(message_date, timestamp) DESC, timestamp DESC
+            LIMIT :limit
+            """
+            let rows = try ScanLogRow.fetchAll(db, sql: sql, arguments: StatementArguments(params))
             return try Self.hydrateScanLogs(rows: rows, in: db, attachments: attachments)
         }
     }
 
-    public func loadFailedScanLogs() async throws -> [ScanLogEntry] {
-        let attachments = self.attachments
-        return try await dbPool.read { db in
-            let rows = try ScanLogRow
-                .filter(ScanLogRow.CodingKeys.outcome == ScanOutcome.failed.rawValue)
-                .order(ScanLogRow.CodingKeys.timestamp.desc)
-                .fetchAll(db)
-            return try Self.hydrateScanLogs(rows: rows, in: db, attachments: attachments)
+    /// Returns distinct non-empty senders for the selected scan log channel, ordered by frequency.
+    public func loadScanLogSenders(
+        channel: ScanLogChannelFilter = .all,
+        failedOnly: Bool = false
+    ) async throws -> [String] {
+        try await dbPool.read { db in
+            var whereClauses: [String] = ["length(trim(sender)) > 0"]
+            switch channel {
+            case .all:
+                break
+            case .wechat:
+                whereClauses.append("source_kind = 'wechat'")
+            case .messages:
+                whereClauses.append("source_kind = 'messages'")
+            case .manual:
+                whereClauses.append("source_kind IN ('manualPaste', 'manualImage', 'snippetRescan')")
+            }
+            if failedOnly {
+                whereClauses.append("outcome = 'failed'")
+            }
+            let sql = """
+            SELECT sender
+            FROM scan_logs
+            WHERE \(whereClauses.joined(separator: " AND "))
+            GROUP BY sender
+            ORDER BY COUNT(*) DESC, sender ASC
+            LIMIT 80
+            """
+            return try String.fetchAll(db, sql: sql)
         }
+    }
+
+    /// Single-pass conditional aggregate for per-channel scan log counts.
+    public func loadScanLogChannelCounts(failedOnly: Bool = false) async throws -> ScanLogChannelCounts {
+        try await dbPool.read { db in
+            let whereSQL = failedOnly ? "WHERE outcome = 'failed'" : ""
+            let row = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT
+                    COUNT(*) AS all_count,
+                    COALESCE(SUM(CASE WHEN source_kind = 'wechat' THEN 1 ELSE 0 END), 0) AS wechat_count,
+                    COALESCE(SUM(CASE WHEN source_kind = 'messages' THEN 1 ELSE 0 END), 0) AS messages_count,
+                    COALESCE(SUM(CASE WHEN source_kind IN ('manualPaste', 'manualImage', 'snippetRescan') THEN 1 ELSE 0 END), 0) AS manual_count
+                FROM scan_logs
+                \(whereSQL)
+                """
+            )
+            guard let row else { return .zero }
+            return ScanLogChannelCounts(
+                all: row["all_count"] ?? 0,
+                wechat: row["wechat_count"] ?? 0,
+                messages: row["messages_count"] ?? 0,
+                manual: row["manual_count"] ?? 0
+            )
+        }
+    }
+
+    public func loadFailedScanLogs(
+        channel: ScanLogChannelFilter = .all,
+        sender: String? = nil,
+        searchQuery: String = ""
+    ) async throws -> [ScanLogEntry] {
+        try await loadScanLogs(
+            channel: channel,
+            outcome: .failed,
+            sender: sender,
+            searchQuery: searchQuery,
+            limit: 500
+        )
     }
 
     public func countFailedScanLogs() async -> Int {

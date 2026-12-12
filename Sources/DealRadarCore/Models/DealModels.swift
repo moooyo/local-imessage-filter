@@ -452,6 +452,165 @@ public enum SourceKind: String, Codable, Sendable {
     }
 }
 
+/// Finer-grained channel classification distinguishing WeChat groups (`@chatroom`)
+/// from WeChat official/subscription accounts, SMS/iMessage, and manual imports.
+public enum SourceChannelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case messages
+    case wechatGroup
+    case wechatSubscription
+    case manualPaste
+    case manualImage
+    case snippetRescan
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .messages: "短信"
+        case .wechatGroup: "微信群"
+        case .wechatSubscription: "微信订阅号"
+        case .manualPaste: "粘贴文本"
+        case .manualImage: "粘贴图片"
+        case .snippetRescan: "划词摘录"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .messages: "短信"
+        case .wechatGroup: "微信群"
+        case .wechatSubscription: "订阅号"
+        case .manualPaste: "手动"
+        case .manualImage: "海报"
+        case .snippetRescan: "摘录"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .messages: "message.fill"
+        case .wechatGroup: "person.2.fill"
+        case .wechatSubscription: "newspaper.fill"
+        case .manualPaste: "doc.on.clipboard"
+        case .manualImage: "photo"
+        case .snippetRescan: "text.viewfinder"
+        }
+    }
+
+    public var isWeChat: Bool {
+        self == .wechatGroup || self == .wechatSubscription
+    }
+
+    public static func resolve(sourceKind: SourceKind, sourceMessageID: String?) -> SourceChannelKind {
+        switch sourceKind {
+        case .messages:
+            return .messages
+        case .wechat:
+            if let msgID = sourceMessageID, msgID.contains("@chatroom") {
+                return .wechatGroup
+            }
+            return .wechatSubscription
+        case .manualPaste:
+            return .manualPaste
+        case .manualImage:
+            return .manualImage
+        case .snippetRescan:
+            return .snippetRescan
+        }
+    }
+}
+
+/// Source channel filter for `DealListQuery` supporting finer WeChat group vs. subscription separation.
+public enum DealSourceFilter: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case messages
+    case wechatAll
+    case wechatGroup
+    case wechatSubscription
+    case manual
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .messages: "短信"
+        case .wechatAll: "全部微信"
+        case .wechatGroup: "仅微信群"
+        case .wechatSubscription: "仅微信订阅号"
+        case .manual: "手动录入"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .messages: "message.fill"
+        case .wechatAll: "ellipsis.message.fill"
+        case .wechatGroup: "person.2.fill"
+        case .wechatSubscription: "newspaper.fill"
+        case .manual: "square.and.pencil"
+        }
+    }
+}
+
+/// Regional scope filter for `DealListQuery`.
+public enum DealRegionFilter: Equatable, Hashable, Sendable {
+    case all
+    case nationalOnly
+    case region(name: String, includeNational: Bool)
+
+    public var isActive: Bool {
+        self != .all
+    }
+
+    public var selectedRegionName: String? {
+        if case .region(let name, _) = self { return name }
+        return nil
+    }
+
+    public var includesNational: Bool {
+        if case .region(_, let includeNational) = self { return includeNational }
+        return true
+    }
+
+    public var displayLabel: String {
+        switch self {
+        case .all:
+            return "全部地区"
+        case .nationalOnly:
+            return "仅全国"
+        case .region(let name, let includeNational):
+            return includeNational ? "\(name) + 全国" : "仅\(name)"
+        }
+    }
+}
+
+/// SQL-pushed channel filter for Scan Logs (`全部 / 微信 / 短信 / 手动`).
+public enum ScanLogChannelFilter: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case all
+    case wechat
+    case messages
+    case manual
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .all: "全部"
+        case .wechat: "微信"
+        case .messages: "短信"
+        case .manual: "手动"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .all: "tray.full"
+        case .wechat: "ellipsis.message.fill"
+        case .messages: "message.fill"
+        case .manual: "square.and.pencil"
+        }
+    }
+}
+
 public struct AssociatedSource: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
     public var sourceKind: SourceKind
@@ -475,6 +634,15 @@ public struct AssociatedSource: Identifiable, Codable, Hashable, Sendable {
         self.rawText = rawText
         self.receivedAt = receivedAt
     }
+
+    public var sourceChannelKind: SourceChannelKind {
+        SourceChannelKind.resolve(sourceKind: sourceKind, sourceMessageID: sourceMessageID)
+    }
+
+    public var displaySenderLabel: String {
+        let trimmed = sender.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? sourceChannelKind.displayName : trimmed
+    }
 }
 
 public enum ExpiryUrgency: Equatable, Sendable {
@@ -493,6 +661,7 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
     public var domain: DealDomain
     public var title: String
     public var benefitSummary: String
+    public var regionScope: String
     public var conditions: [String]
     public var startTime: Date?
     public var expireTime: Date?
@@ -529,6 +698,7 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         domain: DealDomain = .bank,
         title: String,
         benefitSummary: String = "",
+        regionScope: String = RegionExtractor.nationalScope,
         conditions: [String] = [],
         startTime: Date? = nil,
         expireTime: Date? = nil,
@@ -564,6 +734,7 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         self.domain = domain
         self.title = title
         self.benefitSummary = benefitSummary
+        self.regionScope = RegionExtractor.normalize(regionScope)
         self.conditions = conditions
         self.startTime = startTime
         self.expireTime = expireTime
@@ -635,6 +806,58 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
 
     public var isActionable: Bool {
         lifecycle.isActionable
+    }
+
+    public var sourceChannelKind: SourceChannelKind {
+        SourceChannelKind.resolve(sourceKind: sourceKind, sourceMessageID: sourceMessageID)
+    }
+
+    public var displaySenderLabel: String {
+        let trimmed = sender.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? sourceChannelKind.displayName : trimmed
+    }
+
+    public var isRegionalScope: Bool {
+        regionScope != RegionExtractor.nationalScope
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        offerKind = try c.decode(OfferKind.self, forKey: .offerKind)
+        campaign = try c.decodeIfPresent(CampaignDetails.self, forKey: .campaign)
+        issuerName = try c.decode(String.self, forKey: .issuerName)
+        domain = try c.decode(DealDomain.self, forKey: .domain)
+        title = try c.decode(String.self, forKey: .title)
+        benefitSummary = try c.decode(String.self, forKey: .benefitSummary)
+        regionScope = RegionExtractor.normalize(try c.decodeIfPresent(String.self, forKey: .regionScope))
+        conditions = try c.decode([String].self, forKey: .conditions)
+        startTime = try c.decodeIfPresent(Date.self, forKey: .startTime)
+        expireTime = try c.decodeIfPresent(Date.self, forKey: .expireTime)
+        rawTimeText = try c.decode(String.self, forKey: .rawTimeText)
+        actionEntries = try c.decode([ActionEntry].self, forKey: .actionEntries)
+        confidence = try c.decode(Double.self, forKey: .confidence)
+        needsReview = try c.decode(Bool.self, forKey: .needsReview)
+        aiReason = try c.decode(String.self, forKey: .aiReason)
+        lifecycle = try c.decode(DealLifecycle.self, forKey: .lifecycle)
+        lifecycleChangedAt = try c.decodeIfPresent(Date.self, forKey: .lifecycleChangedAt)
+        restoreEpoch = try c.decode(Int.self, forKey: .restoreEpoch)
+        isRead = try c.decode(Bool.self, forKey: .isRead)
+        sourceKind = try c.decode(SourceKind.self, forKey: .sourceKind)
+        sender = try c.decode(String.self, forKey: .sender)
+        sourceMessageID = try c.decodeIfPresent(String.self, forKey: .sourceMessageID)
+        contentHash = try c.decode(String.self, forKey: .contentHash)
+        rawText = try c.decode(String.self, forKey: .rawText)
+        imageFilePaths = try c.decode([String].self, forKey: .imageFilePaths)
+        ocrText = try c.decode(String.self, forKey: .ocrText)
+        discoveredAt = try c.decode(Date.self, forKey: .discoveredAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        hlcTimestamp = try c.decodeIfPresent(String.self, forKey: .hlcTimestamp)
+        isDeleted = try c.decode(Bool.self, forKey: .isDeleted)
+        deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
+        mergedIntoID = try c.decodeIfPresent(UUID.self, forKey: .mergedIntoID)
+        userEdited = try c.decode(Bool.self, forKey: .userEdited)
+        associatedSources = try c.decode([AssociatedSource].self, forKey: .associatedSources)
     }
 
     /// Pure derived expiration predicate matching SQLite `WHERE` queries identically.
@@ -764,6 +987,15 @@ public struct ScanLogEntry: Identifiable, Codable, Hashable, Sendable {
 
     public var effectiveMessageDate: Date {
         messageDate ?? timestamp
+    }
+
+    public var sourceChannelKind: SourceChannelKind {
+        SourceChannelKind.resolve(sourceKind: sourceKind, sourceMessageID: sourceMessageID)
+    }
+
+    public var displaySenderLabel: String {
+        let trimmed = sender.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? sourceChannelKind.displayName : trimmed
     }
 
     public init(

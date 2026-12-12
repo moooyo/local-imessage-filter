@@ -284,7 +284,41 @@ private struct DealDetailContentView: View {
                     Text("\(deal.issuerName) · \(deal.domain.displayName)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 3) {
+                        Image(systemName: deal.isRegionalScope ? "mappin.and.ellipse" : "globe.asia.australia")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(deal.regionScope)
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(deal.isRegionalScope ? .indigo : .secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background((deal.isRegionalScope ? Color.indigo : Color.secondary).opacity(0.12), in: Capsule())
                 }
+                let channel = deal.sourceChannelKind
+                let channelTint: Color = switch channel {
+                case .messages: .blue
+                case .wechatGroup: .green
+                case .wechatSubscription: .teal
+                case .manualPaste, .manualImage, .snippetRescan: .secondary
+                }
+                HStack(spacing: 4) {
+                    Image(systemName: channel.symbolName)
+                        .font(.caption2.weight(.semibold))
+                    Text("\(channel.displayName) · \(deal.displaySenderLabel)")
+                        .lineLimit(1)
+                    if !deal.associatedSources.isEmpty {
+                        Text("+\(deal.associatedSources.count)")
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                    }
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(channelTint)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(channelTint.opacity(0.12), in: Capsule())
                 Text(deal.title)
                     .font(.title3.weight(.semibold))
                 if !deal.benefitSummary.isEmpty {
@@ -1166,10 +1200,14 @@ private struct DealDetailContentView: View {
             Section {
                 DisclosureGroup("原始信息与溯源", isExpanded: $isSourceExpanded) {
                     VStack(alignment: .leading, spacing: 8) {
+                        LabeledContent("来源渠道", value: deal.sourceChannelKind.displayName)
+                            .font(.caption)
                         if !deal.sender.isEmpty {
                             LabeledContent("发件人", value: deal.sender)
                                 .font(.caption)
                         }
+                        LabeledContent("适用地区", value: deal.regionScope)
+                            .font(.caption)
                         LabeledContent("收录时间", value: deal.discoveredAt.formatted(date: .abbreviated, time: .shortened))
                             .font(.caption)
                         if !deal.rawTimeText.isEmpty {

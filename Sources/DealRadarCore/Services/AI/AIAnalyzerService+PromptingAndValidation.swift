@@ -684,6 +684,18 @@ extension AIAnalyzerService {
             campaignDetails = nil
         }
 
+        let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedBenefit = benefitSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedConditions = conditions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let resolvedRegionScope = RegionExtractor.extract(
+            issuerName: normalizedIssuer,
+            title: cleanedTitle,
+            benefitSummary: cleanedBenefit,
+            conditions: cleanedConditions,
+            rawText: input.text,
+            ocrText: ocrText
+        )
+
         return DealAnalysisResult(
             isDeal: effectiveIsDeal,
             offerKind: resolvedOfferKind,
@@ -695,9 +707,10 @@ extension AIAnalyzerService {
             reason: effectiveReason,
             issuerName: normalizedIssuer,
             domain: resolvedDomain,
-            title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-            benefitSummary: benefitSummary.trimmingCharacters(in: .whitespacesAndNewlines),
-            conditions: conditions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+            title: cleanedTitle,
+            benefitSummary: cleanedBenefit,
+            regionScope: resolvedRegionScope,
+            conditions: cleanedConditions,
             startTime: parsedStart,
             expireTime: parsedExpire,
             rawTimeText: effectiveRawTime,

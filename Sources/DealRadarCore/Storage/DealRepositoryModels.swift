@@ -160,6 +160,10 @@ public struct DealSummaryRow: FetchableRecord, Decodable, Identifiable, Hashable
     public let userEdited: Bool
     public let needsReview: Bool
     public let sourceKind: SourceKind
+    public let sender: String
+    public let sourceMessageID: String?
+    public let regionScope: String
+    public let associatedSourceCount: Int
     // LEFT JOIN campaign_rules (NULL for rewards)
     public let recurrence: CampaignRecurrence?
     public let progressUnit: ProgressUnit?
@@ -190,6 +194,10 @@ public struct DealSummaryRow: FetchableRecord, Decodable, Identifiable, Hashable
         case userEdited = "user_edited"
         case needsReview = "needs_review"
         case sourceKind = "source_kind"
+        case sender
+        case sourceMessageID = "source_message_id"
+        case regionScope = "region_scope"
+        case associatedSourceCount = "associated_source_count"
         case recurrence
         case progressUnit = "progress_unit"
         case verifiedValue = "verified_value"
@@ -220,6 +228,19 @@ public struct DealSummaryRow: FetchableRecord, Decodable, Identifiable, Hashable
     public var isDone: Bool { lifecycle.isTerminalDone }
     public var isIgnored: Bool { lifecycle.isIgnored }
     public var isActionable: Bool { lifecycle.isActionable }
+
+    public var sourceChannelKind: SourceChannelKind {
+        SourceChannelKind.resolve(sourceKind: sourceKind, sourceMessageID: sourceMessageID)
+    }
+
+    public var displaySenderLabel: String {
+        let trimmed = sender.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? sourceChannelKind.displayName : trimmed
+    }
+
+    public var isRegionalScope: Bool {
+        regionScope != RegionExtractor.nationalScope
+    }
 
     public var effectiveTarget: Double {
         let t = targetValue ?? 0
@@ -448,11 +469,45 @@ public struct DealDetailProjection: Equatable, Hashable, Sendable {
     }
 }
 
+public struct RegionCountProjection: FetchableRecord, Decodable, Identifiable, Hashable, Sendable {
+    public let regionScope: String
+    public let activeCount: Int
+
+    public enum CodingKeys: String, CodingKey {
+        case regionScope = "region_scope"
+        case activeCount = "active_count"
+    }
+
+    public var id: String { regionScope }
+
+    public init(regionScope: String, activeCount: Int) {
+        self.regionScope = regionScope
+        self.activeCount = activeCount
+    }
+}
+
+public struct ScanLogChannelCounts: Equatable, Hashable, Sendable {
+    public let all: Int
+    public let wechat: Int
+    public let messages: Int
+    public let manual: Int
+
+    public static let zero = ScanLogChannelCounts(all: 0, wechat: 0, messages: 0, manual: 0)
+
+    public init(all: Int, wechat: Int, messages: Int, manual: Int) {
+        self.all = all
+        self.wechat = wechat
+        self.messages = messages
+        self.manual = manual
+    }
+}
+
 public struct DealListQuery: Equatable, Hashable, Sendable {
     public var destination: SidebarDestination
     public var searchQuery: String
     public var sortOrder: DealSortOrder
-    public var sourceFilter: SourceKind?
+    public var sourceFilter: DealSourceFilter?
+    public var regionFilter: DealRegionFilter
     public var offerKindFilter: OfferKind?
     public var hideCompletedInOverview: Bool
 
@@ -460,7 +515,8 @@ public struct DealListQuery: Equatable, Hashable, Sendable {
         destination: SidebarDestination = .pendingRewards,
         searchQuery: String = "",
         sortOrder: DealSortOrder = .expiringSoon,
-        sourceFilter: SourceKind? = nil,
+        sourceFilter: DealSourceFilter? = nil,
+        regionFilter: DealRegionFilter = .all,
         offerKindFilter: OfferKind? = nil,
         hideCompletedInOverview: Bool = false
     ) {
@@ -468,6 +524,7 @@ public struct DealListQuery: Equatable, Hashable, Sendable {
         self.searchQuery = searchQuery
         self.sortOrder = sortOrder
         self.sourceFilter = sourceFilter
+        self.regionFilter = regionFilter
         self.offerKindFilter = offerKindFilter
         self.hideCompletedInOverview = hideCompletedInOverview
     }

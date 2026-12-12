@@ -45,6 +45,7 @@ public struct DealAnalysisResult: Sendable {
     public var domain: DealDomain
     public var title: String
     public var benefitSummary: String
+    public var regionScope: String
     public var conditions: [String]
     public var startTime: Date?
     public var expireTime: Date?
@@ -67,6 +68,7 @@ public struct DealAnalysisResult: Sendable {
         domain: DealDomain,
         title: String,
         benefitSummary: String,
+        regionScope: String = RegionExtractor.nationalScope,
         conditions: [String] = [],
         startTime: Date? = nil,
         expireTime: Date? = nil,
@@ -88,6 +90,7 @@ public struct DealAnalysisResult: Sendable {
         self.domain = domain
         self.title = title
         self.benefitSummary = benefitSummary
+        self.regionScope = RegionExtractor.normalize(regionScope)
         self.conditions = conditions
         self.startTime = startTime
         self.expireTime = expireTime

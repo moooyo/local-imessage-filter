@@ -179,6 +179,143 @@ struct ContentView: View {
     }
 }
 
+private func iosChannelColor(_ channel: SourceChannelKind) -> Color {
+    switch channel {
+    case .messages: .blue
+    case .wechatGroup: .green
+    case .wechatSubscription: .teal
+    case .manualPaste, .manualImage, .snippetRescan: .secondary
+    }
+}
+
+private struct IOSDealMetaFooter: View {
+    let deal: DealSummaryRow
+
+    var body: some View {
+        let channel = deal.sourceChannelKind
+        HStack(spacing: 5) {
+            Image(systemName: channel.symbolName)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(iosChannelColor(channel))
+            Text(deal.displaySenderLabel)
+                .lineLimit(1)
+            if deal.associatedSourceCount > 0 {
+                Text("+\(deal.associatedSourceCount)")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 0.5)
+                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                    .monospacedDigit()
+            }
+            if deal.isRegionalScope {
+                HStack(spacing: 2) {
+                    Image(systemName: "mappin.and.ellipse")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text(deal.regionScope)
+                }
+                .foregroundStyle(.indigo)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.indigo.opacity(0.12), in: Capsule())
+            }
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+    }
+}
+
+private struct IOSFilterToolbarMenu: View {
+    @Bindable var store: IOSDealStore
+
+    private var hasActiveFilter: Bool {
+        store.regionFilter.isActive || store.sourceFilter != nil
+    }
+
+    var body: some View {
+        Menu {
+            Menu("地区：\(store.regionFilter.displayLabel)") {
+                Button {
+                    store.regionFilter = .all
+                } label: {
+                    if store.regionFilter == .all {
+                        Label("全部地区", systemImage: "checkmark")
+                    } else {
+                        Text("全部地区")
+                    }
+                }
+                Button {
+                    store.regionFilter = .nationalOnly
+                } label: {
+                    if store.regionFilter == .nationalOnly {
+                        Label("仅全国通用", systemImage: "checkmark")
+                    } else {
+                        Text("仅全国通用")
+                    }
+                }
+                if let activeName = store.regionFilter.selectedRegionName {
+                    Divider()
+                    Toggle("同时包含全国通用", isOn: Binding(
+                        get: { store.regionFilter.includesNational },
+                        set: { store.regionFilter = .region(name: activeName, includeNational: $0) }
+                    ))
+                }
+                if !store.availableRegionCounts.isEmpty {
+                    Divider()
+                    ForEach(store.availableRegionCounts) { item in
+                        let isSelected = store.regionFilter.selectedRegionName == item.regionScope
+                        let includeNat = store.regionFilter.includesNational
+                        Button {
+                            store.regionFilter = .region(name: item.regionScope, includeNational: includeNat)
+                        } label: {
+                            let label = "\(item.regionScope)（\(item.activeCount)）"
+                            if isSelected {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Menu("来源：\(store.sourceFilter?.displayName ?? "全部来源")") {
+                Button {
+                    store.sourceFilter = nil
+                } label: {
+                    if store.sourceFilter == nil {
+                        Label("全部来源", systemImage: "checkmark")
+                    } else {
+                        Text("全部来源")
+                    }
+                }
+                Divider()
+                ForEach(DealSourceFilter.allCases) { filter in
+                    Button {
+                        store.sourceFilter = filter
+                    } label: {
+                        if store.sourceFilter == filter {
+                            Label(filter.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(filter.displayName)
+                        }
+                    }
+                }
+            }
+
+            if hasActiveFilter {
+                Divider()
+                Button("清除筛选", role: .destructive) {
+                    store.regionFilter = .all
+                    store.sourceFilter = nil
+                }
+            }
+        } label: {
+            Image(systemName: hasActiveFilter ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+        }
+        .accessibilityLabel("筛选地区和来源")
+    }
+}
+
 private struct IOSQuickImportToolbarButton: View {
     @Bindable var store: IOSDealStore
     @State private var showPhotoPicker = false
@@ -292,6 +429,7 @@ private struct PendingRewardsTab: View {
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
+                                IOSDealMetaFooter(deal: deal)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
@@ -329,7 +467,8 @@ private struct PendingRewardsTab: View {
             .navigationTitle("待领奖励")
             .searchable(text: $store.rewardsSearchQuery, prompt: "搜索机构、券码或标题")
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    IOSFilterToolbarMenu(store: store)
                     IOSQuickImportToolbarButton(store: store)
                 }
             }
@@ -422,6 +561,7 @@ private struct ActiveCampaignsTab: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
+                        IOSDealMetaFooter(deal: deal)
                     }
                     .padding(.vertical, 4)
                     .contentShape(Rectangle())
@@ -462,7 +602,8 @@ private struct ActiveCampaignsTab: View {
             .navigationTitle("进行中活动")
             .searchable(text: $store.campaignsSearchQuery, prompt: "搜索活动或机构")
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    IOSFilterToolbarMenu(store: store)
                     IOSQuickImportToolbarButton(store: store)
                 }
             }

@@ -1,5 +1,78 @@
 import AppKit
+import DealRadarCore
 import SwiftUI
+
+extension SourceChannelKind {
+    var tintColor: Color {
+        switch self {
+        case .messages: .blue
+        case .wechatGroup: .green
+        case .wechatSubscription: .teal
+        case .manualPaste, .manualImage, .snippetRescan: .secondary
+        }
+    }
+}
+
+/// Crisp capsule pill used in detail headers and scan log detail views to identify source channel & sender.
+struct SourceChannelPill: View {
+    let channel: SourceChannelKind
+    let sender: String
+    var extraCount: Int = 0
+
+    var body: some View {
+        let trimmedSender = sender.trimmingCharacters(in: .whitespacesAndNewlines)
+        let labelText: String = {
+            if trimmedSender.isEmpty || trimmedSender == channel.displayName {
+                return channel.displayName
+            }
+            return "\(channel.displayName) · \(trimmedSender)"
+        }()
+
+        HStack(spacing: 4) {
+            Image(systemName: channel.symbolName)
+                .font(.caption2.weight(.semibold))
+            Text(labelText)
+                .lineLimit(1)
+            if extraCount > 0 {
+                Text("+\(extraCount)")
+                    .font(.caption2.weight(.semibold))
+                    .monospacedDigit()
+            }
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(channel.tintColor)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(channel.tintColor.opacity(0.12), in: Capsule())
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Compact regional scope badge (`全国` or specific province/city/SAR/overseas).
+struct RegionScopeBadge: View {
+    let regionScope: String
+    var compact: Bool = false
+
+    private var isRegional: Bool {
+        regionScope != RegionExtractor.nationalScope
+    }
+
+    var body: some View {
+        let tint: Color = isRegional ? .indigo : .secondary
+        HStack(spacing: 3) {
+            Image(systemName: isRegional ? "mappin.and.ellipse" : "globe.asia.australia")
+                .font(compact ? .system(size: 9, weight: .semibold) : .caption2)
+            Text(regionScope)
+                .lineLimit(1)
+        }
+        .font(compact ? .caption2.weight(.medium) : .caption.weight(.medium))
+        .foregroundStyle(tint)
+        .padding(.horizontal, compact ? 5 : 8)
+        .padding(.vertical, compact ? 1.5 : 3)
+        .background(tint.opacity(isRegional ? 0.12 : 0.10), in: Capsule())
+        .fixedSize()
+    }
+}
 
 struct ExpiryBadge: View {
     let urgency: ExpiryUrgency

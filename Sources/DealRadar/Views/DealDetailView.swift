@@ -1,4 +1,5 @@
 import AppKit
+import DealRadarCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -212,16 +213,38 @@ struct DealDetailView: View {
                         .padding(.vertical, 3)
                         .background(Color.orange.opacity(0.14), in: Capsule())
                         .fixedSize()
-                }
-
-                if deal.sourceKind == .snippetRescan {
-                    Label("来自划词摘录", systemImage: "text.viewfinder")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                } else if deal.confidence < 0.70 {
+                    Label("建议核对原文", systemImage: "questionmark.circle")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .background(Color.orange.opacity(0.12), in: Capsule())
                         .fixedSize()
+                        .help("识别置信度 \(Int(deal.confidence * 100))%，建议核对下方原始信息")
+                }
+
+                RegionScopeBadge(regionScope: deal.regionScope)
+
+                if !deal.associatedSources.isEmpty {
+                    Button {
+                        withAnimation(.snappy) {
+                            showAssociatedSources = true
+                        }
+                    } label: {
+                        SourceChannelPill(
+                            channel: deal.sourceChannelKind,
+                            sender: deal.displaySenderLabel,
+                            extraCount: deal.associatedSources.count
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击展开下方关联的 \(deal.associatedSources.count) 条重复推送来源")
+                } else {
+                    SourceChannelPill(
+                        channel: deal.sourceChannelKind,
+                        sender: deal.displaySenderLabel
+                    )
                 }
             }
 
@@ -1458,13 +1481,17 @@ struct DealDetailView: View {
 
     private var originalSourceSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 6) {
                 Text("原始信息与溯源")
                     .font(.headline)
                 Spacer()
-                Text("发件人：\(deal.sender) · \(formattedDate(deal.discoveredAt))")
+                Image(systemName: deal.sourceChannelKind.symbolName)
+                    .font(.caption)
+                    .foregroundStyle(deal.sourceChannelKind.tintColor)
+                Text("\(deal.sourceChannelKind.displayName)：\(deal.displaySenderLabel) · \(formattedDate(deal.discoveredAt))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
             if !deal.imageFilePaths.isEmpty {
@@ -1547,9 +1574,13 @@ struct DealDetailView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(deal.associatedSources) { src in
                             VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Label(src.sourceKind.displayName, systemImage: src.sourceKind.symbolName)
-                                    Text(src.sender)
+                                HStack(spacing: 6) {
+                                    Image(systemName: src.sourceChannelKind.symbolName)
+                                        .foregroundStyle(src.sourceChannelKind.tintColor)
+                                    Text(src.sourceChannelKind.displayName)
+                                        .fontWeight(.medium)
+                                        .foregroundStyle(src.sourceChannelKind.tintColor)
+                                    Text(src.displaySenderLabel)
                                     Spacer()
                                     Text(formattedDate(src.receivedAt))
                                 }
@@ -1986,6 +2017,23 @@ private struct DealEditSheet: View {
                 }
                 TextField("标题", text: $draft.title)
                 TextField("优惠力度摘要", text: $draft.benefitSummary)
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("适用地区（留空默认全国，如 安徽 / 苏州 / 香港 / 境外）", text: $draft.regionScope)
+                    FlowLayout(spacing: 5, lineSpacing: 4) {
+                        ForEach(["全国", "北京", "上海", "广东", "深圳", "广州", "江苏", "苏州", "浙江", "香港", "境外"], id: \.self) { preset in
+                            let isSelected = RegionExtractor.normalize(draft.regionScope) == preset
+                            Button(preset) {
+                                draft.regionScope = preset
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(isSelected ? .white : .secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(isSelected ? Color.indigo : Color.secondary.opacity(0.12), in: Capsule())
+                        }
+                    }
+                }
 
                 if draft.offerKind == .campaign {
                     Section("活动周期与进度") {
@@ -2088,6 +2136,7 @@ private struct DealEditSheet: View {
                 Button("保存") {
                     draft.issuerName = draft.issuerName.trimmingCharacters(in: .whitespacesAndNewlines)
                     draft.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    draft.regionScope = RegionExtractor.normalize(draft.regionScope)
                     draft.expireTime = hasExpireTime ? expireDate : nil
                     draft.conditions = conditionsText
                         .components(separatedBy: .newlines)
