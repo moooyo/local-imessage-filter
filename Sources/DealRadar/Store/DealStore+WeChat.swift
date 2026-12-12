@@ -1140,13 +1140,14 @@ extension DealStore {
             let positiveDeals = results.filter(\.isDeal)
             guard !positiveDeals.isEmpty else {
                 let first = results.first
+                let fallbackReason = first?.reason.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 await persistBundleScanLogs(
                     bundle: bundle,
                     input: input,
                     contentHash: contentHash,
                     persistedPaths: persistedImagePaths,
                     outcome: .notDeal,
-                    reason: first?.reason ?? "非目标银行/航司优惠",
+                    reason: fallbackReason.isEmpty ? "非目标银行/航司优惠" : fallbackReason,
                     errorMessage: nil,
                     providerName: first?.providerName ?? activeEngineLabel,
                     linkedDealID: nil,

@@ -339,6 +339,17 @@ extension AIAnalyzerService {
 
     // MARK: - User-Configured Cloud AI APIs
 
+    /// Evaluates whether a Cloud/LAN extraction verdict is actionable.
+    /// Rejects explicit exclusion types while tolerating models that emit `"reward"` or `"campaign"` in `messageType`.
+    static func isActionableCloudVerdict(isDeal: Bool, messageType: String?) -> Bool {
+        let nonActionableTypes: Set<String> = [
+            "card_or_limit_ad", "card_apply_ad", "enrollment_receipt",
+            "auto_credited_notice", "insurance_or_wealth", "other_noise"
+        ]
+        let payloadType = messageType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return isDeal && !nonActionableTypes.contains(payloadType)
+    }
+
     func analyzeWithCloudAPI(
         input: DealAnalysisInput,
         ocrText: String,
@@ -378,12 +389,16 @@ extension AIAnalyzerService {
             )
             return try self.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: rawJSONString)
         }
-        let nonActionableTypes: Set<String> = [
-            "card_or_limit_ad", "card_apply_ad", "enrollment_receipt",
-            "auto_credited_notice", "insurance_or_wealth", "other_noise"
-        ]
         let payloadType = payload.messageType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        let effectiveIsDeal = payload.isDeal && (payloadType.isEmpty || payloadType == "actionable_deal") && !nonActionableTypes.contains(payloadType)
+        let effectiveIsDeal = Self.isActionableCloudVerdict(isDeal: payload.isDeal, messageType: payload.messageType)
+        let rawReason = payload.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedReason: String = {
+            if !rawReason.isEmpty { return rawReason }
+            if !effectiveIsDeal && !payloadType.isEmpty {
+                return "AI 归类为非目标优惠类型（\(payloadType)）"
+            }
+            return rawReason
+        }()
 
         let providerLabel = settings.isLocalOrLANEndpoint
             ? "局域网 AI · \(settings.cloudModel)"
@@ -402,7 +417,7 @@ extension AIAnalyzerService {
             isCompletionNotice: payload.isCompletionNotice ?? false,
             completedCampaignHint: payload.completedCampaignHint ?? "",
             confidence: payload.confidence ?? 0.85,
-            reason: payload.reason ?? "",
+            reason: resolvedReason,
             domainRaw: payload.domain ?? "",
             issuerRaw: payload.issuerName ?? "",
             title: payload.title ?? "",

@@ -514,7 +514,16 @@ struct CloudExtractionPayload: Decodable {
         }
 
         messageType = try? c.decodeIfPresent(String.self, forKey: .messageType)
-        isDeal = decodeFlexibleBool(.isDeal) ?? false
+        guard let parsedIsDeal = decodeFlexibleBool(.isDeal) else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.isDeal,
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "CloudExtractionPayload missing required boolean field `isDeal`"
+                )
+            )
+        }
+        isDeal = parsedIsDeal
         offerKind = try? c.decodeIfPresent(String.self, forKey: .offerKind)
         recurrence = try? c.decodeIfPresent(String.self, forKey: .recurrence)
         recurrenceNote = try? c.decodeIfPresent(String.self, forKey: .recurrenceNote)
@@ -538,6 +547,20 @@ struct CloudExtractionPayload: Decodable {
         codesAndPassphrases = decodeStringArray(.codesAndPassphrases)
         links = decodeStringArray(.links)
         participationGuide = try? c.decodeIfPresent(String.self, forKey: .participationGuide)
+
+        // Reject degenerate empty negative payloads (e.g. truncated `{ "isDeal": false }` without reason or messageType)
+        // so `withRetry` retries transient upstream corruption instead of silently dropping real offers.
+        let trimmedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedType = messageType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !isDeal && trimmedReason.isEmpty && trimmedType.isEmpty && trimmedTitle.isEmpty {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Degenerate empty CloudExtractionPayload with isDeal=false and no reason/messageType"
+                )
+            )
+        }
     }
 }
 

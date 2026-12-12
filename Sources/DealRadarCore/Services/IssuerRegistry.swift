@@ -175,19 +175,19 @@ public enum IssuerRegistry {
         CanonicalIssuer(
             canonicalName: "汇丰银行",
             domain: .bank,
-            aliases: ["汇丰", "汇丰中国", "hsbc"],
+            aliases: ["汇丰", "汇丰中国", "汇丰香港", "滙豐", "滙豐銀行", "滙豐香港", "匯豐", "匯豐銀行", "hsbc"],
             smsShortcodes: ["95366"]
         ),
         CanonicalIssuer(
             canonicalName: "渣打银行",
             domain: .bank,
-            aliases: ["渣打", "渣打中国", "standard chartered"],
+            aliases: ["渣打", "渣打中国", "渣打香港", "渣打銀行", "standard chartered"],
             smsShortcodes: ["956083"]
         ),
         CanonicalIssuer(
             canonicalName: "恒生银行",
             domain: .bank,
-            aliases: ["恒生", "恒生中国", "hang seng"],
+            aliases: ["恒生", "恒生中国", "恒生香港", "恒生銀行", "恆生", "恆生銀行", "hang seng"],
             smsShortcodes: []
         ),
         CanonicalIssuer(
@@ -201,7 +201,7 @@ public enum IssuerRegistry {
         CanonicalIssuer(
             canonicalName: "美国运通",
             domain: .cardNetwork,
-            aliases: ["运通", "american express", "amex", "运通礼遇"],
+            aliases: ["运通", "美國運通", "運通", "american express", "amex", "运通礼遇"],
             smsShortcodes: []
         ),
         CanonicalIssuer(
@@ -213,7 +213,7 @@ public enum IssuerRegistry {
         CanonicalIssuer(
             canonicalName: "万事达",
             domain: .cardNetwork,
-            aliases: ["万事达卡", "mastercard", "master card"],
+            aliases: ["万事达卡", "萬事達", "萬事達卡", "mastercard", "master card"],
             smsShortcodes: []
         ),
         CanonicalIssuer(
@@ -225,7 +225,7 @@ public enum IssuerRegistry {
         CanonicalIssuer(
             canonicalName: "中国银联",
             domain: .cardNetwork,
-            aliases: ["银联", "unionpay", "银联国际"],
+            aliases: ["银联", "中國銀聯", "銀聯", "unionpay", "银联国际"],
             smsShortcodes: ["95516"]
         ),
 
@@ -515,21 +515,36 @@ public enum IssuerRegistry {
             ("pingan.com.cn", "平安银行"),
             ("abchina.com", "中国农业银行"),
             ("ccb.com", "中国建设银行"),
+            ("ccb.cn", "中国建设银行"),
             ("icbc.com.cn", "中国工商银行"),
             ("boc.cn", "中国银行"),
             ("cmbchina.com", "招商银行"),
+            ("cmbt.cn", "招商银行"),
             ("bankcomm.com", "交通银行"),
             ("cgbchina.com.cn", "广发银行"),
+            ("95508.com", "广发银行"),
             ("cib.com.cn", "兴业银行"),
             ("ecitic.com", "中信银行"),
             ("citicbank.com", "中信银行"),
+            ("zxcard.cn", "中信银行"),
             ("spdb.com.cn", "浦发银行"),
+            ("spdbccc.com.cn", "浦发银行"),
             ("cebbank.com", "中国光大银行"),
             ("cmbc.com.cn", "中国民生银行"),
             ("psbc.com", "中国邮政储蓄银行"),
             ("hxb.com.cn", "华夏银行"),
             ("ghbank.com.cn", "华兴银行"),
-            ("/huaxing/", "华兴银行")
+            ("/huaxing/", "华兴银行"),
+            ("cup.com.cn", "中国银联"),
+            ("95516.com", "中国银联"),
+            ("csair.com", "中国南方航空"),
+            ("airchina.com", "中国国航"),
+            ("ceair.com", "中国东方航空"),
+            ("hnair.com", "海南航空"),
+            ("xiamenair.com", "厦门航空"),
+            ("shenzhenair.com", "深圳航空"),
+            ("sichuanair.com", "四川航空"),
+            ("juneyaoair.com", "吉祥航空")
         ]
         for rule in hostRules where lowered.contains(rule.needle) {
             if let entry = matchKnownIssuer(rawIssuer: rule.canonical) {

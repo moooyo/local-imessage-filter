@@ -412,7 +412,8 @@ extension DealRadarEvalMain {
                                 let now = Date()
                                 let hash = DeduplicationService.contentHash(text: bundle.canonicalContentForHash, imagePaths: [])
                                 let txt = bundle.formattedForAI
-                                let reason = results.first?.reason ?? "非目标银行/航司优惠"
+                                let rawReason = results.first?.reason.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                let reason = rawReason.isEmpty ? "非目标银行/航司优惠" : rawReason
                                 for msgID in bundle.allSourceMessageIDs {
                                     pendingRejectedLogs.append(ScanLogEntry(
                                         timestamp: now,
@@ -947,5 +948,136 @@ extension DealRadarEvalMain {
             _ = try? await repo.softDeleteDeals(ids: idsToDelete, origin: .maintenance)
         }
         print("Applied live: updated \(persistedUpdates) winner deals, soft-deleted \(idsToDelete.count) deals cleanly.")
+    }
+
+    /// Re-analyzes specific `scan_logs` UUIDs with the current AI engine and ingests any newly confirmed
+    /// deals into the live database (updating each recovered `scan_logs` row to `outcome = archived`).
+    static func runRecoverLogs(args: [String]) async {
+        var idsArg = ""
+        var baseURL = "http://10.0.0.250:8080/v1"
+        var model = "qwen4-35b-a3b-custom-sc117-ud-iq4-xs"
+        var dryRun = false
+
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--ids":
+                i += 1
+                if i < args.count { idsArg = args[i] }
+            case "--base-url":
+                i += 1
+                if i < args.count { baseURL = args[i] }
+            case "--model":
+                i += 1
+                if i < args.count { model = args[i] }
+            case "--dry-run":
+                dryRun = true
+            default:
+                if idsArg.isEmpty && !args[i].hasPrefix("-") {
+                    idsArg = args[i]
+                }
+            }
+            i += 1
+        }
+
+        let targetIDs = idsArg
+            .split(separator: ",")
+            .compactMap { UUID(uuidString: String($0).trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard !targetIDs.isEmpty else {
+            print("Usage: DealRadarEval recover-logs --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--dry-run]")
+            exit(1)
+        }
+
+        let dbURL: URL
+        do {
+            dbURL = try DatabaseContainer.defaultDatabaseURL()
+        } catch {
+            print("Failed to resolve default DB URL: \(error)")
+            exit(1)
+        }
+        guard let repo = try? DealRepository(databaseURL: dbURL) else {
+            print("Failed to open DealRepository at \(dbURL.path)")
+            exit(1)
+        }
+
+        let entries: [ScanLogEntry]
+        do {
+            entries = try await repo.loadScanLogs(ids: targetIDs)
+        } catch {
+            print("Failed to load scan logs: \(error)")
+            exit(1)
+        }
+        print("=== Recover Scan Logs (\(entries.count)/\(targetIDs.count) loaded, dryRun=\(dryRun)) ===")
+
+        var settings = (try? await repo.loadSettings()) ?? AppSettings()
+        settings.aiEngineMode = .cloudAPI
+        settings.cloudProvider = .openAICompatible
+        settings.cloudBaseURL = baseURL
+        settings.cloudModel = model
+        settings.cloudVisionStrategy = .ocrTextOnlyToCloud
+
+        let ai = AIAnalyzerService()
+        var deals = (try? await repo.loadAllDeals()) ?? []
+        var recoveredCount = 0
+        var mergedCount = 0
+        var rejectedCount = 0
+
+        for entry in entries {
+            let input = DealAnalysisInput(
+                sender: entry.sender,
+                text: entry.rawText,
+                imageURLs: entry.imageFilePaths.map { URL(fileURLWithPath: $0) },
+                receivedAt: entry.effectiveMessageDate,
+                sourceKind: entry.sourceKind,
+                sourceMessageID: entry.sourceMessageID
+            )
+            do {
+                let results = try await ai.analyzeMultiple(input: input, settings: settings)
+                let positives = results.filter(\.isDeal)
+                if positives.isEmpty {
+                    rejectedCount += 1
+                    print("  [REJECTED] \(entry.id.uuidString.prefix(8)) | \(entry.sender) | \(results.first?.reason ?? "not deal")")
+                    continue
+                }
+                for (idx, res) in positives.enumerated() {
+                    let hashOverride = idx == 0 ? (entry.contentHash.isEmpty ? nil : entry.contentHash) : "\(entry.contentHash)#\(idx)"
+                    let outcome = DealIngestionPipeline.ingest(
+                        result: res,
+                        input: input,
+                        persistedImagePaths: entry.imageFilePaths,
+                        deals: &deals,
+                        duplicateHandling: .autoMerge,
+                        notifyUser: false,
+                        contentHashOverride: hashOverride
+                    )
+                    switch outcome.action {
+                    case .inserted(let d):
+                        recoveredCount += 1
+                        print("  [NEW] [\(d.regionScope)] \(d.issuerName) | \(d.title) | \(d.benefitSummary)")
+                    case .mergedSimilar(let d), .updatedExact(let d):
+                        mergedCount += 1
+                        print("  [MERGED] [\(d.regionScope)] \(d.issuerName) | \(d.title)")
+                    case .duplicateFound(let existing, _):
+                        mergedCount += 1
+                        print("  [DUP] \(existing.issuerName) | \(existing.title)")
+                    }
+                    if !dryRun, let toPersist = outcome.dealToPersist {
+                        _ = try? await repo.upsertLocalDeal(toPersist, origin: .localIngestion)
+                    }
+                    if !dryRun, let linkedID = outcome.linkedDealID {
+                        var updatedLog = entry
+                        updatedLog.outcome = .archived
+                        updatedLog.linkedDealID = linkedID
+                        updatedLog.aiReason = res.reason.isEmpty ? "已重新分析并捞回" : res.reason
+                        updatedLog.providerName = res.providerName
+                        try? await repo.upsertScanLog(updatedLog)
+                    }
+                }
+            } catch {
+                print("  [ERROR] \(entry.id.uuidString.prefix(8)) | \(error.localizedDescription)")
+            }
+        }
+
+        print("=== Done: \(recoveredCount) new deals recovered, \(mergedCount) merged into existing, \(rejectedCount) still non-deals ===")
     }
 }

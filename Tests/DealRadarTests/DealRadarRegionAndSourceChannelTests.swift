@@ -1,4 +1,4 @@
-import DealRadarCore
+@testable import DealRadarCore
 import Foundation
 import Testing
 
@@ -274,5 +274,53 @@ struct DealRadarRegionAndSourceChannelTests {
 
         let smsSenders = try await repo.loadScanLogSenders(channel: .messages)
         #expect(smsSenders == ["95588"])
+    }
+
+    @Test("Traditional Chinese issuers and official airline/UnionPay URLs ground without phishing false positives")
+    func traditionalChineseAndAirlineURLGrounding() {
+        #expect(IssuerRegistry.findFirstKnownIssuer(in: "滙豐卡享美食優惠，綁卡即減 HK$50")?.canonicalName == "汇丰银行")
+        #expect(IssuerRegistry.findFirstKnownIssuer(in: "恒生銀行Just Pay立減")?.canonicalName == "恒生银行")
+        #expect(IssuerRegistry.matchOfficialURLHost(in: "https://m.csair.com/b/?LaM8biV75r")?.canonicalName == "中国南方航空")
+        #expect(IssuerRegistry.matchOfficialURLHost(in: "https://dw.cup.com.cn/SjLaafpb")?.canonicalName == "中国银联")
+        #expect(IssuerRegistry.matchOfficialURLHost(in: "https://n.95508.com/u/IO0SC12O0")?.canonicalName == "广发银行")
+        #expect(IssuerRegistry.matchOfficialURLHost(in: "https://s.ccb.cn/s/a/7Dt")?.canonicalName == "中国建设银行")
+    }
+
+    @Test("Routine points-burn guard preserves mixed cash-rebate promos while still rejecting pure points offsets")
+    func pointsBurnGuardPreservesCashRebates() {
+        let mixedCoffee = "【农行信用卡咖啡福利上新】星巴克周一专属满40返10元；瑞幸云闪付积分抵现最高抵扣5元"
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(sourceText: mixedCoffee) == false)
+
+        let pureOffset = "【中国农业银行】农行积分抵现金！12月31日前单笔最高抵扣10%，最高抵扣10元"
+        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(sourceText: pureOffset) == true)
+    }
+
+    @Test("CloudExtractionPayload throws on empty/missing-isDeal JSON so retry triggers instead of silent notDeal")
+    func cloudExtractionPayloadRejectsMalformedEmptyJSON() throws {
+        let decoder = JSONDecoder()
+
+        #expect(throws: Error.self) {
+            _ = try decoder.decode(CloudExtractionPayload.self, from: Data("{}".utf8))
+        }
+        #expect(throws: Error.self) {
+            _ = try decoder.decode(CloudExtractionPayload.self, from: Data(#"{"deals":[]}"#.utf8))
+        }
+        #expect(throws: Error.self) {
+            _ = try decoder.decode(CloudExtractionPayload.self, from: Data(#"{"isDeal":false}"#.utf8))
+        }
+
+        let validNegative = try decoder.decode(
+            CloudExtractionPayload.self,
+            from: Data(#"{"isDeal":false,"messageType":"other_noise","reason":"普通闲聊"}"#.utf8)
+        )
+        #expect(validNegative.isDeal == false)
+        #expect(validNegative.reason == "普通闲聊")
+
+        #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: true, messageType: "actionable_deal") == true)
+        #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: true, messageType: "reward") == true)
+        #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: true, messageType: "campaign") == true)
+        #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: true, messageType: "card_or_limit_ad") == false)
+        #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: true, messageType: "other_noise") == false)
+        #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: false, messageType: "actionable_deal") == false)
     }
 }

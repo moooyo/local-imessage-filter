@@ -1946,6 +1946,19 @@ public actor DealRepository {
         try await loadScanLogs(channel: .all, outcome: nil, sender: nil, searchQuery: "", limit: limit)
     }
 
+    public func loadScanLogs(ids: [UUID]) async throws -> [ScanLogEntry] {
+        guard !ids.isEmpty else { return [] }
+        let attachments = self.attachments
+        let idStrings = ids.map(\.uuidString)
+        return try await dbPool.read { db in
+            let rows = try ScanLogRow
+                .filter(idStrings.contains(ScanLogRow.CodingKeys.id))
+                .order(ScanLogRow.CodingKeys.timestamp.desc)
+                .fetchAll(db)
+            return try Self.hydrateScanLogs(rows: rows, in: db, attachments: attachments)
+        }
+    }
+
     /// SQL-pushed filtered scan log query so high-volume channels (e.g. 25,000+ WeChat logs)
     /// never crowd out SMS or manual logs in the display window.
     public func loadScanLogs(

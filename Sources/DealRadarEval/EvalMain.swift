@@ -26,6 +26,8 @@ public struct DealRadarEvalMain {
             await runWeChatReplay(args: rest)
         case "wechat-cleanup":
             await runWeChatCleanup(args: rest)
+        case "recover-logs":
+            await runRecoverLogs(args: rest)
         case "-h", "--help", "help":
             printUsage()
             exit(0)
