@@ -695,4 +695,18 @@ struct DealRadarRegionAndSourceChannelTests {
         )
         #expect(alreadyEarned.offerKind == .reward)
     }
+
+    @Test("Ultra-short fragment guard blocks 2-char hallucination triggers and bill-statement guard blocks credit card bills")
+    func ultraShortTextAndBillStatementGuards() {
+        #expect(AIAnalyzerService.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n浦发") == true)
+        #expect(AIAnalyzerService.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n工银微信信用卡") == true)
+        #expect(AIAnalyzerService.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n上海建行新活动") == true)
+        // Concrete compact shorthand with discount math still passes
+        #expect(AIAnalyzerService.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n中行50-10") == false)
+        #expect(AIAnalyzerService.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n抖音建行还款1000-5") == false)
+
+        // Credit card monthly bill statement must be deterministically rejected
+        let billSMS = "【中国农业银行】您尾号8773的信用卡12月账单人民币应还款额20509.61元，最低还款额2050.97元，到期还款日1月4日。"
+        #expect(AIAnalyzerService.isPureTransactionNotification(sender: "95599", text: billSMS) == true)
+    }
 }

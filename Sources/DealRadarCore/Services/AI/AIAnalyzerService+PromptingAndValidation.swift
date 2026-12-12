@@ -424,6 +424,17 @@ extension AIAnalyzerService {
             effectiveReason = "灰产收单/黄牛代操或好友助力拉人头骚扰消息，非官方真实优惠"
         }
 
+        // Reject ultra-short pure-text fragments (< 8 chars after stripping WeChat header, no image/URL/discount math)
+        // so tiny models never hallucinate an entire fake campaign from a 2-character message like "浦发".
+        if effectiveIsDeal
+            && input.imageURLs.isEmpty
+            && ocrText.isEmpty
+            && groundingHints.extractedURLs.isEmpty
+            && Self.isUltraShortTextWithoutOfferDetail(input.text) {
+            effectiveIsDeal = false
+            effectiveReason = "原文内容过短且无具体优惠金额、链接或图片，已拦截疑似碎片或模型幻觉"
+        }
+
         // Reject contradictory ultra-low-confidence positive verdicts (e.g. model emits `isDeal=true, confidence=0.0`).
         let clampedConfidenceEarly = min(1.0, max(0.0, confidence))
         if effectiveIsDeal && clampedConfidenceEarly < 0.35 {
@@ -851,7 +862,7 @@ extension AIAnalyzerService {
             options: .regularExpression
         ) != nil
         let hasRoutineAlertCue = trimmed.range(
-            of: #"(?:当前可用额度|可用信用额度|活期余额|账户余额|消费\s*\d|支出\s*\d|扣款\s*\d|还款成功|自动还款|本期账单|账单已出|最低还款|转入\s*\d|存入\s*\d|交易失败|余额不足)"#,
+            of: #"(?:当前可用额度|可用信用额度|活期余额|账户余额|消费\s*\d|支出\s*\d|扣款\s*\d|还款成功|自动还款|本期账单|账单已出|应还款额|到期还款日|最低还款|转入\s*\d|存入\s*\d|交易失败|余额不足)"#,
             options: .regularExpression
         ) != nil
         return hasBankCardOrAccountCue && hasRoutineAlertCue
@@ -958,6 +969,27 @@ extension AIAnalyzerService {
             return true
         }
         return false
+    }
+
+    /// Returns true when a pure-text message (after removing `【微信群/订阅号：...】` headers and whitespace)
+    /// is under 8 characters AND carries no concrete numeric discount/amount (e.g. "浦发", "工银微信信用卡"),
+    /// preventing small on-device models from fabricating entire campaigns out of 2-character chat fragments.
+    public static func isUltraShortTextWithoutOfferDetail(_ text: String) -> Bool {
+        let stripped = text
+            .components(separatedBy: .newlines)
+            .filter {
+                let t = $0.trimmingCharacters(in: .whitespaces)
+                return !t.hasPrefix("【微信群：") && !t.hasPrefix("【微信订阅号：")
+            }
+            .joined()
+            .replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
+        if stripped.isEmpty { return true }
+        if stripped.count >= 8 { return false }
+        let hasConcreteDiscountMath = stripped.range(
+            of: #"(?:\d+(?:\.\d+)?\s*[-—减返]\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*元)"#,
+            options: .regularExpression
+        ) != nil
+        return !hasConcreteDiscountMath
     }
 
     /// Rolls a past Q1 expiration date (Jan–Mar) forward by +1 year when `anchorDate` is in Q4 (Oct–Dec)
