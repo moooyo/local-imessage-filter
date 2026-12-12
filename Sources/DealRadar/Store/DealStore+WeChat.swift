@@ -959,8 +959,10 @@ extension DealStore {
             return .skipped
         }
 
-        let shouldRunLocalImagePreFilter = bundle.talkerCategory == .group
-            && (settings.aiEngineMode == .appleOnDevice || settings.cloudVisionStrategy == .routeImagesToLocalAI)
+        let shouldRunLocalImagePreFilter = WeChatMessageBundler.shouldRunLocalGroupImagePreFilter(
+            talkerCategory: bundle.talkerCategory,
+            settings: settings
+        )
 
         // Decode `.dat` images and run the deterministic 2-case group image pre-filter BEFORE ingesting into
         // `AttachmentStore`, so memes and payment/repayment receipts NEVER touch disk storage and Vision OCR/QR

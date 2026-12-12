@@ -1,4 +1,4 @@
-import DealRadarCore
+@testable import DealRadarCore
 import DealRadarSync
 import Foundation
 import Testing
@@ -693,5 +693,68 @@ struct DealRadarPhase3CMileageTests {
         #expect(observed.count == 1)
         #expect(observed.first?.id == airlineDeal.id)
         #expect(observed.first?.progressSummaryText == "2 航段 / 6 航段")
+    }
+
+    @Test("Cloud/oMLX mileage fallback schema, Gemini conversion, and deterministic-preserving merge guardrails")
+    func testCloudMileageSchemaAndMergeGuardrails() throws {
+        // 1. JSON schema has non-empty descriptions for all required fields and converts cleanly to Gemini OpenAPI subset.
+        let schema = CloudJSONSchemaSpec.mileageSnapshot()
+        let props = try #require(schema["properties"] as? [String: Any])
+        let required = try #require(schema["required"] as? [String])
+        #expect(Set(required) == ["availableBalance", "tierName", "expiringBatches", "summaryNote"])
+        for field in required {
+            let prop = try #require(props[field] as? [String: Any])
+            let desc = prop["description"] as? String ?? ""
+            #expect(!desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        let gem = CloudJSONSchemaSpec.toGeminiSchema(schema)
+        #expect(gem["additionalProperties"] == nil)
+        let gemProps = try #require(gem["properties"] as? [String: Any])
+        let gemBalance = try #require(gemProps["availableBalance"] as? [String: Any])
+        #expect(gemBalance["type"] as? String == "number")
+        #expect(gemBalance["nullable"] as? Bool == true)
+
+        // 2. Merge fills missing fields from Cloud/oMLX AI while rejecting out-of-range hallucinations
+        //    and preserving already-verified deterministic values.
+        let partialDeterministic = ParsedMileageSnapshot(
+            issuerName: "中国国航",
+            tierName: nil,
+            availableBalance: nil,
+            expiringBatches: [],
+            summaryNote: ""
+        )
+        let filled = AIAnalyzerService.mergeMileageSnapshot(
+            deterministic: partialDeterministic,
+            availableBalance: 42_680,
+            tierName: "金卡",
+            expiringBatches: ["2026-12-31:3,200", "2027-06-30:5500", "bad-row", "2027-01-01:-100"],
+            summaryNote: "当前可用 42,680 公里，2 笔即将过期"
+        )
+        #expect(filled.availableBalance == 42_680)
+        #expect(filled.tierName == "金卡")
+        #expect(filled.expiringBatches.count == 2)
+        #expect(filled.expiringBatches[0].milesAmount == 3200)
+        #expect(filled.expiringBatches[1].milesAmount == 5500)
+        #expect(filled.summaryNote == "当前可用 42,680 公里，2 笔即将过期")
+
+        // Deterministic balance & tier are never overwritten by AI fallback, and absurd balances are dropped.
+        let verifiedDeterministic = ParsedMileageSnapshot(
+            issuerName: "中国东方航空",
+            tierName: "银卡",
+            availableBalance: 18_000,
+            expiringBatches: [],
+            summaryNote: ""
+        )
+        let preserved = AIAnalyzerService.mergeMileageSnapshot(
+            deterministic: verifiedDeterministic,
+            availableBalance: 999_999_999,
+            tierName: "白金卡",
+            expiringBatches: ["2026-12-31:1200"],
+            summaryNote: "补全到期批次"
+        )
+        #expect(preserved.availableBalance == 18_000)
+        #expect(preserved.tierName == "银卡")
+        #expect(preserved.expiringBatches.count == 1)
+        #expect(preserved.expiringBatches[0].milesAmount == 1200)
     }
 }

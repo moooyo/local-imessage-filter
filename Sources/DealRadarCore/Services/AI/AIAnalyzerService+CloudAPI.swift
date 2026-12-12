@@ -256,6 +256,33 @@ enum CloudJSONSchemaSpec {
         ]
     }
 
+    static func mileageSnapshot() -> [String: Any] {
+        [
+            "type": "object",
+            "additionalProperties": false,
+            "properties": [
+                "availableBalance": [
+                    "type": ["number", "null"],
+                    "description": "当前可用里程/积分总数（纯数字，严禁把卡号、年份、定级航段当成可用余额；无法确定填 null）"
+                ],
+                "tierName": [
+                    "type": "string",
+                    "description": "会员等级名称，如 普卡、银卡、金卡、白金卡，未知填空字符串"
+                ],
+                "expiringBatches": [
+                    "type": "array",
+                    "description": "即将到期里程批次列表，每项严格为 'YYYY-MM-DD:数量'（若只写年月如 2026年12月则取当月最后一天如 '2026-12-31:数量'）；无到期批次为空数组",
+                    "items": ["type": "string"]
+                ],
+                "summaryNote": [
+                    "type": "string",
+                    "description": "一句简短简体中文摘要，说明识别到的里程余额或到期批次"
+                ]
+            ],
+            "required": ["availableBalance", "tierName", "expiringBatches", "summaryNote"]
+        ]
+    }
+
     /// Converts a standard JSON Schema into Gemini's OpenAPI 3.0 `responseSchema` subset
     /// (removes `additionalProperties` and converts `["number", "null"]` unions to `type: "number", nullable: true`).
     static func toGeminiSchema(_ node: [String: Any]) -> [String: Any] {

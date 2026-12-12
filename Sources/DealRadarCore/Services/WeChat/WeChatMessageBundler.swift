@@ -341,6 +341,21 @@ public enum WeChatMessageBundler {
         return .noise
     }
 
+    /// Returns true when WeChat group images should pass through the zero-LLM local Vision OCR/QR
+    /// 2-case pre-filter before `AttachmentStore` ingestion and VLM inference.
+    /// Enabled for on-device Apple AI, hybrid `routeImagesToLocalAI`, and local/LAN OpenAI-compatible
+    /// servers (such as oMLX / vLLM) so memes and payment receipts never burn local GPU/VLM cycles or disk space.
+    public static func shouldRunLocalGroupImagePreFilter(
+        talkerCategory: WeChatChatCategory,
+        settings: AppSettings
+    ) -> Bool {
+        guard talkerCategory == .group else { return false }
+        if settings.aiEngineMode == .appleOnDevice || settings.cloudVisionStrategy == .routeImagesToLocalAI {
+            return true
+        }
+        return settings.aiEngineMode == .cloudAPI && settings.isLocalOrLANEndpoint
+    }
+
     /// Lightweight bundling tailored for 3B on-device Apple AI:
     /// - Keeps standalone text messages 1-by-1 for crisp focus.
     /// - Attaches preceding 1-2 same-sender text messages (within `maxInterMessageGap`, including cross-poll

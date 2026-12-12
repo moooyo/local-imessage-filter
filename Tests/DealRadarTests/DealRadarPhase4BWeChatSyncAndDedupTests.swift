@@ -676,6 +676,30 @@ struct DealRadarPhase4BWeChatSyncAndDedupTests {
         #expect(WeChatMessageBundler.classifyImageRelevance(ocrText: "银联交易详情 -¥21.00 交易单号 123456 支付成功", qrPayloads: []) == .noise)
         #expect(WeChatMessageBundler.classifyImageRelevance(ocrText: "哈哈哈笑死我了", qrPayloads: []) == .noise)
 
+        // Verify local group image pre-filter activates for on-device Apple AI, hybrid local vision routing,
+        // and local/LAN OpenAI-compatible servers (oMLX), while skipping official subscription accounts & public cloud VLMs.
+        var appleSettings = AppSettings()
+        appleSettings.aiEngineMode = .appleOnDevice
+        #expect(WeChatMessageBundler.shouldRunLocalGroupImagePreFilter(talkerCategory: .group, settings: appleSettings) == true)
+        #expect(WeChatMessageBundler.shouldRunLocalGroupImagePreFilter(talkerCategory: .subscription, settings: appleSettings) == false)
+
+        var omlxSettings = AppSettings()
+        omlxSettings.aiEngineMode = .cloudAPI
+        omlxSettings.cloudProvider = .openAICompatible
+        omlxSettings.cloudBaseURL = "http://127.0.0.1:8000/v1"
+        omlxSettings.cloudVisionStrategy = .sendImagesAndOCR
+        #expect(WeChatMessageBundler.shouldRunLocalGroupImagePreFilter(talkerCategory: .group, settings: omlxSettings) == true)
+        #expect(WeChatMessageBundler.shouldRunLocalGroupImagePreFilter(talkerCategory: .subscription, settings: omlxSettings) == false)
+
+        var publicCloudSettings = AppSettings()
+        publicCloudSettings.aiEngineMode = .cloudAPI
+        publicCloudSettings.cloudProvider = .openAICompatible
+        publicCloudSettings.cloudBaseURL = "https://api.openai.com/v1"
+        publicCloudSettings.cloudVisionStrategy = .sendImagesAndOCR
+        #expect(WeChatMessageBundler.shouldRunLocalGroupImagePreFilter(talkerCategory: .group, settings: publicCloudSettings) == false)
+        publicCloudSettings.cloudVisionStrategy = .routeImagesToLocalAI
+        #expect(WeChatMessageBundler.shouldRunLocalGroupImagePreFilter(talkerCategory: .group, settings: publicCloudSettings) == true)
+
         // Verify `IssuerRegistry.findFirstKnownIssuer` & `matchOfficialURLHost` + alias normalization.
         #expect(IssuerRegistry.findFirstKnownIssuer(in: "【微信群：羊毛群】\n中行汽车卡消费满3000领30加油券")?.canonicalName == "中国银行")
         #expect(IssuerRegistry.findFirstKnownIssuer(in: "【微信群：羊毛群】\n华夏xyk 领2次 https://content.cup.com.cn/a")?.canonicalName == "华夏银行")
