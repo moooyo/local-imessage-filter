@@ -44,6 +44,7 @@ public final class DealStore {
     public var directAPIEndpointCountByIssuer: [String: Int] = [:]
     public var selectedMileageAccountID: UUID?
     public var refreshingMileageAccountID: UUID?
+    public var isBatchRefreshingMileage: Bool = false
 
     // MARK: - WeChat Local Monitoring & Target Picker State
 
@@ -265,6 +266,7 @@ public final class DealStore {
     private var syncHealthObservationTask: Task<Void, Never>?
     private var mileageObservationTask: Task<Void, Never>?
     private var airlineCampaignsObservationTask: Task<Void, Never>?
+    var mileageAutoRefreshTask: Task<Void, Never>?
     private var cloudKitStartTask: Task<Void, Never>?
     var weChatWatcherTask: Task<Void, Never>?
     var weChatWatcherGeneration: UInt64 = 0
@@ -358,6 +360,7 @@ public final class DealStore {
 
         startPersistentObservations()
         startTimeSensitiveObservations()
+        startMileageAutoRefreshLoop()
 
         Task { [weak self] in
             guard let self else { return }

@@ -158,7 +158,7 @@ public enum AirlineMileageCatalog {
             mileagePageURLString: "https://ffp.hnair.com/FFPClub/cn/home/index.html",
             keepAliveTip: "24 个月滚动有效：任意一次消费积分变动即可全额顺延 24 个月。",
             smsShortcodes: ["95339"],
-            apiMatchHints: ["ffpclub", "ffp", "point", "mile", "expire"]
+            apiMatchHints: ["loaduserlogin", "ffpclub", "bizpromptstate", "point", "mile", "expire"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "厦门航空",
@@ -167,10 +167,10 @@ public enum AirlineMileageCatalog {
             expiryPolicy: .fixedPerBatch,
             expiryMonths: 36,
             portalURLString: "https://ffp.xiamenair.com/",
-            mileagePageURLString: "https://ffp.xiamenair.com/",
+            mileagePageURLString: "https://ffp.xiamenair.com/scoreDetail",
             keepAliveTip: "积分自入账之日起第 36 个自然月月底失效，可在厦航 App 兑换免票或升舱。",
             smsShortcodes: ["95557"],
-            apiMatchHints: ["ffpclub/getoutline", "user/mem/info", "egret", "point", "mile", "expire"]
+            apiMatchHints: ["queryannualcumulative", "querypointvaliddatelist", "ffpclub/getoutline", "user/mem/info", "egret", "point", "expire"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "国泰航空",
@@ -179,10 +179,10 @@ public enum AirlineMileageCatalog {
             expiryPolicy: .rollingActivity,
             expiryMonths: 18,
             portalURLString: "https://www.cathaypacific.com/cx/sc_CN/membership/my-account.html",
-            mileagePageURLString: "https://www.cathaypacific.com/cx/sc_CN/membership/my-account.html",
+            mileagePageURLString: "https://www.cathaypacific.com/cx/sc_CN/membership/my-account/account-overview.html",
             keepAliveTip: "18 个月滚动有效：每 18 个月有任意一次里数赚取或兑换（如信用卡转分、购物）即可全额续期 18 个月。",
             smsShortcodes: [],
-            apiMatchHints: ["asiamiles", "cathay", "miles", "balance", "expiry"]
+            apiMatchHints: ["milesdetails", "asiamiles", "memberprofile", "cathay", "miles", "balance", "expiry"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "全日空",
@@ -194,7 +194,7 @@ public enum AirlineMileageCatalog {
             mileagePageURLString: "https://www.ana.co.jp/zh/cn/amc/",
             keepAliveTip: "固定 36 个月（入账后第 36 个月月底）失效。",
             smsShortcodes: [],
-            apiMatchHints: ["amc", "mileage", "expire", "balance"]
+            apiMatchHints: ["amcmember/api/v1/member", "amcmember", "amcprofile", "amc", "mileage", "expire", "balance"]
         )
     ]
 

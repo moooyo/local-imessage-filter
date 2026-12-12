@@ -1,10 +1,9 @@
-import AppKit
-import DealRadarCore
 import Foundation
+#if canImport(WebKit)
 import WebKit
 
-/// Manages per-airline interactive login `WKWebsiteDataStore` sessions and extracts device-local
-/// Keychain `AirlineAuthSessionCredential`s (Cookies + Auth Tokens + discovered official JSON API endpoints)
+/// Cross-platform (macOS & iOS) manager for per-airline interactive login `WKWebsiteDataStore` sessions.
+/// Extracts device-local Keychain `AirlineAuthSessionCredential`s (Cookies + Auth Tokens + discovered official JSON API endpoints)
 /// so subsequent refreshes run directly via `AirlineMileageAPIClient` over `URLSession` without launching WebView.
 @MainActor
 public enum AirlineWebScraper {
@@ -80,7 +79,7 @@ public enum AirlineWebScraper {
           window.__dealRadarCapturedRequests = [];
           const MAX_ITEMS = 40;
           const MAX_CHARS = 120000;
-          const BASE_HINT_RE = /(mile|point|score|balance|blance|expire|expiry|overdue|invalid|failure|member|ffp|integral|phoenix|eastern|skypearl|juneyao|asiamiles|account|user|profile|card|level|grade|info|query|bonus|segment|flight|mumember|accountbff|logininfo|common\\/top)/i;
+          const BASE_HINT_RE = /(mile|point|score|balance|blance|expire|expiry|overdue|invalid|failure|member|ffp|integral|phoenix|eastern|skypearl|juneyao|asiamiles|account|user|profile|card|level|grade|info|query|bonus|segment|flight|mumember|accountbff|logininfo|common\\/top|loaduserlogin|amcmember)/i;
           const AIRLINE_HINTS = \(hintsJSON);
 
           function matchesHint(absURL, preview) {
@@ -328,7 +327,9 @@ public enum AirlineWebScraper {
 
             for (k, v) in safeHeaders {
                 let lk = k.lowercased()
-                if lk == "authorization" || lk.contains("token") || lk.contains("auth") || lk == "blackbox" || lk == "skypearl-csrf" {
+                if lk == "authorization" || lk.contains("token") || lk.contains("auth")
+                    || lk == "blackbox" || lk == "skypearl-csrf"
+                    || lk == "client_id" || lk == "client_secret" || lk == "x-api-key" {
                     mergedAuthHeaders[k] = v
                 }
             }
@@ -502,3 +503,4 @@ public enum AirlineWebScraper {
         return lines.joined(separator: "\n")
     }
 }
+#endif

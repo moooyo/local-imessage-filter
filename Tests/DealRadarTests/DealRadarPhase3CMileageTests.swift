@@ -1056,4 +1056,203 @@ struct DealRadarPhase3CMileageTests {
             Issue.record("Expected HO INVALID_TOKEN to trigger .tokenExpired, got \(hoExpired)")
         }
     }
+
+    @Test("Hainan, Xiamen, Cathay Pacific, and ANA adapters parse live portal schemas and scheduled refresh throttling works")
+    func testSecondaryFourAirlineAdaptersAndScheduledRefresh() async throws {
+        let refDate = try #require(CampaignCalendar.isoCalendar().date(from: DateComponents(year: 2026, month: 12, day: 13)))
+
+        final class SecondaryMockProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, String))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let (code, body) = Self.handler?(request) ?? (404, "{}")
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: code,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body.data(using: .utf8) ?? Data())
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [SecondaryMockProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+
+        // --- 1. Hainan Airlines (HU): `loadUserLogin` with nested JSON-string `member` + `state == 0` expiry ---
+        let huCred = AirlineAuthSessionCredential(
+            issuerName: "海南航空",
+            cookies: [StoredHTTPCookie(name: "JSESSIONID", value: "hu_sess", domain: "ffp.hnair.com")],
+            endpoints: []
+        )
+        #expect(huCred.effectiveDirectAPIEndpoints.count == 1)
+
+        SecondaryMockProtocol.handler = { req in
+            if req.url?.path == "/FFPClub/calculator/loadUserLogin" {
+                return (200, #"{"state":1,"member":"{\"CID\":\"HU001234567788\",\"grade\":\"金卡\",\"points\":29500,\"expDate\":\"2028-06-30\"}"}"#)
+            }
+            return (404, "{}")
+        }
+        let huOutcome = await AirlineMileageAPIClient.refreshDirectly(
+            for: MileageAccount(issuerName: "海南航空"),
+            credentialOverride: huCred,
+            session: mockSession,
+            persistUpdatedCookies: false
+        )
+        if case .success(let snap, _, _) = huOutcome {
+            #expect(snap.availableBalance == 29_500)
+            #expect(snap.tierName == "金卡")
+            #expect(snap.memberNumberMasked == "****7788")
+            #expect(snap.expiringBatches.count == 1)
+            #expect(snap.expiringBatches[0].milesAmount == 29_500)
+        } else {
+            Issue.record("Expected HU adapter refresh success, got \(huOutcome)")
+        }
+
+        SecondaryMockProtocol.handler = { _ in (200, #"{"state":0,"member":""}"#) }
+        let huExpired = await AirlineMileageAPIClient.refreshDirectly(
+            for: MileageAccount(issuerName: "海南航空"),
+            credentialOverride: huCred,
+            session: mockSession,
+            persistUpdatedCookies: false
+        )
+        if case .tokenExpired = huExpired {} else {
+            Issue.record("Expected HU state==0 to trigger .tokenExpired, got \(huExpired)")
+        }
+
+        // --- 2. Xiamen Air (MF): `queryAnnualCumulative` (`generalBalance`) + `queryPointValidDateList` (`validDate`/`balance`) + `user/mem/info` ---
+        let mfCred = AirlineAuthSessionCredential(
+            issuerName: "厦门航空",
+            cookies: [StoredHTTPCookie(name: "MF_TOKEN", value: "mf_tok", domain: ".xiamenair.com")],
+            endpoints: []
+        )
+        #expect(mfCred.effectiveDirectAPIEndpoints.count == 3)
+
+        SecondaryMockProtocol.handler = { req in
+            switch req.url?.path {
+            case "/user/points/queryAnnualCumulative":
+                return (200, #"{"code":0,"result":{"generalBalance":41200,"expiringPoint":1500,"expiringDate":"2026-12-31"}}"#)
+            case "/user/points/queryPointValidDateList":
+                return (200, #"{"code":0,"result":[{"validDate":"2026-12-31","balance":1500},{"validDate":"2027-06-30","balance":6200}]}"#)
+            case "/user/mem/info":
+                return (200, #"{"code":0,"result":{"cardNo":"MF8800112233","cardLevelName":"银卡"}}"#)
+            default:
+                return (404, "{}")
+            }
+        }
+        let mfOutcome = await AirlineMileageAPIClient.refreshDirectly(
+            for: MileageAccount(issuerName: "厦门航空"),
+            credentialOverride: mfCred,
+            session: mockSession,
+            persistUpdatedCookies: false
+        )
+        if case .success(let snap, let count, _) = mfOutcome {
+            #expect(count == 3)
+            #expect(snap.availableBalance == 41_200)
+            #expect(snap.tierName == "银卡")
+            #expect(snap.memberNumberMasked == "****2233")
+            #expect(snap.expiringBatches.count == 2)
+            #expect(snap.expiringBatches[0].milesAmount == 1500)
+            #expect(snap.expiringBatches[1].milesAmount == 6200)
+        } else {
+            Issue.record("Expected MF adapter refresh success, got \(mfOutcome)")
+        }
+
+        // --- 3. Cathay Pacific (CX): `asiaMiles` (ignores `clubPoints`), paired `awardMilesExpiryInfo`, and `activityBucketInfo` ---
+        let cxProfileJSON = #"{"data":{"profile":{"membershipNumber":"1760123456","asiaMiles":88500,"clubPoints":420,"tierCode":"SL"}}}"#
+        let cxProfileSnap = AirlineMileageAPIClient.parseResponsePayload(cxProfileJSON, for: "国泰航空", referenceDate: refDate)
+        #expect(cxProfileSnap.availableBalance == 88_500)
+        #expect(cxProfileSnap.tierName == "银卡")
+        #expect(cxProfileSnap.memberNumberMasked == "****3456")
+
+        let cxDetailsJSON = """
+        {
+          "awardMilesExpiryInfo": {
+            "firstExpiryDate": "2027-03-31",
+            "firstExpiryMiles": 4000,
+            "secondExpiryDate": "2027-09-30",
+            "secondExpiryMiles": 0
+          },
+          "activityBucketInfo": {
+            "expiryDate": "2028-05-31",
+            "expiryMiles": 84500
+          }
+        }
+        """
+        let cxDetailsSnap = AirlineMileageAPIClient.parseResponsePayload(cxDetailsJSON, for: "国泰航空", referenceDate: refDate)
+        #expect(cxDetailsSnap.expiringBatches.count == 2)
+        #expect(cxDetailsSnap.expiringBatches[0].milesAmount == 4000)
+        #expect(cxDetailsSnap.expiringBatches[1].milesAmount == 84_500)
+        #expect(CathayPacificMileageAdapter().isAuthExpiredResponse(
+            statusCode: 200,
+            finalURL: nil,
+            bodyText: #"{"errors":[{"code":"401","message":"Session expired"}]}"#
+        ) == true)
+
+        // --- 4. ANA: `amcmember/api/v1/member` (`mileBalance`, ignores `premiumPoints`/`skyCoin`) + `client_id` header allowlist + `loginStatus == "3"` ---
+        let sanitizedANAHeaders = AirlineMileageAPIClient.sanitizeCapturedHeaders([
+            "client_id": "cid_123",
+            "client_secret": "csec_456",
+            "Cookie": "must_be_dropped"
+        ])
+        #expect(sanitizedANAHeaders["client_id"] == "cid_123")
+        #expect(sanitizedANAHeaders["client_secret"] == "csec_456")
+        #expect(sanitizedANAHeaders["Cookie"] == nil)
+
+        let anaJSON = """
+        {
+          "loginStatus": "1",
+          "data": {
+            "member": {
+              "amcNumber": "3123456789",
+              "serviceStatus": "PLT",
+              "mileBalance": 63200,
+              "premiumPoints": 52000,
+              "skyCoin": 15000,
+              "expiringMilesList": [
+                { "expireMonth": "202703", "expiringMiles": 3400 }
+              ]
+            }
+          }
+        }
+        """
+        let anaSnap = AirlineMileageAPIClient.parseResponsePayload(
+            anaJSON,
+            for: "全日空",
+            endpointURL: URL(string: "https://www.ana.co.jp/amcmember/api/v1/member"),
+            referenceDate: refDate
+        )
+        #expect(anaSnap.availableBalance == 63_200)
+        #expect(anaSnap.tierName == "白金卡")
+        #expect(anaSnap.memberNumberMasked == "****6789")
+        #expect(anaSnap.expiringBatches.count == 1)
+        #expect(anaSnap.expiringBatches[0].milesAmount == 3400)
+        #expect(ANAMileageAdapter().isAuthExpiredResponse(
+            statusCode: 200,
+            finalURL: nil,
+            bodyText: #"{"loginStatus":"3"}"#
+        ) == true)
+
+        // --- 5. Scheduled auto-refresh throttling & batch summary formatting ---
+        var schedCred = huCred
+        schedCred.lastDirectRefreshAt = nil
+        #expect(AirlineMileageAPIClient.isDueForScheduledRefresh(credential: schedCred, intervalHours: 6, now: refDate) == true)
+        schedCred.lastDirectRefreshAt = refDate.addingTimeInterval(-2 * 3600)
+        #expect(AirlineMileageAPIClient.isDueForScheduledRefresh(credential: schedCred, intervalHours: 6, now: refDate) == false)
+        schedCred.lastDirectRefreshAt = refDate.addingTimeInterval(-7 * 3600)
+        #expect(AirlineMileageAPIClient.isDueForScheduledRefresh(credential: schedCred, intervalHours: 6, now: refDate) == true)
+
+        let summary = MileageBatchRefreshSummary(attemptedCount: 4, succeededCount: 3, expiredCount: 1, failedCount: 0, skippedCount: 0)
+        #expect(summary.toastSummary.contains("成功刷新 3 家"))
+        #expect(summary.toastSummary.contains("1 家需重新登录"))
+
+        let defaultSettings = AppSettings()
+        #expect(defaultSettings.mileageAutoRefreshEnabled == true)
+        #expect(defaultSettings.clampedMileageAutoRefreshIntervalHours == 6)
+    }
 }

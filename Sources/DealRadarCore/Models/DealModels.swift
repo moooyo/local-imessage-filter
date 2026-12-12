@@ -1210,6 +1210,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var expiryReminderLeadTime: ExpiryReminderLeadTime = .twentyFourHours
     public var cloudKitSyncEnabled: Bool = false
     public var hasCompletedOnboarding: Bool = false
+    /// Periodically refreshes airline mileage accounts that have a saved local Keychain API credential.
+    public var mileageAutoRefreshEnabled: Bool = true
+    /// Minimum hours between automatic scheduled direct API refreshes per airline (clamped to 1...48).
+    public var mileageAutoRefreshIntervalHours: Int = 6
 
     public init() {}
 
@@ -1232,6 +1236,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
         expiryReminderLeadTime = try c.decodeIfPresent(ExpiryReminderLeadTime.self, forKey: .expiryReminderLeadTime) ?? .twentyFourHours
         cloudKitSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .cloudKitSyncEnabled) ?? false
         hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
+        mileageAutoRefreshEnabled = try c.decodeIfPresent(Bool.self, forKey: .mileageAutoRefreshEnabled) ?? true
+        mileageAutoRefreshIntervalHours = try c.decodeIfPresent(Int.self, forKey: .mileageAutoRefreshIntervalHours) ?? 6
+    }
+
+    public var clampedMileageAutoRefreshIntervalHours: Int {
+        min(48, max(1, mileageAutoRefreshIntervalHours))
     }
 
     public var clampedCloudConcurrency: Int {

@@ -63,6 +63,52 @@ struct MileageListView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
+                    Task { await store.refreshAllLinkedMileageAccounts(onlyDue: false, showToastFeedback: true) }
+                } label: {
+                    if store.isBatchRefreshingMileage {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("全部刷新", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .disabled(store.isBatchRefreshingMileage || store.linkedMileageAccountCount == 0)
+                .help(store.linkedMileageAccountCount == 0
+                      ? "请先为至少一家航司完成「登录提取 Token」"
+                      : "一键直连 API 批量刷新 \(store.linkedMileageAccountCount) 家已绑定航司")
+
+                Menu {
+                    Toggle(
+                        "定时自动刷新",
+                        isOn: Binding(
+                            get: { store.settings.mileageAutoRefreshEnabled },
+                            set: { store.setMileageAutoRefresh(enabled: $0) }
+                        )
+                    )
+                    Divider()
+                    ForEach([3, 6, 12, 24], id: \.self) { hours in
+                        Button {
+                            store.setMileageAutoRefresh(enabled: true, intervalHours: hours)
+                        } label: {
+                            if store.settings.mileageAutoRefreshEnabled
+                                && store.settings.clampedMileageAutoRefreshIntervalHours == hours {
+                                Label("每 \(hours) 小时刷新", systemImage: "checkmark")
+                            } else {
+                                Text("每 \(hours) 小时刷新")
+                            }
+                        }
+                    }
+                } label: {
+                    Label(
+                        "定时刷新",
+                        systemImage: store.settings.mileageAutoRefreshEnabled ? "clock.badge.checkmark" : "clock"
+                    )
+                }
+                .help(store.settings.mileageAutoRefreshEnabled
+                      ? "定时自动刷新已开启（每 \(store.settings.clampedMileageAutoRefreshIntervalHours) 小时）"
+                      : "定时自动刷新已暂停")
+
+                Button {
                     showAddSheet = true
                 } label: {
                     Label("添加航司", systemImage: "plus")

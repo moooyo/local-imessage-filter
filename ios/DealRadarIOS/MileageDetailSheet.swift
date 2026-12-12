@@ -1,6 +1,8 @@
 import DealRadarCore
 import PhotosUI
 import SwiftUI
+import UIKit
+import WebKit
 
 struct IOSMileageTab: View {
     @Bindable var store: IOSDealStore
@@ -57,14 +59,34 @@ struct IOSMileageTab: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
+                                if account.sessionStatus == .active && store.directAPIEndpointCount(for: account.issuerName) > 0 {
+                                    HStack(spacing: 4) {
+                                        Circle().fill(Color.green).frame(width: 6, height: 6)
+                                        Text("已连官网")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                } else if account.sessionStatus == .expired {
+                                    HStack(spacing: 4) {
+                                        Circle().fill(Color.orange).frame(width: 6, height: 6)
+                                        Text("需重登")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
                             }
                             Spacer(minLength: 8)
                             VStack(alignment: .trailing, spacing: 3) {
-                                Text(account.formattedBalance())
-                                    .font(.subheadline.weight(.bold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
+                                if store.refreshingMileageAccountID == account.id {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Text(account.formattedBalance())
+                                        .font(.subheadline.weight(.bold))
+                                        .monospacedDigit()
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                }
                                 if let next = nextBatch {
                                     let days = next.daysUntilExpiry()
                                     let tint: Color = days <= 30 ? .red : (days <= 90 ? .orange : .secondary)
@@ -100,9 +122,29 @@ struct IOSMileageTab: View {
                     }
                 }
             }
+            .refreshable {
+                guard store.linkedMileageAccountCount > 0 else { return }
+                await store.refreshAllLinkedMileageAccounts(onlyDue: false, showToastFeedback: true)
+            }
             .navigationTitle("航司里程")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if store.linkedMileageAccountCount > 0 {
+                        Button {
+                            Task {
+                                await store.refreshAllLinkedMileageAccounts(onlyDue: false, showToastFeedback: true)
+                            }
+                        } label: {
+                            if store.isBatchRefreshingMileage {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                            }
+                        }
+                        .disabled(store.isBatchRefreshingMileage)
+                        .accessibilityLabel("批量直连刷新航司里程")
+                    }
+
                     Button {
                         showAddSheet = true
                     } label: {
@@ -155,6 +197,7 @@ struct IOSMileageDetailSheet: View {
     @FocusState private var isInputFocused: Bool
 
     @State private var showAllEvents = false
+    @State private var showWebLoginSheet = false
 
     @State private var showAddBatch = false
     @State private var batchDate = Calendar.current.date(byAdding: .month, value: 3, to: Date()) ?? Date()
@@ -241,6 +284,39 @@ struct IOSMileageDetailSheet: View {
                             Text(tip)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Section("直连 API 同步") {
+                        let endpointCount = store.directAPIEndpointCount(for: liveAccount.issuerName)
+                        let hasDirectAPI = endpointCount > 0
+                        let isRefreshing = store.refreshingMileageAccountID == liveAccount.id
+
+                        Button {
+                            showWebLoginSheet = true
+                        } label: {
+                            Label(
+                                hasDirectAPI ? "重新登录 / 续签 Token" : "登录官网提取 Token",
+                                systemImage: "key.fill"
+                            )
+                        }
+
+                        if hasDirectAPI {
+                            Button {
+                                Task { await store.silentRefreshMileageAccount(liveAccount.id) }
+                            } label: {
+                                HStack {
+                                    Label(
+                                        isRefreshing ? "正在直连 API 刷新…" : "直连 API 刷新（\(endpointCount) 接口）",
+                                        systemImage: "bolt.horizontal.circle"
+                                    )
+                                    if isRefreshing {
+                                        Spacer()
+                                        ProgressView()
+                                    }
+                                }
+                            }
+                            .disabled(isRefreshing)
                         }
                     }
 
@@ -343,6 +419,19 @@ struct IOSMileageDetailSheet: View {
                                             store.addCampaignProgressDelta(row.id, delta: 1, note: "实飞 +1 航段")
                                         } label: {
                                             Label("+1 航段", systemImage: "airplane.departure")
+                                                .font(.caption.weight(.medium))
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.mini)
+                                    }
+
+                                    if row.progressUnit == .points,
+                                       let gain = store.recentAPIMileageGainByAccountID[liveAccount.id],
+                                       gain > 0 {
+                                        Button {
+                                            store.creditRecentAPIGainToCampaign(accountID: liveAccount.id, dealID: row.id)
+                                        } label: {
+                                            Label("计入本次 API 新增 +\(liveAccount.formattedBalance(gain))", systemImage: "bolt.horizontal.circle.fill")
                                                 .font(.caption.weight(.medium))
                                         }
                                         .buttonStyle(.borderedProminent)
@@ -531,6 +620,9 @@ struct IOSMileageDetailSheet: View {
                         }
                     }
                 }
+                .sheet(isPresented: $showWebLoginSheet) {
+                    IOSAirlineWebLoginSheet(store: store, account: liveAccount)
+                }
                 .sheet(isPresented: $showAddBatch) {
                     NavigationStack {
                         Form {
@@ -649,6 +741,296 @@ private struct IOSAddMileageSheet: View {
                     Button("关闭") { dismiss() }
                 }
             }
+        }
+    }
+}
+
+// MARK: - iOS Embedded Persistent WKWebView Login & Token Extractor Sheet
+
+private struct IOSAirlineWebLoginSheet: View {
+    @Bindable var store: IOSDealStore
+    let account: MileageAccount
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var webViewHolder = IOSWebViewHolder()
+    @State private var activeURL: URL?
+    @State private var urlInputText: String = ""
+    @State private var currentURLString: String = ""
+    @State private var isLoadingPage: Bool = false
+    @State private var isExtracting: Bool = false
+    @State private var statusMessage: String = "在下方官网完成登录并进入「我的里程 / 积分」页，再点击右上角「保存 Token」。"
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    TextField("输入航司官网 https:// 登录地址", text: $urlInputText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .submitLabel(.go)
+                        .onSubmit {
+                            navigateToInputURL()
+                        }
+
+                    Button {
+                        webViewHolder.webView?.goBack()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    .disabled(activeURL == nil)
+
+                    Button {
+                        if activeURL == nil {
+                            navigateToInputURL()
+                        } else {
+                            webViewHolder.webView?.reload()
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(activeURL == nil && urlInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+
+                HStack(spacing: 8) {
+                    if isLoadingPage || isExtracting {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "key.horizontal.fill")
+                            .foregroundStyle(Color.accentColor)
+                            .font(.caption)
+                    }
+                    Text(statusMessage)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer()
+                    Menu {
+                        Button("复制脱敏接口结构", systemImage: "doc.on.doc") {
+                            Task {
+                                if let webView = webViewHolder.webView {
+                                    let diag = await AirlineWebScraper.extractLiveRedactedDiagnostic(
+                                        from: webView,
+                                        issuerName: account.issuerName
+                                    )
+                                    UIPasteboard.general.string = diag
+                                    statusMessage = "已复制脱敏接口结构（不含任何 Cookie、Token 或余额）。"
+                                } else if let diag = AirlineMileageAPIClient.sanitizedAPIDiagnostic(for: account.issuerName) {
+                                    UIPasteboard.general.string = diag
+                                    statusMessage = "已复制已保存的脱敏接口结构。"
+                                }
+                            }
+                        }
+                        Button("清除本机凭证与 Cookie", systemImage: "trash", role: .destructive) {
+                            Task {
+                                await AirlineWebScraper.clearSession(for: account.issuerName)
+                                AirlineWebScraper.clearLastCapturedURL(for: account.id)
+                                store.refreshAirlineCredentialCache()
+                                try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .unlinked)
+                                if let portal = account.preset?.mileagePageURL ?? account.preset?.portalURL {
+                                    activeURL = portal
+                                    urlInputText = portal.absoluteString
+                                    webViewHolder.webView?.load(URLRequest(url: portal))
+                                } else {
+                                    activeURL = nil
+                                    urlInputText = ""
+                                    currentURLString = ""
+                                }
+                                statusMessage = "已清除本机 Keychain 凭证与 Cookie，请重新登录。"
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.callout)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.secondary.opacity(0.08))
+
+                Divider()
+
+                if let initialURL = activeURL {
+                    IOSAirlineEmbeddedWebView(
+                        issuerName: account.issuerName,
+                        initialURL: initialURL,
+                        holder: webViewHolder,
+                        currentURLString: $currentURLString,
+                        isLoading: $isLoadingPage
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView {
+                        Label("请输入航司官网地址", systemImage: "globe")
+                    } description: {
+                        Text("请在上方地址栏输入「\(account.issuerName)」官网的 https:// 登录网址并前往。")
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .navigationTitle("\(account.issuerName)登录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        Task { await saveTokenAndSyncAPI() }
+                    } label: {
+                        if isExtracting {
+                            ProgressView()
+                        } else {
+                            Text("保存 Token")
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(isExtracting || activeURL == nil)
+                }
+            }
+            .onAppear {
+                if let preferred = AirlineWebScraper.preferredTargetURL(for: account) {
+                    activeURL = preferred
+                    urlInputText = preferred.absoluteString
+                }
+            }
+            .onChange(of: currentURLString) { _, newValue in
+                if !newValue.isEmpty {
+                    urlInputText = newValue
+                }
+            }
+        }
+    }
+
+    private func navigateToInputURL() {
+        let trimmed = urlInputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let normalized = (trimmed.lowercased().hasPrefix("https://") || trimmed.lowercased().hasPrefix("http://"))
+            ? trimmed
+            : "https://\(trimmed)"
+        guard let url = URL(string: normalized),
+              url.scheme?.lowercased() == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            statusMessage = "请输入有效的 https:// 航司官网地址。"
+            return
+        }
+        urlInputText = url.absoluteString
+        statusMessage = "正在加载 \(host)，完成登录后点击右上角「保存 Token」。"
+        if activeURL == nil {
+            activeURL = url
+        } else {
+            webViewHolder.webView?.load(URLRequest(url: url))
+        }
+    }
+
+    private func saveTokenAndSyncAPI() async {
+        guard let webView = webViewHolder.webView else { return }
+        isExtracting = true
+        defer { isExtracting = false }
+
+        let (cred, rawCount) = await AirlineWebScraper.extractCredential(from: webView, issuerName: account.issuerName)
+        guard let cred else {
+            statusMessage = "尚未检测到登录 Cookie 或 Token，请确认已在下方页面完成登录。"
+            return
+        }
+
+        AirlineWebScraper.saveLastCapturedURL(webView.url, for: account.id)
+        try? KeychainService.saveAirlineCredential(cred, for: account.issuerName)
+        store.refreshAirlineCredentialCache()
+
+        let effectiveCount = cred.effectiveDirectAPIEndpoints.count
+        guard effectiveCount > 0 else {
+            statusMessage = "已保存本机凭证（\(cred.cookies.count) Cookie · 拦截 \(rawCount) 请求），请进入「我的里程」页后重试。"
+            return
+        }
+
+        try? await store.repository.updateMileageSessionStatus(accountID: account.id, status: .active)
+        statusMessage = "已保存 Token 与 \(effectiveCount) 个接口，正在直连 API 刷新…"
+        let synced = await store.silentRefreshMileageAccount(account.id)
+        if synced {
+            dismiss()
+        } else {
+            statusMessage = "已保存 Token（\(effectiveCount) 接口），但直连 API 未能解析出数据。可在右上角菜单复制脱敏接口。"
+        }
+    }
+}
+
+@MainActor
+private final class IOSWebViewHolder {
+    weak var webView: WKWebView?
+}
+
+private struct IOSAirlineEmbeddedWebView: UIViewRepresentable {
+    let issuerName: String
+    let initialURL: URL
+    let holder: IOSWebViewHolder
+    @Binding var currentURLString: String
+    @Binding var isLoading: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(currentURLString: $currentURLString, isLoading: $isLoading)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = AirlineWebScraper.makeConfiguration(for: issuerName)
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = AirlineWebScraper.desktopSafariUserAgent
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        holder.webView = webView
+        webView.load(URLRequest(url: initialURL))
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        @Binding var currentURLString: String
+        @Binding var isLoading: Bool
+
+        init(currentURLString: Binding<String>, isLoading: Binding<Bool>) {
+            _currentURLString = currentURLString
+            _isLoading = isLoading
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            isLoading = true
+            currentURLString = webView.url?.absoluteString ?? ""
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            isLoading = false
+            currentURLString = webView.url?.absoluteString ?? ""
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
+            isLoading = false
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
+            isLoading = false
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if navigationAction.targetFrame == nil {
+                webView.load(navigationAction.request)
+            }
+            return nil
         }
     }
 }

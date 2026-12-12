@@ -81,26 +81,10 @@ public enum AirlineMileageAdapterRegistry {
             ChinaEasternMileageAdapter(),
             ChinaSouthernMileageAdapter(),
             JuneyaoAirMileageAdapter(),
-            GenericAirlineMileageAdapter(
-                issuerName: "海南航空",
-                allowedRootDomains: ["hnair.com"],
-                endpointMatchPatterns: ["ffpclub", "member", "point", "mile", "expire", "loaduserlogin"]
-            ),
-            GenericAirlineMileageAdapter(
-                issuerName: "厦门航空",
-                allowedRootDomains: ["xiamenair.com"],
-                endpointMatchPatterns: ["ffpclub/getoutline", "user/mem/info", "user/mem/status", "egret", "point", "mile", "expire"]
-            ),
-            GenericAirlineMileageAdapter(
-                issuerName: "国泰航空",
-                allowedRootDomains: ["cathaypacific.com", "asiamiles.com"],
-                endpointMatchPatterns: ["asiamiles", "cathay", "miles", "balance", "expiry", "member"]
-            ),
-            GenericAirlineMileageAdapter(
-                issuerName: "全日空",
-                allowedRootDomains: ["ana.co.jp"],
-                endpointMatchPatterns: ["amc", "mileage", "expire", "balance", "member"]
-            )
+            HainanAirMileageAdapter(),
+            XiamenAirMileageAdapter(),
+            CathayPacificMileageAdapter(),
+            ANAMileageAdapter()
         ]
         return Dictionary(uniqueKeysWithValues: list.map { ($0.issuerName, $0) })
     }()
@@ -884,7 +868,536 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
     }
 }
 
-// MARK: - 5. Generic Fallback Adapter (Hainan / Xiamen / Cathay / ANA / Custom Airlines)
+// MARK: - 5. Hainan Airlines (Fortune Wings Club / ffp.hnair.com)
+
+/// Official Fortune Wings Club adapter derived from `ffp.hnair.com/FFPClub/rsc/js/index.js`:
+/// - `POST https://ffp.hnair.com/FFPClub/calculator/loadUserLogin` (body `{}`) ->
+///   `state == 1`, `member` (JSON-encoded string OR object) containing:
+///   `CID` (member number), `grade` (tier), `points` (available points), `expDate` (24-month rolling expiry date `YYYY-MM-DD`).
+/// - Unauthenticated state: `state == 0` (or `state != 1`).
+public struct HainanAirMileageAdapter: AirlineMileageAdapter {
+    public let issuerName = "海南航空"
+    public let allowedRootDomains = ["hnair.com"]
+    public let endpointMatchPatterns = [
+        "/ffpclub/calculator/loaduserlogin",
+        "/calculator/loaduserlogin",
+        "/ffpclub/member/",
+        "bizpromptstate"
+    ]
+
+    public static let loadUserLoginURL = "https://ffp.hnair.com/FFPClub/calculator/loadUserLogin"
+
+    public init() {}
+
+    public func defaultEndpoints(for credential: AirlineAuthSessionCredential) -> [AirlineCapturedEndpoint] {
+        guard !credential.cookies.isEmpty || !credential.authHeaders.isEmpty else { return [] }
+        return [
+            AirlineCapturedEndpoint(
+                urlString: Self.loadUserLoginURL,
+                method: "POST",
+                requestBody: "",
+                contentType: "application/x-www-form-urlencoded; charset=UTF-8",
+                extraHeaders: [
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Referer": "https://ffp.hnair.com/FFPClub/cn/home/index.html"
+                ]
+            )
+        ]
+    }
+
+    public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
+        guard let data = bodyText.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        if let state = AirlineAdapterParsingHelpers.number(from: dict["state"]), Int(state) == 0 {
+            return true
+        }
+        return false
+    }
+
+    public func parseJSONResponse(
+        _ jsonObject: Any,
+        from endpointURL: URL?,
+        referenceDate: Date
+    ) -> ParsedMileageSnapshot? {
+        guard let root = jsonObject as? [String: Any] else { return nil }
+        if let state = AirlineAdapterParsingHelpers.number(from: root["state"]), Int(state) != 1 {
+            return nil
+        }
+
+        // `loadUserLogin` embeds `member` as a JSON-encoded string (`jQuery.parseJSON(data.member)`).
+        let memberDict: [String: Any]
+        if let rawMemberStr = root["member"] as? String,
+           let memberData = rawMemberStr.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: memberData) as? [String: Any] {
+            memberDict = parsed
+        } else if let obj = root["member"] as? [String: Any] {
+            memberDict = obj
+        } else if let dataObj = root["data"] as? [String: Any] {
+            memberDict = dataObj
+        } else {
+            memberDict = root
+        }
+
+        let balance = AirlineAdapterParsingHelpers.number(from: memberDict["points"])
+            ?? AirlineAdapterParsingHelpers.number(from: memberDict["availablePoints"])
+            ?? AirlineAdapterParsingHelpers.number(from: memberDict["usablePoints"])
+
+        let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
+            AirlineAdapterParsingHelpers.string(from: memberDict["CID"])
+                ?? AirlineAdapterParsingHelpers.string(from: memberDict["cid"])
+                ?? AirlineAdapterParsingHelpers.string(from: memberDict["cardNo"])
+        )
+
+        let tierName = AirlineAdapterParsingHelpers.string(from: memberDict["grade"])
+            ?? AirlineAdapterParsingHelpers.string(from: memberDict["tierName"])
+
+        var batches: [ParsedMileageExpiryBatch] = []
+        if let expDate = AirlineMileageSMSExtractor.parseExpiryDate(
+            fromValue: memberDict["expDate"] ?? memberDict["expireDate"],
+            referenceDate: referenceDate
+        ),
+        let balance, balance > 0, balance <= 100_000_000 {
+            batches.append(ParsedMileageExpiryBatch(
+                expireDate: expDate,
+                milesAmount: balance,
+                note: "金鹏积分滚动到期（任意变动顺延 24 个月）"
+            ))
+        }
+
+        let snap = ParsedMileageSnapshot(
+            issuerName: issuerName,
+            programName: "金鹏俱乐部",
+            tierName: tierName,
+            memberNumberMasked: memberMasked,
+            availableBalance: balance,
+            expiringBatches: batches
+        )
+        return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
+    }
+}
+
+// MARK: - 6. Xiamen Air (Egret Club / ffp.xiamenair.com)
+
+/// Official Egret Club adapter derived from `ffp.xiamenair.com/assets/{accountApi,score,index-LrmYdM9K}.js`:
+/// - `GET /user/points/queryAnnualCumulative` -> `code == 0`, `result.generalBalance` (spendable balance),
+///   `result.expiringPoint`, `result.expiringDate`.
+/// - `GET /user/points/queryPointValidDateList` -> `code == 0`, `result: [{ validDate, balance }]` (per-batch expiry table).
+/// - `GET /user/mem/info?requireToken=true` & `POST /user/FfpClub/getOutline` -> member card number and tier.
+public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
+    public let issuerName = "厦门航空"
+    public let allowedRootDomains = ["xiamenair.com"]
+    public let endpointMatchPatterns = [
+        "/user/points/queryannualcumulative",
+        "/user/points/querypointvaliddatelist",
+        "/user/mem/info",
+        "/user/ffpclub/getoutline"
+    ]
+
+    public static let annualCumulativeURL = "https://ffp.xiamenair.com/user/points/queryAnnualCumulative"
+    public static let validDateListURL = "https://ffp.xiamenair.com/user/points/queryPointValidDateList"
+    public static let memberInfoURL = "https://ffp.xiamenair.com/user/mem/info?requireToken=true"
+
+    public init() {}
+
+    public func defaultEndpoints(for credential: AirlineAuthSessionCredential) -> [AirlineCapturedEndpoint] {
+        guard !credential.cookies.isEmpty || !credential.authHeaders.isEmpty else { return [] }
+        let headers = [
+            "Accept": "application/json",
+            "Referer": "https://ffp.xiamenair.com/scoreDetail"
+        ]
+        return [
+            AirlineCapturedEndpoint(
+                urlString: Self.annualCumulativeURL,
+                method: "GET",
+                extraHeaders: headers
+            ),
+            AirlineCapturedEndpoint(
+                urlString: Self.validDateListURL,
+                method: "GET",
+                extraHeaders: headers
+            ),
+            AirlineCapturedEndpoint(
+                urlString: Self.memberInfoURL,
+                method: "GET",
+                extraHeaders: headers
+            )
+        ]
+    }
+
+    public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
+        if let host = finalURL?.host?.lowercased(), host.contains("ecipuia.xiamenair.com") {
+            return true
+        }
+        guard let data = bodyText.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        if let code = AirlineAdapterParsingHelpers.number(from: dict["code"]).map(Int.init),
+           code == 401 || code == 403 || code == 10001 || code == 40100 || code == 40101 {
+            return true
+        }
+        return false
+    }
+
+    public func parseJSONResponse(
+        _ jsonObject: Any,
+        from endpointURL: URL?,
+        referenceDate: Date
+    ) -> ParsedMileageSnapshot? {
+        guard let root = jsonObject as? [String: Any] else { return nil }
+        if let code = AirlineAdapterParsingHelpers.number(from: root["code"]).map(Int.init),
+           code != 0 && code != 200 {
+            return nil
+        }
+
+        // Case A: `queryPointValidDateList` returns `result: [{ validDate, balance }]` — do NOT confuse row `balance` with total balance!
+        if let validList = root["result"] as? [[String: Any]] {
+            var batches: [ParsedMileageExpiryBatch] = []
+            for row in validList {
+                guard let date = AirlineMileageSMSExtractor.parseExpiryDate(
+                    fromValue: row["validDate"] ?? row["expireDate"] ?? row["expiringDate"],
+                    referenceDate: referenceDate
+                ),
+                let amt = AirlineAdapterParsingHelpers.number(from: row["balance"] ?? row["point"] ?? row["points"]),
+                amt > 0, amt <= 100_000_000 else { continue }
+                batches.append(ParsedMileageExpiryBatch(expireDate: date, milesAmount: amt, note: "厦航白鹭积分到期批次"))
+            }
+            guard !batches.isEmpty else { return nil }
+            return ParsedMileageSnapshot(
+                issuerName: issuerName,
+                programName: "白鹭俱乐部",
+                expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
+            )
+        }
+
+        // Case B: `queryAnnualCumulative`, `user/mem/info`, or `FfpClub/getOutline` (`result` or `data` dictionary).
+        let payload = (root["result"] as? [String: Any])
+            ?? (root["data"] as? [String: Any])
+            ?? root
+
+        let balance = AirlineAdapterParsingHelpers.number(from: payload["generalBalance"])
+            ?? AirlineAdapterParsingHelpers.number(from: payload["availablePoint"])
+            ?? AirlineAdapterParsingHelpers.number(from: payload["usablePoint"])
+            ?? AirlineAdapterParsingHelpers.number(from: payload["pointBalance"])
+
+        let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
+            AirlineAdapterParsingHelpers.string(from: payload["cardNo"])
+                ?? AirlineAdapterParsingHelpers.string(from: payload["ffpNo"])
+                ?? AirlineAdapterParsingHelpers.string(from: payload["cid"])
+                ?? AirlineAdapterParsingHelpers.string(from: payload["memberNo"])
+        )
+
+        let rawTier = AirlineAdapterParsingHelpers.string(from: payload["cardLevelName"])
+            ?? AirlineAdapterParsingHelpers.string(from: payload["levelName"])
+            ?? AirlineAdapterParsingHelpers.string(from: payload["tierName"])
+            ?? AirlineAdapterParsingHelpers.string(from: payload["cardLevel"])
+        let tierName = rawTier.flatMap(mapTier)
+
+        var batches: [ParsedMileageExpiryBatch] = []
+        if let expDate = AirlineMileageSMSExtractor.parseExpiryDate(
+            fromValue: payload["expiringDate"],
+            referenceDate: referenceDate
+        ),
+        let expPts = AirlineAdapterParsingHelpers.number(from: payload["expiringPoint"]),
+        expPts > 0, expPts <= 100_000_000 {
+            batches.append(ParsedMileageExpiryBatch(expireDate: expDate, milesAmount: expPts, note: "厦航白鹭近期到期积分"))
+        }
+
+        let snap = ParsedMileageSnapshot(
+            issuerName: issuerName,
+            programName: "白鹭俱乐部",
+            tierName: tierName,
+            memberNumberMasked: memberMasked,
+            availableBalance: balance,
+            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
+        )
+        return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
+    }
+
+    private func mapTier(_ raw: String) -> String? {
+        let upper = raw.uppercased()
+        if upper.contains("黑钻") || upper.contains("BLACK") { return "黑钻卡" }
+        if upper.contains("白金") || upper == "PLT" || upper == "PLATINUM" { return "白金卡" }
+        if upper.contains("金") || upper == "GOLD" || upper == "G" { return "金卡" }
+        if upper.contains("银") || upper == "SILVER" || upper == "S" { return "银卡" }
+        if upper.contains("普") || upper == "NORMAL" || upper == "BLUE" || upper == "STANDARD" { return "普卡" }
+        return raw.count <= 12 ? raw : nil
+    }
+}
+
+// MARK: - 7. Cathay Pacific (Asia Miles / www.cathaypacific.com)
+
+/// Official Cathay / Asia Miles adapter derived from `cathaypacific.com` `acclrp/clientlib-react.min.js`:
+/// - Member profile payload: `asiaMiles` (spendable miles — strictly ignores `clubPoints`/`statusPoints`),
+///   `membershipNumber`, `tierCode` (`DM`/`GO`/`SL`/`GR`).
+/// - Miles details endpoint (`mpoMilesServicesMilesDetails`):
+///   `awardMilesExpiryInfo` (legacy time-based batches as paired `*ExpiryDate`/`*ExpiryMiles` keys OR array of `{expiryDate, expiryMiles}`)
+///   and `activityBucketInfo.{ expiryDate, expiryMiles }` (18-month rolling activity deadline).
+public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
+    public let issuerName = "国泰航空"
+    public let allowedRootDomains = ["cathaypacific.com", "asiamiles.com"]
+    public let endpointMatchPatterns = [
+        "milesdetails",
+        "miles-details",
+        "asiamiles",
+        "memberprofile",
+        "member-profile",
+        "/mpo/",
+        "/clp/",
+        "loyalty",
+        "account-overview"
+    ]
+
+    public init() {}
+
+    public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
+        if let urlStr = finalURL?.absoluteString.lowercased(),
+           urlStr.contains("sign-in") || urlStr.contains("signin") || urlStr.contains("login") {
+            return true
+        }
+        guard let data = bodyText.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        if let errors = dict["errors"] as? [[String: Any]] {
+            for err in errors {
+                let code = AirlineAdapterParsingHelpers.string(from: err["code"])?.lowercased() ?? ""
+                let msg = AirlineAdapterParsingHelpers.string(from: err["message"])?.lowercased() ?? ""
+                if code.contains("401") || code.contains("unauth") || code.contains("session")
+                    || msg.contains("session") || msg.contains("expired") || msg.contains("sign in") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    public func parseJSONResponse(
+        _ jsonObject: Any,
+        from endpointURL: URL?,
+        referenceDate: Date
+    ) -> ParsedMileageSnapshot? {
+        guard let root = jsonObject as? [String: Any] else { return nil }
+        let data = (root["data"] as? [String: Any]) ?? root
+        let profile = (data["profile"] as? [String: Any])
+            ?? (data["memberProfile"] as? [String: Any])
+            ?? data
+
+        // Strictly use `asiaMiles` / `awardMiles` — never `clubPoints`, `statusPoints`, or `lifeStatusMiles`.
+        let balance = AirlineAdapterParsingHelpers.number(from: profile["asiaMiles"])
+            ?? AirlineAdapterParsingHelpers.number(from: data["asiaMiles"])
+            ?? AirlineAdapterParsingHelpers.number(from: profile["awardMiles"])
+            ?? AirlineAdapterParsingHelpers.number(from: data["availableMiles"])
+
+        let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
+            AirlineAdapterParsingHelpers.string(from: profile["membershipNumber"])
+                ?? AirlineAdapterParsingHelpers.string(from: data["membershipNumber"])
+                ?? AirlineAdapterParsingHelpers.string(from: profile["memberNumber"])
+        )
+
+        let rawTier = AirlineAdapterParsingHelpers.string(from: profile["tierCode"])
+            ?? AirlineAdapterParsingHelpers.string(from: data["tierCode"])
+            ?? AirlineAdapterParsingHelpers.string(from: profile["currentTier"])
+            ?? AirlineAdapterParsingHelpers.string(from: profile["tier"])
+        let tierName = rawTier.flatMap(mapTierCode)
+
+        var batches: [ParsedMileageExpiryBatch] = []
+
+        // 1. Parse `awardMilesExpiryInfo` (both paired-key dictionary and array-of-objects formats).
+        if let expiryDict = data["awardMilesExpiryInfo"] as? [String: Any] {
+            var datesByPrefix: [String: Date] = [:]
+            var milesByPrefix: [String: Double] = [:]
+            for (k, v) in expiryDict {
+                if let range = k.range(of: "ExpiryDate", options: .caseInsensitive) {
+                    let prefix = String(k[..<range.lowerBound]).lowercased()
+                    if let d = AirlineMileageSMSExtractor.parseExpiryDate(fromValue: v, referenceDate: referenceDate) {
+                        datesByPrefix[prefix] = d
+                    }
+                } else if let range = k.range(of: "ExpiryMiles", options: .caseInsensitive) {
+                    let prefix = String(k[..<range.lowerBound]).lowercased()
+                    if let m = AirlineAdapterParsingHelpers.number(from: v), m > 0, m <= 100_000_000 {
+                        milesByPrefix[prefix] = m
+                    }
+                }
+            }
+            for (prefix, date) in datesByPrefix {
+                if let miles = milesByPrefix[prefix], miles > 0 {
+                    batches.append(ParsedMileageExpiryBatch(expireDate: date, milesAmount: miles, note: "亚洲万里通定期到期里数"))
+                }
+            }
+        } else if let expiryArr = data["awardMilesExpiryInfo"] as? [[String: Any]] {
+            for row in expiryArr {
+                guard let d = AirlineMileageSMSExtractor.parseExpiryDate(
+                    fromValue: row["expiryDate"] ?? row["expireDate"],
+                    referenceDate: referenceDate
+                ),
+                let m = AirlineAdapterParsingHelpers.number(from: row["expiryMiles"] ?? row["miles"]),
+                m > 0, m <= 100_000_000 else { continue }
+                batches.append(ParsedMileageExpiryBatch(expireDate: d, milesAmount: m, note: "亚洲万里通定期到期里数"))
+            }
+        }
+
+        // 2. Parse 18-month activity-based rolling expiry bucket (`activityBucketInfo`).
+        if let bucket = data["activityBucketInfo"] as? [String: Any],
+           let expDate = AirlineMileageSMSExtractor.parseExpiryDate(
+               fromValue: bucket["expiryDate"],
+               referenceDate: referenceDate
+           ) {
+            let bucketMiles = AirlineAdapterParsingHelpers.number(from: bucket["expiryMiles"]) ?? balance
+            if let bucketMiles, bucketMiles > 0, bucketMiles <= 100_000_000 {
+                batches.append(ParsedMileageExpiryBatch(
+                    expireDate: expDate,
+                    milesAmount: bucketMiles,
+                    note: "亚洲万里通 18 个月滚动保活截止日"
+                ))
+            }
+        }
+
+        let snap = ParsedMileageSnapshot(
+            issuerName: issuerName,
+            programName: "亚洲万里通",
+            tierName: tierName,
+            memberNumberMasked: memberMasked,
+            availableBalance: balance,
+            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
+        )
+        return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
+    }
+
+    private func mapTierCode(_ code: String) -> String? {
+        switch code.uppercased() {
+        case "DM", "DIA", "DIAMOND": return "钻石卡"
+        case "GO", "GOL", "GOLD": return "金卡"
+        case "SL", "SIL", "SILVER": return "银卡"
+        case "GR", "GRN", "GREEN": return "绿卡"
+        default:
+            return code.range(of: #"(卡|钻|金|银|绿)"#, options: .regularExpression) != nil ? code : nil
+        }
+    }
+}
+
+// MARK: - 8. All Nippon Airways (ANA Mileage Club / www.ana.co.jp)
+
+/// Official ANA Mileage Club adapter derived from `ana.co.jp/common-layout2/js/api/login-logout.bundle.js`:
+/// - Endpoints: `amcmember/api/v1/member`, `amcmember-decrypt/api/v1/cookie`, and `amcprofile` balance/expiry endpoints.
+/// - Strictly extracts spendable AMC miles while ignoring `premiumPoint`/`premiumPoints`, `skyCoin`, and `lifetimeMiles`.
+/// - Detects ANA `loginStatus` (`"3"` / `"0"` / `"NOT_LOGIN"`) unauthenticated responses.
+public struct ANAMileageAdapter: AirlineMileageAdapter {
+    public let issuerName = "全日空"
+    public let allowedRootDomains = ["ana.co.jp"]
+    public let endpointMatchPatterns = [
+        "amcmember/api/v1/member",
+        "amcmember-decrypt/api/v1/cookie",
+        "amcmember",
+        "amcprofile",
+        "mileage",
+        "mile"
+    ]
+
+    public init() {}
+
+    public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
+        if let urlStr = finalURL?.absoluteString.lowercased(),
+           urlStr.contains("login") || urlStr.contains("/nfd/er.html") {
+            return true
+        }
+        guard let data = bodyText.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        let loginState = (AirlineAdapterParsingHelpers.string(from: dict["loginStatus"])
+            ?? AirlineAdapterParsingHelpers.string(from: dict["loginState"])
+            ?? AirlineAdapterParsingHelpers.string(from: (dict["data"] as? [String: Any])?["loginStatus"]))?.uppercased()
+        if loginState == "3" || loginState == "0" || loginState == "NOT_LOGIN" {
+            return true
+        }
+        return false
+    }
+
+    public func parseJSONResponse(
+        _ jsonObject: Any,
+        from endpointURL: URL?,
+        referenceDate: Date
+    ) -> ParsedMileageSnapshot? {
+        guard let root = jsonObject as? [String: Any] else { return nil }
+        let data = (root["data"] as? [String: Any]) ?? root
+        let member = (data["member"] as? [String: Any])
+            ?? (data["memberInfo"] as? [String: Any])
+            ?? data
+
+        // Extract spendable AMC miles only; ignore `premiumPoint`, `skyCoin`, and `lifetimeMiles`.
+        let balance = AirlineAdapterParsingHelpers.number(from: member["mileBalance"])
+            ?? AirlineAdapterParsingHelpers.number(from: member["availableMiles"])
+            ?? AirlineAdapterParsingHelpers.number(from: member["currentMiles"])
+            ?? AirlineAdapterParsingHelpers.number(from: member["mileageBalance"])
+            ?? AirlineAdapterParsingHelpers.number(from: member["totalMiles"])
+            ?? AirlineAdapterParsingHelpers.number(from: member["miles"])
+
+        let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
+            AirlineAdapterParsingHelpers.string(from: member["amcNumber"])
+                ?? AirlineAdapterParsingHelpers.string(from: member["customerNumber"])
+                ?? AirlineAdapterParsingHelpers.string(from: member["memberNo"])
+                ?? AirlineAdapterParsingHelpers.string(from: member["membershipNumber"])
+        )
+
+        let rawTier = AirlineAdapterParsingHelpers.string(from: member["serviceStatus"])
+            ?? AirlineAdapterParsingHelpers.string(from: member["statusCode"])
+            ?? AirlineAdapterParsingHelpers.string(from: member["memberStatus"])
+            ?? AirlineAdapterParsingHelpers.string(from: member["tierCode"])
+            ?? AirlineAdapterParsingHelpers.string(from: member["tierName"])
+        let tierName = rawTier.flatMap(mapStatus)
+
+        var batches: [ParsedMileageExpiryBatch] = []
+        let expiryLists = [
+            member["expiringMilesList"],
+            member["expirationList"],
+            member["expireList"],
+            member["monthlyExpiryList"],
+            member["mileageExpiry"],
+            data["expiringMilesList"],
+            data["expirationList"]
+        ]
+        for candidate in expiryLists {
+            if let rows = candidate as? [[String: Any]] {
+                for row in rows {
+                    guard let date = AirlineMileageSMSExtractor.parseExpiryDate(
+                        fromValue: row["expireDate"] ?? row["expiryDate"] ?? row["expirationDate"] ?? row["expireMonth"] ?? row["month"],
+                        referenceDate: referenceDate
+                    ),
+                    let miles = AirlineAdapterParsingHelpers.number(
+                        from: row["expireMiles"] ?? row["expiringMiles"] ?? row["expiryMiles"] ?? row["miles"] ?? row["mileage"] ?? row["amount"]
+                    ),
+                    miles > 0, miles <= 100_000_000 else { continue }
+                    batches.append(ParsedMileageExpiryBatch(expireDate: date, milesAmount: miles, note: "ANA 里程月度到期批次"))
+                }
+            }
+        }
+
+        let snap = ParsedMileageSnapshot(
+            issuerName: issuerName,
+            programName: "ANA Mileage Club",
+            tierName: tierName,
+            memberNumberMasked: memberMasked,
+            availableBalance: balance,
+            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
+        )
+        return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
+    }
+
+    private func mapStatus(_ raw: String) -> String? {
+        let upper = raw.uppercased()
+        if upper.contains("DIA") || upper.contains("钻石") { return "钻石卡" }
+        if upper.contains("PLT") || upper.contains("PLATINUM") || upper.contains("白金") { return "白金卡" }
+        if upper.contains("BRZ") || upper.contains("BRONZE") || upper.contains("铜") { return "铜卡" }
+        if upper.contains("SFC") { return "SFC 会员" }
+        if upper == "AMC" || upper == "GENERAL" || upper == "REGULAR" || upper == "STANDARD" { return "普卡" }
+        return raw.count <= 12 ? raw : nil
+    }
+}
+
+// MARK: - 9. Generic Fallback Adapter (Custom Airlines)
 
 public struct GenericAirlineMileageAdapter: AirlineMileageAdapter {
     public let issuerName: String

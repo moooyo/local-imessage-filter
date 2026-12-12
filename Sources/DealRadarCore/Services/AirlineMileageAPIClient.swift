@@ -183,6 +183,45 @@ public enum AirlineDirectAPIRefreshOutcome: Sendable {
     case failed(String)
 }
 
+public struct MileageBatchRefreshSummary: Equatable, Sendable {
+    public let attemptedCount: Int
+    public let succeededCount: Int
+    public let expiredCount: Int
+    public let failedCount: Int
+    public let skippedCount: Int
+
+    public init(
+        attemptedCount: Int = 0,
+        succeededCount: Int = 0,
+        expiredCount: Int = 0,
+        failedCount: Int = 0,
+        skippedCount: Int = 0
+    ) {
+        self.attemptedCount = attemptedCount
+        self.succeededCount = succeededCount
+        self.expiredCount = expiredCount
+        self.failedCount = failedCount
+        self.skippedCount = skippedCount
+    }
+
+    public var toastSummary: String {
+        if attemptedCount == 0 {
+            return "暂无已保存登录 Token 的航司可刷新"
+        }
+        var parts: [String] = []
+        if succeededCount > 0 {
+            parts.append("成功刷新 \(succeededCount) 家")
+        }
+        if expiredCount > 0 {
+            parts.append("\(expiredCount) 家需重新登录")
+        }
+        if failedCount > 0 {
+            parts.append("\(failedCount) 家请求失败")
+        }
+        return "批量直连 API：\(parts.joined(separator: "，"))"
+    }
+}
+
 /// Direct, zero-WebView `URLSession` client that replays captured official airline mileage/expiry APIs
 /// using device-local Keychain tokens & cookies. Falls back to prompting WebView login only when
 /// no API credential exists yet or the airline returns 401/403/session-expired.
@@ -196,8 +235,22 @@ public enum AirlineMileageAPIClient {
         "x-access-token", "x-csrf-token", "x-xsrf-token", "csrf-token", "skypearl-csrf",
         "x-requested-with", "accept", "accept-language", "origin", "referer", "content-type",
         "channel", "channelno", "client-type", "clientversion", "versioncode", "blackbox",
+        "client_id", "client_secret", "x-api-key",
         "app-id", "appid", "x-channel", "x-client"
     ]
+
+    /// Returns `true` when an authenticated credential is eligible for a scheduled background direct API refresh
+    /// (i.e. has runnable endpoints and either has never refreshed directly or has exceeded `intervalHours`).
+    public static func isDueForScheduledRefresh(
+        credential: AirlineAuthSessionCredential,
+        intervalHours: Int,
+        now: Date = Date()
+    ) -> Bool {
+        guard credential.hasDirectAPIEndpoints else { return false }
+        let clampedHours = max(1, min(48, intervalHours))
+        guard let last = credential.lastDirectRefreshAt else { return true }
+        return now.timeIntervalSince(last) >= Double(clampedHours) * 3600.0
+    }
 
     public static func sanitizeCapturedHeaders(_ rawHeaders: [String: String]) -> [String: String] {
         var out: [String: String] = [:]
@@ -327,10 +380,14 @@ public enum AirlineMileageAPIClient {
                     authFailureDetected = true
                     continue
                 }
-                if let finalURL = http.url?.absoluteString.lowercased(),
-                   finalURL.contains("login") || finalURL.contains("signin") || finalURL.contains("passport") || finalURL.contains("oauth") {
-                    authFailureDetected = true
-                    continue
+                if let respURL = http.url {
+                    let wasRedirected = respURL.host?.lowercased() != url.host?.lowercased()
+                        || respURL.path.lowercased() != url.path.lowercased()
+                    let finalURL = respURL.absoluteString.lowercased()
+                    if wasRedirected && (finalURL.contains("login") || finalURL.contains("signin") || finalURL.contains("passport") || finalURL.contains("oauth")) {
+                        authFailureDetected = true
+                        continue
+                    }
                 }
                 guard (200...299).contains(http.statusCode),
                       let text = String(data: data, encoding: .utf8) else {
