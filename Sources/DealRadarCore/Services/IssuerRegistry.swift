@@ -568,6 +568,10 @@ public enum IssuerRegistry {
             ("hxb.com.cn", "华夏银行"),
             ("ghbank.com.cn", "华兴银行"),
             ("/huaxing/", "华兴银行"),
+            ("nbcb.cn", "宁波银行"),
+            ("nbcb.com.cn", "宁波银行"),
+            ("alipayplus.com", "AlipayHK"),
+            ("alipayhk.com", "AlipayHK"),
             ("cup.com.cn", "中国银联"),
             ("95516.com", "中国银联"),
             ("csair.com", "中国南方航空"),
@@ -583,12 +587,15 @@ public enum IssuerRegistry {
             if let entry = matchKnownIssuer(rawIssuer: rule.canonical) {
                 return entry
             }
+            let resolved = resolve(rawIssuer: rule.canonical, modelDomain: .bank)
+            return CanonicalIssuer(canonicalName: resolved.issuerName, domain: resolved.domain, aliases: [], smsShortcodes: [])
         }
         return nil
     }
 
     /// Resolves a raw model-emitted issuer string into a canonical institution name and domain.
-    /// Unknown institutions pass through untouched so the system stays open-world.
+    /// Unknown institutions pass through untouched so the system stays open-world, while explicit bank/airline
+    /// suffixes still align to `.bank` / `.airline` (e.g., "宁波银行" is never misfiled under `.payment`).
     public static func resolve(
         rawIssuer: String,
         modelDomain: DealDomain
@@ -599,6 +606,20 @@ public enum IssuerRegistry {
         }
         if let known = matchKnownIssuer(rawIssuer: trimmed) {
             return (known.canonicalName, known.domain)
+        }
+        let lowered = trimmed.lowercased()
+        if trimmed.hasSuffix("银行")
+            || trimmed.hasSuffix("銀行")
+            || trimmed.hasSuffix("农商行")
+            || trimmed.hasSuffix("信用社")
+            || lowered.hasSuffix(" bank") {
+            return (trimmed, .bank)
+        }
+        if trimmed.hasSuffix("航空")
+            || trimmed.hasSuffix("航司")
+            || lowered.contains("airlines")
+            || lowered.contains("airways") {
+            return (trimmed, .airline)
         }
         return (trimmed, modelDomain)
     }

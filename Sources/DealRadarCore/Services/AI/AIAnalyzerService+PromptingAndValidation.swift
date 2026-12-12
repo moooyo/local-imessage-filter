@@ -136,7 +136,7 @@ extension AIAnalyzerService {
             switch domain {
             case .bank: "商业银行(bank)"
             case .cardNetwork: "卡组织(cardNetwork: 运通/Visa/万事达/JCB/银联)"
-            case .payment: "支付平台(payment: 微信支付/支付宝/云闪付/抖音支付/京东支付/美团支付/Apple Pay)"
+            case .payment: "支付平台(payment: 微信支付/支付宝/AlipayHK/云闪付/抖音支付/京东支付/美团支付/Apple Pay)"
             case .airline: "航空公司(airline)"
             }
         }.joined(separator: "、")
@@ -357,6 +357,40 @@ extension AIAnalyzerService {
             }
         }
 
+        // Single-bank co-branded card attribution: when a model files a bank-specific card offer (e.g. "平安车主卡，万事达好一点 / 每月300-60加油券")
+        // under the card network (`万事达`/`Visa`/`中国银联`), promote it to the issuing bank unless the sender is a card-network shortcode
+        // or the text explicitly describes a multi-bank / network-wide campaign.
+        if effectiveIsDeal
+            && resolvedDomain == .cardNetwork
+            && groundingHints.senderIssuer?.domain != .cardNetwork {
+            let fullBody = "\(title)\n\(benefitSummary)\n\(input.text)\n\(ocrText)"
+            let isNetworkWideOffer = fullBody.range(
+                of: #"(?:所有|任意|各大银行|各银行|各行|境内发行|全网|发行的\s*(?:银联|Visa|万事达|运通|JCB))"#,
+                options: [.regularExpression, .caseInsensitive]
+            ) != nil
+            if !isNetworkWideOffer {
+                let bankCardPattern = #"(?:平安|招行|招商|工行|工商|建行|建设|农行|农业|中行|中国银行|交行|交通|广发|兴业|中信|浦发|光大|民生|华夏|邮储|汇丰|渣打|花旗|恒生|东亚|宁波|北京|上海|南京|杭州|江苏)(?:银行)?[^\n，,。；;]{0,6}(?:车主卡|信用卡|白金卡|金卡|普卡|钻卡|世界卡|黑金卡|联名卡|借记卡|储蓄卡|卡)"#
+                let promotedBank: CanonicalIssuer? = {
+                    if let inTitle = IssuerRegistry.findFirstKnownIssuer(in: title), inTitle.domain == .bank {
+                        return inTitle
+                    }
+                    if let inBenefit = IssuerRegistry.findFirstKnownIssuer(in: benefitSummary), inBenefit.domain == .bank {
+                        return inBenefit
+                    }
+                    if let range = "\(input.text)\n\(ocrText)".range(of: bankCardPattern, options: .regularExpression),
+                       let matched = IssuerRegistry.findFirstKnownIssuer(in: String("\(input.text)\n\(ocrText)"[range])),
+                       matched.domain == .bank {
+                        return matched
+                    }
+                    return nil
+                }()
+                if let promotedBank {
+                    normalizedIssuer = promotedBank.canonicalName
+                    resolvedDomain = .bank
+                }
+            }
+        }
+
         // Reject anonymous/generic/group-name/transit-card/telecom-carrier issuers AFTER deterministic recovery.
         let stillIsWeChatGroupName: Bool = {
             guard isWeChatGroupNameIssuer,
@@ -449,19 +483,35 @@ extension AIAnalyzerService {
             effectiveReason = "所属类别「\(resolvedDomain.displayName)」当前未开启关注"
         }
 
+        let qrPayloadSet = Set(
+            detectedQRCodes
+                .map { $0.payload.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        func isSubsumedByQR(_ link: String) -> Bool {
+            let lowered = link.lowercased()
+            return qrPayloadSet.contains(where: { $0 == lowered || $0.hasPrefix(lowered) })
+        }
         var normalizedLinks = links
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && $0.contains(".") && !Self.isPlaceholderURL($0) }
+            .filter { !$0.isEmpty && $0.contains(".") && !Self.isPlaceholderURL($0) && !isSubsumedByQR($0) }
         // Deterministically backfill verbatim URLs present in the source SMS/OCR when the deal is confirmed
         // and a small model omitted the link from `links` (zero hallucination risk: extracted verbatim from source).
         if effectiveIsDeal {
             var seenLinks = Set(normalizedLinks.map { $0.lowercased() })
             for verbatimURL in groundingHints.extractedURLs where !Self.isPlaceholderURL(verbatimURL) {
                 let key = verbatimURL.lowercased()
+                if isSubsumedByQR(key) { continue }
                 if seenLinks.insert(key).inserted {
                     normalizedLinks.append(verbatimURL)
                 }
             }
+        }
+        // Drop any shorter OCR-wrapped or truncated link prefix subsumed by a longer verbatim link in the same message.
+        let allLoweredLinks = normalizedLinks.map { $0.lowercased() }
+        normalizedLinks = normalizedLinks.filter { link in
+            let lowered = link.lowercased()
+            return !allLoweredLinks.contains(where: { $0.count > lowered.count && $0.hasPrefix(lowered) })
         }
         let linkSet = Set(normalizedLinks.map { $0.lowercased() })
 
@@ -840,6 +890,22 @@ extension AIAnalyzerService {
     public static func isPureTransactionNotification(sender: String, text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
+
+        // 0. Settled WeChat Pay / payment-platform receipt cards (e.g. "标题：已支付¥146.20 / 使用中信银行信用卡(3446)支付¥146.20 / 优惠中信10元立减金优惠10.00元").
+        // Even though the already-applied receipt line mentions "优惠/立减金", this is a past payment receipt — NOT a future offer or expiry alert.
+        let isSettledPaymentReceiptCard = trimmed.range(
+            of: #"标题：\s*(?:已支付|付款成功|支付成功|微信支付凭证|交易成功)"#,
+            options: .regularExpression
+        ) != nil
+        if isSettledPaymentReceiptCard {
+            let hasFutureActionableOfferCue = trimmed.range(
+                of: #"(?:即将过期|到期提醒|即将失效|待领取|待领|免费领|领券|领取|报名|达标|抽奖|活动期|满\d+(?:\.\d+)?元?[减返])"#,
+                options: .regularExpression
+            ) != nil
+            if !hasFutureActionableOfferCue {
+                return true
+            }
+        }
 
         // 1. Any explicit deal / reward / discount / campaign / perk / mileage cue disqualifies pure-transaction rejection.
         let dealCuePattern = #"(?:优惠|满减|立减|随机减|满\d+(?:\.\d+)?元?[减返]|立减金|刷卡金|消费金|红包|返现|返利|代金券|优惠券|抵扣券|免单|免费领|领取|领券|抽奖|中奖|达标|报名|活动|特惠|补贴|免息|多倍积分|双倍积分|翻倍|赠|送|礼遇|权益|贵宾厅|接送机|折扣|\d+(?:\.\d+)?折|里程|cash\s*back|statement\s*credit|rebate|voucher|coupon|bonus\s*(?:points|miles)|reward|offer|promo|discount)"#

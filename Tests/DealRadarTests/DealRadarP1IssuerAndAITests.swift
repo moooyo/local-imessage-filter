@@ -806,4 +806,178 @@ struct DealRadarP1IssuerAndAITests {
         #expect(merged.dealToPersist?.associatedSources.contains(where: { $0.sourceMessageID == "wx:group2:201" }) == true)
         #expect(deals[0].associatedSources.contains(where: { $0.sourceMessageID == "wx:group2:201" }) == true)
     }
+
+    @Test("Live Apple AI hardening: open-world bank domain alignment, WeChat Pay receipt guard, URL boundary verification, co-brand bank priority, and AlipayHK/NBCB hosts")
+    func liveAppleAIHardeningGuards() {
+        // 1. Open-world bank/airline domain alignment & new official hosts.
+        #expect(IssuerRegistry.resolve(rawIssuer: "宁波银行", modelDomain: .payment) == ("宁波银行", .bank))
+        #expect(IssuerRegistry.resolve(rawIssuer: "南京银行", modelDomain: .payment) == ("南京银行", .bank))
+        #expect(IssuerRegistry.resolve(rawIssuer: "新加坡航空", modelDomain: .payment) == ("新加坡航空", .airline))
+        #expect(IssuerRegistry.matchOfficialURLHost(in: "https://qr.alipayplus.com/28166616")?.canonicalName == "AlipayHK")
+        #expect(IssuerRegistry.matchOfficialURLHost(in: "https://qr.alipayplus.com/28166616")?.domain == .payment)
+        #expect(IssuerRegistry.matchOfficialURLHost(in: "http://nbcb.cn/pWUD4V")?.canonicalName == "宁波银行")
+        #expect(IssuerRegistry.matchOfficialURLHost(in: "http://nbcb.cn/pWUD4V")?.domain == .bank)
+
+        // 2. Settled WeChat Pay receipt card rejected even when listing applied discount, while expiry alert stays allowed.
+        let wechatReceipt = """
+        【微信订阅号：微信支付】
+        标题：已支付¥146.20
+        摘要：使用中信银行信用卡(3446)支付¥146.20
+        优惠中信10元立减金优惠10.00元
+        链接：https://tenpay.wechatpay.cn/cgi-bin/mmpayweb-bin/jumpuserroll?trans_id=4500000609
+        """
+        #expect(AIAnalyzerService.isPureTransactionNotification(sender: "微信支付", text: wechatReceipt) == true)
+
+        let wechatExpiryAlert = """
+        【微信订阅号：微信支付】
+        标题：有微信支付优惠券即将过期
+        摘要：券名称奥乐齐【摇优惠】优惠说明10元满减券 过期时间2026年12月15日
+        """
+        #expect(AIAnalyzerService.isPureTransactionNotification(sender: "微信支付", text: wechatExpiryAlert) == false)
+
+        // 3. URL boundary verification rejects 3B truncated & query-stripped prefixes while accepting exact full URLs.
+        let sourceWithFullURL = "详情请见 https://syx6.dmsp.ccb.com/e/ccb_gjb/otbe0IBwk?inviteUserId=67ea9c 以及 https://ccb.com/promo."
+        let linkCheck = DeduplicationService.verifyActionEntries(
+            [
+                ActionEntry(kind: .link, label: "活动链接", value: "https://syx6.dmsp.ccb.com/e/cc"),
+                ActionEntry(kind: .link, label: "活动链接", value: "https://syx6.dmsp.ccb.com/e/ccb_gjb/otbe0IBwk"),
+                ActionEntry(kind: .link, label: "活动链接", value: "https://syx6.dmsp.ccb.com/e/ccb_gjb/otbe0IBwk?inviteUserId=67ea9c"),
+                ActionEntry(kind: .link, label: "活动链接", value: "https://ccb.com/promo")
+            ],
+            sourceText: sourceWithFullURL,
+            ocrText: ""
+        )
+        #expect(linkCheck.entries[0].verifiedInSource == false)
+        #expect(linkCheck.entries[1].verifiedInSource == false)
+        #expect(linkCheck.entries[2].verifiedInSource == true)
+        #expect(linkCheck.entries[3].verifiedInSource == true)
+
+        // 4. Single-bank co-branded card ("平安车主卡，万事达好一点") promotes from cardNetwork -> issuing bank,
+        //    while genuine network-wide offers stay under cardNetwork.
+        let analyzer = AIAnalyzerService()
+        let settings = AppSettings()
+        let pabInput = DealAnalysisInput(
+            sender: "羊毛群",
+            text: "[1] [附图片]\n[2] 平安车主卡，万事达好一点\n[3] 每个月300-60加油券，可以充中石化",
+            sourceKind: .wechat
+        )
+        let pabFinal = analyzer.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "campaign",
+            recurrenceRaw: "monthly",
+            recurrenceNote: "每月",
+            progressUnitRaw: "cny",
+            targetValue: 300,
+            tiersSummary: [],
+            rewardDescription: "60元加油券",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.9,
+            reason: "车主卡加油满减",
+            domainRaw: "card_network",
+            issuerRaw: "万事达",
+            title: "万事达车主卡每月满300减60加油券",
+            benefitSummary: "每月300-60元加油券，可充中石化",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "",
+            rawTimeText: "",
+            codes: [],
+            links: [],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: pabInput,
+            ocrText: "",
+            settings: settings,
+            providerName: "Test"
+        )
+        #expect(pabFinal.isDeal == true)
+        #expect(pabFinal.issuerName == "平安银行")
+        #expect(pabFinal.domain == .bank)
+
+        let networkWideInput = DealAnalysisInput(
+            sender: "95516",
+            text: "【中国银联】所有境内发行银联信用卡境外消费满1000返50元",
+            sourceKind: .messages
+        )
+        let networkWideFinal = analyzer.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "campaign",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "cny",
+            targetValue: 1000,
+            tiersSummary: [],
+            rewardDescription: "50元返现",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.9,
+            reason: "银联全网活动",
+            domainRaw: "card_network",
+            issuerRaw: "中国银联",
+            title: "银联境外消费满1000返50元",
+            benefitSummary: "满1000返50元",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "",
+            rawTimeText: "",
+            codes: [],
+            links: [],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: networkWideInput,
+            ocrText: "",
+            settings: settings,
+            providerName: "Test"
+        )
+        #expect(networkWideFinal.issuerName == "中国银联")
+        #expect(networkWideFinal.domain == .cardNetwork)
+
+        // 5. OCR line-wrapped truncated URL prefix (`.../e/cc`) is dropped when subsumed by full decoded QR URL.
+        let qrWrapInput = DealAnalysisInput(
+            sender: "羊毛群",
+            text: "建行湘江支行尊享有礼活动",
+            imageURLs: [URL(fileURLWithPath: "/tmp/ccb_qr.jpg")],
+            sourceKind: .wechat
+        )
+        let qrWrapFinal = analyzer.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "campaign",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "cny",
+            targetValue: 600,
+            tiersSummary: [],
+            rewardDescription: "500元立减金",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.9,
+            reason: "建行消费达标活动",
+            domainRaw: "bank",
+            issuerRaw: "中国建设银行",
+            title: "建行湘江支行尊享有礼",
+            benefitSummary: "满600领500元立减金",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "",
+            rawTimeText: "",
+            codes: [],
+            links: ["https://syx6.dmsp.ccb.com/e/cc"],
+            participationGuide: "",
+            detectedQRCodes: [
+                DetectedQRCode(payload: "https://syx6.dmsp.ccb.com/e/ccb_gjb/j1WuhPwmIepltSpTeONDkw", imagePath: "/tmp/ccb_qr.jpg")
+            ],
+            input: qrWrapInput,
+            ocrText: "活动链接：https://syx6.dmsp.ccb.com/e/cc\nb_gjb/j1WuhPwmIepltSpTeONDkw",
+            settings: settings,
+            providerName: "Test"
+        )
+        let linkActions = qrWrapFinal.actionEntries.filter { $0.kind == .link }
+        let qrActions = qrWrapFinal.actionEntries.filter { $0.kind == .qrCode }
+        #expect(linkActions.isEmpty)
+        #expect(qrActions.map(\.value) == ["https://syx6.dmsp.ccb.com/e/ccb_gjb/j1WuhPwmIepltSpTeONDkw"])
+    }
 }

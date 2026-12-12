@@ -74,9 +74,22 @@ public enum DeduplicationService {
                 let strippedScheme = needle
                     .replacingOccurrences(of: "https://", with: "")
                     .replacingOccurrences(of: "http://", with: "")
-                matched = haystack.contains(needle)
-                    || compactHaystack.contains(needle.replacingOccurrences(of: " ", with: ""))
-                    || haystack.contains(strippedScheme)
+                func hasExactURLBoundary(_ candidate: String, in target: String) -> Bool {
+                    guard !candidate.isEmpty else { return false }
+                    let escaped = NSRegularExpression.escapedPattern(for: candidate)
+                    // Reject truncated URL prefixes (e.g. `.../e/cc` matching inside `.../e/ccb_gjb/...` or
+                    // query-stripped prefixes matching inside `...?inviteUserId=...`), while still allowing
+                    // trailing sentence punctuation such as `https://ccb.com/promo.` followed by whitespace/EOF.
+                    let pattern = "\(escaped)(?![A-Za-z0-9_\\-/%?&=#+~:@])(?!(?:\\.[A-Za-z0-9_\\-/]))"
+                    guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+                        return target.contains(candidate)
+                    }
+                    let range = NSRange(target.startIndex..<target.endIndex, in: target)
+                    return regex.firstMatch(in: target, range: range) != nil
+                }
+                matched = hasExactURLBoundary(needle, in: haystack)
+                    || hasExactURLBoundary(needle.replacingOccurrences(of: " ", with: ""), in: compactHaystack)
+                    || hasExactURLBoundary(strippedScheme, in: haystack)
             } else if trimmed.unicodeScalars.allSatisfy({ $0.isASCII }) {
                 let escaped = NSRegularExpression.escapedPattern(for: trimmed)
                 let pattern = "(?<![A-Za-z0-9])\(escaped)(?![A-Za-z0-9])"
