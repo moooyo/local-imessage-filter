@@ -77,37 +77,37 @@ public enum IssuerRegistry {
         CanonicalIssuer(
             canonicalName: "招商银行",
             domain: .bank,
-            aliases: ["招行", "招行信用卡", "招商银行信用卡", "掌上生活", "cmb", "cmbchina"],
+            aliases: ["招行", "招银", "招行信用卡", "招商银行信用卡", "掌上生活", "cmb", "cmbchina"],
             smsShortcodes: ["95555"]
         ),
         CanonicalIssuer(
             canonicalName: "中国工商银行",
             domain: .bank,
-            aliases: ["工商银行", "工行", "工行信用卡", "工银", "工银e生活", "icbc"],
+            aliases: ["工商银行", "工行", "工行信用卡", "工商信用卡", "工银", "工银信用卡", "工银e生活", "icbc"],
             smsShortcodes: ["95588"]
         ),
         CanonicalIssuer(
             canonicalName: "中国建设银行",
             domain: .bank,
-            aliases: ["建设银行", "建行", "建行信用卡", "龙卡", "建行生活", "ccb"],
+            aliases: ["建设银行", "建行", "建银", "建行信用卡", "龙卡", "建行生活", "ccb"],
             smsShortcodes: ["95533"]
         ),
         CanonicalIssuer(
             canonicalName: "中国农业银行",
             domain: .bank,
-            aliases: ["农业银行", "农行", "农行信用卡", "中国农业银行信用卡", "abc"],
+            aliases: ["农业银行", "农行", "农银", "掌银", "农行信用卡", "中国农业银行信用卡", "abc"],
             smsShortcodes: ["95599"]
         ),
         CanonicalIssuer(
             canonicalName: "中国银行",
             domain: .bank,
-            aliases: ["中行", "中行信用卡", "中国银行信用卡", "缤纷生活", "boc"],
+            aliases: ["中行", "中银", "中行信用卡", "中国银行信用卡", "缤纷生活", "boc"],
             smsShortcodes: ["95566"]
         ),
         CanonicalIssuer(
             canonicalName: "交通银行",
             domain: .bank,
-            aliases: ["交行", "交行信用卡", "买单吧", "bankcomm", "bocom"],
+            aliases: ["交行", "交银", "交行信用卡", "买单吧", "bankcomm", "bocom"],
             smsShortcodes: ["95559"]
         ),
         CanonicalIssuer(
@@ -423,6 +423,25 @@ public enum IssuerRegistry {
             }
         }
         return nil
+    }
+
+    /// Returns true if `raw` names a transit card / recharge target (e.g., Octopus, Suica) rather than a funding issuer.
+    public static func isTransitCardChannel(_ raw: String) -> Bool {
+        let key = normalizeKey(raw)
+        guard !key.isEmpty else { return false }
+        let transitTokens = [
+            "八达通", "八達通", "octopus", "西瓜卡", "suica", "pasmo", "icoca",
+            "上海交通卡", "北京一卡通", "岭南通", "羊城通", "深圳通", "交通卡"
+        ]
+        return transitTokens.contains(where: { key == $0 || key.contains($0) })
+    }
+
+    /// Returns true if `raw` names a mobile telecom carrier (non-target domain).
+    public static func isTelecomCarrier(_ raw: String) -> Bool {
+        let key = normalizeKey(raw)
+        guard !key.isEmpty else { return false }
+        let carriers = ["中国联通", "联通", "中国移动", "移动", "中国电信", "电信", "中国广电"]
+        return carriers.contains(key)
     }
 
     /// Resolves a raw issuer string against the canonical registry, returning `nil` when unseen.

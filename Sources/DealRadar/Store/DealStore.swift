@@ -94,7 +94,13 @@ public final class DealStore {
         }
     }
     public var settings: AppSettings = AppSettings()
-    public var userCards: [UserCard] = []
+    public var userCards: [UserCard] = [] {
+        didSet {
+            if onlyMyCardIssuers && oldValue != userCards {
+                restartDealSummariesObservation(debounced: false)
+            }
+        }
+    }
 
     // MARK: - Query & Selection State
 
@@ -128,6 +134,11 @@ public final class DealStore {
             }
         }
     }
+    private static let regionFilterModeKey = "com.dealradar.macos.regionFilter.mode"
+    private static let regionFilterNameKey = "com.dealradar.macos.regionFilter.name"
+    private static let regionFilterIncludeNationalKey = "com.dealradar.macos.regionFilter.includeNational"
+    private static let onlyMyCardIssuersKey = "com.dealradar.macos.onlyMyCardIssuers"
+
     public var sourceFilter: DealSourceFilter? {
         didSet {
             if oldValue != sourceFilter {
@@ -135,11 +146,61 @@ public final class DealStore {
             }
         }
     }
-    public var regionFilter: DealRegionFilter = .all {
+    public var regionFilter: DealRegionFilter = DealStore.loadPersistedRegionFilter() {
         didSet {
             if oldValue != regionFilter {
+                Self.savePersistedRegionFilter(regionFilter)
                 restartDealSummariesObservation(debounced: false)
             }
+        }
+    }
+    public var onlyMyCardIssuers: Bool = UserDefaults.standard.bool(forKey: DealStore.onlyMyCardIssuersKey) {
+        didSet {
+            if oldValue != onlyMyCardIssuers {
+                UserDefaults.standard.set(onlyMyCardIssuers, forKey: Self.onlyMyCardIssuersKey)
+                restartDealSummariesObservation(debounced: false)
+            }
+        }
+    }
+
+    public var myCardBankIssuers: Set<String> {
+        Set(
+            userCards
+                .filter(\.isActive)
+                .map { IssuerRegistry.canonicalName(for: $0.issuerName) }
+                .filter { !$0.isEmpty }
+        )
+    }
+
+    private static func loadPersistedRegionFilter() -> DealRegionFilter {
+        let defaults = UserDefaults.standard
+        switch defaults.string(forKey: regionFilterModeKey) {
+        case "nationalOnly":
+            return .nationalOnly
+        case "region":
+            if let name = defaults.string(forKey: regionFilterNameKey), !name.isEmpty {
+                let includeNat = defaults.object(forKey: regionFilterIncludeNationalKey) as? Bool ?? true
+                return .region(name: name, includeNational: includeNat)
+            }
+            return .all
+        default:
+            return .all
+        }
+    }
+
+    private static func savePersistedRegionFilter(_ filter: DealRegionFilter) {
+        let defaults = UserDefaults.standard
+        switch filter {
+        case .all:
+            defaults.set("all", forKey: regionFilterModeKey)
+            defaults.removeObject(forKey: regionFilterNameKey)
+        case .nationalOnly:
+            defaults.set("nationalOnly", forKey: regionFilterModeKey)
+            defaults.removeObject(forKey: regionFilterNameKey)
+        case .region(let name, let includeNational):
+            defaults.set("region", forKey: regionFilterModeKey)
+            defaults.set(name, forKey: regionFilterNameKey)
+            defaults.set(includeNational, forKey: regionFilterIncludeNationalKey)
         }
     }
     public var offerKindFilter: OfferKind? {
@@ -412,14 +473,20 @@ public final class DealStore {
     }
 
     private func currentListQuery() -> DealListQuery {
-        DealListQuery(
+        let allowedBanks: Set<String>? = {
+            guard onlyMyCardIssuers, !isIssuerDestination else { return nil }
+            let banks = myCardBankIssuers
+            return banks.isEmpty ? nil : banks
+        }()
+        return DealListQuery(
             destination: selectedDestination,
             searchQuery: searchQuery,
             sortOrder: sortOrder,
             sourceFilter: sourceFilter,
             regionFilter: regionFilter,
             offerKindFilter: supportsOfferKindFilter ? offerKindFilter : nil,
-            hideCompletedInOverview: hideCompletedInOverview
+            hideCompletedInOverview: hideCompletedInOverview,
+            allowedBankIssuers: allowedBanks
         )
     }
 
@@ -792,11 +859,13 @@ public final class DealStore {
             || regionFilter.isActive
             || offerKindFilter != nil
             || hideCompletedInOverview
+            || onlyMyCardIssuers
         searchQuery = ""
         sourceFilter = nil
         regionFilter = .all
         offerKindFilter = nil
         hideCompletedInOverview = false
+        onlyMyCardIssuers = false
 
         if selectedDestination != destination {
             selectedDestination = destination

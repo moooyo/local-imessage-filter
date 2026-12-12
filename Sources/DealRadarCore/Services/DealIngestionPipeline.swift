@@ -61,7 +61,7 @@ public enum DealIngestionPipeline {
             needsReview: result.needsReview,
             aiReason: result.reason,
             lifecycle: initialLifecycle,
-            isRead: false,
+            isRead: now.timeIntervalSince(input.receivedAt) > 24 * 3600,
             sourceKind: input.sourceKind,
             sender: input.sender,
             sourceMessageID: input.sourceMessageID,

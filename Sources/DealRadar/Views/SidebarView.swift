@@ -16,6 +16,29 @@ struct SidebarView: View {
 /// preventing rapid progress ticks from invalidating macOS `NSOutlineView` constraints mid-layout.
 private struct SidebarListView: View {
     @Bindable var store: DealStore
+    @State private var showMoreBanks = false
+
+    private var bankPartition: (primary: [DynamicIssuerTab], overflow: [DynamicIssuerTab]) {
+        let all = store.dynamicBankTabs
+        guard all.count > 10 else { return (all, []) }
+        let selectedBankName: String? = {
+            if case .issuer(let domain, let name) = store.selectedDestination, domain == .bank {
+                return name
+            }
+            return nil
+        }()
+        var primary: [DynamicIssuerTab] = []
+        var overflow: [DynamicIssuerTab] = []
+        for (idx, tab) in all.enumerated() {
+            let keepInPrimary = tab.activeCount >= 3 || idx < 8 || tab.name == selectedBankName
+            if keepInPrimary {
+                primary.append(tab)
+            } else {
+                overflow.append(tab)
+            }
+        }
+        return (primary, overflow)
+    }
 
     var body: some View {
         List(selection: $store.selectedDestination) {
@@ -50,16 +73,21 @@ private struct SidebarListView: View {
             }
 
             if !store.dynamicBankTabs.isEmpty {
+                let partition = bankPartition
                 Section("银行") {
-                    ForEach(store.dynamicBankTabs) { tab in
-                        Label {
-                            Text(tab.name)
-                        } icon: {
-                            IssuerBrandBadge(issuerName: tab.name, domain: .bank, size: 18)
+                    ForEach(partition.primary) { tab in
+                        bankRow(tab)
+                    }
+                    if !partition.overflow.isEmpty {
+                        DisclosureGroup(isExpanded: $showMoreBanks) {
+                            ForEach(partition.overflow) { tab in
+                                bankRow(tab)
+                            }
+                        } label: {
+                            Text("更多银行（\(partition.overflow.count)）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                        .lineLimit(1)
-                        .badge(tab.activeCount)
-                        .tag(SidebarDestination.issuer(domain: .bank, name: tab.name))
                     }
                 }
             }
@@ -132,6 +160,17 @@ private struct SidebarListView: View {
             }
         }
         .listStyle(.sidebar)
+    }
+
+    private func bankRow(_ tab: DynamicIssuerTab) -> some View {
+        Label {
+            Text(tab.name)
+        } icon: {
+            IssuerBrandBadge(issuerName: tab.name, domain: .bank, size: 18)
+        }
+        .lineLimit(1)
+        .badge(tab.activeCount)
+        .tag(SidebarDestination.issuer(domain: .bank, name: tab.name))
     }
 }
 

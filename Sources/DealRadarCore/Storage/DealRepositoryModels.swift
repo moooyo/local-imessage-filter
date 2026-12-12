@@ -510,6 +510,9 @@ public struct DealListQuery: Equatable, Hashable, Sendable {
     public var regionFilter: DealRegionFilter
     public var offerKindFilter: OfferKind?
     public var hideCompletedInOverview: Bool
+    /// When non-nil, filters `.bank` deals to only canonical bank names held in the user's wallet
+    /// while leaving card-network, payment, and airline offers visible.
+    public var allowedBankIssuers: Set<String>?
 
     public init(
         destination: SidebarDestination = .pendingRewards,
@@ -518,7 +521,8 @@ public struct DealListQuery: Equatable, Hashable, Sendable {
         sourceFilter: DealSourceFilter? = nil,
         regionFilter: DealRegionFilter = .all,
         offerKindFilter: OfferKind? = nil,
-        hideCompletedInOverview: Bool = false
+        hideCompletedInOverview: Bool = false,
+        allowedBankIssuers: Set<String>? = nil
     ) {
         self.destination = destination
         self.searchQuery = searchQuery
@@ -527,6 +531,7 @@ public struct DealListQuery: Equatable, Hashable, Sendable {
         self.regionFilter = regionFilter
         self.offerKindFilter = offerKindFilter
         self.hideCompletedInOverview = hideCompletedInOverview
+        self.allowedBankIssuers = allowedBankIssuers
     }
 }
 

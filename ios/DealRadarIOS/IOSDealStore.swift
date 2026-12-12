@@ -41,12 +41,49 @@ public final class IOSDealStore {
             }
         }
     }
-    public var regionFilter: DealRegionFilter = .all {
+    private static let regionFilterModeKey = "com.dealradar.ios.regionFilter.mode"
+    private static let regionFilterNameKey = "com.dealradar.ios.regionFilter.name"
+    private static let regionFilterIncludeNationalKey = "com.dealradar.ios.regionFilter.includeNational"
+
+    public var regionFilter: DealRegionFilter = IOSDealStore.loadPersistedRegionFilter() {
         didSet {
             if oldValue != regionFilter {
+                Self.savePersistedRegionFilter(regionFilter)
                 restartRewardsObservation(debounced: false)
                 restartCampaignsObservation(debounced: false)
             }
+        }
+    }
+
+    private static func loadPersistedRegionFilter() -> DealRegionFilter {
+        let defaults = UserDefaults.standard
+        switch defaults.string(forKey: regionFilterModeKey) {
+        case "nationalOnly":
+            return .nationalOnly
+        case "region":
+            if let name = defaults.string(forKey: regionFilterNameKey), !name.isEmpty {
+                let includeNat = defaults.object(forKey: regionFilterIncludeNationalKey) as? Bool ?? true
+                return .region(name: name, includeNational: includeNat)
+            }
+            return .all
+        default:
+            return .all
+        }
+    }
+
+    private static func savePersistedRegionFilter(_ filter: DealRegionFilter) {
+        let defaults = UserDefaults.standard
+        switch filter {
+        case .all:
+            defaults.set("all", forKey: regionFilterModeKey)
+            defaults.removeObject(forKey: regionFilterNameKey)
+        case .nationalOnly:
+            defaults.set("nationalOnly", forKey: regionFilterModeKey)
+            defaults.removeObject(forKey: regionFilterNameKey)
+        case .region(let name, let includeNational):
+            defaults.set("region", forKey: regionFilterModeKey)
+            defaults.set(name, forKey: regionFilterNameKey)
+            defaults.set(includeNational, forKey: regionFilterIncludeNationalKey)
         }
     }
     public var sourceFilter: DealSourceFilter? {

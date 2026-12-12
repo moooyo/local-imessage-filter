@@ -15,6 +15,16 @@ extension DealStore {
         }
     }
 
+    public func markCurrentListAsRead() {
+        let unreadIDs = dealSummaries.filter { !$0.isRead }.map(\.id)
+        guard !unreadIDs.isEmpty else { return }
+        Task { [weak self, repository] in
+            if let count = try? await repository.markAllRead(ids: unreadIDs), count > 0 {
+                self?.showToast("已将 \(count) 条优惠标为已读")
+            }
+        }
+    }
+
     public func transitionDealLifecycle(
         _ dealID: UUID,
         to lifecycle: DealLifecycle,

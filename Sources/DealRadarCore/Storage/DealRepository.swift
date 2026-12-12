@@ -336,6 +336,29 @@ public actor DealRepository {
         }
     }
 
+    /// Batch-marks the specified deals as read in a single transaction.
+    @discardableResult
+    public func markAllRead(ids: [UUID]) async throws -> Int {
+        guard !ids.isEmpty else { return 0 }
+        let updatedIDs = try await dbPool.write { db -> [UUID] in
+            var changed: [UUID] = []
+            for id in ids {
+                try db.execute(
+                    sql: "UPDATE deals SET is_read = 1 WHERE id = ? AND is_read = 0",
+                    arguments: [id.uuidString]
+                )
+                if db.changesCount > 0 {
+                    changed.append(id)
+                }
+            }
+            return changed
+        }
+        if !updatedIDs.isEmpty {
+            broadcast(.dealsUpserted(ids: updatedIDs, origin: .localUser))
+        }
+        return updatedIDs.count
+    }
+
     @discardableResult
     public func softDeleteDeals(
         ids: [UUID],

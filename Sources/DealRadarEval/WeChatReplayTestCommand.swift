@@ -1080,4 +1080,131 @@ extension DealRadarEvalMain {
 
         print("=== Done: \(recoveredCount) new deals recovered, \(mergedCount) merged into existing, \(rejectedCount) still non-deals ===")
     }
+
+    /// Re-runs specific existing live `deals` UUIDs through the updated AI attribution pipeline,
+    /// printing BEFORE -> AFTER issuer/domain/verdict and optionally applying the updates/merges/deletions.
+    static func runRecheckDeals(args: [String]) async {
+        var idsArg = ""
+        var baseURL = "http://10.0.0.250:8080/v1"
+        var model = "qwen4-35b-a3b-custom-sc117-ud-iq4-xs"
+        var apply = false
+
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--ids":
+                i += 1
+                if i < args.count { idsArg = args[i] }
+            case "--base-url":
+                i += 1
+                if i < args.count { baseURL = args[i] }
+            case "--model":
+                i += 1
+                if i < args.count { model = args[i] }
+            case "--apply":
+                apply = true
+            default:
+                if idsArg.isEmpty && !args[i].hasPrefix("-") {
+                    idsArg = args[i]
+                }
+            }
+            i += 1
+        }
+
+        let targetIDs = idsArg
+            .split(separator: ",")
+            .compactMap { UUID(uuidString: String($0).trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard !targetIDs.isEmpty else {
+            print("Usage: DealRadarEval recheck-deals --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--apply]")
+            exit(1)
+        }
+
+        guard let dbURL = try? DatabaseContainer.defaultDatabaseURL(),
+              let repo = try? DealRepository(databaseURL: dbURL) else {
+            print("Failed to open DealRepository")
+            exit(1)
+        }
+
+        var settings = await repo.loadSettings()
+        settings.aiEngineMode = .cloudAPI
+        settings.cloudProvider = .openAICompatible
+        settings.cloudBaseURL = baseURL
+        settings.cloudModel = model
+        settings.cloudVisionStrategy = .ocrTextOnlyToCloud
+
+        let ai = AIAnalyzerService()
+        let allDeals = (try? await repo.loadAllDeals()) ?? []
+        let byID = Dictionary(uniqueKeysWithValues: allDeals.map { ($0.id, $0) })
+        var otherDeals = allDeals.filter { !targetIDs.contains($0.id) }
+
+        print("=== Recheck Deals (\(targetIDs.count) requested, apply=\(apply)) ===")
+        var updatedCount = 0
+        var mergedCount = 0
+        var deletedCount = 0
+
+        for id in targetIDs {
+            guard let deal = byID[id] else {
+                print("  [MISSING] \(id.uuidString)")
+                continue
+            }
+            let imageURLs = deal.imageFilePaths
+                .filter { FileManager.default.fileExists(atPath: $0) }
+                .map { URL(fileURLWithPath: $0) }
+            // Pass existing OCR text if image file was omitted or to keep exact fidelity.
+            let combinedText: String = {
+                if imageURLs.isEmpty && !deal.ocrText.isEmpty {
+                    return deal.rawText.isEmpty ? deal.ocrText : "\(deal.rawText)\n\n\(deal.ocrText)"
+                }
+                return deal.rawText
+            }()
+            let input = DealAnalysisInput(
+                sender: deal.sender,
+                text: combinedText,
+                imageURLs: imageURLs,
+                receivedAt: deal.discoveredAt,
+                sourceKind: deal.sourceKind,
+                sourceMessageID: deal.sourceMessageID
+            )
+            do {
+                let res = try await ai.analyze(input: input, settings: settings, skipStage1Triage: true)
+                if !res.isDeal {
+                    print("  [REJECT] \(deal.domain.rawValue)/\(deal.issuerName)「\(deal.title)」 ==> NOT DEAL (\(res.reason))")
+                    if apply {
+                        _ = try? await repo.softDeleteDeals(ids: [deal.id], origin: .maintenance)
+                        deletedCount += 1
+                    }
+                    continue
+                }
+                var updated = deal
+                updated.issuerName = res.issuerName
+                updated.domain = res.domain
+                updated.regionScope = res.regionScope
+                if !res.title.isEmpty { updated.title = res.title }
+                if !res.benefitSummary.isEmpty { updated.benefitSummary = res.benefitSummary }
+
+                if case .similarDeal(let existing) = DeduplicationService.findDuplicate(for: updated, in: otherDeals) {
+                    print("  [MERGE ] \(deal.domain.rawValue)/\(deal.issuerName)「\(deal.title)」 ==> \(res.domain.rawValue)/\(res.issuerName) (merged into「\(existing.title)」)")
+                    if apply {
+                        let merged = DeduplicationService.merge(incoming: updated, into: existing)
+                        _ = try? await repo.upsertLocalDeal(merged, origin: .maintenance)
+                        _ = try? await repo.softDeleteDeals(ids: [deal.id], origin: .maintenance)
+                        if let idx = otherDeals.firstIndex(where: { $0.id == existing.id }) {
+                            otherDeals[idx] = merged
+                        }
+                        mergedCount += 1
+                    }
+                } else {
+                    print("  [REATTR] \(deal.domain.rawValue)/\(deal.issuerName)「\(deal.title)」 ==> \(res.domain.rawValue)/\(res.issuerName) [\(res.regionScope)]「\(updated.title)」")
+                    otherDeals.append(updated)
+                    if apply {
+                        _ = try? await repo.upsertLocalDeal(updated, origin: .maintenance)
+                        updatedCount += 1
+                    }
+                }
+            } catch {
+                print("  [ERROR ] \(deal.issuerName)「\(deal.title)」: \(error.localizedDescription)")
+            }
+        }
+        print("=== Done: \(updatedCount) updated, \(mergedCount) merged, \(deletedCount) soft-deleted ===")
+    }
 }

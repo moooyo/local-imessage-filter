@@ -398,4 +398,241 @@ struct DealRadarRegionAndSourceChannelTests {
             Issue.record("Expected identical-title 12/31 vs 01/31 campaign pair to merge")
         }
     }
+
+    @Test("Funding-issuer attribution promotes transit cards and payment-channel bank offers to true issuing bank and blocks carriers/group names")
+    func fundingIssuerAttributionHardening() {
+        let ai = AIAnalyzerService()
+        let settings = AppSettings()
+
+        // 1. BOC Octopus/Suica top-up mistakenly emitted as 八达通 -> recovers to 中国银行
+        let transitInput = DealAnalysisInput(
+            sender: "羊毛群",
+            text: "中国银行信用卡 Apple Pay 充值八达通/西瓜卡无门槛立减40元",
+            sourceKind: .wechat,
+            sourceMessageID: "wx:123@chatroom:1"
+        )
+        let transitResult = ai.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "reward",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "checklist",
+            targetValue: 0,
+            tiersSummary: [],
+            rewardDescription: "",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.9,
+            reason: "",
+            domainRaw: "支付平台",
+            issuerRaw: "八达通",
+            title: "中行充值八达通/西瓜卡立减40元",
+            benefitSummary: "满40减40",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "",
+            rawTimeText: "",
+            codes: [],
+            links: [],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: transitInput,
+            ocrText: "",
+            settings: settings,
+            providerName: "test"
+        )
+        #expect(transitResult.isDeal == true)
+        #expect(transitResult.issuerName == "中国银行")
+        #expect(transitResult.domain == .bank)
+
+        // 2. ICBC Alipay offer mistakenly emitted as 支付宝 -> promotes to 中国工商银行
+        let icbcInput = DealAnalysisInput(
+            sender: "羊毛群",
+            text: "工商信用卡支付宝消费满20000随机减30-128元",
+            sourceKind: .wechat,
+            sourceMessageID: "wx:123@chatroom:2"
+        )
+        let icbcResult = ai.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "campaign",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "cny",
+            targetValue: 20000,
+            tiersSummary: [],
+            rewardDescription: "随机减30-128元",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.9,
+            reason: "",
+            domainRaw: "支付平台",
+            issuerRaw: "支付宝",
+            title: "工商信用卡支付宝消费满20000随机减30-128元",
+            benefitSummary: "随机减30-128元",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "",
+            rawTimeText: "",
+            codes: [],
+            links: [],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: icbcInput,
+            ocrText: "",
+            settings: settings,
+            providerName: "test"
+        )
+        #expect(icbcResult.isDeal == true)
+        #expect(icbcResult.issuerName == "中国工商银行")
+        #expect(icbcResult.domain == .bank)
+
+        // 3. AlipayHK mistakenly emitted as 支付宝 -> normalizes to AlipayHK
+        let hkInput = DealAnalysisInput(
+            sender: "羊毛群",
+            text: "AlipayHK 旅行+ 组队5折刷内地码",
+            sourceKind: .wechat,
+            sourceMessageID: "wx:123@chatroom:3"
+        )
+        let hkResult = ai.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "reward",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "checklist",
+            targetValue: 0,
+            tiersSummary: [],
+            rewardDescription: "",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.9,
+            reason: "",
+            domainRaw: "支付平台",
+            issuerRaw: "支付宝",
+            title: "AlipayHK 旅行+ 组队5折",
+            benefitSummary: "5折刷内地码",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "",
+            rawTimeText: "",
+            codes: [],
+            links: [],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: hkInput,
+            ocrText: "",
+            settings: settings,
+            providerName: "test"
+        )
+        #expect(hkResult.isDeal == true)
+        #expect(hkResult.issuerName == "AlipayHK")
+        #expect(hkResult.regionScope == "香港")
+
+        // 4. Unbranded bank ranking screenshot emitted as 支付宝 -> rejected instead of misfiled under payment
+        let unbrandedBankInput = DealAnalysisInput(
+            sender: "羊毛群",
+            text: "[附图片]",
+            imageURLs: [URL(fileURLWithPath: "/tmp/rank.jpg")],
+            sourceKind: .wechat,
+            sourceMessageID: "wx:123@chatroom:4"
+        )
+        let unbrandedResult = ai.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "campaign",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "checklist",
+            targetValue: 0,
+            tiersSummary: [],
+            rewardDescription: "",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.85,
+            reason: "",
+            domainRaw: "支付平台",
+            issuerRaw: "支付宝",
+            title: "消费排名竞赛——前12000名获500元刷卡金",
+            benefitSummary: "500元线上刷卡金，支付宝微信消费可抵扣",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "",
+            rawTimeText: "",
+            codes: [],
+            links: [],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: unbrandedBankInput,
+            ocrText: "岁末享豪礼 500元线上刷卡金 支付宝微信消费可抵扣",
+            settings: settings,
+            providerName: "test"
+        )
+        #expect(unbrandedResult.isDeal == false)
+
+        // 5. Telecom carrier (中国联通) -> rejected
+        let carrierInput = DealAnalysisInput(
+            sender: "10010",
+            text: "【中国联通】年终限时漫游特惠，15.9元/天起",
+            sourceKind: .messages
+        )
+        let carrierResult = ai.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "reward",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "checklist",
+            targetValue: 0,
+            tiersSummary: [],
+            rewardDescription: "",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.85,
+            reason: "",
+            domainRaw: "卡组织",
+            issuerRaw: "中国联通",
+            title: "中国联通境外漫游特惠",
+            benefitSummary: "15.9元/天",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "",
+            rawTimeText: "",
+            codes: [],
+            links: [],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: carrierInput,
+            ocrText: "",
+            settings: settings,
+            providerName: "test"
+        )
+        #expect(carrierResult.isDeal == false)
+    }
+
+    @Test("Wallet bank filter restricts bank deals while keeping payment deals visible, and markAllRead works in batch")
+    func walletBankFilterAndMarkAllRead() async throws {
+        let (repo, dir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let now = Date()
+        let cmb = DealItem(offerKind: .reward, issuerName: "招商银行", domain: .bank, title: "招行立减", isRead: false, discoveredAt: now)
+        let csb = DealItem(offerKind: .reward, issuerName: "长沙银行", domain: .bank, title: "长沙立减", isRead: false, discoveredAt: now)
+        let wx = DealItem(offerKind: .reward, issuerName: "微信支付", domain: .payment, title: "微信摇优惠", isRead: false, discoveredAt: now)
+        for d in [cmb, csb, wx] {
+            _ = try await repo.upsertLocalDeal(d)
+        }
+
+        let filtered = try await repo.queryDealSummaries(
+            query: DealListQuery(destination: .pendingRewards, allowedBankIssuers: ["招商银行"]),
+            now: now
+        )
+        #expect(Set(filtered.map(\.id)) == Set([cmb.id, wx.id]))
+
+        let changed = try await repo.markAllRead(ids: [cmb.id, csb.id, wx.id])
+        #expect(changed == 3)
+        let afterRead = try await repo.queryDealSummaries(query: DealListQuery(destination: .pendingRewards), now: now)
+        #expect(afterRead.allSatisfy { $0.isRead })
+    }
 }

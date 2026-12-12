@@ -70,6 +70,19 @@ struct DealRadarApp: App {
                         || store.selectedDeal == nil
                 )
 
+                Button("忽略此优惠") {
+                    if let deal = store.selectedDeal, !deal.isIgnored {
+                        store.markDealAsIgnored(deal.id)
+                    }
+                }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+                .disabled(
+                    store.selectedDestination == .mileage
+                        || store.selectedDestination == .scanLog
+                        || store.selectedDestination == .failedLogs
+                        || store.selectedDeal == nil
+                )
+
                 Divider()
 
                 Button("查看首次引导…") {

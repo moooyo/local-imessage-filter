@@ -28,6 +28,8 @@ public struct DealRadarEvalMain {
             await runWeChatCleanup(args: rest)
         case "recover-logs":
             await runRecoverLogs(args: rest)
+        case "recheck-deals":
+            await runRecheckDeals(args: rest)
         case "-h", "--help", "help":
             printUsage()
             exit(0)

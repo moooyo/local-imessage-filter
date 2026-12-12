@@ -10,14 +10,94 @@ struct DealListView: View {
             && store.totalRecordedEarningsCNY > 0
     }
 
+    private struct DealSectionGroup: Identifiable {
+        let id: String
+        let title: String
+        let deals: [DealSummaryRow]
+    }
+
     private var hideCompletedEffective: Bool {
         store.hideCompletedInOverview && (store.selectedDestination == .allDeals || store.isIssuerDestination)
+    }
+
+    private var onlyMyCardIssuersEffective: Bool {
+        store.onlyMyCardIssuers && !store.isIssuerDestination && !store.myCardBankIssuers.isEmpty
+    }
+
+    private var unreadCountInList: Int {
+        store.dealSummaries.reduce(0) { $0 + (!$1.isRead ? 1 : 0) }
     }
 
     private var hasActiveListFilters: Bool {
         store.sourceFilter != nil
             || store.regionFilter.isActive
             || hideCompletedEffective
+            || onlyMyCardIssuersEffective
+    }
+
+    private var supportsSectionGrouping: Bool {
+        switch store.selectedDestination {
+        case .pendingRewards, .activeCampaigns, .allDeals, .issuer:
+            return store.dealSummaries.count >= 6
+        case .expiringSoon, .completed, .expired, .scanLog, .failedLogs, .mileage:
+            return false
+        }
+    }
+
+    private var groupedDealSections: [DealSectionGroup] {
+        let items = store.dealSummaries
+        let now = Date()
+        let cal = Calendar.current
+
+        switch store.sortOrder {
+        case .expiringSoon:
+            var soon: [DealSummaryRow] = []
+            var later: [DealSummaryRow] = []
+            var undated: [DealSummaryRow] = []
+            let sevenDaysOut = now.addingTimeInterval(7 * 86_400)
+            for item in items {
+                if let exp = item.expireTime, !item.isDone {
+                    if exp <= sevenDaysOut {
+                        soon.append(item)
+                    } else {
+                        later.append(item)
+                    }
+                } else if item.expireTime != nil && item.isDone {
+                    later.append(item)
+                } else {
+                    undated.append(item)
+                }
+            }
+            var sections: [DealSectionGroup] = []
+            if !soon.isEmpty { sections.append(DealSectionGroup(id: "soon", title: "近期到期（7 天内）", deals: soon)) }
+            if !later.isEmpty { sections.append(DealSectionGroup(id: "later", title: "后续到期", deals: later)) }
+            if !undated.isEmpty { sections.append(DealSectionGroup(id: "undated", title: "未注明截止", deals: undated)) }
+            return sections
+
+        case .newest:
+            var today: [DealSummaryRow] = []
+            var yesterday: [DealSummaryRow] = []
+            var thisWeek: [DealSummaryRow] = []
+            var earlier: [DealSummaryRow] = []
+            let sevenDaysAgo = now.addingTimeInterval(-7 * 86_400)
+            for item in items {
+                if cal.isDateInToday(item.discoveredAt) {
+                    today.append(item)
+                } else if cal.isDateInYesterday(item.discoveredAt) {
+                    yesterday.append(item)
+                } else if item.discoveredAt >= sevenDaysAgo {
+                    thisWeek.append(item)
+                } else {
+                    earlier.append(item)
+                }
+            }
+            var sections: [DealSectionGroup] = []
+            if !today.isEmpty { sections.append(DealSectionGroup(id: "today", title: "今天", deals: today)) }
+            if !yesterday.isEmpty { sections.append(DealSectionGroup(id: "yesterday", title: "昨天", deals: yesterday)) }
+            if !thisWeek.isEmpty { sections.append(DealSectionGroup(id: "week", title: "近 7 天", deals: thisWeek)) }
+            if !earlier.isEmpty { sections.append(DealSectionGroup(id: "earlier", title: "更早", deals: earlier)) }
+            return sections
+        }
     }
 
     var body: some View {
@@ -77,20 +157,26 @@ struct DealListView: View {
                         get: { store.selectedDealID },
                         set: { store.selectDeal($0) }
                     )) {
-                        ForEach(store.dealSummaries) { deal in
-                            DealListRow(
-                                deal: deal,
-                                onMarkUsed: { store.markDealAsUsed(deal.id) },
-                                onRestoreUnused: { store.restoreDealToActive(deal.id) },
-                                onIgnore: { store.markDealAsIgnored(deal.id) },
-                                onDelete: { store.deleteDeal(deal.id) },
-                                onCopyCode: { code in
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(code, forType: .string)
-                                    store.showToast("已复制：\(code)")
+                        if supportsSectionGrouping {
+                            ForEach(groupedDealSections) { group in
+                                Section {
+                                    ForEach(group.deals) { deal in
+                                        listRow(for: deal)
+                                    }
+                                } header: {
+                                    HStack(spacing: 4) {
+                                        Text(group.title)
+                                        Text("(\(group.deals.count))")
+                                            .monospacedDigit()
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .font(.caption.weight(.semibold))
                                 }
-                            )
-                            .tag(deal.id)
+                            }
+                        } else {
+                            ForEach(store.dealSummaries) { deal in
+                                listRow(for: deal)
+                            }
                         }
                     }
                     .listStyle(.inset)
@@ -116,15 +202,31 @@ struct DealListView: View {
                             Text(filter.displayName).tag(DealSourceFilter?.some(filter))
                         }
                     }
+                    if !store.isIssuerDestination {
+                        Divider()
+                        let bankCount = store.myCardBankIssuers.count
+                        if bankCount > 0 {
+                            Toggle("仅看我的卡片银行（\(bankCount) 家）", isOn: $store.onlyMyCardIssuers)
+                        } else {
+                            Text("在「设置 → 钱包」添加卡片后可筛选持卡银行")
+                                .font(.caption)
+                        }
+                    }
                     if store.selectedDestination == .allDeals || store.isIssuerDestination {
                         Divider()
                         Toggle("隐藏已完成 / 已使用", isOn: $store.hideCompletedInOverview)
                     }
+                    if unreadCountInList > 0 {
+                        Divider()
+                        Button("当前列表全部标为已读（\(unreadCountInList)）") {
+                            store.markCurrentListAsRead()
+                        }
+                    }
                 } label: {
-                    let hasActiveFilter = store.sourceFilter != nil || hideCompletedEffective
+                    let hasActiveFilter = store.sourceFilter != nil || hideCompletedEffective || onlyMyCardIssuersEffective
                     Label("筛选", systemImage: hasActiveFilter ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                 }
-                .help("排序与来源筛选")
+                .help("排序、来源与持卡筛选")
 
                 Button {
                     store.showRescanSheet = true
@@ -139,6 +241,51 @@ struct DealListView: View {
                     Label("新建录入", systemImage: "plus")
                 }
                 .help("手动录入或拖入海报（按 ⌘⇧V 直接粘贴剪贴板）")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func listRow(for deal: DealSummaryRow) -> some View {
+        let isActive = deal.isActionable && !deal.isEffectivelyExpired()
+        DealListRow(
+            deal: deal,
+            onMarkUsed: { store.markDealAsUsed(deal.id) },
+            onRestoreUnused: { store.restoreDealToActive(deal.id) },
+            onIgnore: { store.markDealAsIgnored(deal.id) },
+            onDelete: { store.deleteDeal(deal.id) },
+            onCopyCode: { code in
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(code, forType: .string)
+                store.showToast("已复制：\(code)")
+            }
+        )
+        .tag(deal.id)
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            if isActive {
+                Button {
+                    store.markDealAsUsed(deal.id)
+                } label: {
+                    Label(deal.offerKind == .campaign ? "完成" : "已使用", systemImage: "checkmark.circle.fill")
+                }
+                .tint(.green)
+            } else {
+                Button {
+                    store.restoreDealToActive(deal.id)
+                } label: {
+                    Label("恢复", systemImage: "arrow.uturn.backward.circle")
+                }
+                .tint(.blue)
+            }
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            if isActive {
+                Button {
+                    store.markDealAsIgnored(deal.id)
+                } label: {
+                    Label("忽略", systemImage: "eye.slash")
+                }
+                .tint(.orange)
             }
         }
     }
@@ -214,6 +361,11 @@ struct DealListView: View {
                         store.regionFilter = .all
                     }
                 }
+                if onlyMyCardIssuersEffective {
+                    dismissibleChip("我的卡片银行", icon: "creditcard.fill", tint: .teal) {
+                        store.onlyMyCardIssuers = false
+                    }
+                }
                 if hideCompletedEffective {
                     dismissibleChip("仅未完成", icon: "eye.slash", tint: .secondary) {
                         store.hideCompletedInOverview = false
@@ -258,7 +410,7 @@ struct DealListView: View {
 
     @ViewBuilder
     private var emptyStateView: some View {
-        if !store.searchQuery.isEmpty || store.sourceFilter != nil || store.regionFilter.isActive || (store.supportsOfferKindFilter && store.offerKindFilter != nil) || hideCompletedEffective {
+        if !store.searchQuery.isEmpty || store.sourceFilter != nil || store.regionFilter.isActive || (store.supportsOfferKindFilter && store.offerKindFilter != nil) || hideCompletedEffective || onlyMyCardIssuersEffective {
             ContentUnavailableView {
                 Label("无匹配结果", systemImage: "magnifyingglass")
             } description: {
@@ -270,6 +422,7 @@ struct DealListView: View {
                     store.regionFilter = .all
                     store.offerKindFilter = nil
                     store.hideCompletedInOverview = false
+                    store.onlyMyCardIssuers = false
                 }
                 .buttonStyle(.glass)
             }
@@ -339,9 +492,8 @@ private struct DealListRow: View {
     var body: some View {
         let isActive = deal.isActionable && !deal.isEffectivelyExpired()
         let hasCampaignStage = deal.offerKind == .campaign && deal.campaignLifecycle != nil
-        let showReviewPill = !hasCampaignStage && deal.needsReview && isActive
         let showPendingMatches = deal.pendingMatchCount > 0
-        let hasSecondaryPills = hasCampaignStage || showReviewPill || showPendingMatches
+        let hasSecondaryPills = hasCampaignStage || showPendingMatches
 
         VStack(alignment: .leading, spacing: 5) {
             // Row 1: Clean issuer header + expiry badge or hover actions (never crushed at 300pt width)
@@ -409,15 +561,6 @@ private struct DealListRow: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
                             .background(stageColor(stage).opacity(0.14), in: Capsule())
-                            .lineLimit(1)
-                    }
-                    if showReviewPill {
-                        Text("待核对")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Color.orange.opacity(0.14), in: Capsule())
                             .lineLimit(1)
                     }
                     if showPendingMatches {

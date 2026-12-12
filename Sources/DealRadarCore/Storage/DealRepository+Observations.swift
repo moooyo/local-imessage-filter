@@ -336,6 +336,17 @@ extension DealRepository {
             }
         }
 
+        if let allowedBanks = query.allowedBankIssuers, !allowedBanks.isEmpty {
+            let sortedBanks = allowedBanks.sorted()
+            var placeholders: [String] = []
+            for (idx, bank) in sortedBanks.enumerated() {
+                let key = "bankIssuer_\(idx)"
+                placeholders.append(":\(key)")
+                params[key] = bank
+            }
+            whereClauses.append("(d.domain != 'bank' OR d.issuer_name IN (\(placeholders.joined(separator: ", "))))")
+        }
+
         let trimmedSearch = query.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSearch.isEmpty {
             if trimmedSearch.count >= 3 {

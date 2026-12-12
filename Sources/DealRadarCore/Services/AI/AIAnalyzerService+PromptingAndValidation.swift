@@ -53,6 +53,7 @@ extension AIAnalyzerService {
         var lines: [String] = [
             "你是一个运行在 Mac 上的个人权益与优惠筛选助手。请完整阅读整条消息（及图片），基于第一性原理自主思考判断：这是谁提供的权益、用户能否通过行动获得真实价值、以及它属于活动还是奖励。",
             "【时间换算规则】参考用户消息中提供的基准时间。仅当原文明确出现活动截止日期、月份（如“8月查看账单”“12月消费满100”“(12月)”“本月”“月底”均取该月最后一天 23:59）、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对有效期（如“今晚”取基准日当天 23:59，“明天”“本周末”按基准日换算）时，才换算填写 startTime / expireTime；注意手机顶部状态栏时间（如 20:47）或消息发布时间（如消息详情下方 2026/12/10 20:10）不是活动截止时间，若未写明截止日期则 expireTime 必须返回空字符串，严禁填入基准时间或自行编造月底。",
+            "【出资机构归属原则（极重要）】归属永远看「真正出资发优惠的平台/机构」，绝不看充值对象或承兑渠道：① 银行或卡组织出资的交通卡充值优惠（如中行信用卡/港卡充值八达通、西瓜卡/Suica、上海交通卡立减），必须归属出资银行/卡组织（如“中国银行”），严禁归到“八达通”或“西瓜卡”；② 银行出资通过支付宝/微信支付/云闪付/Apple Pay 消费或发放的立减金、刷卡金、信用卡排名赛、资产提升/升金有礼，必须归属出资银行（如“中国工商银行”“交通银行”），严禁归到“支付宝”“微信支付”或微信群名；③ 仅当优惠由支付平台自身直接出资（如微信支付摇一摇/提现免费券/地方消费券、支付宝冬日摇摇乐、AlipayHK 旅行+、云闪付62会员）时才归属对应支付平台，且 AlipayHK / Alipay+ 必须归属“AlipayHK”而非“支付宝”；④ 中国联通/移动/电信等运营商流量漫游广告一律判 other_noise 且 isDeal = false。",
             "【第一性原理价值判断（勿局限于枚举词表）】关注机构范围：\(enabledLabels)，以及由上述机构出资、经第三方权益服务商代发给持卡人/会员的专属权益（例如龙腾出行代发的银行信用卡机场贵宾厅券码）。只要消息满足两条本质标准：① 属于上述机构或其合作方给予用户的真实好处或防过期权益提醒（含现金/立减/返现/券码/多倍积分/航司里程即将到期兑换提醒/机场贵宾厅/快速安检/体检洁牙/接送机/观演门票/实物或红包兑换/任何新型礼遇）；② 用户需要主动报名、刷卡达标、点击领取、凭码兑换、预约使用或及时兑换以防过期浪费——一律判定 messageType = actionable_deal 且 isDeal = true。",
             "【净增量价值原则（分期、透支、贷款与积分消费）】判断任何金融/积分活动，核心看用户是否获得额外的净新增收益：① 分期/贷款/透支类：如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“透支转账手续费5折”“查分期资格”“乐分易预授信”）或“借钱首期免息”诱导借贷，用户依然要付息或背债，一律判 card_or_limit_ad 且 isDeal = false；仅真正商城 0 息免息分期或免息叠加满减/净赚返现才判 true。② 积分/里程消费类：银行诱导消耗自有积分按常规比例抵扣消费（如“积分抵现金”“积分抵现/积分抵扣最高10%/20元”“1000积分抵1元”“积分当钱花”）或商城常规高积分换大米/牙膏/保温杯等普通商品，银行未额外补贴、用户无净增量收益，一律判 other_noise 且 isDeal = false；但如果附带**额外加赠/加送**（如积分兑里程加赠50%、积分抵现再送红包/立减金）、额外多赚积分（双倍/10倍积分、达标赠里程）、极低象征积分撬动高补贴（如6积分兑乘车券享10笔返现）或明确即将过期清零提醒（里程/积分到期提醒），必须保留判 true。",
             "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款/开通约定还款提醒、临时或固定额度提升通知/邀请、一切推销办新卡或升级白金卡（哪怕附赠“办卡领50元立减金/免年费”也一律排除）、仅利息/手续费打折仍需付费的分期/透支转账/借贷推销、保险推销（如苏惠保/车险）、纯理财/基金广告、纯“已成功报名”回执、已经自动入账且无需用户再领取/兑换/防过期的返现通知、缺少具体银行/航司官方署名的陌生积分清零/换购通知，以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信、美团外卖、抖音商城、京东买药等，除非由银行/卡组织/支付平台/航司直接发起）。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
@@ -149,7 +150,7 @@ extension AIAnalyzerService {
             "5. insuranceOrWealth：各类保险参保/投保/续保（如惠民保/苏惠保/车险/意外险）、银行理财产品、基金申购推广。",
             "6. nonTargetBrandPromo：非四类目标机构的商品或服务促销，如电信运营商（中国电信/移动/联通）、外卖餐饮（美团外卖）、零售药房与电商商城（京东买药/抖音商城）、酒店（希尔顿）、票务（淘票票）、铁路（12306）。注意：美团外卖/京东买药/抖音商城属于商品外卖零售(nonTargetBrandPromo)，只有明确写美团支付/京东支付/抖音支付才属支付平台。",
             "7. routinePointsOrAccountNoise：验证码、消费动账、账单/还款提醒、取件码、微信群里的闲聊/提问/晒单截图（如交易详情、支付成功、信用卡还款、转账凭证但未介绍公共优惠活动）、无具体银行或航司官方署名的陌生积分兑换通知、或仅消耗用户自有积分按常规比例抵现/在积分商城用数万积分兑换实物商品（如日用品/保温杯/小家电，无额外加赠补贴）。",
-            "归属规则：地方分行归总行；第三方代发银行持卡人权益归出资银行(bank)；银行针对某支付渠道发起的活动归该银行(bank)；云闪付App活动归云闪付(payment)，中国银联官方活动归中国银联(cardNetwork)。",
+            "归属规则：归属看真正出资方，地方分行归总行；第三方代发银行持卡人权益归出资银行(bank)；银行出资的交通卡充值（八达通/西瓜卡/Suica）或经支付宝/微信/云闪付/Apple Pay 支付满减与立减金一律归出资银行(bank)，绝不归到八达通/西瓜卡/支付平台或微信群名；AlipayHK/Alipay+ 归 AlipayHK(payment)；云闪付App官方活动归云闪付(payment)，中国银联官方活动归中国银联(cardNetwork)。",
             "活动与奖励区分（关键）：① 只要领奖前必须先去累计消费满X元/满X笔、报名并乘坐航班满X次/飞满X航段、刷卡累计满X里程/积分、或每周每月刷卡达标再发奖（哪怕奖品叫立减金/红包/E卡/里程/积分），offerKind 必须为 campaign；② 只要已经达标（如“恭喜达标/已完成目标/奖励已解锁”）、已发来券码或口令、点击链接即可直接领取立减券、或里程/券即将到期提醒，offerKind 必须为 reward。"
         ]
 
@@ -267,13 +268,30 @@ extension AIAnalyzerService {
         var effectiveIsDeal = isDeal
         var effectiveReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Recover real known issuer from message text when a small 3B model emits a generic placeholder ("银行"),
-        // a bare URL host ("cup.com"), or an ungrounded bank name ("中国工商银行" for "中行汽车卡"),
+        // Recover real known issuer from message text when a small model emits a generic placeholder ("银行"),
+        // a bare URL host ("cup.com"), a transit-card target ("八达通"/"西瓜卡"), a WeChat group name ("通天马牌"),
+        // or an ungrounded bank name ("中国工商银行" for "中行汽车卡"),
         // provided the model's confidence is non-trivial (>= 0.35) so hard negatives stay rejected.
         let looksLikeBareHostOrAbbrev = (normalizedIssuer.contains(".") || normalizedIssuer.lowercased() == "cup")
             && !normalizedIssuer.contains("银行") && !normalizedIssuer.contains("航空")
+        let isWeChatGroupNameIssuer: Bool = {
+            guard input.sourceKind == .wechat,
+                  let msgID = input.sourceMessageID, msgID.contains("@chatroom") else {
+                return false
+            }
+            let senderTrim = input.sender.trimmingCharacters(in: .whitespacesAndNewlines)
+            let issuerTrim = normalizedIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard issuerTrim.count >= 2, !senderTrim.isEmpty else { return false }
+            // Known banks/airlines/payments/networks are never blocked even if a group shares their name.
+            if IssuerRegistry.matchKnownIssuer(rawIssuer: issuerTrim) != nil { return false }
+            return senderTrim.localizedCaseInsensitiveContains(issuerTrim)
+                || issuerTrim.localizedCaseInsensitiveContains(senderTrim)
+        }()
+        let isTransitTargetIssuer = IssuerRegistry.isTransitCardChannel(normalizedIssuer)
         let needsIssuerRecovery = Self.isGenericOrSuspiciousIssuer(normalizedIssuer)
             || looksLikeBareHostOrAbbrev
+            || isWeChatGroupNameIssuer
+            || isTransitTargetIssuer
             || Self.isUngroundedIssuerHallucination(
                 issuer: normalizedIssuer,
                 hints: groundingHints,
@@ -286,20 +304,75 @@ extension AIAnalyzerService {
             resolvedDomain = recovered.domain
         }
 
-        // Fix payment-channel misattribution when the title itself explicitly names a bank
-        // (e.g. `交通银行信用卡微信支付立减金6.18元` or `中银聚实惠-月度礼` attributed to `微信支付`).
-        if effectiveIsDeal && resolvedDomain == .payment,
-           let bankInTitle = IssuerRegistry.findFirstKnownIssuer(in: title),
-           bankInTitle.domain == .bank {
-            normalizedIssuer = bankInTitle.canonicalName
-            resolvedDomain = .bank
+        // Fix payment-channel misattribution so bank-funded offers paid via Alipay / WeChat Pay / Cloud QuickPass
+        // / Apple Pay (or credited as WeChat/Alipay vouchers) always belong to the funding bank, and AlipayHK
+        // never gets filed under mainland Alipay.
+        if effectiveIsDeal && resolvedDomain == .payment {
+            let metaCombined = "\(title)\n\(benefitSummary)\n\(input.text)"
+            if normalizedIssuer == "支付宝",
+               metaCombined.range(of: #"(?i)alipay\s*hk|alipay\+|港版支付宝|支付宝香港"#, options: .regularExpression) != nil {
+                normalizedIssuer = "AlipayHK"
+                resolvedDomain = .payment
+            }
+
+            let bankExclusiveCues = "\(title)\n\(benefitSummary)\n\(ocrText)".range(
+                of: #"(刷卡金|信用卡|借记卡|储蓄卡|资产提升|升金有礼|日均资产|金融资产|掌银|买单吧|缤纷生活|e生活)"#,
+                options: .regularExpression
+            ) != nil
+            let promotedBankOrNetwork: CanonicalIssuer? = {
+                if let inTitle = IssuerRegistry.findFirstKnownIssuer(in: title),
+                   inTitle.domain == .bank || inTitle.domain == .cardNetwork {
+                    return inTitle
+                }
+                if let inBenefit = IssuerRegistry.findFirstKnownIssuer(in: benefitSummary),
+                   inBenefit.domain == .bank || inBenefit.domain == .cardNetwork {
+                    return inBenefit
+                }
+                if let byURL = IssuerRegistry.matchOfficialURLHost(in: sourceWithSender),
+                   byURL.domain == .bank || byURL.domain == .cardNetwork {
+                    return byURL
+                }
+                if bankExclusiveCues,
+                   let inBody = IssuerRegistry.findFirstKnownIssuer(in: "\(input.text)\n\(ocrText)"),
+                   inBody.domain == .bank || inBody.domain == .cardNetwork {
+                    return inBody
+                }
+                return nil
+            }()
+            if let promoted = promotedBankOrNetwork {
+                normalizedIssuer = promoted.canonicalName
+                resolvedDomain = promoted.domain
+            } else if bankExclusiveCues {
+                // Clearly a bank credit-card / AUM promo (e.g. unbranded ranking screenshot mentioning
+                // "支付宝微信消费可抵扣" or "领600元微信立减金") with no identifiable bank -> never misfile under payment!
+                let isStrictlyBankProduct = "\(title)\n\(benefitSummary)\n\(ocrText)".range(
+                    of: #"(刷卡金|资产提升|升金有礼|日均资产|信用卡消费排名|消费排名竞赛)"#,
+                    options: .regularExpression
+                ) != nil
+                if isStrictlyBankProduct {
+                    effectiveIsDeal = false
+                    effectiveReason = "银行信用卡/资产提升活动缺少具体出资银行署名，不归类到支付渠道"
+                }
+            }
         }
 
-        // Reject anonymous/generic issuer placeholders AFTER deterministic shortcode/signature/text grounding
-        // so verified official bank shortcodes or explicit bank names in WeChat group messages are never discarded.
-        if effectiveIsDeal && Self.isGenericOrSuspiciousIssuer(normalizedIssuer) {
+        // Reject anonymous/generic/group-name/transit-card/telecom-carrier issuers AFTER deterministic recovery.
+        let stillIsWeChatGroupName: Bool = {
+            guard isWeChatGroupNameIssuer,
+                  IssuerRegistry.matchKnownIssuer(rawIssuer: normalizedIssuer) == nil else {
+                return false
+            }
+            let senderTrim = input.sender.trimmingCharacters(in: .whitespacesAndNewlines)
+            let issuerTrim = normalizedIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !issuerTrim.isEmpty && (senderTrim.localizedCaseInsensitiveContains(issuerTrim) || issuerTrim.localizedCaseInsensitiveContains(senderTrim))
+        }()
+        if effectiveIsDeal && (Self.isGenericOrSuspiciousIssuer(normalizedIssuer) || stillIsWeChatGroupName || IssuerRegistry.isTransitCardChannel(normalizedIssuer)) {
             effectiveIsDeal = false
-            effectiveReason = "缺少明确的目标机构署名，已拦截疑似非官方或钓鱼短信"
+            effectiveReason = "缺少明确的目标出资机构署名（已拦截群名/交通卡/匿名占位符）"
+        }
+        if effectiveIsDeal && IssuerRegistry.isTelecomCarrier(normalizedIssuer) {
+            effectiveIsDeal = false
+            effectiveReason = "运营商流量/漫游推广不属于银行、卡组织、支付平台或航司优惠"
         }
 
         // Reject personal "already credited / already claimed" bragging posts (not pending rewards or expiry alerts).
@@ -732,7 +805,7 @@ extension AIAnalyzerService {
         guard !trimmed.isEmpty else { return false }
 
         // 1. Any explicit deal / reward / discount / campaign / perk / mileage cue disqualifies pure-transaction rejection.
-        let dealCuePattern = #"(?:优惠|满减|立减|立减金|刷卡金|消费金|红包|返现|返利|代金券|优惠券|抵扣券|免单|免费领|领取|领券|抽奖|中奖|达标|报名|活动|特惠|补贴|免息|多倍积分|双倍积分|翻倍|赠|送|礼遇|权益|贵宾厅|接送机|折扣|\d+(?:\.\d+)?折|里程|cash\s*back|statement\s*credit|rebate|voucher|coupon|bonus\s*(?:points|miles)|reward|offer|promo|discount)"#
+        let dealCuePattern = #"(?:优惠|满减|立减|随机减|满\d+(?:\.\d+)?元?[减返]|立减金|刷卡金|消费金|红包|返现|返利|代金券|优惠券|抵扣券|免单|免费领|领取|领券|抽奖|中奖|达标|报名|活动|特惠|补贴|免息|多倍积分|双倍积分|翻倍|赠|送|礼遇|权益|贵宾厅|接送机|折扣|\d+(?:\.\d+)?折|里程|cash\s*back|statement\s*credit|rebate|voucher|coupon|bonus\s*(?:points|miles)|reward|offer|promo|discount)"#
         if trimmed.range(of: dealCuePattern, options: [.regularExpression, .caseInsensitive]) != nil {
             return false
         }
