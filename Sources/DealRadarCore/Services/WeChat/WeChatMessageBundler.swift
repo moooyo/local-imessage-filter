@@ -13,20 +13,30 @@ public struct WeChatMessageBundle: Identifiable, Hashable, Sendable {
     public let senderUsername: String
     public let senderDisplayName: String
     public let messages: [WeChatDecodedMessage]
+    /// Optional preceding same-sender text messages carried over from an earlier live poll tick
+    /// (within 180s) so a follow-up bare QR image or structured card inherits its parent offer context
+    /// without colliding `primaryMessageID` or `allSourceMessageIDs` with already-logged messages.
+    public let contextMessages: [WeChatDecodedMessage]
     public let createTime: Date
     public let maxSortSeq: Int64
     public let maxCreateTime: Int64
     public let maxServerID: Int64
 
-    public init(messages: [WeChatDecodedMessage]) {
+    public init(messages: [WeChatDecodedMessage], contextMessages: [WeChatDecodedMessage] = []) {
         precondition(!messages.isEmpty, "WeChatMessageBundle requires at least one message")
         let ordered = messages.sorted { lhs, rhs in
             if lhs.sortSeq != rhs.sortSeq { return lhs.sortSeq < rhs.sortSeq }
             if lhs.createTime != rhs.createTime { return lhs.createTime < rhs.createTime }
             return lhs.sourceMessageID < rhs.sourceMessageID
         }
+        let orderedContext = contextMessages.sorted { lhs, rhs in
+            if lhs.sortSeq != rhs.sortSeq { return lhs.sortSeq < rhs.sortSeq }
+            if lhs.createTime != rhs.createTime { return lhs.createTime < rhs.createTime }
+            return lhs.sourceMessageID < rhs.sourceMessageID
+        }
         let first = ordered[0]
         self.messages = ordered
+        self.contextMessages = orderedContext
         self.primaryMessageID = first.sourceMessageID
         self.allSourceMessageIDs = ordered.map(\.sourceMessageID)
         self.talker = first.talker
@@ -55,8 +65,9 @@ public struct WeChatMessageBundle: Identifiable, Hashable, Sendable {
 
     /// Combined chronological text formatted cleanly for DealRadar's AI analyzer.
     public var formattedForAI: String {
-        if messages.count == 1 {
-            return messages[0].formattedForAI
+        let allForDisplay = contextMessages + messages
+        if allForDisplay.count == 1 {
+            return allForDisplay[0].formattedForAI
         }
         var lines: [String] = []
         let sourceTag: String = switch talkerCategory {
@@ -65,11 +76,11 @@ public struct WeChatMessageBundle: Identifiable, Hashable, Sendable {
         case .direct: "【微信：\(talkerDisplayName)】"
         }
         let senderHint = (!senderDisplayName.isEmpty && senderDisplayName != talkerDisplayName)
-            ? "（同发送者连续消息：\(senderDisplayName)，共 \(messages.count) 条）"
-            : "（连续消息共 \(messages.count) 条）"
+            ? "（同发送者连续消息：\(senderDisplayName)，共 \(allForDisplay.count) 条）"
+            : "（连续消息共 \(allForDisplay.count) 条）"
         lines.append("\(sourceTag)\(senderHint)")
 
-        for (idx, msg) in messages.enumerated() {
+        for (idx, msg) in allForDisplay.enumerated() {
             var segParts: [String] = []
             if let app = msg.sourceAppName, !app.isEmpty, app != talkerDisplayName {
                 segParts.append("来源：\(app)")
@@ -120,8 +131,76 @@ public enum WeChatMessageBundler {
     public static let defaultMaxMessagesPerBundle = 6
     public static let defaultMaxImagesPerBundle = 4
 
+    public static func senderContextKey(talker: String, senderUsername: String) -> String {
+        let senderKey = senderUsername.isEmpty ? "__unknown__" : senderUsername
+        return "\(talker)::\(senderKey)"
+    }
+
+    public static func isPureGroupTextMessage(_ msg: WeChatDecodedMessage) -> Bool {
+        msg.talkerCategory == .group
+            && msg.imageMD5 == nil
+            && msg.decodedImagePath == nil
+            && (msg.cardURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            && !msg.textContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func isGroupImageOrStructuredCard(_ msg: WeChatDecodedMessage) -> Bool {
+        guard msg.talkerCategory == .group else { return false }
+        let hasImage = (msg.imageMD5 != nil || msg.decodedImagePath != nil)
+        let hasCardURL = !(msg.cardURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return hasImage || hasCardURL
+    }
+
+    /// Updates a bounded cross-poll sender context memory (TTL `maxAgeSeconds`, max 2 texts/sender, max 200 senders)
+    /// with pure text messages from the latest poll tick so follow-up QR codes or rich cards arriving in a later tick
+    /// still inherit their parent offer description.
+    public static func updatePriorTextMemory(
+        _ memory: inout [String: [WeChatDecodedMessage]],
+        with newMessages: [WeChatDecodedMessage],
+        now: Date = Date(),
+        maxAgeSeconds: TimeInterval = defaultMaxInterMessageGap
+    ) {
+        for msg in newMessages where isPureGroupTextMessage(msg) {
+            let key = senderContextKey(talker: msg.talker, senderUsername: msg.senderUsername)
+            var list = memory[key] ?? []
+            if !list.contains(where: { $0.sourceMessageID == msg.sourceMessageID }) {
+                list.append(msg)
+            }
+            list = list
+                .filter { now.timeIntervalSince($0.createTime) <= maxAgeSeconds }
+                .sorted { lhs, rhs in
+                    if lhs.createTime != rhs.createTime { return lhs.createTime < rhs.createTime }
+                    return lhs.sortSeq < rhs.sortSeq
+                }
+            if list.count > 2 {
+                list = Array(list.suffix(2))
+            }
+            memory[key] = list
+        }
+
+        // Prune expired senders and cap map size.
+        for key in Array(memory.keys) {
+            let kept = (memory[key] ?? []).filter { now.timeIntervalSince($0.createTime) <= maxAgeSeconds }
+            if kept.isEmpty {
+                memory.removeValue(forKey: key)
+            } else {
+                memory[key] = kept
+            }
+        }
+        if memory.count > 200 {
+            let oldestKeys = memory
+                .sorted { ($0.value.last?.createTime ?? .distantPast) < ($1.value.last?.createTime ?? .distantPast) }
+                .prefix(memory.count - 200)
+                .map(\.key)
+            for key in oldestKeys {
+                memory.removeValue(forKey: key)
+            }
+        }
+    }
+
     public static func bundle(
         _ messages: [WeChatDecodedMessage],
+        priorTextBySender: [String: [WeChatDecodedMessage]] = [:],
         maxInterMessageGap: TimeInterval = defaultMaxInterMessageGap,
         maxBundleSpan: TimeInterval = defaultMaxBundleSpan,
         maxMessagesPerBundle: Int = defaultMaxMessagesPerBundle,
@@ -142,9 +221,23 @@ public enum WeChatMessageBundler {
         var openByKey: [String: [WeChatDecodedMessage]] = [:]
 
         func flushKey(_ key: String) {
-            if let list = openByKey.removeValue(forKey: key), !list.isEmpty {
-                finishedBundles.append(WeChatMessageBundle(messages: list))
+            guard let list = openByKey.removeValue(forKey: key), !list.isEmpty else { return }
+            let context: [WeChatDecodedMessage]
+            if let first = list.first,
+               isGroupImageOrStructuredCard(first),
+               let prior = priorTextBySender[key], !prior.isEmpty {
+                let inBundleIDs = Set(list.map(\.sourceMessageID))
+                context = Array(
+                    prior.filter {
+                        !inBundleIDs.contains($0.sourceMessageID)
+                            && first.createTime.timeIntervalSince($0.createTime) >= 0
+                            && first.createTime.timeIntervalSince($0.createTime) <= maxInterMessageGap
+                    }.suffix(2)
+                )
+            } else {
+                context = []
             }
+            finishedBundles.append(WeChatMessageBundle(messages: list, contextMessages: context))
         }
 
         for msg in sorted {
@@ -249,10 +342,13 @@ public enum WeChatMessageBundler {
     }
 
     /// Lightweight bundling tailored for 3B on-device Apple AI:
-    /// keeps text messages 1-by-1 for crisp focus, and only attaches preceding 1-2 same-sender text messages
-    /// within `maxInterMessageGap` onto image messages so QR-code entry images inherit their parent deal context.
+    /// - Keeps standalone text messages 1-by-1 for crisp focus.
+    /// - Attaches preceding 1-2 same-sender text messages (within `maxInterMessageGap`, including cross-poll
+    ///   `priorTextBySender`) onto BOTH image messages (QR/posters) AND WeChat structured link/mini-program cards.
+    /// - Absorbs same-batch text messages once attached to a follow-up image/card so the text isn't extracted twice.
     public static func bundleForOnDeviceAI(
         _ messages: [WeChatDecodedMessage],
+        priorTextBySender: [String: [WeChatDecodedMessage]] = [:],
         maxInterMessageGap: TimeInterval = defaultMaxInterMessageGap
     ) -> [WeChatMessageBundle] {
         guard !messages.isEmpty else { return [] }
@@ -261,30 +357,63 @@ public enum WeChatMessageBundler {
             if lhs.sortSeq != rhs.sortSeq { return lhs.sortSeq < rhs.sortSeq }
             return lhs.sourceMessageID < rhs.sourceMessageID
         }
-        var recentTextBySender: [String: [WeChatDecodedMessage]] = [:]
+        var recentBatchTextBySender: [String: [WeChatDecodedMessage]] = [:]
+        var standaloneBundleIndexByMsgID: [String: Int] = [:]
+        var absorbedStandaloneIndices = Set<Int>()
         var bundles: [WeChatMessageBundle] = []
+
         for msg in sorted {
-            let key = "\(msg.talker)::\(msg.senderUsername)"
-            if msg.talkerCategory == .group && (msg.imageMD5 != nil || msg.decodedImagePath != nil) {
-                let prior = (recentTextBySender[key] ?? []).filter {
-                    let delta = msg.createTime.timeIntervalSince($0.createTime)
-                    return delta >= 0 && delta <= maxInterMessageGap
-                }.suffix(2)
-                if prior.isEmpty {
-                    bundles.append(WeChatMessageBundle(messages: [msg]))
-                } else {
-                    bundles.append(WeChatMessageBundle(messages: Array(prior) + [msg]))
+            let key = senderContextKey(talker: msg.talker, senderUsername: msg.senderUsername)
+            if isGroupImageOrStructuredCard(msg) {
+                let batchPrior = Array(
+                    (recentBatchTextBySender[key] ?? []).filter {
+                        let delta = msg.createTime.timeIntervalSince($0.createTime)
+                        return delta >= 0 && delta <= maxInterMessageGap
+                    }.suffix(2)
+                )
+                let batchIDs = Set(batchPrior.map(\.sourceMessageID))
+                let remainingContextSlots = max(0, 2 - batchPrior.count)
+                let crossPollContext: [WeChatDecodedMessage] = remainingContextSlots > 0
+                    ? Array(
+                        (priorTextBySender[key] ?? []).filter {
+                            let delta = msg.createTime.timeIntervalSince($0.createTime)
+                            return !batchIDs.contains($0.sourceMessageID)
+                                && $0.sourceMessageID != msg.sourceMessageID
+                                && delta >= 0
+                                && delta <= maxInterMessageGap
+                        }.suffix(remainingContextSlots)
+                    )
+                    : []
+
+                // Absorb standalone same-batch text bundles that are now part of this image/card bundle
+                // so we emit 1 unified bundle (with both description + QR/card entry) instead of 2 competing extractions.
+                for textMsg in batchPrior {
+                    if let idx = standaloneBundleIndexByMsgID.removeValue(forKey: textMsg.sourceMessageID) {
+                        absorbedStandaloneIndices.insert(idx)
+                    }
                 }
+                recentBatchTextBySender[key]?.removeAll { batchIDs.contains($0.sourceMessageID) }
+
+                bundles.append(WeChatMessageBundle(
+                    messages: batchPrior + [msg],
+                    contextMessages: crossPollContext
+                ))
             } else {
+                let newIndex = bundles.count
                 bundles.append(WeChatMessageBundle(messages: [msg]))
-                if msg.imageMD5 == nil && msg.decodedImagePath == nil {
-                    recentTextBySender[key, default: []].append(msg)
-                    if (recentTextBySender[key]?.count ?? 0) > 4 {
-                        recentTextBySender[key]?.removeFirst()
+                if isPureGroupTextMessage(msg) {
+                    standaloneBundleIndexByMsgID[msg.sourceMessageID] = newIndex
+                    recentBatchTextBySender[key, default: []].append(msg)
+                    if (recentBatchTextBySender[key]?.count ?? 0) > 4 {
+                        recentBatchTextBySender[key]?.removeFirst()
                     }
                 }
             }
         }
-        return bundles
+
+        guard !absorbedStandaloneIndices.isEmpty else { return bundles }
+        return bundles.enumerated().compactMap { idx, bundle in
+            absorbedStandaloneIndices.contains(idx) ? nil : bundle
+        }
     }
 }

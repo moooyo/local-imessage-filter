@@ -54,6 +54,9 @@ public final class DealStore {
     public var isWeChatPollingNow: Bool = false
     public var lastWeChatSyncAt: Date?
     public var lastWeChatSyncSummary: String?
+    /// Bounded 3-minute sender text memory for live group polling so a follow-up QR image or
+    /// structured card arriving in a later poll tick still inherits its parent offer description.
+    var recentWeChatGroupTextsBySender: [String: [WeChatDecodedMessage]] = [:]
     public var isManualPollingNow: Bool = false
     public var lastManualPollSummary: String?
 

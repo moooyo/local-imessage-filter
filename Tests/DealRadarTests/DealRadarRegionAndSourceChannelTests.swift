@@ -709,4 +709,108 @@ struct DealRadarRegionAndSourceChannelTests {
         let billSMS = "【中国农业银行】您尾号8773的信用卡12月账单人民币应还款额20509.61元，最低还款额2050.97元，到期还款日1月4日。"
         #expect(AIAnalyzerService.isPureTransactionNotification(sender: "95599", text: billSMS) == true)
     }
+
+    @Test("WeChatMessageBundler attaches prior text to structured cards & QR images, absorbs duplicate standalone text, and preserves cross-poll context without ID collision")
+    func weChatStructuredCardAndCrossPollBundling() {
+        let base = Date()
+        let talker = "123456@chatroom"
+        let textMsg = WeChatDecodedMessage(
+            sourceMessageID: "wx:\(talker):101",
+            talker: talker,
+            talkerDisplayName: "羊毛群",
+            talkerCategory: .group,
+            senderUsername: "wxid_alice",
+            senderDisplayName: "Alice",
+            sortSeq: 101,
+            serverID: 101,
+            createTime: base,
+            msgType: 1,
+            textContent: "建行12月消费满5000领50元立减金，下面小程序报名"
+        )
+        let cardMsg = WeChatDecodedMessage(
+            sourceMessageID: "wx:\(talker):102",
+            talker: talker,
+            talkerDisplayName: "羊毛群",
+            talkerCategory: .group,
+            senderUsername: "wxid_alice",
+            senderDisplayName: "Alice",
+            sortSeq: 102,
+            serverID: 102,
+            createTime: base.addingTimeInterval(12),
+            msgType: 49,
+            subType: 5,
+            title: "点击立即参与",
+            summary: "专题活动",
+            cardURL: "https://mobile.ccb.com/act/123"
+        )
+
+        // 1. Same-batch on-device bundling: text + structured card merge into ONE bundle (no duplicate naked text bundle!)
+        let sameBatchOnDevice = WeChatMessageBundler.bundleForOnDeviceAI([textMsg, cardMsg])
+        #expect(sameBatchOnDevice.count == 1)
+        #expect(sameBatchOnDevice[0].allSourceMessageIDs == ["wx:\(talker):101", "wx:\(talker):102"])
+        #expect(sameBatchOnDevice[0].formattedForAI.contains("满5000领50元立减金"))
+        #expect(sameBatchOnDevice[0].formattedForAI.contains("https://mobile.ccb.com/act/123"))
+
+        // 2. Cross-poll memory: Tick 1 delivered textMsg; Tick 2 (45s later) delivers a bare QR image
+        var memory: [String: [WeChatDecodedMessage]] = [:]
+        WeChatMessageBundler.updatePriorTextMemory(&memory, with: [textMsg], now: base.addingTimeInterval(5))
+
+        let qrImageMsg = WeChatDecodedMessage(
+            sourceMessageID: "wx:\(talker):103",
+            talker: talker,
+            talkerDisplayName: "羊毛群",
+            talkerCategory: .group,
+            senderUsername: "wxid_alice",
+            senderDisplayName: "Alice",
+            sortSeq: 103,
+            serverID: 103,
+            createTime: base.addingTimeInterval(45),
+            msgType: 3,
+            imageMD5: "abcdef0123456789"
+        )
+
+        let tick2Cloud = WeChatMessageBundler.bundle([qrImageMsg], priorTextBySender: memory)
+        #expect(tick2Cloud.count == 1)
+        #expect(tick2Cloud[0].primaryMessageID == "wx:\(talker):103")
+        #expect(tick2Cloud[0].allSourceMessageIDs == ["wx:\(talker):103"])
+        #expect(tick2Cloud[0].contextMessages.count == 1)
+        #expect(tick2Cloud[0].formattedForAI.contains("满5000领50元立减金"))
+        #expect(tick2Cloud[0].formattedForAI.contains("[附图片]"))
+
+        let tick2OnDevice = WeChatMessageBundler.bundleForOnDeviceAI([qrImageMsg], priorTextBySender: memory)
+        #expect(tick2OnDevice.count == 1)
+        #expect(tick2OnDevice[0].primaryMessageID == "wx:\(talker):103")
+        #expect(tick2OnDevice[0].allSourceMessageIDs == ["wx:\(talker):103"])
+        #expect(tick2OnDevice[0].contextMessages.count == 1)
+        #expect(tick2OnDevice[0].formattedForAI.contains("满5000领50元立减金"))
+
+        // 3. Merging a follow-up structured card into an existing text-only deal upgrades vague benefit summary and attaches URL/QR
+        let textDeal = DealItem(
+            offerKind: .campaign,
+            issuerName: "中国建设银行",
+            title: "建行12月消费满5000领50元立减金",
+            benefitSummary: "具体权益内容需点击链接查看",
+            sourceKind: .wechat,
+            sender: "羊毛群",
+            sourceMessageID: "wx:\(talker):101",
+            discoveredAt: base
+        )
+        let cardDeal = DealItem(
+            offerKind: .campaign,
+            issuerName: "中国建设银行",
+            title: "建行12月消费满5000领50元立减金",
+            benefitSummary: "报名后12月累计消费满5000元可领取50元微信立减金",
+            actionEntries: [ActionEntry(kind: .link, label: "报名入口", value: "https://mobile.ccb.com/act/123")],
+            sourceKind: .wechat,
+            sender: "羊毛群",
+            sourceMessageID: "wx:\(talker):102",
+            imageFilePaths: ["/tmp/qr.jpg"],
+            discoveredAt: base.addingTimeInterval(45)
+        )
+        let merged = DeduplicationService.merge(incoming: cardDeal, into: textDeal)
+        #expect(merged.benefitSummary == cardDeal.benefitSummary)
+        #expect(merged.actionEntries.contains(where: { $0.value == "https://mobile.ccb.com/act/123" }))
+        #expect(merged.imageFilePaths == ["/tmp/qr.jpg"])
+        #expect(merged.associatedSources.count == 1)
+    }
 }

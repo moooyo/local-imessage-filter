@@ -336,7 +336,12 @@ public enum DeduplicationService {
             if merged.startTime == nil, let incomingStart = incoming.startTime {
                 merged.startTime = incomingStart
             }
-            if merged.benefitSummary.isEmpty && !incoming.benefitSummary.isEmpty {
+            let existingBenefitIsWeak = merged.benefitSummary.isEmpty
+                || merged.benefitSummary.contains("需点击链接查看")
+                || merged.benefitSummary.contains("未在消息中说明")
+                || merged.benefitSummary.contains("未详细说明")
+            if !incoming.benefitSummary.isEmpty
+                && (existingBenefitIsWeak || incoming.benefitSummary.count > merged.benefitSummary.count + 16) {
                 merged.benefitSummary = incoming.benefitSummary
             }
             if merged.regionScope == RegionExtractor.nationalScope && incoming.regionScope != RegionExtractor.nationalScope {

@@ -224,9 +224,11 @@ extension DealStore {
                 decodeImages: false
             )
             let resolvedAccount = batch.account ?? (try? WeChatDatabaseReader.resolveAccount(config: weChatConfig))
+            let priorTextSnapshot = recentWeChatGroupTextsBySender
             let bundles = settings.aiEngineMode == .appleOnDevice
-                ? WeChatMessageBundler.bundleForOnDeviceAI(batch.newMessages)
-                : WeChatMessageBundler.bundle(batch.newMessages)
+                ? WeChatMessageBundler.bundleForOnDeviceAI(batch.newMessages, priorTextBySender: priorTextSnapshot)
+                : WeChatMessageBundler.bundle(batch.newMessages, priorTextBySender: priorTextSnapshot)
+            WeChatMessageBundler.updatePriorTextMemory(&recentWeChatGroupTextsBySender, with: batch.newMessages)
 
             var foundDeals = 0
             var processedCount = 0
