@@ -16,14 +16,14 @@ struct DealRadarEvalTests {
 
     // MARK: - Golden & Holdout Fixture Validation + Self-Check
 
-    @Test("Golden dev fixture (76 cases) and Holdout fixture (32 cases) are valid, PII-clean, disjoint, and pass Oracle/Null self-check")
+    @Test("Golden dev fixture (84 cases) and Holdout fixture (36 cases) are valid, PII-clean, disjoint, and pass Oracle/Null self-check")
     func goldenAndHoldoutFixturesCoverageAndSelfCheck() throws {
         let dir = fixturesDirectoryURL()
         let goldenCases = try EvalFixtureLoader.loadExtractionCases(from: dir.appendingPathComponent("golden_v1.jsonl"))
         let holdoutCases = try EvalFixtureLoader.loadExtractionCases(from: dir.appendingPathComponent("holdout_v1.jsonl"))
 
-        #expect(goldenCases.count == 76)
-        #expect(holdoutCases.count == 32)
+        #expect(goldenCases.count == 84)
+        #expect(holdoutCases.count == 36)
 
         // Dev and holdout sets must be strictly disjoint
         let goldenIDs = Set(goldenCases.map(\.id))
@@ -36,8 +36,8 @@ struct DealRadarEvalTests {
         #expect(goldenSummary.piiLeaks.isEmpty)
         #expect(goldenSummary.schemaErrors.isEmpty)
         #expect(goldenSummary.warnings.isEmpty)
-        #expect(goldenSummary.positiveCases == 47)
-        #expect(goldenSummary.negativeCases == 29)
+        #expect(goldenSummary.positiveCases == 51)
+        #expect(goldenSummary.negativeCases == 33)
         #expect(goldenSummary.completionNoticeCount >= 3)
 
         let holdoutSummary = EvalFixtureLoader.validate(holdoutCases)
@@ -46,8 +46,8 @@ struct DealRadarEvalTests {
         #expect(holdoutSummary.piiLeaks.isEmpty)
         #expect(holdoutSummary.schemaErrors.isEmpty)
         #expect(holdoutSummary.warnings.isEmpty)
-        #expect(holdoutSummary.positiveCases == 19)
-        #expect(holdoutSummary.negativeCases == 13)
+        #expect(holdoutSummary.positiveCases == 21)
+        #expect(holdoutSummary.negativeCases == 15)
 
         for summary in [goldenSummary, holdoutSummary] {
             for domain in DealDomain.allCases {
