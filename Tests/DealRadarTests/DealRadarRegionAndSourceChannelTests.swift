@@ -656,6 +656,48 @@ struct DealRadarRegionAndSourceChannelTests {
         let pinned = AIAnalyzerService.rollOverCrossYearExpiryIfNeeded(jan2026, anchorDate: dec2026, sourceText: "有效期至2026年1月31日")
         #expect(cal.component(.year, from: pinned) == 2026)
 
+        // End-to-end finalizeResult rolls BOTH startTime and expireTime forward on undated Q4->Q1 ranges (e.g. "2月1日至2月28日")
+        let aiForRollover = AIAnalyzerService()
+        let crossYearResult = aiForRollover.finalizeResult(
+            isDeal: true, offerKindRaw: "campaign", recurrenceRaw: "one_time", recurrenceNote: "",
+            progressUnitRaw: "cny", targetValue: 8000, tiersSummary: [], rewardDescription: "88元刷卡金",
+            payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
+            confidence: 0.92, reason: "", domainRaw: "银行", issuerRaw: "交通银行",
+            title: "交行2月消费达标礼", benefitSummary: "累计消费满8000元赠88元刷卡金", conditions: [],
+            startTimeRaw: "2026-02-01", expireTimeRaw: "2026-02-28", rawTimeText: "2月1日至2月28日",
+            codes: [], links: [], participationGuide: "", detectedQRCodes: [],
+            input: DealAnalysisInput(
+                sender: "玩卡交流群",
+                text: "交通银行信用卡2月份活动：2月1日至2月28日累计消费满8000元赠88元刷卡金，买单吧App报名参与。",
+                receivedAt: dec2026,
+                sourceKind: .wechat
+            ),
+            ocrText: "", settings: AppSettings(), providerName: "test"
+        )
+        #expect(crossYearResult.startTime.map { cal.component(.year, from: $0) } == 2027)
+        #expect(crossYearResult.startTime.map { cal.component(.month, from: $0) } == 2)
+        #expect(crossYearResult.expireTime.map { cal.component(.year, from: $0) } == 2027)
+        #expect(crossYearResult.expireTime.map { cal.component(.month, from: $0) } == 2)
+
+        // Explicit past 4-digit year in start date stays untouched
+        let explicitYearResult = aiForRollover.finalizeResult(
+            isDeal: true, offerKindRaw: "campaign", recurrenceRaw: "one_time", recurrenceNote: "",
+            progressUnitRaw: "cny", targetValue: 8000, tiersSummary: [], rewardDescription: "88元刷卡金",
+            payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
+            confidence: 0.92, reason: "", domainRaw: "银行", issuerRaw: "交通银行",
+            title: "交行2026全年活动", benefitSummary: "2026年2月1日至2026年12月31日消费满8000元赠88元刷卡金", conditions: [],
+            startTimeRaw: "2026-02-01", expireTimeRaw: "2026-12-31", rawTimeText: "2026年2月1日至2026年12月31日",
+            codes: [], links: [], participationGuide: "", detectedQRCodes: [],
+            input: DealAnalysisInput(
+                sender: "玩卡交流群",
+                text: "交通银行2026年2月1日至2026年12月31日累计消费满8000元赠88元刷卡金。",
+                receivedAt: dec2026,
+                sourceKind: .wechat
+            ),
+            ocrText: "", settings: AppSettings(), providerName: "test"
+        )
+        #expect(explicitYearResult.startTime.map { cal.component(.year, from: $0) } == 2026)
+
         // 3. New aliases & region-only placeholder guard
         #expect(IssuerRegistry.canonicalName(for: "中国浦发银行") == "浦发银行")
         #expect(IssuerRegistry.canonicalName(for: "中国平安银行") == "平安银行")

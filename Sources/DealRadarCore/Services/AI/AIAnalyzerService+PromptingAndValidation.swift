@@ -623,9 +623,16 @@ extension AIAnalyzerService {
                 parsedExpire = explicitDeadline
             }
         }
-        // Cross-year month rollover: when anchorDate is in Oct-Dec and an undated month reference
-        // (e.g. "1月份活动" / "2月底前") was parsed into the past earlier in the same calendar year,
-        // roll the expiration forward by +1 year unless that exact past 4-digit year appears in source text.
+        // Cross-year month rollover: when anchorDate is in Oct-Dec and an undated Q1 month reference
+        // (e.g. "1月1日至1月31日" / "2月1日至2月28日") was parsed into the past earlier in the same calendar year,
+        // roll both start and expiration forward by +1 year unless that exact past 4-digit year appears in source text.
+        if let start = parsedStart {
+            parsedStart = Self.rollOverCrossYearExpiryIfNeeded(
+                start,
+                anchorDate: input.receivedAt,
+                sourceText: sourceWithoutPublishTimestamps
+            )
+        }
         if let expire = parsedExpire {
             parsedExpire = Self.rollOverCrossYearExpiryIfNeeded(
                 expire,
