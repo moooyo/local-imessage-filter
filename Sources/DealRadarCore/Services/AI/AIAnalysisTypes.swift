@@ -278,7 +278,7 @@ struct AFMIntentAndKind {
     @Guide(description: "仅当 intent 为 actionableDeal 时从 bank/cardNetwork/payment/airline 四选一；银行发起的支付渠道活动归 bank；非 actionableDeal 填 none")
     var domain: AFMDealDomain
 
-    @Guide(description: "仅当 intent 为 actionableDeal 时二选一：需要用户先去累计消费满X元/满X笔/乘机满X次/每周每月刷卡达标后才发奖填 campaign；已经达标或已解锁奖励、已有兑换码或口令、直接点链接即领立减券、或里程/券即将到期提醒填 reward；非 actionableDeal 填 none")
+    @Guide(description: "仅当 intent 为 actionableDeal 时二选一：需要报名/受邀、累计消费满X元/满X笔、多档阶梯、乘机满X次或每日/每周/每月周期循环刷卡达标填 campaign；已达标/已解锁奖励、已有券码/口令、直接点链接领券、里程/券到期提醒，以及无报名/无累计/无周期的单笔消费/充值/还款即减、随机立减或单笔直接返现填 reward；非 actionableDeal 填 none")
     var offerKind: AFMOfferKind
 
     @Guide(description: "判定置信度 0.0 到 1.0")

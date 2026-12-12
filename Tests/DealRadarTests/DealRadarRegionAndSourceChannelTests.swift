@@ -706,7 +706,8 @@ struct DealRadarRegionAndSourceChannelTests {
         #expect(IssuerRegistry.canonicalName(for: "武汉工商信用卡") == "中国工商银行")
         #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("湖南信用卡") == true)
 
-        // 4. Future spend task promoted from reward -> campaign; already-earned stays reward
+        // 4. Policy A: cumulative/enrollment/recurring spend task promotes reward -> campaign,
+        //    while one-shot instant checkout/recharge discounts without enrollment/accumulation/recurrence normalize to reward.
         let ai = AIAnalyzerService()
         let settings = AppSettings()
         let futureTask = ai.finalizeResult(
@@ -714,14 +715,56 @@ struct DealRadarRegionAndSourceChannelTests {
             progressUnitRaw: "cny", targetValue: 5000, tiersSummary: [], rewardDescription: "返20元刷卡金",
             payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
             confidence: 0.9, reason: "", domainRaw: "银行", issuerRaw: "中国农业银行",
-            title: "农行信用卡支付宝单笔消费满5000元返20元刷卡金",
-            benefitSummary: "单笔消费满5000元返20元刷卡金", conditions: [],
+            title: "农行信用卡支付宝累计消费满5000元返20元刷卡金",
+            benefitSummary: "累计消费满5000元返20元刷卡金", conditions: [],
             startTimeRaw: "", expireTimeRaw: "", rawTimeText: "", codes: [], links: [],
             participationGuide: "", detectedQRCodes: [],
-            input: DealAnalysisInput(sender: "羊毛群", text: "农行信用卡支付宝单笔消费满5000元返20元刷卡金", sourceKind: .wechat),
+            input: DealAnalysisInput(sender: "羊毛群", text: "农行信用卡支付宝累计消费满5000元返20元刷卡金", sourceKind: .wechat),
             ocrText: "", settings: settings, providerName: "test"
         )
         #expect(futureTask.offerKind == .campaign)
+
+        let oneShotInstantRebate = ai.finalizeResult(
+            isDeal: true, offerKindRaw: "campaign", recurrenceRaw: "one_time", recurrenceNote: "",
+            progressUnitRaw: "cny", targetValue: 1000, tiersSummary: [], rewardDescription: "返30元刷卡金",
+            payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
+            confidence: 0.9, reason: "", domainRaw: "银行", issuerRaw: "兴业银行",
+            title: "兴业银行单笔消费满1000元返30元刷卡金",
+            benefitSummary: "单笔消费满1000元返30元刷卡金", conditions: [],
+            startTimeRaw: "", expireTimeRaw: "", rawTimeText: "", codes: [], links: [],
+            participationGuide: "", detectedQRCodes: [],
+            input: DealAnalysisInput(sender: "羊毛群", text: "【兴业银行】2026年12月31日前单笔消费满1000元返30元刷卡金，同时支持积分抵现", sourceKind: .wechat),
+            ocrText: "", settings: settings, providerName: "test"
+        )
+        #expect(oneShotInstantRebate.offerKind == .reward)
+
+        let oneShotRechargeDiscount = ai.finalizeResult(
+            isDeal: true, offerKindRaw: "campaign", recurrenceRaw: "one_time", recurrenceNote: "",
+            progressUnitRaw: "cny", targetValue: 100, tiersSummary: [], rewardDescription: "随机立减5-20元",
+            payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
+            confidence: 0.9, reason: "", domainRaw: "银行", issuerRaw: "招商银行",
+            title: "招行西瓜卡充值满100随机立减",
+            benefitSummary: "充值满100元随机立减5-20元", conditions: [],
+            startTimeRaw: "", expireTimeRaw: "", rawTimeText: "", codes: [], links: [],
+            participationGuide: "", detectedQRCodes: [],
+            input: DealAnalysisInput(sender: "旅游羊毛群", text: "招商银行信用卡绑定Apple Pay给西瓜卡Suica充值满100元随机立减5-20元", sourceKind: .wechat),
+            ocrText: "", settings: settings, providerName: "test"
+        )
+        #expect(oneShotRechargeDiscount.offerKind == .reward)
+
+        let hkInstantDiscount = ai.finalizeResult(
+            isDeal: true, offerKindRaw: "campaign", recurrenceRaw: "one_time", recurrenceNote: "",
+            progressUnitRaw: "cny", targetValue: 300, tiersSummary: [], rewardDescription: "即減 HK$30",
+            payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
+            confidence: 0.9, reason: "", domainRaw: "银行", issuerRaw: "恒生银行",
+            title: "恒生餐饮签账满300即减30",
+            benefitSummary: "本地餐飲簽賬滿 HK$300 即減 HK$30", conditions: [],
+            startTimeRaw: "", expireTimeRaw: "", rawTimeText: "", codes: [], links: [],
+            participationGuide: "", detectedQRCodes: [],
+            input: DealAnalysisInput(sender: "港卡交流群", text: "恒生銀行信用卡於本地餐飲簽賬滿 HK$300 即減 HK$30，有效期至2026年12月25日。", sourceKind: .wechat),
+            ocrText: "", settings: settings, providerName: "test"
+        )
+        #expect(hkInstantDiscount.offerKind == .reward)
 
         let alreadyEarned = ai.finalizeResult(
             isDeal: true, offerKindRaw: "reward", recurrenceRaw: "one_time", recurrenceNote: "",

@@ -11,7 +11,7 @@ enum CloudJSONSchemaSpec {
     static let extractionFieldGuidance: String = """
     【JSON 字段填写规范】
     - messageType：严格六选一（actionable_deal / card_or_limit_ad / enrollment_receipt / auto_credited_notice / insurance_or_wealth / other_noise）；isDeal 仅在 actionable_deal 时为 true，非目标优惠时其余字符串字段填空字符串、数组填空数组、targetValue 填 0。
-    - offerKind：campaign（领奖前仍需先去报名/累计消费满X元或满X笔/乘机满X次/每周每月刷卡达标）或 reward（已达标可领奖、已有兑换码或口令、直接点击即领待领券/立减券、或里程/券即将到期提醒）；非目标优惠填空字符串。
+    - offerKind：campaign（需要报名/受邀、累计消费满X元或满X笔、多档阶梯、乘机满X次、每日/每周/每月周期循环、资产提升/排名赛等需追踪进度的任务）或 reward（已达标可领奖、已有兑换码/口令、直接点击领券、里程/券到期提醒，以及无报名/无累计/无周期的单笔消费/充值/还款即时满减、随机立减、即减或单笔直接返现）；非目标优惠填空字符串。
     - recurrence / recurrenceNote：仅 campaign 填写（one_time 一次性或单个具体月份 / daily / weekly / monthly，recurrenceNote 填周期补充如「每周五」「每月限1次」，one_time 或非 campaign 留空）。
     - progressUnit / targetValue：仅 campaign 填写（cny 满X元人民币 / usd 满X美元 / count 满X笔、次或航段 / points 累计X里程或积分 / checklist 无具体数值门槛且 targetValue=0）；严禁把奖励金额填入 targetValue。若任务以消费笔数或次数计数（如「满6笔（每笔满20元）」「每日满1笔（单笔满10元）」），progressUnit 必须填 count、targetValue 填笔数（如 6、1），不要把单笔最低金额或笔数×金额乘积当作门槛，单笔限制放入 conditions。
     - tiersSummary：存在多档位时填「数值:奖励」中文数组（如 ["5000:20元刷卡金", "20000:88元刷卡金"]），无则空数组。
@@ -44,7 +44,7 @@ enum CloudJSONSchemaSpec {
                 ],
                 "offerKind": [
                     "type": "string",
-                    "description": "二选一：领奖前需先完成消费/报名/乘机等任务填 campaign；已达标可领奖、已有券码/口令、直接点链接即领待领券、或里程/券到期提醒填 reward；非目标优惠留空",
+                    "description": "二选一：需要报名/受邀、累计消费满X元或满X笔、多档阶梯、乘机满X次或每日/每周/每月周期循环达标填 campaign；已达标可领奖、已有券码/口令、直接点链接领券、里程/券到期提醒，以及无报名/无累计/无周期的单笔消费/充值/还款即减、随机立减或单笔直接返现填 reward；非目标优惠留空",
                     "enum": ["campaign", "reward", ""]
                 ],
                 "recurrence": [

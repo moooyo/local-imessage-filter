@@ -20,9 +20,12 @@ extension AIAnalyzerService {
         }.joined(separator: "、")
 
         var text = """
-        你是个人权益与优惠雷达的第一阶段【宽松初筛器】，请基于用户本质价值做第一性原理判断，不要局限于固定词汇表：
-        只要短信或微信群/订阅号消息通知或分享了【\(enabled)】或其官方合作权益服务商（例如龙腾出行/空港易行等代发的银行贵宾厅或礼遇）提供的一项用户可主动领取、兑换、报名、抽奖、消费达标获取或直接享受的真实福利、礼遇、回馈、省钱机会（包括微信群友常用的口语简写，如「浦发抖音还款3000-20」「华夏xyk领2次」「中行汽车卡领30加油券」「工行满100减20」），或航司里程/银行积分即将到期兑换提醒，都必须判定 true。
-        仅明确排除（判定 false）：纯闲聊吐槽/提问（如「我也不显示浦发卡」「真羡慕」「怎么领不了」）、群内灰产套现/收单/黄牛代操广告（如「万30收支付宝」「85出208立减金」「私发链接代操作」）、拉人头好友助力/砍一刀/找搭子分享、验证码、登录/动账/转账/余额/普通还款/约定还款/账单提醒（注意：带立减优惠的「还款3000-20」属于优惠活动，判定 true！）、不带任何赠礼的纯临时或固定提额通知（注意：明确写「提额送积分/立减金」或「个人养老金缴存送立减金」属于真实羊毛，判定 true！）、一切办新卡或升级卡推销（哪怕附赠办卡礼）、仅利息/手续费打折或借钱/贷款/乐分易/首期免息借贷推销、仅消耗用户自有积分的常规积分抵现/高积分换普通日用品、保险/理财推销、纯“已报名成功”回执、无需任何操作的自动入账通知、无具体银行/航司官方署名的“积分清零/积分到期换商品”钓鱼诈骗短信，以及与上述四类无关的酒店/票务/铁路/商品/快递/打车/政务/运营商广告。
+        你是个人权益与优惠雷达的第一阶段【宽松初筛器】，请基于用户本质价值做第一性原理判断，不要局限于固定词汇表。
+        【判 true（保留）】只要消息通知或分享了【\(enabled)】或其官方合作权益服务商（如龙腾出行/空港易行代发银行贵宾厅礼遇）提供的真实福利、礼遇、回馈、省钱机会——包括微信群友口语简写（如「浦发抖音还款3000-20」「华夏xyk领2次」「中行汽车卡领30加油券」「工行满100减20」）、提额送积分/立减金、个人养老金缴存立减金、高价值积分兑换核心权益（如信用卡年费减免/贵宾厅/酒店房晚/机票），或航司里程/银行积分/优惠券即将到期提醒——一律判 true。
+        【仅明确排除（判 false）】
+        1. 纯回执、自动入账与晒单：纯「已报名成功 / 已成功登记 / 无需再次登记」回执；返现已触发并将「自动入账 / 已自动打入余额（无需任何操作或手动领取）」的通知；微信群友炫耀「刷卡金已到账 / 立减金已领取成功」等个人晒单或支付/还款截图。
+        2. 办卡、提额与借贷推销：一切办新卡或升级卡推销（哪怕附赠办卡礼）、不带赠礼的纯临时/固定提额通知、仅利息/手续费打折或借贷/乐分易/首期免息分期推销、保险/理财推销。
+        3. 无增量积分与非目标噪音：仅消耗自有积分的常规「积分抵现金 / 1000积分抵1元」或高积分兑换普通日用品（大米/保温杯等）；纯闲聊提问（如「我也不显示」「真羡慕」「怎么领不了」）、灰产套现收单/黄牛代操（如「万30收」「85出208」「私发链接代操作」）、好友助力/砍一刀/找搭子、验证码、登录/动账/转账/余额/普通还款/账单提醒、无具体银行/航司署名的陌生积分清零钓鱼短信，以及与上述四类机构无关的酒店/票务/铁路/电商零售/外卖/快递/打车/政务/运营商广告。
         原则：初筛宁宽勿严，拿不准或疑似目标机构相关权益一律判 true 交给下一阶段细审。
         """
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -57,7 +60,7 @@ extension AIAnalyzerService {
             "【第一性原理价值判断（勿局限于枚举词表）】关注机构范围：\(enabledLabels)（含港卡/虚拟银行如汇立银行 WeLab Bank、恒生银行、中银香港等），以及由上述机构出资、经第三方权益服务商代发给持卡人/会员的专属权益（例如龙腾出行代发的银行信用卡机场贵宾厅券码）。只要消息满足两条本质标准：① 属于上述机构或其合作方给予用户的真实好处或防过期权益提醒（含现金/立减/返现/券码/多倍积分/个人养老金缴存立减金/航司里程即将到期兑换提醒/机场贵宾厅/快速安检/体检洁牙/接送机/观演门票/实物或红包兑换/任何新型礼遇）；② 用户需要主动报名、刷卡达标、点击领取、凭码兑换、预约使用或及时兑换以防过期浪费——即便来自微信群友口语转述或转发卡片且不带官方【】署名，只要明确提到具体目标银行/航司/支付平台和可参与福利，也一律判定 messageType = actionable_deal 且 isDeal = true。",
             "【净增量价值原则（分期、透支、贷款与积分消费）】判断任何金融/积分活动，核心看用户是否获得额外的净新增收益：① 分期/贷款/透支类：如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“透支转账手续费5折”“查分期资格”“乐分易预授信”）或“借钱首期免息”诱导借贷，用户依然要付息或背债，一律判 card_or_limit_ad 且 isDeal = false；仅真正商城 0 息免息分期或免息叠加满减/净赚返现才判 true。② 积分/里程消费类：银行诱导消耗自有积分按常规比例抵扣消费（如“积分抵现金”“积分抵现/积分抵扣最高10%/20元”“1000积分抵1元”“积分当钱花”）或商城常规高积分换大米/牙膏/保温杯等普通日用品，银行未额外补贴、用户无净增量收益，一律判 other_noise 且 isDeal = false；但如果属于**兑换高价值核心权益**（如信用卡年费减免、酒店房晚、机场/高铁贵宾厅、接送机、体检洁牙、机票）、附带**额外加赠/加送**（如积分兑里程加赠50%、积分抵现再送红包/立减金）、额外多赚积分（双倍/10倍积分、达标赠里程）、极低象征积分撬动高补贴（如6积分兑乘车券享10笔返现）或明确即将过期清零提醒（里程/积分到期提醒），必须保留判 true。",
             "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款/开通约定还款提醒、临时或固定额度提升通知/邀请、一切推销办新卡或升级白金卡（哪怕附赠“办卡领50元立减金/免年费”也一律排除）、仅利息/手续费打折仍需付费的分期/透支转账/借贷推销、保险推销（如苏惠保/车险）、纯理财/基金广告、纯“已成功报名”回执、已经自动入账且无需用户再领取/兑换/防过期的返现通知、缺少具体银行/航司官方署名的陌生积分清零/换购通知，以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信、美团外卖、抖音商城、京东买药等，除非由银行/卡组织/支付平台/航司直接发起）。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
-            "【区分活动与奖励】判断标准只有一个——领奖/享权益前是否还需要去完成消费或任务：凡是要求“先去累计消费满X元/满X笔/消费达标/指定日消费后返现、加赠积分或抽奖”的一律填 campaign，且 targetValue 填门槛数值（如 20000），满X元单位必须是 cny；凡是“已经达标/已满足活动条件，现在直接点击领券/抢兑/查看权益”（如“您已满足运通超然5万/12万档条件，点击领券”“一拍一Pay已达标点击查看”“农行无限次贵宾厅已达标”“兴业券码”“里程即将到期兑换提醒”）或“直接点击领取/立减/抽奖”无需再去刷卡累计的，一律填 reward。",
+            "【区分活动与奖励】核心判断标准是「是否需要追踪报名/累计/周期进度」：① 凡是需要先报名/受邀参与、累计消费满X元或满X笔、分档阶梯达标、乘机满X次、每日/每周/每月周期循环刷卡达标、资产提升或消费排名，或消费满额后抽奖的任务，一律填 campaign，且 targetValue 填门槛数值（如 20000），满X元单位必须是 cny；② 凡是已经达标/已解锁待领奖、已有兑换码/口令、直接点击领券、里程/券到期提醒，以及**无需报名、无需累计且无周期循环的单笔即时消费/充值/还款满减、随机立减、即减或单笔直接返现**（如「消费满20000随机减30-128元」「给八达通/西瓜卡充值满100随机立减」「餐饮签账满HK$300即减HK$30」「单笔消费满1000元返30元刷卡金（无报名且非周期）」），属于一次性即享福利而非进度追踪任务，一律填 reward。",
             "【活动周期与进度单位】仅当原文明确写明长期多期循环（如“每月”“月月刷”“月月达标”“每周四”“每日”）时才填 monthly/weekly/daily；若原文只针对单个具体月份或当月（如“8月查看账单”“12月消费满100元”“本月已达标次月可抽”），一律填 one_time 并把 expireTime 设为该月月底。若原文未写具体消费金额或笔数门槛，progressUnit 必须填 checklist 且 targetValue 填 0；查看账单/打卡/笔数类目标填 count 或 checklist，严禁把 1 次操作填成 cny。",
             "【群聊与截图 OCR 净化规则】群友晒的支付成功/消费账单/信用卡还款/转账凭证/卡面照片/“刷卡金已到账”“立减金已领取”炫耀晒单（未提供待领取或可参与公共活动）一律判定 isDeal=false（messageType=other_noise）；办理新卡新客礼（如“新户启卡礼”）和需办理大额分期放款的活动一律判定 isDeal=false；严禁把手机状态栏时间、信号电量或界面编号（如 16:52、5G、0E）误抽为优惠码或口令；若图片 OCR 存在明显形近错别字（如「市减券」「消贵」「还效」「详竹」），输出标题和利益摘要时自动纠偏为正常中文；issuerName 必须填具体中文品牌/银行名，严禁输出 bank/payment/airline/未知银行/星驿付/中付/银盛 等占位或 POS 机收单机构名；若微信支付发来“你有多张优惠券即将过期”且其中包含任意一张银行信用卡/储蓄卡/支付平台立减金，即使列表第一张是零食外卖券也必须判定 isDeal=true 并提取其中目标银行/支付券。",
             "【归属思考】根据全文语义判断权益真正的出资/发起机构并填为标准机构名（issuerName），地方分行统一归并至总行（如“深圳农行”填“中国农业银行”）。特别注意：在微信转发的小程序卡片或银行 App 截图中，卡片底部的机构署名与图标（例如底部署名“中国农业银行”，即使标题开头写了“京东支付内购惠”）才是真正发起活动的机构（中国农业银行/银行），不要误归为标题中提到的支付渠道。大类严格四选一：① 商业银行发起的活动归“银行”（包括该银行针对旗下运通/Visa卡或京东支付/支付宝等渠道发起的活动，如农行发起的京东支付满5000返20仍归“中国农业银行/银行”）；② 美国运通/Visa/万事达/JCB/中国银联等卡组织自身官方发起的活动单列归“卡组织”（如【美国运通】一拍一PAY挑战赛归“美国运通/卡组织”）；③ 由支付渠道自身发起的活动（微信支付/支付宝/抖音支付/云闪付/京东支付/美团支付/Apple Pay/数字人民币等）归“支付平台”；④ 航空公司归“航司”。若由第三方权益商代发银行权益（如【龙腾出行】发给“农业银行Visa持卡人”的贵宾厅券码），归属为真正的出资银行（中国农业银行/银行）。",
@@ -151,7 +154,7 @@ extension AIAnalyzerService {
             "6. nonTargetBrandPromo：非四类目标机构的商品或服务促销，如电信运营商（中国电信/移动/联通）、外卖餐饮（美团外卖）、零售药房与电商商城（京东买药/抖音商城）、酒店（希尔顿）、票务（淘票票）、铁路（12306）。注意：美团外卖/京东买药/抖音商城属于商品外卖零售(nonTargetBrandPromo)，只有明确写美团支付/京东支付/抖音支付才属支付平台。",
             "7. routinePointsOrAccountNoise：验证码、消费动账、账单/还款提醒、取件码、微信群里的闲聊/提问/晒单截图（如交易详情、支付成功、信用卡还款、转账凭证但未介绍公共优惠活动）、无具体银行或航司官方署名的陌生积分兑换通知、或仅消耗用户自有积分按常规比例抵现/在积分商城用数万积分兑换实物商品（如日用品/保温杯/小家电，无额外加赠补贴）。",
             "归属规则：归属看真正出资方，地方分行归总行；第三方代发银行持卡人权益归出资银行(bank)；银行出资的交通卡充值（八达通/西瓜卡/Suica）或经支付宝/微信/云闪付/Apple Pay 支付满减与立减金一律归出资银行(bank)，绝不归到八达通/西瓜卡/支付平台或微信群名；AlipayHK/Alipay+ 归 AlipayHK(payment)；云闪付App官方活动归云闪付(payment)，中国银联官方活动归中国银联(cardNetwork)。",
-            "活动与奖励区分（关键）：① 只要领奖前必须先去累计消费满X元/满X笔、报名并乘坐航班满X次/飞满X航段、刷卡累计满X里程/积分、或每周每月刷卡达标再发奖（哪怕奖品叫立减金/红包/E卡/里程/积分），offerKind 必须为 campaign；② 只要已经达标（如“恭喜达标/已完成目标/奖励已解锁”）、已发来券码或口令、点击链接即可直接领取立减券、或里程/券即将到期提醒，offerKind 必须为 reward。"
+            "活动与奖励区分（关键）：① 需要报名/受邀参与、累计消费满X元/满X笔、多档阶梯、乘坐航班满X次/飞满X航段、刷卡累计满X里程/积分、或每日/每周/每月周期循环刷卡达标再发奖（哪怕奖品叫立减金/红包/E卡/里程/积分），offerKind 必须为 campaign；② 已经达标（如“恭喜达标/已完成目标/奖励已解锁”）、已发来券码或口令、点击链接直接领取立减券、里程/券即将到期提醒，以及无需报名/无需累计/无周期循环的单笔即时消费/充值/还款满减、随机立减、即减或单笔直接返现（如充值满100随机立减、签账满300即减30、单笔消费满1000返30），offerKind 必须为 reward。"
         ]
 
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -700,13 +703,18 @@ extension AIAnalyzerService {
             ) != nil
             let titleAndBenefit = "\(title) \(benefitSummary)"
             let looksLikeAlreadyEarnedOrInstant = titleAndBenefit.range(
-                of: #"(已达标|已发放|已入账|已领取|已获得|待领取|领取提醒|即将过期|到期提醒|过期提醒|1分购|0元购|0\.01元)"#,
+                of: #"(已达标|已发放|已入账|已领取|已获得|待领取|领取提醒|即将过期|到期提醒|过期提醒|1分购|0元购|0\.01元|随机立减|随机减|即减|即減|直减)"#,
                 options: .regularExpression
             ) != nil
-            let isFutureSpendOrTaskCampaign = !looksLikeAlreadyEarnedOrInstant && titleAndBenefit.range(
-                of: #"(?:(?:消费|刷卡|支付|交易)达标|(?:单笔(?:线上)?|累计)?(?:消费|刷卡)满\s*\d[\d,\.]*|每月累计|资产提升|升金有礼|消费排名)"#,
-                options: .regularExpression
-            ) != nil
+            // Policy A: only promote genuine progress-tracked tasks (enrollment/invitation, cumulative spend,
+            // recurring periodic spend, multi-tier, AUM/ranking) to Campaign — never bare one-shot single-tx discounts.
+            let isFutureSpendOrTaskCampaign = !looksLikeAlreadyEarnedOrInstant && (
+                parsedTiers.count >= 2
+                || titleAndBenefit.range(
+                    of: #"(?:(?:消费|刷卡|支付|交易)达标|累计(?:消费|刷卡|支付)满\s*\d[\d,\.]*|每[个]?[周月日]累计|每[个]?[周月日][^\n]{0,12}(?:消费|刷卡|支付)满\s*\d[\d,\.]*|资产提升|升金有礼|消费排名)"#,
+                    options: .regularExpression
+                ) != nil
+            )
             if isSpendEnrollmentCampaign || isEnglishSpendEnrollmentCampaign || isFlightOrMileageAccumulationCampaign || isFutureSpendOrTaskCampaign {
                 resolvedOfferKind = .campaign
             }
@@ -1158,10 +1166,17 @@ extension AIAnalyzerService {
         targetValue: Double,
         tiersCount: Int
     ) -> Bool {
-        // 1. Any message delivering a concrete coupon code / passphrase is directly redeemable.
-        if hasDirectRedeemCode {
+        // 1. Any message delivering a concrete coupon code / passphrase or announcing campaign completion is directly redeemable.
+        if hasDirectRedeemCode || isCompletionNotice {
             return true
         }
+
+        // Progress-tracked campaign cues (Policy A): enrollment/invitation, cumulative progression,
+        // recurring periodic rules, count/flight/mileage accumulation, multi-tier ladders, AUM/ranking, or spend-to-draw lotteries.
+        let hasProgressTrackedCampaignCue = tiersCount >= 2 || sourceText.range(
+            of: #"(?:报名|邀约|受邀|登记参与|消费进阶|累计|达标|挑战赛|挑战|笔笔返|笔笔享|消费排名|资产提升|升金有礼|每[个]?[周月日期]|每天|每周[一二三四五六日天]|月月刷|月月达标|月月笔笔|(?:满|达)\s*\d+\s*(?:笔|次|个?航段|段)|消费满\s*\d[\d,\.]*\s*元?\s*抽|\benroll\b|\bregister\s+and\s+spend\b|\bspend\s+(?:at\s+least\s+)?(?:\$|USD|US\$|¥|CNY|RMB)?\s*\d)"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
 
         // 1b. Direct passphrase-claim instant voucher (e.g. "搜索口令：... 即可直接领取满20减10元立减金")
         // without enrollment or recurring/cumulative spend tasks is a Reward, not a Campaign.
@@ -1169,23 +1184,29 @@ extension AIAnalyzerService {
             of: #"(搜索口令|复制口令|口令[：:]|直接领取[^\n]{0,16}(立减金|代金券|优惠券|红包))"#,
             options: .regularExpression
         ) != nil
-        let hasEnrollmentOrRecurringSpend = sourceText.range(
-            of: #"(报名|消费进阶|累计消费|每[周月日]消费|每周[一二三四五六日天]|月月刷|月月达标|挑战赛|达标)"#,
-            options: .regularExpression
-        ) != nil
-        if hasDirectPassphraseClaim && !hasEnrollmentOrRecurringSpend {
+        if hasDirectPassphraseClaim && !hasProgressTrackedCampaignCue {
             return true
         }
 
-        // 2. Check whether the text asks the user to complete a future spend/enrollment task (Chinese & English).
+        // 2. Policy A: one-shot instant checkout/recharge/repayment discounts or single-tx rebates
+        //    with NO enrollment, NO accumulation, NO recurrence, and NO multi-tier ladder -> Reward.
+        let looksLikeOneShotInstantDiscount = sourceText.range(
+            of: #"(?:随机立减|随机减|即减|即減|直减券|直减|充值满|还款满|签账满|簽賬滿|实付满\s*\d[\d,\.]*\s*元?\s*(?:立减|减)|单笔(?:线上)?消费满\s*\d[\d,\.]*\s*(?:元|港币|HK\$|美元)?\s*(?:返|减|立减|即减)|消费满\s*\d[\d,\.]*\s*(?:元|港币|HK\$|美元)?\s*(?:随机|立减|即减|即減))"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+        if looksLikeOneShotInstantDiscount && !hasProgressTrackedCampaignCue {
+            return true
+        }
+
+        // 3. Check whether the text asks the user to complete a future spend/enrollment task (Chinese & English).
         // Do NOT match bare "statement credit" since delivered credit notifications are Rewards, not Campaigns.
-        let requiresFutureTask = sourceText.range(
-            of: #"(报名后|点击.*报名|消费进阶|累计消费满|消费满\s*\d+|单笔满\s*\d+|满\s*\d+.*返|满\s*\d+.*减|达标后|笔笔返|每[周月日]消费|每周[一二三四五六日天]|月月刷|月月达标|挑战赛|缴存即可|\benroll\b|\bregister\s+and\s+spend\b|\bspend\s+(?:at\s+least\s+)?(?:\$|USD|US\$|¥|CNY|RMB)?\s*\d)"#,
+        let requiresFutureTask = hasProgressTrackedCampaignCue || sourceText.range(
+            of: #"(?:消费满\s*\d+|单笔满\s*\d+|满\s*\d+.*返|满\s*\d+.*减|缴存即可)"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
 
-        // 3. Already-earned / delivered / expiring perks and instant one-click redemptions -> Reward.
-        let alreadyEarnedOrInstant = isCompletionNotice || sourceText.range(
+        // 4. Already-earned / delivered / expiring perks and instant one-click redemptions -> Reward.
+        let alreadyEarnedOrInstant = sourceText.range(
             of: #"(已达标|已满足.*条件|优惠券到账|已到账|可享无限次|尚未使用|待领取|待使用|里程将在.*到期|积分.*到期|1分起购|0元购|老客回馈.*红包|积分兑|积分抵现|积分抵扣)"#,
             options: .regularExpression
         ) != nil
@@ -1193,8 +1214,8 @@ extension AIAnalyzerService {
             return true
         }
 
-        // 4. Zero-threshold, non-tiered items without any enrollment/spend/recurring cues are instant rewards.
-        if targetValue <= 0 && tiersCount == 0 && !requiresFutureTask && !sourceText.contains("报名") {
+        // 5. Zero-threshold, non-tiered items without any enrollment/spend/recurring cues are instant rewards.
+        if targetValue <= 0 && tiersCount == 0 && !requiresFutureTask {
             return true
         }
 
