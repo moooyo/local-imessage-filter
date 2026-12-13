@@ -228,7 +228,8 @@ public protocol OfferAIPipeline: Sendable {
     func triageChunk(
         items: [(sender: String, text: String)],
         settings: AppSettings,
-        overrideMode: AIEngineMode?
+        overrideMode: AIEngineMode?,
+        recallExamples: [UserFeedbackExample]
     ) async -> TriageChunkOutcome
 
     func analyze(
@@ -312,9 +313,15 @@ public extension OfferAIPipeline {
     func triageChunk(
         items: [(sender: String, text: String)],
         settings: AppSettings,
-        overrideMode: AIEngineMode? = nil
+        overrideMode: AIEngineMode? = nil,
+        recallExamples: [UserFeedbackExample] = []
     ) async -> TriageChunkOutcome {
-        await triageChunk(items: items, settings: settings, overrideMode: overrideMode)
+        await triageChunk(
+            items: items,
+            settings: settings,
+            overrideMode: overrideMode,
+            recallExamples: recallExamples
+        )
     }
 
     func analyze(

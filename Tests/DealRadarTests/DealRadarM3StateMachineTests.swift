@@ -24,7 +24,7 @@ private final class StubStatePipeline: OfferAIPipeline {
     func isApplePCCAvailable() -> Bool { false }
     func testCloudConnection(settings: AppSettings, apiKey: String) async throws -> String { "OK" }
     func extractOCRAndQRCodes(from imageURLs: [URL]) async -> (ocrText: String, qrCodes: [DetectedQRCode]) { ("", []) }
-    func triageChunk(items: [(sender: String, text: String)], settings: AppSettings, overrideMode: AIEngineMode?) async -> TriageChunkOutcome {
+    func triageChunk(items: [(sender: String, text: String)], settings: AppSettings, overrideMode: AIEngineMode?, recallExamples: [UserFeedbackExample]) async -> TriageChunkOutcome {
         TriageChunkOutcome(results: items.map { _ in .success(true) })
     }
     func analyze(input: DealAnalysisInput, settings: AppSettings, overrideMode: AIEngineMode?, skipStage1Triage: Bool, precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?) async throws -> DealAnalysisResult {

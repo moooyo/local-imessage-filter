@@ -61,6 +61,7 @@ public struct RawIngestEnvelope: Sendable {
 public struct IngestOptions: Sendable {
     public var enableURLMetadataEnrichment: Bool
     public var enableMultiOfferSplit: Bool
+    public var enableStateMachine: Bool
     public var enableGrayZoneJudge: Bool
     public var enableFeedbackMemory: Bool
     public var duplicatePolicy: DealIngestionPipeline.DuplicatePolicy
@@ -76,6 +77,7 @@ public struct IngestOptions: Sendable {
     public init(
         enableURLMetadataEnrichment: Bool = false,
         enableMultiOfferSplit: Bool = false,
+        enableStateMachine: Bool = false,
         enableGrayZoneJudge: Bool = true,
         enableFeedbackMemory: Bool = true,
         duplicatePolicy: DealIngestionPipeline.DuplicatePolicy = .mergeIntoExisting,
@@ -90,6 +92,7 @@ public struct IngestOptions: Sendable {
     ) {
         self.enableURLMetadataEnrichment = enableURLMetadataEnrichment
         self.enableMultiOfferSplit = enableMultiOfferSplit
+        self.enableStateMachine = enableStateMachine
         self.enableGrayZoneJudge = enableGrayZoneJudge
         self.enableFeedbackMemory = enableFeedbackMemory
         self.duplicatePolicy = duplicatePolicy
@@ -108,6 +111,7 @@ public struct IngestOptions: Sendable {
     public static let liveMessages = IngestOptions(
         enableURLMetadataEnrichment: false,
         enableMultiOfferSplit: false,
+        enableStateMachine: true,
         enableGrayZoneJudge: true,
         enableFeedbackMemory: true,
         duplicatePolicy: .mergeIntoExisting,
@@ -120,6 +124,7 @@ public struct IngestOptions: Sendable {
     public static let manualQuickImport = IngestOptions(
         enableURLMetadataEnrichment: true,
         enableMultiOfferSplit: true,
+        enableStateMachine: false,
         enableGrayZoneJudge: true,
         enableFeedbackMemory: true,
         duplicatePolicy: .reportDuplicate,
@@ -132,6 +137,7 @@ public struct IngestOptions: Sendable {
     public static let remoteInbox = IngestOptions(
         enableURLMetadataEnrichment: true,
         enableMultiOfferSplit: true,
+        enableStateMachine: true,
         enableGrayZoneJudge: true,
         enableFeedbackMemory: true,
         duplicatePolicy: .mergeIntoExisting,
@@ -144,6 +150,7 @@ public struct IngestOptions: Sendable {
     public static let wechatBundle = IngestOptions(
         enableURLMetadataEnrichment: false,
         enableMultiOfferSplit: true,
+        enableStateMachine: true,
         enableGrayZoneJudge: true,
         enableFeedbackMemory: true,
         duplicatePolicy: .mergeIntoExisting,
@@ -156,6 +163,7 @@ public struct IngestOptions: Sendable {
     public static let iosShare = IngestOptions(
         enableURLMetadataEnrichment: true,
         enableMultiOfferSplit: true,
+        enableStateMachine: true,
         enableGrayZoneJudge: true,
         enableFeedbackMemory: true,
         duplicatePolicy: .mergeIntoExisting,
@@ -407,7 +415,33 @@ public final class IngestionEngine: Sendable {
             }
         }
 
-        // 3. Feedback memory injection (top-2 user corrections).
+        // 3. Active-Deal RAG State Machine path for live single-offer channels (iMessage, iOS Share, Remote Inbox, single-card WeChat).
+        let shouldRouteViaStateMachine: Bool = {
+            guard options.enableStateMachine else { return false }
+            if !options.enableMultiOfferSplit { return true }
+            if persistedURLs.count >= 2 { return false }
+            if (envelope.document?.structuredCardCount ?? 0) >= 2 { return false }
+            if IssuerRegistry.extractOrderedURLs(from: enrichedText).count >= 2 { return false }
+            return true
+        }()
+        if shouldRouteViaStateMachine {
+            var enrichedEnvelope = envelope
+            enrichedEnvelope.text = enrichedText
+            enrichedEnvelope.sender = resolvedSender
+            enrichedEnvelope.imageURLs = persistedURLs
+            var smOptions = options
+            smOptions.persistAttachments = false
+            var (_, smOutcome) = try await ingestWithStateMachine(
+                enrichedEnvelope,
+                settings: settings,
+                options: smOptions,
+                now: now
+            )
+            smOutcome.didEnrichBareURL = didEnrichBareURL
+            return smOutcome
+        }
+
+        // 4. Feedback memory injection (top-2 user corrections).
         let feedback: [UserFeedbackExample]
         if options.enableFeedbackMemory {
             feedback = (try? await repository.retrieveFeedbackExamples(for: enrichedText, limit: 2)) ?? []

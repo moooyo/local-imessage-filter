@@ -1153,6 +1153,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var mileageAutoRefreshIntervalHours: Int = 6
     /// Global mode for strictly local SMS transaction auto-progress matching (`pendingConfirm` vs `autoApply`).
     public var transactionAutoProgressMode: AutoProgressMode = .pendingConfirm
+    /// When `aiEngineMode == .cloudAPI` and on-device Apple AI is available, runs Tier-1 Apple 3B first
+    /// and escalates only gray-confidence (`0.35..<0.82`), `needsReview`, or multi-region posters to Tier 2.
+    public var enableCascadeRouting: Bool = false
 
     public init() {}
 
@@ -1178,6 +1181,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         mileageAutoRefreshEnabled = try c.decodeIfPresent(Bool.self, forKey: .mileageAutoRefreshEnabled) ?? true
         mileageAutoRefreshIntervalHours = try c.decodeIfPresent(Int.self, forKey: .mileageAutoRefreshIntervalHours) ?? 6
         transactionAutoProgressMode = try c.decodeIfPresent(AutoProgressMode.self, forKey: .transactionAutoProgressMode) ?? .pendingConfirm
+        enableCascadeRouting = try c.decodeIfPresent(Bool.self, forKey: .enableCascadeRouting) ?? false
     }
 
     public var clampedMileageAutoRefreshIntervalHours: Int {

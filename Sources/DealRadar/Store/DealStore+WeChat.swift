@@ -872,7 +872,15 @@ extension DealStore {
                 activePrimary += 1
                 group.addTask {
                     let items = chunk.map { (sender: $0.talkerDisplayName, text: triageTextForBundle($0)) }
-                    let verdicts = await pipeline.triageChunk(items: items, settings: aiSettingsSnapshot).results
+                    let recallExamples = (try? await SemanticFeedbackStore(repository: repo).retrieveTriageRecallExamples(
+                        for: items.map(\.text),
+                        limit: 2
+                    )) ?? []
+                    let verdicts = await pipeline.triageChunk(
+                        items: items,
+                        settings: aiSettingsSnapshot,
+                        recallExamples: recallExamples
+                    ).results
                     var rejected: [WeChatMessageBundle] = []
                     var hits: [WeChatMessageBundle] = []
                     var failures: [(WeChatMessageBundle, String)] = []
@@ -1281,9 +1289,14 @@ extension DealStore {
 
         do {
             if persistedImagePaths.isEmpty && !skipStage1AlreadyPassed && settings.aiEngineMode != .applePCC {
+                let recallExamples = (try? await SemanticFeedbackStore(repository: repository).retrieveTriageRecallExamples(
+                    for: [aiText],
+                    limit: 2
+                )) ?? []
                 let triageVerdict = (await aiPipeline.triageChunk(
                     items: [(sender: bundle.talkerDisplayName, text: aiText)],
-                    settings: settings
+                    settings: settings,
+                    recallExamples: recallExamples
                 ).results).first ?? .success(true)
                 if case .success(false) = triageVerdict {
                     return .stage1Rejected(input: input, contentHash: contentHash, persistedPaths: persistedImagePaths)
