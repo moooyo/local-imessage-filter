@@ -228,6 +228,15 @@ struct DealRadarCoreTests {
         #expect(tiers[0].targetValue == 5000)
         #expect(tiers[1].targetValue == 20000)
 
+        // Compound qualifier phrases like "6笔每笔满20元" must parse as 6 (first threshold), never 620.
+        let compoundTiers = OfferCampaignParser.parseTiers(from: [
+            "6笔每笔满20元：最高88元刷卡金",
+            "2万元（单笔满100元）：88元刷卡金"
+        ])
+        #expect(compoundTiers.count == 2)
+        #expect(compoundTiers[0].targetValue == 6)
+        #expect(compoundTiers[1].targetValue == 20_000)
+
         let activeCampaign = DealItem(
             offerKind: .campaign,
             campaign: CampaignDetails(
