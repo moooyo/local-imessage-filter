@@ -27,16 +27,32 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
     private var _status: CloudKitSyncStatus = .idle
     private var _subscriberTask: Task<Void, Never>?
     private var _lifecycleGeneration: UInt64 = 0
+    private var _onRemoteDealsApplied: (@Sendable ([DealItem]) -> Void)?
+    private var _onRemoteInboxTasksFetched: (@Sendable ([RemoteInboxTask]) -> Void)?
+    private var _onStatusChanged: (@Sendable (CloudKitSyncStatus) -> Void)?
+    private var _onRemoteWeChatConfigApplied: (@Sendable (WeChatSyncConfig) -> Void)?
 
     /// Invoked whenever remote CloudKit changes are merged into local storage so UI stores can refresh.
-    public var onRemoteDealsApplied: (@Sendable ([DealItem]) -> Void)?
+    public var onRemoteDealsApplied: (@Sendable ([DealItem]) -> Void)? {
+        get { stateLock.withLock { _onRemoteDealsApplied } }
+        set { stateLock.withLock { _onRemoteDealsApplied = newValue } }
+    }
     /// Invoked on Mac when iPhone offloads raw text/screenshots for Mac-side AI analysis.
-    public var onRemoteInboxTasksFetched: (@Sendable ([RemoteInboxTask]) -> Void)?
+    public var onRemoteInboxTasksFetched: (@Sendable ([RemoteInboxTask]) -> Void)? {
+        get { stateLock.withLock { _onRemoteInboxTasksFetched } }
+        set { stateLock.withLock { _onRemoteInboxTasksFetched = newValue } }
+    }
     /// Invoked whenever sync status transitions.
-    public var onStatusChanged: (@Sendable (CloudKitSyncStatus) -> Void)?
+    public var onStatusChanged: (@Sendable (CloudKitSyncStatus) -> Void)? {
+        get { stateLock.withLock { _onStatusChanged } }
+        set { stateLock.withLock { _onStatusChanged = newValue } }
+    }
 
     /// Invoked when an E2EE `WeChatSyncConfig` record is fetched and merged from iCloud.
-    public var onRemoteWeChatConfigApplied: (@Sendable (WeChatSyncConfig) -> Void)?
+    public var onRemoteWeChatConfigApplied: (@Sendable (WeChatSyncConfig) -> Void)? {
+        get { stateLock.withLock { _onRemoteWeChatConfigApplied } }
+        set { stateLock.withLock { _onRemoteWeChatConfigApplied = newValue } }
+    }
 
     public var status: CloudKitSyncStatus {
         stateLock.withLock { _status }
@@ -431,9 +447,11 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
             }
 
         case .sentRecordZoneChanges(let sent):
-            var syncedIDs: [UUID] = []
-            var syncedMileageIDs: [UUID] = []
+            var syncedDealHLCs: [UUID: String] = [:]
+            var syncedMileageHLCs: [UUID: String] = [:]
+            var retryChanges: [CKSyncEngine.PendingRecordZoneChange] = []
             for savedRecord in sent.savedRecords {
+                let uploadedHLC = (savedRecord["hlcTimestamp"] as? String) ?? ""
                 if let dealID = DealRecordCodec.dealID(from: savedRecord.recordID) {
                     try? await repository.saveCloudKitSystemFields(
                         DealRecordCodec.encodeSystemFields(of: savedRecord),
@@ -442,32 +460,54 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                     if let manifest = savedRecord["imageManifestJSON"] as? Data {
                         try? await repository.saveSyncedImageManifest(manifest, for: dealID)
                     }
-                    syncedIDs.append(dealID)
+                    if let existing = syncedDealHLCs[dealID] {
+                        if HybridLogicalClock.compare(uploadedHLC, existing) == .orderedDescending {
+                            syncedDealHLCs[dealID] = uploadedHLC
+                        }
+                    } else {
+                        syncedDealHLCs[dealID] = uploadedHLC
+                    }
                 } else if let accountID = MileageRecordCodec.accountID(from: savedRecord.recordID) {
                     try? await repository.saveMileageCloudKitSystemFields(
                         MileageRecordCodec.encodeSystemFields(of: savedRecord),
                         for: accountID
                     )
-                    syncedMileageIDs.append(accountID)
+                    if let existing = syncedMileageHLCs[accountID] {
+                        if HybridLogicalClock.compare(uploadedHLC, existing) == .orderedDescending {
+                            syncedMileageHLCs[accountID] = uploadedHLC
+                        }
+                    } else {
+                        syncedMileageHLCs[accountID] = uploadedHLC
+                    }
                 } else if WeChatConfigRecordCodec.isWeChatConfigRecordID(savedRecord.recordID) {
                     try? await repository.saveWeChatConfigCloudKitSystemFields(
                         WeChatConfigRecordCodec.encodeSystemFields(of: savedRecord)
                     )
-                    try? await repository.markWeChatConfigSynced()
+                    let cleared = (try? await repository.markWeChatConfigSynced(uploadedHLC: uploadedHLC)) ?? true
+                    if !cleared {
+                        retryChanges.append(.saveRecord(WeChatConfigRecordCodec.singletonRecordID))
+                    }
                 } else if let inboxTaskID = RemoteInboxCodec.taskID(from: savedRecord.recordID) {
                     try? await repository.deleteOutboxTask(id: inboxTaskID)
                 }
             }
-            if !syncedIDs.isEmpty {
-                try? await repository.markDealsSynced(ids: syncedIDs)
+            if !syncedDealHLCs.isEmpty {
+                if let stillDirtyDeals = try? await repository.markDealsSynced(syncedHLCByID: syncedDealHLCs) {
+                    retryChanges.append(contentsOf: stillDirtyDeals.map {
+                        .saveRecord(DealRecordCodec.recordID(for: $0))
+                    })
+                }
             }
-            if !syncedMileageIDs.isEmpty {
-                try? await repository.markMileageAccountsSynced(ids: syncedMileageIDs)
+            if !syncedMileageHLCs.isEmpty {
+                if let stillDirtyMileage = try? await repository.markMileageAccountsSynced(syncedHLCByID: syncedMileageHLCs) {
+                    retryChanges.append(contentsOf: stillDirtyMileage.map {
+                        .saveRecord(MileageRecordCodec.recordID(for: $0))
+                    })
+                }
             }
 
             // Resolve concurrent `serverRecordChanged` conflicts deterministically via CRDT merge,
             // and persist failure details on durable `outbox_tasks` so iPhone offload errors are visible & retryable.
-            var retryChanges: [CKSyncEngine.PendingRecordZoneChange] = []
             var resolvedDeals: [DealItem] = []
             for failed in sent.failedRecordSaves {
                 if let inboxTaskID = RemoteInboxCodec.taskID(from: failed.record.recordID) {

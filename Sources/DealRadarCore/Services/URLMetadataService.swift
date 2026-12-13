@@ -62,10 +62,12 @@ public enum URLMetadataService {
         guard !host.isEmpty else { return false }
 
         if host == "localhost"
+            || host == "home.arpa"
             || host.hasSuffix(".localhost")
             || host.hasSuffix(".local")
             || host.hasSuffix(".internal")
-            || host.hasSuffix(".localdomain") {
+            || host.hasSuffix(".localdomain")
+            || host.hasSuffix(".home.arpa") {
             return false
         }
 
@@ -140,6 +142,8 @@ public enum URLMetadataService {
         if a == 192 && b == 168 { return false }                              // RFC 1918
         if a == 192 && b == 0 && (c == 0 || c == 2) { return false }          // IETF / TEST-NET-1
         if a == 198 && (b == 18 || b == 19) { return false }                  // Benchmarking
+        if a == 198 && b == 51 && c == 100 { return false }                   // TEST-NET-2 (RFC 5737)
+        if a == 203 && b == 0 && c == 113 { return false }                    // TEST-NET-3 (RFC 5737)
         if a >= 224 { return false }                                          // Multicast & Reserved
         return true
     }
@@ -158,10 +162,26 @@ public enum URLMetadataService {
                 | UInt32(bytes[15])
             return isPublicIPv4(v4)
         }
+        // NAT64 well-known prefix `64:ff9b::/96` (RFC 6052)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && bytes[4..<12].allSatisfy({ $0 == 0 }) {
+            return false
+        }
+        // NAT64 local-use prefix `64:ff9b:1::/48` (RFC 8215)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && bytes[4] == 0x00 && bytes[5] == 0x01 {
+            return false
+        }
+        // Documentation `2001:db8::/32` (RFC 3849)
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8 {
+            return false
+        }
         // Unique Local Address `fc00::/7` (0xFC or 0xFD)
         if (bytes[0] & 0xFE) == 0xFC { return false }
         // Link-Local `fe80::/10` (`fe80:` through `febf:`)
         if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return false }
+        // Deprecated Site-Local `fec0::/10` (`fec0:` through `feff:`, RFC 3879)
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 { return false }
         // Multicast `ff00::/8`
         if bytes[0] == 0xFF { return false }
         return true
@@ -347,9 +367,11 @@ public enum URLMetadataService {
         )
         request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
 
+        let maxBytes = 256_000
         do {
-            let (data, response) = try await ephemeralSession.data(for: request)
+            let (asyncBytes, response) = try await ephemeralSession.bytes(for: request)
             if let finalURL = response.url, !isSafeExternalURL(finalURL) {
+                asyncBytes.task.cancel()
                 return FetchedURLMetadata(
                     originalURL: url.absoluteString,
                     finalURL: url.absoluteString,
@@ -359,8 +381,21 @@ public enum URLMetadataService {
                     isOpaqueAppRedirect: true
                 )
             }
+            // Stream at most 256 KB (+1 sentinel byte so `safeUTF8Prefix` trims any split trailing UTF-8 code point)
+            // instead of buffering unbounded multi-GB responses in memory.
+            let readLimit = maxBytes + 1
+            var data = Data()
+            let expected = response.expectedContentLength > 0 ? Int(clamping: response.expectedContentLength) : 0
+            data.reserveCapacity(min(readLimit, max(4096, expected)))
+            for try await byte in asyncBytes {
+                data.append(byte)
+                if data.count >= readLimit {
+                    asyncBytes.task.cancel()
+                    break
+                }
+            }
             let finalURL = response.url?.absoluteString ?? url.absoluteString
-            let capped = safeUTF8Prefix(data, maxBytes: 256_000)
+            let capped = safeUTF8Prefix(data, maxBytes: maxBytes)
             let html = String(data: capped, encoding: .utf8)
                 ?? String(data: capped, encoding: .init(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))))
                 ?? ""
@@ -377,14 +412,102 @@ public enum URLMetadataService {
         }
     }
 
-    // MARK: - Tier 2: Offscreen WKWebView
+    // MARK: - Tier 2: Offscreen WKWebView (With Subresource SSRF Content Rule List)
+
+    /// Safari `WKContentRuleList` JSON blocking ALL subresource loads (fetch/XHR/raw, image, script,
+    /// style-sheet, media, document, popup, etc.) targeting non-HTTP(S) schemes, local/internal hostnames,
+    /// private/reserved IPv4 literals, or IPv6 literal hosts.
+    public static let ssrfContentRuleListJSON: String = {
+        let blockRules: [String] = [
+            #"^https?://([^/@]+@)?localhost\.?([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?[^/?#]*\.localhost\.?([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?[^/?#]*\.local\.?([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?[^/?#]*\.internal\.?([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?[^/?#]*\.localdomain\.?([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?[^/?#]*\.home\.arpa\.?([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?home\.arpa\.?([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?0\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?0[0-9]+\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?127\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?10\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?192\.168\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?169\.254\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?172\.1[6-9]\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?172\.2[0-9]\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?172\.3[0-1]\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?100\.6[4-9]\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?100\.[7-9][0-9]\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?100\.1[0-1][0-9]\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?100\.12[0-7]\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?192\.0\.[02]\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?198\.1[89]\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?198\.51\.100\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?203\.0\.113\.[0-9.]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?0x[0-9a-f]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?[0-9]+([:/?#].*)?$"#,
+            #"^https?://([^/@]+@)?\[[^/?#]*\]"#
+        ]
+        var entries: [[String: Any]] = [
+            // Block all non-HTTP(S) network/file schemes (`file://`, `ftp://`, `gopher://`, `ws://`, etc.),
+            // then allow `http://` / `https://` before applying private-host/IP block rules below.
+            ["trigger": ["url-filter": #"^[a-z][a-z0-9+.-]*://"#], "action": ["type": "block"]],
+            ["trigger": ["url-filter": #"^https?://"#], "action": ["type": "ignore-previous-rules"]]
+        ]
+        for pattern in blockRules {
+            entries.append([
+                "trigger": ["url-filter": pattern],
+                "action": ["type": "block"]
+            ])
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: entries, options: []),
+              let json = String(data: data, encoding: .utf8) else {
+            return "[]"
+        }
+        return json
+    }()
+
+    @MainActor
+    private static var cachedSSRFContentRuleList: WKContentRuleList?
+
+    /// Compiles and caches the `WKContentRuleList` guarding `HeadlessWebLoader` against subresource SSRF.
+    @MainActor
+    public static func compileSSRFContentRuleList() async throws -> WKContentRuleList {
+        if let cached = cachedSSRFContentRuleList {
+            return cached
+        }
+        guard let store = WKContentRuleListStore.default(),
+              let compiled = try await store.compileContentRuleList(
+                forIdentifier: "com.dealradar.urlmetadata.ssrf-guard.v1",
+                encodedContentRuleList: ssrfContentRuleListJSON
+              ) else {
+            throw NSError(
+                domain: "DealRadar.URLMetadataService",
+                code: 500,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to compile WKContentRuleList for SSRF protection"]
+            )
+        }
+        cachedSSRFContentRuleList = compiled
+        return compiled
+    }
 
     @MainActor
     private static func fetchViaHeadlessWebView(url: URL) async -> FetchedURLMetadata {
+        // Fail closed if the SSRF subresource rule list cannot be compiled so untrusted pages
+        // never execute in WKWebView without subresource SSRF blocking.
+        guard let ssrfRuleList = try? await compileSSRFContentRuleList() else {
+            return FetchedURLMetadata(
+                originalURL: url.absoluteString,
+                finalURL: url.absoluteString,
+                title: "",
+                description: "",
+                bodySnippet: "",
+                isOpaqueAppRedirect: true
+            )
+        }
         let holder = LoaderBox()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let loader = HeadlessWebLoader(url: url) { result in
+                let loader = HeadlessWebLoader(url: url, ssrfRuleList: ssrfRuleList) { result in
                     continuation.resume(returning: result)
                 }
                 holder.loader = loader
@@ -410,11 +533,12 @@ public enum URLMetadataService {
         private var retainedSelf: HeadlessWebLoader?
         private var finished = false
 
-        init(url: URL, completion: @escaping (FetchedURLMetadata) -> Void) {
+        init(url: URL, ssrfRuleList: WKContentRuleList, completion: @escaping (FetchedURLMetadata) -> Void) {
             self.targetURL = url
             self.completion = completion
             let config = WKWebViewConfiguration()
             config.websiteDataStore = .nonPersistent()
+            config.userContentController.add(ssrfRuleList)
             let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 414, height: 896), configuration: config)
             view.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50"
             self.webView = view

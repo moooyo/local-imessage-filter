@@ -60,6 +60,30 @@ public struct HybridLogicalClock: Codable, Hashable, Comparable, Sendable, Custo
         return lhs.nodeID < rhs.nodeID
     }
 
+    /// Compares two optional encoded HLC strings by parsing them into `HybridLogicalClock` values when possible,
+    /// falling back to lexicographical ordering for legacy/unparseable strings. `nil` / empty sorts before non-empty.
+    public static func compare(_ lhs: String?, _ rhs: String?) -> ComparisonResult {
+        let a = lhs.flatMap { $0.isEmpty ? nil : $0 }
+        let b = rhs.flatMap { $0.isEmpty ? nil : $0 }
+        switch (a, b) {
+        case (nil, nil):
+            return .orderedSame
+        case (nil, .some):
+            return .orderedAscending
+        case (.some, nil):
+            return .orderedDescending
+        case let (.some(sa), .some(sb)):
+            if let ha = parse(sa), let hb = parse(sb) {
+                if ha < hb { return .orderedAscending }
+                if ha > hb { return .orderedDescending }
+                return .orderedSame
+            }
+            if sa < sb { return .orderedAscending }
+            if sa > sb { return .orderedDescending }
+            return .orderedSame
+        }
+    }
+
     /// Generates the next local HLC timestamp for a mutation on `nodeID`.
     public static func tick(
         previous: HybridLogicalClock?,
@@ -73,8 +97,11 @@ public struct HybridLogicalClock: Codable, Hashable, Comparable, Sendable, Custo
         if wallMs > prev.physicalMs {
             return HybridLogicalClock(physicalMs: wallMs, logical: 0, nodeID: nodeID)
         }
-        let nextLogical = prev.logical < UInt16.max ? prev.logical + 1 : UInt16.max
-        return HybridLogicalClock(physicalMs: prev.physicalMs, logical: nextLogical, nodeID: nodeID)
+        let nextLogical32 = UInt32(prev.logical) + 1
+        if nextLogical32 > UInt32(UInt16.max) {
+            return HybridLogicalClock(physicalMs: prev.physicalMs + 1, logical: 0, nodeID: nodeID)
+        }
+        return HybridLogicalClock(physicalMs: prev.physicalMs, logical: UInt16(nextLogical32), nodeID: nodeID)
     }
 
     /// Advances the local HLC upon receiving a remote HLC, clamping excessive future drift.
@@ -90,16 +117,20 @@ public struct HybridLogicalClock: Codable, Hashable, Comparable, Sendable, Custo
         let localLogical = local?.logical ?? 0
 
         let maxMs = max(wallMs, max(localMs, clampedRemoteMs))
-        let nextLogical: UInt16
+        let nextLogical32: UInt32
         if maxMs == localMs && maxMs == clampedRemoteMs {
-            nextLogical = min(UInt16.max, max(localLogical, remote.logical) + 1)
+            nextLogical32 = UInt32(max(localLogical, remote.logical)) + 1
         } else if maxMs == localMs {
-            nextLogical = min(UInt16.max, localLogical + 1)
+            nextLogical32 = UInt32(localLogical) + 1
         } else if maxMs == clampedRemoteMs {
-            nextLogical = min(UInt16.max, remote.logical + 1)
+            nextLogical32 = UInt32(remote.logical) + 1
         } else {
-            nextLogical = 0
+            nextLogical32 = 0
         }
-        return HybridLogicalClock(physicalMs: maxMs, logical: nextLogical, nodeID: nodeID)
+
+        if nextLogical32 > UInt32(UInt16.max) {
+            return HybridLogicalClock(physicalMs: maxMs + 1, logical: 0, nodeID: nodeID)
+        }
+        return HybridLogicalClock(physicalMs: maxMs, logical: UInt16(nextLogical32), nodeID: nodeID)
     }
 }

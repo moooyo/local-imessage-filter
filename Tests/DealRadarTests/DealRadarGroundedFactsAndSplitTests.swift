@@ -159,4 +159,96 @@ struct DealRadarGroundedFactsAndSplitTests {
         #expect(result.campaignDetails?.progressUnit == .count)
         #expect(result.campaignDetails?.targetValue == 2)
     }
+
+    @Test("finalizeResult preserves verified verbatim URL even when model emits a longer unverified link with trailing characters")
+    func finalizeResultPreservesVerbatimLinkOverLongerUnverifiedModelLink() {
+        let anchor = ISO8601DateFormatter().date(from: "2026-12-10T11:00:00+08:00")!
+        let input = DealAnalysisInput(
+            sender: "wx_group",
+            text: "【中国银行】信用卡微信立减金满50减10元，领券入口 https://example.invalid/r/boc5010 ，有效期至2026年12月31日。",
+            receivedAt: anchor,
+            sourceKind: .wechat
+        )
+        let facts = GroundedMessageFacts.extract(input: input, ocrText: "")
+        let analyzer = AIAnalyzerService()
+        let result = analyzer.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "reward",
+            recurrenceRaw: "",
+            recurrenceNote: "",
+            progressUnitRaw: "",
+            targetValue: 0,
+            tiersSummary: [],
+            rewardDescription: "",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.9,
+            reason: "deal",
+            domainRaw: "银行",
+            issuerRaw: "中国银行",
+            title: "微信立减金满50减10元",
+            benefitSummary: "满50减10元",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "2026-12-31",
+            rawTimeText: "2026年12月31日",
+            codes: [],
+            links: ["https://example.invalid/r/boc5010/extra"],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: input,
+            ocrText: "",
+            settings: AppSettings(),
+            providerName: "test",
+            precomputedFacts: facts
+        )
+        let keptLinks = result.actionEntries.filter { $0.kind == .link }.map(\.value)
+        #expect(keptLinks == ["https://example.invalid/r/boc5010"])
+
+        // Also verify URL extraction stops cleanly before CJK punctuation/text with no intervening space
+        let noSpaceHints = IssuerRegistry.extractGroundingHints(
+            sender: "wx_group",
+            text: "领券入口https://example.invalid/r/boc5010，有效期至2026年12月31日。",
+            ocrText: ""
+        )
+        #expect(noSpaceHints.extractedURLs == ["https://example.invalid/r/boc5010"])
+    }
+
+    @Test("OfferPolicySpec aligns Edge/Cloud canonical intent taxonomy and generates slim Stage-2B on-device instructions")
+    func offerPolicySpecAlignmentAndSlimStage2B() {
+        #expect(AFMMessageIntent.actionableDeal.canonicalIntent == .actionableDeal)
+        #expect(AFMMessageIntent.cardLimitOrPaidInstallment.canonicalIntent == .cardOrLimitAd)
+        #expect(AFMMessageIntent.enrollmentReceipt.canonicalIntent == .enrollmentReceipt)
+        #expect(AFMMessageIntent.autoCreditedNotice.canonicalIntent == .autoCreditedNotice)
+        #expect(AFMMessageIntent.insuranceOrWealth.canonicalIntent == .insuranceOrWealth)
+        #expect(AFMMessageIntent.nonTargetBrandPromo.canonicalIntent == .otherNoise)
+        #expect(AFMMessageIntent.routinePointsOrAccountNoise.canonicalIntent == .otherNoise)
+
+        #expect(CanonicalMessageIntent.fromCloudMessageType("actionable_deal")?.isActionable == true)
+        #expect(CanonicalMessageIntent.fromCloudMessageType("card_or_limit_ad")?.isActionable == false)
+        #expect(CanonicalMessageIntent.fromCloudMessageType("auto_credited_notice")?.isActionable == false)
+
+        let anchor = ISO8601DateFormatter().date(from: "2026-12-10T10:00:00+08:00")!
+        let fullStatic = AIAnalyzerService().buildStaticSystemInstructions(settings: AppSettings())
+        let slimCampaign = OfferPolicySpec.buildOnDeviceStage2BInstructions(
+            offerKind: .campaign,
+            lockedIssuer: "招商银行",
+            lockedDomain: .bank,
+            anchorDate: anchor,
+            userHint: nil
+        )
+        let slimReward = OfferPolicySpec.buildOnDeviceStage2BInstructions(
+            offerKind: .reward,
+            lockedIssuer: "中国国航",
+            lockedDomain: .airline,
+            anchorDate: anchor,
+            userHint: nil
+        )
+        #expect(slimCampaign.count < fullStatic.count / 2)
+        #expect(slimReward.count < fullStatic.count / 2)
+        #expect(slimCampaign.contains("招商银行"))
+        #expect(slimReward.contains("中国国航"))
+        #expect(slimReward.contains("isCompletionNotice"))
+    }
 }

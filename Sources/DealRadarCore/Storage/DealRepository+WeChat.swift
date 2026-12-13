@@ -265,6 +265,35 @@ extension DealRepository {
         }
     }
 
+    /// HLC-guarded compare-and-clear for `wechat_sync_state.sync_dirty`.
+    /// Returns `true` if `sync_dirty` was cleared, or `false` if a concurrent local config save
+    /// advanced `hlcTimestamp` beyond `uploadedHLC` while the CloudKit upload was in flight.
+    @discardableResult
+    public func markWeChatConfigSynced(uploadedHLC: String) async throws -> Bool {
+        try await dbPool.write { db in
+            let currentHLC: String?
+            if let data = try Data.fetchOne(
+                db,
+                sql: "SELECT value FROM kv_store WHERE key = ?",
+                arguments: [Self.weChatConfigKVKey]
+            ) {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                currentHLC = (try? decoder.decode(WeChatSyncConfig.self, from: data))?.hlcTimestamp
+            } else {
+                currentHLC = nil
+            }
+            guard HybridLogicalClock.compare(currentHLC, uploadedHLC) != .orderedDescending else {
+                return false
+            }
+            try db.execute(
+                sql: "UPDATE wechat_sync_state SET sync_dirty = 0, updated_at = ? WHERE id = ?",
+                arguments: [Date().timeIntervalSince1970, Self.weChatSyncSingletonID]
+            )
+            return true
+        }
+    }
+
     public func saveWeChatConfigCloudKitSystemFields(_ data: Data) async throws {
         try await dbPool.write { db in
             try db.execute(

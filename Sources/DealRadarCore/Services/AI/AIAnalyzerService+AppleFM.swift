@@ -252,14 +252,23 @@ extension AIAnalyzerService {
             )
         }
 
-        // Stage 2B: Extract structured fields for confirmed deals using the proven full extraction instructions
-        // (avoids 3B URL/number hallucination) while keeping Stage-2A fast & isolated on rejected hard negatives.
+        // Stage 2B: Extract structured fields for confirmed deals using a focused, schema-specific extraction prompt
+        // derived from `OfferPolicySpec` (carrying Stage-2A's locked issuer/domain/offerKind instead of repeating
+        // ~1,800 chars of negative-rejection rules, cutting prefill latency and saving 8K on-device context).
         let resolvedKind = OfferKind.fromModelOutput(routed.offerKind.offerKindRaw)
+        let lockedDomain = DealDomain.fromModelOutput(routed.domain.domainRaw) ?? .bank
+        let stage2BInstructions = OfferPolicySpec.buildOnDeviceStage2BInstructions(
+            offerKind: resolvedKind,
+            lockedIssuer: routed.issuerName.isEmpty ? "目标机构" : routed.issuerName,
+            lockedDomain: lockedDomain,
+            anchorDate: input.receivedAt,
+            userHint: input.userHint
+        )
         if resolvedKind == .campaign {
             let campaignOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 768)
             let details: AFMCampaignExtraction = try await respondWithGuardrailFallback(
                 model: model,
-                instructions: instructions,
+                instructions: stage2BInstructions,
                 promptBody: promptBody,
                 imageURLs: input.imageURLs,
                 generating: AFMCampaignExtraction.self,
@@ -303,7 +312,7 @@ extension AIAnalyzerService {
             let rewardOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 640)
             let details: AFMRewardExtraction = try await respondWithGuardrailFallback(
                 model: model,
-                instructions: instructions,
+                instructions: stage2BInstructions,
                 promptBody: promptBody,
                 imageURLs: input.imageURLs,
                 generating: AFMRewardExtraction.self,
@@ -454,7 +463,7 @@ extension AIAnalyzerService {
     }
 
     private static func extractOrderedURLs(from text: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s<>\"'）】》\]]+"#) else {
+        guard let regex = try? NSRegularExpression(pattern: #"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]+"#) else {
             return []
         }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -506,7 +515,7 @@ extension AIAnalyzerService {
     ) async throws -> [(issuer: String, title: String, details: String)] {
         let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
         guard model.isAvailable else { return [] }
-        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 560)
+        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 640)
         let split: AFMOfferSplit = try await respondWithGuardrailFallback(
             model: model,
             instructions: splitInstructions,

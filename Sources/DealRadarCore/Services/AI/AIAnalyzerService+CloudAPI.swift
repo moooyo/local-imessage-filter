@@ -520,15 +520,14 @@ extension AIAnalyzerService {
 
     // MARK: - User-Configured Cloud AI APIs
 
-    /// Evaluates whether a Cloud/LAN extraction verdict is actionable.
+    /// Evaluates whether a Cloud/LAN extraction verdict is actionable using the canonical intent taxonomy.
     /// Rejects explicit exclusion types while tolerating models that emit `"reward"` or `"campaign"` in `messageType`.
     static func isActionableCloudVerdict(isDeal: Bool, messageType: String?) -> Bool {
-        let nonActionableTypes: Set<String> = [
-            "card_or_limit_ad", "card_apply_ad", "enrollment_receipt",
-            "auto_credited_notice", "insurance_or_wealth", "other_noise"
-        ]
-        let payloadType = messageType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        return isDeal && !nonActionableTypes.contains(payloadType)
+        guard isDeal else { return false }
+        if let canonical = CanonicalMessageIntent.fromCloudMessageType(messageType) {
+            return canonical.isActionable
+        }
+        return true
     }
 
     func analyzeWithCloudAPI(

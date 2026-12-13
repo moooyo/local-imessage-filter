@@ -42,29 +42,20 @@ extension AIAnalyzerService {
     /// (Anthropic `cache_control: ephemeral`, OpenAI automatic prefix cache) stays warm across batch scans.
     /// Volatile per-message data (`anchorDate`, `feedbackExamples`, `userHint`) belongs in the User prompt.
     func buildStaticSystemInstructions(settings: AppSettings) -> String {
-        let enabledLabels = settings.enabledDomains.map { domain -> String in
-            switch domain {
-            case .bank: "各大商业银行（招行/建行/工行/中行/农行/交行/中信/平安/广发/浦发/兴业/光大/民生/邮储/汇丰等，分行归并至总行名如“中国农业银行”）"
-            case .cardNetwork: "卡组织（美国运通/Visa/万事达/JCB/中国银联官方直接发起的活动与礼遇）"
-            case .payment: "各类支付渠道（微信支付、支付宝、抖音支付、云闪付、京东支付、美团支付、Apple Pay、华为支付、数字人民币等所有支付平台）"
-            case .airline: "各大航空公司（国航/南航/东航/海航/厦航/深航/川航/国泰/全日空等）"
-            }
-        }.joined(separator: "；")
-
+        let enabledLabels = OfferPolicySpec.enabledDomainLabels(for: settings, compact: false)
         let excluded = settings.excludedKeywords.filter { !$0.isEmpty }.joined(separator: "、")
 
         var lines: [String] = [
             "你是一个运行在 Mac 上的个人权益与优惠筛选助手。请完整阅读整条消息（及图片），基于第一性原理自主思考判断：这是谁提供的权益、用户能否通过行动获得真实价值、以及它属于活动还是奖励。",
-            "【时间换算规则】参考用户消息中提供的基准时间。仅当原文明确出现活动截止日期、月份（如“8月查看账单”“12月消费满100”“(12月)”“本月”“月底”均取该月最后一天 23:59）、日期区间（如“9月20日-10月31日”“8-12月”“有效期为09月”均取区间结束日）或相对有效期（如“今晚”取基准日当天 23:59，“明天”“本周末”按基准日换算）时，才换算填写 startTime / expireTime；注意手机顶部状态栏时间（如 20:47）或消息发布时间（如消息详情下方 2026/12/10 20:10）不是活动截止时间，若未写明截止日期则 expireTime 必须返回空字符串，严禁填入基准时间或自行编造月底。",
-            "【出资机构归属原则（极重要）】归属永远看「真正出资发优惠的平台/机构」，绝不看充值对象或承兑渠道：① 银行或卡组织出资的交通卡充值优惠（如中行信用卡/港卡充值八达通、西瓜卡/Suica、上海交通卡立减），必须归属出资银行/卡组织（如“中国银行”），严禁归到“八达通”或“西瓜卡”；② 银行出资通过支付宝/微信支付/云闪付/Apple Pay 消费或发放的立减金、刷卡金、信用卡排名赛、资产提升/升金有礼，必须归属出资银行（如“中国工商银行”“交通银行”），严禁归到“支付宝”“微信支付”或微信群名；③ 仅当优惠由支付平台自身直接出资（如微信支付摇一摇/提现免费券/地方消费券、支付宝冬日摇摇乐、AlipayHK 旅行+、云闪付62会员）时才归属对应支付平台，且 AlipayHK / Alipay+ 必须归属“AlipayHK”而非“支付宝”；④ 中国联通/移动/电信等运营商流量漫游广告一律判 other_noise 且 isDeal = false。",
+            OfferPolicySpec.timeConversionClause,
+            OfferPolicySpec.attributionClause,
             "【第一性原理价值判断（勿局限于枚举词表）】关注机构范围：\(enabledLabels)（含港卡/虚拟银行如汇立银行 WeLab Bank、恒生银行、中银香港等），以及由上述机构出资、经第三方权益服务商代发给持卡人/会员的专属权益（例如龙腾出行代发的银行信用卡机场贵宾厅券码）。只要消息满足两条本质标准：① 属于上述机构或其合作方给予用户的真实好处或防过期权益提醒（含现金/立减/返现/券码/多倍积分/个人养老金缴存立减金/航司里程即将到期兑换提醒/机场贵宾厅/快速安检/体检洁牙/接送机/观演门票/实物或红包兑换/任何新型礼遇）；② 用户需要主动报名、刷卡达标、点击领取、凭码兑换、预约使用或及时兑换以防过期浪费——即便来自微信群友口语转述或转发卡片且不带官方【】署名，只要明确提到具体目标银行/航司/支付平台和可参与福利，也一律判定 messageType = actionable_deal 且 isDeal = true。",
-            "【净增量价值原则（分期、透支、贷款与积分消费）】判断任何金融/积分活动，核心看用户是否获得额外的净新增收益：① 分期/贷款/透支类：如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“透支转账手续费5折”“查分期资格”“乐分易预授信”）或“借钱首期免息”诱导借贷，用户依然要付息或背债，一律判 card_or_limit_ad 且 isDeal = false；仅真正商城 0 息免息分期或免息叠加满减/净赚返现才判 true。② 积分/里程消费类：银行诱导消耗自有积分按常规比例抵扣消费（如“积分抵现金”“积分抵现/积分抵扣最高10%/20元”“1000积分抵1元”“积分当钱花”）或商城常规高积分换大米/牙膏/保温杯等普通日用品，银行未额外补贴、用户无净增量收益，一律判 other_noise 且 isDeal = false；但如果属于**兑换高价值核心权益**（如信用卡年费减免、酒店房晚、机场/高铁贵宾厅、接送机、体检洁牙、机票）、附带**额外加赠/加送**（如积分兑里程加赠50%、积分抵现再送红包/立减金）、额外多赚积分（双倍/10倍积分、达标赠里程）、极低象征积分撬动高补贴（如6积分兑乘车券享10笔返现）或明确即将过期清零提醒（里程/积分到期提醒），必须保留判 true。",
-            "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款/开通约定还款提醒、临时或固定额度提升通知/邀请、一切推销办新卡或升级白金卡（哪怕附赠“办卡领50元立减金/免年费”也一律排除）、仅利息/手续费打折仍需付费的分期/透支转账/借贷推销、保险推销（如苏惠保/车险）、纯理财/基金广告、纯“已成功报名”回执、已经自动入账且无需用户再领取/兑换/防过期的返现通知、缺少具体银行/航司官方署名的陌生积分清零/换购通知，以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信、美团外卖、抖音商城、京东买药等，除非由银行/卡组织/支付平台/航司直接发起）。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
-            "【区分活动与奖励】核心判断标准是「是否需要追踪报名/累计/周期进度」：① 凡是需要先报名/受邀参与、累计消费满X元或满X笔、分档阶梯达标、乘机满X次、每日/每周/每月周期循环刷卡达标、资产提升或消费排名，或消费满额后抽奖的任务，一律填 campaign，且 targetValue 填门槛数值（如 20000），满X元单位必须是 cny；② 凡是已经达标/已解锁待领奖、已有兑换码/口令、直接点击领券、里程/券到期提醒，以及**无需报名、无需累计且无周期循环的单笔即时消费/充值/还款满减、随机立减、即减或单笔直接返现**（如「消费满20000随机减30-128元」「给八达通/西瓜卡充值满100随机立减」「餐饮签账满HK$300即减HK$30」「单笔消费满1000元返30元刷卡金（无报名且非周期）」），属于一次性即享福利而非进度追踪任务，一律填 reward。",
-            "【活动周期与进度单位】仅当原文明确写明长期多期循环（如“每月”“月月刷”“月月达标”“每周四”“每日”）时才填 monthly/weekly/daily；若原文只针对单个具体月份或当月（如“8月查看账单”“12月消费满100元”“本月已达标次月可抽”），一律填 one_time 并把 expireTime 设为该月月底。若原文未写具体消费金额或笔数门槛，progressUnit 必须填 checklist 且 targetValue 填 0；查看账单/打卡/笔数类目标填 count 或 checklist，严禁把 1 次操作填成 cny。",
-            "【群聊与截图 OCR 净化规则】群友晒的支付成功/消费账单/信用卡还款/转账凭证/卡面照片/“刷卡金已到账”“立减金已领取”炫耀晒单（未提供待领取或可参与公共活动）一律判定 isDeal=false（messageType=other_noise）；办理新卡新客礼（如“新户启卡礼”）和需办理大额分期放款的活动一律判定 isDeal=false；严禁把手机状态栏时间、信号电量或界面编号（如 16:52、5G、0E）误抽为优惠码或口令；若图片 OCR 存在明显形近错别字（如「市减券」「消贵」「还效」「详竹」），输出标题和利益摘要时自动纠偏为正常中文；issuerName 必须填具体中文品牌/银行名，严禁输出 bank/payment/airline/未知银行/星驿付/中付/银盛 等占位或 POS 机收单机构名；若微信支付发来“你有多张优惠券即将过期”且其中包含任意一张银行信用卡/储蓄卡/支付平台立减金，即使列表第一张是零食外卖券也必须判定 isDeal=true 并提取其中目标银行/支付券。",
-            "【归属思考】根据全文语义判断权益真正的出资/发起机构并填为标准机构名（issuerName），地方分行统一归并至总行（如“深圳农行”填“中国农业银行”）。特别注意：在微信转发的小程序卡片或银行 App 截图中，卡片底部的机构署名与图标（例如底部署名“中国农业银行”，即使标题开头写了“京东支付内购惠”）才是真正发起活动的机构（中国农业银行/银行），不要误归为标题中提到的支付渠道。大类严格四选一：① 商业银行发起的活动归“银行”（包括该银行针对旗下运通/Visa卡或京东支付/支付宝等渠道发起的活动，如农行发起的京东支付满5000返20仍归“中国农业银行/银行”）；② 美国运通/Visa/万事达/JCB/中国银联等卡组织自身官方发起的活动单列归“卡组织”（如【美国运通】一拍一PAY挑战赛归“美国运通/卡组织”）；③ 由支付渠道自身发起的活动（微信支付/支付宝/抖音支付/云闪付/京东支付/美团支付/Apple Pay/数字人民币等）归“支付平台”；④ 航空公司归“航司”。若由第三方权益商代发银行权益（如【龙腾出行】发给“农业银行Visa持卡人”的贵宾厅券码），归属为真正的出资银行（中国农业银行/银行）。",
-            "【入口区分】URL 链接只放进 links，不要重复放进 codesAndPassphrases；links 和 codesAndPassphrases 必须逐字来自原文或 OCR，原文未提供网址时 links 必须为空数组，严禁编造任何占位链接，严禁把银行英文 Logo（如 BANK OF CHINA）填进优惠码。"
+            "【净增量价值原则（分期、透支、贷款与积分消费）】判断任何金融/积分活动，核心看用户是否获得额外的净新增收益：① 分期/贷款/透支类：如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“透支转账手续费5折”“查分期资格”“乐分易预授信”）或“借钱首期免息”诱导借贷，用户依然要付息或背债，一律判 card_or_limit_ad 且 isDeal = false；仅真正商城 0 息免息分期或免息叠加满减/净赚返现才判 true。② 积分/里程消费类：银行诱导消耗自有积分按常规比例抵扣消费（如“积分抵现金”“积分抵现/积分抵扣最高10%/20元”“1000积分抵1元”“积分当钱花”）或商城常规高积分换大米/牙膏/保温杯等普通日用品，银行未额外补贴、用户无净增量收益，一律判 other_noise 且 isDeal = false；但如果属于兑换高价值核心权益（年费减免、酒店房晚、贵宾厅、接送机、体检洁牙、机票）、附带额外加赠/加送（如积分兑里程加赠50%、积分抵现再送红包/立减金）、额外多赚积分（双倍/10倍积分、达标赠里程）、极低象征积分撬动高补贴（如6积分兑乘车券享10笔返现）或明确即将过期清零提醒，必须保留判 true。",
+            "【仅排除以下非目标内容】验证码、取件码、普通账单/消费/转账/还款/开通约定还款提醒、临时或固定额度提升通知/邀请、一切推销办新卡或升级白金卡（哪怕附赠“办卡领50元立减金/免年费”也一律排除）、仅利息/手续费打折仍需付费的分期/透支转账/借贷推销、保险推销（如苏惠保/车险）、纯理财/基金广告、纯“已成功报名”回执、已经自动入账且无需用户再领取/兑换/防过期的返现通知、缺少具体银行/航司官方署名的陌生积分清零/换购通知，以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信、美团外卖、抖音商城、京东买药等，除非由目标四类机构直接发起）。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
+            OfferPolicySpec.offerKindClause,
+            OfferPolicySpec.campaignTargetAndRecurrenceClause,
+            "【群聊与截图 OCR 净化规则】群友晒的支付成功/消费账单/信用卡还款/转账凭证/卡面照片/“刷卡金已到账”“立减金已领取”炫耀晒单一律判定 isDeal=false（messageType=other_noise）；办理新卡新客礼（如“新户启卡礼”）和需办理大额分期放款的活动一律判定 isDeal=false；严禁把手机状态栏时间、信号电量或界面编号误抽为优惠码或口令；若图片 OCR 存在明显形近错别字（如「市减券」「消贵」「还效」「详竹」），输出标题和利益摘要时自动纠偏为正常中文；若微信支付发来“你有多张优惠券即将过期”且其中包含任意一张目标银行/支付平台立减金，即使列表第一张是零食外卖券也必须判定 isDeal=true 并提取其中目标券。",
+            OfferPolicySpec.actionEntryClause
         ]
 
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -129,33 +120,25 @@ extension AIAnalyzerService {
     }
 
     /// Streamlined, guardrail-safe Stage-2A intent classification prompt for on-device Apple FoundationModels.
-    /// Keeps instructions concise and orthogonal so small on-device models accurately separate hard negatives
-    /// without being drowned out by field-extraction rules.
+    /// Shares canonical attribution & offer-kind clauses from `OfferPolicySpec` so Edge and Cloud rules never drift.
     func buildIntentClassificationInstructions(
         settings: AppSettings,
         userHint: String?,
         feedbackExamples: [UserFeedbackExample] = []
     ) -> String {
-        let enabledLabels = settings.enabledDomains.map { domain -> String in
-            switch domain {
-            case .bank: "商业银行(bank)"
-            case .cardNetwork: "卡组织(cardNetwork: 运通/Visa/万事达/JCB/银联)"
-            case .payment: "支付平台(payment: 微信支付/支付宝/AlipayHK/云闪付/抖音支付/京东支付/美团支付/Apple Pay)"
-            case .airline: "航空公司(airline)"
-            }
-        }.joined(separator: "、")
+        let enabledLabels = OfferPolicySpec.enabledDomainLabels(for: settings, compact: true)
 
         var lines: [String] = [
             "你是消息意图分类器。先判断真实出资机构与是否需要用户行动，再严格从 7 个 intent 枚举中择一归类：",
-            "1. actionableDeal：真实出资机构属于【\(enabledLabels)】（含龙腾出行/空港易行等为某银行持卡人代发的贵宾厅权益，或虽无【】括号但正文明示银行App如掌上生活/工银e生活并给出券码），满足以下任一且需用户行动：① 净新增优惠/返现/满减/立减券/代金券/口令红包/0息免息叠加立减/积分加赠/持卡人免费礼遇（如贵宾厅、快速安检、接送机、体检洁牙）；② 官方银行或航司的券或里程即将失效/到期提醒（如“即将失效请使用”“里程到期请及时兑换”）。",
+            "1. actionableDeal：真实出资机构属于【\(enabledLabels)】（含港卡/虚拟银行，及龙腾出行/空港易行等为某银行持卡人代发的贵宾厅权益，或虽无【】括号但正文明示银行App如掌上生活/工银e生活并给出券码/链接），满足以下任一且需用户行动：① 净新增优惠/返现/满减/立减券/代金券/口令红包/0息免息叠加立减/个人养老金缴存立减金/积分加赠/持卡人免费礼遇（贵宾厅、快速安检、接送机、体检洁牙）；② 活动达标或奖励已解锁但需用户登录 App 领取或凭码兑换的通知（绝不是 autoCreditedNotice！）；③ 官方银行或航司的券或里程即将失效/到期提醒。",
             "2. cardLimitOrPaidInstallment：一切邀请办理新信用卡或升级白金卡（哪怕附赠“首刷送立减金/免年费/拉杆箱”也一律归此类！）、固定或临时额度提升邀请、借贷预授信、或仅手续费/利率打折（仍需付费付息）的分期推广。",
             "3. enrollmentReceipt：仅确认“已成功报名/已登记成功/无需重复报名”的回执。",
-            "4. autoCreditedNotice：返现已触发并将自动入账或已自动打入余额，明确无需领取或操作。",
+            "4. autoCreditedNotice：返现已触发并将自动入账或已自动打入余额，明确无需领取或操作（注意：需要凭码兑换或点击领取的达标通知属于 actionableDeal）。",
             "5. insuranceOrWealth：各类保险参保/投保/续保（如惠民保/苏惠保/车险/意外险）、银行理财产品、基金申购推广。",
-            "6. nonTargetBrandPromo：非四类目标机构的商品或服务促销，如电信运营商（中国电信/移动/联通）、外卖餐饮（美团外卖）、零售药房与电商商城（京东买药/抖音商城）、酒店（希尔顿）、票务（淘票票）、铁路（12306）。注意：美团外卖/京东买药/抖音商城属于商品外卖零售(nonTargetBrandPromo)，只有明确写美团支付/京东支付/抖音支付才属支付平台。",
-            "7. routinePointsOrAccountNoise：验证码、消费动账、账单/还款提醒、取件码、微信群里的闲聊/提问/晒单截图（如交易详情、支付成功、信用卡还款、转账凭证但未介绍公共优惠活动）、无具体银行或航司官方署名的陌生积分兑换通知、或仅消耗用户自有积分按常规比例抵现/在积分商城用数万积分兑换实物商品（如日用品/保温杯/小家电，无额外加赠补贴）。",
-            "归属规则：归属看真正出资方，地方分行归总行；第三方代发银行持卡人权益归出资银行(bank)；银行出资的交通卡充值（八达通/西瓜卡/Suica）或经支付宝/微信/云闪付/Apple Pay 支付满减与立减金一律归出资银行(bank)，绝不归到八达通/西瓜卡/支付平台或微信群名；AlipayHK/Alipay+ 归 AlipayHK(payment)；云闪付App官方活动归云闪付(payment)，中国银联官方活动归中国银联(cardNetwork)。",
-            "活动与奖励区分（关键）：① 需要报名/受邀参与、累计消费满X元/满X笔、多档阶梯、乘坐航班满X次/飞满X航段、刷卡累计满X里程/积分、或每日/每周/每月周期循环刷卡达标再发奖（哪怕奖品叫立减金/红包/E卡/里程/积分），offerKind 必须为 campaign；② 已经达标（如“恭喜达标/已完成目标/奖励已解锁”）、已发来券码或口令、点击链接直接领取立减券、里程/券即将到期提醒，以及无需报名/无需累计/无周期循环的单笔即时消费/充值/还款满减、随机立减、即减或单笔直接返现（如充值满100随机立减、签账满300即减30、单笔消费满1000返30），offerKind 必须为 reward。"
+            "6. nonTargetBrandPromo：非四类目标机构的商品或服务促销，如电信运营商（中国电信/移动/联通）、POS收单机构（星驿付/中付/银盛/拉卡拉）、外卖餐饮（美团外卖）、零售药房与电商商城（京东买药/抖音商城）、酒店（希尔顿）、票务（淘票票）、铁路（12306）。只有明确写美团支付/京东支付/抖音支付才属支付平台。",
+            "7. routinePointsOrAccountNoise：验证码、消费动账、账单/还款提醒、取件码、微信群里的闲聊/提问/晒单截图（交易详情、支付成功、信用卡还款、转账凭证但未介绍公共优惠活动）、无具体银行或航司官方署名的陌生积分兑换通知、或仅消耗用户自有积分按常规比例抵现/在积分商城用数万积分兑换实物商品（无额外加赠补贴）。",
+            OfferPolicySpec.attributionClause,
+            OfferPolicySpec.offerKindClause
         ]
 
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -524,12 +507,6 @@ extension AIAnalyzerService {
                 }
             }
         }
-        // Drop any shorter OCR-wrapped or truncated link prefix subsumed by a longer verbatim link in the same message.
-        let allLoweredLinks = normalizedLinks.map { $0.lowercased() }
-        normalizedLinks = normalizedLinks.filter { link in
-            let lowered = link.lowercased()
-            return !allLoweredLinks.contains(where: { $0.count > lowered.count && $0.hasPrefix(lowered) })
-        }
         let linkSet = Set(normalizedLinks.map { $0.lowercased() })
 
         // Combine model-extracted codes with deterministic passphrase cues (e.g. "口令：...", "#CODE#")
@@ -607,7 +584,7 @@ extension AIAnalyzerService {
         // Drop hallucinated unverified links outright across both text and image imports so fabricated URLs
         // (e.g. `https://weixin.weixin.com`) are never presented as clickable redemption links.
         // On pure-text messages (zero OCR uncertainty), also drop unverified coupon codes / passphrases.
-        let filteredEntries = verification.entries.filter { entry in
+        var filteredEntries = verification.entries.filter { entry in
             if entry.kind == .link && !entry.verifiedInSource {
                 return false
             }
@@ -617,6 +594,17 @@ extension AIAnalyzerService {
                 return false
             }
             return true
+        }
+        // Only AFTER unverified links are removed, drop any shorter OCR-wrapped/truncated link prefix
+        // subsumed by a longer *verified* verbatim link (prevents an unverified longer model link with
+        // trailing punctuation from deleting the real verbatim URL before getting dropped itself).
+        let verifiedLoweredLinks = filteredEntries
+            .filter { $0.kind == .link }
+            .map { $0.value.lowercased() }
+        filteredEntries = filteredEntries.filter { entry in
+            guard entry.kind == .link else { return true }
+            let lowered = entry.value.lowercased()
+            return !verifiedLoweredLinks.contains(where: { $0.count > lowered.count && $0.hasPrefix(lowered) })
         }
         let stillHasUnverified = filteredEntries.contains {
             ($0.kind == .link || $0.kind == .couponCode || $0.kind == .passphrase) && !$0.verifiedInSource
@@ -788,9 +776,17 @@ extension AIAnalyzerService {
                 } else {
                     if unit == .checklist || (fallback.unit == .usd && unit == .cny && abs(fallback.targetValue - effectiveTarget) < 1e-6) {
                         unit = fallback.unit
-                    } else if fallback.unit == .count && unit == .points && effectiveTarget > fallback.targetValue * 10 {
-                        let rewardClausePattern = "(?:赠|赠送|送|返|奖|获得)\\s*\(Int(effectiveTarget))\\s*(?:里程|积分|积点|分|公里)"
+                    } else if fallback.unit == .count && (unit == .points || unit == .cny) && effectiveTarget > fallback.targetValue * 10 {
+                        let rewardClausePattern = "(?:赠|赠送|送|返|奖|获得|额外赠|额外送)\\s*\(Int(effectiveTarget))\\s*(?:金鹏|凤凰知音|东方万里行|明珠|白鹭)?(?:里程|积分|积点|分|公里)"
                         if combinedSource.range(of: rewardClausePattern, options: .regularExpression) != nil {
+                            unit = .count
+                            effectiveTarget = fallback.targetValue
+                        }
+                    } else if fallback.unit == .count && unit == .cny && effectiveTarget > 0 {
+                        // Guard composite count campaigns ("满6笔，每笔满20元") where a small model mistakes
+                        // the per-transaction minimum (20元) for the cumulative spend target.
+                        let perTxnMinPattern = "(?:每笔|单笔)(?:消费|刷卡|支付)?(?:满|达|≥|>=|不少于|不低于)?\\s*\(Int(effectiveTarget))\\s*(?:元|人民币|CNY|RMB)"
+                        if combinedSource.range(of: perTxnMinPattern, options: [.regularExpression, .caseInsensitive]) != nil {
                             unit = .count
                             effectiveTarget = fallback.targetValue
                         }

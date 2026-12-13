@@ -494,14 +494,7 @@ public final class AIAnalyzerService: Sendable {
             return []
         }
 
-        let splitInstructions = """
-        请识别这份内容（或截图）中有几条彼此完全独立的银行/卡组织/支付平台/航司优惠活动（例如微信群截图里的 2 张转发卡片就是 2 条活动，单张海报就是 1 条活动）。
-        严格遵守：
-        1. 一张活动卡片 = cards 里的 1 个对象。绝对不要把同一张卡片里的“●名额限2.5万份”“●领取后限当日使用”这类 bullet 规则拆成独立活动，它们必须全部合并进该卡片的 details 字段！
-        2. issuerName 填该卡片真正的发起机构（微信转发卡片底部图标旁的名字如“中国农业银行”才是发起机构，即使标题里提到“京东支付”也填“中国农业银行”）。
-        3. 绝对不要重复输出同一张卡片；忽略手机状态栏时间、聊天时间（如 01:32）和系统截屏限制提示。
-        4. 若原文包含该条活动对应的网址链接（https://...）、兑换码或口令（如「口令：xxx」「兑换码 xxx」），必须逐字原样保留在该卡片的 details 字段中，严禁省略、截断或改写 URL/码。
-        """
+        let splitInstructions = OfferPolicySpec.offerSplitInstructions
         let promptBody = buildPromptBody(
             input: input,
             ocrText: ocrText,
@@ -620,12 +613,7 @@ public final class AIAnalyzerService: Sendable {
         let expA = existing.expireTime.map { formatter.string(from: $0) } ?? "未注明"
         let expB = candidate.expireTime.map { formatter.string(from: $0) } ?? "未注明"
 
-        let instructions = """
-        你是优惠活动去重裁判。请判断下面两条来自同一机构的记录是否描述【同一个优惠活动或同一份权益】。
-        - 同一活动在短信与微信海报中措辞不同 → true
-        - 不同月份期次、不同消费档位、不同券码或明显不同的福利内容 → false
-        拿不准时宁可判 false（保留两条）。
-        """
+        let instructions = OfferPolicySpec.duplicateJudgeInstructions
         let prompt = """
         记录 A（已有）：
         - 机构：\(existing.issuerName)
