@@ -49,6 +49,16 @@ struct RescanSheet: View {
                 Text("重新扫描信息")
                     .font(.headline)
                 Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("关闭 (Esc)")
+                .accessibilityLabel("关闭窗口")
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
@@ -182,16 +192,26 @@ struct RescanSheet: View {
                         }
                         if store.settings.aiEngineMode == .cloudAPI {
                             if store.settings.isLocalOrLANEndpoint {
-                                Text("当前使用局域网 AI（\(store.settings.clampedCloudBatchSize) 条/批 · \(store.settings.clampedCloudConcurrency) 路并发），数据不出内网。")
-                                    .font(.caption)
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
+                                Label(
+                                    "当前使用 \(store.activeEngineLabel)（\(store.settings.clampedCloudBatchSize) 条/批 · \(store.settings.clampedCloudConcurrency) 路并发），数据不出本机/内网。",
+                                    systemImage: "lock.shield.fill"
+                                )
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.green)
                             } else {
-                                Text("当前使用云端 API（\(store.settings.cloudProvider.displayName) · \(store.settings.clampedCloudBatchSize) 条/批 · \(store.settings.clampedCloudConcurrency) 路并发），批量扫描将把消息发往第三方服务器并消耗额度。")
-                                    .font(.caption)
-                                    .monospacedDigit()
-                                    .foregroundStyle(.orange)
+                                Label(
+                                    "当前使用云端 API（\(store.settings.cloudProvider.displayName) · \(store.settings.clampedCloudBatchSize) 条/批 · \(store.settings.clampedCloudConcurrency) 路并发），批量扫描将把消息发往第三方服务器并消耗额度。",
+                                    systemImage: "cloud"
+                                )
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.orange)
                             }
+                        } else if store.settings.aiEngineMode == .appleOnDevice {
+                            Label("当前使用本机 Apple AI，100% 离线处理，数据不离机。", systemImage: "lock.shield.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }

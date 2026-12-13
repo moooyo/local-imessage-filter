@@ -5,22 +5,40 @@ extension WidgetSnapshotStore {
     public static func buildSnapshot(
         from deals: [DealItem],
         mileageAccounts: [MileageAccount] = [],
+        sortOrder: DealSortOrder = .newest,
         now: Date = Date()
     ) -> WidgetSnapshot {
         let pendingRewards = deals
-            .filter(\.isPendingReward)
+            .filter { $0.isPendingReward(now: now) }
             .sorted { lhs, rhs in
-                switch (lhs.expireTime, rhs.expireTime) {
-                case let (a?, b?): return a < b
-                case (_?, nil): return true
-                case (nil, _?): return false
-                case (nil, nil): return lhs.discoveredAt > rhs.discoveredAt
+                switch sortOrder {
+                case .newest:
+                    return lhs.discoveredAt > rhs.discoveredAt
+                case .expiringSoon:
+                    switch (lhs.expireTime, rhs.expireTime) {
+                    case let (a?, b?): return a < b
+                    case (_?, nil): return true
+                    case (nil, _?): return false
+                    case (nil, nil): return lhs.discoveredAt > rhs.discoveredAt
+                    }
                 }
             }
         let expiringSoon = deals.filter { $0.isExpiringWithin48Hours(now: now) }
         let activeCampaigns = deals
-            .filter(\.isActiveCampaign)
-            .sorted { ($0.campaign?.progressFraction ?? 0) > ($1.campaign?.progressFraction ?? 0) }
+            .filter { $0.isActiveCampaign(now: now) }
+            .sorted { lhs, rhs in
+                switch sortOrder {
+                case .newest:
+                    return lhs.discoveredAt > rhs.discoveredAt
+                case .expiringSoon:
+                    switch (lhs.expireTime, rhs.expireTime) {
+                    case let (a?, b?): return a < b
+                    case (_?, nil): return true
+                    case (nil, _?): return false
+                    case (nil, nil): return lhs.discoveredAt > rhs.discoveredAt
+                    }
+                }
+            }
 
         let topReward = pendingRewards.first
         let topCampaign = activeCampaigns.first

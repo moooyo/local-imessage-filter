@@ -1284,15 +1284,33 @@ private struct ArchivedDealsView: View {
                 HStack(spacing: 10) {
                     IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 24)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("\(deal.issuerName) · \(deal.isEffectivelyExpired() ? "已过期" : deal.lifecycle.displayName)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text(deal.issuerName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            let statusInfo = archivedStatusBadge(for: deal)
+                            Text(statusInfo.label)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(statusInfo.color)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(statusInfo.color.opacity(0.12), in: Capsule())
+                        }
                         Text(deal.title)
-                            .font(.body)
+                            .font(.body.weight(.medium))
                             .foregroundStyle(.primary)
                             .multilineTextAlignment(.leading)
+                            .lineLimit(2)
+                        if !deal.benefitSummary.isEmpty {
+                            Text(deal.benefitSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
-                    Spacer()
+                    .padding(.vertical, 2)
                 }
                 .contentShape(Rectangle())
             }
@@ -1302,6 +1320,7 @@ private struct ArchivedDealsView: View {
                     selectedDealID = deal.id
                 }
                 Button("恢复为待处理", systemImage: "arrow.uturn.backward") {
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
                     store.restoreAsUnused(deal.id, offerKind: deal.offerKind)
                 }
                 Divider()
@@ -1311,6 +1330,7 @@ private struct ArchivedDealsView: View {
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 Button("恢复") {
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
                     store.restoreAsUnused(deal.id, offerKind: deal.offerKind)
                 }
                 .tint(.blue)
@@ -1352,5 +1372,18 @@ private struct ArchivedDealsView: View {
         } message: { deal in
             Text("删除「\(deal.title)」后将从所有设备同步移除。")
         }
+    }
+
+    private func archivedStatusBadge(for deal: DealSummaryRow) -> (label: String, color: Color) {
+        if deal.isDone {
+            return (deal.lifecycle.displayName, .green)
+        }
+        if deal.isIgnored {
+            return ("已忽略", .secondary)
+        }
+        if deal.isEffectivelyExpired() {
+            return ("已过期", .orange)
+        }
+        return (deal.lifecycle.displayName, .secondary)
     }
 }
