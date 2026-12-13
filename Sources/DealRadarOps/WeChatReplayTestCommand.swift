@@ -957,6 +957,7 @@ extension DealRadarOpsMain {
         var idsArg = ""
         var baseURL = "http://10.0.0.250:8080/v1"
         var model = "qwen4-35b-a3b-custom-sc117-ud-iq4-xs"
+        var apiKey: String?
         var dryRun = false
 
         var i = 0
@@ -971,6 +972,9 @@ extension DealRadarOpsMain {
             case "--model":
                 i += 1
                 if i < args.count { model = args[i] }
+            case "--api-key":
+                i += 1
+                if i < args.count { apiKey = args[i] }
             case "--dry-run":
                 dryRun = true
             default:
@@ -985,7 +989,7 @@ extension DealRadarOpsMain {
             .split(separator: ",")
             .compactMap { UUID(uuidString: String($0).trimmingCharacters(in: .whitespacesAndNewlines)) }
         guard !targetIDs.isEmpty else {
-            print("Usage: DealRadarOps recover-logs --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--dry-run]")
+            print("Usage: DealRadarOps recover-logs --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--api-key KEY] [--dry-run]")
             exit(1)
         }
 
@@ -1016,6 +1020,13 @@ extension DealRadarOpsMain {
         settings.cloudBaseURL = baseURL
         settings.cloudModel = model
         settings.cloudVisionStrategy = .ocrTextOnlyToCloud
+
+        let keyPlan = AIAnalyzerService.prepareCLICloudAPIKeyPlan(settings: settings, cliAPIKey: apiKey)
+        if let err = keyPlan.errorMessage {
+            printError(err)
+            exit(1)
+        }
+        AIAnalyzerService.applyCLICloudAPIKeyPlan(keyPlan)
 
         let ai = AIAnalyzerService()
         var deals = (try? await repo.loadAllDeals()) ?? []
@@ -1088,6 +1099,7 @@ extension DealRadarOpsMain {
         var idsArg = ""
         var baseURL = "http://10.0.0.250:8080/v1"
         var model = "qwen4-35b-a3b-custom-sc117-ud-iq4-xs"
+        var apiKey: String?
         var apply = false
 
         var i = 0
@@ -1102,6 +1114,9 @@ extension DealRadarOpsMain {
             case "--model":
                 i += 1
                 if i < args.count { model = args[i] }
+            case "--api-key":
+                i += 1
+                if i < args.count { apiKey = args[i] }
             case "--apply":
                 apply = true
             default:
@@ -1116,7 +1131,7 @@ extension DealRadarOpsMain {
             .split(separator: ",")
             .compactMap { UUID(uuidString: String($0).trimmingCharacters(in: .whitespacesAndNewlines)) }
         guard !targetIDs.isEmpty else {
-            print("Usage: DealRadarOps recheck-deals --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--apply]")
+            print("Usage: DealRadarOps recheck-deals --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--api-key KEY] [--apply]")
             exit(1)
         }
 
@@ -1132,6 +1147,13 @@ extension DealRadarOpsMain {
         settings.cloudBaseURL = baseURL
         settings.cloudModel = model
         settings.cloudVisionStrategy = .ocrTextOnlyToCloud
+
+        let keyPlan = AIAnalyzerService.prepareCLICloudAPIKeyPlan(settings: settings, cliAPIKey: apiKey)
+        if let err = keyPlan.errorMessage {
+            printError(err)
+            exit(1)
+        }
+        AIAnalyzerService.applyCLICloudAPIKeyPlan(keyPlan)
 
         let ai = AIAnalyzerService()
         let allDeals = (try? await repo.loadAllDeals()) ?? []

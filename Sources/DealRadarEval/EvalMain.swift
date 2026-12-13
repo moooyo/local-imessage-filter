@@ -539,12 +539,7 @@ public struct DealRadarEvalMain {
             printError(err)
             exit(1)
         }
-        if keyPlan.shouldSetSkipKeychainLAN {
-            setenv("DEALRADAR_SKIP_KEYCHAIN_LAN", "1", 1)
-        }
-        if let cachedKey = keyPlan.resolvedAPIKeyToCache {
-            setenv("DEALRADAR_API_KEY", cachedKey, 1)
-        }
+        AIAnalyzerService.applyCLICloudAPIKeyPlan(keyPlan)
 
         let analyzer = AIAnalyzerService()
         let clock = ContinuousClock()
@@ -1656,16 +1651,8 @@ public struct DealRadarEvalMain {
         print(usage)
     }
 
-    struct CloudAPIKeyPlan: Equatable, Sendable {
-        let shouldSetSkipKeychainLAN: Bool
-        let resolvedAPIKeyToCache: String?
-        let errorMessage: String?
-    }
+    typealias CloudAPIKeyPlan = AIAnalyzerService.CLICloudAPIKeyPlan
 
-    /// Plans how `DealRadarEval run` resolves Cloud/LAN API keys before spawning concurrent workers.
-    /// Defaults local/LAN OpenAI-compatible runs to skip macOS Login Keychain (since SwiftPM CLI builds
-    /// are ad-hoc signed and have a different code identity from DealRadar.app), and pre-resolves public
-    /// cloud Keychain items at most once so concurrent workers never trigger repeated password prompts.
     static func prepareCloudAPIKeyPlan(
         settings: AppSettings,
         cliAPIKey: String?,
@@ -1673,60 +1660,12 @@ public struct DealRadarEvalMain {
         environment: [String: String],
         keychainLoader: (CloudAPIProvider) -> String = KeychainService.loadAPIKey(for:)
     ) -> CloudAPIKeyPlan {
-        guard settings.aiEngineMode == .cloudAPI, !isOfflineReplay else {
-            return CloudAPIKeyPlan(shouldSetSkipKeychainLAN: false, resolvedAPIKeyToCache: nil, errorMessage: nil)
-        }
-
-        if let trimmedCLI = cliAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedCLI.isEmpty {
-            return CloudAPIKeyPlan(shouldSetSkipKeychainLAN: false, resolvedAPIKeyToCache: trimmedCLI, errorMessage: nil)
-        }
-
-        if let existingEnvKey = environment["DEALRADAR_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !existingEnvKey.isEmpty {
-            return CloudAPIKeyPlan(shouldSetSkipKeychainLAN: false, resolvedAPIKeyToCache: nil, errorMessage: nil)
-        }
-
-        var effectiveEnv = environment
-        let shouldSetSkipLAN = (environment["DEALRADAR_SKIP_KEYCHAIN_LAN"] == nil)
-        if shouldSetSkipLAN {
-            effectiveEnv["DEALRADAR_SKIP_KEYCHAIN_LAN"] = "1"
-        }
-
-        let isLANOpenAICompat = settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint
-        if isLANOpenAICompat && effectiveEnv["DEALRADAR_SKIP_KEYCHAIN_LAN"] == "1" {
-            return CloudAPIKeyPlan(
-                shouldSetSkipKeychainLAN: shouldSetSkipLAN,
-                resolvedAPIKeyToCache: nil,
-                errorMessage: nil
-            )
-        }
-
-        let loaded = AIAnalyzerService.resolveCloudAPIKey(
-            for: settings,
-            environment: effectiveEnv,
+        AIAnalyzerService.prepareCLICloudAPIKeyPlan(
+            settings: settings,
+            cliAPIKey: cliAPIKey,
+            isOfflineReplay: isOfflineReplay,
+            environment: environment,
             keychainLoader: keychainLoader
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if loaded.isEmpty && !isLANOpenAICompat {
-            return CloudAPIKeyPlan(
-                shouldSetSkipKeychainLAN: shouldSetSkipLAN,
-                resolvedAPIKeyToCache: nil,
-                errorMessage: "Missing API key for cloud provider '\(settings.cloudProvider.rawValue)'. Pass --api-key <key> or set DEALRADAR_API_KEY (or save it in Keychain)."
-            )
-        }
-
-        if loaded.isEmpty && isLANOpenAICompat {
-            return CloudAPIKeyPlan(
-                shouldSetSkipKeychainLAN: true,
-                resolvedAPIKeyToCache: nil,
-                errorMessage: nil
-            )
-        }
-
-        return CloudAPIKeyPlan(
-            shouldSetSkipKeychainLAN: shouldSetSkipLAN,
-            resolvedAPIKeyToCache: loaded,
-            errorMessage: nil
         )
     }
 
