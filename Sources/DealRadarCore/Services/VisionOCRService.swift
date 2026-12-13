@@ -8,7 +8,7 @@ import Vision
 import AppKit
 #endif
 
-public struct DetectedQRCode: Sendable, Equatable {
+public struct DetectedQRCode: Codable, Sendable, Equatable {
     public let payload: String
     public let imagePath: String
 

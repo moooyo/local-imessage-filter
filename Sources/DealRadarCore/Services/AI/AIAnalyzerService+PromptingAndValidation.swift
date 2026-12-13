@@ -229,8 +229,48 @@ extension AIAnalyzerService {
         ocrText: String,
         settings: AppSettings,
         providerName: String,
-        precomputedFacts: GroundedMessageFacts? = nil
+        precomputedFacts: GroundedMessageFacts? = nil,
+        policy: PostValidationPolicy = .allEnabled
     ) -> DealAnalysisResult {
+        if let recorder = Self.currentRecorder {
+            recorder.record(RawExtractionSnapshot(
+                isDeal: isDeal,
+                offerKindRaw: offerKindRaw,
+                recurrenceRaw: recurrenceRaw,
+                recurrenceNote: recurrenceNote,
+                progressUnitRaw: progressUnitRaw,
+                targetValue: targetValue,
+                tiersSummary: tiersSummary,
+                rewardDescription: rewardDescription,
+                payoutTiming: payoutTiming,
+                isCompletionNotice: isCompletionNotice,
+                completedCampaignHint: completedCampaignHint,
+                confidence: confidence,
+                reason: reason,
+                domainRaw: domainRaw,
+                issuerRaw: issuerRaw,
+                title: title,
+                benefitSummary: benefitSummary,
+                conditions: conditions,
+                startTimeRaw: startTimeRaw,
+                expireTimeRaw: expireTimeRaw,
+                rawTimeText: rawTimeText,
+                codes: codes,
+                links: links,
+                participationGuide: participationGuide,
+                detectedQRCodes: detectedQRCodes,
+                sender: input.sender,
+                text: input.text,
+                imageFilePaths: input.imageURLs.map(\.path),
+                receivedAt: input.receivedAt,
+                sourceKind: input.sourceKind,
+                sourceMessageID: input.sourceMessageID,
+                userHint: input.userHint,
+                ocrText: ocrText,
+                providerName: providerName
+            ))
+        }
+
         // Normalize known institution aliases & regional branches via open-world IssuerRegistry
         // while preserving unseen real institutions untouched.
         let modelDomain = DealDomain.fromModelOutput(domainRaw) ?? .bank
@@ -247,20 +287,22 @@ extension AIAnalyzerService {
         )
         let sourceWithSender = facts.sourceWithSender
         let groundingHints = facts.issuerHints
-        if let grounded = Self.groundedCanonicalIssuer(
-            hints: groundingHints,
-            sourceWithSender: sourceWithSender,
-            currentIssuer: normalizedIssuer,
-            currentDomain: resolvedDomain
-        ) {
-            normalizedIssuer = grounded.issuerName
-            resolvedDomain = grounded.domain
-        }
+        if policy.isEnabled(.issuerCanonicalOverride) {
+            if let grounded = Self.groundedCanonicalIssuer(
+                hints: groundingHints,
+                sourceWithSender: sourceWithSender,
+                currentIssuer: normalizedIssuer,
+                currentDomain: resolvedDomain
+            ) {
+                normalizedIssuer = grounded.issuerName
+                resolvedDomain = grounded.domain
+            }
 
-        // Correct small-model card-network misattribution (e.g., English "Visa" SMS emitted as "美国运通").
-        if resolvedDomain == .cardNetwork,
-           let groundedNetwork = Self.groundedCardNetworkIssuer(in: sourceWithSender, currentIssuer: normalizedIssuer) {
-            normalizedIssuer = groundedNetwork
+            // Correct small-model card-network misattribution (e.g., English "Visa" SMS emitted as "美国运通").
+            if resolvedDomain == .cardNetwork,
+               let groundedNetwork = Self.groundedCardNetworkIssuer(in: sourceWithSender, currentIssuer: normalizedIssuer) {
+                normalizedIssuer = groundedNetwork
+            }
         }
 
         var effectiveIsDeal = isDeal
@@ -295,7 +337,7 @@ extension AIAnalyzerService {
                 hints: groundingHints,
                 sourceWithSender: sourceWithSender
             )
-        if effectiveIsDeal && needsIssuerRecovery && confidence >= 0.35,
+        if policy.isEnabled(.issuerCanonicalOverride) && effectiveIsDeal && needsIssuerRecovery && confidence >= 0.35,
            let recovered = IssuerRegistry.findFirstKnownIssuer(in: "\(input.text)\n\(ocrText)")
                 ?? IssuerRegistry.matchOfficialURLHost(in: sourceWithSender) {
             normalizedIssuer = recovered.canonicalName
@@ -305,7 +347,7 @@ extension AIAnalyzerService {
         // Fix payment-channel misattribution so bank-funded offers paid via Alipay / WeChat Pay / Cloud QuickPass
         // / Apple Pay (or credited as WeChat/Alipay vouchers) always belong to the funding bank, and AlipayHK
         // never gets filed under mainland Alipay.
-        if effectiveIsDeal && resolvedDomain == .payment {
+        if policy.isEnabled(.paymentToBankPromotion) && effectiveIsDeal && resolvedDomain == .payment {
             let metaCombined = "\(title)\n\(benefitSummary)\n\(input.text)"
             if normalizedIssuer == "支付宝",
                metaCombined.range(of: #"(?i)alipay\s*hk|alipay\+|港版支付宝|支付宝香港"#, options: .regularExpression) != nil {
@@ -357,7 +399,8 @@ extension AIAnalyzerService {
         // Single-bank co-branded card attribution: when a model files a bank-specific card offer (e.g. "平安车主卡，万事达好一点 / 每月300-60加油券")
         // under the card network (`万事达`/`Visa`/`中国银联`), promote it to the issuing bank unless the sender is a card-network shortcode
         // or the text explicitly describes a multi-bank / network-wide campaign.
-        if effectiveIsDeal
+        if policy.isEnabled(.coBrandCardNetworkToBank)
+            && effectiveIsDeal
             && resolvedDomain == .cardNetwork
             && groundingHints.senderIssuer?.domain != .cardNetwork {
             let fullBody = "\(title)\n\(benefitSummary)\n\(input.text)\n\(ocrText)"
@@ -410,7 +453,8 @@ extension AIAnalyzerService {
         // Reject personal "already credited / already claimed" bragging posts (not pending rewards, completion codes, or expiry alerts).
         let cleanTitleForGuard = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasModelRedemptionCodes = codes.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if effectiveIsDeal
+        if policy.isEnabled(.personalCreditedBragReject)
+            && effectiveIsDeal
             && !isCompletionNotice
             && !hasModelRedemptionCodes
             && (cleanTitleForGuard.contains("已到账") || cleanTitleForGuard.contains("已领取"))
@@ -434,7 +478,7 @@ extension AIAnalyzerService {
 
         // Prevent retail/pharmacy/delivery SMS (e.g., 【京东买药】【美团外卖】【抖音商城】) from being hallucinated as a payment platform.
         let combinedSourceForGuard = "\(input.text)\n\(ocrText)"
-        if effectiveIsDeal && resolvedDomain == .payment && Self.isUnbackedRetailPaymentAttribution(issuer: normalizedIssuer, sourceText: combinedSourceForGuard) {
+        if policy.isEnabled(.retailPaymentAttributionReject) && effectiveIsDeal && resolvedDomain == .payment && Self.isUnbackedRetailPaymentAttribution(issuer: normalizedIssuer, sourceText: combinedSourceForGuard) {
             effectiveIsDeal = false
             effectiveReason = "原文为普通零售/商品促销而非支付渠道优惠"
         }
@@ -447,13 +491,13 @@ extension AIAnalyzerService {
         }
 
         // Reject routine points-burn promos (e.g. "积分抵现/积分抵扣", "4800积分兑大米") that offer no net incremental subsidy.
-        if effectiveIsDeal && Self.isRoutinePointsBurnPromo(sourceText: combinedSourceForGuard) {
+        if policy.isEnabled(.routinePointsBurnReject) && effectiveIsDeal && Self.isRoutinePointsBurnPromo(sourceText: combinedSourceForGuard) {
             effectiveIsDeal = false
             effectiveReason = "常规消耗自有积分抵现或兑换普通商品，无额外净增量补贴"
         }
 
         // Reject gray-market cashout/scalper ads ("万30收支付宝", "85出208", "代操作") and social-boost spam ("帮我助力", "找搭子").
-        if effectiveIsDeal && Self.isGrayMarketOrSocialSpam(title: cleanTitleForGuard, sourceText: combinedSourceForGuard) {
+        if policy.isEnabled(.grayMarketSocialSpamReject) && effectiveIsDeal && Self.isGrayMarketOrSocialSpam(title: cleanTitleForGuard, sourceText: combinedSourceForGuard) {
             effectiveIsDeal = false
             effectiveReason = "灰产收单/黄牛代操或好友助力拉人头骚扰消息，非官方真实优惠"
         }
@@ -496,7 +540,7 @@ extension AIAnalyzerService {
             .filter { !$0.isEmpty && $0.contains(".") && !Self.isPlaceholderURL($0) && !isSubsumedByQR($0) }
         // Deterministically backfill verbatim URLs present in the source SMS/OCR when the deal is confirmed
         // and a small model omitted the link from `links` (zero hallucination risk: extracted verbatim from source).
-        if effectiveIsDeal {
+        if policy.isEnabled(.verbatimActionBackfill) && effectiveIsDeal {
             var seenLinks = Set(normalizedLinks.map { $0.lowercased() })
             for verbatimURL in groundingHints.extractedURLs where !Self.isPlaceholderURL(verbatimURL) {
                 let key = verbatimURL.lowercased()
@@ -514,10 +558,12 @@ extension AIAnalyzerService {
         let groundedPassphraseSet = Set(groundedPassphrases.map { $0.lowercased() })
         var combinedCodes = codes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         var seenCodeKeys = Set(combinedCodes.map { $0.lowercased() })
-        for extractedPassphrase in groundedPassphrases {
-            let key = extractedPassphrase.lowercased()
-            if seenCodeKeys.insert(key).inserted {
-                combinedCodes.append(extractedPassphrase)
+        if policy.isEnabled(.verbatimActionBackfill) {
+            for extractedPassphrase in groundedPassphrases {
+                let key = extractedPassphrase.lowercased()
+                if seenCodeKeys.insert(key).inserted {
+                    combinedCodes.append(extractedPassphrase)
+                }
             }
         }
 
@@ -624,35 +670,37 @@ extension AIAnalyzerService {
         var parsedExpire = sourceHasDeadlineCue ? Self.parseDateString(expireTimeRaw, role: .expire) : nil
         // Deterministic explicit-deadline grounding: overrides small-model month-end rounding and prioritizes
         // validity/expiry deadlines over earlier enrollment deadlines; also anchors explicit "今晚/今日" cues.
-        if let explicitDeadline = facts.explicitDeadlineDate {
-            if let modelExpire = parsedExpire {
-                if abs(modelExpire.timeIntervalSince(explicitDeadline)) > 2 * 3600 {
+        if policy.isEnabled(.explicitDeadlineAndRollover) {
+            if let explicitDeadline = facts.explicitDeadlineDate {
+                if let modelExpire = parsedExpire {
+                    if abs(modelExpire.timeIntervalSince(explicitDeadline)) > 2 * 3600 {
+                        parsedExpire = explicitDeadline
+                    }
+                } else {
                     parsedExpire = explicitDeadline
                 }
-            } else {
-                parsedExpire = explicitDeadline
             }
-        }
-        // Cross-year month rollover: when anchorDate is in Oct-Dec and an undated Q1 month reference
-        // (e.g. "1月1日至1月31日" / "2月1日至2月28日") was parsed into the past earlier in the same calendar year,
-        // roll both start and expiration forward by +1 year unless that exact past 4-digit year appears in source text.
-        if let start = parsedStart {
-            parsedStart = Self.rollOverCrossYearExpiryIfNeeded(
-                start,
-                anchorDate: input.receivedAt,
-                sourceText: sourceWithoutPublishTimestamps
-            )
-        }
-        if let expire = parsedExpire {
-            parsedExpire = Self.rollOverCrossYearExpiryIfNeeded(
-                expire,
-                anchorDate: input.receivedAt,
-                sourceText: sourceWithoutPublishTimestamps
-            )
-        }
-        // Never display a start time equal to or after the expiration time (common 3B artifact on "12月31日前").
-        if let start = parsedStart, let expire = parsedExpire, start >= expire {
-            parsedStart = nil
+            // Cross-year month rollover: when anchorDate is in Oct-Dec and an undated Q1 month reference
+            // (e.g. "1月1日至1月31日" / "2月1日至2月28日") was parsed into the past earlier in the same calendar year,
+            // roll both start and expiration forward by +1 year unless that exact past 4-digit year appears in source text.
+            if let start = parsedStart {
+                parsedStart = Self.rollOverCrossYearExpiryIfNeeded(
+                    start,
+                    anchorDate: input.receivedAt,
+                    sourceText: sourceWithoutPublishTimestamps
+                )
+            }
+            if let expire = parsedExpire {
+                parsedExpire = Self.rollOverCrossYearExpiryIfNeeded(
+                    expire,
+                    anchorDate: input.receivedAt,
+                    sourceText: sourceWithoutPublishTimestamps
+                )
+            }
+            // Never display a start time equal to or after the expiration time (common 3B artifact on "12月31日前").
+            if let start = parsedStart, let expire = parsedExpire, start >= expire {
+                parsedStart = nil
+            }
         }
         let effectiveRawTime = sourceHasDeadlineCue ? rawTimeText.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         let clampedConfidence = min(1.0, max(0.0, confidence))
@@ -664,13 +712,15 @@ extension AIAnalyzerService {
 
         // Guard against small-model false-positive `isCompletionNotice` on ordinary voucher/birthday drops
         // so unrelated active campaigns are never prematurely marked 100% complete.
-        let effectiveIsCompletionNotice = isCompletionNotice && facts.hasExplicitCompletionNoticeCue
+        let effectiveIsCompletionNotice = policy.isEnabled(.completionNoticeCueGuard)
+            ? (isCompletionNotice && facts.hasExplicitCompletionNoticeCue)
+            : isCompletionNotice
 
         var resolvedOfferKind = OfferKind.fromModelOutput(offerKindRaw)
         let modelTiers = Self.parseTiers(from: tiersSummary)
         let deterministicTiers = facts.deterministicTiers
         let parsedTiers: [CampaignTier] = {
-            guard deterministicTiers.count >= 2 else { return modelTiers }
+            guard policy.isEnabled(.campaignFieldBackfill), deterministicTiers.count >= 2 else { return modelTiers }
             let modelTargets = modelTiers.compactMap { Self.safeTargetKey($0.targetValue) }
             let detTargets = deterministicTiers.compactMap { Self.safeTargetKey($0.targetValue) }
             if modelTargets.count != modelTiers.count || modelTargets != detTargets {
@@ -685,7 +735,7 @@ extension AIAnalyzerService {
             }
         }()
         let hasDirectRedeemCode = verification.entries.contains { $0.kind == .couponCode || $0.kind == .passphrase }
-        if effectiveIsDeal && resolvedOfferKind == .campaign {
+        if policy.isEnabled(.offerKindNormalization) && effectiveIsDeal && resolvedOfferKind == .campaign {
             if Self.shouldNormalizeCampaignToReward(
                 sourceText: combinedSource,
                 hasDirectRedeemCode: hasDirectRedeemCode,
@@ -695,7 +745,7 @@ extension AIAnalyzerService {
             ) {
                 resolvedOfferKind = .reward
             }
-        } else if effectiveIsDeal && resolvedOfferKind == .reward && !hasDirectRedeemCode && !effectiveIsCompletionNotice && !Self.hasExplicitCompletionNoticeCue(in: combinedSource) {
+        } else if policy.isEnabled(.offerKindNormalization) && effectiveIsDeal && resolvedOfferKind == .reward && !hasDirectRedeemCode && !effectiveIsCompletionNotice && !facts.hasExplicitCompletionNoticeCue {
             // Promote enrollment-gated spend-progression, English enroll-and-spend, flight-count,
             // and mileage-accumulation tasks to Campaign.
             let isSpendEnrollmentCampaign = combinedSource.contains("报名")
@@ -737,32 +787,34 @@ extension AIAnalyzerService {
         var suggestedCampaignLifecycle: CampaignLifecycle = .inProgress
         if effectiveIsDeal && resolvedOfferKind == .campaign {
             var recurrence = CampaignRecurrence.fromModelOutput(recurrenceRaw)
-            let hasMonthlyCampaignPhrase = combinedSource.range(
-                of: #"(?<![次当每上下本])月月(?![底末初])"#,
-                options: .regularExpression
-            ) != nil
-            let hasExplicitRecurringCue = combinedSource.contains("每月")
-                || combinedSource.contains("每个月")
-                || hasMonthlyCampaignPhrase
-                || combinedSource.contains("每周")
-                || combinedSource.contains("每日")
-                || combinedSource.contains("每天")
-                || combinedSource.contains("每期")
-            let hasSingleMonthCue = combinedSource.contains("本月")
-                || combinedSource.contains("当月")
-                || combinedSource.range(of: #"(?<!每)\d{1,2}月(?!底前.*每月)"#, options: .regularExpression) != nil
-            if recurrence == .monthly && !hasExplicitRecurringCue && hasSingleMonthCue {
-                recurrence = .oneTime
-            } else if recurrence == .oneTime && hasExplicitRecurringCue {
-                // Deterministic recurrence backfill when a campaign was promoted from reward (empty recurrenceRaw)
-                // or a small model defaulted a recurring phrase ("每个月"/"每周四"/"每日") to one_time.
-                if combinedSource.range(of: #"(?:每月|每个月)(?!限\d|最高)"#, options: .regularExpression) != nil
-                    || hasMonthlyCampaignPhrase {
-                    recurrence = .monthly
-                } else if combinedSource.range(of: #"每周[一二三四五六日天]?|每周(?!限\d|最高)"#, options: .regularExpression) != nil {
-                    recurrence = .weekly
-                } else if combinedSource.range(of: #"(?:每日|每天)(?!限\d|最高)"#, options: .regularExpression) != nil {
-                    recurrence = .daily
+            if policy.isEnabled(.campaignFieldBackfill) {
+                let hasMonthlyCampaignPhrase = combinedSource.range(
+                    of: #"(?<![次当每上下本])月月(?![底末初])"#,
+                    options: .regularExpression
+                ) != nil
+                let hasExplicitRecurringCue = combinedSource.contains("每月")
+                    || combinedSource.contains("每个月")
+                    || hasMonthlyCampaignPhrase
+                    || combinedSource.contains("每周")
+                    || combinedSource.contains("每日")
+                    || combinedSource.contains("每天")
+                    || combinedSource.contains("每期")
+                let hasSingleMonthCue = combinedSource.contains("本月")
+                    || combinedSource.contains("当月")
+                    || combinedSource.range(of: #"(?<!每)\d{1,2}月(?!底前.*每月)"#, options: .regularExpression) != nil
+                if recurrence == .monthly && !hasExplicitRecurringCue && hasSingleMonthCue {
+                    recurrence = .oneTime
+                } else if recurrence == .oneTime && hasExplicitRecurringCue {
+                    // Deterministic recurrence backfill when a campaign was promoted from reward (empty recurrenceRaw)
+                    // or a small model defaulted a recurring phrase ("每个月"/"每周四"/"每日") to one_time.
+                    if combinedSource.range(of: #"(?:每月|每个月)(?!限\d|最高)"#, options: .regularExpression) != nil
+                        || hasMonthlyCampaignPhrase {
+                        recurrence = .monthly
+                    } else if combinedSource.range(of: #"每周[一二三四五六日天]?|每周(?!限\d|最高)"#, options: .regularExpression) != nil {
+                        recurrence = .weekly
+                    } else if combinedSource.range(of: #"(?:每日|每天)(?!限\d|最高)"#, options: .regularExpression) != nil {
+                        recurrence = .daily
+                    }
                 }
             }
 
@@ -774,63 +826,65 @@ extension AIAnalyzerService {
             // Deterministic fallback when small on-device models omit `targetValue` (0/-1), omit `progressUnit`,
             // mistake the reward bonus miles/amount for the threshold (e.g., "乘机满2次赠2000里程" -> 2000 instead of 2),
             // or pick a lower tier despite explicit spend/count thresholds in the raw message.
-            if let fallback = facts.deterministicTarget {
-                if effectiveTarget <= 0 {
-                    effectiveTarget = fallback.targetValue
-                    unit = fallback.unit
-                } else {
-                    if unit == .checklist || (fallback.unit == .usd && unit == .cny && abs(fallback.targetValue - effectiveTarget) < 1e-6) {
-                        unit = fallback.unit
-                    } else if fallback.unit == .count && (unit == .points || unit == .cny) && effectiveTarget > fallback.targetValue * 10 {
-                        let rewardClausePattern = "(?:赠|赠送|送|返|奖|获得|额外赠|额外送)\\s*\(Int(effectiveTarget))\\s*(?:金鹏|凤凰知音|东方万里行|明珠|白鹭)?(?:里程|积分|积点|分|公里)"
-                        if combinedSource.range(of: rewardClausePattern, options: .regularExpression) != nil {
-                            unit = .count
-                            effectiveTarget = fallback.targetValue
-                        }
-                    } else if fallback.unit == .count && unit == .cny && effectiveTarget > 0 {
-                        // Guard composite count campaigns ("满6笔，每笔满20元") where a small model mistakes
-                        // the per-transaction minimum (20元) for the cumulative spend target.
-                        let perTxnMinPattern = "(?:每笔|单笔)(?:消费|刷卡|支付)?(?:满|达|≥|>=|不少于|不低于)?\\s*\(Int(effectiveTarget))\\s*(?:元|人民币|CNY|RMB)"
-                        if combinedSource.range(of: perTxnMinPattern, options: [.regularExpression, .caseInsensitive]) != nil {
-                            unit = .count
-                            effectiveTarget = fallback.targetValue
-                        }
-                    }
-                    if fallback.unit == unit && fallback.targetValue > effectiveTarget && fallback.isMultiTierMax {
+            if policy.isEnabled(.campaignFieldBackfill) {
+                if let fallback = facts.deterministicTarget {
+                    if effectiveTarget <= 0 {
                         effectiveTarget = fallback.targetValue
+                        unit = fallback.unit
+                    } else {
+                        if unit == .checklist || (fallback.unit == .usd && unit == .cny && abs(fallback.targetValue - effectiveTarget) < 1e-6) {
+                            unit = fallback.unit
+                        } else if fallback.unit == .count && (unit == .points || unit == .cny) && effectiveTarget > fallback.targetValue * 10 {
+                            let rewardClausePattern = "(?:赠|赠送|送|返|奖|获得|额外赠|额外送)\\s*\(Int(effectiveTarget))\\s*(?:金鹏|凤凰知音|东方万里行|明珠|白鹭)?(?:里程|积分|积点|分|公里)"
+                            if combinedSource.range(of: rewardClausePattern, options: .regularExpression) != nil {
+                                unit = .count
+                                effectiveTarget = fallback.targetValue
+                            }
+                        } else if fallback.unit == .count && unit == .cny && effectiveTarget > 0 {
+                            // Guard composite count campaigns ("满6笔，每笔满20元") where a small model mistakes
+                            // the per-transaction minimum (20元) for the cumulative spend target.
+                            let perTxnMinPattern = "(?:每笔|单笔)(?:消费|刷卡|支付)?(?:满|达|≥|>=|不少于|不低于)?\\s*\(Int(effectiveTarget))\\s*(?:元|人民币|CNY|RMB)"
+                            if combinedSource.range(of: perTxnMinPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                                unit = .count
+                                effectiveTarget = fallback.targetValue
+                            }
+                        }
+                        if fallback.unit == unit && fallback.targetValue > effectiveTarget && fallback.isMultiTierMax {
+                            effectiveTarget = fallback.targetValue
+                        }
                     }
                 }
-            }
-            // Detect mileage/points accumulation targets (e.g., "刷卡累计1500里程获赠500里程") so they show as miles/points rather than ¥.
-            let isMilesOrPointsTarget = combinedSource.range(
-                of: #"(累计|满|达|刷卡)\s*\d[\d,\.]*\s*(里程|积分|积点)"#,
-                options: .regularExpression
-            ) != nil
-            let hasMoneySpendTarget = combinedSource.range(
-                of: #"(累计|消费|单笔|实付)?\s*(满|达)\s*\d[\d,\.]*\s*(万|千)?\s*(元|美元|USD)"#,
-                options: .regularExpression
-            ) != nil
-            if effectiveTarget > 0 && isMilesOrPointsTarget && !hasMoneySpendTarget {
-                unit = .points
-            }
-            // Sanity correction: spend targets like "单笔消费满100元" / 1500 / 5000 are currency amounts, not transaction counts.
-            let hasExplicitCountTarget = combinedSource.range(
-                of: #"(累计|消费|支付|交易|刷卡|满|达)\s*\d+\s*[笔次]"#,
-                options: .regularExpression
-            ) != nil
-            if unit == .count && (effectiveTarget >= 200 || (hasMoneySpendTarget && !hasExplicitCountTarget)) {
-                let isUSDSource = combinedSource.contains("USD") || combinedSource.contains("美元") || combinedSource.contains("$")
-                unit = isUSDSource ? .usd : .cny
-            }
-            // Sanity correction: small action/bill-view counts (e.g., target=1 for "查看账单") are counts, not ¥1.
-            let hasSmallMoneyCue = combinedSource.range(of: #"(满|达|实付|消费)\s*[1-5](\.\d+)?\s*元|[1-5]元购"#, options: .regularExpression) != nil
-            let hasActionCountCue = combinedSource.contains("查看账单")
-                || combinedSource.contains("打卡")
-                || combinedSource.contains("签到")
-                || combinedSource.contains("登录")
-                || combinedSource.range(of: #"\d+\s*[笔次]"#, options: .regularExpression) != nil
-            if unit == .cny && effectiveTarget > 0 && effectiveTarget <= 5 && hasActionCountCue && !hasSmallMoneyCue {
-                unit = .count
+                // Detect mileage/points accumulation targets (e.g., "刷卡累计1500里程获赠500里程") so they show as miles/points rather than ¥.
+                let isMilesOrPointsTarget = combinedSource.range(
+                    of: #"(累计|满|达|刷卡)\s*\d[\d,\.]*\s*(里程|积分|积点)"#,
+                    options: .regularExpression
+                ) != nil
+                let hasMoneySpendTarget = combinedSource.range(
+                    of: #"(累计|消费|单笔|实付)?\s*(满|达)\s*\d[\d,\.]*\s*(万|千)?\s*(元|美元|USD)"#,
+                    options: .regularExpression
+                ) != nil
+                if effectiveTarget > 0 && isMilesOrPointsTarget && !hasMoneySpendTarget {
+                    unit = .points
+                }
+                // Sanity correction: spend targets like "单笔消费满100元" / 1500 / 5000 are currency amounts, not transaction counts.
+                let hasExplicitCountTarget = combinedSource.range(
+                    of: #"(累计|消费|支付|交易|刷卡|满|达)\s*\d+\s*[笔次]"#,
+                    options: .regularExpression
+                ) != nil
+                if unit == .count && (effectiveTarget >= 200 || (hasMoneySpendTarget && !hasExplicitCountTarget)) {
+                    let isUSDSource = combinedSource.contains("USD") || combinedSource.contains("美元") || combinedSource.contains("$")
+                    unit = isUSDSource ? .usd : .cny
+                }
+                // Sanity correction: small action/bill-view counts (e.g., target=1 for "查看账单") are counts, not ¥1.
+                let hasSmallMoneyCue = combinedSource.range(of: #"(满|达|实付|消费)\s*[1-5](\.\d+)?\s*元|[1-5]元购"#, options: .regularExpression) != nil
+                let hasActionCountCue = combinedSource.contains("查看账单")
+                    || combinedSource.contains("打卡")
+                    || combinedSource.contains("签到")
+                    || combinedSource.contains("登录")
+                    || combinedSource.range(of: #"\d+\s*[笔次]"#, options: .regularExpression) != nil
+                if unit == .cny && effectiveTarget > 0 && effectiveTarget <= 5 && hasActionCountCue && !hasSmallMoneyCue {
+                    unit = .count
+                }
             }
             // Campaigns with no numeric threshold should display as checklist rather than "¥0 / ¥0".
             let resolvedUnit: ProgressUnit
@@ -853,12 +907,12 @@ extension AIAnalyzerService {
                         of: #"(?:\$|¥|USD\s*|US\$\s*)?\d+(?:\.\d+)?\s*(?:元|美元|USD|%|折|里程|积分|积点|倍|张|份|次)"#,
                         options: [.regularExpression, .caseInsensitive]
                     ) != nil
-                    if !hasRewardAmountCue, let topTierReward = parsedTiers.last?.rewardDescription, !topTierReward.isEmpty {
+                    if policy.isEnabled(.campaignFieldBackfill), !hasRewardAmountCue, let topTierReward = parsedTiers.last?.rewardDescription, !topTierReward.isEmpty {
                         return topTierReward
                     }
                     return cleanedReward
                 }
-                if let topTierReward = parsedTiers.last?.rewardDescription, !topTierReward.isEmpty {
+                if policy.isEnabled(.campaignFieldBackfill), let topTierReward = parsedTiers.last?.rewardDescription, !topTierReward.isEmpty {
                     return topTierReward
                 }
                 return benefitSummary.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -866,6 +920,7 @@ extension AIAnalyzerService {
             let effectivePayoutTiming: String = {
                 let cleaned = payoutTiming.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleaned.isEmpty { return cleaned }
+                guard policy.isEnabled(.campaignFieldBackfill) else { return "" }
                 // Backfill explicit payout timing clause from source text if a promoted campaign bypassed 2B campaign schema.
                 if let regex = try? NSRegularExpression(
                     pattern: #"((?:次月\d{1,2}日|次月月底|活动结束后\d+个?(?:工作日|自然日|天)|达标后\d+个?(?:工作日|天))[^\n，,。；;]{0,12}(?:入账|到账|发放|领取))"#
