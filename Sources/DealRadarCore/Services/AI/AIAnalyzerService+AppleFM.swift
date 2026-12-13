@@ -238,7 +238,8 @@ extension AIAnalyzerService {
                 ocrText: ocrText,
                 settings: settings,
                 providerName: providerLabel,
-                precomputedFacts: resolvedFacts
+                precomputedFacts: resolvedFacts,
+                policy: .forEngineMode(.appleOnDevice)
             )
         }
 
@@ -296,7 +297,8 @@ extension AIAnalyzerService {
                 ocrText: ocrText,
                 settings: settings,
                 providerName: providerLabel,
-                precomputedFacts: resolvedFacts
+                precomputedFacts: resolvedFacts,
+                policy: .forEngineMode(.appleOnDevice)
             )
         } else {
             let rewardOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 640)
@@ -340,7 +342,8 @@ extension AIAnalyzerService {
                 ocrText: ocrText,
                 settings: settings,
                 providerName: providerLabel,
-                precomputedFacts: resolvedFacts
+                precomputedFacts: resolvedFacts,
+                policy: .forEngineMode(.appleOnDevice)
             )
         }
     }
@@ -652,7 +655,8 @@ extension AIAnalyzerService {
             ocrText: ocrText,
             settings: settings,
             providerName: "Apple 私有云计算",
-            precomputedFacts: resolvedFacts
+            precomputedFacts: resolvedFacts,
+            policy: .forEngineMode(.applePCC)
         )
     }
 }

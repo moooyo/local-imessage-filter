@@ -71,6 +71,7 @@ public struct DealAnalysisResult: Sendable {
     public var needsReview: Bool
     public var ocrText: String
     public var providerName: String
+    public var validationTrace: [RuleAuditEvent]
 
     public init(
         isDeal: Bool,
@@ -93,7 +94,8 @@ public struct DealAnalysisResult: Sendable {
         actionEntries: [ActionEntry] = [],
         needsReview: Bool = false,
         ocrText: String = "",
-        providerName: String = ""
+        providerName: String = "",
+        validationTrace: [RuleAuditEvent] = []
     ) {
         self.isDeal = isDeal
         self.offerKind = offerKind
@@ -116,6 +118,7 @@ public struct DealAnalysisResult: Sendable {
         self.needsReview = needsReview
         self.ocrText = ocrText
         self.providerName = providerName
+        self.validationTrace = validationTrace
     }
 }
 

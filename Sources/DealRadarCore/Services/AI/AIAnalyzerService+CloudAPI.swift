@@ -11,24 +11,27 @@ enum CloudJSONSchemaSpec {
     static let extractionFieldGuidance: String = """
     【JSON 字段填写规范】
     - messageType：严格六选一（actionable_deal / card_or_limit_ad / enrollment_receipt / auto_credited_notice / insurance_or_wealth / other_noise）；isDeal 仅在 actionable_deal 时为 true，非目标优惠时其余字符串字段填空字符串、数组填空数组、targetValue 填 0。特别注意：活动达标/中奖后发来兑换码、券码，或提醒用户在截止日前登录 App 领取/兑换的奖励，必须填 actionable_deal（绝不是 auto_credited_notice）。
-    - offerKind：campaign（需要报名/受邀、累计消费满X元或满X笔、多档阶梯、乘机满X次、每日/每周/每月周期循环、资产提升/排名赛等需追踪进度的任务）或 reward（已达标可领奖、已有兑换码/口令、直接点击领券、里程/券到期提醒，以及无报名/无累计/无周期的单笔消费/充值/还款即时满减、随机立减、即减或单笔直接返现）；非目标优惠填空字符串。
+    - offerKind：campaign（需报名/受邀、累计消费满X元或满X笔、多档阶梯、乘机满X次、每日/每周/每月周期循环、资产提升/排名赛等需追踪进度的任务）或 reward（已达标可领奖、已有兑换码/口令、直接点击领券、里程/券到期提醒，以及无报名/无累计/无周期的单笔消费/充值/还款即时满减、随机立减、即减或单笔直接返现）；非目标优惠留空。
     - recurrence / recurrenceNote：仅 campaign 填写（one_time 一次性或单个具体月份 / daily / weekly / monthly，recurrenceNote 填周期补充如「每周五」「每月限1次」，one_time 或非 campaign 留空）。
-    - progressUnit / targetValue：仅 campaign 填写（cny 满X元人民币 / usd 满X美元 / count 满X笔、次或航段 / points 累计X里程或积分 / checklist 无具体数值门槛且 targetValue=0）；严禁把奖励金额填入 targetValue。若任务以消费笔数或次数计数（如「满6笔（每笔满20元）」「每日满1笔（单笔满10元）」），progressUnit 必须填 count、targetValue 填笔数（如 6、1），不要把单笔最低金额或笔数×金额乘积当作门槛，单笔限制放入 conditions。
+    - progressUnit / targetValue：仅 campaign 填写（cny 满X元人民币 / usd 满X美元 / count 满X笔、次或航段 / points 累计X里程或积分 / checklist 无具体数值门槛且 targetValue=0）；严禁把奖励金额填入 targetValue。若任务以消费笔数或次数计数（如「满6笔（每笔满20元）」「每日满1笔（单笔满10元）」），progressUnit 必须填 count、targetValue 填笔数（如 6、1），单笔限制放入 conditions。
     - tiersSummary：存在多档位时填「数值:奖励」中文数组（如 ["5000:20元刷卡金", "20000:88元刷卡金"]），无则空数组。
-    - rewardDescription / payoutTiming：仅 campaign 填写；rewardDescription 填达标后的奖励内容，payoutTiming 必须用简体中文原文描述发放时间或规则（如「次月15日前入账」「达标后7个工作日内发放」），严禁输出英文代号（如 next_month），未注明则留空。
-    - isCompletionNotice / completedCampaignHint：若消息宣布用户某项活动已经达标、已完成目标或奖励已解锁并提醒领取/兑换（如「恭喜在XX活动中达标」「已完成目标」「奖励已解锁」），isCompletionNotice 必须填 true，completedCampaignHint 填达成的原活动名称或简称（如「月月刷」「暑期飞行挑战赛」）；否则填 false 与空字符串。
-    - startTime / expireTime / rawTimeText：仅原文明确出现时填 YYYY-MM-DD 或 YYYY-MM-DD HH:mm 与原文时间片段，无则全部填空字符串，严禁填入基准时间。
+    - rewardDescription / payoutTiming：仅 campaign 填写；rewardDescription 填达标后的奖励内容，payoutTiming 用简体中文原文描述发放时间或规则（如「次月15日前入账」），严禁输出英文代号，未注明则留空。
+    - isCompletionNotice / completedCampaignHint：若消息宣布某项活动已达标/奖励已解锁并提醒领取/兑换，isCompletionNotice 填 true，completedCampaignHint 填原活动简称（如「月月刷」「暑期飞行挑战赛」）；否则填 false 与空字符串。
+    - startTime / expireTime / rawTimeText：仅原文明确出现时填 YYYY-MM-DD 或 YYYY-MM-DD HH:mm 与原文时间片段，无则全空，严禁填入基准时间。
     - codesAndPassphrases / links / participationGuide：codesAndPassphrases 仅填原文纯优惠码、兑换码或口令（不填 URL 和银行英文 Logo）；links 仅填原文或图片中的精确 URL（严禁编造）；participationGuide 用一句简明简体中文说明领取或参与入口。
     """
 
+    /// Strict schema for Cloud & local/LAN OpenAI-compatible servers.
+    /// Keeps all 25 fields strictly required (preventing lazy field omission on positive deals) while deduplicating
+    /// verbose Chinese descriptions already covered by `extractionFieldGuidance` (~65% smaller schema payload).
     static func extraction() -> [String: Any] {
-        [
+        return [
             "type": "object",
             "additionalProperties": false,
             "properties": [
                 "messageType": [
                     "type": "string",
-                    "description": "消息意图六选一：actionable_deal（目标机构出资且需用户行动的真实优惠/防过期提醒，含达标后发兑换码或需登录App领取的奖励）、card_or_limit_ad（办新卡/升级卡/提额/付息分期或借贷）、enrollment_receipt（纯已报名回执）、auto_credited_notice（仅限明确自动入账且无需任何操作/无需领取的通知）、insurance_or_wealth（保险/理财/基金）、other_noise（验证码/动账/账单/晒单/闲聊/常规积分抵现/非目标品牌促销）",
+                    "description": "消息意图六选一",
                     "enum": [
                         "actionable_deal",
                         "card_or_limit_ad",
@@ -38,110 +41,30 @@ enum CloudJSONSchemaSpec {
                         "other_noise"
                     ]
                 ],
-                "isDeal": [
-                    "type": "boolean",
-                    "description": "仅当 messageType 为 actionable_deal 时为 true，否则 false"
-                ],
-                "offerKind": [
-                    "type": "string",
-                    "description": "二选一：需要报名/受邀、累计消费满X元或满X笔、多档阶梯、乘机满X次或每日/每周/每月周期循环达标填 campaign；已达标可领奖、已有券码/口令、直接点链接领券、里程/券到期提醒，以及无报名/无累计/无周期的单笔消费/充值/还款即减、随机立减或单笔直接返现填 reward；非目标优惠留空",
-                    "enum": ["campaign", "reward", ""]
-                ],
-                "recurrence": [
-                    "type": "string",
-                    "description": "活动周期四选一：one_time（一次性或单个具体月份）、daily（每日）、weekly（每周）、monthly（每月/月月刷）；非 campaign 留空",
-                    "enum": ["one_time", "daily", "weekly", "monthly", ""]
-                ],
-                "recurrenceNote": [
-                    "type": "string",
-                    "description": "周期补充说明（如「每周五」「每月限1次」），一次性活动或无说明留空"
-                ],
-                "progressUnit": [
-                    "type": "string",
-                    "description": "活动门槛单位五选一：cny（满X元人民币）、usd（满X美元）、count（满X笔/次/航段，如「满6笔每笔满20元」必选 count）、points（累计X里程/积分）、checklist（无具体数值门槛）；非 campaign 留空",
-                    "enum": ["cny", "usd", "count", "points", "checklist", ""]
-                ],
-                "targetValue": [
-                    "type": "number",
-                    "description": "任务门槛数值（满20000元填20000；满6笔每笔满20元填6而非120或20；满1笔单笔满10元填1而非10）。严禁填奖励金额；非 campaign 或无数值门槛填 0"
-                ],
-                "tiersSummary": [
-                    "type": "array",
-                    "description": "多档位活动按「数值:奖励」格式填写（如 [\"5000:20元刷卡金\", \"20000:88元刷卡金\"]）；无多档位为空数组",
-                    "items": ["type": "string"]
-                ],
-                "rewardDescription": [
-                    "type": "string",
-                    "description": "campaign 达标后的奖励内容（如「88元刷卡金」「30元微信立减金」）；非 campaign 留空"
-                ],
-                "payoutTiming": [
-                    "type": "string",
-                    "description": "奖励发放/入账时间或领取规则的简体中文描述（如「次月15日前入账」），严禁输出英文代号；原文未注明留空"
-                ],
-                "isCompletionNotice": [
-                    "type": "boolean",
-                    "description": "若消息宣布某项活动已经达标、完成目标或奖励已解锁并提醒领取/兑换，填 true，否则 false"
-                ],
-                "completedCampaignHint": [
-                    "type": "string",
-                    "description": "当 isCompletionNotice 为 true 时填写达成的原活动名称或简称（如「月月刷」「暑期飞行挑战赛」），否则留空"
-                ],
-                "confidence": [
-                    "type": "number",
-                    "description": "判定置信度 0.0 到 1.0"
-                ],
-                "reason": [
-                    "type": "string",
-                    "description": "一句话简体中文说明判定依据"
-                ],
-                "domain": [
-                    "type": "string",
-                    "description": "真实出资机构大类四选一（银行 / 卡组织 / 支付平台 / 航司）；银行通过支付渠道发放的活动归银行；非目标优惠留空",
-                    "enum": ["银行", "卡组织", "支付平台", "航司", ""]
-                ],
-                "issuerName": [
-                    "type": "string",
-                    "description": "真正出资/发起活动的标准中文机构名（地方分行归并至总行，第三方代发归出资银行）"
-                ],
-                "title": [
-                    "type": "string",
-                    "description": "精炼简体中文标题（突出活动/权益名称与核心价值）"
-                ],
-                "benefitSummary": [
-                    "type": "string",
-                    "description": "一句话核心优惠力度摘要"
-                ],
-                "conditions": [
-                    "type": "array",
-                    "description": "门槛与使用限制条件列表（如单笔最低消费金额、限指定渠道等），无则空数组",
-                    "items": ["type": "string"]
-                ],
-                "startTime": [
-                    "type": "string",
-                    "description": "仅原文明确出现开始/开抢时间时填 YYYY-MM-DD 或 YYYY-MM-DD HH:mm；无则空字符串"
-                ],
-                "expireTime": [
-                    "type": "string",
-                    "description": "仅原文明确出现截止日期、月份、日期区间或相对有效期时填 YYYY-MM-DD 或 YYYY-MM-DD HH:mm；无则空字符串，严禁填基准时间"
-                ],
-                "rawTimeText": [
-                    "type": "string",
-                    "description": "原文时间描述片段，无则空字符串"
-                ],
-                "codesAndPassphrases": [
-                    "type": "array",
-                    "description": "仅填原文纯优惠码、兑换码或口令（不填 URL，不填银行英文 Logo），无则空数组",
-                    "items": ["type": "string"]
-                ],
-                "links": [
-                    "type": "array",
-                    "description": "原文或图片中出现的精确活动/领取 URL（严禁编造），无则空数组",
-                    "items": ["type": "string"]
-                ],
-                "participationGuide": [
-                    "type": "string",
-                    "description": "一句话简明参与或领取路径，无则留空"
-                ]
+                "isDeal": ["type": "boolean", "description": "仅 actionable_deal 为 true"],
+                "offerKind": ["type": "string", "description": "campaign 或 reward", "enum": ["campaign", "reward", ""]],
+                "recurrence": ["type": "string", "description": "活动周期", "enum": ["one_time", "daily", "weekly", "monthly", ""]],
+                "recurrenceNote": ["type": "string", "description": "周期补充说明"],
+                "progressUnit": ["type": "string", "description": "活动门槛单位", "enum": ["cny", "usd", "count", "points", "checklist", ""]],
+                "targetValue": ["type": "number", "description": "任务门槛数值（非奖励额）"],
+                "tiersSummary": ["type": "array", "description": "多档位「数值:奖励」列表", "items": ["type": "string"]],
+                "rewardDescription": ["type": "string", "description": "campaign 达标奖励内容"],
+                "payoutTiming": ["type": "string", "description": "奖励发放时间简体中文描述"],
+                "isCompletionNotice": ["type": "boolean", "description": "是否达标领奖通知"],
+                "completedCampaignHint": ["type": "string", "description": "达标原活动简称"],
+                "confidence": ["type": "number", "description": "置信度 0.0-1.0"],
+                "reason": ["type": "string", "description": "一句话判定依据"],
+                "domain": ["type": "string", "description": "真实出资机构大类", "enum": ["银行", "卡组织", "支付平台", "航司", ""]],
+                "issuerName": ["type": "string", "description": "真实出资标准中文机构名"],
+                "title": ["type": "string", "description": "精炼简体中文标题"],
+                "benefitSummary": ["type": "string", "description": "一句话核心优惠摘要"],
+                "conditions": ["type": "array", "description": "门槛与使用限制条件", "items": ["type": "string"]],
+                "startTime": ["type": "string", "description": "原文开始时间 YYYY-MM-DD[ HH:mm]"],
+                "expireTime": ["type": "string", "description": "原文截止时间 YYYY-MM-DD[ HH:mm]"],
+                "rawTimeText": ["type": "string", "description": "原文时间片段"],
+                "codesAndPassphrases": ["type": "array", "description": "原文纯券码或口令", "items": ["type": "string"]],
+                "links": ["type": "array", "description": "原文精确活动 URL", "items": ["type": "string"]],
+                "participationGuide": ["type": "string", "description": "一句话参与或领取路径"]
             ],
             "required": [
                 "messageType", "isDeal", "offerKind", "recurrence", "recurrenceNote",
@@ -637,6 +560,8 @@ extension AIAnalyzerService {
             ])
         }
 
+        let extractionSchema = CloudJSONSchemaSpec.extraction()
+
         // Static System Prompt (zero per-message timestamps/feedback -> maximizes Anthropic, OpenAI, and oMLX prefix cache hits).
         let staticSystemPrompt = """
         \(buildStaticSystemInstructions(settings: settings))
@@ -662,7 +587,7 @@ extension AIAnalyzerService {
                 imageURLs: input.imageURLs,
                 maxTokens: 1536,
                 schemaName: "deal_extraction",
-                jsonSchema: CloudJSONSchemaSpec.extraction()
+                jsonSchema: extractionSchema
             )
             return try self.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: rawJSONString)
         }
@@ -691,7 +616,7 @@ extension AIAnalyzerService {
                 imageURLs: input.imageURLs,
                 maxTokens: 1536,
                 schemaName: "deal_extraction",
-                jsonSchema: CloudJSONSchemaSpec.extraction()
+                jsonSchema: extractionSchema
             ),
                let retriedPayload = try? self.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: retriedRaw) {
                 payload = retriedPayload
@@ -742,7 +667,8 @@ extension AIAnalyzerService {
             ocrText: ocrText,
             settings: settings,
             providerName: providerLabel,
-            precomputedFacts: resolvedFacts
+            precomputedFacts: resolvedFacts,
+            policy: .forEngineMode(.cloudAPI)
         )
     }
 
@@ -971,11 +897,14 @@ extension AIAnalyzerService {
         switch responseFormatMode {
         case .strictSchema:
             if let schemaName, let jsonSchema {
+                let propCount = (jsonSchema["properties"] as? [String: Any])?.count ?? 0
+                let reqCount = (jsonSchema["required"] as? [String])?.count ?? 0
+                let isStrict = (propCount == 0 || reqCount >= propCount)
                 body["response_format"] = [
                     "type": "json_schema",
                     "json_schema": [
                         "name": schemaName,
-                        "strict": true,
+                        "strict": isStrict,
                         "schema": jsonSchema
                     ]
                 ]
@@ -1319,12 +1248,12 @@ extension AIAnalyzerService {
     // MARK: - Cloud Vision Image Normalization
 
     /// Normalizes any local image (including HEIC, HEIF, TIFF, PNG, WebP, JPEG) by applying EXIF orientation,
-    /// downscaling the longest edge to `maxPixelDimension` (default 1568px), and encoding as compact JPEG
-    /// so Cloud Vision APIs never reject HEIC/TIFF or exceed the 5 MB image ceiling.
+    /// downscaling the longest edge to `maxPixelDimension` (default 1024px — ~57% fewer VLM image tokens while
+    /// preserving crisp poster legibility; local Vision OCR runs independently at 1600px), and encoding as compact JPEG.
     static func encodeImageForCloudVision(
         at url: URL,
-        maxPixelDimension: Int = 1568,
-        jpegQuality: Double = 0.82
+        maxPixelDimension: Int = 1024,
+        jpegQuality: Double = 0.78
     ) -> (mimeType: String, base64: String)? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             return nil
