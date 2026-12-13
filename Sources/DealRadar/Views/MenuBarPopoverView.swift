@@ -164,7 +164,7 @@ struct MenuBarPopoverView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("近期 / 临期优惠")
+                    Text(store.sortOrder == .newest ? "最新发现" : "即将过期优先")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer()

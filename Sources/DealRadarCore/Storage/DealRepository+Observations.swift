@@ -104,13 +104,14 @@ extension DealRepository {
         return makeStream(from: observation)
     }
 
-    /// Top active highlights for macOS MenuBarPopoverView (pending rewards first, then expiring within 48h, then newest).
+    /// Top active highlights for macOS MenuBarPopoverView, ordered according to `sortOrder` (defaults to `.newest`).
     public nonisolated func observeMenuBarHighlights(
         limit: Int = 5,
+        sortOrder: DealSortOrder = .newest,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) -> AsyncThrowingStream<[DealSummaryRow], Error> {
         let observation = ValueObservation.tracking { db in
-            try Self.fetchMenuBarHighlights(in: db, limit: limit, now: nowProvider())
+            try Self.fetchMenuBarHighlights(in: db, limit: limit, sortOrder: sortOrder, now: nowProvider())
         }
         return makeStream(from: observation)
     }
@@ -424,11 +425,22 @@ extension DealRepository {
     internal static func fetchMenuBarHighlights(
         in db: Database,
         limit: Int,
+        sortOrder: DealSortOrder = .newest,
         now: Date
     ) throws -> [DealSummaryRow] {
         let nowEpoch = now.timeIntervalSince1970
-        let in48hEpoch = nowEpoch + 48 * 3600
         let expiredExpr = DealExpirationSQL.isEffectivelyExpiredSQL(nowExpr: ":now")
+        let orderBySQL: String
+        switch sortOrder {
+        case .newest:
+            orderBySQL = "d.discovered_at DESC"
+        case .expiringSoon:
+            orderBySQL = """
+            CASE WHEN d.expire_time IS NULL THEN 1 ELSE 0 END ASC,
+            d.expire_time ASC,
+            d.discovered_at DESC
+            """
+        }
         let sql = """
         SELECT
         \(summarySelectColumnsSQL)
@@ -437,16 +449,13 @@ extension DealRepository {
         WHERE d.is_deleted = 0
           AND d.lifecycle_state IN \(DealExpirationSQL.actionableStatesSQL)
           AND NOT \(expiredExpr)
-        ORDER BY
-            CASE WHEN d.offer_kind = 'reward' THEN 0 ELSE 1 END ASC,
-            CASE WHEN d.expire_time IS NOT NULL AND d.expire_time > :now AND d.expire_time <= :in48h THEN 0 ELSE 1 END ASC,
-            d.discovered_at DESC
+        ORDER BY \(orderBySQL)
         LIMIT :limit
         """
         return try DealSummaryRow.fetchAll(
             db,
             sql: sql,
-            arguments: ["now": nowEpoch, "in48h": in48hEpoch, "limit": limit]
+            arguments: ["now": nowEpoch, "limit": limit]
         )
     }
 

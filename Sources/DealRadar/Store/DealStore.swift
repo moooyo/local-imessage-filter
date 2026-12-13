@@ -134,10 +134,13 @@ public final class DealStore {
             }
         }
     }
-    public var sortOrder: DealSortOrder = .newest {
+    private static let sortOrderKey = "com.dealradar.macos.sortOrder"
+    public var sortOrder: DealSortOrder = SortOrderStore.load(key: DealStore.sortOrderKey) {
         didSet {
             if oldValue != sortOrder {
+                SortOrderStore.save(sortOrder, key: Self.sortOrderKey)
                 restartDealSummariesObservation(debounced: false)
+                restartMenuBarHighlightsObservation()
             }
         }
     }
@@ -433,15 +436,7 @@ public final class DealStore {
             } catch {}
         }
 
-        menuBarObservationTask?.cancel()
-        menuBarObservationTask = Task { [weak self, repository] in
-            do {
-                for try await rows in repository.observeMenuBarHighlights(limit: 5) {
-                    if Task.isCancelled { break }
-                    self?.menuBarHighlights = rows
-                }
-            } catch {}
-        }
+        restartMenuBarHighlightsObservation()
 
         airlineCampaignsObservationTask?.cancel()
         airlineCampaignsObservationTask = Task { [weak self, repository] in
@@ -455,6 +450,19 @@ public final class DealStore {
 
         restartDealSummariesObservation(debounced: false)
         restartSelectedDealDetailObservation()
+    }
+
+    private func restartMenuBarHighlightsObservation() {
+        menuBarObservationTask?.cancel()
+        let activeSortOrder = sortOrder
+        menuBarObservationTask = Task { [weak self, repository] in
+            do {
+                for try await rows in repository.observeMenuBarHighlights(limit: 5, sortOrder: activeSortOrder) {
+                    if Task.isCancelled { break }
+                    self?.menuBarHighlights = rows
+                }
+            } catch {}
+        }
     }
 
     private func currentListQuery() -> DealListQuery {
