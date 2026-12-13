@@ -49,6 +49,8 @@ targets:
       - package: DealRadarPackage
         product: DealRadarCore
       - package: DealRadarPackage
+        product: DealRadarAI
+      - package: DealRadarPackage
         product: DealRadarSync
       - target: DealRadarShareExtension
       - target: DealRadarWidgets

@@ -1265,7 +1265,7 @@ struct DealDetailView: View {
 
                 Group {
                     if let qrTarget = inlineQRLink,
-                       let qrImage = VisionOCRService.generateQRCodeImage(from: qrTarget.value, dimension: 220) {
+                       let qrImage = QRCodeRenderer.generateNSImage(from: qrTarget.value, dimension: 220) {
                         ViewThatFits(in: .horizontal) {
                             HStack(alignment: .center, spacing: 0) {
                                 entriesList
@@ -1525,7 +1525,7 @@ struct DealDetailView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-            if let qrImage = VisionOCRService.generateQRCodeImage(from: text, dimension: 180) {
+            if let qrImage = QRCodeRenderer.generateNSImage(from: text, dimension: 180) {
                 Image(nsImage: qrImage)
                     .interpolation(.none)
                     .resizable()

@@ -1,10 +1,11 @@
 import Foundation
 
-extension AIAnalyzerService {
+/// Pure JSON extraction/repair, jittered exponential retry, and HTTP response validation helpers.
+public enum CloudJSONUtilities {
 
     // MARK: - JSON Quote Repair, Retry & HTTP Utilities
 
-    func extractJSONObject(from raw: String) -> String {
+    public static func extractJSONObject(from raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let start = trimmed.firstIndex(of: "{"), let end = trimmed.lastIndex(of: "}") {
             return String(trimmed[start...end])
@@ -12,7 +13,7 @@ extension AIAnalyzerService {
         return trimmed
     }
 
-    func decodeJSONWithQuoteRepair<T: Decodable>(_ type: T.Type, from raw: String) throws -> T {
+    public static func decodeJSONWithQuoteRepair<T: Decodable>(_ type: T.Type, from raw: String) throws -> T {
         let cleaned = extractJSONObject(from: raw)
         guard let data = cleaned.data(using: .utf8) else {
             throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "API 返回了无效的 UTF-8 内容"])
@@ -20,7 +21,7 @@ extension AIAnalyzerService {
         do {
             return try JSONDecoder().decode(type, from: data)
         } catch {
-            let repaired = Self.repairUnescapedQuotesInJSON(cleaned)
+            let repaired = repairUnescapedQuotesInJSON(cleaned)
             guard repaired != cleaned, let repairedData = repaired.data(using: .utf8) else {
                 throw error
             }
@@ -141,7 +142,7 @@ extension AIAnalyzerService {
 
     /// Retries transient API timeouts, 429/5xx HTTP failures, and malformed JSON responses with jittered
     /// exponential backoff while immediately honoring `Task` cancellation.
-    func withRetry<T>(
+    public static func withRetry<T>(
         maxAttempts: Int = 3,
         baseDelayNanoseconds: UInt64 = 800_000_000,
         operation: () async throws -> T
@@ -167,7 +168,7 @@ extension AIAnalyzerService {
         throw lastError ?? NSError(domain: "DealRadar.AI", code: 500, userInfo: [NSLocalizedDescriptionKey: "未知重试错误"])
     }
 
-    private func shouldRetry(_ error: Error) -> Bool {
+    private static func shouldRetry(_ error: Error) -> Bool {
         if error is CancellationError { return false }
         let nsError = error as NSError
         // Do not retry auth/config/refusal errors (400/401/403/404/422/501).
@@ -177,7 +178,7 @@ extension AIAnalyzerService {
         return true
     }
 
-    func validateHTTP(response: URLResponse, data: Data) throws {
+    public static func validateHTTP(response: URLResponse, data: Data) throws {
         guard let http = response as? HTTPURLResponse else { return }
         guard (200..<300).contains(http.statusCode) else {
             let rawSnippet = String(data: data, encoding: .utf8)?.prefix(200) ?? ""

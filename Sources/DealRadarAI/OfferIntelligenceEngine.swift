@@ -1,49 +1,86 @@
 import Foundation
-import FoundationModels
 
-public final class AIAnalyzerService: Sendable {
-    /// Dedicated high-concurrency session (macOS `URLSession.shared` caps `httpMaximumConnectionsPerHost` at 6).
-    let cloudURLSession: URLSession
+/// Clean, decoupled coordinator implementing `OfferAIPipeline`.
+/// Orchestrates Vision OCR/QR extraction, deterministic transaction short-circuiting,
+/// multi-offer splitting, and single-dispatch backend routing across Apple On-Device,
+/// Apple PCC, and Cloud/Local OpenAI-compatible APIs — with zero GRDB, Keychain, or UI coupling.
+public final class OfferIntelligenceEngine: OfferAIPipeline {
+    /// Optional task-local recorder used by `DealRadarEval` to capture pre-validation raw LLM outputs
+    /// without altering production method signatures or adding overhead when `nil`.
+    @TaskLocal public static var currentRecorder: RawExtractionRecorder?
 
-    public init() {
-        let config = URLSessionConfiguration.default
-        config.httpMaximumConnectionsPerHost = 32
-        config.timeoutIntervalForRequest = 90
-        config.timeoutIntervalForResource = 180
-        self.cloudURLSession = URLSession(configuration: config)
+    public let executionConfig: AIExecutionConfig
+    public let appleOnDeviceBackend: AppleOnDeviceBackend
+    public let applePCCBackend: ApplePCCBackend
+    public let cloudBackend: CloudAPIBackend
+
+    public init(
+        executionConfig: AIExecutionConfig = AIExecutionConfig(),
+        urlSession: URLSession? = nil
+    ) {
+        self.executionConfig = executionConfig
+        let onDevice = AppleOnDeviceBackend()
+        self.appleOnDeviceBackend = onDevice
+        self.applePCCBackend = ApplePCCBackend(onDeviceFallback: onDevice)
+        let transportSession: URLSession
+        if let urlSession {
+            transportSession = urlSession
+        } else {
+            let config = URLSessionConfiguration.default
+            config.httpMaximumConnectionsPerHost = 32
+            config.timeoutIntervalForRequest = 180
+            config.timeoutIntervalForResource = 300
+            transportSession = URLSession(configuration: config)
+        }
+        let transport = CloudHTTPTransport(executionConfig: executionConfig, urlSession: transportSession)
+        self.cloudBackend = CloudAPIBackend(transport: transport)
     }
 
-    public func checkAppleAIAvailability() -> AppleAIAvailabilityStatus {
-        let model = SystemLanguageModel.default
-        switch model.availability {
-        case .available:
-            if #available(macOS 27.0, iOS 27.0, *) {
-                return .available(
-                    modelName: model.variant.displayName,
-                    supportsVision: model.capabilities.contains(.vision),
-                    contextSize: model.contextSize
-                )
-            }
-            return .available(modelName: "Apple Intelligence", supportsVision: false, contextSize: model.contextSize)
-        case .unavailable(let reason):
-            switch reason {
-            case .deviceNotEligible:
-                return .unavailable(reason: "当前 Mac 硬件不支持 Apple Intelligence")
-            case .appleIntelligenceNotEnabled:
-                return .unavailable(reason: "尚未在「系统设置 → Apple 智能与 Siri」中开启 Apple Intelligence")
-            case .modelNotReady:
-                return .unavailable(reason: "本机 Apple AI 模型正在下载或准备中，请稍后再试")
-            @unknown default:
-                return .unavailable(reason: "本机 Apple AI 暂不可用")
+    // MARK: - Single Backend Dispatch
+
+    private func resolveActiveMode(
+        settings: AppSettings,
+        overrideMode: AIEngineMode?,
+        hasImages: Bool
+    ) -> AIEngineMode {
+        var activeMode = overrideMode ?? settings.aiEngineMode
+        if overrideMode == nil && activeMode == .cloudAPI && hasImages && settings.cloudVisionStrategy == .routeImagesToLocalAI {
+            if case .available = checkAppleAIAvailability() {
+                activeMode = .appleOnDevice
             }
         }
+        return activeMode
+    }
+
+    private func backend(for mode: AIEngineMode) -> any AIInferenceBackend {
+        switch mode {
+        case .appleOnDevice: return appleOnDeviceBackend
+        case .applePCC: return applePCCBackend
+        case .cloudAPI: return cloudBackend
+        }
+    }
+
+    // MARK: - Availability & Connection Testing
+
+    public func checkAppleAIAvailability() -> AppleAIAvailabilityStatus {
+        appleOnDeviceBackend.checkAvailability()
     }
 
     public func isApplePCCAvailable() -> Bool {
-        if #available(macOS 27.0, iOS 27.0, *) {
-            return PrivateCloudComputeLanguageModel().isAvailable
-        }
-        return false
+        applePCCBackend.isAvailable()
+    }
+
+    public func testCloudConnection(settings: AppSettings, apiKey: String) async throws -> String {
+        try await cloudBackend.testConnection(settings: settings, apiKey: apiKey)
+    }
+
+    // MARK: - OCR & QR Extraction
+
+    public func extractOCRAndQRCodes(from imageURLs: [URL]) async -> (ocrText: String, qrCodes: [DetectedQRCode]) {
+        guard !imageURLs.isEmpty else { return ("", []) }
+        async let ocrTask = VisionOCRService.recognizeText(from: imageURLs)
+        async let qrTask = VisionOCRService.detectQRCodes(from: imageURLs)
+        return await (ocrTask, qrTask)
     }
 
     public static func combineOCRWithQRPayloads(ocrText: String, detectedQRCodes: [DetectedQRCode]) -> String {
@@ -58,69 +95,28 @@ public final class AIAnalyzerService: Sendable {
             : "\(ocrText)\n\n\(block)"
     }
 
-    /// Optional task-local recorder used by `DealRadarEval` to capture pre-validation raw LLM outputs
-    /// without altering production method signatures or adding overhead when `nil`.
-    @TaskLocal public static var currentRecorder: RawExtractionRecorder?
+    // MARK: - Offline Replay
 
-    /// Replays `finalizeResult` offline on a recorded `RawExtractionSnapshot` under a custom `PostValidationPolicy`.
     public func replayFinalize(
         snapshot: RawExtractionSnapshot,
         settings: AppSettings = AppSettings(),
         policy: PostValidationPolicy = .allEnabled
     ) -> DealAnalysisResult {
-        if snapshot.wasShortCircuitedAsPureTransaction {
-            return DealAnalysisResult(
-                isDeal: false,
-                offerKind: .reward,
-                confidence: snapshot.confidence,
-                reason: snapshot.reason,
-                issuerName: "",
-                domain: .bank,
-                title: "",
-                benefitSummary: "",
-                conditions: [],
-                startTime: nil,
-                expireTime: nil,
-                rawTimeText: "",
-                actionEntries: [],
-                needsReview: false,
-                ocrText: "",
-                providerName: snapshot.providerName
-            )
-        }
-        return finalizeResult(
-            isDeal: snapshot.isDeal,
-            offerKindRaw: snapshot.offerKindRaw,
-            recurrenceRaw: snapshot.recurrenceRaw,
-            recurrenceNote: snapshot.recurrenceNote,
-            progressUnitRaw: snapshot.progressUnitRaw,
-            targetValue: snapshot.targetValue,
-            tiersSummary: snapshot.tiersSummary,
-            rewardDescription: snapshot.rewardDescription,
-            payoutTiming: snapshot.payoutTiming,
-            isCompletionNotice: snapshot.isCompletionNotice,
-            completedCampaignHint: snapshot.completedCampaignHint,
-            confidence: snapshot.confidence,
-            reason: snapshot.reason,
-            domainRaw: snapshot.domainRaw,
-            issuerRaw: snapshot.issuerRaw,
-            title: snapshot.title,
-            benefitSummary: snapshot.benefitSummary,
-            conditions: snapshot.conditions,
-            startTimeRaw: snapshot.startTimeRaw,
-            expireTimeRaw: snapshot.expireTimeRaw,
-            rawTimeText: snapshot.rawTimeText,
-            codes: snapshot.codes,
-            links: snapshot.links,
-            participationGuide: snapshot.participationGuide,
-            detectedQRCodes: snapshot.detectedQRCodes,
-            input: snapshot.makeAnalysisInput(),
-            ocrText: snapshot.ocrText,
-            settings: settings,
-            providerName: snapshot.providerName,
-            policy: policy
-        )
+        OfferValidationPipeline.replayFinalize(snapshot: snapshot, settings: settings, policy: policy)
     }
+
+    // MARK: - Stage-1 Triage
+
+    public func triageChunk(
+        items: [(sender: String, text: String)],
+        settings: AppSettings,
+        overrideMode: AIEngineMode? = nil
+    ) async -> TriageChunkOutcome {
+        let mode = resolveActiveMode(settings: settings, overrideMode: overrideMode, hasImages: false)
+        return await backend(for: mode).triageChunkDiagnostics(items: items, settings: settings)
+    }
+
+    // MARK: - Single-Offer Analysis
 
     public func analyze(
         input: DealAnalysisInput,
@@ -129,8 +125,8 @@ public final class AIAnalyzerService: Sendable {
         skipStage1Triage: Bool = true,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
     ) async throws -> DealAnalysisResult {
-        // Zero-cost deterministic short-circuit for pure transaction/balance/credit-limit SMS (zero AI tokens, zero false positives).
-        if input.imageURLs.isEmpty && Self.isPureTransactionNotification(sender: input.sender, text: input.text) {
+        // Zero-cost deterministic short-circuit for pure transaction/balance/credit-limit SMS.
+        if input.imageURLs.isEmpty && OfferGuardPredicates.isPureTransactionNotification(sender: input.sender, text: input.text) {
             Self.currentRecorder?.record(.pureTransactionShortCircuit(input: input))
             return DealAnalysisResult(
                 isDeal: false,
@@ -151,22 +147,13 @@ public final class AIAnalyzerService: Sendable {
                 providerName: "Deterministic Transaction Guard"
             )
         }
-        var activeMode = overrideMode ?? settings.aiEngineMode
-        if overrideMode == nil && activeMode == .cloudAPI && !input.imageURLs.isEmpty && settings.cloudVisionStrategy == .routeImagesToLocalAI {
-            if case .available = checkAppleAIAvailability() {
-                activeMode = .appleOnDevice
-            }
-        }
-        let ocrText: String
-        let detectedQRCodes: [DetectedQRCode]
+
+        let activeMode = resolveActiveMode(settings: settings, overrideMode: overrideMode, hasImages: !input.imageURLs.isEmpty)
+        let (ocrText, detectedQRCodes): (String, [DetectedQRCode])
         if let precomputedOCR {
-            ocrText = precomputedOCR.ocrText
-            detectedQRCodes = precomputedOCR.qrCodes
+            (ocrText, detectedQRCodes) = precomputedOCR
         } else {
-            async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
-            async let qrTask = VisionOCRService.detectQRCodes(from: input.imageURLs)
-            ocrText = await ocrTask
-            detectedQRCodes = await qrTask
+            (ocrText, detectedQRCodes) = await extractOCRAndQRCodes(from: input.imageURLs)
         }
         let facts = GroundedMessageFacts.extract(
             input: input,
@@ -174,68 +161,31 @@ public final class AIAnalyzerService: Sendable {
             detectedQRCodes: detectedQRCodes,
             precomputedIsPureTransaction: false
         )
-        let instructions = buildInstructions(
-            settings: settings,
-            anchorDate: input.receivedAt,
-            userHint: input.userHint,
-            feedbackExamples: input.feedbackExamples
-        )
 
-        switch activeMode {
-        case .appleOnDevice:
-            return try await analyzeWithAppleOnDevice(
-                input: input,
-                ocrText: ocrText,
-                detectedQRCodes: detectedQRCodes,
-                facts: facts,
-                instructions: instructions,
-                settings: settings,
-                skipStage1Triage: skipStage1Triage
-            )
-        case .applePCC:
-            return try await analyzeWithApplePCC(
-                input: input,
-                ocrText: ocrText,
-                detectedQRCodes: detectedQRCodes,
-                facts: facts,
-                instructions: instructions,
-                settings: settings
-            )
-        case .cloudAPI:
-            return try await analyzeWithCloudAPI(
-                input: input,
-                ocrText: ocrText,
-                detectedQRCodes: detectedQRCodes,
-                facts: facts,
-                settings: settings
-            )
-        }
+        return try await backend(for: activeMode).analyzeSingle(
+            input: input,
+            ocrText: ocrText,
+            detectedQRCodes: detectedQRCodes,
+            facts: facts,
+            settings: settings,
+            skipStage1Triage: skipStage1Triage
+        )
     }
 
-    /// Manual import entry point supporting multi-card screenshots (e.g., WeChat chat screenshots containing 2-4
-    /// forwarded bank cards) and multi-offer pasted lists. Splits distinct offers first, then extracts each independently.
+    // MARK: - Multi-Offer Analysis
+
     public func analyzeMultiple(
         input: DealAnalysisInput,
         settings: AppSettings,
         overrideMode: AIEngineMode? = nil,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
     ) async throws -> [DealAnalysisResult] {
-        var activeMode = overrideMode ?? settings.aiEngineMode
-        if overrideMode == nil && activeMode == .cloudAPI && !input.imageURLs.isEmpty && settings.cloudVisionStrategy == .routeImagesToLocalAI {
-            if case .available = checkAppleAIAvailability() {
-                activeMode = .appleOnDevice
-            }
-        }
-        let ocrText: String
-        let detectedQRCodes: [DetectedQRCode]
+        let activeMode = resolveActiveMode(settings: settings, overrideMode: overrideMode, hasImages: !input.imageURLs.isEmpty)
+        let (ocrText, detectedQRCodes): (String, [DetectedQRCode])
         if let precomputedOCR {
-            ocrText = precomputedOCR.ocrText
-            detectedQRCodes = precomputedOCR.qrCodes
+            (ocrText, detectedQRCodes) = precomputedOCR
         } else {
-            async let ocrTask = VisionOCRService.recognizeText(from: input.imageURLs)
-            async let qrTask = VisionOCRService.detectQRCodes(from: input.imageURLs)
-            ocrText = await ocrTask
-            detectedQRCodes = await qrTask
+            (ocrText, detectedQRCodes) = await extractOCRAndQRCodes(from: input.imageURLs)
         }
 
         let parentFacts = GroundedMessageFacts.extract(
@@ -253,51 +203,20 @@ public final class AIAnalyzerService: Sendable {
 
         // Single offer (or split not needed): run the full multimodal single-item pipeline directly.
         if rawSegments.count <= 1 {
-            let instructions = buildInstructions(
+            let single = try await backend(for: activeMode).analyzeSingle(
+                input: input,
+                ocrText: ocrText,
+                detectedQRCodes: detectedQRCodes,
+                facts: parentFacts,
                 settings: settings,
-                anchorDate: input.receivedAt,
-                userHint: input.userHint,
-                feedbackExamples: input.feedbackExamples
+                skipStage1Triage: true
             )
-            let single: DealAnalysisResult
-            switch activeMode {
-            case .appleOnDevice:
-                single = try await analyzeWithAppleOnDevice(
-                    input: input,
-                    ocrText: ocrText,
-                    detectedQRCodes: detectedQRCodes,
-                    facts: parentFacts,
-                    instructions: instructions,
-                    settings: settings,
-                    skipStage1Triage: true
-                )
-            case .applePCC:
-                single = try await analyzeWithApplePCC(
-                    input: input,
-                    ocrText: ocrText,
-                    detectedQRCodes: detectedQRCodes,
-                    facts: parentFacts,
-                    instructions: instructions,
-                    settings: settings
-                )
-            case .cloudAPI:
-                single = try await analyzeWithCloudAPI(
-                    input: input,
-                    ocrText: ocrText,
-                    detectedQRCodes: detectedQRCodes,
-                    facts: parentFacts,
-                    settings: settings
-                )
-            }
             return [single]
         }
 
-        // Deterministically re-attach any verbatim parent URLs, coupon codes, or passphrases that `offer_split`
-        // paraphrased away onto their exact 1-to-1 matched segments before Stage-2 per-segment extraction.
+        // Re-attach any verbatim parent URLs, coupon codes, or passphrases dropped during split paraphrasing.
         let segments = parentFacts.reattachDroppedActions(to: Array(rawSegments.prefix(8)))
 
-        // Multiple distinct offers detected: extract each segment independently (text-isolated so cards never bleed
-        // into each other), then attach only relevant poster/QR entries (preventing cross-offer QR URL pollution).
         let qrAndPosterEntries: [ActionEntry] = {
             var list: [ActionEntry] = []
             var covered = Set<String>()
@@ -329,16 +248,13 @@ public final class AIAnalyzerService: Sendable {
         let parentDistinctPrimaryIssuerCount = parentFacts.distinctPrimaryIssuerCount
         let anySegmentContainedParentURL: Bool = {
             guard parentURLs.count == 1, let parentURL = parentURLs.first else { return false }
-            let normalizedParent = Self.normalizeURLForComparison(parentURL)
+            let normalizedParent = GroundedMessageFacts.normalizeURL(parentURL)
             return segments.contains { seg in
-                let segURLs = IssuerRegistry.extractOrderedURLs(from: seg)
-                return segURLs.contains { Self.normalizeURLForComparison($0) == normalizedParent }
+                IssuerRegistry.extractOrderedURLs(from: seg)
+                    .contains { GroundedMessageFacts.normalizeURL($0) == normalizedParent }
             }
         }()
 
-        // Extract each split segment independently. In `.cloudAPI` mode (including local oMLX), run segments
-        // concurrently via a bounded TaskGroup so all workers share the warm static System Prompt KV cache,
-        // cutting multi-offer latency 2-3x while preserving original segment order.
         var orderedResults = Array<DealAnalysisResult?>(repeating: nil, count: segments.count)
         let segmentConcurrency = (activeMode == .cloudAPI)
             ? max(1, min(segments.count, settings.clampedCloudConcurrency))
@@ -446,7 +362,6 @@ public final class AIAnalyzerService: Sendable {
                 for entry in qrAndPosterEntries {
                     if !entry.value.isEmpty {
                         let normQR = GroundedMessageFacts.normalizeURL(entry.value)
-                        // If another split offer explicitly owns this URL and this offer does not, skip to prevent pollution.
                         if unionClaimedLinks.contains(normQR) && !myLinks.contains(normQR) {
                             continue
                         }
@@ -469,29 +384,23 @@ public final class AIAnalyzerService: Sendable {
         return results
     }
 
-    /// Deterministically decides whether an input plausibly contains 2+ distinct offers worth paying
-    /// an extra LLM `offer_split` round-trip. Single SMS, single WeChat card, and single short group
-    /// messages skip the split call entirely (~2x faster Stage-2 with zero recall loss).
+    // MARK: - Multi-Offer Split Gate & Helpers
+
     public static func shouldAttemptOfferSplit(input: DealAnalysisInput, ocrText: String) -> Bool {
         let trimmedText = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedOCR = ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
         let combined = [trimmedText, trimmedOCR].filter { !$0.isEmpty }.joined(separator: "\n")
         guard combined.count >= 24 else { return false }
 
-        // 1. Multiple images or an image with substantial OCR (e.g. screenshot containing 2-4 forwarded cards).
         if input.imageURLs.count >= 2 || (!input.imageURLs.isEmpty && trimmedOCR.count >= 80) {
             return true
         }
 
-        // 2. Multiple distinct URLs in the same message (typical roundup / multi-card paste).
         let grounding = IssuerRegistry.extractGroundingHints(sender: input.sender, text: trimmedText, ocrText: trimmedOCR)
         if grounding.extractedURLs.count >= 2 {
             return true
         }
 
-        // 3. Multi-message WeChat group bundle (`[1] ... [2] ...`).
-        // Preserve single-offer pairings (1-2 description texts + 1 QR/poster image or 1 structured card/path note
-        // sharing at most one primary issuer and <= 1 URL) so on-device 3B does not split an offer away from its entry.
         if trimmedText.contains("（同发送者连续消息：") || trimmedText.contains("（连续消息共 ") || trimmedText.contains("\n[2] ") {
             let segmentBodies: [String] = trimmedText
                 .components(separatedBy: .newlines)
@@ -517,10 +426,6 @@ public final class AIAnalyzerService: Sendable {
             }
         }
 
-        // 4. Numbered or multi-bullet roundup text (only when long enough to hold 2+ offers).
-        // Strip trailing fine-print tips/rules/steps sections (`♦提示：`, `温馨提示：`, `活动规则：`, etc.)
-        // before counting numbered list items so a single structured card whose only `1. / 2. / 3.` bullets
-        // are terms & conditions does not falsely trigger `offer_split`.
         if combined.count >= 90 {
             let offerBodyBeforeRules = Self.stripTrailingFinePrintRulesSection(from: combined)
             let listCuePattern = #"(?:^|\n)\s*(?:[1-9][\.、\)）]|[①②③④⑤]|✅|🔥|🎁)"#
@@ -529,7 +434,6 @@ public final class AIAnalyzerService: Sendable {
                regex.numberOfMatches(in: offerBodyBeforeRules, range: NSRange(offerBodyBeforeRules.startIndex..<offerBodyBeforeRules.endIndex, in: offerBodyBeforeRules)) >= 2 {
                 return true
             }
-            // Two or more distinct `【...】` headers (excluding the `【微信群/订阅号：...】` wrapper).
             let strippedHeader = trimmedText
                 .components(separatedBy: .newlines)
                 .filter { !$0.hasPrefix("【微信群：") && !$0.hasPrefix("【微信订阅号：") }
@@ -543,9 +447,7 @@ public final class AIAnalyzerService: Sendable {
         return false
     }
 
-    /// Strips a trailing fine-print / tips / rules / steps section so numbered T&C bullets
-    /// (`1. ... 2. ... 3. ...`) inside a single offer card are not misread as a multi-offer roundup.
-    static func stripTrailingFinePrintRulesSection(from text: String) -> String {
+    public static func stripTrailingFinePrintRulesSection(from text: String) -> String {
         let pattern = #"(?:^|\n)\s*[♦◆•·\*📌💡⚠️📝\-]*\s*(?:(?:温馨|重要|特别|活动)?提示|注意事项|注意|(?:活动|使用|参与)?规则|(?:活动|使用)?说明|活动细则|(?:参与|领取|操作)步骤)\s*[:：]"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
@@ -555,35 +457,7 @@ public final class AIAnalyzerService: Sendable {
         return String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Counts distinct primary issuers (bank / airline / cardNetwork) mentioned across text blocks.
-    private static func countDistinctPrimaryIssuers(in blocks: [String]) -> Int {
-        var names = Set<String>()
-        for block in blocks {
-            for line in block.components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty,
-                      !trimmed.hasPrefix("【微信群："),
-                      !trimmed.hasPrefix("【微信订阅号：") else {
-                    continue
-                }
-                if let issuer = IssuerRegistry.findFirstKnownIssuer(in: trimmed),
-                   issuer.domain == .bank || issuer.domain == .airline || issuer.domain == .cardNetwork {
-                    names.insert(issuer.canonicalName)
-                }
-            }
-        }
-        return names.count
-    }
-
-    private static func normalizeURLForComparison(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            .lowercased()
-    }
-
-    /// Backfills an unambiguous single parent URL onto a split offer result when the LLM split paraphrased
-    /// the card details and dropped the parent's URL (which otherwise removes both the link and generated QR code).
-    static func backfillSingleParentURLIfNeeded(
+    public static func backfillSingleParentURLIfNeeded(
         into actionEntries: inout [ActionEntry],
         parentURLs: [String],
         parentDistinctPrimaryIssuerCount: Int,
@@ -621,7 +495,7 @@ public final class AIAnalyzerService: Sendable {
         }
 
         let splitInstructions = OfferPolicySpec.offerSplitInstructions
-        let promptBody = buildPromptBody(
+        let promptBody = OfferPromptBuilder.buildPromptBody(
             input: input,
             ocrText: ocrText,
             maxOCRChars: activeMode == .appleOnDevice ? 2400 : 6000,
@@ -631,14 +505,12 @@ public final class AIAnalyzerService: Sendable {
         func formatUniqueCards(_ cards: [(issuer: String, title: String, details: String)]) -> [String] {
             var keptNormTitles: [String] = []
             var formatted: [String] = []
-            // Prefer longer, cleaner titles first so garbled banner OCR echoes (e.g. "消进价享多倍" vs "消费进阶享多倍福气值") drop cleanly.
             let sortedCards = cards.sorted { $0.title.count > $1.title.count }
             for card in sortedCards {
                 let title = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 let issuer = card.issuer.trimmingCharacters(in: .whitespacesAndNewlines)
                 let details = card.details.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard title.count >= 4 else { continue }
-                // Skip fragment bullet lines that somehow slipped through as standalone titles.
                 if title.hasPrefix("名额限") || title.hasPrefix("领取后限") || title.hasPrefix("先领先得") || title.hasPrefix("当日领") {
                     continue
                 }
@@ -664,71 +536,23 @@ public final class AIAnalyzerService: Sendable {
         }
 
         do {
-            switch activeMode {
-            case .appleOnDevice:
-                let cards = try await splitOffersWithAppleOnDevice(
-                    promptBody: promptBody,
-                    imageURLs: input.imageURLs,
-                    splitInstructions: splitInstructions
-                )
-                return formatUniqueCards(cards)
-
-            case .applePCC:
-                let cards = try await splitOffersWithApplePCC(
-                    promptBody: promptBody,
-                    imageURLs: input.imageURLs,
-                    splitInstructions: splitInstructions
-                )
-                return formatUniqueCards(cards)
-
-            case .cloudAPI:
-                let result = try await splitOffersWithCloudAPI(
-                    promptBody: promptBody,
-                    imageURLs: input.imageURLs,
-                    splitInstructions: splitInstructions,
-                    settings: settings
-                )
-                if !result.cards.isEmpty {
-                    return formatUniqueCards(result.cards)
-                }
-                return result.fallbackSegments
+            let result = try await backend(for: activeMode).splitOffers(
+                promptBody: promptBody,
+                imageURLs: input.imageURLs,
+                splitInstructions: splitInstructions,
+                settings: settings
+            )
+            if !result.cards.isEmpty {
+                return formatUniqueCards(result.cards)
             }
+            return result.fallbackSegments
         } catch {
             return []
         }
     }
 
-    /// Partitions text messages into dense triage batches capped by both item count and total characters
-    /// to preserve 100% recall while accelerating historical backfills by ~2.2x.
-    public static func makeDenseTriageChunks<T>(
-        items: [T],
-        maxCount: Int = 6,
-        maxChars: Int = 1200,
-        textLength: (T) -> Int
-    ) -> [[T]] {
-        guard !items.isEmpty else { return [] }
-        var chunks: [[T]] = []
-        var current: [T] = []
-        var currentChars = 0
+    // MARK: - Duplicate Judge, Progress Extraction & Mileage Snapshot
 
-        for item in items {
-            let len = textLength(item)
-            if !current.isEmpty && (current.count >= maxCount || currentChars + len > maxChars) {
-                chunks.append(current)
-                current = []
-                currentChars = 0
-            }
-            current.append(item)
-            currentChars += len
-        }
-        if !current.isEmpty {
-            chunks.append(current)
-        }
-        return chunks
-    }
-
-    /// Lightweight gray-zone LLM deduplication judge for same-issuer offers whose wording differs
-    /// across channels (e.g., bank SMS vs. WeChat forwarded poster). Safely defaults to `false` on errors.
     public func judgeSameOffer(
         candidate: DealItem,
         existing: DealItem,
@@ -757,18 +581,16 @@ public final class AIAnalyzerService: Sendable {
         """
 
         do {
-            switch settings.aiEngineMode {
-            case .appleOnDevice, .applePCC:
-                return try await judgeSameOfferWithAppleOnDevice(instructions: instructions, prompt: prompt)
-            case .cloudAPI:
-                return try await judgeSameOfferWithCloudAPI(instructions: instructions, prompt: prompt, settings: settings)
-            }
+            return try await backend(for: settings.aiEngineMode).judgeSameOffer(
+                instructions: instructions,
+                prompt: prompt,
+                settings: settings
+            )
         } catch {
             return false
         }
     }
 
-    /// Parses screenshot(s) or pasted text from a Bank/Payment/Airline App to extract current campaign progress.
     public func analyzeProgressUpdate(
         campaign: DealItem,
         text: String,
@@ -799,22 +621,52 @@ public final class AIAnalyzerService: Sendable {
         }
         let promptBody = promptParts.isEmpty ? "请直接读取截图中的活动进度数值与达标状态。" : promptParts.joined(separator: "\n\n")
 
-        switch settings.aiEngineMode {
-        case .appleOnDevice, .applePCC:
-            return try await analyzeProgressWithAppleOnDevice(
-                instructions: instructions,
-                promptBody: promptBody,
-                imageURLs: imageURLs,
-                ocrText: ocrText
-            )
-        case .cloudAPI:
-            return try await analyzeProgressWithCloudAPI(
-                instructions: instructions,
-                promptBody: promptBody,
-                imageURLs: imageURLs,
-                ocrText: ocrText,
-                settings: settings
-            )
+        return try await backend(for: settings.aiEngineMode).analyzeProgress(
+            instructions: instructions,
+            promptBody: promptBody,
+            imageURLs: imageURLs,
+            ocrText: ocrText,
+            settings: settings
+        )
+    }
+
+    public func analyzeMileageSnapshot(
+        account: MileageAccount,
+        text: String,
+        interceptedJSONBlobs: [String] = [],
+        imageURLs: [URL] = [],
+        settings: AppSettings
+    ) async -> ParsedMileageSnapshot {
+        let ocrText = await VisionOCRService.recognizeText(from: imageURLs)
+        let combinedParts = [text, ocrText] + interceptedJSONBlobs
+        let combinedText = combinedParts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+
+        let deterministic = AirlineMileageSMSExtractor.parseTextSnapshot(
+            combinedText,
+            interceptedJSONBlobs: interceptedJSONBlobs,
+            defaultIssuer: account.issuerName
+        )
+
+        if deterministic.availableBalance != nil &&
+            deterministic.qualifyingSegments != nil &&
+            !deterministic.expiringBatches.isEmpty {
+            return deterministic
         }
+
+        guard !combinedText.isEmpty || !imageURLs.isEmpty else {
+            return deterministic
+        }
+
+        let activeMode = resolveActiveMode(settings: settings, overrideMode: nil, hasImages: !imageURLs.isEmpty)
+        return await backend(for: activeMode).analyzeMileageSnapshot(
+            account: account,
+            combinedText: combinedText,
+            imageURLs: imageURLs,
+            deterministic: deterministic,
+            settings: settings
+        )
     }
 }

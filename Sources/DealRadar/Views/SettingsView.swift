@@ -426,7 +426,7 @@ private struct AIEngineSettingsTab: View {
         let key = apiKeyInput
         Task {
             do {
-                let message = try await store.aiAnalyzer.testCloudConnection(settings: currentSettings, apiKey: key)
+                let message = try await store.testCloudConnection(settings: currentSettings, apiKey: key)
                 testSucceeded = true
                 testStatusMessage = message
             } catch {

@@ -623,6 +623,7 @@ extension DealStore {
             let settingsCopy = settings
             let readerCopy = weChatReader
             let repoCopy = repository
+            let pipelineCopy = aiPipeline
             await withTaskGroup(of: PrecomputedWeChatOCRResult.self) { ocrGroup in
                 for bundle in imageBundles {
                     ocrGroup.addTask {
@@ -677,10 +678,8 @@ extension DealStore {
                             )
                         }
 
-                        async let ocrTask = VisionOCRService.recognizeText(from: scratchURLs)
-                        async let qrTask = VisionOCRService.detectQRCodes(from: scratchURLs)
-                        let ocr = await ocrTask.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let qrs = await qrTask
+                        let (rawOCR, qrs) = await pipelineCopy.extractOCRAndQRCodes(from: scratchURLs)
+                        let ocr = rawOCR.trimmingCharacters(in: .whitespacesAndNewlines)
 
                         let shouldPreFilter = WeChatMessageBundler.shouldRunLocalGroupImagePreFilter(
                             talkerCategory: bundle.talkerCategory,
@@ -823,7 +822,7 @@ extension DealStore {
 
         let triageChunks: [[WeChatMessageBundle]] = (settings.aiEngineMode == .applePCC)
             ? []
-            : AIAnalyzerService.makeDenseTriageChunks(
+            : TriageBatchChunker.makeDenseChunks(
                 items: bundlesForTriage,
                 maxCount: batchMaxCount,
                 maxChars: batchMaxChars,
@@ -856,7 +855,7 @@ extension DealStore {
 
         let aiSettingsSnapshot = settings
         let weChatConfigSnapshot = weChatConfig
-        let analyzer = self.aiAnalyzer
+        let pipeline = self.aiPipeline
         let repo = self.repository
         let reader = self.weChatReader
         let skipTriageFlag = (settings.aiEngineMode != .applePCC)
@@ -873,11 +872,7 @@ extension DealStore {
                 activePrimary += 1
                 group.addTask {
                     let items = chunk.map { (sender: $0.talkerDisplayName, text: triageTextForBundle($0)) }
-                    let verdicts: [Result<Bool, Error>] = if isCloudMode {
-                        await analyzer.triageChunkWithCloudAPI(items: items, settings: aiSettingsSnapshot)
-                    } else {
-                        await analyzer.triageChunkWithAppleOnDevice(items: items, settings: aiSettingsSnapshot)
-                    }
+                    let verdicts = await pipeline.triageChunk(items: items, settings: aiSettingsSnapshot).results
                     var rejected: [WeChatMessageBundle] = []
                     var hits: [WeChatMessageBundle] = []
                     var failures: [(WeChatMessageBundle, String)] = []
@@ -917,7 +912,7 @@ extension DealStore {
                         settings: aiSettingsSnapshot,
                         repository: repo,
                         reader: reader,
-                        analyzer: analyzer
+                        aiPipeline: pipeline
                     )
                     return .extractionCompleted(bundle, extraction, isLocalImageLane: isLocalImageLane)
                 }
@@ -1102,9 +1097,9 @@ extension DealStore {
         settings: AppSettings,
         repository: DealRepository,
         reader: WeChatDatabaseReader,
-        analyzer: AIAnalyzerService
+        aiPipeline: any OfferAIPipeline
     ) async -> WeChatPreparedExtraction {
-        let engine = IngestionEngine(repository: repository, aiAnalyzer: analyzer)
+        let engine = IngestionEngine(repository: repository, aiPipeline: aiPipeline)
         var allInDealsByID = true
         var allInLogsByID = true
         for id in bundle.allSourceMessageIDs {
@@ -1147,10 +1142,7 @@ extension DealStore {
             // Only run OCR here if caller supplied pre-ingested paths without already precomputing OCR/QR.
             if precomputedOCR == nil && !persistedImagePaths.isEmpty && shouldRunLocalImagePreFilter {
                 let urls = persistedImagePaths.map { URL(fileURLWithPath: $0) }
-                async let ocrT = VisionOCRService.recognizeText(from: urls)
-                async let qrT = VisionOCRService.detectQRCodes(from: urls)
-                let ocr = await ocrT
-                let qrs = await qrT
+                let (ocr, qrs) = await aiPipeline.extractOCRAndQRCodes(from: urls)
                 let imgKind = WeChatMessageBundler.classifyImageRelevance(ocrText: ocr, qrPayloads: qrs.map(\.payload))
                 if imgKind == .noise {
                     let textWithoutImgMarker = bundle.messages
@@ -1209,10 +1201,7 @@ extension DealStore {
                 }
 
                 if !scratchURLs.isEmpty {
-                    async let ocrT = VisionOCRService.recognizeText(from: scratchURLs)
-                    async let qrT = VisionOCRService.detectQRCodes(from: scratchURLs)
-                    let ocr = await ocrT
-                    let qrs = await qrT
+                    let (ocr, qrs) = await aiPipeline.extractOCRAndQRCodes(from: scratchURLs)
                     let imgKind = WeChatMessageBundler.classifyImageRelevance(ocrText: ocr, qrPayloads: qrs.map(\.payload))
                     if imgKind == .noise {
                         let textWithoutImgMarker = bundle.messages
@@ -1290,15 +1279,11 @@ extension DealStore {
         )
 
         do {
-            if persistedImagePaths.isEmpty && !skipStage1AlreadyPassed {
-                let triageVerdict: Result<Bool, Error> = switch settings.aiEngineMode {
-                case .appleOnDevice:
-                    (await analyzer.triageChunkWithAppleOnDevice(items: [(sender: bundle.talkerDisplayName, text: aiText)], settings: settings)).first ?? .success(true)
-                case .cloudAPI:
-                    (await analyzer.triageChunkWithCloudAPI(items: [(sender: bundle.talkerDisplayName, text: aiText)], settings: settings)).first ?? .success(true)
-                case .applePCC:
-                    .success(true)
-                }
+            if persistedImagePaths.isEmpty && !skipStage1AlreadyPassed && settings.aiEngineMode != .applePCC {
+                let triageVerdict = (await aiPipeline.triageChunk(
+                    items: [(sender: bundle.talkerDisplayName, text: aiText)],
+                    settings: settings
+                ).results).first ?? .success(true)
                 if case .success(false) = triageVerdict {
                     return .stage1Rejected(input: input, contentHash: contentHash, persistedPaths: persistedImagePaths)
                 }
@@ -1307,13 +1292,13 @@ extension DealStore {
             let useMultiOffer = !persistedImagePaths.isEmpty || bundle.messages.count > 1 || aiText.count >= 120
             let results: [DealAnalysisResult]
             if useMultiOffer {
-                results = try await analyzer.analyzeMultiple(
+                results = try await aiPipeline.analyzeMultiple(
                     input: input,
                     settings: settings,
                     precomputedOCR: precomputedOCR
                 )
             } else {
-                results = [try await analyzer.analyze(
+                results = [try await aiPipeline.analyze(
                     input: input,
                     settings: settings,
                     skipStage1Triage: true,
@@ -1348,7 +1333,7 @@ extension DealStore {
             settings: settings,
             repository: repository,
             reader: weChatReader,
-            analyzer: aiAnalyzer
+            aiPipeline: aiPipeline
         )
         return await finalizeWeChatBundleExtraction(
             bundle: bundle,

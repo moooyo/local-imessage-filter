@@ -4,9 +4,9 @@ import Foundation
 
 extension DealStore {
 
-    /// Lightweight `Sendable` unified ingestion coordinator wrapping `repository` & `aiAnalyzer`.
+    /// Lightweight `Sendable` unified ingestion coordinator wrapping `repository` & `aiPipeline`.
     public var ingestionEngine: IngestionEngine {
-        IngestionEngine(repository: repository, aiAnalyzer: aiAnalyzer)
+        IngestionEngine(repository: repository, aiPipeline: aiPipeline)
     }
 
     // MARK: - Single Item & Snippet Rescan
@@ -16,61 +16,13 @@ extension DealStore {
         defer { reanalyzingDealID = nil }
 
         let previous = deal
-        let feedback = (try? await repository.retrieveFeedbackExamples(for: deal.rawText)) ?? []
-        let input = DealAnalysisInput(
-            sender: deal.sender,
-            text: deal.rawText,
-            imageURLs: deal.imageFilePaths.map { URL(fileURLWithPath: $0) },
-            receivedAt: deal.discoveredAt,
-            sourceKind: deal.sourceKind,
-            sourceMessageID: deal.sourceMessageID,
-            userHint: userHint,
-            feedbackExamples: feedback
-        )
-
         do {
-            let result = try await aiAnalyzer.analyze(input: input, settings: settings, overrideMode: overrideMode)
-            var updated = deal
-            updated.offerKind = result.offerKind
-            if result.offerKind == .campaign {
-                var mergedCampaign = result.campaignDetails ?? CampaignDetails(rewardDescription: result.benefitSummary)
-                // Preserve user's tracked event-sourced progress ledger when re-analyzing.
-                if let existing = deal.campaign {
-                    mergedCampaign.periodKey = existing.periodKey
-                    mergedCampaign.progressEvents = existing.progressEvents
-                    mergedCampaign.verifiedValue = existing.verifiedValue
-                    mergedCampaign.verifiedAsOf = existing.verifiedAsOf
-                    mergedCampaign.estimatedDelta = existing.estimatedDelta
-                    mergedCampaign.currentValue = existing.currentValue
-                    mergedCampaign.linkedRewardDealIDs = existing.linkedRewardDealIDs
-                    mergedCampaign.completedCycles = existing.completedCycles
-                }
-                updated.campaign = mergedCampaign
-                if updated.campaignLifecycle == nil {
-                    updated.lifecycle = .campaign(deal.isDone ? .completed : (deal.isIgnored ? .ignored : result.suggestedCampaignLifecycle))
-                }
-            } else {
-                updated.campaign = nil
-                if updated.rewardLifecycle == nil {
-                    updated.lifecycle = .reward(deal.isDone ? .redeemed : (deal.isIgnored ? .ignored : .available))
-                }
-            }
-            if !result.issuerName.isEmpty { updated.issuerName = result.issuerName }
-            updated.domain = result.domain
-            if !result.title.isEmpty { updated.title = result.title }
-            if !result.benefitSummary.isEmpty { updated.benefitSummary = result.benefitSummary }
-            updated.regionScope = result.regionScope
-            updated.conditions = result.conditions
-            updated.startTime = result.startTime
-            updated.expireTime = result.expireTime
-            updated.rawTimeText = result.rawTimeText
-            updated.actionEntries = result.actionEntries
-            updated.confidence = result.confidence
-            updated.needsReview = result.needsReview
-            updated.aiReason = result.reason
-            if !result.ocrText.isEmpty { updated.ocrText = result.ocrText }
-
-            _ = try? await repository.upsertLocalDeal(updated, origin: .localUser)
+            _ = try await ingestionEngine.reanalyzeDeal(
+                deal,
+                settings: settings,
+                overrideMode: overrideMode,
+                userHint: userHint
+            )
             pendingUndoDeal = (deal.id, previous)
             showToast("已更新识别结果")
         } catch {

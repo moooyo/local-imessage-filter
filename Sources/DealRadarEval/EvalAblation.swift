@@ -1,3 +1,4 @@
+import DealRadarAI
 import DealRadarCore
 import Foundation
 
@@ -236,7 +237,7 @@ public enum EvalAblationRunner {
     public static func runModelAblation(
         cases: [ExtractionEvalCase],
         recording: RawExtractionRecordingFile,
-        analyzer: AIAnalyzerService = AIAnalyzerService(),
+        analyzer: any OfferAIPipeline = OfferIntelligenceEngine(),
         settings: AppSettings = AppSettings()
     ) -> ModelAblationReport {
         let extractionCases = cases.filter { $0.kind == .extraction }
@@ -377,7 +378,7 @@ public enum EvalAblationRunner {
         fixtureName: String,
         cases: [ExtractionEvalCase],
         recordings: [RawExtractionRecordingFile],
-        analyzer: AIAnalyzerService = AIAnalyzerService(),
+        analyzer: any OfferAIPipeline = OfferIntelligenceEngine(),
         settings: AppSettings = AppSettings()
     ) -> EvalRuleAblationReport {
         let modelReports = recordings.map {

@@ -1,6 +1,6 @@
 import Foundation
 
-extension AIAnalyzerService {
+public enum OfferTemporalParser {
 
     // MARK: - Temporal Parsing, Explicit Deadlines & Cross-Year Rollover
 

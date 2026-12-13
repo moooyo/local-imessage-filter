@@ -215,7 +215,7 @@ public final class DealStore {
     public let transactionIngestion: TransactionIngestionService
     public let messagesReader: MessagesReaderService
     public let weChatReader: WeChatDatabaseReader = WeChatDatabaseReader()
-    public let aiAnalyzer: AIAnalyzerService
+    public let aiPipeline: any OfferAIPipeline
     public let notifications: NotificationService
     public let syncCoordinator: CloudKitSyncCoordinator
 
@@ -248,7 +248,7 @@ public final class DealStore {
     public init(
         repository: DealRepository? = nil,
         messagesReader: MessagesReaderService = MessagesReaderService(),
-        aiAnalyzer: AIAnalyzerService = AIAnalyzerService(),
+        aiPipeline: any OfferAIPipeline,
         notifications: NotificationService = NotificationService()
     ) {
         if let repository {
@@ -262,7 +262,7 @@ public final class DealStore {
         }
         self.transactionIngestion = TransactionIngestionService(repository: self.repository)
         self.messagesReader = messagesReader
-        self.aiAnalyzer = aiAnalyzer
+        self.aiPipeline = aiPipeline
         self.notifications = notifications
         self.syncCoordinator = CloudKitSyncCoordinator(repository: self.repository)
 
@@ -714,8 +714,8 @@ public final class DealStore {
         if permissionStatus == .authorized {
             isFDABannerDismissed = false
         }
-        appleAIStatus = aiAnalyzer.checkAppleAIAvailability()
-        applePCCAvailable = aiAnalyzer.isApplePCCAvailable()
+        appleAIStatus = aiPipeline.checkAppleAIAvailability()
+        applePCCAvailable = aiPipeline.isApplePCCAvailable()
 
         if settings.messagesMonitoringEnabled && permissionStatus == .authorized {
             startMessagesMonitoring()
@@ -734,6 +734,10 @@ public final class DealStore {
         } else {
             stopWeChatMonitoring()
         }
+    }
+
+    public func testCloudConnection(settings: AppSettings, apiKey: String) async throws -> String {
+        try await aiPipeline.testCloudConnection(settings: settings, apiKey: apiKey)
     }
 
     public func setLaunchAtLogin(_ enabled: Bool) {

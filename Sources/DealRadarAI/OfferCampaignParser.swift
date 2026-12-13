@@ -1,6 +1,6 @@
 import Foundation
 
-extension AIAnalyzerService {
+public enum OfferCampaignParser {
 
     // MARK: - Deterministic Campaign Normalization, Tiers & Target Parsers
 

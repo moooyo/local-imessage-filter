@@ -278,7 +278,7 @@ private struct DealDetailContentView: View {
                 var map: [UUID: UIImage] = [:]
                 for (id, value) in entries {
                     if Task.isCancelled { break }
-                    if let cgImage = VisionOCRService.generateQRCodeCGImage(from: value, dimension: 220) {
+                    if let cgImage = QRCodeRenderer.generateCGImage(from: value, dimension: 220) {
                         map[id] = UIImage(cgImage: cgImage)
                     }
                 }

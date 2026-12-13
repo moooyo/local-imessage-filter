@@ -1,3 +1,4 @@
+import DealRadarAI
 import DealRadarCore
 import DealRadarSync
 import SwiftUI
@@ -98,7 +99,13 @@ final class DealRadarIOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNoti
 @main
 struct DealRadarIOSApp: App {
     @UIApplicationDelegateAdaptor(DealRadarIOSAppDelegate.self) private var appDelegate
-    @State private var store = IOSDealStore()
+    @State private var store = IOSDealStore(
+        aiPipeline: OfferIntelligenceEngine(
+            executionConfig: AIExecutionConfig(
+                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver()
+            )
+        )
+    )
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {

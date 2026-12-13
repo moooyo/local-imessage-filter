@@ -171,7 +171,7 @@ extension DealStore {
                 scanProgress?.completed = skippedCount
 
                 let settingsSnapshot = settings
-                let analyzer = aiAnalyzer
+                let pipeline = aiPipeline
                 let providerFallback = activeEngineLabel
                 let maxConcurrency: Int = switch settingsSnapshot.aiEngineMode {
                 case .appleOnDevice: 2
@@ -199,7 +199,7 @@ extension DealStore {
                     let textOnlyMessages = toAnalyze.filter { $0.attachmentPaths.isEmpty }
                     let imageMessages = toAnalyze.filter { !$0.attachmentPaths.isEmpty }
 
-                    let triageChunks: [[IncomingMessage]] = AIAnalyzerService.makeDenseTriageChunks(
+                    let triageChunks: [[IncomingMessage]] = TriageBatchChunker.makeDenseChunks(
                         items: textOnlyMessages,
                         maxCount: batchMaxCount,
                         maxChars: batchMaxChars,
@@ -224,7 +224,7 @@ extension DealStore {
                                     sourceMessageID: message.sourceMessageID
                                 )
                                 do {
-                                    let res = try await analyzer.analyze(input: input, settings: settingsSnapshot, skipStage1Triage: true)
+                                    let res = try await pipeline.analyze(input: input, settings: settingsSnapshot, skipStage1Triage: true)
                                     return .extractionCompleted(message, .success(res))
                                 } catch {
                                     return .extractionCompleted(message, .failure(error))
@@ -236,17 +236,10 @@ extension DealStore {
                             activeTasks += 1
                             group.addTask {
                                 let triageItems = chunk.map { (sender: $0.sender, text: $0.text) }
-                                let verdicts: [Result<Bool, Error>] = if isCloudMode {
-                                    await analyzer.triageChunkWithCloudAPI(
-                                        items: triageItems,
-                                        settings: settingsSnapshot
-                                    )
-                                } else {
-                                    await analyzer.triageChunkWithAppleOnDevice(
-                                        items: triageItems,
-                                        settings: settingsSnapshot
-                                    )
-                                }
+                                let verdicts = await pipeline.triageChunk(
+                                    items: triageItems,
+                                    settings: settingsSnapshot
+                                ).results
 
                                 var rejected: [IncomingMessage] = []
                                 var hits: [IncomingMessage] = []
@@ -423,7 +416,7 @@ extension DealStore {
                                 )
                                 group.addTask {
                                     do {
-                                        let res = try await analyzer.analyze(input: input, settings: settingsSnapshot)
+                                        let res = try await pipeline.analyze(input: input, settings: settingsSnapshot)
                                         return (message, .success(res))
                                     } catch {
                                         return (message, .failure(error))
@@ -483,7 +476,7 @@ extension DealStore {
                                     )
                                     group.addTask {
                                         do {
-                                            let res = try await analyzer.analyze(input: nextInput, settings: settingsSnapshot)
+                                            let res = try await pipeline.analyze(input: nextInput, settings: settingsSnapshot)
                                             return (nextMessage, .success(res))
                                         } catch {
                                             return (nextMessage, .failure(error))
@@ -537,7 +530,7 @@ extension DealStore {
             }
             scanProgress = ScanProgress(total: targets.count, completed: 0, newlyFound: 0, isPaused: false, statusLabel: "正在重试失败项")
             let settingsSnapshot = settings
-            let analyzer = aiAnalyzer
+            let pipeline = aiPipeline
             let maxConcurrency: Int = switch settingsSnapshot.aiEngineMode {
             case .appleOnDevice: 2
             case .applePCC: 3
@@ -565,7 +558,7 @@ extension DealStore {
                     )
                     group.addTask {
                         do {
-                            let res = try await analyzer.analyze(input: input, settings: settingsSnapshot, skipStage1Triage: true)
+                            let res = try await pipeline.analyze(input: input, settings: settingsSnapshot, skipStage1Triage: true)
                             return (entry, .success(res))
                         } catch {
                             return (entry, .failure(error))

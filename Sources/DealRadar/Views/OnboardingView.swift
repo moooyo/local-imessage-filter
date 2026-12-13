@@ -344,7 +344,7 @@ struct OnboardingView: View {
         let key = apiKeyInput
         Task {
             do {
-                let message = try await store.aiAnalyzer.testCloudConnection(settings: cfg, apiKey: key)
+                let message = try await store.testCloudConnection(settings: cfg, apiKey: key)
                 testStatus = .succeeded(message)
             } catch {
                 testStatus = .failed(error.localizedDescription)

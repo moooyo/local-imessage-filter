@@ -1,15 +1,10 @@
 import Foundation
 
-/// Controls default time-of-day when parsing date-only strings (`YYYY-MM-DD`).
-public enum DateParseRole: Sendable {
-    case start
-    case expire
-}
-
-extension AIAnalyzerService {
+/// Pure static prompt assembly helpers shared across Edge Apple FM and Cloud/LAN backends.
+public enum OfferPromptBuilder {
     // MARK: - Prompting
 
-    func buildTriageInstructions(settings: AppSettings) -> String {
+    public static func buildTriageInstructions(settings: AppSettings) -> String {
         let enabled = settings.enabledDomains.map { domain -> String in
             switch domain {
             case .bank: "各大商业银行（信用卡与借记卡）"
@@ -41,7 +36,7 @@ extension AIAnalyzerService {
     /// Builds a 100% message-independent static system prompt so Cloud API prompt caching
     /// (Anthropic `cache_control: ephemeral`, OpenAI automatic prefix cache) stays warm across batch scans.
     /// Volatile per-message data (`anchorDate`, `feedbackExamples`, `userHint`) belongs in the User prompt.
-    func buildStaticSystemInstructions(settings: AppSettings) -> String {
+    public static func buildStaticSystemInstructions(settings: AppSettings) -> String {
         let enabledLabels = OfferPolicySpec.enabledDomainLabels(for: settings, compact: false)
         let excluded = settings.excludedKeywords.filter { !$0.isEmpty }.joined(separator: "、")
 
@@ -68,7 +63,7 @@ extension AIAnalyzerService {
         return lines.joined(separator: "\n")
     }
 
-    func buildInstructions(
+    public static func buildInstructions(
         settings: AppSettings,
         anchorDate: Date,
         userHint: String?,
@@ -95,7 +90,7 @@ extension AIAnalyzerService {
     /// Builds a dynamic, XML-fenced user prompt body for Cloud APIs so volatile per-message fields
     /// (`anchorDate`, `feedbackExamples`, `userHint`) never invalidate the cached System Prompt prefix
     /// and untrusted feedback snippets stay isolated inside User role.
-    func buildCloudUserPromptBody(
+    public static func buildCloudUserPromptBody(
         input: DealAnalysisInput,
         ocrText: String,
         maxOCRChars: Int = 6000,
@@ -121,7 +116,7 @@ extension AIAnalyzerService {
 
     /// Streamlined, guardrail-safe Stage-2A intent classification prompt for on-device Apple FoundationModels.
     /// Shares canonical attribution & offer-kind clauses from `OfferPolicySpec` so Edge and Cloud rules never drift.
-    func buildIntentClassificationInstructions(
+    public static func buildIntentClassificationInstructions(
         settings: AppSettings,
         userHint: String?,
         feedbackExamples: [UserFeedbackExample] = []
@@ -172,7 +167,7 @@ extension AIAnalyzerService {
         return "\(head)\(marker)\(tail)"
     }
 
-    func buildPromptBody(
+    public static func buildPromptBody(
         input: DealAnalysisInput,
         ocrText: String,
         maxOCRChars: Int = 6000,
@@ -197,119 +192,26 @@ extension AIAnalyzerService {
         return sections.joined(separator: "\n\n")
     }
 
-    // MARK: - Post-Validation & Hallucination Guardrails
-
-    func finalizeResult(
-        isDeal: Bool,
-        offerKindRaw: String,
-        recurrenceRaw: String,
-        recurrenceNote: String,
-        progressUnitRaw: String,
-        targetValue: Double,
-        tiersSummary: [String],
-        rewardDescription: String,
-        payoutTiming: String,
-        isCompletionNotice: Bool,
-        completedCampaignHint: String,
-        confidence: Double,
-        reason: String,
-        domainRaw: String,
-        issuerRaw: String,
-        title: String,
-        benefitSummary: String,
-        conditions: [String],
-        startTimeRaw: String,
-        expireTimeRaw: String,
-        rawTimeText: String,
-        codes: [String],
-        links: [String],
-        participationGuide: String,
-        detectedQRCodes: [DetectedQRCode],
-        input: DealAnalysisInput,
-        ocrText: String,
-        settings: AppSettings,
-        providerName: String,
-        precomputedFacts: GroundedMessageFacts? = nil,
-        policy: PostValidationPolicy = .allEnabled
-    ) -> DealAnalysisResult {
-        if let recorder = Self.currentRecorder {
-            recorder.record(RawExtractionSnapshot(
-                isDeal: isDeal,
-                offerKindRaw: offerKindRaw,
-                recurrenceRaw: recurrenceRaw,
-                recurrenceNote: recurrenceNote,
-                progressUnitRaw: progressUnitRaw,
-                targetValue: targetValue,
-                tiersSummary: tiersSummary,
-                rewardDescription: rewardDescription,
-                payoutTiming: payoutTiming,
-                isCompletionNotice: isCompletionNotice,
-                completedCampaignHint: completedCampaignHint,
-                confidence: confidence,
-                reason: reason,
-                domainRaw: domainRaw,
-                issuerRaw: issuerRaw,
-                title: title,
-                benefitSummary: benefitSummary,
-                conditions: conditions,
-                startTimeRaw: startTimeRaw,
-                expireTimeRaw: expireTimeRaw,
-                rawTimeText: rawTimeText,
-                codes: codes,
-                links: links,
-                participationGuide: participationGuide,
-                detectedQRCodes: detectedQRCodes,
-                sender: input.sender,
-                text: input.text,
-                imageFilePaths: input.imageURLs.map(\.path),
-                receivedAt: input.receivedAt,
-                sourceKind: input.sourceKind,
-                sourceMessageID: input.sourceMessageID,
-                userHint: input.userHint,
-                ocrText: ocrText,
-                providerName: providerName
-            ))
-        }
-
-        // Reuse the single pre-extracted `GroundedMessageFacts` snapshot and run the 5-stage auditable pipeline.
-        let facts = precomputedFacts ?? GroundedMessageFacts.extract(
-            input: input,
-            ocrText: ocrText,
-            detectedQRCodes: detectedQRCodes
-        )
-        var context = OfferValidationContext(
-            isDeal: isDeal,
-            offerKindRaw: offerKindRaw,
-            recurrenceRaw: recurrenceRaw,
-            recurrenceNote: recurrenceNote,
-            progressUnitRaw: progressUnitRaw,
-            targetValue: targetValue,
-            tiersSummary: tiersSummary,
-            rewardDescription: rewardDescription,
-            payoutTiming: payoutTiming,
-            isCompletionNotice: isCompletionNotice,
-            completedCampaignHint: completedCampaignHint,
-            confidence: confidence,
-            reason: reason,
-            domainRaw: domainRaw,
-            issuerRaw: issuerRaw,
-            title: title,
-            benefitSummary: benefitSummary,
-            conditions: conditions,
-            startTimeRaw: startTimeRaw,
-            expireTimeRaw: expireTimeRaw,
-            rawTimeText: rawTimeText,
-            codes: codes,
-            links: links,
-            participationGuide: participationGuide,
-            detectedQRCodes: detectedQRCodes,
-            input: input,
-            ocrText: ocrText,
-            settings: settings,
-            providerName: providerName,
-            facts: facts,
-            policy: policy
-        )
-        return OfferValidationPipeline.run(&context)
+    /// Formats messages into XML-fenced `<msg>` blocks so internal newlines or numeric prefixes inside an SMS
+    /// can never corrupt batch index alignment or inject prompt instructions.
+    public static func formatFencedBatchMessages(_ items: [(sender: String, text: String)]) -> String {
+        items.enumerated().map { idx, item in
+            let cleanText = item.text
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let senderAttr: String
+            if !item.sender.isEmpty {
+                let escapedSender = item.sender.replacingOccurrences(of: "\"", with: "")
+                if let grounded = IssuerRegistry.matchSenderShortcode(item.sender) {
+                    senderAttr = " sender=\"\(escapedSender)\" issuer_hint=\"\(grounded.canonicalName)\""
+                } else {
+                    senderAttr = " sender=\"\(escapedSender)\""
+                }
+            } else {
+                senderAttr = ""
+            }
+            return "<msg id=\"\(idx + 1)\"\(senderAttr)>\(cleanText)</msg>"
+        }.joined(separator: "\n")
     }
 }

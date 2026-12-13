@@ -245,16 +245,16 @@ public struct IngestOutcome: Sendable {
 /// and SQLite scan-log recording across iMessage, WeChat, Quick Import, Remote Inbox, and iOS Share.
 public final class IngestionEngine: Sendable {
     public let repository: DealRepository
-    public let aiAnalyzer: AIAnalyzerService
+    public let aiPipeline: any OfferAIPipeline
     public let attachmentStore: AttachmentStore
 
     public init(
         repository: DealRepository,
-        aiAnalyzer: AIAnalyzerService,
+        aiPipeline: any OfferAIPipeline,
         attachmentStore: AttachmentStore? = nil
     ) {
         self.repository = repository
-        self.aiAnalyzer = aiAnalyzer
+        self.aiPipeline = aiPipeline
         self.attachmentStore = attachmentStore ?? repository.attachments
     }
 
@@ -426,14 +426,14 @@ public final class IngestionEngine: Sendable {
 
         let results: [DealAnalysisResult]
         if options.enableMultiOfferSplit {
-            results = try await aiAnalyzer.analyzeMultiple(
+            results = try await aiPipeline.analyzeMultiple(
                 input: input,
                 settings: settings,
                 overrideMode: options.overrideMode,
                 precomputedOCR: envelope.precomputedOCR
             )
         } else {
-            results = [try await aiAnalyzer.analyze(
+            results = [try await aiPipeline.analyze(
                 input: input,
                 settings: settings,
                 overrideMode: options.overrideMode,
@@ -631,7 +631,7 @@ public final class IngestionEngine: Sendable {
                     )
                     var handledByGrayZone = false
                     for cand in grayZone {
-                        let isSame = await aiAnalyzer.judgeSameOffer(
+                        let isSame = await aiPipeline.judgeSameOffer(
                             candidate: preview,
                             existing: cand.existing,
                             settings: settings
@@ -808,6 +808,131 @@ public final class IngestionEngine: Sendable {
             logReason: combinedReason,
             primaryLinkedDealID: primaryLinkedDealID
         )
+    }
+
+    // MARK: - Single-Deal Re-Analysis & Campaign Progress Extraction
+
+    /// Re-runs AI extraction on an existing `DealItem` while preserving its event-sourced progress ledger.
+    public func reanalyzeDeal(
+        _ deal: DealItem,
+        settings: AppSettings,
+        overrideMode: AIEngineMode? = nil,
+        userHint: String? = nil
+    ) async throws -> (updated: DealItem, result: DealAnalysisResult) {
+        let feedback = (try? await repository.retrieveFeedbackExamples(for: deal.rawText)) ?? []
+        let input = DealAnalysisInput(
+            sender: deal.sender,
+            text: deal.rawText,
+            imageURLs: deal.imageFilePaths.map { URL(fileURLWithPath: $0) },
+            receivedAt: deal.discoveredAt,
+            sourceKind: deal.sourceKind,
+            sourceMessageID: deal.sourceMessageID,
+            userHint: userHint,
+            feedbackExamples: feedback
+        )
+        let result = try await aiPipeline.analyze(
+            input: input,
+            settings: settings,
+            overrideMode: overrideMode
+        )
+        var updated = deal
+        updated.offerKind = result.offerKind
+        if result.offerKind == .campaign {
+            var mergedCampaign = result.campaignDetails ?? CampaignDetails(rewardDescription: result.benefitSummary)
+            if let existing = deal.campaign {
+                mergedCampaign.periodKey = existing.periodKey
+                mergedCampaign.progressEvents = existing.progressEvents
+                mergedCampaign.verifiedValue = existing.verifiedValue
+                mergedCampaign.verifiedAsOf = existing.verifiedAsOf
+                mergedCampaign.estimatedDelta = existing.estimatedDelta
+                mergedCampaign.currentValue = existing.currentValue
+                mergedCampaign.linkedRewardDealIDs = existing.linkedRewardDealIDs
+                mergedCampaign.completedCycles = existing.completedCycles
+            }
+            updated.campaign = mergedCampaign
+            if updated.campaignLifecycle == nil {
+                updated.lifecycle = .campaign(deal.isDone ? .completed : (deal.isIgnored ? .ignored : result.suggestedCampaignLifecycle))
+            }
+        } else {
+            updated.campaign = nil
+            if updated.rewardLifecycle == nil {
+                updated.lifecycle = .reward(deal.isDone ? .redeemed : (deal.isIgnored ? .ignored : .available))
+            }
+        }
+        if !result.issuerName.isEmpty { updated.issuerName = result.issuerName }
+        updated.domain = result.domain
+        if !result.title.isEmpty { updated.title = result.title }
+        if !result.benefitSummary.isEmpty { updated.benefitSummary = result.benefitSummary }
+        updated.regionScope = result.regionScope
+        updated.conditions = result.conditions
+        updated.startTime = result.startTime
+        updated.expireTime = result.expireTime
+        updated.rawTimeText = result.rawTimeText
+        updated.actionEntries = result.actionEntries
+        updated.confidence = result.confidence
+        updated.needsReview = result.needsReview
+        updated.aiReason = result.reason
+        if !result.ocrText.isEmpty { updated.ocrText = result.ocrText }
+        let persisted: DealItem
+        if let (hydrated, _) = try? await repository.upsertLocalDeal(
+            updated,
+            origin: .localUser,
+            preserveExistingLedger: true
+        ) {
+            persisted = hydrated
+        } else {
+            persisted = updated
+        }
+        return (persisted, result)
+    }
+
+    /// Parses screenshot(s) or pasted text for a tracked campaign and appends an authoritative progress checkpoint.
+    public func analyzeAndApplyProgressUpdate(
+        dealID: UUID,
+        text: String,
+        imageURLs: [URL],
+        settings: AppSettings,
+        now: Date = Date()
+    ) async throws -> (parsed: ProgressUpdateResult, reachedTarget: Bool) {
+        guard let deal = await repository.loadDeal(id: dealID) else {
+            throw NSError(domain: "DealRadar", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该活动"])
+        }
+        let persistedPaths = await persistAttachments(from: imageURLs)
+        let persistedURLs = persistedPaths.map { URL(fileURLWithPath: $0) }
+        let parsed = try await aiPipeline.analyzeProgressUpdate(
+            campaign: deal,
+            text: text,
+            imageURLs: persistedURLs,
+            settings: settings
+        )
+
+        let existingValue = deal.campaign?.currentValue ?? 0
+        let effectiveTarget = parsed.targetValue ?? deal.campaign?.effectiveTarget ?? 0
+        let newValue: Double
+        if let v = parsed.currentValue {
+            newValue = v
+        } else if parsed.isCompleted && effectiveTarget > 0 {
+            newValue = effectiveTarget
+        } else {
+            newValue = existingValue
+        }
+
+        let sourceLabel = persistedURLs.isEmpty ? "粘贴文本解析" : "截图识别更新"
+        let origin: ProgressEventOrigin = persistedURLs.isEmpty ? .manualCheckpoint : .screenshotCheckpoint
+        var reachedTarget = parsed.isCompleted
+        if let (_, derived, _) = try? await repository.appendProgressCheckpoint(
+            dealID: dealID,
+            authoritativeValue: newValue,
+            asOf: now,
+            origin: origin,
+            targetOverride: parsed.targetValue,
+            note: parsed.summaryNote,
+            sourceLabel: sourceLabel,
+            forceCompleted: parsed.isCompleted
+        ) {
+            reachedTarget = parsed.isCompleted || derived.reachedTarget
+        }
+        return (parsed, reachedTarget)
     }
 
     // MARK: - Failure Logging

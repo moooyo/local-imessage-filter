@@ -28,12 +28,12 @@ struct OfferKindAndCampaignStageRule: OfferValidationRule {
         context.effectiveIsCompletionNotice = effectiveIsCompletionNotice
 
         var resolvedOfferKind = OfferKind.fromModelOutput(context.offerKindRaw)
-        let modelTiers = AIAnalyzerService.parseTiers(from: context.tiersSummary)
+        let modelTiers = OfferCampaignParser.parseTiers(from: context.tiersSummary)
         let deterministicTiers = context.facts.deterministicTiers
         let parsedTiers: [CampaignTier] = {
             guard context.policy.isEnabled(.campaignFieldBackfill), deterministicTiers.count >= 2 else { return modelTiers }
-            let modelTargets = modelTiers.compactMap { AIAnalyzerService.safeTargetKey($0.targetValue) }
-            let detTargets = deterministicTiers.compactMap { AIAnalyzerService.safeTargetKey($0.targetValue) }
+            let modelTargets = modelTiers.compactMap { OfferCampaignParser.safeTargetKey($0.targetValue) }
+            let detTargets = deterministicTiers.compactMap { OfferCampaignParser.safeTargetKey($0.targetValue) }
             if modelTargets.count != modelTiers.count || modelTargets != detTargets {
                 return deterministicTiers
             }
@@ -47,7 +47,7 @@ struct OfferKindAndCampaignStageRule: OfferValidationRule {
 
         let hasDirectRedeemCode = context.actionEntries.contains { $0.kind == .couponCode || $0.kind == .passphrase }
         if context.policy.isEnabled(.offerKindNormalization) && context.isDeal && resolvedOfferKind == .campaign {
-            if AIAnalyzerService.shouldNormalizeCampaignToReward(
+            if OfferCampaignParser.shouldNormalizeCampaignToReward(
                 sourceText: combinedSource,
                 hasDirectRedeemCode: hasDirectRedeemCode,
                 isCompletionNotice: effectiveIsCompletionNotice,

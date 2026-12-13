@@ -1,11 +1,18 @@
 import AppKit
+import DealRadarAI
 @_exported import DealRadarCore
 @_exported import DealRadarMacIngestion
 import SwiftUI
 
 @main
 struct DealRadarApp: App {
-    @State private var store = DealStore()
+    @State private var store = DealStore(
+        aiPipeline: OfferIntelligenceEngine(
+            executionConfig: AIExecutionConfig(
+                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver()
+            )
+        )
+    )
 
     init() {
         // Ensure standard macOS app activation when launched directly via SwiftPM or .app bundle.
