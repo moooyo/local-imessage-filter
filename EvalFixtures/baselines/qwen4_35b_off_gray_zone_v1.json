@@ -1,12 +1,12 @@
 {
-  "avgLatencyMs" : 1641.7300286875,
+  "avgLatencyMs" : 1031.7861379999997,
   "backend" : "cloudAPI:Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP(off)",
   "diagnostics" : [
     {
       "caseID" : "gz_pos_cmb_sms_vs_wechat_01",
       "expectedSameOffer" : true,
       "isInfraError" : false,
-      "latencyMs" : 2319.777667,
+      "latencyMs" : 1480.1474170000001,
       "passed" : true,
       "predictedSameOffer" : true,
       "reasons" : [
@@ -17,7 +17,7 @@
       "caseID" : "gz_pos_icbc_colloquial_vs_sms_02",
       "expectedSameOffer" : true,
       "isInfraError" : false,
-      "latencyMs" : 2215.5546249999998,
+      "latencyMs" : 1534.373875,
       "passed" : true,
       "predictedSameOffer" : true,
       "reasons" : [
@@ -28,7 +28,7 @@
       "caseID" : "gz_pos_boc_poster_vs_card_03",
       "expectedSameOffer" : true,
       "isInfraError" : false,
-      "latencyMs" : 1590.414625,
+      "latencyMs" : 980.599666,
       "passed" : true,
       "predictedSameOffer" : true,
       "reasons" : [
@@ -39,7 +39,7 @@
       "caseID" : "gz_pos_ccb_voucher_reword_04",
       "expectedSameOffer" : true,
       "isInfraError" : false,
-      "latencyMs" : 2319.809625,
+      "latencyMs" : 963.972959,
       "passed" : true,
       "predictedSameOffer" : true,
       "reasons" : [
@@ -50,7 +50,7 @@
       "caseID" : "gz_pos_bocom_friday_05",
       "expectedSameOffer" : true,
       "isInfraError" : false,
-      "latencyMs" : 1245.24625,
+      "latencyMs" : 481.306,
       "passed" : true,
       "predictedSameOffer" : true,
       "reasons" : [
@@ -61,7 +61,7 @@
       "caseID" : "gz_pos_spdb_jd_card_06",
       "expectedSameOffer" : true,
       "isInfraError" : false,
-      "latencyMs" : 1319.637291,
+      "latencyMs" : 906.5965,
       "passed" : true,
       "predictedSameOffer" : true,
       "reasons" : [
@@ -72,7 +72,7 @@
       "caseID" : "gz_pos_alipay_scan_07",
       "expectedSameOffer" : true,
       "isInfraError" : false,
-      "latencyMs" : 1881.8547079999998,
+      "latencyMs" : 951.869167,
       "passed" : true,
       "predictedSameOffer" : true,
       "reasons" : [
@@ -83,7 +83,7 @@
       "caseID" : "gz_pos_csair_flight_bonus_08",
       "expectedSameOffer" : true,
       "isInfraError" : false,
-      "latencyMs" : 1834.481792,
+      "latencyMs" : 1042.497375,
       "passed" : true,
       "predictedSameOffer" : true,
       "reasons" : [
@@ -94,7 +94,7 @@
       "caseID" : "gz_neg_cmb_diff_month_09",
       "expectedSameOffer" : false,
       "isInfraError" : false,
-      "latencyMs" : 2142.927042,
+      "latencyMs" : 998.977458,
       "passed" : true,
       "predictedSameOffer" : false,
       "reasons" : [
@@ -105,7 +105,7 @@
       "caseID" : "gz_neg_icbc_diff_tier_10",
       "expectedSameOffer" : false,
       "isInfraError" : false,
-      "latencyMs" : 1443.8421250000001,
+      "latencyMs" : 945.922459,
       "passed" : true,
       "predictedSameOffer" : false,
       "reasons" : [
@@ -116,7 +116,7 @@
       "caseID" : "gz_neg_boc_diff_reward_11",
       "expectedSameOffer" : false,
       "isInfraError" : false,
-      "latencyMs" : 960.140959,
+      "latencyMs" : 1415.729375,
       "passed" : true,
       "predictedSameOffer" : false,
       "reasons" : [
@@ -127,7 +127,7 @@
       "caseID" : "gz_neg_ccb_debit_vs_credit_12",
       "expectedSameOffer" : false,
       "isInfraError" : false,
-      "latencyMs" : 1612.313208,
+      "latencyMs" : 1051.54175,
       "passed" : true,
       "predictedSameOffer" : false,
       "reasons" : [
@@ -138,7 +138,7 @@
       "caseID" : "gz_neg_abc_diff_region_13",
       "expectedSameOffer" : false,
       "isInfraError" : false,
-      "latencyMs" : 1286.017417,
+      "latencyMs" : 646.220791,
       "passed" : true,
       "predictedSameOffer" : false,
       "reasons" : [
@@ -149,7 +149,7 @@
       "caseID" : "gz_neg_unionpay_diff_channel_14",
       "expectedSameOffer" : false,
       "isInfraError" : false,
-      "latencyMs" : 1337.054208,
+      "latencyMs" : 1042.0172910000001,
       "passed" : true,
       "predictedSameOffer" : false,
       "reasons" : [
@@ -160,7 +160,7 @@
       "caseID" : "gz_neg_wechatpay_diff_merchant_15",
       "expectedSameOffer" : false,
       "isInfraError" : false,
-      "latencyMs" : 1729.2435,
+      "latencyMs" : 1027.149792,
       "passed" : true,
       "predictedSameOffer" : false,
       "reasons" : [
@@ -171,7 +171,7 @@
       "caseID" : "gz_neg_cea_miles_vs_voucher_16",
       "expectedSameOffer" : false,
       "isInfraError" : false,
-      "latencyMs" : 1029.365417,
+      "latencyMs" : 1039.656333,
       "passed" : true,
       "predictedSameOffer" : false,
       "reasons" : [
@@ -184,11 +184,11 @@
   "falseMergeRate" : 0,
   "falseNegatives" : 0,
   "falsePositives" : 0,
-  "generatedAt" : "2026-12-13T10:55:19Z",
+  "generatedAt" : "2026-12-13T15:27:04Z",
   "infraErrorCount" : 0,
   "infraErrorRate" : 0,
-  "p50LatencyMs" : 1601.3639165,
-  "p95LatencyMs" : 2319.7856564999997,
+  "p50LatencyMs" : 1013.063625,
+  "p95LatencyMs" : 1493.7040315000002,
   "precision" : 1,
   "recall" : 1,
   "reportType" : "gray_zone",

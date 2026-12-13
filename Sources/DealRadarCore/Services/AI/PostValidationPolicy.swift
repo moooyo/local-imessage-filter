@@ -133,19 +133,18 @@ public struct PostValidationPolicy: Codable, Equatable, Sendable {
     /// Hard safety & privacy invariants only — all 12 heuristic rule groups disabled.
     public static let bareMinimum = PostValidationPolicy(disabledRules: Set(PostValidationRuleGroup.allCases))
 
-    /// Three-model ablation-verified redundant heuristic groups (0 impact across 121 golden + holdout cases on 3B, 4B, and 35B).
+    /// Three-model ablation-verified redundant semantic-rejection heuristic groups
+    /// (0 impact across 121 golden + holdout cases on 3B, 4B, and 35B; already covered by OfferPolicySpec).
     public static let redundantRules: Set<PostValidationRuleGroup> = [
         .retailPaymentAttributionReject,
-        .personalCreditedBragReject,
-        .coBrandCardNetworkToBank
+        .personalCreditedBragReject
     ]
 
     /// Three-model ablation-verified edge-3B-only heuristic groups (needed by Apple 3B, 0 impact on 4B & 35B).
-    /// Note: `verbatimActionBackfill` stays universal because it only backfills source-verbatim URLs/passphrases
-    /// with zero hallucination risk.
+    /// Note: `verbatimActionBackfill` and `completionNoticeCueGuard` stay universal because both are
+    /// zero-false-positive deterministic invariants verified against explicit source text cues.
     public static let edge3BOnlyRules: Set<PostValidationRuleGroup> = [
-        .routinePointsBurnReject,
-        .completionNoticeCueGuard
+        .routinePointsBurnReject
     ]
 
     /// Recommended production policy for Apple On-Device 3B:
