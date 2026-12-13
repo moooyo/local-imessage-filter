@@ -302,24 +302,34 @@ public final class CloudHTTPTransport: Sendable {
         return ids
     }
 
-    /// Queries an OpenAI-compatible endpoint (such as local oMLX at `http://127.0.0.1:8000/v1`) for loaded models.
-    public func fetchOpenAICompatibleModels(baseURL rawBaseURL: String, apiKey: String) async throws -> [String] {
+    /// Resolves the OpenAI-compatible `/models` endpoint URL while preserving non-`/v1` version prefixes
+    /// (e.g. `/api/v3`, `/api/paas/v4`, `/v1beta/openai`) and adding `/v1/models` for bare host URLs.
+    public static func openAICompatibleModelsURL(from rawBaseURL: String) throws -> URL {
         let trimmedBase = rawBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !trimmedBase.isEmpty else {
             throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "请先填写 Base URL"])
         }
+        guard let parsedBase = URL(string: trimmedBase), parsedBase.scheme != nil, parsedBase.host != nil else {
+            throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "Base URL 格式无效"])
+        }
         let endpointString: String
         if trimmedBase.hasSuffix("/models") {
             endpointString = trimmedBase
-        } else if trimmedBase.hasSuffix("/v1") {
-            endpointString = "\(trimmedBase)/models"
-        } else {
+        } else if parsedBase.path.isEmpty || parsedBase.path == "/" {
             endpointString = "\(trimmedBase)/v1/models"
+        } else {
+            endpointString = "\(trimmedBase)/models"
         }
         guard let url = URL(string: endpointString) else {
             throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "Base URL 格式无效"])
         }
+        return url
+    }
+
+    /// Queries an OpenAI-compatible endpoint (such as local oMLX at `http://127.0.0.1:8000/v1`) for loaded models.
+    public func fetchOpenAICompatibleModels(baseURL rawBaseURL: String, apiKey: String) async throws -> [String] {
+        let url = try Self.openAICompatibleModelsURL(from: rawBaseURL)
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"

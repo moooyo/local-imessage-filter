@@ -377,14 +377,23 @@ struct OnboardingView: View {
         Task {
             defer { isDiscoveringOMLX = false }
             do {
-                let models = try await store.fetchCloudModels(baseURL: defaultURL, apiKey: apiKeyInput)
+                let models = try await store.fetchCloudModels(baseURL: defaultURL, apiKey: "")
+                let oldProvider = store.settings.cloudProvider
+                if oldProvider != .openAICompatible,
+                   loadedKeyProvider == oldProvider || !apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    try? KeychainService.saveAPIKey(apiKeyInput, for: oldProvider)
+                }
                 store.updateSettings {
                     $0.cloudProvider = .openAICompatible
                     $0.cloudBaseURL = defaultURL
                     if let first = models.first {
                         $0.cloudModel = first
+                    } else if oldProvider != .openAICompatible {
+                        $0.cloudModel = ""
                     }
-                    $0.cloudPrivacyAcknowledged = true
+                }
+                if oldProvider != .openAICompatible {
+                    loadAPIKeyIfNeeded(for: .openAICompatible, force: true)
                 }
                 if let first = models.first {
                     testStatus = .succeeded("已连接本机 oMLX（发现 \(models.count) 个模型，已选 \(first)）")
@@ -461,7 +470,7 @@ struct OnboardingView: View {
         }
         store.updateSettings {
             $0.aiEngineMode = selectedEngine
-            if selectedEngine == .cloudAPI {
+            if selectedEngine == .cloudAPI && !$0.isLocalOrLANEndpoint {
                 $0.cloudPrivacyAcknowledged = true
             }
         }

@@ -75,6 +75,7 @@ public enum DealRepositorySubscribers {
         repository: DealRepository,
         snapshotURL: URL,
         debounceNanoseconds: UInt64 = 250_000_000,
+        sortOrderProvider: @escaping @Sendable () -> DealSortOrder = { .newest },
         onSnapshotWritten: (@Sendable () -> Void)? = nil
     ) -> Task<Void, Never> {
         // Register continuation synchronously BEFORE spawning the consumer Task (zero startup race).
@@ -93,7 +94,11 @@ public enum DealRepositorySubscribers {
                         guard !Task.isCancelled else { return }
                         if let deals = try? await repository.loadAllDeals() {
                             let mileage = (try? await repository.loadMileageAccounts()) ?? []
-                            let snapshot = WidgetSnapshotStore.buildSnapshot(from: deals, mileageAccounts: mileage)
+                            let snapshot = WidgetSnapshotStore.buildSnapshot(
+                                from: deals,
+                                mileageAccounts: mileage,
+                                sortOrder: sortOrderProvider()
+                            )
                             try? WidgetSnapshotStore.write(snapshot, to: snapshotURL)
                             onSnapshotWritten?()
                         }

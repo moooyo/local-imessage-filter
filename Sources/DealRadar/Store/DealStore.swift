@@ -474,7 +474,7 @@ public final class DealStore {
         return DealListQuery(
             destination: selectedDestination,
             searchQuery: searchQuery,
-            sortOrder: sortOrder,
+            sortOrder: selectedDestination == .expiringSoon ? .expiringSoon : sortOrder,
             sourceFilter: sourceFilter,
             regionFilter: regionFilter,
             offerKindFilter: supportsOfferKindFilter ? offerKindFilter : nil,

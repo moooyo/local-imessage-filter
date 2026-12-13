@@ -257,6 +257,7 @@ struct MenuBarPopoverView: View {
         .animation(.snappy, value: store.lastManualPollSummary)
         .onDisappear {
             feedbackTask?.cancel()
+            hoveredDealID = nil
         }
     }
 

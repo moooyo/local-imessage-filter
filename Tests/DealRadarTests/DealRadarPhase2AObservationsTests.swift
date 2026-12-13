@@ -365,5 +365,41 @@ struct DealRadarPhase2AObservationsTests {
         #expect(newestWidget.topRewardTitle == newerReward.title)
         let expiringWidget = WidgetSnapshotStore.buildSnapshot(from: [olderReward, newerReward], sortOrder: .expiringSoon, now: now)
         #expect(expiringWidget.topRewardTitle == olderReward.title)
+
+        // Background widget subscriber preserves the dynamic sortOrderProvider across repository writes
+        let snapshotURL = dir.appendingPathComponent("widget-snapshot.json")
+        let futureNow = Date()
+        let liveOlderSoon = DealItem(
+            offerKind: .reward,
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "背景写入测试-较早发现临期",
+            benefitSummary: "10 元立减金",
+            expireTime: futureNow.addingTimeInterval(3600),
+            lifecycle: .reward(.available),
+            discoveredAt: futureNow.addingTimeInterval(-3600)
+        )
+        let liveNewerLater = DealItem(
+            offerKind: .reward,
+            issuerName: "交通银行",
+            domain: .bank,
+            title: "背景写入测试-最新发现",
+            benefitSummary: "20 元立减金",
+            expireTime: futureNow.addingTimeInterval(20 * 24 * 3600),
+            lifecycle: .reward(.available),
+            discoveredAt: futureNow
+        )
+        let subTask = DealRepositorySubscribers.startWidgetSnapshotSubscriber(
+            repository: repo,
+            snapshotURL: snapshotURL,
+            debounceNanoseconds: 10_000_000,
+            sortOrderProvider: { .expiringSoon }
+        )
+        defer { subTask.cancel() }
+        _ = try await repo.upsertLocalDeal(liveOlderSoon, origin: .localIngestion)
+        _ = try await repo.upsertLocalDeal(liveNewerLater, origin: .localIngestion)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let writtenSnapshot = try #require(WidgetSnapshotStore.read(from: snapshotURL))
+        #expect(writtenSnapshot.topRewardTitle == liveOlderSoon.title)
     }
 }

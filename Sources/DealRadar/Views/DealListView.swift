@@ -197,12 +197,14 @@ struct DealListView: View {
                 regionFilterMenu
 
                 Menu {
-                    Picker("排序方式", selection: $store.sortOrder) {
-                        ForEach(DealSortOrder.allCases) { order in
-                            Text(order.displayName).tag(order)
+                    if store.selectedDestination != .expiringSoon {
+                        Picker("排序方式", selection: $store.sortOrder) {
+                            ForEach(DealSortOrder.allCases) { order in
+                                Text(order.displayName).tag(order)
+                            }
                         }
+                        Divider()
                     }
-                    Divider()
                     Picker("来源渠道", selection: $store.sourceFilter) {
                         Text("全部来源").tag(DealSourceFilter?.none)
                         ForEach(DealSourceFilter.allCases) { filter in
@@ -384,8 +386,12 @@ struct DealListView: View {
                 Button("清除") {
                     store.sourceFilter = nil
                     store.regionFilter = .all
-                    store.hideCompletedInOverview = false
-                    store.onlyMyCardIssuers = false
+                    if hideCompletedEffective {
+                        store.hideCompletedInOverview = false
+                    }
+                    if onlyMyCardIssuersEffective {
+                        store.onlyMyCardIssuers = false
+                    }
                 }
                 .buttonStyle(.plain)
                 .font(.caption2.weight(.medium))
