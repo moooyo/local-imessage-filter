@@ -1,30 +1,57 @@
 import Foundation
 
-/// Compact calibration example derived from a user's manual correction (edit, offerKind switch, or ignore).
+/// Pipeline stage attributed when a user rescues a False Negative or corrects a bad AI decision.
+public enum AIFeedbackFailedStage: String, Codable, CaseIterable, Hashable, Sendable {
+    case triage = "triage"
+    case router = "router"
+    case extractor = "extractor"
+    case validationRule = "validation_rule"
+
+    public var displayName: String {
+        switch self {
+        case .triage: "Stage-1 快筛"
+        case .router: "状态路由"
+        case .extractor: "字段提取"
+        case .validationRule: "确定性校验规则"
+        }
+    }
+}
+
+/// Compact calibration example derived from a user's manual correction (edit, offerKind switch,
+/// ignore, or False-Negative rescue from ScanLog).
 public struct UserFeedbackExample: Sendable, Hashable {
     public let snippet: String
     public let isDeal: Bool
     public let issuerName: String
     public let domain: DealDomain
     public let offerKind: OfferKind
+    public let isFalseNegativeRescue: Bool
+    public let failedStage: AIFeedbackFailedStage?
 
     public init(
         snippet: String,
         isDeal: Bool,
         issuerName: String,
         domain: DealDomain,
-        offerKind: OfferKind
+        offerKind: OfferKind,
+        isFalseNegativeRescue: Bool = false,
+        failedStage: AIFeedbackFailedStage? = nil
     ) {
         self.snippet = snippet
         self.isDeal = isDeal
         self.issuerName = issuerName
         self.domain = domain
         self.offerKind = offerKind
+        self.isFalseNegativeRescue = isFalseNegativeRescue
+        self.failedStage = failedStage
     }
 
     public func formattedLine() -> String {
         if !isDeal {
             return "- 原文「\(snippet)」→ 用户标记为非目标/忽略（isDeal=false）"
+        }
+        if isFalseNegativeRescue {
+            return "- [漏召回纠正] 原文「\(snippet)」→ 必须判定为目标优惠（isDeal=true），机构：\(issuerName)（\(domain.displayName)），形态：\(offerKind.rawValue)"
         }
         return "- 原文「\(snippet)」→ 机构：\(issuerName)（\(domain.displayName)），形态：\(offerKind.rawValue)"
     }

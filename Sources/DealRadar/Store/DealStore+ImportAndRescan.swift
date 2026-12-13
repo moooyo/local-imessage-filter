@@ -156,6 +156,13 @@ extension DealStore {
 
         Task { [weak self, repository] in
             if let (persisted, _) = try? await repository.upsertLocalDeal(deal, origin: .localUser) {
+                let rejectedRuleEvent = entry.validationTrace.first(where: { $0.action == .rejected })
+                let inferredStage: AIFeedbackFailedStage = {
+                    if rejectedRuleEvent != nil { return .validationRule }
+                    if entry.aiReason.contains("快筛") { return .triage }
+                    if entry.stateAction != nil { return .router }
+                    return .extractor
+                }()
                 try? await repository.recordAIFeedback(AIFeedbackRecord(
                     dealID: persisted.id,
                     snippet: persisted.rawText.isEmpty ? persisted.title : persisted.rawText,
@@ -163,7 +170,9 @@ extension DealStore {
                     issuerName: persisted.issuerName,
                     domain: persisted.domain,
                     offerKind: persisted.offerKind,
-                    correctionKind: .promotedFromLog
+                    correctionKind: .rescuedFalseNegative,
+                    failedStage: inferredStage,
+                    offendingRuleID: rejectedRuleEvent?.ruleID
                 ))
             }
             try? await repository.upsertScanLog(updatedLog)

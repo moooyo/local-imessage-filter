@@ -1024,6 +1024,8 @@ public struct AIFeedbackRow: DealRadarGRDBRow {
     public var domain: String
     public var offerKind: String
     public var correctionKind: String
+    public var failedStage: String?
+    public var offendingRuleID: String?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -1037,6 +1039,8 @@ public struct AIFeedbackRow: DealRadarGRDBRow {
         case domain
         case offerKind = "offer_kind"
         case correctionKind = "correction_kind"
+        case failedStage = "failed_stage"
+        case offendingRuleID = "offending_rule_id"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
@@ -1051,6 +1055,8 @@ public struct AIFeedbackRow: DealRadarGRDBRow {
         domain: String,
         offerKind: String,
         correctionKind: String,
+        failedStage: String? = nil,
+        offendingRuleID: String? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -1063,6 +1069,8 @@ public struct AIFeedbackRow: DealRadarGRDBRow {
         self.domain = domain
         self.offerKind = offerKind
         self.correctionKind = correctionKind
+        self.failedStage = failedStage
+        self.offendingRuleID = offendingRuleID
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -1087,6 +1095,9 @@ public struct ScanLogRow: DealRadarGRDBRow {
     public var errorMessage: String?
     public var providerName: String
     public var linkedDealID: UUID?
+    public var stateAction: String?
+    public var routingTier: String?
+    public var auditTraceJSON: String
 
     public enum CodingKeys: String, CodingKey, ColumnExpression {
         case id
@@ -1103,6 +1114,9 @@ public struct ScanLogRow: DealRadarGRDBRow {
         case errorMessage = "error_message"
         case providerName = "provider_name"
         case linkedDealID = "linked_deal_id"
+        case stateAction = "state_action"
+        case routingTier = "routing_tier"
+        case auditTraceJSON = "audit_trace_json"
     }
 
     public init(
@@ -1119,7 +1133,10 @@ public struct ScanLogRow: DealRadarGRDBRow {
         aiReason: String = "",
         errorMessage: String? = nil,
         providerName: String = "",
-        linkedDealID: UUID? = nil
+        linkedDealID: UUID? = nil,
+        stateAction: String? = nil,
+        routingTier: String? = nil,
+        auditTraceJSON: String = "[]"
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -1135,6 +1152,9 @@ public struct ScanLogRow: DealRadarGRDBRow {
         self.errorMessage = errorMessage
         self.providerName = providerName
         self.linkedDealID = linkedDealID
+        self.stateAction = stateAction
+        self.routingTier = routingTier
+        self.auditTraceJSON = auditTraceJSON
     }
 }
 

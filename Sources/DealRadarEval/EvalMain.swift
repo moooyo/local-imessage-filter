@@ -194,6 +194,20 @@ public struct DealRadarEvalMain {
             }
             print("Completion notices: \(summary.completionNoticeCount)")
 
+            let observedIntents: Set<CanonicalMessageIntent> = Set(
+                summary.messageTypeCounts.keys.compactMap { CanonicalMessageIntent.fromCloudMessageType($0) }
+            )
+            let policyAudit = PolicyCompiler.auditCoverage(
+                observedIntents: observedIntents,
+                hasActionableReward: summary.offerKindCounts[.reward, default: 0] > 0,
+                hasActionableCampaign: summary.offerKindCounts[.campaign, default: 0] > 0,
+                hasCompletionManualClaim: summary.completionNoticeCount > 0
+            )
+            print("PolicyCompiler coverage: \(policyAudit.coveredRuleIDs.count)/\(policyAudit.totalRules) rules covered")
+            if !policyAudit.uncoveredRuleIDs.isEmpty {
+                print("Warning: Uncovered PolicyCompiler rules: \(policyAudit.uncoveredRuleIDs.joined(separator: ", "))")
+            }
+
             if !summary.duplicateIDs.isEmpty {
                 printError("Duplicate case IDs: \(summary.duplicateIDs.joined(separator: ", "))")
             }

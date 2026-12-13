@@ -531,6 +531,8 @@ public final class IngestionEngine: Sendable {
                     errorMessage: nil,
                     providerName: providerName,
                     linkedDealID: nil,
+                    stateAction: .reject,
+                    validationTrace: first?.validationTrace ?? [],
                     deduplicateFailed: false,
                     now: now
                 )
@@ -778,6 +780,9 @@ public final class IngestionEngine: Sendable {
 
         let loggedEntries: [ScanLogEntry]
         if options.recordScanLog && (!insertedDeals.isEmpty || !mergedDeals.isEmpty) {
+            let inferredAction: OfferDecisionActionKind = !autoCompletedCampaigns.isEmpty
+                ? .completeAndReward
+                : (!insertedDeals.isEmpty ? .createNew : .mergeInto)
             loggedEntries = await persistScanLogs(
                 for: envelope,
                 resolvedSender: resolvedSender,
@@ -788,6 +793,8 @@ public final class IngestionEngine: Sendable {
                 errorMessage: nil,
                 providerName: providerName,
                 linkedDealID: primaryLinkedDealID,
+                stateAction: inferredAction,
+                validationTrace: positiveResults.flatMap(\.validationTrace),
                 deduplicateFailed: false,
                 now: now
             )
@@ -1019,6 +1026,9 @@ public final class IngestionEngine: Sendable {
                     errorMessage: nil,
                     providerName: decisionEnvelope.providerName,
                     linkedDealID: nil,
+                    stateAction: .reject,
+                    routingTier: decisionEnvelope.routingTier,
+                    validationTrace: decisionEnvelope.validationTrace,
                     deduplicateFailed: false,
                     now: now
                 )
@@ -1103,6 +1113,9 @@ public final class IngestionEngine: Sendable {
                     errorMessage: nil,
                     providerName: decisionEnvelope.providerName,
                     linkedDealID: mergedDeal.id,
+                    stateAction: .mergeInto,
+                    routingTier: decisionEnvelope.routingTier,
+                    validationTrace: decisionEnvelope.validationTrace,
                     deduplicateFailed: false,
                     now: now
                 )
@@ -1168,6 +1181,9 @@ public final class IngestionEngine: Sendable {
                     errorMessage: nil,
                     providerName: decisionEnvelope.providerName,
                     linkedDealID: updatedDeal.id,
+                    stateAction: .progressUpdate,
+                    routingTier: decisionEnvelope.routingTier,
+                    validationTrace: decisionEnvelope.validationTrace,
                     deduplicateFailed: false,
                     now: now
                 )
@@ -1247,6 +1263,9 @@ public final class IngestionEngine: Sendable {
                     errorMessage: nil,
                     providerName: decisionEnvelope.providerName,
                     linkedDealID: primaryID,
+                    stateAction: .completeAndReward,
+                    routingTier: decisionEnvelope.routingTier,
+                    validationTrace: decisionEnvelope.validationTrace,
                     deduplicateFailed: false,
                     now: now
                 )
@@ -1321,6 +1340,9 @@ public final class IngestionEngine: Sendable {
         errorMessage: String?,
         providerName: String,
         linkedDealID: UUID?,
+        stateAction: OfferDecisionActionKind? = nil,
+        routingTier: RoutingTier? = nil,
+        validationTrace: [RuleAuditEvent] = [],
         deduplicateFailed: Bool,
         now: Date
     ) async -> [ScanLogEntry] {
@@ -1350,6 +1372,9 @@ public final class IngestionEngine: Sendable {
                 errorMessage: errorMessage,
                 providerName: providerName,
                 linkedDealID: linkedDealID,
+                stateAction: idx == 0 ? stateAction : nil,
+                routingTier: idx == 0 ? routingTier : nil,
+                validationTrace: idx == 0 ? validationTrace : [],
                 now: now
             )
             entries.append(entry)
@@ -1378,6 +1403,9 @@ public final class IngestionEngine: Sendable {
         errorMessage: String?,
         providerName: String,
         linkedDealID: UUID?,
+        stateAction: OfferDecisionActionKind? = nil,
+        routingTier: RoutingTier? = nil,
+        validationTrace: [RuleAuditEvent] = [],
         now: Date
     ) -> ScanLogEntry {
         let baseText = envelope.text.isEmpty ? "[图片] \(persistedImagePaths.count) 张" : envelope.text
@@ -1398,7 +1426,10 @@ public final class IngestionEngine: Sendable {
             aiReason: reason,
             errorMessage: errorMessage,
             providerName: providerName,
-            linkedDealID: linkedDealID
+            linkedDealID: linkedDealID,
+            stateAction: stateAction,
+            routingTier: routingTier,
+            validationTrace: validationTrace
         )
     }
 }

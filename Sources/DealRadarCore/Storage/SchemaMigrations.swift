@@ -13,6 +13,7 @@ public enum SchemaMigrations {
     public static let v8MigrationID = "v8_deal_region_scope_and_scanlog_index"
     public static let v9MigrationID = "v9_mileage_qualifying_segments"
     public static let v10MigrationID = "v10_transaction_channels_and_window_index"
+    public static let v11MigrationID = "v11_feedback_v2_and_scanlog_audit"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -100,6 +101,9 @@ public enum SchemaMigrations {
         }
         migrator.registerMigration(v10MigrationID, foreignKeyChecks: .deferred) { db in
             try db.execute(sql: v10TransactionChannelsSchemaSQL)
+        }
+        migrator.registerMigration(v11MigrationID, foreignKeyChecks: .deferred) { db in
+            try db.execute(sql: v11FeedbackV2AndScanLogAuditSQL)
         }
         return migrator
     }
@@ -928,5 +932,56 @@ public enum SchemaMigrations {
     CREATE INDEX idx_txn_dedup_hash     ON transaction_events(dedup_hash);
     CREATE INDEX idx_txn_issuer_time    ON transaction_events(issuer_name, transaction_time DESC);
     CREATE INDEX idx_txn_sliding_window ON transaction_events(direction, currency, transaction_time);
+    """
+
+    public static let v11FeedbackV2AndScanLogAuditSQL = """
+    -- ========================================================================
+    -- 22. AI Feedback Records v2 (FN Rescue Loop) & ScanLog Audit Trace
+    -- ========================================================================
+    CREATE TABLE ai_feedback_records_v11 (
+        id                  TEXT PRIMARY KEY,
+        deal_id             TEXT REFERENCES deals(id) ON DELETE SET NULL,
+        snippet             TEXT NOT NULL,
+        normalized_text     TEXT NOT NULL,
+        is_deal             INTEGER NOT NULL CHECK (is_deal IN (0, 1)),
+        issuer_name         TEXT NOT NULL DEFAULT '',
+        domain              TEXT NOT NULL DEFAULT 'bank',
+        offer_kind          TEXT NOT NULL DEFAULT 'reward',
+        correction_kind     TEXT NOT NULL CHECK (correction_kind IN (
+                                'ignored',
+                                'reclassified',
+                                'edited_metadata',
+                                'promoted_from_log',
+                                'rescued_false_negative',
+                                'reverted_bad_merge',
+                                'corrected_progress'
+                            )),
+        failed_stage        TEXT CHECK (failed_stage IS NULL OR failed_stage IN ('triage', 'router', 'extractor', 'validation_rule')),
+        offending_rule_id   TEXT,
+        created_at          REAL NOT NULL,
+        updated_at          REAL NOT NULL
+    );
+
+    INSERT INTO ai_feedback_records_v11 (
+        id, deal_id, snippet, normalized_text, is_deal, issuer_name,
+        domain, offer_kind, correction_kind, failed_stage, offending_rule_id,
+        created_at, updated_at
+    )
+    SELECT
+        id, deal_id, snippet, normalized_text, is_deal, issuer_name,
+        domain, offer_kind, correction_kind, NULL, NULL,
+        created_at, updated_at
+    FROM ai_feedback_records;
+
+    DROP TABLE ai_feedback_records;
+    ALTER TABLE ai_feedback_records_v11 RENAME TO ai_feedback_records;
+
+    CREATE INDEX idx_feedback_updated ON ai_feedback_records(updated_at DESC);
+    CREATE INDEX idx_feedback_kind ON ai_feedback_records(correction_kind, updated_at DESC);
+    CREATE INDEX idx_feedback_offending_rule ON ai_feedback_records(offending_rule_id) WHERE offending_rule_id IS NOT NULL;
+
+    ALTER TABLE scan_logs ADD COLUMN state_action TEXT;
+    ALTER TABLE scan_logs ADD COLUMN routing_tier TEXT;
+    ALTER TABLE scan_logs ADD COLUMN audit_trace_json TEXT NOT NULL DEFAULT '[]';
     """
 }

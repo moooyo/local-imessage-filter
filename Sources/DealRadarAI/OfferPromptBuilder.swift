@@ -214,4 +214,18 @@ public enum OfferPromptBuilder {
             return "<msg id=\"\(idx + 1)\"\(senderAttr)>\(cleanText)</msg>"
         }.joined(separator: "\n")
     }
+
+    /// Formats rescued False-Negative examples into a compact `<recall_corrections>` User Prompt tail block
+    /// for Stage-1 Triage without modifying the static System Prompt (preserves KV prefix caches).
+    public static func formatTriageRecallCorrectionsBlock(_ examples: [UserFeedbackExample]) -> String {
+        let rescues = examples.filter { $0.isDeal }.prefix(3)
+        guard !rescues.isEmpty else { return "" }
+        let lines = rescues.map { $0.formattedLine() }.joined(separator: "\n")
+        return """
+        <recall_corrections>
+        用户近期纠正过以下曾被漏筛的真实优惠，若本批消息出现相似句式或同类机构优惠请务必保留（isDeal=true）：
+        \(lines)
+        </recall_corrections>
+        """
+    }
 }

@@ -124,10 +124,23 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
     public func triageChunk(
         items: [(sender: String, text: String)],
         settings: AppSettings,
-        overrideMode: AIEngineMode? = nil
+        overrideMode: AIEngineMode? = nil,
+        recallExamples: [UserFeedbackExample] = []
     ) async -> TriageChunkOutcome {
         let mode = resolveActiveMode(settings: settings, overrideMode: overrideMode, hasImages: false)
-        return await backend(for: mode).triageChunkDiagnostics(items: items, settings: settings)
+        return await backend(for: mode).triageChunkDiagnostics(
+            items: items,
+            settings: settings,
+            recallExamples: recallExamples
+        )
+    }
+
+    public func triageChunk(
+        items: [(sender: String, text: String)],
+        settings: AppSettings,
+        overrideMode: AIEngineMode?
+    ) async -> TriageChunkOutcome {
+        await triageChunk(items: items, settings: settings, overrideMode: overrideMode, recallExamples: [])
     }
 
     // MARK: - Unified Active-Deal RAG State Machine (M3)

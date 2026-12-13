@@ -43,7 +43,8 @@ public struct CloudAPIBackend: AIInferenceBackend {
 
     public func triageChunkDiagnostics(
         items: [(sender: String, text: String)],
-        settings: AppSettings
+        settings: AppSettings,
+        recallExamples: [UserFeedbackExample] = []
     ) async -> TriageChunkOutcome {
         guard !items.isEmpty else { return TriageChunkOutcome(results: []) }
 
@@ -61,8 +62,10 @@ public struct CloudAPIBackend: AIInferenceBackend {
             return TriageChunkOutcome(results: finalResults.map { $0 ?? .failure(err) })
         }
 
+        let recallTail = OfferPromptBuilder.formatTriageRecallCorrectionsBlock(recallExamples)
         if llmItems.count == 1 {
-            let singleBody = OfferPromptBuilder.formatFencedBatchMessages(llmItems)
+            let baseSingle = OfferPromptBuilder.formatFencedBatchMessages(llmItems)
+            let singleBody = recallTail.isEmpty ? baseSingle : "\(baseSingle)\n\n\(recallTail)"
             finalResults[llmIndices[0]] = await singleTriage(text: singleBody, apiKey: apiKey, settings: settings)
             return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
@@ -73,7 +76,8 @@ public struct CloudAPIBackend: AIInferenceBackend {
         只返回命中目标优惠的 id 整数数组（全部非目标优惠时返回空数组 []）。严格只输出合法 JSON 对象：
         {"hits": [2, 5]}
         """
-        let userText = "<messages count=\"\(llmItems.count)\">\n\(OfferPromptBuilder.formatFencedBatchMessages(llmItems))\n</messages>"
+        let baseUserText = "<messages count=\"\(llmItems.count)\">\n\(OfferPromptBuilder.formatFencedBatchMessages(llmItems))\n</messages>"
+        let userText = recallTail.isEmpty ? baseUserText : "\(baseUserText)\n\n\(recallTail)"
 
         do {
             let raw = try await transport.invoke(
