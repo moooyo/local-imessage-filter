@@ -850,15 +850,35 @@ private struct PreferencesSettingsTab: View {
                 }
             }
 
-            Section("自然语言关注偏好") {
+            Section {
                 TextEditor(text: Binding(
                     get: { store.settings.userPreferencePrompt },
                     set: { value in store.updateSettings { $0.userPreferencePrompt = value } }
                 ))
-                .frame(height: 80)
+                .font(.callout)
+                .frame(height: 84)
+                .padding(6)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                )
                 Text("示例：重点关注招行/建行/云闪付立减和国航/东航里程加赠，忽略分期与贷款推广。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            } header: {
+                HStack {
+                    Text("自然语言关注偏好")
+                    Spacer()
+                    if !store.settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("清空") {
+                            store.updateSettings { $0.userPreferencePrompt = "" }
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             Section("不想看的关键字（逗号分隔）") {
@@ -935,12 +955,17 @@ private struct NotificationsAndDataSettingsTab: View {
 
                 LabeledContent("同步状态") {
                     HStack(spacing: 8) {
-                        Text(cloudKitStatusText)
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(cloudKitStatusColor)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.trailing)
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(cloudKitStatusDotColor)
+                                .frame(width: 7, height: 7)
+                            Text(cloudKitStatusText)
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(cloudKitStatusColor)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.trailing)
+                        }
                         if store.settings.cloudKitSyncEnabled {
                             Button(isSyncing ? "同步中…" : "立即同步") {
                                 Task { await store.triggerCloudKitSyncNow() }
@@ -1080,6 +1105,16 @@ private struct NotificationsAndDataSettingsTab: View {
         switch store.cloudKitSyncStatus {
         case .succeeded: return .green
         case .syncing, .idle: return .secondary
+        case .unavailable, .failed: return .orange
+        }
+    }
+
+    private var cloudKitStatusDotColor: Color {
+        guard store.settings.cloudKitSyncEnabled else { return .secondary }
+        switch store.cloudKitSyncStatus {
+        case .succeeded: return .green
+        case .syncing: return .blue
+        case .idle: return .secondary
         case .unavailable, .failed: return .orange
         }
     }

@@ -15,6 +15,14 @@ struct WeChatSettingsTab: View {
     @State private var previewMessages: [WeChatDecodedMessage] = []
     @State private var previewError: String?
     @State private var isLoadingPreview = false
+    @State private var showClearCacheConfirm = false
+
+    private var hasUnsavedCredentialChanges: Bool {
+        draftConfig.accountID != store.weChatConfig.accountID
+            || draftConfig.dbKeyHex != store.weChatConfig.dbKeyHex
+            || draftConfig.imageV2Key != store.weChatConfig.imageV2Key
+            || draftConfig.imageXorKeyHex != store.weChatConfig.imageXorKeyHex
+    }
 
     private enum PickerFilter: String, CaseIterable, Identifiable {
         case all = "全部"
@@ -230,10 +238,16 @@ struct WeChatSettingsTab: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
 
+                    if hasUnsavedCredentialChanges {
+                        Label("有未保存的密钥修改", systemImage: "exclamationmark.circle.fill")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.orange)
+                    }
+
                     Spacer()
 
                     Button("清理密钥/图片缓存") {
-                        store.clearWeChatLocalCache()
+                        showClearCacheConfirm = true
                     }
                     .buttonStyle(.borderless)
                     .font(.caption)
@@ -291,15 +305,33 @@ struct WeChatSettingsTab: View {
                     HStack(spacing: 8) {
                         Picker("", selection: $pickerFilter) {
                             ForEach(PickerFilter.allCases) { f in
-                                Text(f.rawValue).tag(f)
+                                let label = f == .selected && !draftConfig.monitoredTargets.isEmpty
+                                    ? "已勾选 (\(draftConfig.monitoredTargets.count))"
+                                    : f.rawValue
+                                Text(label).tag(f)
                             }
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
+                        .monospacedDigit()
 
-                        TextField("搜索群名 / 订阅号…", text: $searchQuery)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 170)
+                        HStack(spacing: 4) {
+                            TextField("搜索群名 / 订阅号…", text: $searchQuery)
+                                .textFieldStyle(.roundedBorder)
+                            if !searchQuery.isEmpty {
+                                Button {
+                                    searchQuery = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("清空搜索")
+                                .accessibilityLabel("清空搜索")
+                            }
+                        }
+                        .frame(width: 185)
                     }
 
                     if filteredSessions.isEmpty {
@@ -416,6 +448,14 @@ struct WeChatSettingsTab: View {
         }
         .onChange(of: store.weChatConfig) { _, updated in
             draftConfig = updated
+        }
+        .alert("确认清理微信本地缓存？", isPresented: $showClearCacheConfirm) {
+            Button("清理缓存", role: .destructive) {
+                store.clearWeChatLocalCache()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清理已解密的微信图片临时缓存与本地会话缓存，不会删除已入库的优惠记录或你的数据库密钥。")
         }
         .sheet(item: $previewSession) { session in
             VStack(alignment: .leading, spacing: 12) {
