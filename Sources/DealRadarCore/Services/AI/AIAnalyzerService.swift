@@ -58,6 +58,70 @@ public final class AIAnalyzerService: Sendable {
             : "\(ocrText)\n\n\(block)"
     }
 
+    /// Optional task-local recorder used by `DealRadarEval` to capture pre-validation raw LLM outputs
+    /// without altering production method signatures or adding overhead when `nil`.
+    @TaskLocal public static var currentRecorder: RawExtractionRecorder?
+
+    /// Replays `finalizeResult` offline on a recorded `RawExtractionSnapshot` under a custom `PostValidationPolicy`.
+    public func replayFinalize(
+        snapshot: RawExtractionSnapshot,
+        settings: AppSettings = AppSettings(),
+        policy: PostValidationPolicy = .allEnabled
+    ) -> DealAnalysisResult {
+        if snapshot.wasShortCircuitedAsPureTransaction {
+            return DealAnalysisResult(
+                isDeal: false,
+                offerKind: .reward,
+                confidence: snapshot.confidence,
+                reason: snapshot.reason,
+                issuerName: "",
+                domain: .bank,
+                title: "",
+                benefitSummary: "",
+                conditions: [],
+                startTime: nil,
+                expireTime: nil,
+                rawTimeText: "",
+                actionEntries: [],
+                needsReview: false,
+                ocrText: "",
+                providerName: snapshot.providerName
+            )
+        }
+        return finalizeResult(
+            isDeal: snapshot.isDeal,
+            offerKindRaw: snapshot.offerKindRaw,
+            recurrenceRaw: snapshot.recurrenceRaw,
+            recurrenceNote: snapshot.recurrenceNote,
+            progressUnitRaw: snapshot.progressUnitRaw,
+            targetValue: snapshot.targetValue,
+            tiersSummary: snapshot.tiersSummary,
+            rewardDescription: snapshot.rewardDescription,
+            payoutTiming: snapshot.payoutTiming,
+            isCompletionNotice: snapshot.isCompletionNotice,
+            completedCampaignHint: snapshot.completedCampaignHint,
+            confidence: snapshot.confidence,
+            reason: snapshot.reason,
+            domainRaw: snapshot.domainRaw,
+            issuerRaw: snapshot.issuerRaw,
+            title: snapshot.title,
+            benefitSummary: snapshot.benefitSummary,
+            conditions: snapshot.conditions,
+            startTimeRaw: snapshot.startTimeRaw,
+            expireTimeRaw: snapshot.expireTimeRaw,
+            rawTimeText: snapshot.rawTimeText,
+            codes: snapshot.codes,
+            links: snapshot.links,
+            participationGuide: snapshot.participationGuide,
+            detectedQRCodes: snapshot.detectedQRCodes,
+            input: snapshot.makeAnalysisInput(),
+            ocrText: snapshot.ocrText,
+            settings: settings,
+            providerName: snapshot.providerName,
+            policy: policy
+        )
+    }
+
     public func analyze(
         input: DealAnalysisInput,
         settings: AppSettings,
@@ -67,6 +131,7 @@ public final class AIAnalyzerService: Sendable {
     ) async throws -> DealAnalysisResult {
         // Zero-cost deterministic short-circuit for pure transaction/balance/credit-limit SMS (zero AI tokens, zero false positives).
         if input.imageURLs.isEmpty && Self.isPureTransactionNotification(sender: input.sender, text: input.text) {
+            Self.currentRecorder?.record(.pureTransactionShortCircuit(input: input))
             return DealAnalysisResult(
                 isDeal: false,
                 offerKind: .reward,

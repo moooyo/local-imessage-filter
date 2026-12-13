@@ -24,6 +24,8 @@ public struct DealRadarEvalMain {
             runDiff(args: rest)
         case "harvest":
             await runHarvest(args: rest)
+        case "ablate":
+            runAblate(args: rest)
         case "run":
             await runEval(args: rest)
         case "-h", "--help", "help":
@@ -413,6 +415,7 @@ public struct DealRadarEvalMain {
         var triageOutputPath: String?
         var triageBaselinePath: String?
         var recordCachePath: String?
+        var recordRawPath: String?
         var replayCachePath: String?
         var providerRaw: String?
         var baseURL: String?
@@ -450,6 +453,8 @@ public struct DealRadarEvalMain {
                 triageBaselinePath = requireValue(arg)
             case "--record-cache":
                 recordCachePath = requireValue(arg)
+            case "--record-raw":
+                recordRawPath = requireValue(arg)
             case "--replay-cache":
                 replayCachePath = requireValue(arg)
             case "--provider":
@@ -636,6 +641,7 @@ public struct DealRadarEvalMain {
 
         // Stage-2 extraction suite (live or replay-cache)
         var predictions: [EvalPrediction] = []
+        var rawEntries: [RecordedExtractionCase] = []
         if let replayCachePath {
             do {
                 predictions = try EvalFixtureLoader.loadPredictions(from: URL(fileURLWithPath: replayCachePath))
@@ -646,6 +652,7 @@ public struct DealRadarEvalMain {
             }
         } else {
             predictions.reserveCapacity(extractionCases.count)
+            let shouldRecordRaw = (recordRawPath != nil)
             let effectiveConcurrency = (engineMode == .cloudAPI) ? concurrency : 1
             let wallStart = clock.now
             print("Running \(extractionCases.count) extraction cases on backend '\(backendLabel)' (concurrency=\(effectiveConcurrency))...")
@@ -663,16 +670,22 @@ public struct DealRadarEvalMain {
                         sourceKind: evalCase.sourceKind,
                         userHint: evalCase.userHint
                     )
+                    let recorder = shouldRecordRaw ? RawExtractionRecorder() : nil
                     let start = clock.now
                     do {
-                        let result = try await analyzer.analyze(
-                            input: input,
-                            settings: settingsSnapshot,
-                            overrideMode: engineMode,
-                            skipStage1Triage: true
-                        )
+                        let result = try await AIAnalyzerService.$currentRecorder.withValue(recorder) {
+                            try await analyzer.analyze(
+                                input: input,
+                                settings: settingsSnapshot,
+                                overrideMode: engineMode,
+                                skipStage1Triage: true
+                            )
+                        }
                         let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
                         predictions.append(EvalPrediction(caseID: evalCase.id, result: result, latencyMs: latencyMs))
+                        if shouldRecordRaw {
+                            rawEntries.append(RecordedExtractionCase(caseID: evalCase.id, latencyMs: latencyMs, snapshot: recorder?.snapshot))
+                        }
                     } catch {
                         let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
                         predictions.append(EvalPrediction(
@@ -681,12 +694,21 @@ public struct DealRadarEvalMain {
                             latencyMs: latencyMs,
                             errorMessage: error.localizedDescription
                         ))
+                        if shouldRecordRaw {
+                            rawEntries.append(RecordedExtractionCase(
+                                caseID: evalCase.id,
+                                latencyMs: latencyMs,
+                                snapshot: nil,
+                                errorMessage: error.localizedDescription
+                            ))
+                        }
                     }
                 }
             } else {
                 // Share the single `AIAnalyzerService` (`Sendable`) across workers so HTTP keep-alive & connection pooling stay warm.
                 var ordered = Array<EvalPrediction?>(repeating: nil, count: extractionCases.count)
-                await withTaskGroup(of: (Int, EvalPrediction).self) { group in
+                var orderedRaw = Array<RecordedExtractionCase?>(repeating: nil, count: extractionCases.count)
+                await withTaskGroup(of: (Int, EvalPrediction, RecordedExtractionCase?).self) { group in
                     var nextIndex = 0
                     func enqueueNext() {
                         guard nextIndex < extractionCases.count else { return }
@@ -705,39 +727,76 @@ public struct DealRadarEvalMain {
                                 sourceKind: evalCase.sourceKind,
                                 userHint: evalCase.userHint
                             )
+                            let recorder = shouldRecordRaw ? RawExtractionRecorder() : nil
                             let start = clock.now
                             do {
-                                let result = try await analyzer.analyze(
-                                    input: input,
-                                    settings: settingsSnapshot,
-                                    overrideMode: engineMode,
-                                    skipStage1Triage: true
-                                )
+                                let result = try await AIAnalyzerService.$currentRecorder.withValue(recorder) {
+                                    try await analyzer.analyze(
+                                        input: input,
+                                        settings: settingsSnapshot,
+                                        overrideMode: engineMode,
+                                        skipStage1Triage: true
+                                    )
+                                }
                                 let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
-                                return (idx, EvalPrediction(caseID: evalCase.id, result: result, latencyMs: latencyMs))
+                                let pred = EvalPrediction(caseID: evalCase.id, result: result, latencyMs: latencyMs)
+                                let rawEntry = shouldRecordRaw
+                                    ? RecordedExtractionCase(caseID: evalCase.id, latencyMs: latencyMs, snapshot: recorder?.snapshot)
+                                    : nil
+                                return (idx, pred, rawEntry)
                             } catch {
                                 let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
-                                return (idx, EvalPrediction(
+                                let pred = EvalPrediction(
                                     caseID: evalCase.id,
                                     isDeal: false,
                                     latencyMs: latencyMs,
                                     errorMessage: error.localizedDescription
-                                ))
+                                )
+                                let rawEntry = shouldRecordRaw
+                                    ? RecordedExtractionCase(
+                                        caseID: evalCase.id,
+                                        latencyMs: latencyMs,
+                                        snapshot: nil,
+                                        errorMessage: error.localizedDescription
+                                    )
+                                    : nil
+                                return (idx, pred, rawEntry)
                             }
                         }
                     }
                     for _ in 0..<min(effectiveConcurrency, extractionCases.count) {
                         enqueueNext()
                     }
-                    for await (idx, pred) in group {
+                    for await (idx, pred, rawEntry) in group {
                         ordered[idx] = pred
+                        orderedRaw[idx] = rawEntry
                         enqueueNext()
                     }
                 }
                 predictions = ordered.compactMap { $0 }
+                if shouldRecordRaw {
+                    rawEntries = orderedRaw.compactMap { $0 }
+                }
             }
             let wallSec = durationToMilliseconds(wallStart.duration(to: clock.now)) / 1000.0
             print(String(format: "  Wall-clock total: %.1f s (effective %.2f s/case)", wallSec, wallSec / Double(max(1, extractionCases.count))))
+        }
+
+        if let recordRawPath {
+            let rawURL = URL(fileURLWithPath: recordRawPath)
+            let recording = RawExtractionRecordingFile(
+                backend: backendLabel,
+                fixtureName: fixtureURL.lastPathComponent,
+                entries: rawEntries
+            )
+            do {
+                try FileManager.default.createDirectory(at: rawURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try EvalAblationRunner.writeRecording(recording, to: rawURL)
+                print("Raw pre-validation recording written to \(rawURL.path) (\(rawEntries.count) cases)")
+            } catch {
+                printError("Failed to write raw recording: \(error.localizedDescription)")
+                exit(1)
+            }
         }
 
         if let recordCachePath {
@@ -1441,6 +1500,124 @@ public struct DealRadarEvalMain {
         }
     }
 
+    private static func runAblate(args: [String]) {
+        var fixturePath: String?
+        var rawPaths: [String] = []
+        var outputPath: String?
+
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            func requireValue(_ flag: String) -> String {
+                guard i + 1 < args.count else {
+                    printError("Missing value for \(flag)")
+                    exit(1)
+                }
+                let val = args[i + 1]
+                i += 2
+                return val
+            }
+            switch arg {
+            case "--fixture":
+                fixturePath = requireValue(arg)
+            case "--raw":
+                rawPaths.append(requireValue(arg))
+            case "--output", "--out":
+                outputPath = requireValue(arg)
+            default:
+                if !arg.hasPrefix("-") && fixturePath == nil {
+                    fixturePath = arg
+                    i += 1
+                } else {
+                    printError("Unknown option for ablate: \(arg)")
+                    exit(1)
+                }
+            }
+        }
+
+        guard let fixturePath, !rawPaths.isEmpty else {
+            printError("Usage: DealRadarEval ablate <fixture.jsonl> --raw <raw1.json> [--raw <raw2.json> ...] [--output <report.json>]")
+            exit(1)
+        }
+
+        let fixtureURL = URL(fileURLWithPath: fixturePath)
+        let cases: [ExtractionEvalCase]
+        let recordings: [RawExtractionRecordingFile]
+        do {
+            cases = try EvalFixtureLoader.loadExtractionCases(from: fixtureURL)
+            recordings = try rawPaths.map { try EvalAblationRunner.loadRecording(from: URL(fileURLWithPath: $0)) }
+        } catch {
+            printError("Failed to load ablation inputs: \(error.localizedDescription)")
+            exit(1)
+        }
+
+        let report = EvalAblationRunner.runMultiModelAblation(
+            fixtureName: fixtureURL.lastPathComponent,
+            cases: cases,
+            recordings: recordings
+        )
+
+        printAblationReport(report)
+
+        if let outputPath {
+            let outURL = URL(fileURLWithPath: outputPath)
+            do {
+                try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try EvalAblationRunner.writeAblationReport(report, to: outURL)
+                print("Rule ablation report written to \(outURL.path)")
+            } catch {
+                printError("Failed to write ablation report: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+    }
+
+    private static func printAblationReport(_ report: EvalRuleAblationReport) {
+        print("Rule Ablation Report — Fixture: \(report.fixtureName)")
+        print(String(repeating: "=", count: 90))
+        for model in report.models {
+            let base = model.allEnabled
+            let bare = model.bareMinimum
+            print(String(
+                format: "Model: %@ (%@) | all_enabled: %d/%d pass (F1=%.4f) | bare_minimum: %d/%d pass (Δpass=%+d, ΔF1=%+.4f)",
+                model.backend,
+                model.isEdge3BBackend ? "edge-3B" : "larger-model",
+                base.passedCases,
+                base.totalEvaluated,
+                base.dealF1,
+                bare.metrics.passedCases,
+                bare.metrics.totalEvaluated,
+                bare.deltaPassedCases,
+                bare.deltaDealF1
+            ))
+            for loo in model.leaveOneOut where loo.hasMeaningfulRegression || loo.hasMeaningfulImprovement {
+                let ruleName = loo.disabledRules.first?.rawValue ?? loo.variantName
+                var details: [String] = [String(format: "Δpass=%+d ΔF1=%+.4f", loo.deltaPassedCases, loo.deltaDealF1)]
+                if let d = loo.deltaOfferKindAccuracy, abs(d) >= 0.0005 { details.append(String(format: "Δkind=%+.4f", d)) }
+                if let d = loo.deltaIssuerAccuracy, abs(d) >= 0.0005 { details.append(String(format: "Δissuer=%+.4f", d)) }
+                if let d = loo.deltaActionRecall, abs(d) >= 0.0005 { details.append(String(format: "Δact=%+.4f", d)) }
+                if let d = loo.deltaExpireAccuracy, abs(d) >= 0.0005 { details.append(String(format: "Δexp=%+.4f", d)) }
+                if let d = loo.deltaCampaignTargetAccuracy, abs(d) >= 0.0005 { details.append(String(format: "Δtgt=%+.4f", d)) }
+                if !loo.regressedCaseIDs.isEmpty { details.append("regressed=[\(loo.regressedCaseIDs.joined(separator: ","))]") }
+                if !loo.improvedCaseIDs.isEmpty { details.append("improved=[\(loo.improvedCaseIDs.joined(separator: ","))]") }
+                print("  - without \(ruleName): \(details.joined(separator: " | "))")
+            }
+        }
+        print(String(repeating: "-", count: 90))
+        print("Cross-Model Rule Verdicts:")
+        for v in report.ruleVerdicts {
+            let line = String(
+                format: "  [%-21@] %-34@ regressed=%d improved=%d",
+                v.verdict.rawValue as NSString,
+                v.rule.rawValue as NSString,
+                v.regressedModels.count,
+                v.improvedModels.count
+            )
+            print(line)
+        }
+        print(String(repeating: "=", count: 90))
+    }
+
     private static func printUsage() {
         let usage = """
         DealRadarEval — Offline AI Evaluation Harness
@@ -1452,7 +1629,8 @@ public struct DealRadarEvalMain {
           DealRadarEval sanitize-image <input...> --output <file|dir> [--redact-all-qr] [--keep-urls]
           DealRadarEval diff <baseline.json> <candidate.json>
           DealRadarEval harvest [--db <path>] --output <draft.jsonl> [--limit N] [--dedup-against <existing.jsonl>...]
-          DealRadarEval run --fixture <path> [--suite extraction|triage|multi_offer|gray_zone|progress|all] [--backend appleOnDevice|applePCC|cloudAPI] [--provider <name>] [--base-url <url>] [--model <name>] [--concurrency N] [--reasoning-effort <level>] [--thinking-budget N] [--output <report.json>] [--baseline <baseline.json>] [--triage-output <triage.json>] [--triage-baseline <triage-baseline.json>] [--record-cache <cache.jsonl>] [--replay-cache <cache.jsonl>]
+          DealRadarEval ablate <fixture.jsonl> --raw <raw1.json> [--raw <raw2.json> ...] [--output <report.json>]
+          DealRadarEval run --fixture <path> [--suite extraction|triage|multi_offer|gray_zone|progress|all] [--backend appleOnDevice|applePCC|cloudAPI] [--provider <name>] [--base-url <url>] [--model <name>] [--concurrency N] [--reasoning-effort <level>] [--thinking-budget N] [--output <report.json>] [--baseline <baseline.json>] [--triage-output <triage.json>] [--triage-baseline <triage-baseline.json>] [--record-cache <cache.jsonl>] [--record-raw <raw.json>] [--replay-cache <cache.jsonl>]
         """
         print(usage)
     }
