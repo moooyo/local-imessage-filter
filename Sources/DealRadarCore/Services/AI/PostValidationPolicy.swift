@@ -73,7 +73,53 @@ public enum PostValidationRuleGroup: String, Codable, CaseIterable, Hashable, Se
     }
 }
 
-/// Toggleable policy controlling which heuristic post-validation rule groups execute inside `finalizeResult`.
+/// Ordered stages inside `OfferValidationPipeline`.
+public enum OfferValidationStage: String, Codable, CaseIterable, Sendable {
+    case issuerAttribution = "issuer_attribution"
+    case safetyAndSemanticGate = "safety_and_semantic_gate"
+    case actionVerification = "action_verification"
+    case temporalGrounding = "temporal_grounding"
+    case offerKindAndCampaign = "offer_kind_and_campaign"
+}
+
+/// Structured audit entry emitted whenever a deterministic validation rule rejects an offer
+/// or overrides/backfills an LLM-predicted field.
+public struct RuleAuditEvent: Codable, Equatable, Sendable {
+    public enum Action: String, Codable, Sendable {
+        case rejected
+        case overrodeField = "overrode_field"
+        case backfilled
+        case droppedUnverified = "dropped_unverified"
+    }
+
+    public let ruleID: String
+    public let stage: OfferValidationStage
+    public let action: Action
+    public let field: String
+    public let before: String
+    public let after: String
+    public let note: String
+
+    public init(
+        ruleID: String,
+        stage: OfferValidationStage,
+        action: Action,
+        field: String,
+        before: String = "",
+        after: String = "",
+        note: String = ""
+    ) {
+        self.ruleID = ruleID
+        self.stage = stage
+        self.action = action
+        self.field = field
+        self.before = before
+        self.after = after
+        self.note = note
+    }
+}
+
+/// Toggleable policy controlling which heuristic post-validation rule groups execute inside `OfferValidationPipeline`.
 public struct PostValidationPolicy: Codable, Equatable, Sendable {
     public var disabledRules: Set<PostValidationRuleGroup>
 
@@ -81,11 +127,44 @@ public struct PostValidationPolicy: Codable, Equatable, Sendable {
         self.disabledRules = disabledRules
     }
 
-    /// Full production rule set (all heuristic rules + all hard safety invariants enabled).
+    /// Full rule set (all 12 heuristic rule groups + all hard safety invariants enabled).
     public static let allEnabled = PostValidationPolicy(disabledRules: [])
 
     /// Hard safety & privacy invariants only — all 12 heuristic rule groups disabled.
     public static let bareMinimum = PostValidationPolicy(disabledRules: Set(PostValidationRuleGroup.allCases))
+
+    /// Three-model ablation-verified redundant heuristic groups (0 impact across 121 golden + holdout cases on 3B, 4B, and 35B).
+    public static let redundantRules: Set<PostValidationRuleGroup> = [
+        .retailPaymentAttributionReject,
+        .personalCreditedBragReject,
+        .coBrandCardNetworkToBank
+    ]
+
+    /// Three-model ablation-verified edge-3B-only heuristic groups (needed by Apple 3B, 0 impact on 4B & 35B).
+    /// Note: `verbatimActionBackfill` stays universal because it only backfills source-verbatim URLs/passphrases
+    /// with zero hallucination risk.
+    public static let edge3BOnlyRules: Set<PostValidationRuleGroup> = [
+        .routinePointsBurnReject,
+        .completionNoticeCueGuard
+    ]
+
+    /// Recommended production policy for Apple On-Device 3B:
+    /// enables the 6 universal rules + 3 edge-3B rules, while skipping the 3 proven-redundant heuristics.
+    public static let edge3BRecommended = PostValidationPolicy(disabledRules: redundantRules)
+
+    /// Recommended production policy for Cloud / local Qwen 4B+ models:
+    /// enables only the 6 universal rules + hard safety invariants, skipping edge-3B-only & redundant patches.
+    public static let cloudRecommended = PostValidationPolicy(disabledRules: redundantRules.union(edge3BOnlyRules))
+
+    /// Selects the ablation-verified policy tier for a given inference engine mode.
+    public static func forEngineMode(_ mode: AIEngineMode) -> PostValidationPolicy {
+        switch mode {
+        case .appleOnDevice:
+            return .edge3BRecommended
+        case .applePCC, .cloudAPI:
+            return .cloudRecommended
+        }
+    }
 
     /// Leave-one-out policy with a single heuristic rule group disabled.
     public static func disabling(_ group: PostValidationRuleGroup) -> PostValidationPolicy {

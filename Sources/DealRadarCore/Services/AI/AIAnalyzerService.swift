@@ -336,41 +336,101 @@ public final class AIAnalyzerService: Sendable {
             }
         }()
 
-        var results: [DealAnalysisResult] = []
-        for segment in segments {
-            let segInput = DealAnalysisInput(
-                sender: input.sender,
-                text: segment,
-                imageURLs: [],
-                receivedAt: input.receivedAt,
-                sourceKind: input.sourceKind,
-                sourceMessageID: input.sourceMessageID,
-                userHint: input.userHint,
-                feedbackExamples: input.feedbackExamples
-            )
-            do {
-                var res = try await analyze(
-                    input: segInput,
-                    settings: settings,
-                    overrideMode: activeMode,
-                    skipStage1Triage: true
-                )
-                if res.isDeal {
-                    Self.backfillSingleParentURLIfNeeded(
-                        into: &res.actionEntries,
-                        parentURLs: parentURLs,
-                        parentDistinctPrimaryIssuerCount: parentDistinctPrimaryIssuerCount,
-                        anySegmentContainedParentURL: anySegmentContainedParentURL
-                    )
-                    if res.ocrText.isEmpty && !ocrText.isEmpty {
-                        res.ocrText = ocrText
+        // Extract each split segment independently. In `.cloudAPI` mode (including local oMLX), run segments
+        // concurrently via a bounded TaskGroup so all workers share the warm static System Prompt KV cache,
+        // cutting multi-offer latency 2-3x while preserving original segment order.
+        var orderedResults = Array<DealAnalysisResult?>(repeating: nil, count: segments.count)
+        let segmentConcurrency = (activeMode == .cloudAPI)
+            ? max(1, min(segments.count, settings.clampedCloudConcurrency))
+            : 1
+
+        if segmentConcurrency > 1 {
+            let settingsSnapshot = settings
+            let modeSnapshot = activeMode
+            await withTaskGroup(of: (Int, DealAnalysisResult?).self) { group in
+                var nextIdx = 0
+                func enqueue() {
+                    guard nextIdx < segments.count else { return }
+                    let idx = nextIdx
+                    let segment = segments[idx]
+                    nextIdx += 1
+                    group.addTask {
+                        let segInput = DealAnalysisInput(
+                            sender: input.sender,
+                            text: segment,
+                            imageURLs: [],
+                            receivedAt: input.receivedAt,
+                            sourceKind: input.sourceKind,
+                            sourceMessageID: input.sourceMessageID,
+                            userHint: input.userHint,
+                            feedbackExamples: input.feedbackExamples
+                        )
+                        do {
+                            var res = try await self.analyze(
+                                input: segInput,
+                                settings: settingsSnapshot,
+                                overrideMode: modeSnapshot,
+                                skipStage1Triage: true
+                            )
+                            guard res.isDeal else { return (idx, nil) }
+                            Self.backfillSingleParentURLIfNeeded(
+                                into: &res.actionEntries,
+                                parentURLs: parentURLs,
+                                parentDistinctPrimaryIssuerCount: parentDistinctPrimaryIssuerCount,
+                                anySegmentContainedParentURL: anySegmentContainedParentURL
+                            )
+                            if res.ocrText.isEmpty && !ocrText.isEmpty {
+                                res.ocrText = ocrText
+                            }
+                            return (idx, res)
+                        } catch {
+                            return (idx, nil)
+                        }
                     }
-                    results.append(res)
                 }
-            } catch {
-                continue
+                for _ in 0..<segmentConcurrency { enqueue() }
+                for await (idx, res) in group {
+                    orderedResults[idx] = res
+                    enqueue()
+                }
+            }
+        } else {
+            for (idx, segment) in segments.enumerated() {
+                let segInput = DealAnalysisInput(
+                    sender: input.sender,
+                    text: segment,
+                    imageURLs: [],
+                    receivedAt: input.receivedAt,
+                    sourceKind: input.sourceKind,
+                    sourceMessageID: input.sourceMessageID,
+                    userHint: input.userHint,
+                    feedbackExamples: input.feedbackExamples
+                )
+                do {
+                    var res = try await analyze(
+                        input: segInput,
+                        settings: settings,
+                        overrideMode: activeMode,
+                        skipStage1Triage: true
+                    )
+                    if res.isDeal {
+                        Self.backfillSingleParentURLIfNeeded(
+                            into: &res.actionEntries,
+                            parentURLs: parentURLs,
+                            parentDistinctPrimaryIssuerCount: parentDistinctPrimaryIssuerCount,
+                            anySegmentContainedParentURL: anySegmentContainedParentURL
+                        )
+                        if res.ocrText.isEmpty && !ocrText.isEmpty {
+                            res.ocrText = ocrText
+                        }
+                        orderedResults[idx] = res
+                    }
+                } catch {
+                    continue
+                }
             }
         }
+        var results = orderedResults.compactMap { $0 }
 
         // Attach poster/QR entries selectively so a QR URL belonging exclusively to offer A never leaks onto offer B.
         if !qrAndPosterEntries.isEmpty && !results.isEmpty {

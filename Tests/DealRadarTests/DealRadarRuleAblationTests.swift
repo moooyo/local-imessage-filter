@@ -274,4 +274,110 @@ struct DealRadarRuleAblationTests {
         let loaded = try EvalAblationRunner.loadRecording(from: tmp)
         #expect(loaded == apple3BRecording)
     }
+
+    @Test("5-stage OfferValidationPipeline emits structured RuleAuditEvent trace and tiered engine policies")
+    func validationPipelineEmitsAuditTraceAndEnginePolicies() {
+        let analyzer = AIAnalyzerService()
+        let now = makeDate(year: 2026, month: 5, day: 10)
+
+        // 1. Verify ablation-derived engine policy tiers
+        let edgePolicy = PostValidationPolicy.forEngineMode(.appleOnDevice)
+        let cloudPolicy = PostValidationPolicy.forEngineMode(.cloudAPI)
+        #expect(edgePolicy.isEnabled(.verbatimActionBackfill) == true)
+        #expect(edgePolicy.isEnabled(.routinePointsBurnReject) == true)
+        #expect(edgePolicy.isEnabled(.completionNoticeCueGuard) == true)
+        #expect(edgePolicy.isEnabled(.personalCreditedBragReject) == false)
+        #expect(edgePolicy.isEnabled(.retailPaymentAttributionReject) == false)
+        #expect(edgePolicy.isEnabled(.coBrandCardNetworkToBank) == false)
+
+        #expect(cloudPolicy.isEnabled(.verbatimActionBackfill) == true)
+        #expect(cloudPolicy.isEnabled(.routinePointsBurnReject) == false)
+        #expect(cloudPolicy.isEnabled(.completionNoticeCueGuard) == false)
+        #expect(cloudPolicy.isEnabled(.issuerCanonicalOverride) == true)
+        #expect(cloudPolicy.isEnabled(.explicitDeadlineAndRollover) == true)
+        #expect(cloudPolicy.isEnabled(.campaignFieldBackfill) == true)
+        #expect(cloudPolicy.isEnabled(.offerKindNormalization) == true)
+        #expect(cloudPolicy.isEnabled(.grayMarketSocialSpamReject) == true)
+        #expect(cloudPolicy.isEnabled(.paymentToBankPromotion) == true)
+
+        // 2. Verify structured RuleAuditEvent trace records backfill, unverified drop, deadline backfill, and offerKind override
+        let snap = RawExtractionSnapshot(
+            isDeal: true,
+            offerKindRaw: "reward",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "checklist",
+            targetValue: 0,
+            tiersSummary: [],
+            rewardDescription: "",
+            payoutTiming: "",
+            isCompletionNotice: true, // false positive without explicit cue
+            completedCampaignHint: "不存在的活动",
+            confidence: 0.94,
+            reason: "消费达标",
+            domainRaw: "bank",
+            issuerRaw: "银行", // generic -> recovered to 招商银行
+            title: "招行每月累计消费满5000元返30元",
+            benefitSummary: "每月累计消费满5000元返30元刷卡金",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "", // omitted -> backfilled from explicit deadline
+            rawTimeText: "",
+            codes: [],
+            links: ["https://fake.hallucinated.example/nope"], // hallucinated -> dropped; real URL backfilled
+            participationGuide: "",
+            detectedQRCodes: [],
+            sender: "95555",
+            text: "【招商银行】邀您参与每月累计消费满5000元返30元刷卡金，有效期至2026年06月30日，详情 https://cmbchina.com/m5000 。",
+            imageFilePaths: [],
+            receivedAt: now,
+            sourceKind: .messages,
+            sourceMessageID: nil,
+            userHint: nil,
+            ocrText: "",
+            providerName: "Test"
+        )
+
+        let res = analyzer.replayFinalize(snapshot: snap, policy: .edge3BRecommended)
+        #expect(res.isDeal == true)
+        #expect(res.issuerName == "招商银行")
+        #expect(res.offerKind == .campaign)
+        #expect(res.isCompletionNotice == false)
+        #expect(res.campaignDetails?.targetValue == 5000.0)
+        #expect(res.actionEntries.contains { $0.kind == .link && $0.value == "https://cmbchina.com/m5000" })
+        #expect(!res.actionEntries.contains { $0.value.contains("hallucinated") })
+
+        let stagesHit = Set(res.validationTrace.map(\.stage))
+        #expect(stagesHit.contains(.issuerAttribution))
+        #expect(stagesHit.contains(.actionVerification))
+        #expect(stagesHit.contains(.temporalGrounding))
+        #expect(stagesHit.contains(.offerKindAndCampaign))
+        #expect(res.validationTrace.contains { $0.ruleID == "safety.unverified_link_drop" && $0.action == .droppedUnverified })
+        #expect(res.validationTrace.contains { $0.ruleID == PostValidationRuleGroup.completionNoticeCueGuard.rawValue })
+    }
+
+    @Test("CloudJSONSchemaSpec keeps all 25 fields strictly required with slim deduplicated descriptions")
+    func slimStrictCloudSchemaKeepsAllRequiredFields() throws {
+        let strictSchema = CloudJSONSchemaSpec.extraction()
+        let strictReq = strictSchema["required"] as? [String] ?? []
+        #expect(strictReq.count == 25)
+
+        let schemaBytes = try JSONSerialization.data(withJSONObject: strictSchema).count
+        // Previously ~5.2 KB with duplicated multi-sentence Chinese descriptions; now slimmed well below 3 KB.
+        #expect(schemaBytes < 3200)
+
+        let strictBody = AIAnalyzerService.buildOpenAICompatibleBody(
+            model: "Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP",
+            systemPrompt: "sys",
+            userPayload: "usr",
+            maxTokens: 1024,
+            isLocalOrLAN: true,
+            responseFormatMode: .strictSchema,
+            schemaName: "deal_extraction",
+            jsonSchema: strictSchema,
+            includeQwenNoThinking: true
+        )
+        let strictRF = (strictBody["response_format"] as? [String: Any])?["json_schema"] as? [String: Any]
+        #expect(strictRF?["strict"] as? Bool == true)
+    }
 }
