@@ -135,14 +135,6 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         )
     }
 
-    public func triageChunk(
-        items: [(sender: String, text: String)],
-        settings: AppSettings,
-        overrideMode: AIEngineMode?
-    ) async -> TriageChunkOutcome {
-        await triageChunk(items: items, settings: settings, overrideMode: overrideMode, recallExamples: [])
-    }
-
     // MARK: - Unified Active-Deal RAG State Machine (M3)
 
     public func decide(
@@ -152,6 +144,19 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         overrideMode: AIEngineMode? = nil,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
     ) async throws -> OfferDecisionEnvelope {
+        if overrideMode == nil
+            && settings.enableCascadeRouting
+            && settings.aiEngineMode == .cloudAPI
+            && checkAppleAIAvailability().isAvailable {
+            let cascade = CascadeRoutingBackend(tier1Pipeline: self, tier2Pipeline: self)
+            return try await cascade.decide(
+                input: input,
+                activeDeals: activeDeals,
+                settings: settings,
+                overrideMode: nil,
+                precomputedOCR: precomputedOCR
+            )
+        }
         let activeMode = resolveActiveMode(settings: settings, overrideMode: overrideMode, hasImages: !input.imageURLs.isEmpty)
         let (ocrText, detectedQRCodes): (String, [DetectedQRCode])
         if let precomputedOCR {
@@ -211,6 +216,20 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
                 needsReview: false,
                 ocrText: "",
                 providerName: "Deterministic Transaction Guard"
+            )
+        }
+
+        if overrideMode == nil
+            && settings.enableCascadeRouting
+            && settings.aiEngineMode == .cloudAPI
+            && checkAppleAIAvailability().isAvailable {
+            let cascade = CascadeRoutingBackend(tier1Pipeline: self, tier2Pipeline: self)
+            return try await cascade.analyze(
+                input: input,
+                settings: settings,
+                overrideMode: nil,
+                skipStage1Triage: skipStage1Triage,
+                precomputedOCR: precomputedOCR
             )
         }
 

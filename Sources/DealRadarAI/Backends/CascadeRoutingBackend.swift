@@ -54,9 +54,15 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
     public func triageChunk(
         items: [(sender: String, text: String)],
         settings: AppSettings,
-        overrideMode: AIEngineMode?
+        overrideMode: AIEngineMode?,
+        recallExamples: [UserFeedbackExample]
     ) async -> TriageChunkOutcome {
-        await tier1Pipeline.triageChunk(items: items, settings: settings, overrideMode: overrideMode ?? .appleOnDevice)
+        await tier1Pipeline.triageChunk(
+            items: items,
+            settings: settings,
+            overrideMode: overrideMode ?? .appleOnDevice,
+            recallExamples: recallExamples
+        )
     }
 
     public func analyze(

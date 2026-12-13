@@ -57,7 +57,8 @@ private final class MockOfferAIPipeline: OfferAIPipeline {
     func triageChunk(
         items: [(sender: String, text: String)],
         settings: AppSettings,
-        overrideMode: AIEngineMode?
+        overrideMode: AIEngineMode?,
+        recallExamples: [UserFeedbackExample]
     ) async -> TriageChunkOutcome {
         TriageChunkOutcome(results: items.map { _ in .success(true) })
     }

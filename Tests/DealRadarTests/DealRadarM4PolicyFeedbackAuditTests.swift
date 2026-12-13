@@ -182,4 +182,24 @@ struct DealRadarM4PolicyFeedbackAuditTests {
         #expect(hydrated.routingTier == .tier1Edge)
         #expect(hydrated.validationTrace == trace)
     }
+
+    @Test("AppSettings decodes enableCascadeRouting safely and liveMessages preset routes through Active-Deal State Machine")
+    func cascadeSettingsRoundTripAndLiveMessagesStateMachineWiring() throws {
+        // Legacy JSON missing enableCascadeRouting defaults safely to false
+        let legacyJSON = Data(#"{"aiEngineMode":"cloudAPI"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(AppSettings.self, from: legacyJSON)
+        #expect(decodedLegacy.enableCascadeRouting == false)
+
+        var updated = AppSettings()
+        updated.enableCascadeRouting = true
+        let encoded = try JSONEncoder().encode(updated)
+        let roundTripped = try JSONDecoder().decode(AppSettings.self, from: encoded)
+        #expect(roundTripped.enableCascadeRouting == true)
+
+        #expect(IngestOptions.liveMessages.enableStateMachine == true)
+        #expect(IngestOptions.remoteInbox.enableStateMachine == true)
+        #expect(IngestOptions.wechatBundle.enableStateMachine == true)
+        #expect(IngestOptions.iosShare.enableStateMachine == true)
+        #expect(IngestOptions.manualQuickImport.enableStateMachine == false)
+    }
 }

@@ -740,6 +740,10 @@ public final class DealStore {
         try await aiPipeline.testCloudConnection(settings: settings, apiKey: apiKey)
     }
 
+    public func loadOffendingRuleHotspots(minCount: Int = 1) async -> [(ruleID: String, count: Int)] {
+        (try? await SemanticFeedbackStore(repository: repository).loadOffendingRuleHotspots(minCount: minCount)) ?? []
+    }
+
     public func setLaunchAtLogin(_ enabled: Bool) {
         if Bundle.main.bundleURL.pathExtension == "app" {
             do {

@@ -172,6 +172,7 @@ extension DealStore {
 
                 let settingsSnapshot = settings
                 let pipeline = aiPipeline
+                let feedbackStore = SemanticFeedbackStore(repository: repository)
                 let providerFallback = activeEngineLabel
                 let maxConcurrency: Int = switch settingsSnapshot.aiEngineMode {
                 case .appleOnDevice: 2
@@ -236,9 +237,14 @@ extension DealStore {
                             activeTasks += 1
                             group.addTask {
                                 let triageItems = chunk.map { (sender: $0.sender, text: $0.text) }
+                                let recallExamples = (try? await feedbackStore.retrieveTriageRecallExamples(
+                                    for: chunk.map(\.text),
+                                    limit: 2
+                                )) ?? []
                                 let verdicts = await pipeline.triageChunk(
                                     items: triageItems,
-                                    settings: settingsSnapshot
+                                    settings: settingsSnapshot,
+                                    recallExamples: recallExamples
                                 ).results
 
                                 var rejected: [IncomingMessage] = []

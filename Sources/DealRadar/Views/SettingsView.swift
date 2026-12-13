@@ -153,6 +153,7 @@ private struct AIEngineSettingsTab: View {
     @State private var testSucceeded = false
     @State private var isTesting = false
     @State private var showCloudPrivacyAlert = false
+    @State private var offendingRuleHotspots: [(ruleID: String, count: Int)] = []
 
     var body: some View {
         Form {
@@ -343,10 +344,45 @@ private struct AIEngineSettingsTab: View {
                                 .lineLimit(2)
                         }
                     }
+
+                    Toggle(isOn: Binding(
+                        get: { store.settings.enableCascadeRouting },
+                        set: { val in store.updateSettings { $0.enableCascadeRouting = val } }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("分级路由（优先本机 Apple AI）")
+                            Text("常规短信先由本机 3B 离线处理；仅在灰区置信度、需人工复核或复杂多区海报时自动升级到当前 API 模型，节省算力并降低外发。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(!store.appleAIStatus.isAvailable)
+                }
+            }
+
+            Section("漏召回反馈诊断") {
+                if offendingRuleHotspots.isEmpty {
+                    Text("暂无被手动捞回的高频拦截规则。你在扫描日志中点击「捞回」后，系统会自动注入快筛召回纠偏并在此统计对应规则。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(offendingRuleHotspots, id: \.ruleID) { item in
+                        LabeledContent {
+                            Text("捞回 \(item.count) 次")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.orange)
+                        } label: {
+                            Text(item.ruleID)
+                                .font(.caption.monospaced())
+                        }
+                    }
                 }
             }
         }
         .formStyle(.grouped)
+        .task {
+            offendingRuleHotspots = await store.loadOffendingRuleHotspots(minCount: 1)
+        }
         .onAppear {
             selectedMode = store.settings.aiEngineMode
             if selectedMode == .cloudAPI {
