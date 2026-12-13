@@ -386,7 +386,14 @@ extension AIAnalyzerService {
         items: [(sender: String, text: String)],
         settings: AppSettings
     ) async -> [Result<Bool, Error>] {
-        guard !items.isEmpty else { return [] }
+        await triageChunkWithCloudAPIDiagnostics(items: items, settings: settings).results
+    }
+
+    public func triageChunkWithCloudAPIDiagnostics(
+        items: [(sender: String, text: String)],
+        settings: AppSettings
+    ) async -> TriageChunkOutcome {
+        guard !items.isEmpty else { return TriageChunkOutcome(results: []) }
 
         // Deterministic pre-filter: pure transaction/balance alerts skip Stage-1 Cloud API calls entirely.
         var finalResults: [Result<Bool, Error>?] = Array(repeating: nil, count: items.count)
@@ -401,7 +408,7 @@ extension AIAnalyzerService {
             }
         }
         if llmItems.isEmpty {
-            return finalResults.map { $0 ?? .success(false) }
+            return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
 
         let apiKey = Self.resolveCloudAPIKey(for: settings)
@@ -410,13 +417,13 @@ extension AIAnalyzerService {
                 NSLocalizedDescriptionKey: "尚未配置 \(settings.cloudProvider.displayName) 的 API Key，请前往「设置 → AI 引擎」填写"
             ])
             for idx in llmIndices { finalResults[idx] = .failure(err) }
-            return finalResults.map { $0 ?? .failure(err) }
+            return TriageChunkOutcome(results: finalResults.map { $0 ?? .failure(err) })
         }
 
         if llmItems.count == 1 {
             let singleBody = Self.formatFencedBatchMessages(llmItems)
             finalResults[llmIndices[0]] = await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings)
-            return finalResults.map { $0 ?? .success(false) }
+            return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
 
         // Keep system prompt static across batches of the same chunk size so prompt caching stays warm.
@@ -445,22 +452,28 @@ extension AIAnalyzerService {
                 for (pos, origIdx) in llmIndices.enumerated() {
                     finalResults[origIdx] = .success(hitSet.contains(pos + 1))
                 }
-                return finalResults.map { $0 ?? .success(false) }
+                return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
             }
             if let mappedItems = payload.items {
                 var mapped: [Int: Bool] = [:]
                 for item in mappedItems where item.id >= 1 && item.id <= llmItems.count {
                     mapped[item.id] = item.isDeal
                 }
+                var fallbackItems = 0
                 for (pos, origIdx) in llmIndices.enumerated() {
                     if let verdict = mapped[pos + 1] {
                         finalResults[origIdx] = .success(verdict)
                     } else {
+                        fallbackItems += 1
                         let singleBody = Self.formatFencedBatchMessages([llmItems[pos]])
                         finalResults[origIdx] = await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings)
                     }
                 }
-                return finalResults.map { $0 ?? .success(false) }
+                return TriageChunkOutcome(
+                    results: finalResults.map { $0 ?? .success(false) },
+                    batchDidFallback: fallbackItems > 0,
+                    fallbackItemCount: fallbackItems
+                )
             }
             throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "批量快筛缺少 hits 字段"])
         } catch {
@@ -468,7 +481,11 @@ extension AIAnalyzerService {
                 let singleBody = Self.formatFencedBatchMessages([llmItems[pos]])
                 finalResults[origIdx] = await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings)
             }
-            return finalResults.map { $0 ?? .success(false) }
+            return TriageChunkOutcome(
+                results: finalResults.map { $0 ?? .success(false) },
+                batchDidFallback: true,
+                fallbackItemCount: llmItems.count
+            )
         }
     }
 

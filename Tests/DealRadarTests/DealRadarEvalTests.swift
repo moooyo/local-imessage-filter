@@ -1,7 +1,11 @@
+import CoreGraphics
+import CoreText
 import DealRadarCore
 @testable import DealRadarEval
 import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 
 @Suite("DealRadar Offline AI Evaluation Harness Tests")
 struct DealRadarEvalTests {
@@ -428,6 +432,8 @@ struct DealRadarEvalTests {
             completionNoticeF1: 0.96,
             completionHintAccuracy: 0.95,
             avgLatencyMs: 210.0,
+            p50LatencyMs: 200.0,
+            p95LatencyMs: 270.0,
             diagnostics: [
                 EvalCaseDiagnostic(caseID: "case_a", passed: true, expectedIsDeal: true, predictedIsDeal: true, reasons: [], latencyMs: 190),
                 EvalCaseDiagnostic(caseID: "case_b", passed: true, expectedIsDeal: true, predictedIsDeal: true, reasons: [], latencyMs: 230)
@@ -440,7 +446,7 @@ struct DealRadarEvalTests {
         #expect(passResult.fixedCaseIDs == ["case_b"])
         #expect(passResult.regressedCaseIDs.isEmpty)
 
-        // Regressed candidate fails multiple gates including infraErrorRate, actionRecall, nil tiers F1, and latency
+        // Regressed candidate fails multiple gates including infraErrorRate, actionRecall, nil tiers F1, and p95 latency
         let regressedCandidate = EvalMetricsReport(
             backend: "appleOnDevice",
             totalCases: 60,
@@ -468,6 +474,8 @@ struct DealRadarEvalTests {
             completionNoticeF1: 0.96,
             completionHintAccuracy: 0.95,
             avgLatencyMs: 260.0,
+            p50LatencyMs: 250.0,
+            p95LatencyMs: 360.0,
             diagnostics: [
                 EvalCaseDiagnostic(caseID: "case_a", passed: false, expectedIsDeal: true, predictedIsDeal: false, reasons: ["FN"], latencyMs: 260),
                 EvalCaseDiagnostic(caseID: "case_b", passed: false, expectedIsDeal: true, predictedIsDeal: false, reasons: ["FN"], latencyMs: 260)
@@ -483,6 +491,243 @@ struct DealRadarEvalTests {
         #expect(failResult.failures.contains(where: { $0.contains("actionRecall") && $0.contains("below absolute floor") }))
         #expect(failResult.failures.contains(where: { $0.contains("campaignTiersF1") && $0.contains("unavailable") }))
         #expect(failResult.failures.contains(where: { $0.contains("actionHallucinationRate") && $0.contains("above absolute ceiling") }))
-        #expect(failResult.failures.contains(where: { $0.contains("avgLatencyMs") && $0.contains("latency regressed") }))
+        #expect(failResult.failures.contains(where: { $0.contains("p95LatencyMs") && $0.contains("p95 latency regressed") }))
+    }
+
+    // MARK: - RegionScope, NeedsReview Calibration & Triage Regression Gate
+
+    @Test("EvalScorer scores regionScopeAccuracy and needsReview calibration, and diffTriage enforces recall/fallback/p95 gates")
+    func regionScopeNeedsReviewAndTriageGate() {
+        let anchor = ISO8601DateFormatter().date(from: "2026-12-10T10:00:00Z")!
+        let cases: [ExtractionEvalCase] = [
+            ExtractionEvalCase(
+                id: "reg_1",
+                sender: "95588",
+                text: "【中国工商银行】上海地区信用卡领20元立减金",
+                receivedAt: anchor,
+                expected: ExpectedOffer(
+                    isDeal: true,
+                    offerKind: .reward,
+                    domain: .bank,
+                    canonicalIssuerName: "中国工商银行",
+                    regionScope: "上海"
+                )
+            ),
+            ExtractionEvalCase(
+                id: "reg_2",
+                sender: "95555",
+                text: "【招商银行】深圳地区信用卡领15元满减券",
+                receivedAt: anchor,
+                expected: ExpectedOffer(
+                    isDeal: true,
+                    offerKind: .reward,
+                    domain: .bank,
+                    canonicalIssuerName: "招商银行",
+                    regionScope: "深圳"
+                )
+            )
+        ]
+
+        let preds: [EvalPrediction] = [
+            EvalPrediction(caseID: "reg_1", isDeal: true, offerKind: .reward, domain: .bank, issuerName: "中国工商银行", regionScope: "上海", needsReview: false, latencyMs: 100),
+            EvalPrediction(caseID: "reg_2", isDeal: true, offerKind: .reward, domain: .bank, issuerName: "招商银行", regionScope: "全国", needsReview: true, latencyMs: 120)
+        ]
+
+        let report = EvalScorer.score(cases: cases, predictions: preds, backend: "test")
+        #expect(report.regionScopeAccuracy == 0.5)
+        #expect(report.needsReviewRate == 0.5)
+        #expect(report.needsReviewErrorCaptureRate == 1.0)
+
+        let triageBase = EvalScorer.scoreTriage(
+            cases: cases,
+            predictions: [
+                EvalTriagePrediction(caseID: "reg_1", isDeal: true, latencyMs: 40),
+                EvalTriagePrediction(caseID: "reg_2", isDeal: true, latencyMs: 50)
+            ],
+            backend: "base",
+            batchCount: 2,
+            batchFallbackCount: 0,
+            fallbackItemCount: 0
+        )
+        let triageRegressed = EvalScorer.scoreTriage(
+            cases: cases,
+            predictions: [
+                EvalTriagePrediction(caseID: "reg_1", isDeal: true, latencyMs: 100),
+                EvalTriagePrediction(caseID: "reg_2", isDeal: false, latencyMs: 120)
+            ],
+            backend: "cand",
+            batchCount: 2,
+            batchFallbackCount: 1,
+            fallbackItemCount: 2
+        )
+
+        #expect(triageBase.batchFallbackRate == 0.0)
+        #expect(triageRegressed.batchFallbackRate == 0.5)
+        let diff = RegressionDiffer.diffTriage(baseline: triageBase, candidate: triageRegressed)
+        #expect(!diff.passed)
+        #expect(diff.failures.contains(where: { $0.contains("triageRecall") }))
+        #expect(diff.failures.contains(where: { $0.contains("batchFallbackRate") }))
+        #expect(diff.failures.contains(where: { $0.contains("p95LatencyMs") }))
+        #expect(diff.regressedCaseIDs == ["reg_2"])
+    }
+
+    // MARK: - Multi-Offer Splitting Suite
+
+    @Test("Multi-offer fixture (multi_offer_v1.jsonl) is valid, PII-clean, passes self-check, and scorer catches over-split and cross-offer pollution")
+    func multiOfferFixtureAndScorer() throws {
+        let dir = fixturesDirectoryURL()
+        let url = dir.appendingPathComponent("multi_offer_v1.jsonl")
+        let cases = try EvalFixtureLoader.loadMultiOfferCases(from: url)
+        #expect(cases.count >= 10)
+
+        let summary = EvalFixtureLoader.validateMultiOffer(cases, fixtureDirectory: dir, auditImages: false)
+        #expect(summary.isValid)
+        #expect(summary.duplicateIDs.isEmpty)
+        #expect(summary.piiLeaks.isEmpty)
+        #expect(summary.schemaErrors.isEmpty)
+        #expect(summary.singleOfferCases >= 3)
+        #expect(summary.multiOfferCases >= 5)
+        #expect(summary.zeroOfferCases >= 1)
+
+        let selfCheck = EvalScorer.runMultiOfferSelfCheck(cases: cases)
+        #expect(selfCheck.passed)
+        #expect(selfCheck.oraclePassed)
+        #expect(selfCheck.nullBaselineRejected)
+
+        // Verify over-split and cross-offer URL pollution are caught on a 2-offer case
+        let twoOfferCase = try #require(cases.first(where: { $0.id == "mo_two_banks_distinct_urls_03" }))
+        let singleCardCase = try #require(cases.first(where: { $0.id == "mo_single_card_rules_abc_01" }))
+
+        let flawedPreds: [MultiOfferEvalPrediction] = [
+            // Cross-offer pollution: BOC offer also contains CMB's URL!
+            MultiOfferEvalPrediction(
+                caseID: twoOfferCase.id,
+                offers: [
+                    EvalPrediction(
+                        caseID: "p0",
+                        isDeal: true,
+                        offerKind: .reward,
+                        domain: .bank,
+                        issuerName: "中国银行",
+                        expireTime: EvalScorer.parseExpectedDate("2026-12-31", role: .expire),
+                        actionEntries: [
+                            ActionEntry(kind: .link, label: "link", value: "https://example.invalid/r/boc5010"),
+                            ActionEntry(kind: .link, label: "link", value: "https://example.invalid/r/cmb15tel")
+                        ],
+                        latencyMs: 100
+                    ),
+                    EvalPrediction(
+                        caseID: "p1",
+                        isDeal: true,
+                        offerKind: .reward,
+                        domain: .bank,
+                        issuerName: "招商银行",
+                        expireTime: EvalScorer.parseExpectedDate("2026-12-28", role: .expire),
+                        actionEntries: [
+                            ActionEntry(kind: .link, label: "link", value: "https://example.invalid/r/cmb15tel")
+                        ],
+                        latencyMs: 100
+                    )
+                ],
+                latencyMs: 150
+            ),
+            // Over-split: single card split into 2 offers and dropped its parent URL!
+            MultiOfferEvalPrediction(
+                caseID: singleCardCase.id,
+                offers: [
+                    EvalPrediction(caseID: "s0", isDeal: true, offerKind: .reward, domain: .bank, issuerName: "中国农业银行", actionEntries: [], latencyMs: 80),
+                    EvalPrediction(caseID: "s1", isDeal: true, offerKind: .reward, domain: .bank, issuerName: "中国农业银行", actionEntries: [], latencyMs: 80)
+                ],
+                latencyMs: 120
+            )
+        ]
+
+        let report = EvalScorer.scoreMultiOffer(cases: [twoOfferCase, singleCardCase], predictions: flawedPreds, backend: "test")
+        #expect(report.overSplitRate == 0.5)
+        #expect(report.exactCountMatchRate == 0.5)
+        #expect((report.crossOfferPollutionRate ?? 0) > 0.0)
+        #expect((report.actionRecall ?? 1.0) < 1.0)
+    }
+
+    // MARK: - Vision Image PII Sanitizer
+
+    @Test("ImagePIISanitizer redacts PII spans at character level, preserves promo text, strips EXIF, and passes post-export Vision re-audit")
+    func imagePIISanitizerEndToEnd() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-img-sanitize-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let inputURL = tmpDir.appendingPathComponent("raw_poster.jpg")
+        let outputURL = tmpDir.appendingPathComponent("sanitized_poster.png")
+
+        // Render a crisp synthetic bank promo screenshot containing real PII + EXIF metadata
+        let width = 1200
+        let height = 640
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.98, green: 0.98, blue: 0.96, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let lines: [(String, CGFloat)] = [
+            ("招商银行信用卡 满100减30立减金", 520),
+            ("尾号8492 持卡人专享福利", 410),
+            ("联系手机 13912345678", 300),
+            ("邮箱 wang.ming@realmail.com", 190)
+        ]
+        let font = CTFontCreateWithName("PingFangSC-Regular" as CFString, 42, nil)
+        for (text, y) in lines {
+            let attrs: [NSAttributedString.Key: Any] = [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1.0)
+            ]
+            let attrStr = NSAttributedString(string: text, attributes: attrs)
+            let ctLine = CTLineCreateWithAttributedString(attrStr)
+            ctx.textPosition = CGPoint(x: 60, y: y)
+            CTLineDraw(ctLine, ctx)
+        }
+
+        let rawCGImage = try #require(ctx.makeImage())
+        let dest = try #require(CGImageDestinationCreateWithURL(inputURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        let exifProps: [CFString: Any] = [
+            kCGImagePropertyExifDictionary: [
+                kCGImagePropertyExifUserComment: "Sensitive Device Metadata"
+            ]
+        ]
+        CGImageDestinationAddImage(dest, rawCGImage, exifProps as CFDictionary)
+        #expect(CGImageDestinationFinalize(dest))
+
+        // Before sanitization, auditing the raw image must detect residual PII
+        let preLeaks = try ImagePIISanitizer.auditImageForResidualPII(at: inputURL)
+        #expect(!preLeaks.isEmpty)
+
+        // Run character-level Vision PII sanitizer
+        let report = try ImagePIISanitizer.sanitizeImage(at: inputURL, to: outputURL)
+        #expect(report.isClean)
+        #expect(report.residualPIILeaks.isEmpty)
+        #expect(report.redactedItems.count >= 3)
+
+        // Promo text must remain legible while PII tokens are gone
+        #expect(report.postAuditOCRText.contains("招商银行"))
+        #expect(report.postAuditOCRText.contains("100"))
+        #expect(!report.postAuditOCRText.contains("8492"))
+        #expect(!report.postAuditOCRText.contains("13912345678"))
+        #expect(!report.postAuditOCRText.contains("realmail.com"))
+
+        // Sensitive EXIF/GPS/TIFF metadata must be stripped on exported PNG
+        let outSource = try #require(CGImageSourceCreateWithURL(outputURL as CFURL, nil))
+        let outProps = CGImageSourceCopyPropertiesAtIndex(outSource, 0, nil) as? [CFString: Any]
+        let outExif = outProps?[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        #expect(outExif?[kCGImagePropertyExifUserComment] == nil)
+        #expect(outProps?[kCGImagePropertyGPSDictionary] == nil)
+        #expect(outProps?[kCGImagePropertyTIFFDictionary] == nil)
     }
 }

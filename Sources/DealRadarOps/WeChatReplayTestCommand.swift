@@ -2,7 +2,7 @@ import Darwin
 import DealRadarCore
 import Foundation
 
-extension DealRadarEvalMain {
+extension DealRadarOpsMain {
     private enum ReplayPoolEvent: Sendable {
         case triageCompleted(rejected: [WeChatMessageBundle], hits: [WeChatMessageBundle], failed: [WeChatMessageBundle])
         case extractionCompleted(
@@ -984,7 +984,7 @@ extension DealRadarEvalMain {
             .split(separator: ",")
             .compactMap { UUID(uuidString: String($0).trimmingCharacters(in: .whitespacesAndNewlines)) }
         guard !targetIDs.isEmpty else {
-            print("Usage: DealRadarEval recover-logs --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--dry-run]")
+            print("Usage: DealRadarOps recover-logs --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--dry-run]")
             exit(1)
         }
 
@@ -1115,7 +1115,7 @@ extension DealRadarEvalMain {
             .split(separator: ",")
             .compactMap { UUID(uuidString: String($0).trimmingCharacters(in: .whitespacesAndNewlines)) }
         guard !targetIDs.isEmpty else {
-            print("Usage: DealRadarEval recheck-deals --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--apply]")
+            print("Usage: DealRadarOps recheck-deals --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--apply]")
             exit(1)
         }
 

@@ -1,0 +1,152 @@
+{
+  "actionHallucinationRate" : 0,
+  "actionRecall" : 0.3333333333333333,
+  "avgLatencyMs" : 24888.113762599998,
+  "backend" : "cloudAPI:Qwen3.5-4B-8bit(off)",
+  "crossOfferPollutionRate" : 0,
+  "diagnostics" : [
+    {
+      "caseID" : "mo_single_card_rules_abc_01",
+      "expectedOfferCount" : 1,
+      "isInfraError" : false,
+      "latencyMs" : 14653.39075,
+      "matchedOfferCount" : 1,
+      "passed" : true,
+      "predictedOfferCount" : 1,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_single_multitier_cmb_02",
+      "expectedOfferCount" : 1,
+      "isInfraError" : false,
+      "latencyMs" : 18903.283917,
+      "matchedOfferCount" : 1,
+      "passed" : true,
+      "predictedOfferCount" : 1,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_two_banks_distinct_urls_03",
+      "expectedOfferCount" : 2,
+      "isInfraError" : false,
+      "latencyMs" : 29426.468708,
+      "matchedOfferCount" : 0,
+      "passed" : false,
+      "predictedOfferCount" : 2,
+      "reasons" : [
+        "offer#0 missing requiredLink 'https://example.invalid/r/boc5010'",
+        "offer#1 missing requiredLink 'https://example.invalid/r/cmb15tel'"
+      ]
+    },
+    {
+      "caseID" : "mo_bank_and_payment_codes_04",
+      "expectedOfferCount" : 2,
+      "isInfraError" : false,
+      "latencyMs" : 32469.575292,
+      "matchedOfferCount" : 1,
+      "passed" : false,
+      "predictedOfferCount" : 2,
+      "reasons" : [
+        "offer#1 missing requiredCode '支付宝冬日领8元红包'"
+      ]
+    },
+    {
+      "caseID" : "mo_three_offer_digest_05",
+      "expectedOfferCount" : 3,
+      "isInfraError" : false,
+      "latencyMs" : 41263.595458,
+      "matchedOfferCount" : 0,
+      "passed" : false,
+      "predictedOfferCount" : 3,
+      "reasons" : [
+        "offer#0 missing requiredLink 'https://example.invalid/r/icbc10k'",
+        "offer#1 missing requiredLink 'https://example.invalid/r/spdb3k20'",
+        "offer#2 missing requiredLink 'https://example.invalid/r/ysf6210'"
+      ]
+    },
+    {
+      "caseID" : "mo_mixed_positive_and_noise_06",
+      "expectedOfferCount" : 1,
+      "isInfraError" : false,
+      "latencyMs" : 27222.651625,
+      "matchedOfferCount" : 1,
+      "passed" : true,
+      "predictedOfferCount" : 1,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_airline_and_cardnetwork_07",
+      "expectedOfferCount" : 2,
+      "isInfraError" : false,
+      "latencyMs" : 33424.490042,
+      "matchedOfferCount" : 0,
+      "passed" : false,
+      "predictedOfferCount" : 2,
+      "reasons" : [
+        "offer#0 campaign target mismatch",
+        "offer#0 missing requiredLink 'https://example.invalid/r/ca2000m'",
+        "offer#1 missing requiredLink 'https://example.invalid/r/amex50usd'"
+      ]
+    },
+    {
+      "caseID" : "mo_pure_negative_chatter_08",
+      "expectedOfferCount" : 0,
+      "isInfraError" : false,
+      "latencyMs" : 11488.399292,
+      "matchedOfferCount" : 0,
+      "passed" : true,
+      "predictedOfferCount" : 0,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_single_card_steps_bocom_09",
+      "expectedOfferCount" : 1,
+      "isInfraError" : false,
+      "latencyMs" : 15404.315292,
+      "matchedOfferCount" : 1,
+      "passed" : true,
+      "predictedOfferCount" : 1,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_two_regional_offers_10",
+      "expectedOfferCount" : 2,
+      "isInfraError" : false,
+      "latencyMs" : 24624.96725,
+      "matchedOfferCount" : 0,
+      "passed" : false,
+      "predictedOfferCount" : 2,
+      "reasons" : [
+        "offer#0 missing requiredLink 'https://example.invalid/r/icbcsh20'",
+        "offer#1 missing requiredLink 'https://example.invalid/r/cmbsz15'"
+      ]
+    }
+  ],
+  "evaluatedCases" : 10,
+  "exactCountMatchRate" : 1,
+  "generatedAt" : "2026-12-13T10:27:20Z",
+  "infraErrorCount" : 0,
+  "infraErrorRate" : 0,
+  "matchedOffers" : 5,
+  "offerF1" : 0.3333333333333333,
+  "offerPrecision" : 0.3333333333333333,
+  "offerRecall" : 0.3333333333333333,
+  "overSplitRate" : 0,
+  "p50LatencyMs" : 25923.8094375,
+  "p95LatencyMs" : 37735.99802079999,
+  "reportType" : "multi_offer",
+  "totalCases" : 10,
+  "totalExpectedOffers" : 15,
+  "totalPredictedOffers" : 15,
+  "underSplitRate" : 0
+}
