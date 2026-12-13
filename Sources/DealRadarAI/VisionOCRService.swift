@@ -1,90 +1,41 @@
-import CoreGraphics
 import Foundation
-import ImageIO
-import Vision
 
+/// Convenience facade over single-pass `PosterVisionAnalyzer` for callers requesting flat OCR text or QR codes.
 public enum VisionOCRService {
-    /// Decodes a `CGImage` directly via ImageIO (cross-platform macOS + iOS, low memory footprint).
-    private static func loadCGImage(from url: URL) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return nil
-        }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    public static func analyzeImages(from imageURLs: [URL]) async -> [AnalyzedPosterImage] {
+        await PosterVisionAnalyzer.analyze(imageURLs: imageURLs)
     }
 
     public static func recognizeText(from imageURLs: [URL]) async -> String {
         guard !imageURLs.isEmpty else { return "" }
-        var segments: [String] = []
-        for url in imageURLs {
-            if let text = await recognizeText(from: url), !text.isEmpty {
-                segments.append(text)
-            }
-        }
-        return segments.joined(separator: "\n---\n")
+        let analyzed = await PosterVisionAnalyzer.analyze(imageURLs: imageURLs)
+        return analyzed
+            .map { $0.renderedText.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n---\n")
     }
 
     public static func recognizeText(from imageURL: URL) async -> String? {
-        guard let cgImage = loadCGImage(from: imageURL) else {
-            return nil
-        }
-
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let request = VNRecognizeTextRequest()
-                request.recognitionLevel = .accurate
-                request.usesLanguageCorrection = true
-                request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-
-                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-                do {
-                    try handler.perform([request])
-                    let lines = (request.results ?? []).compactMap { observation in
-                        observation.topCandidates(1).first?.string
-                    }
-                    continuation.resume(returning: lines.joined(separator: "\n"))
-                } catch {
-                    continuation.resume(returning: nil)
-                }
-            }
-        }
+        let analyzed = await PosterVisionAnalyzer.analyze(imageURL: imageURL)
+        let text = analyzed.renderedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
     }
 
-    /// Detects and decodes QR codes embedded inside pasted/received promotional images.
     public static func detectQRCodes(from imageURLs: [URL]) async -> [DetectedQRCode] {
         guard !imageURLs.isEmpty else { return [] }
+        let analyzed = await PosterVisionAnalyzer.analyze(imageURLs: imageURLs)
         var detected: [DetectedQRCode] = []
         var seenPayloads = Set<String>()
-
-        for url in imageURLs {
-            let payloads = await detectQRCodes(from: url)
-            for payload in payloads where !payload.isEmpty && !seenPayloads.contains(payload) {
-                seenPayloads.insert(payload)
-                detected.append(DetectedQRCode(payload: payload, imagePath: url.path))
+        for img in analyzed {
+            for qr in img.qrCodes where !qr.payload.isEmpty && seenPayloads.insert(qr.payload).inserted {
+                detected.append(qr.asDetectedQRCode)
             }
         }
         return detected
     }
 
     public static func detectQRCodes(from imageURL: URL) async -> [String] {
-        guard let cgImage = loadCGImage(from: imageURL) else {
-            return []
-        }
-
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let request = VNDetectBarcodesRequest()
-                request.symbologies = [.qr]
-                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-                do {
-                    try handler.perform([request])
-                    let payloads = (request.results ?? [])
-                        .compactMap { $0.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty }
-                    continuation.resume(returning: payloads)
-                } catch {
-                    continuation.resume(returning: [])
-                }
-            }
-        }
+        let analyzed = await PosterVisionAnalyzer.analyze(imageURL: imageURL)
+        return analyzed.qrCodes.map(\.payload)
     }
 }

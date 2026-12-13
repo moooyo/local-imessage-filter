@@ -65,6 +65,7 @@ public struct DealAnalysisInput: Sendable {
     public var sourceMessageID: String?
     public var userHint: String?
     public var feedbackExamples: [UserFeedbackExample]
+    public var document: NormalizedMessageDocument?
 
     public init(
         sender: String,
@@ -74,7 +75,8 @@ public struct DealAnalysisInput: Sendable {
         sourceKind: SourceKind = .messages,
         sourceMessageID: String? = nil,
         userHint: String? = nil,
-        feedbackExamples: [UserFeedbackExample] = []
+        feedbackExamples: [UserFeedbackExample] = [],
+        document: NormalizedMessageDocument? = nil
     ) {
         self.sender = sender
         self.text = text
@@ -84,6 +86,7 @@ public struct DealAnalysisInput: Sendable {
         self.sourceMessageID = sourceMessageID
         self.userHint = userHint
         self.feedbackExamples = feedbackExamples
+        self.document = document
     }
 }
 
@@ -217,6 +220,7 @@ public protocol OfferAIPipeline: Sendable {
     func testCloudConnection(settings: AppSettings, apiKey: String) async throws -> String
 
     func extractOCRAndQRCodes(from imageURLs: [URL]) async -> (ocrText: String, qrCodes: [DetectedQRCode])
+    func analyzePosterImages(from imageURLs: [URL]) async -> [AnalyzedPosterImage]
 
     func triageChunk(
         items: [(sender: String, text: String)],
@@ -268,6 +272,32 @@ public protocol OfferAIPipeline: Sendable {
 }
 
 public extension OfferAIPipeline {
+    func analyzePosterImages(from imageURLs: [URL]) async -> [AnalyzedPosterImage] {
+        guard !imageURLs.isEmpty else { return [] }
+        let (ocr, qrs) = await extractOCRAndQRCodes(from: imageURLs)
+        let firstPath = imageURLs.first?.path ?? ""
+        let spatialQRs = qrs.map {
+            SpatialQRCode(payload: $0.payload, box: NormalizedRect(x: 0, y: 0, width: 1, height: 1), imagePath: $0.imagePath)
+        }
+        return [
+            AnalyzedPosterImage(
+                imagePath: firstPath,
+                rawTextBoxes: [],
+                qrCodes: spatialQRs,
+                regions: ocr.isEmpty ? [] : [
+                    PosterLayoutRegion(
+                        index: 1,
+                        boundingBox: NormalizedRect(x: 0, y: 0, width: 1, height: 1),
+                        lines: ocr.components(separatedBy: .newlines),
+                        formattedText: ocr,
+                        boundQRCodes: spatialQRs
+                    )
+                ],
+                renderedText: ocr
+            )
+        ]
+    }
+
     func triageChunk(
         items: [(sender: String, text: String)],
         settings: AppSettings,

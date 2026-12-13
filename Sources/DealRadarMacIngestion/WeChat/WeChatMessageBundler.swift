@@ -111,6 +111,59 @@ public struct WeChatMessageBundle: Identifiable, Hashable, Sendable {
         return lines.joined(separator: "\n")
     }
 
+    /// Converts this WeChat bundle into a typed `NormalizedMessageDocument` preserving structured
+    /// articles, forwarded link cards, and quoted group replies for zero-LLM multi-card splitting.
+    public func toNormalizedDocument(analyzedImages: [AnalyzedPosterImage] = []) -> NormalizedMessageDocument {
+        let header: String = switch talkerCategory {
+        case .subscription: "【微信订阅号：\(talkerDisplayName)】"
+        case .group: "【微信群：\(talkerDisplayName)】"
+        case .direct: "【微信：\(talkerDisplayName)】"
+        }
+
+        let allMessages = contextMessages + messages
+        var blocks: [DocumentBlock] = []
+        blocks.reserveCapacity(allMessages.count)
+
+        for msg in allMessages {
+            let title = msg.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = msg.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = msg.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
+            let url = msg.cardURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sourceApp = (msg.sourceAppName != talkerDisplayName) ? msg.sourceAppName : nil
+
+            if let quoted = msg.quotedSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !quoted.isEmpty {
+                let reply = !text.isEmpty ? text : title
+                blocks.append(.wechatGroupQuote(quoted: quoted, reply: reply))
+            } else if msg.msgType == 49 && (!title.isEmpty || (url?.isEmpty == false)) {
+                if talkerCategory == .subscription {
+                    blocks.append(.wechatArticle(title: title, summary: summary, url: url, sourceApp: sourceApp))
+                } else {
+                    blocks.append(.wechatLinkCard(title: title, summary: summary, url: url, sourceApp: sourceApp))
+                }
+            } else if !text.isEmpty || !title.isEmpty || !summary.isEmpty {
+                let body = [title, summary, text]
+                    .filter { !$0.isEmpty }
+                    .reduce(into: [String]()) { acc, item in
+                        if !acc.contains(item) { acc.append(item) }
+                    }
+                    .joined(separator: "\n")
+                if !body.isEmpty {
+                    blocks.append(.plainText(body: body))
+                }
+            }
+        }
+
+        return NormalizedMessageDocument(
+            channelHeader: header,
+            sender: talkerDisplayName,
+            receivedAt: createTime,
+            sourceKind: .wechat,
+            sourceMessageID: primaryMessageID,
+            blocks: blocks,
+            analyzedImages: analyzedImages
+        )
+    }
+
     /// Talker-agnostic canonical payload across all constituent messages for Level-1 `contentHash` dedup.
     public var canonicalContentForHash: String {
         if messages.count == 1 {

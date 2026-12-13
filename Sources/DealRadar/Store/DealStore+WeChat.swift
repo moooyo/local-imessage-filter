@@ -1275,7 +1275,8 @@ extension DealStore {
             receivedAt: bundle.createTime,
             sourceKind: .wechat,
             sourceMessageID: bundle.primaryMessageID,
-            feedbackExamples: (try? await repository.retrieveFeedbackExamples(for: aiText)) ?? []
+            feedbackExamples: (try? await repository.retrieveFeedbackExamples(for: aiText)) ?? [],
+            document: bundle.toNormalizedDocument()
         )
 
         do {

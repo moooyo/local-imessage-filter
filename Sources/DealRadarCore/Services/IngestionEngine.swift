@@ -16,6 +16,7 @@ public struct RawIngestEnvelope: Sendable {
     public var companionSources: [AssociatedSource]
     public var contentHashOverride: String?
     public var allSourceMessageIDsForLog: [String]
+    public var document: NormalizedMessageDocument?
 
     public init(
         sender: String,
@@ -29,7 +30,8 @@ public struct RawIngestEnvelope: Sendable {
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil,
         companionSources: [AssociatedSource] = [],
         contentHashOverride: String? = nil,
-        allSourceMessageIDsForLog: [String] = []
+        allSourceMessageIDsForLog: [String] = [],
+        document: NormalizedMessageDocument? = nil
     ) {
         self.sender = sender
         self.text = text
@@ -43,6 +45,7 @@ public struct RawIngestEnvelope: Sendable {
         self.companionSources = companionSources
         self.contentHashOverride = contentHashOverride
         self.allSourceMessageIDsForLog = allSourceMessageIDsForLog
+        self.document = document
     }
 
     /// Resolves the canonical sender label, falling back to `sourceNote` or a default manual label when blank.
@@ -421,7 +424,8 @@ public final class IngestionEngine: Sendable {
             sourceKind: envelope.sourceKind,
             sourceMessageID: envelope.sourceMessageID,
             userHint: envelope.userHint,
-            feedbackExamples: feedback
+            feedbackExamples: feedback,
+            document: envelope.document
         )
 
         let results: [DealAnalysisResult]

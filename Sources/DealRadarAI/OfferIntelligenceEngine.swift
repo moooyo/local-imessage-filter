@@ -74,13 +74,27 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         try await cloudBackend.testConnection(settings: settings, apiKey: apiKey)
     }
 
-    // MARK: - OCR & QR Extraction
+    // MARK: - Single-Pass Vision Perception (OCR + QR + Spatial Layout Clustering)
+
+    public func analyzePosterImages(from imageURLs: [URL]) async -> [AnalyzedPosterImage] {
+        await PosterVisionAnalyzer.analyze(imageURLs: imageURLs)
+    }
 
     public func extractOCRAndQRCodes(from imageURLs: [URL]) async -> (ocrText: String, qrCodes: [DetectedQRCode]) {
         guard !imageURLs.isEmpty else { return ("", []) }
-        async let ocrTask = VisionOCRService.recognizeText(from: imageURLs)
-        async let qrTask = VisionOCRService.detectQRCodes(from: imageURLs)
-        return await (ocrTask, qrTask)
+        let analyzed = await PosterVisionAnalyzer.analyze(imageURLs: imageURLs)
+        let ocrText = analyzed
+            .map { $0.renderedText.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n---\n")
+        var seen = Set<String>()
+        var qrCodes: [DetectedQRCode] = []
+        for img in analyzed {
+            for qr in img.qrCodes where !qr.payload.isEmpty && seen.insert(qr.payload).inserted {
+                qrCodes.append(qr.asDetectedQRCode)
+            }
+        }
+        return (ocrText, qrCodes)
     }
 
     public static func combineOCRWithQRPayloads(ocrText: String, detectedQRCodes: [DetectedQRCode]) -> String {
@@ -181,18 +195,61 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
     ) async throws -> [DealAnalysisResult] {
         let activeMode = resolveActiveMode(settings: settings, overrideMode: overrideMode, hasImages: !input.imageURLs.isEmpty)
-        let (ocrText, detectedQRCodes): (String, [DetectedQRCode])
-        if let precomputedOCR {
-            (ocrText, detectedQRCodes) = precomputedOCR
+        let analyzedImages: [AnalyzedPosterImage]
+        let ocrText: String
+        let detectedQRCodes: [DetectedQRCode]
+        if let existingImages = input.document?.analyzedImages, !existingImages.isEmpty {
+            analyzedImages = existingImages
+            ocrText = input.document?.combinedOCRText ?? ""
+            detectedQRCodes = input.document?.allDetectedQRCodes ?? []
+        } else if let precomputedOCR {
+            analyzedImages = []
+            ocrText = precomputedOCR.ocrText
+            detectedQRCodes = precomputedOCR.qrCodes
+        } else if !input.imageURLs.isEmpty {
+            analyzedImages = await PosterVisionAnalyzer.analyze(imageURLs: input.imageURLs)
+            ocrText = analyzedImages
+                .map { $0.renderedText.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n---\n")
+            var seenQRs = Set<String>()
+            var collectedQRs: [DetectedQRCode] = []
+            for img in analyzedImages {
+                for qr in img.qrCodes where !qr.payload.isEmpty && seenQRs.insert(qr.payload).inserted {
+                    collectedQRs.append(qr.asDetectedQRCode)
+                }
+            }
+            detectedQRCodes = collectedQRs
         } else {
-            (ocrText, detectedQRCodes) = await extractOCRAndQRCodes(from: input.imageURLs)
+            analyzedImages = []
+            ocrText = ""
+            detectedQRCodes = []
         }
+
+        let document = DocumentPreprocessor.buildDocument(from: input, analyzedImages: analyzedImages)
+        let deterministicSegments = DocumentPreprocessor.deterministicSplitSegments(for: document)
 
         let parentFacts = GroundedMessageFacts.extract(
             input: input,
             ocrText: ocrText,
             detectedQRCodes: detectedQRCodes
         )
+
+        // Zero-LLM deterministic split path: structured WeChat cards (>=2) or geometrically independent
+        // spatial poster regions with 1-to-1 QR binding skip the 5-6s LLM `offer_split` round-trip entirely.
+        if deterministicSegments.count >= 2 {
+            let deterministicResults = await extractDeterministicSegments(
+                deterministicSegments,
+                parentInput: input,
+                parentOCRText: ocrText,
+                settings: settings,
+                activeMode: activeMode
+            )
+            if !deterministicResults.isEmpty {
+                return deterministicResults
+            }
+        }
+
         let rawSegments = await splitIntoOfferSegments(
             input: input,
             ocrText: ocrText,
@@ -382,6 +439,104 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
             return [fallback]
         }
         return results
+    }
+
+    /// Runs Stage-2 extraction concurrently across zero-LLM deterministic segments while preserving
+    /// exact 1-to-1 geometric QR/poster bindings (zero cross-offer QR bleed).
+    private func extractDeterministicSegments(
+        _ segments: [DeterministicOfferSegment],
+        parentInput: DealAnalysisInput,
+        parentOCRText: String,
+        settings: AppSettings,
+        activeMode: AIEngineMode
+    ) async -> [DealAnalysisResult] {
+        var ordered = Array<DealAnalysisResult?>(repeating: nil, count: segments.count)
+        let concurrency = (activeMode == .cloudAPI)
+            ? max(1, min(segments.count, settings.clampedCloudConcurrency))
+            : 1
+
+        func processSegment(_ seg: DeterministicOfferSegment) async -> DealAnalysisResult? {
+            let segInput = DealAnalysisInput(
+                sender: parentInput.sender,
+                text: seg.text,
+                imageURLs: [],
+                receivedAt: parentInput.receivedAt,
+                sourceKind: parentInput.sourceKind,
+                sourceMessageID: parentInput.sourceMessageID,
+                userHint: parentInput.userHint,
+                feedbackExamples: parentInput.feedbackExamples
+            )
+            do {
+                var res = try await self.analyze(
+                    input: segInput,
+                    settings: settings,
+                    overrideMode: activeMode,
+                    skipStage1Triage: true,
+                    precomputedOCR: (ocrText: "", qrCodes: seg.boundQRCodes)
+                )
+                guard res.isDeal else { return nil }
+                if res.ocrText.isEmpty && !parentOCRText.isEmpty {
+                    res.ocrText = parentOCRText
+                }
+                var coveredPaths = Set(res.actionEntries.compactMap(\.imagePath))
+                for qr in seg.boundQRCodes {
+                    let normQR = GroundedMessageFacts.normalizeURL(qr.payload)
+                    let alreadyPresent = res.actionEntries.contains {
+                        $0.kind == .qrCode && GroundedMessageFacts.normalizeURL($0.value) == normQR
+                    }
+                    if !alreadyPresent {
+                        res.actionEntries.append(ActionEntry(
+                            kind: .qrCode,
+                            label: "海报二维码",
+                            value: qr.payload,
+                            isShortURL: DeduplicationService.isShortURL(qr.payload),
+                            verifiedInSource: true,
+                            imagePath: qr.imagePath
+                        ))
+                    }
+                    coveredPaths.insert(qr.imagePath)
+                }
+                for path in seg.sourceImagePaths where !coveredPaths.contains(path) {
+                    res.actionEntries.append(ActionEntry(
+                        kind: .qrCode,
+                        label: "活动海报 / 扫码图",
+                        value: "",
+                        isShortURL: false,
+                        verifiedInSource: true,
+                        imagePath: path
+                    ))
+                    coveredPaths.insert(path)
+                }
+                return res
+            } catch {
+                return nil
+            }
+        }
+
+        if concurrency > 1 {
+            await withTaskGroup(of: (Int, DealAnalysisResult?).self) { group in
+                var nextIdx = 0
+                func enqueue() {
+                    guard nextIdx < segments.count else { return }
+                    let idx = nextIdx
+                    let seg = segments[idx]
+                    nextIdx += 1
+                    group.addTask {
+                        (idx, await processSegment(seg))
+                    }
+                }
+                for _ in 0..<concurrency { enqueue() }
+                for await (idx, res) in group {
+                    ordered[idx] = res
+                    enqueue()
+                }
+            }
+        } else {
+            for (idx, seg) in segments.enumerated() {
+                ordered[idx] = await processSegment(seg)
+            }
+        }
+        return ordered.compactMap { $0 }
     }
 
     // MARK: - Multi-Offer Split Gate & Helpers
