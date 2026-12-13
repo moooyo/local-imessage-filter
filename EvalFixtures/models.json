@@ -11,6 +11,16 @@
       "baselinePrefix": "apple_on_device"
     },
     {
+      "id": "qwen35-4b-4bit",
+      "displayName": "Qwen3.5-4B-4bit (off)",
+      "backend": "cloudAPI",
+      "provider": "openAICompatible",
+      "baseURL": "http://127.0.0.1:8000/v1",
+      "model": "Qwen3.5-4B-4bit",
+      "reasoningEffort": "off",
+      "concurrency": 2
+    },
+    {
       "id": "qwen35-4b",
       "displayName": "Qwen3.5-4B-8bit (off)",
       "backend": "cloudAPI",
