@@ -634,8 +634,14 @@ public enum IssuerRegistry {
 
     /// Extracts deterministic grounding evidence (official sender shortcode, `【signature】` headers, exact URLs)
     /// from raw message metadata and text before invoking the LLM.
-    public static func extractGroundingHints(sender: String, text: String, ocrText: String) -> MessageGroundingHints {
+    public static func extractGroundingHints(
+        sender: String,
+        text: String,
+        ocrText: String,
+        trustSenderAsOfficialAccount: Bool = false
+    ) -> MessageGroundingHints {
         let senderIssuer = matchSenderShortcode(sender)
+            ?? (trustSenderAsOfficialAccount ? matchKnownIssuer(rawIssuer: sender) : nil)
         let combined = "\(text)\n\(ocrText)"
 
         var signatures: [String] = []

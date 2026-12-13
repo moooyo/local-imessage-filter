@@ -9,7 +9,8 @@ public protocol AIInferenceBackend: Sendable {
     func triageChunkDiagnostics(
         items: [(sender: String, text: String)],
         settings: AppSettings,
-        recallExamples: [UserFeedbackExample]
+        recallExamples: [UserFeedbackExample],
+        channelProfile: ChannelProfile
     ) async -> TriageChunkOutcome
 
     func analyzeSingle(

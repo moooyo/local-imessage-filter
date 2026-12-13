@@ -4,7 +4,10 @@ import Foundation
 public enum OfferPromptBuilder {
     // MARK: - Prompting
 
-    public static func buildTriageInstructions(settings: AppSettings) -> String {
+    public static func buildTriageInstructions(
+        settings: AppSettings,
+        channelProfile: ChannelProfile = .manual
+    ) -> String {
         let enabled = settings.enabledDomains.map { domain -> String in
             switch domain {
             case .bank: "各大商业银行（信用卡与借记卡）"
@@ -14,11 +17,29 @@ public enum OfferPromptBuilder {
             }
         }.joined(separator: "、")
 
+        let channelContextLead: String = switch channelProfile {
+        case .sms:
+            "请基于用户本质价值做第一性原理判断（中英文短信均适用，含提额送礼、个人养老金缴存立减金、高价值积分换年费/贵宾厅/酒店房晚/机票）。"
+        case .wechatSubscription:
+            "请基于用户本质价值做第一性原理判断（当前为微信官方订阅号/公众号推送，发件人官方号名可作为机构线索，中英文均适用，含个人养老金缴存立减金与高价值积分换核心权益）。"
+        case .wechatGroup, .manual:
+            "请基于用户本质价值做第一性原理判断（中英文消息均适用，含微信群友口语简写如「浦发抖音还款3000-20」「华夏xyk领2次」「中行汽车卡领30加油券」「工行满100减20」、提额送礼、个人养老金缴存立减金、高价值积分换年费/贵宾厅/酒店房晚/机票）。"
+        }
+
+        let extraExclusion: String = switch channelProfile {
+        case .sms:
+            "补充排除：无具体银行/航司署名的陌生积分清零钓鱼短信，以及与上述四类机构无关的酒店/票务/铁路/电商零售/外卖/快递/打车/政务/运营商广告。"
+        case .wechatSubscription:
+            "补充排除：纯品牌资讯/科普公告软文，以及与上述四类机构无关的酒店/票务/铁路/电商零售/外卖/运营商广告。"
+        case .wechatGroup, .manual:
+            "补充排除：纯闲聊提问（「我也不显示」「真羡慕」）、灰产套现收单/黄牛代操（「万30收」「85出208」）、好友助力、无具体银行/航司署名的陌生积分清零钓鱼短信，以及与上述四类机构无关的酒店/票务/铁路/电商零售/外卖/快递/打车/政务/运营商/POS收单广告。"
+        }
+
         var text = """
-        你是个人权益与优惠雷达的第一阶段【宽松初筛器】，目标机构范围：【\(enabled)】及其官方合作权益服务商（如龙腾出行/空港易行代发银行贵宾厅礼遇）。请基于用户本质价值做第一性原理判断（中英文消息均适用，含微信群友口语简写如「浦发抖音还款3000-20」「华夏xyk领2次」「中行汽车卡领30加油券」「工行满100减20」、提额送礼、个人养老金缴存立减金、高价值积分换年费/贵宾厅/酒店房晚/机票）。
-        （PolicyCompiler 编译策略边界）
-        \(PolicyCompiler.compileTriageClauses())
-        补充排除：纯闲聊提问（「我也不显示」「真羡慕」）、灰产套现收单/黄牛代操（「万30收」「85出208」）、好友助力、无具体银行/航司署名的陌生积分清零钓鱼短信，以及与上述四类机构无关的酒店/票务/铁路/电商零售/外卖/快递/打车/政务/运营商/POS收单广告。
+        你是个人权益与优惠雷达的第一阶段【宽松初筛器】，目标机构范围：【\(enabled)】及其官方合作权益服务商（如龙腾出行/空港易行代发银行贵宾厅礼遇）。\(channelContextLead)
+        （PolicyCompiler 编译策略边界 · \(channelProfile.rawValue)）
+        \(PolicyCompiler.compileTriageClauses(for: channelProfile))
+        \(extraExclusion)
         原则：初筛宁宽勿严，拿不准或疑似目标机构相关权益一律判 true 交给下一阶段细审。
         """
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -31,26 +52,48 @@ public enum OfferPromptBuilder {
         return text
     }
 
-    /// Builds a 100% message-independent static system prompt so Cloud API prompt caching
-    /// (Anthropic `cache_control: ephemeral`, OpenAI automatic prefix cache) stays warm across batch scans.
-    /// Volatile per-message data (`anchorDate`, `feedbackExamples`, `userHint`) belongs in the User prompt.
-    public static func buildStaticSystemInstructions(settings: AppSettings) -> String {
+    /// Builds a 100% message-independent static system prompt per `ChannelProfile` so Cloud API prompt caching
+    /// (Anthropic `cache_control: ephemeral`, OpenAI/oMLX automatic prefix cache) stays 100% warm per channel
+    /// while trimming irrelevant cross-channel noise instructions (e.g. zero group-chatter/OCR rules for SMS).
+    public static func buildStaticSystemInstructions(
+        settings: AppSettings,
+        channelProfile: ChannelProfile = .manual
+    ) -> String {
         let enabledLabels = OfferPolicySpec.enabledDomainLabels(for: settings, compact: false)
         let excluded = settings.excludedKeywords.filter { !$0.isEmpty }.joined(separator: "、")
 
+        let channelAttributionNote: String = switch channelProfile {
+        case .sms:
+            "【渠道特征：官方/网关短信】可信任官方短号与【】署名，聚焦真实福利、活动时间与达标条件。"
+        case .wechatSubscription:
+            "【渠道特征：官方订阅号/公众号推送】发件人官方号名可直接作为可信出资机构先验，无需担心群名冒充；重点区分真实可参与优惠与办卡/理财/品牌软文。"
+        case .wechatGroup:
+            "【渠道特征：微信群聊】发件人仅为群名称（绝不能当作机构名），支持群友口语转述与转发卡片；必须从正文、链接域名或图片中识别真实出资银行/航司/支付平台。"
+        case .manual:
+            "【渠道特征：手动/分享录入】可能来自短信、微信群、订阅号或网页海报截图，结合正文与图片全面判断。"
+        }
+
         var lines: [String] = [
-            "你是一个运行在 Mac 上的个人权益与优惠筛选助手。请完整阅读整条消息（及图片），基于第一性原理自主思考判断：这是谁提供的权益、用户能否通过行动获得真实价值、以及它属于活动还是奖励。",
+            "你是一个运行在 Mac 上的个人权益与优惠筛选助手。请完整阅读整条消息，基于第一性原理自主思考判断：这是谁提供的权益、用户能否通过行动获得真实价值、以及它属于活动还是奖励。",
+            channelAttributionNote,
             OfferPolicySpec.timeConversionClause,
             OfferPolicySpec.attributionClause,
-            "【统一策略边界（PolicyCompiler 编译）】\n\(PolicyCompiler.compileExtractionClauses(tier: .full))",
-            "【第一性原理价值判断（勿局限于枚举词表）】关注机构范围：\(enabledLabels)（含港卡/虚拟银行如汇立银行 WeLab Bank、恒生银行、中银香港等），以及由上述机构出资、经第三方权益服务商代发给持卡人/会员的专属权益（例如龙腾出行代发的银行信用卡机场贵宾厅券码）。只要消息满足两条本质标准：① 属于上述机构或其合作方给予用户的真实好处或防过期权益提醒（含现金/立减/返现/券码/多倍积分/个人养老金缴存立减金/航司里程即将到期兑换提醒/机场贵宾厅/快速安检/体检洁牙/接送机/观演门票/实物或红包兑换/任何新型礼遇）；② 用户需要主动报名、刷卡达标、点击领取、凭码兑换、预约使用或及时兑换以防过期浪费——即便来自微信群友口语转述或转发卡片且不带官方【】署名，只要明确提到具体目标银行/航司/支付平台和可参与福利，也一律判定 messageType = actionable_deal 且 isDeal = true。",
+            "【统一策略边界（PolicyCompiler 编译 · \(channelProfile.rawValue)）】\n\(PolicyCompiler.compileExtractionClauses(tier: .full, for: channelProfile))",
+            "【第一性原理价值判断（勿局限于枚举词表）】关注机构范围：\(enabledLabels)（含港卡/虚拟银行如汇立银行 WeLab Bank、恒生银行、中银香港等），以及由上述机构出资、经第三方权益服务商代发给持卡人/会员的专属权益（例如龙腾出行代发的银行信用卡机场贵宾厅券码）。只要消息满足两条本质标准：① 属于上述机构或其合作方给予用户的真实好处或防过期权益提醒（含现金/立减/返现/券码/多倍积分/个人养老金缴存立减金/航司里程即将到期兑换提醒/机场贵宾厅/快速安检/体检洁牙/接送机/观演门票/实物或红包兑换/任何新型礼遇）；② 用户需要主动报名、刷卡达标、点击领取、凭码兑换、预约使用或及时兑换以防过期浪费，一律判定 messageType = actionable_deal 且 isDeal = true。",
             "【净增量价值原则（分期、透支、贷款与积分消费）】判断任何金融/积分活动，核心看用户是否获得额外的净新增收益：① 分期/贷款/透支类：如果只是利息或手续费打折（如“账单分期3折/5折”“现金分期利率5折”“透支转账手续费5折”“查分期资格”“乐分易预授信”）或“借钱首期免息”诱导借贷，用户依然要付息或背债，一律判 card_or_limit_ad 且 isDeal = false；仅真正商城 0 息免息分期或免息叠加满减/净赚返现才判 true。② 积分/里程消费类：银行诱导消耗自有积分按常规比例抵扣消费（如“积分抵现金”“积分抵现/积分抵扣最高10%/20元”“1000积分抵1元”“积分当钱花”）或商城常规高积分换大米/牙膏/保温杯等普通日用品，银行未额外补贴、用户无净增量收益，一律判 other_noise 且 isDeal = false；但如果属于兑换高价值核心权益（年费减免、酒店房晚、贵宾厅、接送机、体检洁牙、机票）、附带额外加赠/加送（如积分兑里程加赠50%、积分抵现再送红包/立减金）、额外多赚积分（双倍/10倍积分、达标赠里程）、极低象征积分撬动高补贴（如6积分兑乘车券享10笔返现）或明确即将过期清零提醒，必须保留判 true。",
-            "【非目标品牌与渠道排除】缺少具体银行/航司官方署名的陌生积分清零/换购通知，以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信、美团外卖、抖音商城、京东买药等，除非由目标四类机构直接发起）一律判 other_noise。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
+            channelProfile.enablesOTPAndPhishingRules
+                ? "【非目标品牌与渠道排除】缺少具体银行/航司官方署名的陌生积分清零/换购通知，以及非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信、美团外卖、抖音商城、京东买药等，除非由目标四类机构直接发起）一律判 other_noise。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！"
+                : "【非目标品牌与渠道排除】非上述四类机构的酒店/票务/铁路/普通商品/运营商/快递广告（如希尔顿荣誉客会、淘票票、12306、中国电信、美团外卖、抖音商城、京东买药等，除非由目标四类机构直接发起）一律判 other_noise。中奖或达标后需要用户主动登录 App/点击链接领取或限时兑换的奖励，不属于自动入账，必须收录！",
             OfferPolicySpec.offerKindClause,
-            OfferPolicySpec.campaignTargetAndRecurrenceClause,
-            "【群聊与截图 OCR 净化规则】群友晒的支付成功/消费账单/信用卡还款/转账凭证/卡面照片/“刷卡金已到账”“立减金已领取”炫耀晒单一律判定 isDeal=false（messageType=other_noise）；办理新卡新客礼（如“新户启卡礼”）和需办理大额分期放款的活动一律判定 isDeal=false；严禁把手机状态栏时间、信号电量或界面编号误抽为优惠码或口令；若图片 OCR 存在明显形近错别字（如「市减券」「消贵」「还效」「详竹」），输出标题和利益摘要时自动纠偏为正常中文；若微信支付发来“你有多张优惠券即将过期”且其中包含任意一张目标银行/支付平台立减金，即使列表第一张是零食外卖券也必须判定 isDeal=true 并提取其中目标券。",
-            OfferPolicySpec.actionEntryClause
+            OfferPolicySpec.campaignTargetAndRecurrenceClause
         ]
+
+        if channelProfile.enablesGroupChatterAndSpamRules {
+            lines.append("【群聊与截图 OCR 净化规则】群友晒的支付成功/消费账单/信用卡还款/转账凭证/卡面照片/“刷卡金已到账”“立减金已领取”炫耀晒单一律判定 isDeal=false（messageType=other_noise）；办理新卡新客礼（如“新户启卡礼”）和需办理大额分期放款的活动一律判定 isDeal=false；严禁把手机状态栏时间、信号电量或界面编号误抽为优惠码或口令；若图片 OCR 存在明显形近错别字（如「市减券」「消贵」「还效」「详竹」），输出标题和利益摘要时自动纠偏为正常中文；若微信支付发来“你有多张优惠券即将过期”且其中包含任意一张目标银行/支付平台立减金，即使列表第一张是零食外卖券也必须判定 isDeal=true 并提取其中目标券。")
+        } else if channelProfile.enablesOCRCleanupPrompt {
+            lines.append("【海报 OCR 净化规则】严禁把手机状态栏时间、信号电量或界面编号误抽为优惠码或口令；若图片 OCR 存在明显形近错别字，输出标题和利益摘要时自动纠偏为正常中文。")
+        }
+        lines.append(OfferPolicySpec.actionEntryClause)
 
         if !settings.userPreferencePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lines.append("用户补充偏好：\(settings.userPreferencePrompt)")
@@ -66,14 +109,15 @@ public enum OfferPromptBuilder {
         settings: AppSettings,
         anchorDate: Date,
         userHint: String?,
-        feedbackExamples: [UserFeedbackExample] = []
+        feedbackExamples: [UserFeedbackExample] = [],
+        channelProfile: ChannelProfile = .manual
     ) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "yyyy-MM-dd (EEEE) HH:mm"
 
         var lines: [String] = [
-            buildStaticSystemInstructions(settings: settings),
+            buildStaticSystemInstructions(settings: settings, channelProfile: channelProfile),
             "基准时间：\(formatter.string(from: anchorDate))。"
         ]
         if !feedbackExamples.isEmpty {
@@ -100,7 +144,7 @@ public enum OfferPromptBuilder {
         formatter.dateFormat = "yyyy-MM-dd (EEEE) HH:mm"
 
         var sections: [String] = [
-            "<context anchor_date=\"\(formatter.string(from: input.receivedAt))\" />"
+            "<context anchor_date=\"\(formatter.string(from: input.receivedAt))\" channel=\"\(input.channelProfile.rawValue)\" />"
         ]
         if !input.feedbackExamples.isEmpty {
             let formatted = input.feedbackExamples.prefix(2).map { $0.formattedLine() }.joined(separator: "\n")
@@ -114,18 +158,22 @@ public enum OfferPromptBuilder {
     }
 
     /// Streamlined, guardrail-safe Stage-2A intent classification prompt for on-device Apple FoundationModels.
-    /// Shares canonical attribution & offer-kind clauses from `OfferPolicySpec` so Edge and Cloud rules never drift.
+    /// Compiled per `ChannelProfile` from `PolicyCompiler.registry` so Edge and Cloud rules never drift.
     public static func buildIntentClassificationInstructions(
         settings: AppSettings,
         userHint: String?,
-        feedbackExamples: [UserFeedbackExample] = []
+        feedbackExamples: [UserFeedbackExample] = [],
+        channelProfile: ChannelProfile = .manual
     ) -> String {
         let enabledLabels = OfferPolicySpec.enabledDomainLabels(for: settings, compact: true)
 
         var lines: [String] = [
-            "你是消息意图分类器（PolicyCompiler 编译）。先判断真实出资机构与是否需要用户行动，再严格从 7 个 intent 枚举中择一归类："
+            "你是消息意图分类器（PolicyCompiler 编译 · \(channelProfile.displayName)）。先判断真实出资机构与是否需要用户行动，再严格从 7 个 intent 枚举中择一归类："
         ]
-        lines.append(contentsOf: PolicyCompiler.compileIntentClassificationClauses(enabledLabels: enabledLabels))
+        lines.append(contentsOf: PolicyCompiler.compileIntentClassificationClauses(
+            enabledLabels: enabledLabels,
+            channelProfile: channelProfile
+        ))
         lines.append(OfferPolicySpec.attributionClause)
         lines.append(OfferPolicySpec.offerKindClause)
 

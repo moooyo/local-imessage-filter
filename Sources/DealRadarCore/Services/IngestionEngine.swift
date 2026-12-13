@@ -9,6 +9,7 @@ public struct RawIngestEnvelope: Sendable {
     public var imageURLs: [URL]
     public var receivedAt: Date
     public var sourceKind: SourceKind
+    public var channelProfile: ChannelProfile
     public var sourceMessageID: String?
     public var userHint: String?
     public var sourceNote: String?
@@ -24,6 +25,7 @@ public struct RawIngestEnvelope: Sendable {
         imageURLs: [URL] = [],
         receivedAt: Date = Date(),
         sourceKind: SourceKind,
+        channelProfile: ChannelProfile? = nil,
         sourceMessageID: String? = nil,
         userHint: String? = nil,
         sourceNote: String? = nil,
@@ -38,6 +40,9 @@ public struct RawIngestEnvelope: Sendable {
         self.imageURLs = imageURLs
         self.receivedAt = receivedAt
         self.sourceKind = sourceKind
+        self.channelProfile = channelProfile
+            ?? document?.channelProfile
+            ?? ChannelProfile.infer(sourceKind: sourceKind, sourceMessageID: sourceMessageID, text: text)
         self.sourceMessageID = sourceMessageID
         self.userHint = userHint
         self.sourceNote = sourceNote
@@ -456,6 +461,7 @@ public final class IngestionEngine: Sendable {
             imageURLs: persistedURLs,
             receivedAt: envelope.receivedAt,
             sourceKind: envelope.sourceKind,
+            channelProfile: envelope.channelProfile,
             sourceMessageID: envelope.sourceMessageID,
             userHint: envelope.userHint,
             feedbackExamples: feedback,

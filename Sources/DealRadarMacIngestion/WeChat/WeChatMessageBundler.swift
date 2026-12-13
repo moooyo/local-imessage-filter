@@ -111,6 +111,14 @@ public struct WeChatMessageBundle: Identifiable, Hashable, Sendable {
         return lines.joined(separator: "\n")
     }
 
+    /// Canonical channel profile separating official subscription pushes from noisy group chats.
+    public var channelProfile: ChannelProfile {
+        switch talkerCategory {
+        case .subscription: .wechatSubscription
+        case .group, .direct: .wechatGroup
+        }
+    }
+
     /// Converts this WeChat bundle into a typed `NormalizedMessageDocument` preserving structured
     /// articles, forwarded link cards, and quoted group replies for zero-LLM multi-card splitting.
     public func toNormalizedDocument(analyzedImages: [AnalyzedPosterImage] = []) -> NormalizedMessageDocument {
@@ -158,6 +166,7 @@ public struct WeChatMessageBundle: Identifiable, Hashable, Sendable {
             sender: talkerDisplayName,
             receivedAt: createTime,
             sourceKind: .wechat,
+            channelProfile: channelProfile,
             sourceMessageID: primaryMessageID,
             blocks: blocks,
             analyzedImages: analyzedImages

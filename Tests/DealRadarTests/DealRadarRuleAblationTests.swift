@@ -185,9 +185,10 @@ struct DealRadarRuleAblationTests {
         // Case 3: Genuine positive deal whose title accidentally contains a gray-market phrase -> grayMarketSocialSpamReject = harmful_overfiltering
         let case3 = ExtractionEvalCase(
             id: "c_overfilter_spam",
-            sender: "95555",
+            sender: "羊毛群",
             text: "【招商银行】官方活动：好友助力领20元立减金，打开掌上生活领券。",
             receivedAt: now,
+            sourceKind: .wechat,
             expected: ExpectedOffer(
                 isDeal: true,
                 offerKind: .reward,
@@ -227,7 +228,7 @@ struct DealRadarRuleAblationTests {
                 text: caseItem.text,
                 imageFilePaths: [],
                 receivedAt: now,
-                sourceKind: .messages,
+                sourceKind: caseItem.sourceKind,
                 sourceMessageID: nil,
                 userHint: nil,
                 ocrText: "",

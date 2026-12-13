@@ -80,8 +80,9 @@ struct SafetyAndSemanticGateStageRule: OfferValidationRule {
             return
         }
 
-        // 8. Policy-gated semantic patch (universal): gray-market cashout/scalper & social-boost spam.
-        if context.policy.isEnabled(.grayMarketSocialSpamReject)
+        // 8. Policy-gated semantic patch (channel-scoped): gray-market cashout/scalper & social-boost spam.
+        if context.input.channelProfile.enablesGroupChatterAndSpamRules
+            && context.policy.isEnabled(.grayMarketSocialSpamReject)
             && OfferGuardPredicates.isGrayMarketOrSocialSpam(title: cleanTitleForGuard, sourceText: combinedSourceForGuard) {
             context.reject(
                 ruleID: PostValidationRuleGroup.grayMarketSocialSpamReject.rawValue,

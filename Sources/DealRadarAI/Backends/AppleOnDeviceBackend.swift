@@ -36,7 +36,8 @@ public struct AppleOnDeviceBackend: AIInferenceBackend {
     public func triageChunkDiagnostics(
         items: [(sender: String, text: String)],
         settings: AppSettings,
-        recallExamples: [UserFeedbackExample] = []
+        recallExamples: [UserFeedbackExample] = [],
+        channelProfile: ChannelProfile = .sms
     ) async -> TriageChunkOutcome {
         guard !items.isEmpty else { return TriageChunkOutcome(results: []) }
 
@@ -58,12 +59,12 @@ public struct AppleOnDeviceBackend: AIInferenceBackend {
         if llmItems.count == 1 {
             let baseSingle = OfferPromptBuilder.formatFencedBatchMessages(llmItems)
             let singleBody = recallTail.isEmpty ? baseSingle : "\(baseSingle)\n\n\(recallTail)"
-            finalResults[llmIndices[0]] = await singleTriage(text: singleBody, model: model, settings: settings)
+            finalResults[llmIndices[0]] = await singleTriage(text: singleBody, model: model, settings: settings, channelProfile: channelProfile)
             return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
 
-        let triageInstructions = OfferPromptBuilder.buildTriageInstructions(settings: settings)
-            + "\n逐条输出 `<msg id=\"1\">` 到 `<msg id=\"\(llmItems.count)\">` 每条短信的判定结果，不得遗漏任何编号。"
+        let triageInstructions = OfferPromptBuilder.buildTriageInstructions(settings: settings, channelProfile: channelProfile)
+            + "\n逐条输出 `<msg id=\"1\">` 到 `<msg id=\"\(llmItems.count)\">` 每条消息的判定结果，不得遗漏任何编号。"
         let baseBatch = OfferPromptBuilder.formatFencedBatchMessages(llmItems)
         let prompt = recallTail.isEmpty ? baseBatch : "\(baseBatch)\n\n\(recallTail)"
 
@@ -84,7 +85,7 @@ public struct AppleOnDeviceBackend: AIInferenceBackend {
                 } else {
                     fallbackItems += 1
                     let singleBody = OfferPromptBuilder.formatFencedBatchMessages([llmItems[pos]])
-                    finalResults[origIdx] = await singleTriage(text: singleBody, model: model, settings: settings)
+                    finalResults[origIdx] = await singleTriage(text: singleBody, model: model, settings: settings, channelProfile: channelProfile)
                 }
             }
             return TriageChunkOutcome(
@@ -95,7 +96,7 @@ public struct AppleOnDeviceBackend: AIInferenceBackend {
         } catch {
             for (pos, origIdx) in llmIndices.enumerated() {
                 let singleBody = OfferPromptBuilder.formatFencedBatchMessages([llmItems[pos]])
-                finalResults[origIdx] = await singleTriage(text: singleBody, model: model, settings: settings)
+                finalResults[origIdx] = await singleTriage(text: singleBody, model: model, settings: settings, channelProfile: channelProfile)
             }
             return TriageChunkOutcome(
                 results: finalResults.map { $0 ?? .success(false) },
@@ -108,9 +109,10 @@ public struct AppleOnDeviceBackend: AIInferenceBackend {
     private func singleTriage(
         text: String,
         model: SystemLanguageModel,
-        settings: AppSettings
+        settings: AppSettings,
+        channelProfile: ChannelProfile = .sms
     ) async -> Result<Bool, Error> {
-        let triageInstructions = OfferPromptBuilder.buildTriageInstructions(settings: settings)
+        let triageInstructions = OfferPromptBuilder.buildTriageInstructions(settings: settings, channelProfile: channelProfile)
         let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 16)
         do {
             let res: AFMTriageResult = try await respondWithGuardrailFallback(
@@ -158,7 +160,7 @@ public struct AppleOnDeviceBackend: AIInferenceBackend {
 
         // Stage 1: Ultra-fast Bool-only AI triage for single real-time text messages (~250ms).
         if !skipStage1Triage && input.imageURLs.isEmpty && (input.userHint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
-            let triageInstructions = OfferPromptBuilder.buildTriageInstructions(settings: settings)
+            let triageInstructions = OfferPromptBuilder.buildTriageInstructions(settings: settings, channelProfile: input.channelProfile)
             let fastOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 16)
             let triage: AFMTriageResult = try await respondWithGuardrailFallback(
                 model: model,
@@ -198,7 +200,8 @@ public struct AppleOnDeviceBackend: AIInferenceBackend {
         let intentInstructions = OfferPromptBuilder.buildIntentClassificationInstructions(
             settings: settings,
             userHint: input.userHint,
-            feedbackExamples: input.feedbackExamples
+            feedbackExamples: input.feedbackExamples,
+            channelProfile: input.channelProfile
         )
         let routeOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 180)
         let routed: AFMIntentAndKind = try await respondWithGuardrailFallback(
@@ -611,9 +614,15 @@ public struct ApplePCCBackend: AIInferenceBackend {
     public func triageChunkDiagnostics(
         items: [(sender: String, text: String)],
         settings: AppSettings,
-        recallExamples: [UserFeedbackExample] = []
+        recallExamples: [UserFeedbackExample] = [],
+        channelProfile: ChannelProfile = .sms
     ) async -> TriageChunkOutcome {
-        await onDeviceFallback.triageChunkDiagnostics(items: items, settings: settings, recallExamples: recallExamples)
+        await onDeviceFallback.triageChunkDiagnostics(
+            items: items,
+            settings: settings,
+            recallExamples: recallExamples,
+            channelProfile: channelProfile
+        )
     }
 
     public func analyzeSingle(

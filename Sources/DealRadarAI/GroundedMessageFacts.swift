@@ -129,10 +129,12 @@ public struct GroundedMessageFacts: Sendable {
         let issuerHints = IssuerRegistry.extractGroundingHints(
             sender: input.sender,
             text: input.text,
-            ocrText: ocrWithQR
+            ocrText: ocrWithQR,
+            trustSenderAsOfficialAccount: input.channelProfile.senderTrust == .officialAccountName
         )
         let isPureTx = precomputedIsPureTransaction ?? (
-            input.imageURLs.isEmpty
+            input.channelProfile.enablesPureTransactionShortCircuit
+                && input.imageURLs.isEmpty
                 && OfferGuardPredicates.isPureTransactionNotification(sender: input.sender, text: input.text)
         )
 

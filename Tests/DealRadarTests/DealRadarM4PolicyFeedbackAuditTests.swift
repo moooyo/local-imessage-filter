@@ -384,4 +384,87 @@ struct DealRadarM4PolicyFeedbackAuditTests {
         )
         #expect(undated == nil)
     }
+
+    @Test("Three-layer ChannelProfile adapts prompts per channel, trusts Official Account senders, and removes @chatroom hacks from Offer Kernel")
+    func channelAdaptivePromptsGroundingAndKernelIsolation() {
+        // 1. Inference across SMS, WeChat group, WeChat subscription, and manual
+        #expect(ChannelProfile.infer(sourceKind: .messages, text: "【招商银行】满100减20") == .sms)
+        #expect(ChannelProfile.infer(sourceKind: .wechat, sourceMessageID: "wx:123@chatroom:1", text: "群友爆料") == .wechatGroup)
+        #expect(ChannelProfile.infer(sourceKind: .wechat, sourceMessageID: "wx:gh_cmb:1", text: "周三五折") == .wechatSubscription)
+        #expect(ChannelProfile.infer(sourceKind: .wechat, text: "【微信订阅号：招商银行信用卡】本月活动") == .wechatSubscription)
+        #expect(ChannelProfile.infer(sourceKind: .manualPaste, text: "随便粘贴") == .manual)
+
+        // 2. Per-channel prompt trimming: SMS drops group chatter / OCR bloat; Subscription drops OTP/phishing/group chatter
+        let settings = AppSettings()
+        let smsPrompt = OfferPromptBuilder.buildStaticSystemInstructions(settings: settings, channelProfile: .sms)
+        let subPrompt = OfferPromptBuilder.buildStaticSystemInstructions(settings: settings, channelProfile: .wechatSubscription)
+        let groupPrompt = OfferPromptBuilder.buildStaticSystemInstructions(settings: settings, channelProfile: .wechatGroup)
+        #expect(smsPrompt.count < groupPrompt.count)
+        #expect(!smsPrompt.contains("群友晒"))
+        #expect(!smsPrompt.contains("手机状态栏"))
+        #expect(!subPrompt.contains("群友晒"))
+        #expect(!subPrompt.contains("验证码"))
+        #expect(groupPrompt.contains("群友晒"))
+
+        let smsTriage = OfferPromptBuilder.buildTriageInstructions(settings: settings, channelProfile: .sms)
+        let subTriage = OfferPromptBuilder.buildTriageInstructions(settings: settings, channelProfile: .wechatSubscription)
+        #expect(!smsTriage.contains("万30收"))
+        #expect(!subTriage.contains("验证码"))
+        #expect(!subTriage.contains("万30收"))
+
+        // 3. Official subscription account display name acts as a trusted issuer prior
+        let subInput = DealAnalysisInput(
+            sender: "招商银行信用卡",
+            text: "本周五10点抢50元美食代金券，满100元可用。",
+            sourceKind: .wechat,
+            channelProfile: .wechatSubscription
+        )
+        let subFacts = GroundedMessageFacts.extract(input: subInput, ocrText: "")
+        #expect(subFacts.issuerHints.senderIssuer?.canonicalName == "招商银行")
+        #expect(subFacts.isPureTransaction == false)
+
+        // 4. WeChat group sender is untrusted (even with a non-@chatroom message ID)
+        let groupInput = DealAnalysisInput(
+            sender: "羊毛情报小分队",
+            text: "发个优惠链接 https://example.invalid/promo",
+            sourceKind: .wechat,
+            channelProfile: .wechatGroup,
+            sourceMessageID: "custom-group-id-1"
+        )
+        let groupFacts = GroundedMessageFacts.extract(input: groupInput, ocrText: "")
+        #expect(groupFacts.issuerHints.senderIssuer == nil)
+        let validated = OfferValidationPipeline.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "reward",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "cny",
+            targetValue: 0,
+            tiersSummary: [],
+            rewardDescription: "",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.85,
+            reason: "test",
+            domainRaw: "bank",
+            issuerRaw: "羊毛情报小分队",
+            title: "优惠链接",
+            benefitSummary: "满100减20",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "",
+            rawTimeText: "",
+            codes: [],
+            links: ["https://example.invalid/promo"],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: groupInput,
+            ocrText: "",
+            settings: settings,
+            providerName: "test",
+            precomputedFacts: groupFacts
+        )
+        #expect(validated.isDeal == false)
+    }
 }

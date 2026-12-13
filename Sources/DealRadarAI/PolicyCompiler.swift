@@ -16,6 +16,12 @@ public struct PolicyRule: Codable, Equatable, Hashable, Sendable {
     public let compactClause: String
     public let fullClause: String
     public let minTier: PolicyPromptTier
+    /// Channels where this rule is compiled into prompts (defaults to all channels).
+    public let applicableChannels: Set<ChannelProfile>
+    /// Optional channel-specific compact wording replacing `compactClause` for cleaner per-channel prompts.
+    public let channelCompactClauses: [ChannelProfile: String]
+    /// Optional channel-specific full wording replacing `fullClause` for cleaner per-channel prompts.
+    public let channelFullClauses: [ChannelProfile: String]
     /// Expected fixture tags or `messageType` coverage labels verified by `DealRadarEval validate`.
     public let coverageIntents: [CanonicalMessageIntent]
 
@@ -25,6 +31,9 @@ public struct PolicyRule: Codable, Equatable, Hashable, Sendable {
         compactClause: String,
         fullClause: String,
         minTier: PolicyPromptTier = .compact,
+        applicableChannels: Set<ChannelProfile> = ChannelProfile.allProfiles,
+        channelCompactClauses: [ChannelProfile: String] = [:],
+        channelFullClauses: [ChannelProfile: String] = [:],
         coverageIntents: [CanonicalMessageIntent]? = nil
     ) {
         self.id = id
@@ -32,7 +41,19 @@ public struct PolicyRule: Codable, Equatable, Hashable, Sendable {
         self.compactClause = compactClause
         self.fullClause = fullClause
         self.minTier = minTier
+        self.applicableChannels = applicableChannels
+        self.channelCompactClauses = channelCompactClauses
+        self.channelFullClauses = channelFullClauses
         self.coverageIntents = coverageIntents ?? [intent]
+    }
+
+    public func resolvedClause(tier: PolicyPromptTier, channel: ChannelProfile) -> String {
+        switch tier {
+        case .compact:
+            return channelCompactClauses[channel] ?? compactClause
+        case .full:
+            return channelFullClauses[channel] ?? fullClause
+        }
     }
 }
 
@@ -86,7 +107,15 @@ public enum PolicyCompiler {
             id: "policy.reject_auto_credited_notice",
             intent: .autoCreditedNotice,
             compactClause: "返现/刷卡金/积分/里程已自动入账且无需主动领取、或群友晒单已到账 → auto_credited_notice (拒绝)",
-            fullClause: "【已自动入账通知】明确写明刷卡金、返现、积分或里程已自动入账/已发放至账户且无需用户再操作，或群聊晒单「已到账/已领取」，判 auto_credited_notice（isDeal=false）。"
+            fullClause: "【已自动入账通知】明确写明刷卡金、返现、积分或里程已自动入账/已发放至账户且无需用户再操作，或群聊晒单「已到账/已领取」，判 auto_credited_notice（isDeal=false）。",
+            channelCompactClauses: [
+                .sms: "返现/刷卡金/积分/里程已自动入账且无需主动领取的通知 → auto_credited_notice (拒绝)",
+                .wechatSubscription: "仅回顾活动已结束或奖励已自动入账无需操作的通知 → auto_credited_notice (拒绝)"
+            ],
+            channelFullClauses: [
+                .sms: "【已自动入账通知】明确写明刷卡金、返现、积分或里程已自动入账/已发放至账户且无需用户再领取或操作的通知，判 auto_credited_notice（isDeal=false）。",
+                .wechatSubscription: "【已自动入账/回顾通知】仅说明返现或积分已自动入账无需用户操作的通知，判 auto_credited_notice（isDeal=false）。"
+            ]
         ),
         PolicyRule(
             id: "policy.reject_insurance_or_wealth",
@@ -98,20 +127,34 @@ public enum PolicyCompiler {
             id: "policy.reject_routine_points_and_noise",
             intent: .otherNoise,
             compactClause: "普通消费扣款/余额账单/验证码、常规自有积分抵现或商城换购、运营商流量、非目标品牌促销、灰产收单/助力水贴 → other_noise (拒绝)",
-            fullClause: "【噪音与常规扣分】普通刷卡消费/入账/余额/账单/还款提醒、验证码、无净增量补贴的常规积分抵现或商城兑换、运营商流量推广、普通零售/电商促销、POS收单广告及灰产收券/好友助力水贴，判 other_noise（isDeal=false）。"
+            fullClause: "【噪音与常规扣分】普通刷卡消费/入账/余额/账单/还款提醒、验证码、无净增量补贴的常规积分抵现或商城兑换、运营商流量推广、普通零售/电商促销、POS收单广告及灰产收券/好友助力水贴，判 other_noise（isDeal=false）。",
+            channelCompactClauses: [
+                .sms: "普通消费扣款/余额账单/还款提醒/验证码/取件码、常规自有积分抵现或商城换购、运营商流量、无署名钓鱼短信及非目标品牌促销 → other_noise (拒绝)",
+                .wechatSubscription: "付款成功/消费扣款/账单还款通知、纯品牌资讯软文、无净增量补贴的常规自有积分抵现或商城换购、以及非目标品牌促销 → other_noise (拒绝)"
+            ],
+            channelFullClauses: [
+                .sms: "【短信噪音与常规扣分】普通刷卡消费/入账/余额/账单/还款/约定还款提醒、验证码、取件码、无净增量补贴的常规积分抵现或商城换购、运营商流量推广、无具体银行/航司署名的陌生积分清零短信及非目标品牌促销，判 other_noise（isDeal=false）。",
+                .wechatSubscription: "【订阅号非优惠通知与常规扣分】微信支付或银行官方号推送的付款成功/消费扣款/已享立减交易凭证/账单还款通知、纯品牌动态与科普软文、无净增量补贴的常规积分抵现或商城换购、以及非目标品牌促销，判 other_noise（isDeal=false）。"
+            ]
         )
     ]
 
+    /// Returns only the rules applicable to `channelProfile`.
+    public static func rules(for channelProfile: ChannelProfile) -> [PolicyRule] {
+        registry.filter { $0.applicableChannels.contains(channelProfile) }
+    }
+
     /// Compiles compact Stage-1 Triage boundary lines grouped into explicit `true` (keep) and `false` (reject)
-    /// blocks directly from `PolicyCompiler.registry`.
-    public static func compileTriageClauses() -> String {
-        let keep = registry
+    /// blocks directly from `PolicyCompiler.registry`, tailored for `channelProfile`.
+    public static func compileTriageClauses(for channelProfile: ChannelProfile = .manual) -> String {
+        let scoped = rules(for: channelProfile)
+        let keep = scoped
             .filter { $0.intent == .actionableDeal }
-            .map { "- \($0.compactClause)" }
+            .map { "- \($0.resolvedClause(tier: .compact, channel: channelProfile))" }
             .joined(separator: "\n")
-        let reject = registry
+        let reject = scoped
             .filter { $0.intent != .actionableDeal }
-            .map { "- \($0.compactClause)" }
+            .map { "- \($0.resolvedClause(tier: .compact, channel: channelProfile))" }
             .joined(separator: "\n")
         return """
         【判 true（保留）】
@@ -122,26 +165,43 @@ public enum PolicyCompiler {
     }
 
     /// Compiles StateRouter positive & negative classification clauses from the declarative registry.
-    public static func compileRouterClauses(tier: PolicyPromptTier = .compact) -> String {
-        registry.map { rule in
-            let text = (tier == .compact) ? rule.compactClause : rule.fullClause
+    public static func compileRouterClauses(
+        tier: PolicyPromptTier = .compact,
+        for channelProfile: ChannelProfile = .manual
+    ) -> String {
+        rules(for: channelProfile).map { rule in
+            let text = rule.resolvedClause(tier: tier, channel: channelProfile)
             return "- [\(rule.id)] \(text)"
         }.joined(separator: "\n")
     }
 
-    /// Compiles full Stage-2 Extraction policy clauses from the declarative registry.
-    public static func compileExtractionClauses(tier: PolicyPromptTier = .full) -> String {
-        registry.map { rule in
-            let text = (tier == .compact) ? rule.compactClause : rule.fullClause
+    /// Compiles full Stage-2 Extraction policy clauses from the declarative registry for `channelProfile`.
+    public static func compileExtractionClauses(
+        tier: PolicyPromptTier = .full,
+        for channelProfile: ChannelProfile = .manual
+    ) -> String {
+        rules(for: channelProfile).map { rule in
+            let text = rule.resolvedClause(tier: tier, channel: channelProfile)
             return "- \(text)"
         }.joined(separator: "\n")
     }
 
     /// Compiles the 7-way `AFMMessageIntent` classification rules for Apple On-Device 3B directly from
-    /// `PolicyCompiler.registry` with zero redundant lines (preserving 8K-context attention budget).
-    public static func compileIntentClassificationClauses(enabledLabels: String) -> [String] {
+    /// `PolicyCompiler.registry` tailored to `channelProfile` with zero redundant lines.
+    public static func compileIntentClassificationClauses(
+        enabledLabels: String,
+        channelProfile: ChannelProfile = .manual
+    ) -> [String] {
         func clause(for id: String) -> String {
-            registry.first(where: { $0.id == id })?.compactClause ?? ""
+            registry.first(where: { $0.id == id })?.resolvedClause(tier: .compact, channel: channelProfile) ?? ""
+        }
+        let noiseSuffix: String = switch channelProfile {
+        case .sms:
+            "（含无具体银行/航司官方署名的陌生积分兑换通知）。"
+        case .wechatSubscription:
+            "（含纯品牌科普资讯软文与常规积分商城兑换）。"
+        case .wechatGroup, .manual:
+            "（含微信群闲聊/提问/交易支付或还款晒单截图、无具体银行/航司署名的陌生积分兑换）。"
         }
         return [
             "1. actionableDeal：真实出资机构属于【\(enabledLabels)】（含港卡/虚拟银行，及龙腾出行/空港易行等代发银行贵宾厅，或正文明示银行App如掌上生活/工银e生活并给出券码/链接）：① \(clause(for: "policy.actionable_reward_direct"))；② \(clause(for: "policy.actionable_campaign_task"))；③ \(clause(for: "policy.actionable_completion_manual_claim"))（含个人养老金缴存立减金、0息免息叠加立减、积分加赠与官方券/里程到期提醒）。",
@@ -150,7 +210,7 @@ public enum PolicyCompiler {
             "4. autoCreditedNotice：\(clause(for: "policy.reject_auto_credited_notice"))（需凭码兑换或主动领取的达标通知属于 actionableDeal）。",
             "5. insuranceOrWealth：\(clause(for: "policy.reject_insurance_or_wealth"))。",
             "6. nonTargetBrandPromo：非四类目标机构的商品或服务促销，如电信运营商（中国电信/移动/联通）、POS收单机构（星驿付/中付/银盛/拉卡拉）、外卖餐饮（美团外卖）、零售药房与电商商城（京东买药/抖音商城）、酒店（希尔顿）、票务（淘票票）、铁路（12306）。只有明确写美团支付/京东支付/抖音支付才属支付平台。",
-            "7. routinePointsOrAccountNoise：\(clause(for: "policy.reject_routine_points_and_noise"))（含微信群闲聊/提问/交易支付或还款晒单截图、无具体银行/航司署名的陌生积分兑换）。"
+            "7. routinePointsOrAccountNoise：\(clause(for: "policy.reject_routine_points_and_noise"))\(noiseSuffix)"
         ]
     }
 
