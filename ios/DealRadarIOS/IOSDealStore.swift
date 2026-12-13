@@ -56,6 +56,14 @@ public final class IOSDealStore {
             }
         }
     }
+    public var sortOrder: DealSortOrder = .newest {
+        didSet {
+            if oldValue != sortOrder {
+                restartRewardsObservation(debounced: false)
+                restartCampaignsObservation(debounced: false)
+            }
+        }
+    }
     public var sourceFilter: DealSourceFilter? {
         didSet {
             if oldValue != sourceFilter {
@@ -327,7 +335,7 @@ public final class IOSDealStore {
         let query = DealListQuery(
             destination: .pendingRewards,
             searchQuery: rewardsSearchQuery,
-            sortOrder: .expiringSoon,
+            sortOrder: sortOrder,
             sourceFilter: sourceFilter,
             regionFilter: regionFilter
         )
@@ -350,7 +358,7 @@ public final class IOSDealStore {
         let query = DealListQuery(
             destination: .activeCampaigns,
             searchQuery: campaignsSearchQuery,
-            sortOrder: .newest,
+            sortOrder: sortOrder,
             sourceFilter: sourceFilter,
             regionFilter: regionFilter
         )
@@ -362,12 +370,7 @@ public final class IOSDealStore {
             do {
                 for try await rows in repository.observeDealSummaries(query: query) {
                     if Task.isCancelled { break }
-                    self?.activeCampaignSummaries = rows.sorted { lhs, rhs in
-                        if lhs.progressFraction != rhs.progressFraction {
-                            return lhs.progressFraction > rhs.progressFraction
-                        }
-                        return lhs.discoveredAt > rhs.discoveredAt
-                    }
+                    self?.activeCampaignSummaries = rows
                 }
             } catch {}
         }

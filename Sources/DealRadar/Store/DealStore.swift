@@ -134,7 +134,7 @@ public final class DealStore {
             }
         }
     }
-    public var sortOrder: DealSortOrder = .expiringSoon {
+    public var sortOrder: DealSortOrder = .newest {
         didSet {
             if oldValue != sortOrder {
                 restartDealSummariesObservation(debounced: false)

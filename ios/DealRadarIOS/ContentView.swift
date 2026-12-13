@@ -361,6 +361,21 @@ private struct IOSFilterToolbarMenu: View {
                 }
             }
 
+            Menu("排序：\(store.sortOrder.displayName)") {
+                ForEach(DealSortOrder.allCases) { order in
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        store.sortOrder = order
+                    } label: {
+                        if store.sortOrder == order {
+                            Label(order.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(order.displayName)
+                        }
+                    }
+                }
+            }
+
             if hasActiveFilter {
                 Divider()
                 Button("清除筛选", role: .destructive) {

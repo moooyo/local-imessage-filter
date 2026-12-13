@@ -1035,15 +1035,15 @@ public enum SidebarDestination: Hashable, Sendable {
 }
 
 public enum DealSortOrder: String, CaseIterable, Identifiable, Sendable {
-    case expiringSoon
     case newest
+    case expiringSoon
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .expiringSoon: "即将过期优先"
         case .newest: "最新发现优先"
+        case .expiringSoon: "即将过期优先"
         }
     }
 }

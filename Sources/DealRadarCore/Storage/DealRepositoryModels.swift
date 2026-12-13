@@ -530,7 +530,7 @@ public struct DealListQuery: Equatable, Hashable, Sendable {
     public init(
         destination: SidebarDestination = .pendingRewards,
         searchQuery: String = "",
-        sortOrder: DealSortOrder = .expiringSoon,
+        sortOrder: DealSortOrder = .newest,
         sourceFilter: DealSourceFilter? = nil,
         regionFilter: DealRegionFilter = .all,
         offerKindFilter: OfferKind? = nil,
