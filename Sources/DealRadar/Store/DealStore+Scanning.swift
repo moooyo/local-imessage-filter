@@ -141,358 +141,56 @@ extension DealStore {
 
                 scanProgress = ScanProgress(total: messages.count, completed: 0, newlyFound: 0, isPaused: false, statusLabel: "正在扫描")
 
-                var foundCount = 0
-                var analyzedCount = 0
-                var skippedCount = 0
-                var failedCount = 0
-                var consecutiveFailures = 0
-
-                let persistedProcessed = await repository.loadProcessedNonFailedKeys()
-                let dealKeys = await repository.loadDealDeduplicationKeys()
-                let dealMessageIDs = dealKeys.messageIDs
-                let dealHashes = dealKeys.contentHashes
-
-                var toAnalyze: [IncomingMessage] = []
-                for message in messages {
-                    let hash = DeduplicationService.contentHash(text: message.text, imagePaths: message.attachmentPaths)
-                    let inDeals = dealMessageIDs.contains(message.sourceMessageID) || dealHashes.contains(hash)
-                    let inProcessedLogs = persistedProcessed.messageIDs.contains(message.sourceMessageID) || persistedProcessed.contentHashes.contains(hash)
-                    let shouldSkip: Bool = switch mode {
-                    case .unscannedAndFailed: inDeals || inProcessedLogs
-                    case .includeNotDeals: inDeals
-                    case .full: false
-                    }
-                    if shouldSkip {
-                        skippedCount += 1
-                    } else {
-                        toAnalyze.append(message)
-                    }
-                }
-                scanProgress?.completed = skippedCount
-
-                let settingsSnapshot = settings
-                let pipeline = aiPipeline
-                let feedbackStore = SemanticFeedbackStore(repository: repository)
-                let providerFallback = activeEngineLabel
-                let maxConcurrency: Int = switch settingsSnapshot.aiEngineMode {
-                case .appleOnDevice: 2
-                case .applePCC: 3
-                case .cloudAPI: settingsSnapshot.clampedCloudConcurrency
-                }
-
-                if settingsSnapshot.aiEngineMode == .appleOnDevice || settingsSnapshot.aiEngineMode == .cloudAPI {
-                    // Decoupled unified concurrency pool: Stage-1 dense/compact batch triage and Stage-2 full
-                    // extraction share all worker slots so high-speed LAN/Cloud APIs stay 100% saturated
-                    // with zero head-of-line blocking when multiple deals hit in the same batch.
-                    enum BatchPoolEvent: Sendable {
-                        case triageCompleted(
-                            rejected: [IncomingMessage],
-                            hits: [IncomingMessage],
-                            failures: [(IncomingMessage, Error)]
-                        )
-                        case extractionCompleted(IncomingMessage, Result<DealAnalysisResult, Error>)
-                    }
-
-                    let isCloudMode = settingsSnapshot.aiEngineMode == .cloudAPI
-                    let batchMaxCount = isCloudMode ? settingsSnapshot.clampedCloudBatchSize : 6
-                    let batchMaxChars = isCloudMode ? settingsSnapshot.cloudBatchMaxChars : 1200
-
-                    let textOnlyMessages = toAnalyze.filter { $0.attachmentPaths.isEmpty }
-                    let imageMessages = toAnalyze.filter { !$0.attachmentPaths.isEmpty }
-
-                    let triageChunks: [[IncomingMessage]] = TriageBatchChunker.makeDenseChunks(
-                        items: textOnlyMessages,
-                        maxCount: batchMaxCount,
-                        maxChars: batchMaxChars,
-                        textLength: { $0.text.count }
+                let envelopes: [RawIngestEnvelope] = messages.map { message in
+                    RawIngestEnvelope(
+                        sender: message.sender,
+                        text: message.text,
+                        imageURLs: message.attachmentPaths.map { URL(fileURLWithPath: $0) },
+                        receivedAt: message.date,
+                        sourceKind: .messages,
+                        sourceMessageID: message.sourceMessageID
                     )
-
-                    await withTaskGroup(of: BatchPoolEvent.self) { group in
-                        var nextChunkIndex = 0
-                        var pendingStage2: [IncomingMessage] = imageMessages
-                        var activeTasks = 0
-                        var lastProgressFlush = Date.distantPast
-
-                        func enqueueExtraction(_ message: IncomingMessage, into group: inout TaskGroup<BatchPoolEvent>) {
-                            activeTasks += 1
-                            group.addTask {
-                                let input = DealAnalysisInput(
-                                    sender: message.sender,
-                                    text: message.text,
-                                    imageURLs: message.attachmentPaths.map { URL(fileURLWithPath: $0) },
-                                    receivedAt: message.date,
-                                    sourceKind: .messages,
-                                    sourceMessageID: message.sourceMessageID
-                                )
-                                do {
-                                    let res = try await pipeline.analyze(input: input, settings: settingsSnapshot, skipStage1Triage: true)
-                                    return .extractionCompleted(message, .success(res))
-                                } catch {
-                                    return .extractionCompleted(message, .failure(error))
-                                }
-                            }
-                        }
-
-                        func enqueueTriageChunk(_ chunk: [IncomingMessage], into group: inout TaskGroup<BatchPoolEvent>) {
-                            activeTasks += 1
-                            group.addTask {
-                                let triageItems = chunk.map { (sender: $0.sender, text: $0.text) }
-                                let recallExamples = (try? await feedbackStore.retrieveTriageRecallExamples(
-                                    for: chunk.map(\.text),
-                                    limit: 2
-                                )) ?? []
-                                let verdicts = await pipeline.triageChunk(
-                                    items: triageItems,
-                                    settings: settingsSnapshot,
-                                    recallExamples: recallExamples
-                                ).results
-
-                                var rejected: [IncomingMessage] = []
-                                var hits: [IncomingMessage] = []
-                                var failures: [(IncomingMessage, Error)] = []
-                                for (message, verdict) in zip(chunk, verdicts) {
-                                    switch verdict {
-                                    case .success(false): rejected.append(message)
-                                    case .success(true): hits.append(message)
-                                    case .failure(let err): failures.append((message, err))
-                                    }
-                                }
-                                return .triageCompleted(rejected: rejected, hits: hits, failures: failures)
-                            }
-                        }
-
-                        func fillPool(into group: inout TaskGroup<BatchPoolEvent>) {
-                            while activeTasks < maxConcurrency {
-                                // Prioritize Stage-2 extractions so discovered deals stream into the UI immediately.
-                                if !pendingStage2.isEmpty {
-                                    let nextMsg = pendingStage2.removeFirst()
-                                    enqueueExtraction(nextMsg, into: &group)
-                                } else if nextChunkIndex < triageChunks.count {
-                                    let chunk = triageChunks[nextChunkIndex]
-                                    nextChunkIndex += 1
-                                    enqueueTriageChunk(chunk, into: &group)
-                                } else {
-                                    break
-                                }
-                            }
-                        }
-
-                        fillPool(into: &group)
-
-                        while let event = await group.next() {
-                            activeTasks -= 1
-                            var foundNewDeal = false
-
-                            switch event {
-                            case .triageCompleted(let rejected, let hits, let failures):
-                                if !rejected.isEmpty || !hits.isEmpty {
-                                    consecutiveFailures = 0
-                                }
-                                if !rejected.isEmpty {
-                                    analyzedCount += rejected.count
-                                    let now = Date()
-                                    let rejectedLogs: [ScanLogEntry] = rejected.map { message in
-                                        let baseText = message.text.isEmpty ? "[图片] \(message.attachmentPaths.count) 张" : message.text
-                                        let snippet = baseText.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                                        return ScanLogEntry(
-                                            timestamp: now,
-                                            messageDate: message.date,
-                                            sourceKind: .messages,
-                                            sender: message.sender,
-                                            sourceMessageID: message.sourceMessageID,
-                                            contentHash: DeduplicationService.contentHash(text: message.text, imagePaths: message.attachmentPaths),
-                                            snippet: String(snippet.prefix(120)),
-                                            rawText: message.text,
-                                            imageFilePaths: message.attachmentPaths,
-                                            outcome: .notDeal,
-                                            aiReason: "批量快筛判定为非目标优惠",
-                                            errorMessage: nil,
-                                            providerName: providerFallback,
-                                            linkedDealID: nil
-                                        )
-                                    }
-                                    try? await repository.upsertScanLogs(rejectedLogs)
-                                    if selectedDestination == .scanLog {
-                                        let visibleRejected = rejectedLogs.filter { matchesCurrentScanLogFilters($0) }
-                                        if !visibleRejected.isEmpty {
-                                            scanLogs.insert(contentsOf: visibleRejected, at: 0)
-                                            if scanLogs.count > 500 {
-                                                scanLogs = Array(scanLogs.prefix(500))
-                                            }
-                                        }
-                                    }
-                                }
-                                for (message, err) in failures {
-                                    analyzedCount += 1
-                                    failedCount += 1
-                                    consecutiveFailures += 1
-                                    _ = await applyAnalysisResult(
-                                        .failure(err),
-                                        for: message,
-                                        notifyUser: false,
-                                        fallbackProviderName: providerFallback,
-                                        deferLogUIRefresh: selectedDestination != .scanLog,
-                                        suppressGlobalErrorBanner: consecutiveFailures < 5
-                                    )
-                                }
-                                if !hits.isEmpty {
-                                    pendingStage2.append(contentsOf: hits)
-                                }
-
-                            case .extractionCompleted(let message, let result):
-                                analyzedCount += 1
-                                switch result {
-                                case .success:
-                                    consecutiveFailures = 0
-                                case .failure:
-                                    failedCount += 1
-                                    consecutiveFailures += 1
-                                }
-                                let found = await applyAnalysisResult(
-                                    result,
-                                    for: message,
-                                    notifyUser: false,
-                                    fallbackProviderName: providerFallback,
-                                    deferLogUIRefresh: selectedDestination != .scanLog,
-                                    suppressGlobalErrorBanner: consecutiveFailures < 5
-                                )
-                                if found {
-                                    foundCount += 1
-                                    foundNewDeal = true
-                                    if selectedDealID == nil {
-                                        syncSelectionWithFilteredList()
-                                    }
-                                }
-                            }
-
-                            let now = Date()
-                            if foundNewDeal || now.timeIntervalSince(lastProgressFlush) >= 0.25 || (skippedCount + analyzedCount) == messages.count {
-                                scanProgress?.completed = skippedCount + analyzedCount
-                                scanProgress?.newlyFound = foundCount
-                                lastProgressFlush = now
-                            }
-
-                            if Task.isCancelled {
-                                group.cancelAll()
-                                break
-                            }
-                            while scanProgress?.isPaused == true {
-                                if Task.isCancelled { break }
-                                try? await Task.sleep(for: .milliseconds(200))
-                            }
-                            if Task.isCancelled {
-                                group.cancelAll()
-                                break
-                            }
-
-                            fillPool(into: &group)
-                            await Task.yield()
-                        }
-                    }
-                } else {
-                    await withTaskGroup(of: (IncomingMessage, Result<DealAnalysisResult, Error>).self) { group in
-                        var nextIndex = 0
-
-                        while nextIndex < toAnalyze.count || !group.isEmpty {
-                            if Task.isCancelled {
-                                group.cancelAll()
-                                break
-                            }
-                            while scanProgress?.isPaused == true {
-                                if Task.isCancelled { break }
-                                try? await Task.sleep(for: .milliseconds(200))
-                            }
-                            if Task.isCancelled {
-                                group.cancelAll()
-                                break
-                            }
-
-                            var activeWorkers = 0
-                            while activeWorkers < maxConcurrency && nextIndex < toAnalyze.count {
-                                let message = toAnalyze[nextIndex]
-                                nextIndex += 1
-                                activeWorkers += 1
-                                let input = DealAnalysisInput(
-                                    sender: message.sender,
-                                    text: message.text,
-                                    imageURLs: message.attachmentPaths.map { URL(fileURLWithPath: $0) },
-                                    receivedAt: message.date,
-                                    sourceKind: .messages,
-                                    sourceMessageID: message.sourceMessageID
-                                )
-                                group.addTask {
-                                    do {
-                                        let res = try await pipeline.analyze(input: input, settings: settingsSnapshot)
-                                        return (message, .success(res))
-                                    } catch {
-                                        return (message, .failure(error))
-                                    }
-                                }
-                            }
-
-                            var lastProgressFlush = Date.distantPast
-                            while let (message, result) = await group.next() {
-                                analyzedCount += 1
-                                switch result {
-                                case .success: consecutiveFailures = 0
-                                case .failure:
-                                    failedCount += 1
-                                    consecutiveFailures += 1
-                                }
-                                let found = await applyAnalysisResult(
-                                    result,
-                                    for: message,
-                                    notifyUser: false,
-                                    fallbackProviderName: providerFallback,
-                                    deferLogUIRefresh: selectedDestination != .scanLog,
-                                    suppressGlobalErrorBanner: consecutiveFailures < 5
-                                )
-                                if found { foundCount += 1 }
-
-                                let now = Date()
-                                if found || now.timeIntervalSince(lastProgressFlush) >= 0.25 || (skippedCount + analyzedCount) == messages.count {
-                                    scanProgress?.completed = skippedCount + analyzedCount
-                                    scanProgress?.newlyFound = foundCount
-                                    lastProgressFlush = now
-                                }
-
-                                if Task.isCancelled {
-                                    group.cancelAll()
-                                    break
-                                }
-                                while scanProgress?.isPaused == true {
-                                    if Task.isCancelled { break }
-                                    try? await Task.sleep(for: .milliseconds(200))
-                                }
-                                if Task.isCancelled {
-                                    group.cancelAll()
-                                    break
-                                }
-
-                                if nextIndex < toAnalyze.count {
-                                    let nextMessage = toAnalyze[nextIndex]
-                                    nextIndex += 1
-                                    let nextInput = DealAnalysisInput(
-                                        sender: nextMessage.sender,
-                                        text: nextMessage.text,
-                                        imageURLs: nextMessage.attachmentPaths.map { URL(fileURLWithPath: $0) },
-                                        receivedAt: nextMessage.date,
-                                        sourceKind: .messages,
-                                        sourceMessageID: nextMessage.sourceMessageID
-                                    )
-                                    group.addTask {
-                                        do {
-                                            let res = try await pipeline.analyze(input: nextInput, settings: settingsSnapshot)
-                                            return (nextMessage, .success(res))
-                                        } catch {
-                                            return (nextMessage, .failure(error))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
+
+                let summary = await ingestionEngine.ingestBatch(
+                    envelopes,
+                    rescanMode: mode,
+                    settings: settings,
+                    fallbackProviderName: activeEngineLabel,
+                    isPaused: { [weak self] in
+                        await MainActor.run { self?.scanProgress?.isPaused == true }
+                    },
+                    onProgress: { [weak self] progress in
+                        await MainActor.run {
+                            guard let self else { return }
+                            self.scanProgress?.completed = progress.completed
+                            self.scanProgress?.newlyFound = progress.newlyFound
+                            if progress.newlyFound > 0 && self.selectedDealID == nil {
+                                self.syncSelectionWithFilteredList()
+                            }
+                            if self.settings.aiEngineMode == .cloudAPI,
+                               progress.consecutiveFailures >= 5,
+                               let errText = progress.lastErrorDescription {
+                                self.globalErrorBanner = "信息扫描失败：\(errText)"
+                            }
+                            if !progress.newlyLoggedEntries.isEmpty {
+                                let newFailures = progress.newlyLoggedEntries.filter { $0.outcome == .failed }.count
+                                if newFailures > 0 && self.selectedDestination != .scanLog {
+                                    self.failedScanLogsCount += newFailures
+                                }
+                                if self.selectedDestination == .scanLog {
+                                    let visible = progress.newlyLoggedEntries.filter { self.matchesCurrentScanLogFilters($0) }
+                                    if !visible.isEmpty {
+                                        self.scanLogs.insert(contentsOf: visible, at: 0)
+                                        if self.scanLogs.count > 500 {
+                                            self.scanLogs = Array(self.scanLogs.prefix(500))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                )
 
                 await reloadScanLogsFromDisk()
 
@@ -503,20 +201,19 @@ extension DealStore {
                     }
                 }
 
-                let finalFound = scanProgress?.newlyFound ?? 0
                 scanProgress = nil
-                let failedSuffix = failedCount > 0 ? "（\(failedCount) 条失败，可在扫描记录重扫）" : ""
-                let summary: String
-                if Task.isCancelled {
-                    summary = "已取消扫描：分析 \(analyzedCount) 条，发现 \(finalFound) 条优惠\(failedSuffix)"
-                } else if skippedCount > 0 && analyzedCount == 0 {
-                    summary = "共 \(skippedCount) 条均已扫描过，如需重跑请选「含此前判定非优惠项」或「全量重新分析」"
-                } else if skippedCount > 0 {
-                    summary = "扫描完成：分析 \(analyzedCount) 条（跳过 \(skippedCount) 条已扫），发现 \(finalFound) 条优惠\(failedSuffix)"
+                let failedSuffix = summary.failed > 0 ? "（\(summary.failed) 条失败，可在扫描记录重扫）" : ""
+                let toastText: String
+                if summary.wasCancelled {
+                    toastText = "已取消扫描：分析 \(summary.analyzed) 条，发现 \(summary.newlyFound) 条优惠\(failedSuffix)"
+                } else if summary.skipped > 0 && summary.analyzed == 0 {
+                    toastText = "共 \(summary.skipped) 条均已扫描过，如需重跑请选「含此前判定非优惠项」或「全量重新分析」"
+                } else if summary.skipped > 0 {
+                    toastText = "扫描完成：分析 \(summary.analyzed) 条（跳过 \(summary.skipped) 条已扫），发现 \(summary.newlyFound) 条优惠\(failedSuffix)"
                 } else {
-                    summary = "扫描完成：分析 \(analyzedCount) 条，发现 \(finalFound) 条优惠\(failedSuffix)"
+                    toastText = "扫描完成：分析 \(summary.analyzed) 条，发现 \(summary.newlyFound) 条优惠\(failedSuffix)"
                 }
-                showToast(summary)
+                showToast(toastText)
             } catch {
                 scanProgress = nil
                 globalErrorBanner = "读取信息失败：\(error.localizedDescription)"
@@ -535,118 +232,24 @@ extension DealStore {
                 return
             }
             scanProgress = ScanProgress(total: targets.count, completed: 0, newlyFound: 0, isPaused: false, statusLabel: "正在重试失败项")
-            let settingsSnapshot = settings
-            let pipeline = aiPipeline
-            let maxConcurrency: Int = switch settingsSnapshot.aiEngineMode {
-            case .appleOnDevice: 2
-            case .applePCC: 3
-            case .cloudAPI: min(12, settingsSnapshot.clampedCloudConcurrency)
-            }
 
-            var resolvedCount = 0
-            var newlyFoundCount = 0
-            var stillFailedCount = 0
-            var completedCount = 0
-
-            await withTaskGroup(of: (ScanLogEntry, Result<DealAnalysisResult, Error>).self) { group in
-                var nextIdx = 0
-                func enqueueNext(into group: inout TaskGroup<(ScanLogEntry, Result<DealAnalysisResult, Error>)>) {
-                    guard nextIdx < targets.count else { return }
-                    let entry = targets[nextIdx]
-                    nextIdx += 1
-                    let input = DealAnalysisInput(
-                        sender: entry.sender,
-                        text: entry.rawText,
-                        imageURLs: entry.imageFilePaths.map { URL(fileURLWithPath: $0) },
-                        receivedAt: entry.effectiveMessageDate,
-                        sourceKind: entry.sourceKind,
-                        sourceMessageID: entry.sourceMessageID
-                    )
-                    group.addTask {
-                        do {
-                            let res = try await pipeline.analyze(input: input, settings: settingsSnapshot, skipStage1Triage: true)
-                            return (entry, .success(res))
-                        } catch {
-                            return (entry, .failure(error))
-                        }
+            let summary = await ingestionEngine.retryFailedScanLogs(
+                targets,
+                settings: settings,
+                onProgress: { [weak self] progress in
+                    await MainActor.run {
+                        self?.scanProgress?.completed = progress.completed
+                        self?.scanProgress?.newlyFound = progress.newlyFound
                     }
                 }
-
-                for _ in 0..<min(maxConcurrency, targets.count) {
-                    enqueueNext(into: &group)
-                }
-
-                while let (entry, outcome) = await group.next() {
-                    completedCount += 1
-                    var updated = entry
-                    switch outcome {
-                    case .success(let result):
-                        resolvedCount += 1
-                        updated.aiReason = result.reason
-                        updated.errorMessage = nil
-                        updated.providerName = result.providerName
-                        if result.isDeal {
-                            let envelope = RawIngestEnvelope(
-                                sender: entry.sender,
-                                text: entry.rawText,
-                                imageURLs: entry.imageFilePaths.map { URL(fileURLWithPath: $0) },
-                                receivedAt: entry.effectiveMessageDate,
-                                sourceKind: entry.sourceKind,
-                                sourceMessageID: entry.sourceMessageID
-                            )
-                            let retryOptions = IngestOptions(
-                                enableURLMetadataEnrichment: false,
-                                enableMultiOfferSplit: false,
-                                enableGrayZoneJudge: true,
-                                enableFeedbackMemory: false,
-                                duplicatePolicy: .mergeIntoExisting,
-                                persistAttachments: true,
-                                recordScanLog: false,
-                                skipStage1Triage: true,
-                                mutationOrigin: .localIngestion,
-                                notifyUser: false,
-                                fallbackProviderName: result.providerName
-                            )
-                            let ingested = await ingestionEngine.persistAnalyzedResults(
-                                [result],
-                                envelope: envelope,
-                                persistedImagePaths: entry.imageFilePaths,
-                                settings: settingsSnapshot,
-                                options: retryOptions
-                            )
-                            newlyFoundCount += ingested.insertedDeals.count
-                            updated.aiReason = ingested.logReason.isEmpty ? result.reason : ingested.logReason
-                            updated.linkedDealID = ingested.primaryLinkedDealID
-                            if !ingested.persistedImagePaths.isEmpty {
-                                updated.imageFilePaths = ingested.persistedImagePaths
-                            }
-                            updated.outcome = .archived
-                        } else {
-                            updated.outcome = .notDeal
-                        }
-                        try? await repository.upsertScanLog(updated)
-                    case .failure(let err):
-                        stillFailedCount += 1
-                        updated.errorMessage = err.localizedDescription
-                        try? await repository.upsertScanLog(updated)
-                    }
-
-                    scanProgress?.completed = completedCount
-                    scanProgress?.newlyFound = newlyFoundCount
-                    if Task.isCancelled {
-                        group.cancelAll()
-                        break
-                    }
-                    enqueueNext(into: &group)
-                }
-            }
+            )
 
             await reloadScanLogsFromDisk()
             if selectedDestination == .failedLogs {
                 syncSelectionWithFilteredList()
             }
             scanProgress = nil
-            showToast("重试完成：成功 \(resolvedCount) 条（新收录 \(newlyFoundCount) 条），仍失败 \(stillFailedCount) 条")
+            showToast("重试完成：成功 \(summary.resolved) 条（新收录 \(summary.newlyFound) 条），仍失败 \(summary.stillFailed) 条")
         }
     }
 

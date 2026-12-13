@@ -380,64 +380,6 @@ extension DealStore {
         )
     }
 
-    func applyAnalysisResult(
-        _ outcome: Result<DealAnalysisResult, Error>,
-        for message: IncomingMessage,
-        notifyUser: Bool,
-        fallbackProviderName: String,
-        deferLogUIRefresh: Bool = false,
-        suppressGlobalErrorBanner: Bool = false
-    ) async -> Bool {
-        let envelope = RawIngestEnvelope(
-            sender: message.sender,
-            text: message.text,
-            imageURLs: message.attachmentPaths.map { URL(fileURLWithPath: $0) },
-            receivedAt: message.date,
-            sourceKind: .messages,
-            sourceMessageID: message.sourceMessageID
-        )
-
-        switch outcome {
-        case .success(let result):
-            var options = IngestOptions.liveMessages
-            options.notifyUser = notifyUser
-            options.fallbackProviderName = fallbackProviderName
-            let ingested = await ingestionEngine.persistAnalyzedResults(
-                [result],
-                envelope: envelope,
-                persistedImagePaths: [],
-                settings: settings,
-                options: options
-            )
-            if notifyUser && settings.notifyNewDeals {
-                for deal in ingested.insertedDeals {
-                    notifications.notifyNewDeal(deal)
-                }
-            }
-            if !deferLogUIRefresh {
-                appendVisibleScanLog(ingested.scanLogEntry)
-            }
-            return !ingested.insertedDeals.isEmpty
-
-        case .failure(let error):
-            let failedEntry = await ingestionEngine.recordFailedScanLog(
-                for: envelope,
-                persistedImagePaths: message.attachmentPaths,
-                errorDescription: error.localizedDescription,
-                providerName: fallbackProviderName
-            )
-            if !deferLogUIRefresh {
-                appendVisibleScanLog(failedEntry)
-            } else {
-                failedScanLogsCount += 1
-            }
-            if settings.aiEngineMode == .cloudAPI && !suppressGlobalErrorBanner {
-                globalErrorBanner = error.localizedDescription
-            }
-            return false
-        }
-    }
-
     func processIncomingMessage(_ message: IncomingMessage, rescanMode: RescanMode, notifyUser: Bool) async -> MessageProcessOutcome {
         if await shouldSkipMessage(message, rescanMode: rescanMode) {
             return .skipped

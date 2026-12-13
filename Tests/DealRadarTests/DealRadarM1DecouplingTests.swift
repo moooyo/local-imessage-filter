@@ -252,4 +252,150 @@ struct DealRadarM1DecouplingTests {
         #expect(cgQR != nil)
         #expect(cgQR?.width ?? 0 >= 150)
     }
+
+    @Test("IngestionEngine.ingestBatch skips already-processed messages, runs Stage-1 triage with recall injection + Stage-2 extraction, and retries failed ScanLogEntries")
+    func ingestionEngineBatchPoolAndFailedLogRetry() async throws {
+        let (repo, dir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Seed one rescued False Negative so Stage-1 batch triage receives recallExamples
+        try await repo.recordAIFeedback(AIFeedbackRecord(
+            snippet: "【平安银行】专属加油满200立减25元优惠券开放领取",
+            isDeal: true,
+            issuerName: "平安银行",
+            domain: .bank,
+            offerKind: .reward,
+            correctionKind: .rescuedFalseNegative,
+            failedStage: .triage
+        ))
+
+        // Seed one already-processed non-failed log so .unscannedAndFailed skips it
+        try await repo.upsertScanLog(ScanLogEntry(
+            sourceKind: .messages,
+            sender: "95555",
+            sourceMessageID: "already-scanned-1",
+            contentHash: DeduplicationService.contentHash(text: "验证码 123456", imagePaths: []),
+            snippet: "验证码 123456",
+            rawText: "验证码 123456",
+            outcome: .notDeal,
+            aiReason: "历史已扫描"
+        ))
+
+        actor BatchMockState {
+            var observedRecallCount = 0
+            var failFirstExtract = true
+            func recordRecall(_ count: Int) { observedRecallCount = max(observedRecallCount, count) }
+            func consumeFailFirst() -> Bool {
+                if failFirstExtract {
+                    failFirstExtract = false
+                    return true
+                }
+                return false
+            }
+        }
+
+        final class BatchMockPipeline: OfferAIPipeline {
+            let state = BatchMockState()
+            func checkAppleAIAvailability() -> AppleAIAvailabilityStatus { .unavailable(reason: "mock") }
+            func isApplePCCAvailable() -> Bool { false }
+            func testCloudConnection(settings: AppSettings, apiKey: String) async throws -> String { "OK" }
+            func extractOCRAndQRCodes(from imageURLs: [URL]) async -> (ocrText: String, qrCodes: [DetectedQRCode]) { ("", []) }
+
+            func triageChunk(
+                items: [(sender: String, text: String)],
+                settings: AppSettings,
+                overrideMode: AIEngineMode?,
+                recallExamples: [UserFeedbackExample]
+            ) async -> TriageChunkOutcome {
+                await state.recordRecall(recallExamples.count)
+                return TriageChunkOutcome(results: items.map { item in
+                    .success(item.text.contains("满200立减25") || item.text.contains("满5000返50"))
+                })
+            }
+
+            func analyze(
+                input: DealAnalysisInput,
+                settings: AppSettings,
+                overrideMode: AIEngineMode?,
+                skipStage1Triage: Bool,
+                precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
+            ) async throws -> DealAnalysisResult {
+                if input.text.contains("满5000返50"), await state.consumeFailFirst() {
+                    throw NSError(domain: "BatchMock", code: 503, userInfo: [NSLocalizedDescriptionKey: "Temporary 503"])
+                }
+                return DealAnalysisResult(
+                    isDeal: true,
+                    offerKind: .reward,
+                    confidence: 0.95,
+                    reason: "Batch extracted deal",
+                    issuerName: input.text.contains("平安") ? "平安银行" : "招商银行",
+                    domain: .bank,
+                    title: input.text.contains("平安") ? "加油满200立减25元券" : "消费满5000返50元刷卡金",
+                    benefitSummary: input.text.contains("平安") ? "满200立减25元" : "满5000返50元",
+                    providerName: "BatchMock"
+                )
+            }
+
+            func analyzeMultiple(
+                input: DealAnalysisInput,
+                settings: AppSettings,
+                overrideMode: AIEngineMode?,
+                precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
+            ) async throws -> [DealAnalysisResult] { [] }
+            func judgeSameOffer(candidate: DealItem, existing: DealItem, settings: AppSettings) async -> Bool { false }
+            func analyzeProgressUpdate(campaign: DealItem, text: String, imageURLs: [URL], settings: AppSettings) async throws -> ProgressUpdateResult {
+                ProgressUpdateResult(currentValue: nil, targetValue: nil, isCompleted: false, summaryNote: "")
+            }
+            func analyzeMileageSnapshot(account: MileageAccount, text: String, interceptedJSONBlobs: [String], imageURLs: [URL], settings: AppSettings) async -> ParsedMileageSnapshot {
+                ParsedMileageSnapshot()
+            }
+            func replayFinalize(snapshot: RawExtractionSnapshot, settings: AppSettings, policy: PostValidationPolicy) -> DealAnalysisResult {
+                DealAnalysisResult(isDeal: false, offerKind: .reward, confidence: 0, reason: "", issuerName: "", domain: .bank, title: "", benefitSummary: "")
+            }
+        }
+
+        let pipeline = BatchMockPipeline()
+        let engine = IngestionEngine(repository: repo, aiPipeline: pipeline)
+        var settings = AppSettings()
+        settings.aiEngineMode = .cloudAPI
+        settings.cloudConcurrency = 4
+
+        let envelopes = [
+            RawIngestEnvelope(sender: "95555", text: "验证码 123456", sourceKind: .messages, sourceMessageID: "already-scanned-1"),
+            RawIngestEnvelope(sender: "1069", text: "快递已放入丰巢柜", sourceKind: .messages, sourceMessageID: "noise-1"),
+            RawIngestEnvelope(sender: "95511", text: "【平安银行】本周加油满200立减25元券开放领取", sourceKind: .messages, sourceMessageID: "deal-1"),
+            RawIngestEnvelope(sender: "95555", text: "【招商银行】本月消费满5000返50元刷卡金", sourceKind: .messages, sourceMessageID: "deal-flaky-2")
+        ]
+
+        let summary = await engine.ingestBatch(
+            envelopes,
+            rescanMode: .unscannedAndFailed,
+            settings: settings,
+            fallbackProviderName: "BatchMock"
+        )
+
+        #expect(summary.total == 4)
+        #expect(summary.skipped == 1)
+        #expect(summary.analyzed == 3)
+        #expect(summary.newlyFound == 1)
+        #expect(summary.failed == 1)
+        #expect(summary.wasCancelled == false)
+        #expect(await pipeline.state.observedRecallCount >= 1)
+
+        // Verify the failed scan log is recorded and recovered cleanly by retryFailedScanLogs
+        let failedLogs = try await repo.loadAllScanLogs(limit: 20).filter { $0.outcome == .failed }
+        #expect(failedLogs.count == 1)
+        #expect(failedLogs[0].sourceMessageID == "deal-flaky-2")
+
+        let retrySummary = await engine.retryFailedScanLogs(failedLogs, settings: settings)
+        #expect(retrySummary.total == 1)
+        #expect(retrySummary.resolved == 1)
+        #expect(retrySummary.newlyFound == 1)
+        #expect(retrySummary.stillFailed == 0)
+
+        let remainingFailed = try await repo.loadAllScanLogs(limit: 20).filter { $0.outcome == .failed }
+        #expect(remainingFailed.isEmpty)
+        let allDeals = try await repo.loadAllDeals()
+        #expect(allDeals.count == 2)
+    }
 }
