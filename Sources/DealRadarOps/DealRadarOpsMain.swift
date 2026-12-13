@@ -37,8 +37,8 @@ public struct DealRadarOpsMain {
         Usage:
           DealRadarOps wechat-replay [--from ISO8601] [--limit N] [--concurrency N] [--write-live]
           DealRadarOps wechat-cleanup [--apply]
-          DealRadarOps recover-logs --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--dry-run]
-          DealRadarOps recheck-deals --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--apply]
+          DealRadarOps recover-logs --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--api-key KEY] [--dry-run]
+          DealRadarOps recheck-deals --ids <uuid1,uuid2,...> [--base-url URL] [--model MODEL] [--api-key KEY] [--apply]
         """
         print(usage)
     }
