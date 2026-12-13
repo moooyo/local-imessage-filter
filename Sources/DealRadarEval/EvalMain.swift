@@ -1493,6 +1493,7 @@ public struct DealRadarEvalMain {
 
             print("Harvest Summary (db=\(dbURL.path))")
             print("  Feedback records read : \(result.totalRecordsRead)")
+            print("  Cascade disagreements : \(result.cascadeDisagreementsRead)")
             print("  Harvested draft cases : \(result.cases.count)")
             print("  Skipped duplicates    : \(result.skippedDuplicateCount)")
             print("  Skipped empty         : \(result.skippedEmptyCount)")

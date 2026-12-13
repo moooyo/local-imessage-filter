@@ -2,9 +2,10 @@ import CryptoKit
 import DealRadarCore
 import Foundation
 
-/// Outcome of harvesting `AIFeedbackRecord` entries into PII-clean draft `ExtractionEvalCase` fixtures.
+/// Outcome of harvesting `AIFeedbackRecord` and `CascadeDisagreementRecord` entries into PII-clean draft `ExtractionEvalCase` fixtures.
 public struct EvalHarvestResult: Equatable, Sendable {
     public let totalRecordsRead: Int
+    public let cascadeDisagreementsRead: Int
     public let cases: [ExtractionEvalCase]
     public let skippedEmptyCount: Int
     public let skippedDuplicateCount: Int
@@ -13,6 +14,7 @@ public struct EvalHarvestResult: Equatable, Sendable {
 
     public init(
         totalRecordsRead: Int,
+        cascadeDisagreementsRead: Int = 0,
         cases: [ExtractionEvalCase],
         skippedEmptyCount: Int,
         skippedDuplicateCount: Int,
@@ -20,6 +22,7 @@ public struct EvalHarvestResult: Equatable, Sendable {
         residualPIIDetails: [String]
     ) {
         self.totalRecordsRead = totalRecordsRead
+        self.cascadeDisagreementsRead = cascadeDisagreementsRead
         self.cases = cases
         self.skippedEmptyCount = skippedEmptyCount
         self.skippedDuplicateCount = skippedDuplicateCount
@@ -28,20 +31,23 @@ public struct EvalHarvestResult: Equatable, Sendable {
     }
 }
 
-/// Converts real user AI calibration feedback (`AIFeedbackRecord`) into sanitized, deduplicated
-/// draft `ExtractionEvalCase` JSONL fixtures ready for human review and promotion.
+/// Converts real user AI calibration feedback (`AIFeedbackRecord`) and Cascade routing disagreements
+/// (`CascadeDisagreementRecord`) into sanitized, deduplicated draft `ExtractionEvalCase` JSONL fixtures
+/// ready for human review and promotion.
 public enum EvalHarvester {
     /// Normalizes a sanitized text string for duplicate detection across fixtures and feedback batches.
     public static func normalizedDedupKey(for text: String) -> String {
         text.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
-    /// Pure transformation from feedback records and optional hydrated `DealItem` lookup into draft eval cases.
+    /// Pure transformation from feedback records, optional hydrated `DealItem` lookup, and Cascade
+    /// Tier-1/Tier-2 disagreement records into draft eval cases.
     /// Guarantees that any record with residual PII after sanitization is skipped rather than written.
     public static func buildCases(
         from records: [AIFeedbackRecord],
         dealLookup: [UUID: DealItem] = [:],
         existingTexts: [String] = [],
+        cascadeDisagreements: [CascadeDisagreementRecord] = [],
         timeZone: TimeZone = .current
     ) -> EvalHarvestResult {
         var seenDedupKeys = Set<String>()
@@ -133,8 +139,66 @@ public enum EvalHarvester {
             harvested.append(evalCase)
         }
 
+        // Also harvest Tier-1 vs Tier-2 Cascade escalation disagreements as high-value edge cases.
+        for disagreement in cascadeDisagreements {
+            let trimmedRawText = disagreement.sourceSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedRawText.isEmpty else {
+                skippedEmpty += 1
+                continue
+            }
+
+            let sanitizedText = PIISanitizer.sanitize(trimmedRawText)
+            let textLeaks = PIISanitizer.auditForResidualPII(sanitizedText)
+            if !textLeaks.isEmpty {
+                skippedPII += 1
+                piiDetails.append("Cascade disagreement: \(textLeaks.joined(separator: "; "))")
+                continue
+            }
+
+            let dedupKey = normalizedDedupKey(for: sanitizedText)
+            guard !dedupKey.isEmpty else {
+                skippedEmpty += 1
+                continue
+            }
+            guard seenDedupKeys.insert(dedupKey).inserted else {
+                skippedDuplicate += 1
+                continue
+            }
+
+            let caseID = makeCaseID(for: sanitizedText, prefix: "cascade", existingIDs: &seenIDs)
+            let tier2IsDeal = (disagreement.tier2Action != .reject)
+            let knownIssuer = tier2IsDeal ? IssuerRegistry.findFirstKnownIssuer(in: sanitizedText) : nil
+            let expected = ExpectedOffer(
+                isDeal: tier2IsDeal,
+                offerKind: tier2IsDeal ? (disagreement.tier2Action == .completeAndReward ? .reward : nil) : nil,
+                domain: knownIssuer?.domain,
+                canonicalIssuerName: knownIssuer?.canonicalName
+            )
+            let evalCase = ExtractionEvalCase(
+                id: caseID,
+                schemaVersion: 1,
+                kind: .extraction,
+                tags: [
+                    "harvested",
+                    "cascade_disagreement",
+                    "t1_\(disagreement.tier1Action.rawValue)",
+                    "t2_\(disagreement.tier2Action.rawValue)"
+                ],
+                expectedMessageType: tier2IsDeal ? "actionable_deal" : "other_noise",
+                sender: "cascade",
+                text: sanitizedText,
+                imageRelativePaths: [],
+                receivedAt: disagreement.timestamp,
+                sourceKind: .messages,
+                userHint: nil,
+                expected: expected
+            )
+            harvested.append(evalCase)
+        }
+
         return EvalHarvestResult(
             totalRecordsRead: records.count,
+            cascadeDisagreementsRead: cascadeDisagreements.count,
             cases: harvested,
             skippedEmptyCount: skippedEmpty,
             skippedDuplicateCount: skippedDuplicate,
@@ -143,14 +207,16 @@ public enum EvalHarvester {
         )
     }
 
-    /// Reads `AIFeedbackRecord` rows from a `DealRepository`, hydrates linked `DealItem`s when available,
-    /// loads deduplication texts from existing JSONL fixtures, and builds sanitized draft cases.
+    /// Reads `AIFeedbackRecord` and `CascadeDisagreementRecord` rows from a `DealRepository`,
+    /// hydrates linked `DealItem`s when available, loads deduplication texts from existing JSONL fixtures,
+    /// and builds sanitized draft cases.
     public static func harvestFromRepository(
         _ repository: DealRepository,
         limit: Int = 200,
         dedupAgainstURLs: [URL] = []
     ) async throws -> EvalHarvestResult {
         let records = try await repository.loadAIFeedbackRecords(limit: limit)
+        let disagreements = (try? await repository.loadCascadeDisagreements(limit: limit)) ?? []
 
         var dealLookup: [UUID: DealItem] = [:]
         let uniqueDealIDs = Set(records.compactMap(\.dealID))
@@ -182,15 +248,20 @@ public enum EvalHarvester {
             }
         }
 
-        return buildCases(from: records, dealLookup: dealLookup, existingTexts: existingTexts)
+        return buildCases(
+            from: records,
+            dealLookup: dealLookup,
+            existingTexts: existingTexts,
+            cascadeDisagreements: disagreements
+        )
     }
 
     // MARK: - Helpers
 
-    private static func makeCaseID(for sanitizedText: String, existingIDs: inout Set<String>) -> String {
+    private static func makeCaseID(for sanitizedText: String, prefix: String = "harvest", existingIDs: inout Set<String>) -> String {
         let digest = SHA256.hash(data: Data(sanitizedText.utf8))
         let hex8 = digest.prefix(4).map { String(format: "%02x", $0) }.joined()
-        let base = "harvest_\(hex8)"
+        let base = "\(prefix)_\(hex8)"
         if existingIDs.insert(base).inserted {
             return base
         }
