@@ -6,6 +6,7 @@ struct MenuBarPopoverView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var inlineFeedback: String?
     @State private var feedbackTask: Task<Void, Never>?
+    @State private var hoveredDealID: UUID?
 
     private var isWeChatMonitoringActive: Bool {
         store.permissionStatus == .authorized
@@ -163,17 +164,33 @@ struct MenuBarPopoverView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
+                HStack(spacing: 6) {
                     Text(store.sortOrder == .newest ? "最新发现" : "即将过期优先")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    Spacer()
                     if !store.menuBarHighlights.isEmpty {
                         Text("\(store.menuBarHighlights.count) 条")
                             .font(.caption2)
                             .monospacedDigit()
                             .foregroundStyle(.tertiary)
                     }
+                    Spacer()
+                    Button {
+                        store.sortOrder = store.sortOrder == .newest ? .expiringSoon : .newest
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(store.sortOrder == .newest ? "切换临期" : "切换最新")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.05), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("在「最新发现优先」与「即将过期优先」间切换")
                 }
 
                 if store.menuBarHighlights.isEmpty {
@@ -222,9 +239,16 @@ struct MenuBarPopoverView: View {
 
                 Spacer()
 
-                Label(store.activeEngineLabel, systemImage: store.settings.aiEngineMode == .appleOnDevice ? "apple.intelligence" : "cloud")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Image(systemName: engineIconName)
+                        .font(.caption)
+                        .foregroundStyle(engineIconColor)
+                    Text(store.activeEngineLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .help(store.activeEngineLabel)
             }
         }
         .padding(14)
@@ -289,8 +313,25 @@ struct MenuBarPopoverView: View {
         }
     }
 
+    private var engineIconName: String {
+        switch store.settings.aiEngineMode {
+        case .appleOnDevice: return "apple.intelligence"
+        case .applePCC: return "lock.icloud"
+        case .cloudAPI:
+            return store.settings.isLocalOrLANEndpoint ? "lock.shield.fill" : "cloud"
+        }
+    }
+
+    private var engineIconColor: Color {
+        if store.settings.aiEngineMode == .cloudAPI && store.settings.isLocalOrLANEndpoint {
+            return .green
+        }
+        return .secondary
+    }
+
     @ViewBuilder
     private func highlightRow(_ deal: DealSummaryRow) -> some View {
+        let isHovered = hoveredDealID == deal.id
         HStack(alignment: .center, spacing: 8) {
             Button {
                 store.navigateToDeal(deal)
@@ -298,6 +339,11 @@ struct MenuBarPopoverView: View {
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
+                        if !deal.isRead {
+                            Circle()
+                                .fill(Color.accentColor)
+                                .frame(width: 6, height: 6)
+                        }
                         IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 18)
                         Text(deal.issuerName)
                             .font(.caption.weight(.semibold))
@@ -308,7 +354,7 @@ struct MenuBarPopoverView: View {
                     }
 
                     Text(deal.title)
-                        .font(.callout.weight(.medium))
+                        .font(.callout.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -344,30 +390,34 @@ struct MenuBarPopoverView: View {
                 .help(deal.offerKind == .campaign ? "标为已完成" : "标为已使用")
                 .accessibilityLabel(deal.offerKind == .campaign ? "标为已完成" : "标为已使用")
 
-                if deal.offerKind == .reward {
-                    if let code = deal.primaryCodeValue, !code.isEmpty {
-                        Button("复制码") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(code, forType: .string)
-                            showFeedback("已复制券码：\(code)")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .fixedSize()
-                    } else if let url = deal.primaryLaunchURL {
-                        Button("直达") {
-                            NSWorkspace.shared.open(url)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .fixedSize()
+                if let code = deal.primaryCodeValue, !code.isEmpty {
+                    Button("复制码") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(code, forType: .string)
+                        showFeedback("已复制券码：\(code)")
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
+                } else if let url = deal.primaryLaunchURL {
+                    Button("直达") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
                 }
             }
         }
-        .padding(.vertical, 5)
-        .padding(.horizontal, 6)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .background(
+            Color.primary.opacity(isHovered ? 0.065 : 0.03),
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+        .onHover { hovering in
+            hoveredDealID = hovering ? deal.id : (hoveredDealID == deal.id ? nil : hoveredDealID)
+        }
         .contextMenu {
             if let code = deal.primaryCodeValue, !code.isEmpty {
                 Button("复制券码", systemImage: "doc.on.doc") {

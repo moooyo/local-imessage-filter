@@ -212,6 +212,7 @@ private struct SidebarFooterView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .help(statusSummaryText)
                 }
                 Spacer()
                 SettingsLink {
@@ -244,7 +245,7 @@ private struct SidebarFooterView: View {
         }
         let channels = store.activeMonitoringChannelsSummary
         if channels.isEmpty {
-            return "监控已暂停"
+            return "监控已暂停 · \(store.activeEngineLabel)"
         }
         return "\(channels) · \(store.activeEngineLabel)"
     }

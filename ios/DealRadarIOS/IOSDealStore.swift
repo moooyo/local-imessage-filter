@@ -63,6 +63,9 @@ public final class IOSDealStore {
                 SortOrderStore.save(sortOrder, key: Self.sortOrderKey)
                 restartRewardsObservation(debounced: false)
                 restartCampaignsObservation(debounced: false)
+                Task { [weak self] in
+                    await self?.refreshWidgetSnapshot()
+                }
             }
         }
     }
@@ -239,7 +242,7 @@ public final class IOSDealStore {
             return
         }
         let mileage = (try? await repository.loadMileageAccounts()) ?? []
-        let snapshot = WidgetSnapshotStore.buildSnapshot(from: deals, mileageAccounts: mileage)
+        let snapshot = WidgetSnapshotStore.buildSnapshot(from: deals, mileageAccounts: mileage, sortOrder: sortOrder)
         try? WidgetSnapshotStore.write(snapshot, to: snapshotURL)
         WidgetCenter.shared.reloadAllTimelines()
     }

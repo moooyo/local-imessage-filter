@@ -349,5 +349,21 @@ struct DealRadarPhase2AObservationsTests {
         var expiringStream = repo.observeMenuBarHighlights(limit: 5, sortOrder: .expiringSoon, nowProvider: { now }).makeAsyncIterator()
         let expiringRows = try #require(try await expiringStream.next())
         #expect(expiringRows.map(\.id) == [olderReward.id, newerCampaign.id])
+
+        // WidgetSnapshotStore also honors sortOrder (defaults to .newest)
+        let newerReward = DealItem(
+            offerKind: .reward,
+            issuerName: "交通银行",
+            domain: .bank,
+            title: "最新发现的 20 元立减金",
+            benefitSummary: "20 元立减金",
+            expireTime: now.addingTimeInterval(20 * 24 * 3600),
+            lifecycle: .reward(.available),
+            discoveredAt: now.addingTimeInterval(-30)
+        )
+        let newestWidget = WidgetSnapshotStore.buildSnapshot(from: [olderReward, newerReward], now: now)
+        #expect(newestWidget.topRewardTitle == newerReward.title)
+        let expiringWidget = WidgetSnapshotStore.buildSnapshot(from: [olderReward, newerReward], sortOrder: .expiringSoon, now: now)
+        #expect(expiringWidget.topRewardTitle == olderReward.title)
     }
 }
