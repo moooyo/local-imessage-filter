@@ -32,6 +32,23 @@ public struct DealAnalysisInput: Sendable {
     }
 }
 
+/// Diagnostic result for a single Stage-1 batch triage chunk, capturing whether batch decoding fell back to per-item calls.
+public struct TriageChunkOutcome: Sendable {
+    public let results: [Result<Bool, Error>]
+    public let batchDidFallback: Bool
+    public let fallbackItemCount: Int
+
+    public init(
+        results: [Result<Bool, Error>],
+        batchDidFallback: Bool = false,
+        fallbackItemCount: Int = 0
+    ) {
+        self.results = results
+        self.batchDidFallback = batchDidFallback
+        self.fallbackItemCount = fallbackItemCount
+    }
+}
+
 public struct DealAnalysisResult: Sendable {
     public var isDeal: Bool
     public var offerKind: OfferKind

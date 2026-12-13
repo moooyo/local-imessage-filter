@@ -1,0 +1,32 @@
+{
+  "avgLatencyMs" : 87.48398580000003,
+  "backend" : "cloudAPI:Qwen3.5-4B-8bit(off)",
+  "batchCount" : 6,
+  "batchFallbackCount" : 0,
+  "batchFallbackRate" : 0,
+  "evaluatedCases" : 85,
+  "fallbackItemCount" : 0,
+  "fallbackItemRate" : 0,
+  "falseNegatives" : 0,
+  "falsePositiveIDs" : [
+    "wx_neg_unbranded_aum_ranking_75"
+  ],
+  "falsePositives" : 1,
+  "generatedAt" : "2026-12-13T10:27:27Z",
+  "hardNegativeRejectionRate" : 0.9696969696969697,
+  "infraErrorCount" : 0,
+  "infraErrorIDs" : [
+
+  ],
+  "missedPositiveIDs" : [
+
+  ],
+  "p95LatencyMs" : 121.92883068750001,
+  "reportType" : "triage",
+  "totalCases" : 85,
+  "triageF1" : 0.9904761904761905,
+  "triagePrecision" : 0.9811320754716981,
+  "triageRecall" : 1,
+  "trueNegatives" : 32,
+  "truePositives" : 52
+}

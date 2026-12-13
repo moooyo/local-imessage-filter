@@ -12,7 +12,8 @@ let package = Package(
         .library(name: "DealRadarCore", targets: ["DealRadarCore"]),
         .library(name: "DealRadarSync", targets: ["DealRadarSync"]),
         .executable(name: "DealRadar", targets: ["DealRadar"]),
-        .executable(name: "DealRadarEval", targets: ["DealRadarEval"])
+        .executable(name: "DealRadarEval", targets: ["DealRadarEval"]),
+        .executable(name: "DealRadarOps", targets: ["DealRadarOps"])
     ],
     dependencies: [
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.4.0")
@@ -58,6 +59,11 @@ let package = Package(
             name: "DealRadarEval",
             dependencies: ["DealRadarCore"],
             path: "Sources/DealRadarEval"
+        ),
+        .executableTarget(
+            name: "DealRadarOps",
+            dependencies: ["DealRadarCore"],
+            path: "Sources/DealRadarOps"
         ),
         .testTarget(
             name: "DealRadarTests",

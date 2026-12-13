@@ -22,7 +22,15 @@ extension AIAnalyzerService {
         items: [(sender: String, text: String)],
         settings: AppSettings
     ) async -> [Result<Bool, Error>] {
-        guard !items.isEmpty else { return [] }
+        await triageChunkWithAppleOnDeviceDiagnostics(items: items, settings: settings).results
+    }
+
+    /// Sender-aware dense batch Stage-1 triage returning per-chunk fallback diagnostics for evaluation telemetry.
+    public func triageChunkWithAppleOnDeviceDiagnostics(
+        items: [(sender: String, text: String)],
+        settings: AppSettings
+    ) async -> TriageChunkOutcome {
+        guard !items.isEmpty else { return TriageChunkOutcome(results: []) }
 
         // Deterministic pre-filter: pure transaction/balance alerts skip Stage-1 LLM calls entirely.
         var finalResults: [Result<Bool, Error>?] = Array(repeating: nil, count: items.count)
@@ -37,7 +45,7 @@ extension AIAnalyzerService {
             }
         }
         if llmItems.isEmpty {
-            return finalResults.map { $0 ?? .success(false) }
+            return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
 
         let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
@@ -46,13 +54,13 @@ extension AIAnalyzerService {
                 NSLocalizedDescriptionKey: "本机 Apple AI 当前不可用，请在系统设置中开启或切换至云端 AI API"
             ])
             for idx in llmIndices { finalResults[idx] = .failure(err) }
-            return finalResults.map { $0 ?? .failure(err) }
+            return TriageChunkOutcome(results: finalResults.map { $0 ?? .failure(err) })
         }
 
         if llmItems.count == 1 {
             let singleBody = Self.formatFencedBatchMessages(llmItems)
             finalResults[llmIndices[0]] = await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings)
-            return finalResults.map { $0 ?? .success(false) }
+            return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
 
         let triageInstructions = buildTriageInstructions(settings: settings)
@@ -69,22 +77,32 @@ extension AIAnalyzerService {
                 mapped[item.id] = item.isDeal
             }
 
+            var fallbackItems = 0
             for (pos, origIdx) in llmIndices.enumerated() {
                 if let verdict = mapped[pos + 1] {
                     finalResults[origIdx] = .success(verdict)
                 } else {
+                    fallbackItems += 1
                     let singleBody = Self.formatFencedBatchMessages([llmItems[pos]])
                     finalResults[origIdx] = await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings)
                 }
             }
-            return finalResults.map { $0 ?? .success(false) }
+            return TriageChunkOutcome(
+                results: finalResults.map { $0 ?? .success(false) },
+                batchDidFallback: fallbackItems > 0,
+                fallbackItemCount: fallbackItems
+            )
         } catch {
             // Safety guardrail or transient error on one message in the batch: isolate by falling back per item.
             for (pos, origIdx) in llmIndices.enumerated() {
                 let singleBody = Self.formatFencedBatchMessages([llmItems[pos]])
                 finalResults[origIdx] = await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings)
             }
-            return finalResults.map { $0 ?? .success(false) }
+            return TriageChunkOutcome(
+                results: finalResults.map { $0 ?? .success(false) },
+                batchDidFallback: true,
+                fallbackItemCount: llmItems.count
+            )
         }
     }
 

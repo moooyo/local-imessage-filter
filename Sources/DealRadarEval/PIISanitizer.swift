@@ -111,8 +111,152 @@ public enum PIISanitizer {
         return false
     }
 
+    /// A localized sensitive span inside a text string (used by character-level Vision image redaction).
+    public struct SensitiveSpan: Equatable, Sendable {
+        public let kind: String
+        public let range: Range<String.Index>
+        public let matchedText: String
+
+        public init(kind: String, range: Range<String.Index>, matchedText: String) {
+            self.kind = kind
+            self.range = range
+            self.matchedText = matchedText
+        }
+    }
+
+    /// Finds character-level sensitive value spans inside `text` while skipping protected `【...】` signatures,
+    /// official shortcodes, and already-redacted synthetic placeholders.
+    public static func findSensitiveSpans(
+        in text: String,
+        includeURLs: Bool = true
+    ) -> [SensitiveSpan] {
+        guard !text.isEmpty else { return [] }
+        let protectedRanges = protectedBracketRanges(in: text)
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        var spans: [SensitiveSpan] = []
+
+        func appendSpan(kind: String, nsRange: NSRange) {
+            guard nsRange.location != NSNotFound, nsRange.length > 0 else { return }
+            guard !overlapsAny(nsRange, protectedRanges: protectedRanges) else { return }
+            guard let swiftRange = Range(nsRange, in: text) else { return }
+            let token = String(text[swiftRange])
+            guard !token.isEmpty else { return }
+            spans.append(SensitiveSpan(kind: kind, range: swiftRange, matchedText: token))
+        }
+
+        if includeURLs {
+            for match in urlRegex.matches(in: text, range: fullRange) {
+                guard let swiftRange = Range(match.range, in: text) else { continue }
+                let raw = String(text[swiftRange]).trimmingCharacters(in: trailingURLPunctuation)
+                let host = URL(string: raw)?.host?.lowercased() ?? ""
+                if host.hasSuffix(".invalid") || host == "example.invalid" { continue }
+                appendSpan(kind: "url", nsRange: match.range)
+            }
+        }
+
+        for match in emailRegex.matches(in: text, range: fullRange) {
+            guard let swiftRange = Range(match.range, in: text) else { continue }
+            let email = String(text[swiftRange]).lowercased()
+            if email.hasSuffix("@example.invalid") { continue }
+            appendSpan(kind: "email", nsRange: match.range)
+        }
+
+        for match in chineseIDRegex.matches(in: text, range: fullRange) {
+            guard let swiftRange = Range(match.range, in: text) else { continue }
+            let id = String(text[swiftRange])
+            if id.uppercased() == redactedChineseID || isProtectedOfficialShortcode(id) { continue }
+            appendSpan(kind: "chinese_id", nsRange: match.range)
+        }
+
+        for match in fullCardRegex.matches(in: text, range: fullRange) {
+            guard let swiftRange = Range(match.range, in: text) else { continue }
+            let digits = String(text[swiftRange])
+            if isProtectedOfficialShortcode(digits) { continue }
+            let syntheticCard = "622202" + String(repeating: "0", count: max(0, digits.count - 6))
+            if digits == syntheticCard { continue }
+            appendSpan(kind: "card_number", nsRange: match.range)
+        }
+
+        for match in accountNumberRegex.matches(in: text, range: fullRange) {
+            guard match.numberOfRanges > 3,
+                  let digits = captureGroup(3, in: match, source: text) else { continue }
+            if isProtectedOfficialShortcode(digits) || digits.allSatisfy({ $0 == "0" }) { continue }
+            appendSpan(kind: "account_number", nsRange: match.range(at: 3))
+        }
+
+        for match in cardLast4Regex.matches(in: text, range: fullRange) {
+            guard match.numberOfRanges > 3,
+                  let digits = captureGroup(3, in: match, source: text) else { continue }
+            if digits == "0000" { continue }
+            appendSpan(kind: "card_last4", nsRange: match.range(at: 3))
+        }
+
+        let genericDescriptors: Set<String> = ["持卡", "贵宾", "白金", "钻石", "金卡", "信用卡", "尊享", "星级", "会员", "用户", "张"]
+        for match in salutationNameRegex.matches(in: text, range: fullRange) {
+            guard match.numberOfRanges > 2,
+                  let name = captureGroup(2, in: match, source: text) else { continue }
+            if genericDescriptors.contains(name) { continue }
+            appendSpan(kind: "person_name", nsRange: match.range(at: 2))
+        }
+
+        for match in internationalOrFormattedMobileRegex.matches(in: text, range: fullRange) {
+            guard let swiftRange = Range(match.range, in: text) else { continue }
+            let raw = String(text[swiftRange])
+            if isProtectedOfficialShortcode(raw) { continue }
+            let digitsOnly = raw.filter(\.isNumber)
+            let normalized = digitsOnly.hasPrefix("86") && digitsOnly.count == 13
+                ? String(digitsOnly.dropFirst(2))
+                : digitsOnly
+            if normalized == redactedMobile { continue }
+            appendSpan(kind: "mobile", nsRange: match.range)
+        }
+
+        for match in maskedMobileRegex.matches(in: text, range: fullRange) {
+            guard let swiftRange = Range(match.range, in: text) else { continue }
+            if String(text[swiftRange]) == redactedMaskedMobile { continue }
+            appendSpan(kind: "masked_mobile", nsRange: match.range)
+        }
+
+        for match in otpAfterKeywordRegex.matches(in: text, range: fullRange) {
+            guard match.numberOfRanges > 3,
+                  let digits = captureGroup(3, in: match, source: text) else { continue }
+            if isProtectedOfficialShortcode(digits) || digits.allSatisfy({ $0 == "0" }) { continue }
+            appendSpan(kind: "otp", nsRange: match.range(at: 3))
+        }
+
+        for match in otpBeforeKeywordRegex.matches(in: text, range: fullRange) {
+            guard match.numberOfRanges > 1,
+                  let digits = captureGroup(1, in: match, source: text) else { continue }
+            if isProtectedOfficialShortcode(digits) || digits.allSatisfy({ $0 == "0" }) { continue }
+            appendSpan(kind: "otp", nsRange: match.range(at: 1))
+        }
+
+        for match in couponCodeRegex.matches(in: text, range: fullRange) {
+            guard match.numberOfRanges > 3,
+                  let code = captureGroup(3, in: match, source: text) else { continue }
+            if isProtectedOfficialShortcode(code) || code == redactCodePreservingFormat(code) { continue }
+            appendSpan(kind: "coupon_code", nsRange: match.range(at: 3))
+        }
+
+        for match in passphraseAfterKeywordRegex.matches(in: text, range: fullRange) {
+            guard match.numberOfRanges > 3,
+                  let code = captureGroup(3, in: match, source: text) else { continue }
+            if isProtectedOfficialShortcode(code) || code == redactCodePreservingFormat(code) { continue }
+            appendSpan(kind: "passphrase", nsRange: match.range(at: 3))
+        }
+
+        for match in symbolPassphraseRegex.matches(in: text, range: fullRange) {
+            guard match.numberOfRanges > 2,
+                  let inner = captureGroup(2, in: match, source: text) else { continue }
+            if inner == redactCodePreservingFormat(inner) { continue }
+            appendSpan(kind: "symbol_passphrase", nsRange: match.range(at: 2))
+        }
+
+        return spans.sorted { $0.range.lowerBound < $1.range.lowerBound }
+    }
+
     /// Audits text (typically a fixture case) for residual unredacted PII such as real URLs, emails,
-    /// mobile numbers, 18-digit IDs, or real card numbers. Returns human-readable leak descriptions.
+    /// mobile numbers, 18-digit IDs, card last-4s, or real card numbers. Returns human-readable leak descriptions.
     public static func auditForResidualPII(_ text: String, isSender: Bool = false) -> [String] {
         guard !text.isEmpty else { return [] }
         if isSender && isProtectedOfficialShortcode(text) {
@@ -157,6 +301,12 @@ public enum PIISanitizer {
             }
         }
 
+        for match in cardLast4Regex.matches(in: text, range: fullRange) {
+            if let digits = captureGroup(3, in: match, source: text), digits != "0000" {
+                leaks.append("Unredacted card last-4 digits")
+            }
+        }
+
         for match in internationalOrFormattedMobileRegex.matches(in: text, range: fullRange) {
             guard let swiftRange = Range(match.range, in: text) else { continue }
             let raw = String(text[swiftRange])
@@ -167,6 +317,13 @@ public enum PIISanitizer {
                 : digitsOnly
             if normalized != redactedMobile {
                 leaks.append("Unredacted mobile number")
+            }
+        }
+
+        for match in maskedMobileRegex.matches(in: text, range: fullRange) {
+            guard let swiftRange = Range(match.range, in: text) else { continue }
+            if String(text[swiftRange]) != redactedMaskedMobile {
+                leaks.append("Unredacted masked mobile number")
             }
         }
 
