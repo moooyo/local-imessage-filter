@@ -154,7 +154,7 @@ extension DealRepository {
         let observation = ValueObservation.trackingConstantRegion { db in
             let allActive = try Self.fetchDealSummaries(
                 in: db,
-                query: DealListQuery(destination: .activeCampaigns, sortOrder: .expiringSoon),
+                query: DealListQuery(destination: .activeCampaigns, sortOrder: .newest),
                 now: Date()
             )
             return allActive.filter { $0.domain == .airline }

@@ -253,4 +253,46 @@ struct DealRadarPhase2AObservationsTests {
         let expiredIDs = try await repo.loadExpiredDealIDs(now: now)
         #expect(expiredIDs == [expired.id])
     }
+
+    @Test("DealListQuery defaults to newest discovered first while preserving explicit expiringSoon ordering")
+    func testDefaultSortOrderIsNewestDiscoveredFirst() async throws {
+        let (repo, dir) = try makeTempRepository()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+
+        let olderButExpiringSoon = DealItem(
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "较早发现但明天到期立减金",
+            benefitSummary: "满 50 减 10",
+            expireTime: now.addingTimeInterval(12 * 3600),
+            lifecycle: .reward(.available),
+            discoveredAt: now.addingTimeInterval(-7200)
+        )
+        let newerWithLaterExpiry = DealItem(
+            issuerName: "建设银行",
+            domain: .bank,
+            title: "最新发现的月度立减金",
+            benefitSummary: "满 100 减 20",
+            expireTime: now.addingTimeInterval(20 * 24 * 3600),
+            lifecycle: .reward(.available),
+            discoveredAt: now.addingTimeInterval(-60)
+        )
+
+        _ = try await repo.upsertLocalDeal(olderButExpiringSoon, origin: .localIngestion)
+        _ = try await repo.upsertLocalDeal(newerWithLaterExpiry, origin: .localIngestion)
+
+        let defaultQuery = DealListQuery(destination: .pendingRewards)
+        #expect(defaultQuery.sortOrder == .newest)
+
+        let defaultRows = try await repo.queryDealSummaries(query: defaultQuery, now: now)
+        #expect(defaultRows.map(\.id) == [newerWithLaterExpiry.id, olderButExpiringSoon.id])
+
+        let expiringRows = try await repo.queryDealSummaries(
+            query: DealListQuery(destination: .pendingRewards, sortOrder: .expiringSoon),
+            now: now
+        )
+        #expect(expiringRows.map(\.id) == [olderButExpiringSoon.id, newerWithLaterExpiry.id])
+    }
 }
