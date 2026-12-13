@@ -63,29 +63,62 @@ public struct GroundedMessageFacts: Sendable {
         issuerHints.extractedURLs
     }
 
+    public var explicitPassphrases: [String] {
+        codeAnchors.filter { $0.kind == .passphrase }.map(\.value)
+    }
+
     public var hasPromptHints: Bool {
         !issuerHints.isEmpty || !codeAnchors.isEmpty
     }
 
     private static let explicitPassphraseRegex = try! NSRegularExpression(
-        pattern: #"(?:搜索|搜|复制)?口令[：:\s]+([^\s，,。；;！!）\)》】]{2,36})"#
+        pattern: #"(?:搜索|搜|复制|输入)?(?:口令|暗号)[：:\s]+([^\s，,。；;！!（）()》】「」""'']{3,36})"#
     )
     private static let explicitCouponCodeRegex = try! NSRegularExpression(
         pattern: #"(?:兑换码|券码|激活码|卡密|优惠码|promo\s+code|voucher\s+code|coupon\s+code)[：:\s为是]{1,4}([A-Za-z0-9][A-Za-z0-9\-]{3,28})"#,
         options: [.caseInsensitive]
     )
     private static let symbolPassphraseRegex = try! NSRegularExpression(
-        pattern: #"([#￥¥][A-Za-z0-9]{4,24}[#￥¥])"#
+        pattern: #"([#￥¥][A-Za-z0-9\p{Han}\-_]{4,28}[#￥¥])"#
     )
     private static let numericTokenRegex = try! NSRegularExpression(
         pattern: #"\d+(?:\.\d+)?"#
     )
 
+    /// Single canonical deterministic extractor for explicit passphrases (`口令：...`, `暗号：...`, `#CODE#`, `￥CODE￥`).
+    public static func extractExplicitPassphrases(from text: String) -> [String] {
+        guard !text.isEmpty else { return [] }
+        var found: [String] = []
+        var seen = Set<String>()
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+
+        for match in symbolPassphraseRegex.matches(in: text, range: nsRange) {
+            if match.numberOfRanges > 1, let r = Range(match.range(at: 1), in: text) {
+                let val = String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if val.first == val.last, seen.insert(val.lowercased()).inserted {
+                    found.append(val)
+                }
+            }
+        }
+
+        for match in explicitPassphraseRegex.matches(in: text, range: nsRange) {
+            if match.numberOfRanges > 1, let r = Range(match.range(at: 1), in: text) {
+                let val = String(text[r]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。.,，；;！!）)")))
+                if !val.isEmpty && !val.lowercased().hasPrefix("http") && seen.insert(val.lowercased()).inserted {
+                    found.append(val)
+                }
+            }
+        }
+
+        return found
+    }
+
     /// Extracts all deterministic facts from an incoming message once before LLM inference.
     public static func extract(
         input: DealAnalysisInput,
         ocrText: String,
-        detectedQRCodes: [DetectedQRCode] = []
+        detectedQRCodes: [DetectedQRCode] = [],
+        precomputedIsPureTransaction: Bool? = nil
     ) -> GroundedMessageFacts {
         let ocrWithQR = AIAnalyzerService.combineOCRWithQRPayloads(
             ocrText: ocrText,
@@ -98,8 +131,10 @@ public struct GroundedMessageFacts: Sendable {
             text: input.text,
             ocrText: ocrWithQR
         )
-        let isPureTx = input.imageURLs.isEmpty
-            && AIAnalyzerService.isPureTransactionNotification(sender: input.sender, text: input.text)
+        let isPureTx = precomputedIsPureTransaction ?? (
+            input.imageURLs.isEmpty
+                && AIAnalyzerService.isPureTransactionNotification(sender: input.sender, text: input.text)
+        )
 
         let sourceWithoutPublish = AIAnalyzerService.strippingPublishTimestamps(from: combinedSource)
         let hasExplicitTime = AIAnalyzerService.containsExplicitTimeExpression(in: sourceWithoutPublish)
@@ -169,13 +204,13 @@ public struct GroundedMessageFacts: Sendable {
         // 1. Re-attach dropped URLs
         let validParentURLSet = Set(urlAnchors.map { Self.normalizeURL($0.value) })
         func segmentHasValidParentURL(_ seg: String) -> Bool {
-            let segURLs = IssuerRegistry.extractGroundingHints(sender: sender, text: seg, ocrText: "").extractedURLs
+            let segURLs = IssuerRegistry.extractOrderedURLs(from: seg)
             return segURLs.contains { validParentURLSet.contains(Self.normalizeURL($0)) }
         }
         let droppedURLAnchors = urlAnchors.filter { anchor in
             let norm = Self.normalizeURL(anchor.value)
             return !updated.contains { seg in
-                let segURLs = IssuerRegistry.extractGroundingHints(sender: sender, text: seg, ocrText: "").extractedURLs
+                let segURLs = IssuerRegistry.extractOrderedURLs(from: seg)
                 return segURLs.contains { Self.normalizeURL($0) == norm }
             }
         }
@@ -281,7 +316,8 @@ public struct GroundedMessageFacts: Sendable {
 
         func addAnchor(kind: GroundedActionAnchor.Kind, rawValue: String, line: String) {
             let value = rawValue.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。.,，；;！!）)")))
-            guard value.count >= 4,
+            let minLen = kind == .passphrase ? 3 : 4
+            guard value.count >= minLen,
                   !value.lowercased().hasPrefix("http"),
                   seenValues.insert(value.lowercased()).inserted else {
                 return
@@ -303,15 +339,8 @@ public struct GroundedMessageFacts: Sendable {
                     addAnchor(kind: .couponCode, rawValue: String(line[r]), line: line)
                 }
             }
-            for match in explicitPassphraseRegex.matches(in: line, range: fullRange) {
-                if match.numberOfRanges > 1, let r = Range(match.range(at: 1), in: line) {
-                    addAnchor(kind: .passphrase, rawValue: String(line[r]), line: line)
-                }
-            }
-            for match in symbolPassphraseRegex.matches(in: line, range: fullRange) {
-                if match.numberOfRanges > 1, let r = Range(match.range(at: 1), in: line) {
-                    addAnchor(kind: .passphrase, rawValue: String(line[r]), line: line)
-                }
+            for passphrase in extractExplicitPassphrases(from: line) {
+                addAnchor(kind: .passphrase, rawValue: passphrase, line: line)
             }
         }
         return anchors

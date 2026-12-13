@@ -667,18 +667,7 @@ public enum IssuerRegistry {
             }
         }
 
-        var urls: [String] = []
-        if let regex = try? NSRegularExpression(pattern: #"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]+"#) {
-            let nsRange = NSRange(combined.startIndex..<combined.endIndex, in: combined)
-            for match in regex.matches(in: combined, range: nsRange) {
-                if let r = Range(match.range, in: combined) {
-                    let cleaned = String(combined[r]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?，。；：！？"))
-                    if !cleaned.isEmpty && !urls.contains(cleaned) {
-                        urls.append(cleaned)
-                    }
-                }
-            }
-        }
+        let urls = extractOrderedURLs(from: combined)
 
         let urlHostIssuer = urls.isEmpty ? nil : matchOfficialURLHost(in: urls.joined(separator: " "))
 
@@ -688,6 +677,27 @@ public enum IssuerRegistry {
             bracketSignatures: signatures,
             extractedURLs: urls
         )
+    }
+
+    private static let orderedURLRegex = try! NSRegularExpression(
+        pattern: #"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]+"#
+    )
+
+    /// Single canonical verbatim URL extractor shared across grounding, guardrail URL masking,
+    /// and multi-offer segment action preservation. Stops cleanly before CJK text and punctuation.
+    public static func extractOrderedURLs(from text: String) -> [String] {
+        guard !text.isEmpty else { return [] }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        var urls: [String] = []
+        for match in orderedURLRegex.matches(in: text, range: nsRange) {
+            if let r = Range(match.range, in: text) {
+                let cleaned = String(text[r]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?，。；：！？"))
+                if !cleaned.isEmpty && !urls.contains(cleaned) {
+                    urls.append(cleaned)
+                }
+            }
+        }
+        return urls
     }
 
     private static func stripLeadingRegionPrefix(_ raw: String) -> String {
