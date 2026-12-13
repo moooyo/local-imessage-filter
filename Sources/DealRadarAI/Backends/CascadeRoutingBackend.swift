@@ -253,15 +253,50 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
         overrideMode: AIEngineMode?,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
     ) async throws -> [DealAnalysisResult] {
-        let useTier2 = (directTier2EscalationReason(input: input) != nil)
-        let target = useTier2 ? tier2Pipeline : tier1Pipeline
-        let effectiveMode: AIEngineMode? = overrideMode ?? (useTier2 ? .cloudAPI : .appleOnDevice)
-        return try await target.analyzeMultiple(
+        if let overrideMode {
+            let target = (overrideMode == .appleOnDevice) ? tier1Pipeline : tier2Pipeline
+            return try await target.analyzeMultiple(
+                input: input,
+                settings: settings,
+                overrideMode: overrideMode,
+                precomputedOCR: precomputedOCR
+            )
+        }
+
+        let isMultiCardOrComplex = directTier2EscalationReason(input: input) != nil
+            || input.imageURLs.count >= 2
+            || (input.document?.structuredCardCount ?? 0) >= 2
+        if isMultiCardOrComplex {
+            let t2Settings = tier2SettingsOverride ?? settings
+            return try await tier2Pipeline.analyzeMultiple(
+                input: input,
+                settings: t2Settings,
+                overrideMode: .cloudAPI,
+                precomputedOCR: precomputedOCR
+            )
+        }
+
+        let tier1Results = try await tier1Pipeline.analyzeMultiple(
             input: input,
-            settings: useTier2 ? (tier2SettingsOverride ?? settings) : settings,
-            overrideMode: effectiveMode,
+            settings: settings,
+            overrideMode: .appleOnDevice,
             precomputedOCR: precomputedOCR
         )
+        let shouldEscalate = tier1Results.contains { res in
+            postTier1EscalationReason(confidence: res.confidence, needsReview: res.needsReview) != nil
+        }
+        if shouldEscalate {
+            let t2Settings = tier2SettingsOverride ?? settings
+            if let tier2Results = try? await tier2Pipeline.analyzeMultiple(
+                input: input,
+                settings: t2Settings,
+                overrideMode: .cloudAPI,
+                precomputedOCR: precomputedOCR
+            ) {
+                return tier2Results
+            }
+        }
+        return tier1Results
     }
 
     public func judgeSameOffer(candidate: DealItem, existing: DealItem, settings: AppSettings) async -> Bool {

@@ -126,7 +126,7 @@ public final class CloudHTTPTransport: Sendable {
         var body: [String: Any] = [
             "model": model,
             "max_tokens": effectiveMaxTokens,
-            "temperature": (responseFormatMode == .plain && !thinkingActive) ? 0.1 : 0,
+            "temperature": 0,
             "messages": [
                 ["role": "system", "content": effectiveSystemPrompt],
                 ["role": "user", "content": userPayload]

@@ -248,6 +248,20 @@ struct OfferKindAndCampaignStageRule: OfferValidationRule {
         let cleanedReward = context.rewardDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveRewardDescription: String = {
             if !cleanedReward.isEmpty {
+                let looksLikeSpendThresholdOnly = cleanedReward.range(
+                    of: #"^(?:累计|单月|本月)?(?:消费|刷卡|支付|乘机)?满"#,
+                    options: .regularExpression
+                ) != nil && cleanedReward.range(
+                    of: #"(?:返|赠|送|减|获|领|抽|享|券|金|红包|里程|积分|积点|cashback|credit|bonus)"#,
+                    options: [.regularExpression, .caseInsensitive]
+                ) == nil
+                if looksLikeSpendThresholdOnly {
+                    if let topTierReward = parsedTiers.last?.rewardDescription, !topTierReward.isEmpty {
+                        return topTierReward
+                    }
+                    let summary = context.benefitSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !summary.isEmpty { return summary }
+                }
                 let hasRewardAmountCue = cleanedReward.range(
                     of: #"(?:\$|¥|USD\s*|US\$\s*)?\d+(?:\.\d+)?\s*(?:元|美元|USD|%|折|里程|积分|积点|倍|张|份|次)"#,
                     options: [.regularExpression, .caseInsensitive]

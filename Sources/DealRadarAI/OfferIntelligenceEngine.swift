@@ -273,6 +273,23 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         overrideMode: AIEngineMode? = nil,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
     ) async throws -> [DealAnalysisResult] {
+        if overrideMode == nil
+            && settings.enableCascadeRouting
+            && settings.aiEngineMode == .cloudAPI
+            && checkAppleAIAvailability().isAvailable {
+            let cascade = CascadeRoutingBackend(
+                tier1Pipeline: self,
+                tier2Pipeline: self,
+                onDisagreement: executionConfig.onCascadeDisagreement
+            )
+            return try await cascade.analyzeMultiple(
+                input: input,
+                settings: settings,
+                overrideMode: nil,
+                precomputedOCR: precomputedOCR
+            )
+        }
+
         let activeMode = resolveActiveMode(settings: settings, overrideMode: overrideMode, hasImages: !input.imageURLs.isEmpty)
         let analyzedImages: [AnalyzedPosterImage]
         let ocrText: String
