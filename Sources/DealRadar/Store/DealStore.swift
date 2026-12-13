@@ -744,6 +744,16 @@ public final class DealStore {
         (try? await SemanticFeedbackStore(repository: repository).loadOffendingRuleHotspots(minCount: minCount)) ?? []
     }
 
+    public func loadCascadeDisagreementsSummary(limit: Int = 5) async -> (totalCount: Int, recent: [CascadeDisagreementRecord]) {
+        let total = await repository.countCascadeDisagreements()
+        let recent = (try? await repository.loadCascadeDisagreements(limit: limit)) ?? []
+        return (total, recent)
+    }
+
+    public func clearCascadeDisagreements() async {
+        try? await repository.clearCascadeDisagreements()
+    }
+
     public func setLaunchAtLogin(_ enabled: Bool) {
         if Bundle.main.bundleURL.pathExtension == "app" {
             do {

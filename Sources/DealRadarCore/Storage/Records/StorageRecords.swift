@@ -1347,3 +1347,50 @@ public struct MileageEventRow: DealRadarGRDBRow {
         self.hlcTimestamp = event.hlcTimestamp
     }
 }
+
+public struct CascadeDisagreementRow: Codable, FetchableRecord, PersistableRecord, Sendable {
+    public static let databaseTableName = "cascade_disagreements"
+
+    public var id: String
+    public var timestamp: Date
+    public var sourceSnippet: String
+    public var tier1Action: String
+    public var tier1Confidence: Double
+    public var tier2Action: String
+    public var tier2Confidence: Double
+    public var escalationReason: String
+
+    public enum CodingKeys: String, CodingKey, ColumnExpression {
+        case id
+        case timestamp
+        case sourceSnippet = "source_snippet"
+        case tier1Action = "tier1_action"
+        case tier1Confidence = "tier1_confidence"
+        case tier2Action = "tier2_action"
+        case tier2Confidence = "tier2_confidence"
+        case escalationReason = "escalation_reason"
+    }
+
+    public init(id: String = UUID().uuidString, from record: CascadeDisagreementRecord) {
+        self.id = id
+        self.timestamp = record.timestamp
+        self.sourceSnippet = record.sourceSnippet
+        self.tier1Action = record.tier1Action.rawValue
+        self.tier1Confidence = record.tier1Confidence
+        self.tier2Action = record.tier2Action.rawValue
+        self.tier2Confidence = record.tier2Confidence
+        self.escalationReason = record.escalationReason
+    }
+
+    public var asDomainRecord: CascadeDisagreementRecord {
+        CascadeDisagreementRecord(
+            timestamp: timestamp,
+            sourceSnippet: sourceSnippet,
+            tier1Action: OfferDecisionActionKind(rawValue: tier1Action) ?? .reject,
+            tier1Confidence: tier1Confidence,
+            tier2Action: OfferDecisionActionKind(rawValue: tier2Action) ?? .reject,
+            tier2Confidence: tier2Confidence,
+            escalationReason: escalationReason
+        )
+    }
+}

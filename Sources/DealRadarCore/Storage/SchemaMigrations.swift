@@ -14,6 +14,7 @@ public enum SchemaMigrations {
     public static let v9MigrationID = "v9_mileage_qualifying_segments"
     public static let v10MigrationID = "v10_transaction_channels_and_window_index"
     public static let v11MigrationID = "v11_feedback_v2_and_scanlog_audit"
+    public static let v12MigrationID = "v12_cascade_disagreements"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -104,6 +105,9 @@ public enum SchemaMigrations {
         }
         migrator.registerMigration(v11MigrationID, foreignKeyChecks: .deferred) { db in
             try db.execute(sql: v11FeedbackV2AndScanLogAuditSQL)
+        }
+        migrator.registerMigration(v12MigrationID) { db in
+            try db.execute(sql: v12CascadeDisagreementsSQL)
         }
         return migrator
     }
@@ -983,5 +987,20 @@ public enum SchemaMigrations {
     ALTER TABLE scan_logs ADD COLUMN state_action TEXT;
     ALTER TABLE scan_logs ADD COLUMN routing_tier TEXT;
     ALTER TABLE scan_logs ADD COLUMN audit_trace_json TEXT NOT NULL DEFAULT '[]';
+    """
+
+    private static let v12CascadeDisagreementsSQL = """
+    CREATE TABLE cascade_disagreements (
+        id                  TEXT PRIMARY KEY,
+        timestamp           REAL NOT NULL,
+        source_snippet      TEXT NOT NULL,
+        tier1_action        TEXT NOT NULL,
+        tier1_confidence    REAL NOT NULL,
+        tier2_action        TEXT NOT NULL,
+        tier2_confidence    REAL NOT NULL,
+        escalation_reason   TEXT NOT NULL
+    );
+
+    CREATE INDEX idx_cascade_disagreements_ts ON cascade_disagreements(timestamp DESC);
     """
 }

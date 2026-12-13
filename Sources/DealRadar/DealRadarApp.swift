@@ -6,17 +6,28 @@ import SwiftUI
 
 @main
 struct DealRadarApp: App {
-    @State private var store = DealStore(
-        aiPipeline: OfferIntelligenceEngine(
-            executionConfig: AIExecutionConfig(
-                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver()
-            )
-        )
-    )
+    @State private var store: DealStore
 
     init() {
         // Ensure standard macOS app activation when launched directly via SwiftPM or .app bundle.
         NSApplication.shared.setActivationPolicy(.regular)
+        let repo: DealRepository
+        do {
+            repo = try DealRepository()
+        } catch {
+            fatalError("Failed to initialize DealRadar GRDB repository: \(error)")
+        }
+        let pipeline = OfferIntelligenceEngine(
+            executionConfig: AIExecutionConfig(
+                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver(),
+                onCascadeDisagreement: { record in
+                    Task {
+                        try? await repo.recordCascadeDisagreement(record)
+                    }
+                }
+            )
+        )
+        _store = State(initialValue: DealStore(repository: repo, aiPipeline: pipeline))
     }
 
     var body: some Scene {

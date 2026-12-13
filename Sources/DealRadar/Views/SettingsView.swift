@@ -154,6 +154,8 @@ private struct AIEngineSettingsTab: View {
     @State private var isTesting = false
     @State private var showCloudPrivacyAlert = false
     @State private var offendingRuleHotspots: [(ruleID: String, count: Int)] = []
+    @State private var cascadeDisagreementCount: Int = 0
+    @State private var recentCascadeDisagreements: [CascadeDisagreementRecord] = []
 
     var body: some View {
         Form {
@@ -360,6 +362,50 @@ private struct AIEngineSettingsTab: View {
                 }
             }
 
+            Section("分级路由分歧统计") {
+                if cascadeDisagreementCount == 0 {
+                    Text("暂无本机 3B 与云端/局域网模型的分级路由分歧记录。开启「分级路由」后，升级复核产生的分歧会自动写入 SQLite 并在此展示。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    LabeledContent("累计升级分歧") {
+                        HStack(spacing: 10) {
+                            Text("\(cascadeDisagreementCount) 条")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.orange)
+                            Button("清空记录", role: .destructive) {
+                                Task {
+                                    await store.clearCascadeDisagreements()
+                                    cascadeDisagreementCount = 0
+                                    recentCascadeDisagreements = []
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                        }
+                    }
+                    ForEach(Array(recentCascadeDisagreements.enumerated()), id: \.offset) { _, rec in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text("\(rec.tier1Action.rawValue) (\(Int((rec.tier1Confidence * 100).rounded()))%) → \(rec.tier2Action.rawValue) (\(Int((rec.tier2Confidence * 100).rounded()))%)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.orange)
+                                Spacer()
+                                Text(rec.escalationReason)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Text(rec.sourceSnippet)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+
             Section("漏召回反馈诊断") {
                 if offendingRuleHotspots.isEmpty {
                     Text("暂无被手动捞回的高频拦截规则。你在扫描日志中点击「捞回」后，系统会自动注入快筛召回纠偏并在此统计对应规则。")
@@ -382,6 +428,9 @@ private struct AIEngineSettingsTab: View {
         .formStyle(.grouped)
         .task {
             offendingRuleHotspots = await store.loadOffendingRuleHotspots(minCount: 1)
+            let cascadeSummary = await store.loadCascadeDisagreementsSummary(limit: 5)
+            cascadeDisagreementCount = cascadeSummary.totalCount
+            recentCascadeDisagreements = cascadeSummary.recent
         }
         .onAppear {
             selectedMode = store.settings.aiEngineMode
