@@ -67,6 +67,7 @@ private struct PrecomputedWeChatOCRResult: Sendable {
     let persistedPaths: [String]
     let ocrText: String
     let qrCodes: [DetectedQRCode]
+    let analyzedImages: [AnalyzedPosterImage]
     let combinedTriageText: String
     let rejectedAsNoise: Bool
 }
@@ -75,7 +76,65 @@ private enum WeChatPreparedExtraction: Sendable {
     case skipped
     case stage1Rejected(input: DealAnalysisInput, contentHash: String, persistedPaths: [String])
     case analyzed(input: DealAnalysisInput, contentHash: String, persistedPaths: [String], results: [DealAnalysisResult])
+    case stateMachineCommitted(WeChatBundleOutcome)
     case failed(input: DealAnalysisInput, contentHash: String, persistedPaths: [String], errorDescription: String)
+}
+
+private func summarizeAnalyzedPosters(
+    _ images: [AnalyzedPosterImage]
+) -> (ocrText: String, qrCodes: [DetectedQRCode]) {
+    let ocrText = images
+        .map { $0.renderedText.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+        .joined(separator: "\n---\n")
+    var seen = Set<String>()
+    var qrs: [DetectedQRCode] = []
+    for img in images {
+        for qr in img.qrCodes where !qr.payload.isEmpty && seen.insert(qr.payload).inserted {
+            qrs.append(qr.asDetectedQRCode)
+        }
+    }
+    return (ocrText, qrs)
+}
+
+private func remapAnalyzedPosterImages(
+    _ images: [AnalyzedPosterImage],
+    pathMap: [String: String]
+) -> [AnalyzedPosterImage] {
+    images.map { img in
+        let mappedImgPath = pathMap[img.imagePath] ?? img.imagePath
+        let mappedQRs = img.qrCodes.map { qr in
+            SpatialQRCode(
+                payload: qr.payload,
+                box: qr.box,
+                imagePath: pathMap[qr.imagePath] ?? mappedImgPath
+            )
+        }
+        let mappedRegions = img.regions.map { region in
+            PosterLayoutRegion(
+                index: region.index,
+                boundingBox: region.boundingBox,
+                lines: region.lines,
+                formattedText: region.formattedText,
+                boundQRCodes: region.boundQRCodes.map { qr in
+                    SpatialQRCode(
+                        payload: qr.payload,
+                        box: qr.box,
+                        imagePath: pathMap[qr.imagePath] ?? mappedImgPath
+                    )
+                },
+                detectedIssuer: region.detectedIssuer
+            )
+        }
+        return AnalyzedPosterImage(
+            imagePath: mappedImgPath,
+            rawTextBoxes: img.rawTextBoxes,
+            qrCodes: mappedQRs,
+            regions: mappedRegions,
+            renderedText: img.renderedText,
+            droppedNoiseBoxCount: img.droppedNoiseBoxCount
+        )
+    }
 }
 
 private enum WeChatReplayPoolEvent: Sendable {
@@ -109,6 +168,9 @@ public extension IngestionEngine {
             weChatConfig: weChatConfig,
             rescanMode: rescanMode,
             skipStage1AlreadyPassed: skipStage1AlreadyPassed,
+            enableStateMachine: IngestOptions.wechatBundle.enableStateMachine,
+            notifyUser: notifyUser,
+            fallbackProviderName: fallbackProviderName,
             settings: settings,
             reader: reader
         )
@@ -216,6 +278,7 @@ public extension IngestionEngine {
 
         var precomputedTriageOCRByBundleID: [String: String] = [:]
         var precomputedOCRTupleByBundleID: [String: (ocrText: String, qrCodes: [DetectedQRCode])] = [:]
+        var precomputedAnalyzedImagesByBundleID: [String: [AnalyzedPosterImage]] = [:]
         var precomputedPathsByBundleID: [String: [String]] = [:]
         var noiseRejectedBundleIDs = Set<String>()
 
@@ -254,6 +317,7 @@ public extension IngestionEngine {
                                 persistedPaths: [],
                                 ocrText: "",
                                 qrCodes: [],
+                                analyzedImages: [],
                                 combinedTriageText: "",
                                 rejectedAsNoise: false
                             )
@@ -279,12 +343,14 @@ public extension IngestionEngine {
                                 persistedPaths: [],
                                 ocrText: "",
                                 qrCodes: [],
+                                analyzedImages: [],
                                 combinedTriageText: "",
                                 rejectedAsNoise: false
                             )
                         }
 
-                        let (rawOCR, qrs) = await pipeline.extractOCRAndQRCodes(from: scratchURLs)
+                        let analyzedPosters = await pipeline.analyzePosterImages(from: scratchURLs)
+                        let (rawOCR, qrs) = summarizeAnalyzedPosters(analyzedPosters)
                         let ocr = rawOCR.trimmingCharacters(in: .whitespacesAndNewlines)
 
                         let shouldPreFilter = WeChatMessageBundler.shouldRunLocalGroupImagePreFilter(
@@ -308,6 +374,7 @@ public extension IngestionEngine {
                                         persistedPaths: [],
                                         ocrText: ocr,
                                         qrCodes: [],
+                                        analyzedImages: [],
                                         combinedTriageText: "",
                                         rejectedAsNoise: true
                                     )
@@ -317,6 +384,7 @@ public extension IngestionEngine {
                                     persistedPaths: [],
                                     ocrText: "",
                                     qrCodes: [],
+                                    analyzedImages: [],
                                     combinedTriageText: "",
                                     rejectedAsNoise: false
                                 )
@@ -335,6 +403,7 @@ public extension IngestionEngine {
                                 }
                             }
                         }
+                        let remappedAnalyzed = remapAnalyzedPosterImages(analyzedPosters, pathMap: scratchToPersisted)
                         let remappedQRs = qrs.map { qr in
                             DetectedQRCode(
                                 payload: qr.payload,
@@ -350,6 +419,7 @@ public extension IngestionEngine {
                             persistedPaths: persistedPaths,
                             ocrText: ocr,
                             qrCodes: remappedQRs,
+                            analyzedImages: remappedAnalyzed,
                             combinedTriageText: combined.trimmingCharacters(in: .whitespacesAndNewlines),
                             rejectedAsNoise: false
                         )
@@ -361,6 +431,9 @@ public extension IngestionEngine {
                     } else {
                         precomputedPathsByBundleID[res.bundleID] = res.persistedPaths
                         precomputedOCRTupleByBundleID[res.bundleID] = (ocrText: res.ocrText, qrCodes: res.qrCodes)
+                        if !res.analyzedImages.isEmpty {
+                            precomputedAnalyzedImagesByBundleID[res.bundleID] = res.analyzedImages
+                        }
                         if !res.combinedTriageText.isEmpty {
                             precomputedTriageOCRByBundleID[res.bundleID] = res.combinedTriageText
                         }
@@ -521,6 +594,7 @@ public extension IngestionEngine {
                 let stage1Passed = ((!bundle.hasImages || useOCRTextOnlyToCloud) && skipTriageFlag)
                 let prePaths = precomputedPathsByBundleID[bundle.primaryMessageID]
                 let preOCR = precomputedOCRTupleByBundleID[bundle.primaryMessageID]
+                let preAnalyzedImages = precomputedAnalyzedImagesByBundleID[bundle.primaryMessageID] ?? []
                 group.addTask {
                     let extraction = await self.extractWeChatBundleConcurrently(
                         bundle,
@@ -530,6 +604,10 @@ public extension IngestionEngine {
                         skipStage1AlreadyPassed: stage1Passed,
                         preIngestedImagePaths: prePaths,
                         precomputedOCR: preOCR,
+                        precomputedAnalyzedImages: preAnalyzedImages,
+                        enableStateMachine: false,
+                        notifyUser: false,
+                        fallbackProviderName: fallbackProviderName,
                         settings: settings,
                         reader: reader
                     )
@@ -717,6 +795,10 @@ public extension IngestionEngine {
         skipStage1AlreadyPassed: Bool,
         preIngestedImagePaths: [String]? = nil,
         precomputedOCR precomputedOCRInput: (ocrText: String, qrCodes: [DetectedQRCode])? = nil,
+        precomputedAnalyzedImages precomputedAnalyzedInput: [AnalyzedPosterImage] = [],
+        enableStateMachine: Bool = false,
+        notifyUser: Bool = false,
+        fallbackProviderName: String = "",
         settings: AppSettings,
         reader: WeChatDatabaseReader
     ) async -> WeChatPreparedExtraction {
@@ -753,12 +835,14 @@ public extension IngestionEngine {
 
         var persistedImagePaths: [String] = []
         var precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = precomputedOCRInput
+        var analyzedPosterImages: [AnalyzedPosterImage] = precomputedAnalyzedInput
 
         if let preIngestedImagePaths {
             persistedImagePaths = preIngestedImagePaths
             if precomputedOCR == nil && !persistedImagePaths.isEmpty && shouldRunLocalImagePreFilter {
                 let urls = persistedImagePaths.map { URL(fileURLWithPath: $0) }
-                let (ocr, qrs) = await aiPipeline.extractOCRAndQRCodes(from: urls)
+                let posters = await aiPipeline.analyzePosterImages(from: urls)
+                let (ocr, qrs) = summarizeAnalyzedPosters(posters)
                 let imgKind = WeChatMessageBundler.classifyImageRelevance(ocrText: ocr, qrPayloads: qrs.map(\.payload))
                 if imgKind == .noise {
                     let textWithoutImgMarker = bundle.messages
@@ -780,6 +864,7 @@ public extension IngestionEngine {
                     }
                     persistedImagePaths = []
                 } else {
+                    analyzedPosterImages = posters
                     precomputedOCR = (ocrText: ocr, qrCodes: qrs)
                 }
             }
@@ -817,7 +902,8 @@ public extension IngestionEngine {
                 }
 
                 if !scratchURLs.isEmpty {
-                    let (ocr, qrs) = await aiPipeline.extractOCRAndQRCodes(from: scratchURLs)
+                    let posters = await aiPipeline.analyzePosterImages(from: scratchURLs)
+                    let (ocr, qrs) = summarizeAnalyzedPosters(posters)
                     let imgKind = WeChatMessageBundler.classifyImageRelevance(ocrText: ocr, qrPayloads: qrs.map(\.payload))
                     if imgKind == .noise {
                         let textWithoutImgMarker = bundle.messages
@@ -849,6 +935,7 @@ public extension IngestionEngine {
                                 }
                             }
                         }
+                        analyzedPosterImages = remapAnalyzedPosterImages(posters, pathMap: scratchToPersisted)
                         let remappedQRs = qrs.map { qr in
                             DetectedQRCode(
                                 payload: qr.payload,
@@ -883,6 +970,11 @@ public extension IngestionEngine {
             return .skipped
         }
 
+        var normalizedDoc = bundle.toNormalizedDocument()
+        if !analyzedPosterImages.isEmpty {
+            normalizedDoc.analyzedImages = analyzedPosterImages
+        }
+
         let input = DealAnalysisInput(
             sender: bundle.talkerDisplayName,
             text: aiText,
@@ -891,7 +983,7 @@ public extension IngestionEngine {
             sourceKind: .wechat,
             sourceMessageID: bundle.primaryMessageID,
             feedbackExamples: (try? await repository.retrieveFeedbackExamples(for: aiText)) ?? [],
-            document: bundle.toNormalizedDocument()
+            document: normalizedDoc
         )
 
         do {
@@ -908,6 +1000,50 @@ public extension IngestionEngine {
                 if case .success(false) = triageVerdict {
                     return .stage1Rejected(input: input, contentHash: contentHash, persistedPaths: persistedImagePaths)
                 }
+            }
+
+            // Route live single-card WeChat bundles directly through the M3 Active-Deal RAG State Machine
+            // (`create_new`, `merge_into`, `progress_update`, `complete_and_reward`, `reject`).
+            let totalPosterRegions = analyzedPosterImages.reduce(0) { $0 + $1.regions.count }
+            let isSingleCardShape = persistedImagePaths.count <= 1
+                && normalizedDoc.structuredCardCount < 2
+                && IssuerRegistry.extractOrderedURLs(from: aiText).count < 2
+                && totalPosterRegions < 2
+            if enableStateMachine && isSingleCardShape {
+                let companionSources: [AssociatedSource] = bundle.messages.dropFirst().map { companion in
+                    AssociatedSource(
+                        sourceKind: .wechat,
+                        sender: bundle.talkerDisplayName,
+                        sourceMessageID: companion.sourceMessageID,
+                        rawText: companion.formattedForAI,
+                        receivedAt: companion.createTime
+                    )
+                }
+                let envelope = RawIngestEnvelope(
+                    sender: bundle.talkerDisplayName,
+                    text: aiText,
+                    imageURLs: persistedImagePaths.map { URL(fileURLWithPath: $0) },
+                    receivedAt: bundle.createTime,
+                    sourceKind: .wechat,
+                    sourceMessageID: bundle.primaryMessageID,
+                    precomputedOCR: precomputedOCR,
+                    companionSources: companionSources,
+                    contentHashOverride: contentHash,
+                    allSourceMessageIDsForLog: bundle.allSourceMessageIDs,
+                    document: normalizedDoc
+                )
+                var smOptions = IngestOptions.wechatBundle
+                smOptions.notifyUser = notifyUser
+                smOptions.persistAttachments = false
+                smOptions.fallbackProviderName = fallbackProviderName
+                let (_, smOutcome) = try await ingestWithStateMachine(
+                    envelope,
+                    settings: settings,
+                    options: smOptions
+                )
+                return .stateMachineCommitted(
+                    smOutcome.insertedDeals.isEmpty ? .analyzedNoDeal : .foundDeal(smOutcome.insertedDeals)
+                )
             }
 
             let useMultiOffer = !persistedImagePaths.isEmpty || bundle.messages.count > 1 || aiText.count >= 120
@@ -948,6 +1084,9 @@ public extension IngestionEngine {
         switch extraction {
         case .skipped:
             return .skipped
+
+        case .stateMachineCommitted(let outcome):
+            return outcome
 
         case .stage1Rejected(let input, let contentHash, let persistedImagePaths):
             await persistWeChatBundleScanLogs(

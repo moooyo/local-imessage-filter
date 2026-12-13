@@ -67,20 +67,20 @@ public enum PolicyCompiler {
         PolicyRule(
             id: "policy.actionable_completion_manual_claim",
             intent: .actionableDeal,
-            compactClause: "活动达标后发来兑换码/券码或限时主动登录领取奖励 → actionable_deal (reward, isCompletionNotice=true)",
-            fullClause: "【达标待领奖励】宣布活动已达标/奖励已解锁并附带兑换码、券码或提醒在截止日前主动登录 App 领取/兑换的通知，必须判为 actionable_deal（isCompletionNotice=true），绝不能归为 auto_credited_notice。"
+            compactClause: "活动达标或奖励已解锁（含航司积分/里程/立减金/兑换码），需主动登录 App 领取或凭码兑换 → actionable_deal (reward, isCompletionNotice=true)",
+            fullClause: "【达标待领奖励】宣布活动已达标/奖励已解锁（含航司积分、里程、刷卡金、立减金或兑换码）并提醒主动登录 App 领取或凭码兑换的通知，必须判为 actionable_deal（isCompletionNotice=true），绝不能归为 auto_credited_notice。"
         ),
         PolicyRule(
             id: "policy.reject_card_or_limit_ad",
             intent: .cardOrLimitAd,
-            compactClause: "办新卡/新户首刷/升级白金卡/提额/分期/消费贷/借款放款推广 → card_or_limit_ad (拒绝)",
-            fullClause: "【办卡/提额/分期推广】邀请申办新卡、新户首刷礼、升级白金/高端卡、临时/固定提额、账单分期手续费优惠、信用贷/惠农分期放款等，均判 card_or_limit_ad（isDeal=false）。"
+            compactClause: "办新卡/新户首刷/升级白金卡（哪怕附赠办卡礼）/提额/仅利息手续费打折的分期/消费贷/借款推广 → card_or_limit_ad (拒绝)",
+            fullClause: "【办卡/提额/分期推广】邀请申办新卡、新户首刷礼、升级白金/高端卡（哪怕附赠办卡立减金/免年费）、临时/固定提额、账单分期手续费打折、信用贷/乐分易/惠农分期放款等，均判 card_or_limit_ad（isDeal=false）。"
         ),
         PolicyRule(
             id: "policy.reject_enrollment_receipt",
             intent: .enrollmentReceipt,
-            compactClause: "单纯「您已成功报名某活动」的确认回执（无新优惠细则） → enrollment_receipt (拒绝)",
-            fullClause: "【报名成功回执】仅通知用户已成功报名、已开通或已参与某项活动且不含新奖励或领券入口的确认短信，判 enrollment_receipt（isDeal=false）。"
+            compactClause: "单纯「您已成功报名/登记成功/无需再次登记」确认回执（无新优惠细则） → enrollment_receipt (拒绝)",
+            fullClause: "【报名成功回执】仅通知用户已成功报名、已开通或已登记某项活动且不含新奖励或领券入口的确认短信，判 enrollment_receipt（isDeal=false）。"
         ),
         PolicyRule(
             id: "policy.reject_auto_credited_notice",
@@ -91,8 +91,8 @@ public enum PolicyCompiler {
         PolicyRule(
             id: "policy.reject_insurance_or_wealth",
             intent: .insuranceOrWealth,
-            compactClause: "保险/理财/基金/存款/养老金/股票开户推销 → insurance_or_wealth (拒绝)",
-            fullClause: "【保险理财推销】推销保险产品、银行理财、基金定投、大额存单、个人养老金开户或证券交易活动，判 insurance_or_wealth（isDeal=false）。"
+            compactClause: "保险参保/投保/续保（惠民保/苏惠保/车险/意外险）/银行理财/基金/存款/股票开户推销 → insurance_or_wealth (拒绝)",
+            fullClause: "【保险理财推销】推销各类保险参保/投保/续保（如惠民保/苏惠保/车险/意外险）、银行理财、基金申购/定投、大额存单或证券开户活动，判 insurance_or_wealth（isDeal=false）。"
         ),
         PolicyRule(
             id: "policy.reject_routine_points_and_noise",
@@ -102,9 +102,23 @@ public enum PolicyCompiler {
         )
     ]
 
-    /// Compiles compact Stage-1 Triage boundary lines from the declarative registry.
+    /// Compiles compact Stage-1 Triage boundary lines grouped into explicit `true` (keep) and `false` (reject)
+    /// blocks directly from `PolicyCompiler.registry`.
     public static func compileTriageClauses() -> String {
-        registry.map { "- \($0.compactClause)" }.joined(separator: "\n")
+        let keep = registry
+            .filter { $0.intent == .actionableDeal }
+            .map { "- \($0.compactClause)" }
+            .joined(separator: "\n")
+        let reject = registry
+            .filter { $0.intent != .actionableDeal }
+            .map { "- \($0.compactClause)" }
+            .joined(separator: "\n")
+        return """
+        【判 true（保留）】
+        \(keep)
+        【仅明确排除（判 false）】
+        \(reject)
+        """
     }
 
     /// Compiles StateRouter positive & negative classification clauses from the declarative registry.
@@ -121,6 +135,23 @@ public enum PolicyCompiler {
             let text = (tier == .compact) ? rule.compactClause : rule.fullClause
             return "- \(text)"
         }.joined(separator: "\n")
+    }
+
+    /// Compiles the 7-way `AFMMessageIntent` classification rules for Apple On-Device 3B directly from
+    /// `PolicyCompiler.registry` with zero redundant lines (preserving 8K-context attention budget).
+    public static func compileIntentClassificationClauses(enabledLabels: String) -> [String] {
+        func clause(for id: String) -> String {
+            registry.first(where: { $0.id == id })?.compactClause ?? ""
+        }
+        return [
+            "1. actionableDeal：真实出资机构属于【\(enabledLabels)】（含港卡/虚拟银行，及龙腾出行/空港易行等代发银行贵宾厅，或正文明示银行App如掌上生活/工银e生活并给出券码/链接）：① \(clause(for: "policy.actionable_reward_direct"))；② \(clause(for: "policy.actionable_campaign_task"))；③ \(clause(for: "policy.actionable_completion_manual_claim"))（含个人养老金缴存立减金、0息免息叠加立减、积分加赠与官方券/里程到期提醒）。",
+            "2. cardLimitOrPaidInstallment：\(clause(for: "policy.reject_card_or_limit_ad"))。",
+            "3. enrollmentReceipt：\(clause(for: "policy.reject_enrollment_receipt"))。",
+            "4. autoCreditedNotice：\(clause(for: "policy.reject_auto_credited_notice"))（需凭码兑换或主动领取的达标通知属于 actionableDeal）。",
+            "5. insuranceOrWealth：\(clause(for: "policy.reject_insurance_or_wealth"))。",
+            "6. nonTargetBrandPromo：非四类目标机构的商品或服务促销，如电信运营商（中国电信/移动/联通）、POS收单机构（星驿付/中付/银盛/拉卡拉）、外卖餐饮（美团外卖）、零售药房与电商商城（京东买药/抖音商城）、酒店（希尔顿）、票务（淘票票）、铁路（12306）。只有明确写美团支付/京东支付/抖音支付才属支付平台。",
+            "7. routinePointsOrAccountNoise：\(clause(for: "policy.reject_routine_points_and_noise"))（含微信群闲聊/提问/交易支付或还款晒单截图、无具体银行/航司署名的陌生积分兑换）。"
+        ]
     }
 
     /// Audits that every `PolicyRule` in `registry` is exercised by at least one fixture intent & expected polarity.

@@ -202,4 +202,76 @@ struct DealRadarM4PolicyFeedbackAuditTests {
         #expect(IngestOptions.iosShare.enableStateMachine == true)
         #expect(IngestOptions.manualQuickImport.enableStateMachine == false)
     }
+
+    @Test("Progress arithmetic reconciliation, PolicyCompiler live prompt wiring, and StateTransitionGuardStage enrollment-receipt protection")
+    func progressArithmeticPolicyRuntimeWiringAndGuardHardening() throws {
+        // 1. Progress arithmetic: percentage-only (65% copied as 65.0 -> 6500.0) & remaining-only (还差 2400 -> 5600.0)
+        let rawPct = ProgressUpdateResult(currentValue: 65, targetValue: 10_000, isCompleted: false, summaryNote: "已完成65%")
+        let fixedPct = OfferIntelligenceEngine.reconcileProgressArithmetic(
+            parsed: rawPct,
+            sourceText: "平安口袋银行进度条：本月消费返现任务目标 10000 元，当前已完成 65%，尚未达标。",
+            effectiveTarget: 10_000
+        )
+        #expect(fixedPct.currentValue == 6500)
+
+        let rawGap = ProgressUpdateResult(currentValue: nil, targetValue: 8000, isCompleted: false, summaryNote: "还差2400元")
+        let fixedGap = OfferIntelligenceEngine.reconcileProgressArithmetic(
+            parsed: rawGap,
+            sourceText: "发现精彩任务提醒：本期消费目标 8000 元，您距离达标还差 2400 元，加油刷卡即可领 30 元刷卡金！",
+            effectiveTarget: 8000
+        )
+        #expect(fixedGap.currentValue == 5600)
+
+        // 2. PolicyCompiler compiled directly into live Triage, Extraction, and StateRouter prompts
+        let settings = AppSettings()
+        let triagePrompt = OfferPromptBuilder.buildTriageInstructions(settings: settings)
+        let extractPrompt = OfferPromptBuilder.buildStaticSystemInstructions(settings: settings)
+        let intentPrompt = OfferPromptBuilder.buildIntentClassificationInstructions(settings: settings, userHint: nil)
+        #expect(triagePrompt.contains("PolicyCompiler"))
+        #expect(extractPrompt.contains("PolicyCompiler"))
+        #expect(intentPrompt.contains("PolicyCompiler"))
+
+        // 3. Completion reward predicate recognizes claim-URL phrasing ("请在...点击 https://... 领取")
+        #expect(OfferGuardPredicates.isUnmistakableCompletionRewardWithManualAction(
+            sender: "AmericanExpress",
+            sourceText: "【美国运通】恭喜您已完成12月境外消费挑战赛1000美元目标！50美元返现奖励已解锁，请在2027年1月10日前点击 https://example.invalid/amex-claim50 领取。"
+        ))
+
+        // 4. Enrollment receipt guard rejects malformed `.progressUpdate`
+        let targetID = UUID()
+        let card = ActiveDealContextCard(
+            alias: "D1",
+            dealID: targetID,
+            issuerName: "中国建设银行",
+            domain: .bank,
+            offerKind: .campaign,
+            title: "12月龙卡消费满10000元返50元立减金",
+            benefitSummary: "满1万返50元",
+            lifecycleSummary: "进行中",
+            periodKey: "2026-12",
+            progressUnit: .cny,
+            currentValue: 0,
+            targetValue: 10_000
+        )
+        let input = DealAnalysisInput(
+            sender: "95533",
+            text: "【中国建设银行】您已成功报名12月龙卡信用卡消费达标活动，请按规则参与。",
+            sourceKind: .messages
+        )
+        let facts = GroundedMessageFacts.extract(input: input, ocrText: "", detectedQRCodes: [])
+        let env = OfferDecisionEnvelope(
+            decision: .progressUpdate(
+                targetDealID: targetID,
+                targetAlias: "D1",
+                snapshot: OfferProgressSnapshot(currentValue: nil, isCompleted: false, summaryNote: "已报名", confidence: 0.85)
+            ),
+            routingTier: .tier1Edge,
+            executionTopology: .twoStageLocal,
+            confidence: 0.85,
+            providerName: "test"
+        )
+        let guarded = StateTransitionGuardStage.apply(to: env, input: input, facts: facts, activeDeals: [card])
+        #expect(guarded.decision.actionKind == .reject)
+        #expect(guarded.validationTrace.contains(where: { $0.ruleID == "state_guard.enrollment_receipt_not_progress" }))
+    }
 }

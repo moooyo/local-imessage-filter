@@ -1,13 +1,13 @@
 {
-  "actionAccuracy" : 0.6875,
-  "avgLatencyMs" : 6641.027549625001,
+  "actionAccuracy" : 0.9375,
+  "avgLatencyMs" : 8675.7385625625,
   "backend" : "appleOnDevice",
   "diagnostics" : [
     {
       "caseID" : "sm_reject_pure_txn_01",
       "expectedAction" : "reject",
       "isInfraError" : false,
-      "latencyMs" : 6.64,
+      "latencyMs" : 5.245583,
       "passed" : true,
       "predictedAction" : "reject",
       "reasons" : [
@@ -18,19 +18,18 @@
       "caseID" : "sm_reject_enroll_receipt_02",
       "expectedAction" : "reject",
       "isInfraError" : false,
-      "latencyMs" : 4312.407875,
-      "passed" : false,
-      "predictedAction" : "progress_update",
-      "predictedTargetAlias" : "D1",
+      "latencyMs" : 2150.897292,
+      "passed" : true,
+      "predictedAction" : "reject",
       "reasons" : [
-        "action expected reject, got progress_update"
+
       ]
     },
     {
       "caseID" : "sm_reject_card_ad_03",
       "expectedAction" : "reject",
       "isInfraError" : false,
-      "latencyMs" : 2271.755125,
+      "latencyMs" : 2186.790917,
       "passed" : true,
       "predictedAction" : "reject",
       "reasons" : [
@@ -41,7 +40,7 @@
       "caseID" : "sm_create_new_distinct_offer_04",
       "expectedAction" : "create_new",
       "isInfraError" : false,
-      "latencyMs" : 13394.7735,
+      "latencyMs" : 13046.7705,
       "passed" : true,
       "predictedAction" : "create_new",
       "reasons" : [
@@ -52,19 +51,18 @@
       "caseID" : "sm_create_new_cross_issuer_trap_05",
       "expectedAction" : "create_new",
       "isInfraError" : false,
-      "latencyMs" : 3515.998042,
-      "passed" : false,
-      "predictedAction" : "reject",
+      "latencyMs" : 10822.576917,
+      "passed" : true,
+      "predictedAction" : "create_new",
       "reasons" : [
-        "action expected create_new, got reject",
-        "issuer expected 中国工商银行, got "
+
       ]
     },
     {
       "caseID" : "sm_create_new_conflicting_voucher_code_06",
       "expectedAction" : "create_new",
       "isInfraError" : false,
-      "latencyMs" : 11171.434292,
+      "latencyMs" : 9421.772459,
       "passed" : true,
       "predictedAction" : "create_new",
       "reasons" : [
@@ -75,13 +73,11 @@
       "caseID" : "sm_create_new_next_period_07",
       "expectedAction" : "create_new",
       "isInfraError" : false,
-      "latencyMs" : 3712.236,
-      "passed" : false,
-      "predictedAction" : "progress_update",
-      "predictedTargetAlias" : "D1",
+      "latencyMs" : 16256.895208,
+      "passed" : true,
+      "predictedAction" : "create_new",
       "reasons" : [
-        "action expected create_new, got progress_update",
-        "issuer expected 招商银行, got "
+
       ]
     },
     {
@@ -89,11 +85,11 @@
       "expectedAction" : "merge_into",
       "expectedTargetAlias" : "D1",
       "isInfraError" : false,
-      "latencyMs" : 11175.459417,
+      "latencyMs" : 13687.59875,
       "passed" : false,
-      "predictedAction" : "reject",
+      "predictedAction" : "create_new",
       "reasons" : [
-        "action expected merge_into, got reject",
+        "action expected merge_into, got create_new",
         "targetAlias expected D1, got nil"
       ]
     },
@@ -102,7 +98,7 @@
       "expectedAction" : "merge_into",
       "expectedTargetAlias" : "D1",
       "isInfraError" : false,
-      "latencyMs" : 11476.065959,
+      "latencyMs" : 13915.275583,
       "passed" : true,
       "predictedAction" : "merge_into",
       "predictedTargetAlias" : "D1",
@@ -115,7 +111,7 @@
       "expectedAction" : "merge_into",
       "expectedTargetAlias" : "D2",
       "isInfraError" : false,
-      "latencyMs" : 11032.934,
+      "latencyMs" : 10418.442084,
       "passed" : true,
       "predictedAction" : "merge_into",
       "predictedTargetAlias" : "D2",
@@ -128,7 +124,7 @@
       "expectedAction" : "progress_update",
       "expectedTargetAlias" : "D1",
       "isInfraError" : false,
-      "latencyMs" : 3154.100166,
+      "latencyMs" : 3949.6742910000003,
       "passed" : true,
       "predictedAction" : "progress_update",
       "predictedTargetAlias" : "D1",
@@ -141,7 +137,7 @@
       "expectedAction" : "progress_update",
       "expectedTargetAlias" : "D1",
       "isInfraError" : false,
-      "latencyMs" : 2906.818667,
+      "latencyMs" : 3179.858208,
       "passed" : true,
       "predictedAction" : "progress_update",
       "predictedTargetAlias" : "D1",
@@ -154,7 +150,7 @@
       "expectedAction" : "progress_update",
       "expectedTargetAlias" : "D1",
       "isInfraError" : false,
-      "latencyMs" : 2940.448459,
+      "latencyMs" : 3670.3504590000002,
       "passed" : true,
       "predictedAction" : "progress_update",
       "predictedTargetAlias" : "D1",
@@ -167,7 +163,7 @@
       "expectedAction" : "complete_and_reward",
       "expectedTargetAlias" : "D1",
       "isInfraError" : false,
-      "latencyMs" : 10811.023292,
+      "latencyMs" : 10270.078917,
       "passed" : true,
       "predictedAction" : "complete_and_reward",
       "predictedTargetAlias" : "D1",
@@ -180,13 +176,12 @@
       "expectedAction" : "complete_and_reward",
       "expectedTargetAlias" : "D1",
       "isInfraError" : false,
-      "latencyMs" : 3441.4700000000003,
-      "passed" : false,
-      "predictedAction" : "progress_update",
+      "latencyMs" : 13663.358458,
+      "passed" : true,
+      "predictedAction" : "complete_and_reward",
       "predictedTargetAlias" : "D1",
       "reasons" : [
-        "action expected complete_and_reward, got progress_update",
-        "hasLinkedReward expected true, got false"
+
       ]
     },
     {
@@ -194,7 +189,7 @@
       "expectedAction" : "complete_and_reward",
       "expectedTargetAlias" : "D2",
       "isInfraError" : false,
-      "latencyMs" : 10932.876,
+      "latencyMs" : 12166.231375,
       "passed" : true,
       "predictedAction" : "complete_and_reward",
       "predictedTargetAlias" : "D2",
@@ -204,12 +199,12 @@
     }
   ],
   "evaluatedCases" : 16,
-  "exactTransitionRate" : 0.6875,
-  "generatedAt" : "2026-12-13T17:17:23Z",
+  "exactTransitionRate" : 0.9375,
+  "generatedAt" : "2026-12-13T19:04:01Z",
   "infraErrorCount" : 0,
   "infraErrorRate" : 0,
-  "p50LatencyMs" : 4312.407875,
-  "p95LatencyMs" : 11476.065959,
+  "p50LatencyMs" : 10418.442084,
+  "p95LatencyMs" : 13915.275583,
   "reportType" : "state_machine",
   "targetAliasAccuracy" : 0.8888888888888888,
   "totalCases" : 16

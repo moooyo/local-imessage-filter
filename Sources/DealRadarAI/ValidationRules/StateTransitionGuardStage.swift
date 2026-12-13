@@ -203,6 +203,25 @@ public enum StateTransitionGuardStage {
                 return result
             }
 
+            // Invariant 4a: Pure enrollment receipt is never a campaign progress update
+            if OfferGuardPredicates.isPureEnrollmentReceipt(in: facts.combinedSource)
+                && snapshot.currentValue == nil
+                && snapshot.signedDelta == nil
+                && !snapshot.isCompleted {
+                result.downgradedFromAction = .progressUpdate
+                result.decision = .reject(intent: "enrollment_receipt", reason: "单纯报名成功回执，不包含实际消费进度数值")
+                result.validationTrace.append(RuleAuditEvent(
+                    ruleID: "state_guard.enrollment_receipt_not_progress",
+                    stage: .stateTransitionGuard,
+                    action: .rejected,
+                    field: "decision.action",
+                    before: "progress_update(\(target.alias))",
+                    after: "reject",
+                    note: "Blocked pure enrollment receipt from mutating campaign progress ledger"
+                ))
+                return result
+            }
+
             // Invariant 4b: Low-confidence or value-less progress update downgrades to pending confirmation
             let hasNumericSignal = snapshot.currentValue != nil || snapshot.signedDelta != nil || snapshot.isCompleted
             if snapshot.confidence < 0.72 || !hasNumericSignal {
@@ -269,7 +288,7 @@ public enum StateTransitionGuardStage {
 
     // MARK: - Helpers
 
-    private static func detectCrossIssuerConflict(
+    internal static func detectCrossIssuerConflict(
         incomingIssuer: String,
         facts: GroundedMessageFacts,
         targetIssuer: String
@@ -303,7 +322,7 @@ public enum StateTransitionGuardStage {
         return "Incoming issuer \(incomingCanonical) != target issuer \(targetCanonical)"
     }
 
-    private static func detectPeriodConflict(
+    internal static func detectPeriodConflict(
         sourceText: String,
         receivedAt: Date,
         targetPeriodKey: String?

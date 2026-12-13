@@ -162,9 +162,10 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
             )
         }
 
-        // Tier 0 deterministic pure-transaction short-circuit (<1ms, 0 tokens).
+        // Tier 0 deterministic pure-transaction short-circuit (<1ms, 0 tokens), preserving explicit progress cues.
         if input.imageURLs.isEmpty
-            && OfferGuardPredicates.isPureTransactionNotification(sender: input.sender, text: input.text) {
+            && OfferGuardPredicates.isPureTransactionNotification(sender: input.sender, text: input.text)
+            && !OfferStateMachine.containsExplicitCampaignProgressCue(in: input.text) {
             return OfferDecisionEnvelope(
                 decision: .reject(intent: "other_noise", reason: "普通消费/交易变动提醒，无优惠或活动信息"),
                 routingTier: .tier0Deterministic,
@@ -206,7 +207,20 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
             }
         }()
 
-        if let reason = postTier1EscalationReason(confidence: tier1Env.confidence, needsReview: tier1NeedsReview) {
+        let escalationReason: String? = {
+            if let base = postTier1EscalationReason(confidence: tier1Env.confidence, needsReview: tier1NeedsReview) {
+                return base
+            }
+            if let downgraded = tier1Env.downgradedFromAction {
+                return "tier1_guard_downgraded:\(downgraded.rawValue)"
+            }
+            if !activeDeals.isEmpty && tier1Env.confidence < 0.88 {
+                return "tier1_state_machine_active_deals_margin:\(String(format: "%.2f", tier1Env.confidence))"
+            }
+            return nil
+        }()
+
+        if let reason = escalationReason {
             let t2Settings = tier2SettingsOverride ?? settings
             if var tier2Env = try? await tier2Pipeline.decide(
                 input: input,
