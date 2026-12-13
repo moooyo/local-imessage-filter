@@ -238,6 +238,22 @@ public final class AIAnalyzerService: Sendable {
             return list
         }()
 
+        let parentGrounding = IssuerRegistry.extractGroundingHints(
+            sender: input.sender,
+            text: input.text,
+            ocrText: ocrText
+        )
+        let parentURLs = parentGrounding.extractedURLs
+        let parentDistinctPrimaryIssuerCount = Self.countDistinctPrimaryIssuers(in: [input.text, ocrText])
+        let anySegmentContainedParentURL: Bool = {
+            guard parentURLs.count == 1, let parentURL = parentURLs.first else { return false }
+            let normalizedParent = Self.normalizeURLForComparison(parentURL)
+            return segments.prefix(8).contains { seg in
+                let segURLs = IssuerRegistry.extractGroundingHints(sender: input.sender, text: seg, ocrText: "").extractedURLs
+                return segURLs.contains { Self.normalizeURLForComparison($0) == normalizedParent }
+            }
+        }()
+
         var results: [DealAnalysisResult] = []
         for segment in segments.prefix(8) {
             let segInput = DealAnalysisInput(
@@ -261,6 +277,12 @@ public final class AIAnalyzerService: Sendable {
                     if !qrAndPosterEntries.isEmpty {
                         res.actionEntries.append(contentsOf: qrAndPosterEntries)
                     }
+                    Self.backfillSingleParentURLIfNeeded(
+                        into: &res.actionEntries,
+                        parentURLs: parentURLs,
+                        parentDistinctPrimaryIssuerCount: parentDistinctPrimaryIssuerCount,
+                        anySegmentContainedParentURL: anySegmentContainedParentURL
+                    )
                     if res.ocrText.isEmpty && !ocrText.isEmpty {
                         res.ocrText = ocrText
                     }
@@ -333,10 +355,15 @@ public final class AIAnalyzerService: Sendable {
         }
 
         // 4. Numbered or multi-bullet roundup text (only when long enough to hold 2+ offers).
+        // Strip trailing fine-print tips/rules/steps sections (`♦提示：`, `温馨提示：`, `活动规则：`, etc.)
+        // before counting numbered list items so a single structured card whose only `1. / 2. / 3.` bullets
+        // are terms & conditions does not falsely trigger `offer_split`.
         if combined.count >= 90 {
+            let offerBodyBeforeRules = Self.stripTrailingFinePrintRulesSection(from: combined)
             let listCuePattern = #"(?:^|\n)\s*(?:[1-9][\.、\)）]|[①②③④⑤]|✅|🔥|🎁)"#
-            if let regex = try? NSRegularExpression(pattern: listCuePattern),
-               regex.numberOfMatches(in: combined, range: NSRange(combined.startIndex..<combined.endIndex, in: combined)) >= 2 {
+            if offerBodyBeforeRules.count >= 60,
+               let regex = try? NSRegularExpression(pattern: listCuePattern),
+               regex.numberOfMatches(in: offerBodyBeforeRules, range: NSRange(offerBodyBeforeRules.startIndex..<offerBodyBeforeRules.endIndex, in: offerBodyBeforeRules)) >= 2 {
                 return true
             }
             // Two or more distinct `【...】` headers (excluding the `【微信群/订阅号：...】` wrapper).
@@ -351,6 +378,72 @@ public final class AIAnalyzerService: Sendable {
         }
 
         return false
+    }
+
+    /// Strips a trailing fine-print / tips / rules / steps section so numbered T&C bullets
+    /// (`1. ... 2. ... 3. ...`) inside a single offer card are not misread as a multi-offer roundup.
+    static func stripTrailingFinePrintRulesSection(from text: String) -> String {
+        let pattern = #"(?:^|\n)\s*[♦◆•·\*📌💡⚠️📝\-]*\s*(?:(?:温馨|重要|特别|活动)?提示|注意事项|注意|(?:活动|使用|参与)?规则|(?:活动|使用)?说明|活动细则|(?:参与|领取|操作)步骤)\s*[:：]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              let range = Range(match.range, in: text) else {
+            return text
+        }
+        return String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Counts distinct primary issuers (bank / airline / cardNetwork) mentioned across text blocks.
+    private static func countDistinctPrimaryIssuers(in blocks: [String]) -> Int {
+        var names = Set<String>()
+        for block in blocks {
+            for line in block.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty,
+                      !trimmed.hasPrefix("【微信群："),
+                      !trimmed.hasPrefix("【微信订阅号：") else {
+                    continue
+                }
+                if let issuer = IssuerRegistry.findFirstKnownIssuer(in: trimmed),
+                   issuer.domain == .bank || issuer.domain == .airline || issuer.domain == .cardNetwork {
+                    names.insert(issuer.canonicalName)
+                }
+            }
+        }
+        return names.count
+    }
+
+    private static func normalizeURLForComparison(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+    }
+
+    /// Backfills an unambiguous single parent URL onto a split offer result when the LLM split paraphrased
+    /// the card details and dropped the parent's URL (which otherwise removes both the link and generated QR code).
+    static func backfillSingleParentURLIfNeeded(
+        into actionEntries: inout [ActionEntry],
+        parentURLs: [String],
+        parentDistinctPrimaryIssuerCount: Int,
+        anySegmentContainedParentURL: Bool
+    ) {
+        guard parentURLs.count == 1,
+              let singleParentURL = parentURLs.first,
+              !singleParentURL.isEmpty else {
+            return
+        }
+        guard parentDistinctPrimaryIssuerCount <= 1 || !anySegmentContainedParentURL else {
+            return
+        }
+        let hasLinkAlready = actionEntries.contains { $0.kind == .link && !$0.value.isEmpty }
+        guard !hasLinkAlready else { return }
+        actionEntries.insert(
+            ActionEntry(
+                kind: .link,
+                label: "活动链接",
+                value: singleParentURL
+            ),
+            at: 0
+        )
     }
 
     private func splitIntoOfferSegments(

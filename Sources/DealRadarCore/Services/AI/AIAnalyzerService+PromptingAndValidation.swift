@@ -21,7 +21,7 @@ extension AIAnalyzerService {
 
         var text = """
         你是个人权益与优惠雷达的第一阶段【宽松初筛器】，请基于用户本质价值做第一性原理判断，不要局限于固定词汇表。
-        【判 true（保留）】只要消息通知或分享了【\(enabled)】或其官方合作权益服务商（如龙腾出行/空港易行代发银行贵宾厅礼遇）提供的真实福利、礼遇、回馈、省钱机会——包括微信群友口语简写（如「浦发抖音还款3000-20」「华夏xyk领2次」「中行汽车卡领30加油券」「工行满100减20」）、提额送积分/立减金、个人养老金缴存立减金、高价值积分兑换核心权益（如信用卡年费减免/贵宾厅/酒店房晚/机票），或航司里程/银行积分/优惠券即将到期提醒——一律判 true。
+        【判 true（保留）】只要消息通知或分享了【\(enabled)】或其官方合作权益服务商（如龙腾出行/空港易行代发银行贵宾厅礼遇）提供的真实福利、礼遇、回馈、省钱机会——包括微信群友口语简写（如「浦发抖音还款3000-20」「华夏xyk领2次」「中行汽车卡领30加油券」「工行满100减20」）、提额送积分/立减金、个人养老金缴存立减金、活动达标或奖励已解锁需登录 App 领取/凭码兑换的通知（如航司积分/里程/立减金待领取）、高价值积分兑换核心权益（如信用卡年费减免/贵宾厅/酒店房晚/机票），或航司里程/银行积分/优惠券即将到期提醒——一律判 true。
         【仅明确排除（判 false）】
         1. 纯回执、自动入账与晒单：纯「已报名成功 / 已成功登记 / 无需再次登记」回执；返现已触发并将「自动入账 / 已自动打入余额（无需任何操作或手动领取）」的通知；微信群友炫耀「刷卡金已到账 / 立减金已领取成功」等个人晒单或支付/还款截图。
         2. 办卡、提额与借贷推销：一切办新卡或升级卡推销（哪怕附赠办卡礼）、不带赠礼的纯临时/固定提额通知、仅利息/手续费打折或借贷/乐分易/首期免息分期推销、保险/理财推销。
@@ -691,7 +691,7 @@ extension AIAnalyzerService {
             ) {
                 resolvedOfferKind = .reward
             }
-        } else if effectiveIsDeal && resolvedOfferKind == .reward && !hasDirectRedeemCode && !effectiveIsCompletionNotice {
+        } else if effectiveIsDeal && resolvedOfferKind == .reward && !hasDirectRedeemCode && !effectiveIsCompletionNotice && !Self.hasExplicitCompletionNoticeCue(in: combinedSource) {
             // Promote enrollment-gated spend-progression, English enroll-and-spend, flight-count,
             // and mileage-accumulation tasks to Campaign.
             let isSpendEnrollmentCampaign = combinedSource.contains("报名")
@@ -709,12 +709,18 @@ extension AIAnalyzerService {
                 of: #"(已达标|已发放|已入账|已领取|已获得|待领取|领取提醒|即将过期|到期提醒|过期提醒|1分购|0元购|0\.01元|随机立减|随机减|即减|即減|直减)"#,
                 options: .regularExpression
             ) != nil
-            // Policy A: only promote genuine progress-tracked tasks (enrollment/invitation, cumulative spend,
-            // recurring periodic spend, multi-tier, AUM/ranking) to Campaign — never bare one-shot single-tx discounts.
+            // Policy A: check both model summary and raw source text so small 3B models that omit "累计"/"每月"
+            // in their short title still promote genuine progress-tracked tasks (cumulative spend/counts,
+            // recurring periodic tasks, invited spend offers, multi-tier ladders, AUM/ranking) to Campaign,
+            // while never promoting bare one-shot single-transaction instant discounts.
+            let progressTrackedText = "\(titleAndBenefit)\n\(combinedSource)"
+            let hasInvitedSpendTask = combinedSource.range(of: #"(?:邀约|受邀)"#, options: .regularExpression) != nil
+                && combinedSource.range(of: #"(?:消费|刷卡|支付)满\s*\d[\d,\.]*"#, options: .regularExpression) != nil
             let isFutureSpendOrTaskCampaign = !looksLikeAlreadyEarnedOrInstant && (
                 parsedTiers.count >= 2
-                || titleAndBenefit.range(
-                    of: #"(?:(?:消费|刷卡|支付|交易)达标|累计(?:消费|刷卡|支付)满\s*\d[\d,\.]*|每[个]?[周月日]累计|每[个]?[周月日][^\n]{0,12}(?:消费|刷卡|支付)满\s*\d[\d,\.]*|资产提升|升金有礼|消费排名)"#,
+                || hasInvitedSpendTask
+                || progressTrackedText.range(
+                    of: #"(?:(?:消费|刷卡|支付|交易)达标|累计[^\n，,。；;]{0,8}(?:满|达)\s*\d[\d,\.]*|每[个]?[周月日]累计|每[个]?[周月日][^\n，,。；;]{0,16}(?:消费|刷卡|支付|满)\s*\d[\d,\.]*|每周[一二三四五六日天][^\n，,。；;]{0,16}满\s*\d[\d,\.]*|资产提升|升金有礼|消费排名)"#,
                     options: .regularExpression
                 ) != nil
             )
@@ -727,18 +733,33 @@ extension AIAnalyzerService {
         var suggestedCampaignLifecycle: CampaignLifecycle = .inProgress
         if effectiveIsDeal && resolvedOfferKind == .campaign {
             var recurrence = CampaignRecurrence.fromModelOutput(recurrenceRaw)
+            let hasMonthlyCampaignPhrase = combinedSource.range(
+                of: #"(?<![次当每上下本])月月(?![底末初])"#,
+                options: .regularExpression
+            ) != nil
             let hasExplicitRecurringCue = combinedSource.contains("每月")
-                || combinedSource.contains("月月")
+                || combinedSource.contains("每个月")
+                || hasMonthlyCampaignPhrase
                 || combinedSource.contains("每周")
                 || combinedSource.contains("每日")
                 || combinedSource.contains("每天")
                 || combinedSource.contains("每期")
-                || combinedSource.contains("每周")
             let hasSingleMonthCue = combinedSource.contains("本月")
                 || combinedSource.contains("当月")
                 || combinedSource.range(of: #"(?<!每)\d{1,2}月(?!底前.*每月)"#, options: .regularExpression) != nil
             if recurrence == .monthly && !hasExplicitRecurringCue && hasSingleMonthCue {
                 recurrence = .oneTime
+            } else if recurrence == .oneTime && hasExplicitRecurringCue {
+                // Deterministic recurrence backfill when a campaign was promoted from reward (empty recurrenceRaw)
+                // or a small model defaulted a recurring phrase ("每个月"/"每周四"/"每日") to one_time.
+                if combinedSource.range(of: #"(?:每月|每个月)(?!限\d|最高)"#, options: .regularExpression) != nil
+                    || hasMonthlyCampaignPhrase {
+                    recurrence = .monthly
+                } else if combinedSource.range(of: #"每周[一二三四五六日天]?|每周(?!限\d|最高)"#, options: .regularExpression) != nil {
+                    recurrence = .weekly
+                } else if combinedSource.range(of: #"(?:每日|每天)(?!限\d|最高)"#, options: .regularExpression) != nil {
+                    recurrence = .daily
+                }
             }
 
             var unit = ProgressUnit.fromModelOutput(progressUnitRaw)

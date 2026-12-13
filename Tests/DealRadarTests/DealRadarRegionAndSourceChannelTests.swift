@@ -357,6 +357,67 @@ struct DealRadarRegionAndSourceChannelTests {
             input: posterWithOCR,
             ocrText: String(repeating: "农行信用卡满减活动规则说明与参与方式详情内容", count: 5)
         ) == true)
+
+        // Single WeChat structured card whose only numbered lines (`1. / 2. / 3.`) are inside `♦提示：`
+        // must NOT trigger offer splitting (otherwise paraphrasing drops the card URL and QR code).
+        let singleCardWithNumberedTips = DealAnalysisInput(
+            sender: "玩卡交流群",
+            text: """
+            【微信群：玩卡交流群】
+            标题：2026河北农行加油满230减30（12月）
+            摘要：12月活动分批投放优惠券，如暂未领到，可尝试领取“狂欢消费节-加油满减活动”满230元减30元加油优惠券。
+            ♦成功领券后在省内指定中石油中石化加油站享满230元立减30元优惠。
+            ♦提示：
+            1.净消费金额为剔除退货交易后的消费金额。
+            2.单客户每月限领取1张优惠券，有效期7天且最长不超过当月。
+            3.活动细则及门店查看：农行掌银-城市专区-信用卡专区。
+            链接：https://wx.abchina.com.invalid/webank/main-view/openTagForZHSes?id=DEMO01
+            """,
+            sourceKind: .wechat
+        )
+        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: singleCardWithNumberedTips, ocrText: "") == false)
+
+        // Genuine numbered multi-offer roundup BEFORE a trailing `温馨提示：` still splits.
+        let roundupBeforeTips = DealAnalysisInput(
+            sender: "玩卡交流群",
+            text: """
+            【微信群：玩卡交流群】
+            1. 招商银行12月消费满20000元返88元刷卡金，名额有限先到先得
+            2. 交通银行周五最红星期五加油满200元立减20元，需提前在买单吧领取资格
+            温馨提示：
+            1. 退货交易不计入达标金额
+            """,
+            sourceKind: .wechat
+        )
+        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: roundupBeforeTips, ocrText: "") == true)
+    }
+
+    @Test("backfillSingleParentURLIfNeeded restores dropped parent URL for single-issuer or URL-less splits")
+    func backfillSingleParentURLRestoresLinkAndQRSource() {
+        let parentURL = "https://wx.abchina.com.invalid/webank/main-view/openTagForZHSes?id=DEMO01"
+
+        var singleIssuerEntries: [ActionEntry] = [
+            ActionEntry(kind: .steps, label: "参与步骤", value: "农行掌银领券")
+        ]
+        AIAnalyzerService.backfillSingleParentURLIfNeeded(
+            into: &singleIssuerEntries,
+            parentURLs: [parentURL],
+            parentDistinctPrimaryIssuerCount: 1,
+            anySegmentContainedParentURL: false
+        )
+        #expect(singleIssuerEntries.contains { $0.kind == .link && $0.value == parentURL })
+
+        // Multi-issuer split where another segment already kept the URL must NOT copy that URL onto a different bank's card.
+        var otherBankEntries: [ActionEntry] = [
+            ActionEntry(kind: .steps, label: "参与步骤", value: "建行App报名")
+        ]
+        AIAnalyzerService.backfillSingleParentURLIfNeeded(
+            into: &otherBankEntries,
+            parentURLs: [parentURL],
+            parentDistinctPrimaryIssuerCount: 2,
+            anySegmentContainedParentURL: true
+        )
+        #expect(otherBankEntries.contains { $0.kind == .link } == false)
     }
 
     @Test("MessageGroundingHints exposes verified official URL domain issuer in prompt")
@@ -765,6 +826,57 @@ struct DealRadarRegionAndSourceChannelTests {
             ocrText: "", settings: settings, providerName: "test"
         )
         #expect(hkInstantDiscount.offerKind == .reward)
+
+        // Small-model cumulative & recurring source-text rescue: even when 3B omits "累计"/"每月" in its short title
+        // and routes to reward with empty recurrenceRaw, finalizeResult promotes to campaign and backfills recurrence.
+        let rescuedCumulative = ai.finalizeResult(
+            isDeal: true, offerKindRaw: "reward", recurrenceRaw: "", recurrenceNote: "",
+            progressUnitRaw: "", targetValue: 0, tiersSummary: [], rewardDescription: "",
+            payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
+            confidence: 0.9, reason: "", domainRaw: "银行", issuerRaw: "兴业银行",
+            title: "深圳兴业加油返50元", benefitSummary: "加油满1000返50元刷卡金", conditions: [],
+            startTimeRaw: "", expireTimeRaw: "2026-08-31", rawTimeText: "", codes: [], links: [],
+            participationGuide: "", detectedQRCodes: [],
+            input: DealAnalysisInput(sender: "95561", text: "【深圳兴业】深圳分行专享加油返现！2026年8月1日至2026年8月31日，累计加油消费满1000元返50元刷卡金，次月10日前入账。", sourceKind: .messages),
+            ocrText: "", settings: settings, providerName: "test"
+        )
+        #expect(rescuedCumulative.offerKind == .campaign)
+        #expect(rescuedCumulative.campaignDetails?.targetValue == 1000)
+
+        let rescuedWeeklyCount = ai.finalizeResult(
+            isDeal: true, offerKindRaw: "reward", recurrenceRaw: "", recurrenceNote: "",
+            progressUnitRaw: "", targetValue: 0, tiersSummary: [], rewardDescription: "",
+            payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
+            confidence: 0.9, reason: "", domainRaw: "支付平台", issuerRaw: "微信支付",
+            title: "微信支付惠支付立减金", benefitSummary: "领6元立减金", conditions: [],
+            startTimeRaw: "", expireTimeRaw: "2026-10-31", rawTimeText: "", codes: [], links: [],
+            participationGuide: "", detectedQRCodes: [],
+            input: DealAnalysisInput(sender: "玩卡交流群", text: "【微信支付】每周四惠支付：即日起至2026年10月31日，每周四使用微信支付累计满3笔（单笔满10元）即可领取6元立减金。", sourceKind: .wechat),
+            ocrText: "", settings: settings, providerName: "test"
+        )
+        #expect(rescuedWeeklyCount.offerKind == .campaign)
+        #expect(rescuedWeeklyCount.campaignDetails?.recurrence == .weekly)
+        #expect(rescuedWeeklyCount.campaignDetails?.progressUnit == .count)
+        #expect(rescuedWeeklyCount.campaignDetails?.targetValue == 3)
+
+        // "次月月底" contains substring "月月" but is a payout timing phrase, NOT a monthly recurring campaign.
+        let oneTimeWithNextMonthEndPayout = ai.finalizeResult(
+            isDeal: true, offerKindRaw: "campaign", recurrenceRaw: "one_time", recurrenceNote: "",
+            progressUnitRaw: "points", targetValue: 1500, tiersSummary: [], rewardDescription: "加赠500奖励里程",
+            payoutTiming: "次月月底前到账", isCompletionNotice: false, completedCampaignHint: "",
+            confidence: 0.95, reason: "", domainRaw: "航司", issuerRaw: "中国南方航空",
+            title: "南航明珠联名卡里程加赠",
+            benefitSummary: "刷卡累计1500里程额外加赠500奖励里程", conditions: [],
+            startTimeRaw: "2026-08-01", expireTimeRaw: "2026-10-31", rawTimeText: "2026年8月1日至2026年10月31日",
+            codes: [], links: [], participationGuide: "", detectedQRCodes: [],
+            input: DealAnalysisInput(
+                sender: "95539",
+                text: "【中国南方航空】明珠联名卡里程加赠：2026年8月1日至2026年10月31日，刷卡累计1500里程额外加赠500奖励里程，次月月底前到账。",
+                sourceKind: .messages
+            ),
+            ocrText: "", settings: settings, providerName: "test"
+        )
+        #expect(oneTimeWithNextMonthEndPayout.campaignDetails?.recurrence == .oneTime)
 
         let alreadyEarned = ai.finalizeResult(
             isDeal: true, offerKindRaw: "reward", recurrenceRaw: "one_time", recurrenceNote: "",

@@ -153,6 +153,9 @@ public struct DealRadarEvalMain {
         var providerRaw: String?
         var baseURL: String?
         var modelName: String?
+        var concurrency = 1
+        var reasoningEffort: String?
+        var thinkingBudget: Int?
 
         var i = 0
         while i < args.count {
@@ -187,10 +190,23 @@ public struct DealRadarEvalMain {
                 baseURL = requireValue(arg)
             case "--model":
                 modelName = requireValue(arg)
+            case "--concurrency":
+                concurrency = max(1, Int(requireValue(arg)) ?? 1)
+            case "--reasoning-effort":
+                reasoningEffort = requireValue(arg)
+            case "--thinking-budget":
+                thinkingBudget = Int(requireValue(arg))
             default:
                 printError("Unknown option for run: \(arg)")
                 exit(1)
             }
+        }
+
+        if let reasoningEffort {
+            setenv("DEALRADAR_OPENAI_REASONING_EFFORT", reasoningEffort, 1)
+        }
+        if let thinkingBudget {
+            setenv("DEALRADAR_OPENAI_THINKING_BUDGET", String(thinkingBudget), 1)
         }
 
         guard let fixturePath else {
@@ -264,47 +280,110 @@ public struct DealRadarEvalMain {
             }
         } else {
             predictions.reserveCapacity(extractionCases.count)
-            print("Running \(extractionCases.count) extraction cases on backend '\(engineMode.rawValue)'...")
-            for evalCase in extractionCases {
-                let imageURLs = evalCase.imageRelativePaths.map { relPath -> URL in
-                    let mediaCandidate = fixtureDir.appendingPathComponent("media").appendingPathComponent(relPath)
-                    if FileManager.default.fileExists(atPath: mediaCandidate.path) {
-                        return mediaCandidate
+            let effectiveConcurrency = (engineMode == .cloudAPI) ? concurrency : 1
+            let wallStart = clock.now
+            print("Running \(extractionCases.count) extraction cases on backend '\(engineMode.rawValue)' (concurrency=\(effectiveConcurrency))...")
+            let settingsSnapshot = settings
+            if effectiveConcurrency <= 1 {
+                for evalCase in extractionCases {
+                    let imageURLs = evalCase.imageRelativePaths.map { relPath -> URL in
+                        let mediaCandidate = fixtureDir.appendingPathComponent("media").appendingPathComponent(relPath)
+                        if FileManager.default.fileExists(atPath: mediaCandidate.path) {
+                            return mediaCandidate
+                        }
+                        return fixtureDir.appendingPathComponent(relPath)
                     }
-                    return fixtureDir.appendingPathComponent(relPath)
-                }
 
-                let input = DealAnalysisInput(
-                    sender: evalCase.sender,
-                    text: evalCase.text,
-                    imageURLs: imageURLs,
-                    receivedAt: evalCase.receivedAt,
-                    sourceKind: evalCase.sourceKind,
-                    userHint: evalCase.userHint
-                )
-
-                let start = clock.now
-                do {
-                    let result = try await analyzer.analyze(
-                        input: input,
-                        settings: settings,
-                        overrideMode: engineMode,
-                        skipStage1Triage: true
+                    let input = DealAnalysisInput(
+                        sender: evalCase.sender,
+                        text: evalCase.text,
+                        imageURLs: imageURLs,
+                        receivedAt: evalCase.receivedAt,
+                        sourceKind: evalCase.sourceKind,
+                        userHint: evalCase.userHint
                     )
-                    let elapsed = start.duration(to: clock.now)
-                    let latencyMs = durationToMilliseconds(elapsed)
-                    predictions.append(EvalPrediction(caseID: evalCase.id, result: result, latencyMs: latencyMs))
-                } catch {
-                    let elapsed = start.duration(to: clock.now)
-                    let latencyMs = durationToMilliseconds(elapsed)
-                    predictions.append(EvalPrediction(
-                        caseID: evalCase.id,
-                        isDeal: false,
-                        latencyMs: latencyMs,
-                        errorMessage: error.localizedDescription
-                    ))
+
+                    let start = clock.now
+                    do {
+                        let result = try await analyzer.analyze(
+                            input: input,
+                            settings: settingsSnapshot,
+                            overrideMode: engineMode,
+                            skipStage1Triage: true
+                        )
+                        let elapsed = start.duration(to: clock.now)
+                        let latencyMs = durationToMilliseconds(elapsed)
+                        predictions.append(EvalPrediction(caseID: evalCase.id, result: result, latencyMs: latencyMs))
+                    } catch {
+                        let elapsed = start.duration(to: clock.now)
+                        let latencyMs = durationToMilliseconds(elapsed)
+                        predictions.append(EvalPrediction(
+                            caseID: evalCase.id,
+                            isDeal: false,
+                            latencyMs: latencyMs,
+                            errorMessage: error.localizedDescription
+                        ))
+                    }
                 }
+            } else {
+                var ordered = Array<EvalPrediction?>(repeating: nil, count: extractionCases.count)
+                await withTaskGroup(of: (Int, EvalPrediction).self) { group in
+                    var nextIndex = 0
+                    func enqueueNext() {
+                        guard nextIndex < extractionCases.count else { return }
+                        let idx = nextIndex
+                        let evalCase = extractionCases[idx]
+                        nextIndex += 1
+                        group.addTask {
+                            let imageURLs = evalCase.imageRelativePaths.map { relPath -> URL in
+                                let mediaCandidate = fixtureDir.appendingPathComponent("media").appendingPathComponent(relPath)
+                                if FileManager.default.fileExists(atPath: mediaCandidate.path) {
+                                    return mediaCandidate
+                                }
+                                return fixtureDir.appendingPathComponent(relPath)
+                            }
+                            let input = DealAnalysisInput(
+                                sender: evalCase.sender,
+                                text: evalCase.text,
+                                imageURLs: imageURLs,
+                                receivedAt: evalCase.receivedAt,
+                                sourceKind: evalCase.sourceKind,
+                                userHint: evalCase.userHint
+                            )
+                            let localAnalyzer = AIAnalyzerService()
+                            let start = clock.now
+                            do {
+                                let result = try await localAnalyzer.analyze(
+                                    input: input,
+                                    settings: settingsSnapshot,
+                                    overrideMode: engineMode,
+                                    skipStage1Triage: true
+                                )
+                                let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
+                                return (idx, EvalPrediction(caseID: evalCase.id, result: result, latencyMs: latencyMs))
+                            } catch {
+                                let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
+                                return (idx, EvalPrediction(
+                                    caseID: evalCase.id,
+                                    isDeal: false,
+                                    latencyMs: latencyMs,
+                                    errorMessage: error.localizedDescription
+                                ))
+                            }
+                        }
+                    }
+                    for _ in 0..<min(effectiveConcurrency, extractionCases.count) {
+                        enqueueNext()
+                    }
+                    for await (idx, pred) in group {
+                        ordered[idx] = pred
+                        enqueueNext()
+                    }
+                }
+                predictions = ordered.compactMap { $0 }
             }
+            let wallSec = durationToMilliseconds(wallStart.duration(to: clock.now)) / 1000.0
+            print(String(format: "  Wall-clock total: %.1f s (effective %.2f s/case)", wallSec, wallSec / Double(max(1, extractionCases.count))))
         }
 
         if let recordCachePath {

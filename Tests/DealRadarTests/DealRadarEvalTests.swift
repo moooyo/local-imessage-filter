@@ -16,13 +16,13 @@ struct DealRadarEvalTests {
 
     // MARK: - Golden & Holdout Fixture Validation + Self-Check
 
-    @Test("Golden dev fixture (84 cases) and Holdout fixture (36 cases) are valid, PII-clean, disjoint, and pass Oracle/Null self-check")
+    @Test("Golden dev fixture (85 cases) and Holdout fixture (36 cases) are valid, PII-clean, disjoint, and pass Oracle/Null self-check")
     func goldenAndHoldoutFixturesCoverageAndSelfCheck() throws {
         let dir = fixturesDirectoryURL()
         let goldenCases = try EvalFixtureLoader.loadExtractionCases(from: dir.appendingPathComponent("golden_v1.jsonl"))
         let holdoutCases = try EvalFixtureLoader.loadExtractionCases(from: dir.appendingPathComponent("holdout_v1.jsonl"))
 
-        #expect(goldenCases.count == 84)
+        #expect(goldenCases.count == 85)
         #expect(holdoutCases.count == 36)
 
         // Dev and holdout sets must be strictly disjoint
@@ -36,7 +36,7 @@ struct DealRadarEvalTests {
         #expect(goldenSummary.piiLeaks.isEmpty)
         #expect(goldenSummary.schemaErrors.isEmpty)
         #expect(goldenSummary.warnings.isEmpty)
-        #expect(goldenSummary.positiveCases == 51)
+        #expect(goldenSummary.positiveCases == 52)
         #expect(goldenSummary.negativeCases == 33)
         #expect(goldenSummary.completionNoticeCount >= 3)
 

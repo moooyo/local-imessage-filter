@@ -779,6 +779,37 @@ extension AIAnalyzerService {
         }
     }
 
+    /// Optional thinking/effort configuration for OpenAI-compatible local/LAN servers (e.g. oMLX).
+    /// Defaults to thinking disabled (`enable_thinking: false` + strict `json_schema`).
+    struct OpenAIThinkingOptions: Sendable, Equatable {
+        let reasoningEffort: String?
+        let thinkingBudget: Int?
+
+        var isThinkingEnabled: Bool {
+            if let effort = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !effort.isEmpty, effort != "off", effort != "none" {
+                return true
+            }
+            if let budget = thinkingBudget, budget > 0 {
+                return true
+            }
+            return false
+        }
+
+        static func fromEnvironment() -> OpenAIThinkingOptions {
+            let env = ProcessInfo.processInfo.environment
+            let effort = env["DEALRADAR_OPENAI_REASONING_EFFORT"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let budget = env["DEALRADAR_OPENAI_THINKING_BUDGET"]
+                .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return OpenAIThinkingOptions(
+                reasoningEffort: (effort?.isEmpty == false) ? effort : nil,
+                thinkingBudget: budget
+            )
+        }
+    }
+
     /// Builds the OpenAI-compatible request body (exposed internally for unit testing).
     static func buildOpenAICompatibleBody(
         model: String,
@@ -789,14 +820,37 @@ extension AIAnalyzerService {
         responseFormatMode: OpenAIResponseFormatMode,
         schemaName: String?,
         jsonSchema: [String: Any]?,
-        includeQwenNoThinking: Bool
+        includeQwenNoThinking: Bool,
+        thinkingOptions: OpenAIThinkingOptions = OpenAIThinkingOptions(reasoningEffort: nil, thinkingBudget: nil)
     ) -> [String: Any] {
+        let thinkingActive = isLocalOrLAN && thinkingOptions.isThinkingEnabled
+        let effectiveSystemPrompt: String = {
+            guard responseFormatMode == .plain,
+                  let required = jsonSchema?["required"] as? [String],
+                  !required.isEmpty else {
+                return systemPrompt
+            }
+            return "\(systemPrompt)\nJSON 顶层必须严格包含以下精确英文键名：\(required.joined(separator: ", "))"
+        }()
+
+        let effectiveMaxTokens: Int = {
+            guard thinkingActive else { return maxTokens }
+            let effort = thinkingOptions.reasoningEffort ?? ""
+            if effort == "xhigh" {
+                return max(maxTokens, 6144)
+            }
+            if let budget = thinkingOptions.thinkingBudget, budget > 0 {
+                return max(maxTokens, budget + max(maxTokens, 1536) + 512)
+            }
+            return max(maxTokens, 4096)
+        }()
+
         var body: [String: Any] = [
             "model": model,
-            "max_tokens": maxTokens,
-            "temperature": responseFormatMode == .plain ? 0.1 : 0,
+            "max_tokens": effectiveMaxTokens,
+            "temperature": (responseFormatMode == .plain && !thinkingActive) ? 0.1 : 0,
             "messages": [
-                ["role": "system", "content": systemPrompt],
+                ["role": "system", "content": effectiveSystemPrompt],
                 ["role": "user", "content": userPayload]
             ]
         ]
@@ -819,9 +873,18 @@ extension AIAnalyzerService {
         case .plain:
             break
         }
-        // Only send Qwen-specific `chat_template_kwargs` on local/LAN endpoints running a Qwen model,
-        // avoiding HTTP 400 rejections on strict OpenAI-compatible proxies (LiteLLM, LM Studio, Ollama, etc.).
-        if includeQwenNoThinking && isLocalOrLAN && model.lowercased().contains("qwen") {
+        if thinkingActive {
+            body["chat_template_kwargs"] = ["enable_thinking": true]
+            if let effort = thinkingOptions.reasoningEffort,
+               effort != "on", effort != "off", effort != "none" {
+                body["reasoning_effort"] = effort
+            }
+            if let budget = thinkingOptions.thinkingBudget, budget > 0 {
+                body["thinking_budget"] = budget
+            }
+        } else if includeQwenNoThinking && isLocalOrLAN && model.lowercased().contains("qwen") {
+            // Only send Qwen-specific `chat_template_kwargs` on local/LAN endpoints running a Qwen model,
+            // avoiding HTTP 400 rejections on strict OpenAI-compatible proxies (LiteLLM, LM Studio, Ollama, etc.).
             body["chat_template_kwargs"] = ["enable_thinking": false]
         }
         return body
@@ -854,6 +917,9 @@ extension AIAnalyzerService {
             Self.encodeImageForCloudVision(at: $0)
         }
 
+        let thinkingOptions = Self.OpenAIThinkingOptions.fromEnvironment()
+        let thinkingActive = isLocalOrLAN && thinkingOptions.isThinkingEnabled
+
         func sendRequest(
             includeImages: Bool,
             formatMode: OpenAIResponseFormatMode,
@@ -882,12 +948,13 @@ extension AIAnalyzerService {
                 responseFormatMode: formatMode,
                 schemaName: schemaName,
                 jsonSchema: jsonSchema,
-                includeQwenNoThinking: includeQwenNoThinking
+                includeQwenNoThinking: includeQwenNoThinking,
+                thinkingOptions: thinkingOptions
             )
 
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
-            request.timeoutInterval = 90
+            request.timeoutInterval = thinkingActive ? 240 : 90
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             if !apiKey.isEmpty {
                 request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -897,8 +964,12 @@ extension AIAnalyzerService {
         }
 
         var includeImages = !normalizedImages.isEmpty
-        var formatMode: OpenAIResponseFormatMode = (schemaName != nil && jsonSchema != nil) ? .strictSchema : .jsonObject
-        var includeQwen = true
+        // When thinking is enabled on local/LAN oMLX, omit `response_format` because oMLX's xgrammar
+        // otherwise suppresses `<think>` tokens unless a model-specific reasoning_parser is configured.
+        var formatMode: OpenAIResponseFormatMode = thinkingActive
+            ? .plain
+            : ((schemaName != nil && jsonSchema != nil) ? .strictSchema : .jsonObject)
+        var includeQwen = !thinkingActive
 
         var (data, response) = try await sendRequest(
             includeImages: includeImages,
