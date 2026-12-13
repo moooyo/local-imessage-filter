@@ -26,6 +26,10 @@ public struct DealRadarEvalMain {
             await runHarvest(args: rest)
         case "ablate":
             runAblate(args: rest)
+        case "bench":
+            runBench(args: rest)
+        case "compare":
+            runCompare(args: rest)
         case "run":
             await runEval(args: rest)
         case "-h", "--help", "help":
@@ -1634,6 +1638,343 @@ public struct DealRadarEvalMain {
         print(String(repeating: "=", count: 90))
     }
 
+    // MARK: - Benchmark Matrix (`bench`) & Cross-Model Leaderboard (`compare`)
+
+    private static func runBench(args: [String]) {
+        var configPath = "EvalFixtures/models.json"
+        var modelsSpec: String?
+        var suitesSpec = "fast"
+        var outDirPath: String?
+        var baselinesDirOverride: String?
+        var recordRaw = false
+        var enableGate = false
+        var listModels = false
+
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            func requireValue(_ flag: String) -> String {
+                guard i + 1 < args.count else {
+                    printError("Missing value for \(flag)")
+                    exit(1)
+                }
+                let val = args[i + 1]
+                i += 2
+                return val
+            }
+            switch arg {
+            case "--config":
+                configPath = requireValue(arg)
+            case "--models":
+                modelsSpec = requireValue(arg)
+            case "--suites":
+                suitesSpec = requireValue(arg)
+            case "--out", "--output":
+                outDirPath = requireValue(arg)
+            case "--baselines-dir":
+                baselinesDirOverride = requireValue(arg)
+            case "--record-raw":
+                recordRaw = true
+                i += 1
+            case "--gate":
+                enableGate = true
+                i += 1
+            case "--list-models":
+                listModels = true
+                i += 1
+            default:
+                printError("Unknown option for bench: \(arg)")
+                exit(1)
+            }
+        }
+
+        let config: EvalBenchConfig
+        do {
+            config = try EvalBenchConfig.load(from: URL(fileURLWithPath: configPath))
+        } catch {
+            printError("Failed to load model config '\(configPath)': \(error.localizedDescription)")
+            exit(1)
+        }
+
+        if listModels {
+            print("Available model profiles in \(configPath):")
+            for p in config.profiles {
+                let modelStr = p.model ?? p.backend.rawValue
+                let baseStr = p.baselinePrefix.map { " [baseline: \($0)]" } ?? ""
+                print("  - \(p.id) (\(p.displayName)) | \(p.backend.rawValue) / \(modelStr) | concurrency=\(p.concurrency)\(baseStr)")
+            }
+            return
+        }
+
+        let selectedProfiles: [EvalModelProfile]
+        if let modelsSpec {
+            let requestedIDs = modelsSpec
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if requestedIDs == ["all"] {
+                selectedProfiles = config.profiles
+            } else {
+                var matched: [EvalModelProfile] = []
+                for reqID in requestedIDs {
+                    guard let profile = config.profiles.first(where: { $0.id == reqID }) else {
+                        let available = config.profiles.map(\.id).joined(separator: ", ")
+                        printError("Unknown model profile '\(reqID)'. Available: \(available)")
+                        exit(1)
+                    }
+                    matched.append(profile)
+                }
+                selectedProfiles = matched
+            }
+        } else {
+            // Default to local profiles with baselines if `--models` omitted.
+            selectedProfiles = config.profiles.filter { $0.baselinePrefix != nil }
+        }
+
+        guard !selectedProfiles.isEmpty else {
+            printError("No model profiles selected. Pass --models <id1,id2> or --list-models.")
+            exit(1)
+        }
+
+        let suites: [EvalSuiteTarget]
+        do {
+            suites = try EvalSuiteTarget.resolve(suitesSpec)
+        } catch {
+            printError(error.localizedDescription)
+            exit(1)
+        }
+
+        let timestampFmt = DateFormatter()
+        timestampFmt.dateFormat = "yyyyMMdd_HHmmss"
+        let resolvedOutDir = outDirPath ?? "/tmp/dealradar-bench-\(timestampFmt.string(from: Date()))"
+        let outURL = URL(fileURLWithPath: resolvedOutDir, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
+        } catch {
+            printError("Failed to create output directory '\(resolvedOutDir)': \(error.localizedDescription)")
+            exit(1)
+        }
+
+        let baselinesDir = baselinesDirOverride ?? config.baselinesDir
+        let executablePath = CommandLine.arguments[0]
+
+        // Hold a macOS idle-sleep prevention assertion for the entire serial matrix so local GPU runs never stall.
+        let sleepAssertion = EvalSleepAssertion(reason: "DealRadarEval bench matrix (\(selectedProfiles.count) models x \(suites.count) suites)")
+        defer { sleepAssertion.release() }
+
+        print("Starting DealRadarEval Bench Matrix")
+        print("  Models (\(selectedProfiles.count), strictly serial): \(selectedProfiles.map(\.id).joined(separator: ", "))")
+        print("  Suites (\(suites.count)): \(suites.map(\.shortLabel).joined(separator: ", "))")
+        print("  Output: \(outURL.path)")
+        if recordRaw { print("  Raw Recording: ENABLED (extraction suites)") }
+        if enableGate { print("  Regression Gate: ENABLED (baselines: \(baselinesDir))") }
+        print("")
+
+        var cells: [BenchCellResult] = []
+        var producedReportURLs: [URL] = []
+        let totalSteps = selectedProfiles.count * suites.count
+        var stepIdx = 0
+
+        for profile in selectedProfiles {
+            for suite in suites {
+                stepIdx += 1
+                let fixturePath = URL(fileURLWithPath: config.fixturesDir)
+                    .appendingPathComponent(suite.fixtureFilename).path
+                let safeProfileID = profile.id.replacingOccurrences(of: "/", with: "_")
+                let reportPath = outURL.appendingPathComponent("\(safeProfileID)_\(suite.rawValue).json").path
+                let rawPath: String? = (recordRaw && suite.supportsRawRecording)
+                    ? outURL.appendingPathComponent("\(safeProfileID)_\(suite.rawValue)_raw.json").path
+                    : nil
+
+                var resolvedBaselinePath: String?
+                if enableGate, let prefix = profile.baselinePrefix {
+                    let candidate = URL(fileURLWithPath: baselinesDir)
+                        .appendingPathComponent("\(prefix)_\(suite.rawValue).json").path
+                    if FileManager.default.fileExists(atPath: candidate) {
+                        resolvedBaselinePath = candidate
+                    }
+                }
+
+                var childArgs = [
+                    "run",
+                    "--fixture", fixturePath,
+                    "--suite", suite.cliSuiteArgument,
+                    "--backend", profile.backend.rawValue,
+                    "--concurrency", String(profile.concurrency),
+                    "--output", reportPath
+                ]
+                if let provider = profile.provider {
+                    childArgs += ["--provider", provider.rawValue]
+                }
+                if let baseURL = profile.baseURL {
+                    childArgs += ["--base-url", baseURL]
+                }
+                if let model = profile.model {
+                    childArgs += ["--model", model]
+                }
+                if let effort = profile.reasoningEffort {
+                    childArgs += ["--reasoning-effort", effort]
+                }
+                if let budget = profile.thinkingBudget {
+                    childArgs += ["--thinking-budget", String(budget)]
+                }
+                if let rawPath {
+                    childArgs += ["--record-raw", rawPath]
+                }
+                if let resolvedBaselinePath {
+                    childArgs += ["--baseline", resolvedBaselinePath]
+                }
+
+                print("[\(stepIdx)/\(totalSteps)] \(profile.displayName) × \(suite.shortLabel)...")
+                fflush(stdout)
+                let start = ContinuousClock.now
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: executablePath)
+                proc.arguments = childArgs
+
+                var childEnv = ProcessInfo.processInfo.environment
+                childEnv.removeValue(forKey: "DEALRADAR_OPENAI_REASONING_EFFORT")
+                childEnv.removeValue(forKey: "DEALRADAR_OPENAI_THINKING_BUDGET")
+                if let keyEnv = profile.apiKeyEnvVar,
+                   let val = childEnv[keyEnv]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !val.isEmpty {
+                    childEnv["DEALRADAR_API_KEY"] = val
+                }
+                proc.environment = childEnv
+
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                } catch {
+                    printError("Failed to launch child eval process: \(error.localizedDescription)")
+                    exit(1)
+                }
+                let elapsedSec = durationToMilliseconds(start.duration(to: .now)) / 1000.0
+                let code = proc.terminationStatus
+                if FileManager.default.fileExists(atPath: reportPath) {
+                    producedReportURLs.append(URL(fileURLWithPath: reportPath))
+                }
+                cells.append(BenchCellResult(
+                    profileID: profile.id,
+                    suite: suite,
+                    reportPath: reportPath,
+                    rawRecordingPath: rawPath,
+                    baselinePath: resolvedBaselinePath,
+                    exitCode: code,
+                    durationSeconds: elapsedSec,
+                    gatePassed: (code == 0)
+                ))
+                print(String(format: "  -> finished in %.1fs (exit=%d)", elapsedSec, code))
+                print("")
+            }
+        }
+
+        let summary = BenchRunSummary(generatedAt: Date(), outputDirectory: outURL.path, cells: cells)
+        let summaryURL = outURL.appendingPathComponent("bench_summary.json")
+        if let data = try? {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            enc.dateEncodingStrategy = .iso8601
+            return try enc.encode(summary)
+        }() {
+            try? data.write(to: summaryURL, options: .atomic)
+        }
+
+        if !producedReportURLs.isEmpty {
+            do {
+                let comparison = try EvalComparisonEngine.compare(reportURLs: producedReportURLs)
+                let md = try EvalComparisonEngine.render(comparison, format: .markdown, includeDisagreements: true)
+                let mdURL = outURL.appendingPathComponent("comparison.md")
+                try md.write(to: mdURL, atomically: true, encoding: .utf8)
+                print(md)
+                print("Benchmark summary: \(summaryURL.path)")
+                print("Comparison report: \(mdURL.path)")
+            } catch {
+                printError("Failed to generate comparison report: \(error.localizedDescription)")
+            }
+        }
+
+        if enableGate && !summary.allPassed {
+            printError("One or more benchmark cells failed their regression gate.")
+            exit(1)
+        }
+    }
+
+    private static func runCompare(args: [String]) {
+        var inputPaths: [String] = []
+        var format: EvalComparisonFormat = .markdown
+        var includeDisagreements = true
+        var outputPath: String?
+
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            func requireValue(_ flag: String) -> String {
+                guard i + 1 < args.count else {
+                    printError("Missing value for \(flag)")
+                    exit(1)
+                }
+                let val = args[i + 1]
+                i += 2
+                return val
+            }
+            switch arg {
+            case "--format":
+                let raw = requireValue(arg).lowercased()
+                guard let parsed = EvalComparisonFormat(rawValue: raw) else {
+                    printError("Invalid --format '\(raw)'. Expected markdown, text, or json.")
+                    exit(1)
+                }
+                format = parsed
+            case "--no-disagreements":
+                includeDisagreements = false
+                i += 1
+            case "--disagreements":
+                includeDisagreements = true
+                i += 1
+            case "--out", "--output":
+                outputPath = requireValue(arg)
+            default:
+                if !arg.hasPrefix("-") {
+                    inputPaths.append(arg)
+                    i += 1
+                } else {
+                    printError("Unknown option for compare: \(arg)")
+                    exit(1)
+                }
+            }
+        }
+
+        guard !inputPaths.isEmpty else {
+            printError("Usage: DealRadarEval compare <report.json|dir...> [--format markdown|text|json] [--no-disagreements] [--out <file>]")
+            exit(1)
+        }
+
+        do {
+            let urls = try EvalComparisonEngine.discoverReportURLs(from: inputPaths.map { URL(fileURLWithPath: $0) })
+            guard !urls.isEmpty else {
+                printError("No evaluation report JSON files found in: \(inputPaths.joined(separator: ", "))")
+                exit(1)
+            }
+            let report = try EvalComparisonEngine.compare(reportURLs: urls)
+            let rendered = try EvalComparisonEngine.render(
+                report,
+                format: format,
+                includeDisagreements: includeDisagreements
+            )
+            print(rendered)
+            if let outputPath {
+                let outURL = URL(fileURLWithPath: outputPath)
+                try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try rendered.write(to: outURL, atomically: true, encoding: .utf8)
+                print("\nComparison written to \(outURL.path)")
+            }
+        } catch {
+            printError("Failed to compare reports: \(error.localizedDescription)")
+            exit(1)
+        }
+    }
+
     private static func printUsage() {
         let usage = """
         DealRadarEval — Offline AI Evaluation Harness
@@ -1646,6 +1987,8 @@ public struct DealRadarEvalMain {
           DealRadarEval diff <baseline.json> <candidate.json>
           DealRadarEval harvest [--db <path>] --output <draft.jsonl> [--limit N] [--dedup-against <existing.jsonl>...]
           DealRadarEval ablate <fixture.jsonl> --raw <raw1.json> [--raw <raw2.json> ...] [--output <report.json>]
+          DealRadarEval bench [--config EvalFixtures/models.json] [--models id1,id2|all] [--suites fast|all|extraction|triage|...] [--out <dir>] [--record-raw] [--gate] [--list-models]
+          DealRadarEval compare <report.json|dir...> [--format markdown|text|json] [--no-disagreements] [--out <file>]
           DealRadarEval run --fixture <path> [--suite extraction|triage|multi_offer|gray_zone|progress|all] [--backend appleOnDevice|applePCC|cloudAPI] [--provider <name>] [--base-url <url>] [--model <name>] [--api-key <key>] [--concurrency N] [--reasoning-effort <level>] [--thinking-budget N] [--output <report.json>] [--baseline <baseline.json>] [--triage-output <triage.json>] [--triage-baseline <triage-baseline.json>] [--record-cache <cache.jsonl>] [--record-raw <raw.json>] [--replay-cache <cache.jsonl>]
         """
         print(usage)

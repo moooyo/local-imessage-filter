@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "fixturesDir": "EvalFixtures",
+  "baselinesDir": "EvalFixtures/baselines",
+  "profiles": [
+    {
+      "id": "apple-3b",
+      "displayName": "Apple On-Device 3B",
+      "backend": "appleOnDevice",
+      "concurrency": 1,
+      "baselinePrefix": "apple_on_device"
+    },
+    {
+      "id": "qwen35-4b",
+      "displayName": "Qwen3.5-4B-8bit (off)",
+      "backend": "cloudAPI",
+      "provider": "openAICompatible",
+      "baseURL": "http://127.0.0.1:8000/v1",
+      "model": "Qwen3.5-4B-8bit",
+      "reasoningEffort": "off",
+      "concurrency": 2,
+      "baselinePrefix": "qwen35_4b_8bit_off"
+    },
+    {
+      "id": "qwen35-9b",
+      "displayName": "Qwen3.5-9B-6bit (off)",
+      "backend": "cloudAPI",
+      "provider": "openAICompatible",
+      "baseURL": "http://127.0.0.1:8000/v1",
+      "model": "Qwen3.5-9B-6bit",
+      "reasoningEffort": "off",
+      "concurrency": 2
+    },
+    {
+      "id": "qwen4-35b",
+      "displayName": "Qwen4-35B-A3B (off)",
+      "backend": "cloudAPI",
+      "provider": "openAICompatible",
+      "baseURL": "http://127.0.0.1:8000/v1",
+      "model": "Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP",
+      "reasoningEffort": "off",
+      "concurrency": 2,
+      "baselinePrefix": "qwen4_35b_off"
+    },
+    {
+      "id": "claude-sonnet-55",
+      "displayName": "Claude Sonnet 5.5",
+      "backend": "cloudAPI",
+      "provider": "anthropic",
+      "baseURL": "https://api.anthropic.com",
+      "model": "claude-sonnet-5-5",
+      "concurrency": 4,
+      "apiKeyEnvVar": "ANTHROPIC_API_KEY"
+    },
+    {
+      "id": "claude-haiku-55",
+      "displayName": "Claude Haiku 5.5",
+      "backend": "cloudAPI",
+      "provider": "anthropic",
+      "baseURL": "https://api.anthropic.com",
+      "model": "claude-haiku-5-5",
+      "concurrency": 4,
+      "apiKeyEnvVar": "ANTHROPIC_API_KEY"
+    }
+  ]
+}
