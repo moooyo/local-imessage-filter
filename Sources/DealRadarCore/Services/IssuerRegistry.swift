@@ -668,7 +668,7 @@ public enum IssuerRegistry {
         }
 
         var urls: [String] = []
-        if let regex = try? NSRegularExpression(pattern: #"https?://[^\s<>\"'）】》\]]+"#) {
+        if let regex = try? NSRegularExpression(pattern: #"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]+"#) {
             let nsRange = NSRange(combined.startIndex..<combined.endIndex, in: combined)
             for match in regex.matches(in: combined, range: nsRange) {
                 if let r = Range(match.range, in: combined) {

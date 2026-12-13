@@ -20,6 +20,7 @@ public enum WeChatSQLCipherVFS {
     private static let walFrameSize = walFrameHeaderSize + WeChatSQLCipherDecryptor.pageSize // 4120
     private static let walMagicLE: UInt32 = 0x377F_0682
     private static let walMagicBE: UInt32 = 0x377F_0683
+    private static let maxWALSnapshotBytes: UInt64 = 64 * 1024 * 1024 // 64 MB in-memory WAL snapshot cap
     private static let maxCachedPagesPerOpen = 256 // ~1 MB RAM per open shard handle
     private static let ioErrRead: Int32 = SQLITE_IOERR | (1 << 8)
     private static let ioErrShortRead: Int32 = SQLITE_IOERR | (2 << 8)
@@ -29,7 +30,8 @@ public enum WeChatSQLCipherVFS {
 
     final class OpenSession: @unchecked Sendable {
         let dbFD: Int32
-        let walFD: Int32 // -1 if no WAL present
+        let walFD: Int32 // -1 if no WAL present or served from `walSnapshotData`
+        let walSnapshotData: Data? // Immutable in-memory snapshot of `-wal` (when <= 64 MB) to eliminate live torn reads
         let isPlaintext: Bool
         let keys: WeChatSQLCipherDecryptor.DerivedKeys?
         let walPageMap: [UInt32: UInt64] // 1-indexed page number -> byte offset of 4096B page inside WAL
@@ -43,6 +45,7 @@ public enum WeChatSQLCipherVFS {
         init(
             dbFD: Int32,
             walFD: Int32,
+            walSnapshotData: Data?,
             isPlaintext: Bool,
             keys: WeChatSQLCipherDecryptor.DerivedKeys?,
             walPageMap: [UInt32: UInt64],
@@ -50,6 +53,7 @@ public enum WeChatSQLCipherVFS {
         ) {
             self.dbFD = dbFD
             self.walFD = walFD
+            self.walSnapshotData = walSnapshotData
             self.isPlaintext = isPlaintext
             self.keys = keys
             self.walPageMap = walPageMap
@@ -127,8 +131,20 @@ public enum WeChatSQLCipherVFS {
             let pageSize = WeChatSQLCipherDecryptor.pageSize
             let pageNum1 = UInt32(pageIndex + 1)
             let rawPage: Data?
-            if let walOffset = walPageMap[pageNum1], walFD >= 0 {
-                rawPage = Self.preadExact(fd: walFD, offset: walOffset, count: pageSize)
+            if let walOffset = walPageMap[pageNum1] {
+                if let walSnapshotData {
+                    let start = Int(walOffset)
+                    let end = start + pageSize
+                    if start >= 0 && end <= walSnapshotData.count {
+                        rawPage = walSnapshotData.subdata(in: start..<end)
+                    } else {
+                        rawPage = nil
+                    }
+                } else if walFD >= 0 {
+                    rawPage = Self.preadExact(fd: walFD, offset: walOffset, count: pageSize)
+                } else {
+                    rawPage = nil
+                }
             } else {
                 rawPage = Self.preadExact(fd: dbFD, offset: UInt64(pageIndex) * UInt64(pageSize), count: pageSize)
             }
@@ -381,21 +397,54 @@ public enum WeChatSQLCipherVFS {
             }
         }
 
-        // Open optional sibling `-wal` and stream committed frames with full SQLite cumulative checksum validation.
+        // Open optional sibling `-wal`. Snapshot into memory when <= 64 MB so concurrent WeChat
+        // WAL checkpoints/truncations cannot cause torn reads mid-query; fall back to `pread(walFD)` only > 64 MB.
         let walPath = sourceDBURL.path + "-wal"
-        let walFD = Darwin.open(walPath, O_RDONLY)
+        let rawWALFD = Darwin.open(walPath, O_RDONLY)
+        var sessionWALFD: Int32 = -1
+        var walSnapshotData: Data?
         var walPageMap: [UInt32: UInt64] = [:]
         var logicalSize = dbFileSize
 
-        if walFD >= 0 {
+        if rawWALFD >= 0 {
+            var walStat = stat()
+            let walSize: UInt64 = (Darwin.fstat(rawWALFD, &walStat) == 0) ? UInt64(max(0, walStat.st_size)) : 0
+            var rawWALFDClosed = false
             do {
-                let parsedWAL = try indexWALFrames(walFD: walFD)
-                walPageMap = parsedWAL.pageMap
-                if let commitDBPages = parsedWAL.lastCommitDBPages, commitDBPages > 0 {
-                    logicalSize = UInt64(commitDBPages) * UInt64(pageSize)
+                if walSize >= UInt64(walHeaderSize) && walSize <= maxWALSnapshotBytes {
+                    let snapshot = OpenSession.preadExact(fd: rawWALFD, offset: 0, count: Int(walSize))
+                    Darwin.close(rawWALFD)
+                    rawWALFDClosed = true
+                    if let snapshot, snapshot.count >= walHeaderSize {
+                        let parsedWAL = try indexWALFrames(data: snapshot)
+                        walPageMap = parsedWAL.pageMap
+                        if !walPageMap.isEmpty {
+                            walSnapshotData = snapshot
+                        }
+                        if let commitDBPages = parsedWAL.lastCommitDBPages, commitDBPages > 0 {
+                            logicalSize = UInt64(commitDBPages) * UInt64(pageSize)
+                        }
+                    }
+                } else if walSize > maxWALSnapshotBytes {
+                    let parsedWAL = try indexWALFrames(walFD: rawWALFD)
+                    walPageMap = parsedWAL.pageMap
+                    if let commitDBPages = parsedWAL.lastCommitDBPages, commitDBPages > 0 {
+                        logicalSize = UInt64(commitDBPages) * UInt64(pageSize)
+                    }
+                    if walPageMap.isEmpty {
+                        Darwin.close(rawWALFD)
+                        rawWALFDClosed = true
+                    } else {
+                        sessionWALFD = rawWALFD
+                    }
+                } else {
+                    Darwin.close(rawWALFD)
+                    rawWALFDClosed = true
                 }
             } catch {
-                Darwin.close(walFD)
+                if !rawWALFDClosed {
+                    Darwin.close(rawWALFD)
+                }
                 Darwin.close(dbFD)
                 throw error
             }
@@ -403,7 +452,8 @@ public enum WeChatSQLCipherVFS {
 
         let session = OpenSession(
             dbFD: dbFD,
-            walFD: walFD,
+            walFD: sessionWALFD,
+            walSnapshotData: walSnapshotData,
             isPlaintext: isPlaintext,
             keys: keys,
             walPageMap: walPageMap,
@@ -430,9 +480,92 @@ public enum WeChatSQLCipherVFS {
         return (virtualPath, openedDB)
     }
 
-    /// Streams WAL frames via `pread()` in fixed chunks, verifying both `(frameSalt1, frameSalt2)` AND
-    /// SQLite's cumulative WAL checksum (`walChecksumBytes`). Stops immediately (`break`) at the first
-    /// invalid or salt-mismatched frame so half-written transactions are NEVER applied.
+    /// Parses WAL frames directly from an immutable in-memory WAL snapshot, strictly enforcing both
+    /// WAL header checksums (failing closed on mismatch) and SQLite's cumulative per-frame checksums.
+    public static func indexWALFrames(data: Data) throws -> (pageMap: [UInt32: UInt64], lastCommitDBPages: UInt32?) {
+        guard data.count >= walHeaderSize else { return ([:], nil) }
+
+        let magic = readUInt32BE(data, at: 0)
+        guard magic == walMagicLE || magic == walMagicBE else {
+            throw WeChatDecryptError.invalidWALHeader
+        }
+        let isBigEndianChecksum = (magic == walMagicBE)
+        let walSalt1 = readUInt32BE(data, at: 16)
+        let walSalt2 = readUInt32BE(data, at: 20)
+        let storedHeaderCksum1 = readUInt32BE(data, at: 24)
+        let storedHeaderCksum2 = readUInt32BE(data, at: 28)
+
+        let headerCksum = WeChatSQLCipherDecryptor.walChecksumBytes(
+            data.prefix(24),
+            initial: (0, 0),
+            bigEndian: isBigEndianChecksum
+        )
+        // Fail closed on WAL header checksum mismatch (corrupt or mid-checkpoint WAL):
+        // never disable frame checksum validation or apply unverified frames.
+        guard headerCksum.0 == storedHeaderCksum1 && headerCksum.1 == storedHeaderCksum2 else {
+            return ([:], nil)
+        }
+        var runningCksum = headerCksum
+
+        let totalFrames = (data.count - walHeaderSize) / walFrameSize
+        guard totalFrames > 0 else { return ([:], nil) }
+
+        var committedMap: [UInt32: UInt64] = [:]
+        var stagedFrames: [(pageNum: UInt32, pageOffset: UInt64)] = []
+        var lastCommitDBPages: UInt32?
+
+        for frameIdx in 0..<totalFrames {
+            let rel = walHeaderSize + frameIdx * walFrameSize
+            let pageNumber = readUInt32BE(data, at: rel)
+            let commitSize = readUInt32BE(data, at: rel + 4)
+            let frameSalt1 = readUInt32BE(data, at: rel + 8)
+            let frameSalt2 = readUInt32BE(data, at: rel + 12)
+            let storedCksum1 = readUInt32BE(data, at: rel + 16)
+            let storedCksum2 = readUInt32BE(data, at: rel + 20)
+
+            guard pageNumber > 0 && pageNumber <= 2_000_000
+                && frameSalt1 == walSalt1 && frameSalt2 == walSalt2 else {
+                break
+            }
+
+            let pageSliceStart = rel + walFrameHeaderSize
+            let pageSliceEnd = pageSliceStart + WeChatSQLCipherDecryptor.pageSize
+            let afterHeader = WeChatSQLCipherDecryptor.walChecksumBytes(
+                data.subdata(in: rel..<(rel + 8)),
+                initial: runningCksum,
+                bigEndian: isBigEndianChecksum
+            )
+            let afterPage = WeChatSQLCipherDecryptor.walChecksumBytes(
+                data.subdata(in: pageSliceStart..<pageSliceEnd),
+                initial: afterHeader,
+                bigEndian: isBigEndianChecksum
+            )
+            guard afterPage.0 == storedCksum1 && afterPage.1 == storedCksum2 else {
+                break
+            }
+            runningCksum = afterPage
+
+            stagedFrames.append((pageNumber, UInt64(pageSliceStart)))
+
+            if commitSize > 0 {
+                for f in stagedFrames {
+                    committedMap[f.pageNum] = f.pageOffset
+                }
+                stagedFrames.removeAll(keepingCapacity: true)
+                lastCommitDBPages = commitSize
+            }
+        }
+
+        // Prune any pages beyond final committed DB size (handles committed shrinks).
+        if let maxPages = lastCommitDBPages {
+            committedMap = committedMap.filter { $0.key <= maxPages }
+        }
+        return (committedMap, lastCommitDBPages)
+    }
+
+    /// Streams WAL frames via `pread()` in fixed chunks (fallback for WAL files > 64 MB),
+    /// strictly enforcing WAL header checksums (failing closed on mismatch) and SQLite's cumulative
+    /// WAL frame checksums. Stops immediately (`break`) at the first invalid or salt-mismatched frame.
     static func indexWALFrames(walFD: Int32) throws -> (pageMap: [UInt32: UInt64], lastCommitDBPages: UInt32?) {
         var st = stat()
         guard Darwin.fstat(walFD, &st) == 0 else { return ([:], nil) }
@@ -459,8 +592,10 @@ public enum WeChatSQLCipherVFS {
             initial: (0, 0),
             bigEndian: isBigEndianChecksum
         )
-        // If the WAL header checksum itself is valid, enforce full cumulative frame checksum validation.
-        let enforceChecksums = (headerCksum.0 == storedHeaderCksum1 && headerCksum.1 == storedHeaderCksum2)
+        // Fail closed on WAL header checksum mismatch: never silently disable frame checksum validation.
+        guard headerCksum.0 == storedHeaderCksum1 && headerCksum.1 == storedHeaderCksum2 else {
+            return ([:], nil)
+        }
         var runningCksum = headerCksum
 
         let totalFrames = Int((walSize - UInt64(walHeaderSize)) / UInt64(walFrameSize))
@@ -499,23 +634,21 @@ public enum WeChatSQLCipherVFS {
 
                 let pageSliceStart = rel + walFrameHeaderSize
                 let pageSliceEnd = pageSliceStart + WeChatSQLCipherDecryptor.pageSize
-                if enforceChecksums {
-                    let afterHeader = WeChatSQLCipherDecryptor.walChecksumBytes(
-                        chunk.subdata(in: rel..<(rel + 8)),
-                        initial: runningCksum,
-                        bigEndian: isBigEndianChecksum
-                    )
-                    let afterPage = WeChatSQLCipherDecryptor.walChecksumBytes(
-                        chunk.subdata(in: pageSliceStart..<pageSliceEnd),
-                        initial: afterHeader,
-                        bigEndian: isBigEndianChecksum
-                    )
-                    guard afterPage.0 == storedCksum1 && afterPage.1 == storedCksum2 else {
-                        stoppedEarly = true
-                        break
-                    }
-                    runningCksum = afterPage
+                let afterHeader = WeChatSQLCipherDecryptor.walChecksumBytes(
+                    chunk.subdata(in: rel..<(rel + 8)),
+                    initial: runningCksum,
+                    bigEndian: isBigEndianChecksum
+                )
+                let afterPage = WeChatSQLCipherDecryptor.walChecksumBytes(
+                    chunk.subdata(in: pageSliceStart..<pageSliceEnd),
+                    initial: afterHeader,
+                    bigEndian: isBigEndianChecksum
+                )
+                guard afterPage.0 == storedCksum1 && afterPage.1 == storedCksum2 else {
+                    stoppedEarly = true
+                    break
                 }
+                runningCksum = afterPage
 
                 let absPageOffset = chunkOffset + UInt64(pageSliceStart)
                 stagedFrames.append((pageNumber, absPageOffset))

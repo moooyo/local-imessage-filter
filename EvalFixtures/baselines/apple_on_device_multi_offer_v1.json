@@ -1,27 +1,27 @@
 {
   "actionHallucinationRate" : 0,
-  "actionRecall" : 0.4,
-  "avgLatencyMs" : 16065.129091499999,
+  "actionRecall" : 0.9333333333333333,
+  "avgLatencyMs" : 13027.613983599998,
   "backend" : "appleOnDevice",
-  "crossOfferPollutionRate" : 0.08333333333333333,
+  "crossOfferPollutionRate" : 0,
   "diagnostics" : [
     {
       "caseID" : "mo_single_card_rules_abc_01",
       "expectedOfferCount" : 1,
       "isInfraError" : false,
-      "latencyMs" : 10183.413125,
-      "matchedOfferCount" : 1,
-      "passed" : true,
+      "latencyMs" : 8442.196209,
+      "matchedOfferCount" : 0,
+      "passed" : false,
       "predictedOfferCount" : 1,
       "reasons" : [
-
+        "offer#0 offerKind mismatch: expected reward, got campaign"
       ]
     },
     {
       "caseID" : "mo_single_multitier_cmb_02",
       "expectedOfferCount" : 1,
       "isInfraError" : false,
-      "latencyMs" : 17426.747334,
+      "latencyMs" : 10632.881583,
       "matchedOfferCount" : 1,
       "passed" : true,
       "predictedOfferCount" : 1,
@@ -33,47 +33,44 @@
       "caseID" : "mo_two_banks_distinct_urls_03",
       "expectedOfferCount" : 2,
       "isInfraError" : false,
-      "latencyMs" : 25571.505166,
-      "matchedOfferCount" : 0,
-      "passed" : false,
+      "latencyMs" : 16224.487625,
+      "matchedOfferCount" : 2,
+      "passed" : true,
       "predictedOfferCount" : 2,
       "reasons" : [
-        "offer#0 missing requiredLink 'https://example.invalid/r/boc5010'",
-        "offer#1 missing requiredLink 'https://example.invalid/r/cmb15tel'"
+
       ]
     },
     {
       "caseID" : "mo_bank_and_payment_codes_04",
       "expectedOfferCount" : 2,
       "isInfraError" : false,
-      "latencyMs" : 11415.752541,
-      "matchedOfferCount" : 0,
-      "passed" : false,
-      "predictedOfferCount" : 1,
+      "latencyMs" : 15481.605459,
+      "matchedOfferCount" : 2,
+      "passed" : true,
+      "predictedOfferCount" : 2,
       "reasons" : [
-        "under-split: expected 2 offer(s), got 1",
-        "offer#0 cross-offer action pollution: 支付宝冬日领8元红包",
-        "unmatched expected offer(s): 1"
+
       ]
     },
     {
       "caseID" : "mo_three_offer_digest_05",
       "expectedOfferCount" : 3,
       "isInfraError" : false,
-      "latencyMs" : 21500.812333,
-      "matchedOfferCount" : 1,
+      "latencyMs" : 22005.004209,
+      "matchedOfferCount" : 2,
       "passed" : false,
-      "predictedOfferCount" : 1,
+      "predictedOfferCount" : 2,
       "reasons" : [
-        "under-split: expected 3 offer(s), got 1",
-        "unmatched expected offer(s): 2"
+        "under-split: expected 3 offer(s), got 2",
+        "unmatched expected offer(s): 1"
       ]
     },
     {
       "caseID" : "mo_mixed_positive_and_noise_06",
       "expectedOfferCount" : 1,
       "isInfraError" : false,
-      "latencyMs" : 13812.642125,
+      "latencyMs" : 11862.985333,
       "matchedOfferCount" : 1,
       "passed" : true,
       "predictedOfferCount" : 1,
@@ -85,20 +82,19 @@
       "caseID" : "mo_airline_and_cardnetwork_07",
       "expectedOfferCount" : 2,
       "isInfraError" : false,
-      "latencyMs" : 25031.856833,
-      "matchedOfferCount" : 0,
-      "passed" : false,
+      "latencyMs" : 19007.650334,
+      "matchedOfferCount" : 2,
+      "passed" : true,
       "predictedOfferCount" : 2,
       "reasons" : [
-        "offer#0 missing requiredLink 'https://example.invalid/r/ca2000m'",
-        "offer#1 missing requiredLink 'https://example.invalid/r/amex50usd'"
+
       ]
     },
     {
       "caseID" : "mo_pure_negative_chatter_08",
       "expectedOfferCount" : 0,
       "isInfraError" : false,
-      "latencyMs" : 2304.685875,
+      "latencyMs" : 2945.749292,
       "matchedOfferCount" : 0,
       "passed" : true,
       "predictedOfferCount" : 0,
@@ -110,7 +106,7 @@
       "caseID" : "mo_single_card_steps_bocom_09",
       "expectedOfferCount" : 1,
       "isInfraError" : false,
-      "latencyMs" : 13444.830125,
+      "latencyMs" : 8472.45975,
       "matchedOfferCount" : 1,
       "passed" : true,
       "predictedOfferCount" : 1,
@@ -122,31 +118,30 @@
       "caseID" : "mo_two_regional_offers_10",
       "expectedOfferCount" : 2,
       "isInfraError" : false,
-      "latencyMs" : 19959.045458,
-      "matchedOfferCount" : 0,
-      "passed" : false,
+      "latencyMs" : 15201.120042,
+      "matchedOfferCount" : 2,
+      "passed" : true,
       "predictedOfferCount" : 2,
       "reasons" : [
-        "offer#0 missing requiredLink 'https://example.invalid/r/icbcsh20'",
-        "offer#1 missing requiredLink 'https://example.invalid/r/cmbsz15'"
+
       ]
     }
   ],
   "evaluatedCases" : 10,
-  "exactCountMatchRate" : 0.8,
-  "generatedAt" : "2026-12-13T10:58:22Z",
+  "exactCountMatchRate" : 0.9,
+  "generatedAt" : "2026-12-13T11:36:13Z",
   "infraErrorCount" : 0,
   "infraErrorRate" : 0,
-  "matchedOffers" : 5,
-  "offerF1" : 0.3703703703703704,
-  "offerPrecision" : 0.4166666666666667,
-  "offerRecall" : 0.3333333333333333,
+  "matchedOffers" : 13,
+  "offerF1" : 0.896551724137931,
+  "offerPrecision" : 0.9285714285714286,
+  "offerRecall" : 0.8666666666666667,
   "overSplitRate" : 0,
-  "p50LatencyMs" : 15619.694729499999,
-  "p95LatencyMs" : 25328.663416149997,
+  "p50LatencyMs" : 13532.0526875,
+  "p95LatencyMs" : 20656.194965249997,
   "reportType" : "multi_offer",
   "totalCases" : 10,
   "totalExpectedOffers" : 15,
-  "totalPredictedOffers" : 12,
-  "underSplitRate" : 0.2
+  "totalPredictedOffers" : 14,
+  "underSplitRate" : 0.1
 }

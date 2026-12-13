@@ -168,13 +168,13 @@ struct AFMOfferCard {
     @Guide(description: "该条活动的完整主标题（名额限制、单条规则说明绝对不要单独作为一条活动）")
     var title: String
 
-    @Guide(description: "归属于该活动的所有补充细节、消费门槛、名额限制与时间说明（合并为一句，不要拆成多条）")
+    @Guide(description: "归属于该活动的所有补充细节、消费门槛、名额限制、时间说明，以及逐字原样保留的网址链接（https://...）、兑换码或口令")
     var details: String
 }
 
 @Generable
 struct AFMOfferSplit {
-    @Guide(description: "只输出彼此完全独立的不同优惠活动列表（例如微信截图中有 2 张不同活动卡片则严格返回 2 条；单张海报只返回 1 条；同一活动的多条 bullet 规则必须合并在同一条的 details 内，绝不拆条、绝不重复）")
+    @Guide(description: "输出彼此完全独立的不同优惠活动列表：多条编号合集（如 1.中国银行... 2.招商银行... 或 ①建行... ②支付宝...）必须按条拆分为对应数量的对象；单张卡片/海报内部的提示、步骤、名额规则或多档阶梯必须合并在同一对象的 details 内绝不拆条")
     var cards: [AFMOfferCard]
 }
 
@@ -195,7 +195,7 @@ struct AFMDenseBatchTriage {
 
 @Generable
 struct AFMDuplicateVerdict {
-    @Guide(description: "这两条记录是否描述同一个机构发起的同一个优惠活动或同一份权益（允许短信与微信海报措辞不同，但不同月份期次、不同档位或不同券码必须为 false）")
+    @Guide(description: "两条记录是否描述同一机构的同一个优惠活动（核心返现/立减力度、门槛与有效月份一致时即使短信与微信群/海报措辞不同也为 true；不同月份、不同门槛档位、不同卡种/地区或不同券码为 false）")
     var isSameOffer: Bool
 }
 
@@ -209,8 +209,19 @@ enum AFMMessageIntent: String, Sendable {
     case nonTargetBrandPromo
     case routinePointsOrAccountNoise
 
+    var canonicalIntent: CanonicalMessageIntent {
+        switch self {
+        case .actionableDeal: .actionableDeal
+        case .cardLimitOrPaidInstallment: .cardOrLimitAd
+        case .enrollmentReceipt: .enrollmentReceipt
+        case .autoCreditedNotice: .autoCreditedNotice
+        case .insuranceOrWealth: .insuranceOrWealth
+        case .nonTargetBrandPromo, .routinePointsOrAccountNoise: .otherNoise
+        }
+    }
+
     var isActionable: Bool {
-        self == .actionableDeal
+        canonicalIntent.isActionable
     }
 }
 

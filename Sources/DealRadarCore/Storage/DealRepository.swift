@@ -1135,9 +1135,38 @@ public actor DealRepository {
                     sql: "DELETE FROM associated_sources WHERE deal_id = ?",
                     arguments: [loserIDStr]
                 )
+                let winnerIDStr = directive.winner.id.uuidString
+                // Reparent campaign<->reward links from loser onto winner (skipping self-links & existing pairs).
+                try db.execute(
+                    sql: """
+                    INSERT OR IGNORE INTO deal_links (campaign_deal_id, reward_deal_id, created_at, hlc_timestamp)
+                    SELECT ?, reward_deal_id, created_at, hlc_timestamp
+                    FROM deal_links
+                    WHERE campaign_deal_id = ? AND reward_deal_id != ?
+                    """,
+                    arguments: [winnerIDStr, loserIDStr, winnerIDStr]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT OR IGNORE INTO deal_links (campaign_deal_id, reward_deal_id, created_at, hlc_timestamp)
+                    SELECT campaign_deal_id, ?, created_at, hlc_timestamp
+                    FROM deal_links
+                    WHERE reward_deal_id = ? AND campaign_deal_id != ?
+                    """,
+                    arguments: [winnerIDStr, loserIDStr, winnerIDStr]
+                )
                 try db.execute(
                     sql: "DELETE FROM deal_links WHERE campaign_deal_id = ? OR reward_deal_id = ?",
                     arguments: [loserIDStr, loserIDStr]
+                )
+                // Reparent transaction_matches onto winner (skipping rows that collide on (transaction_id, deal_id, period_key)).
+                try db.execute(
+                    sql: "UPDATE OR IGNORE transaction_matches SET deal_id = ?, updated_at = ? WHERE deal_id = ?",
+                    arguments: [winnerIDStr, now.timeIntervalSince1970, loserIDStr]
+                )
+                try db.execute(
+                    sql: "DELETE FROM transaction_matches WHERE deal_id = ?",
+                    arguments: [loserIDStr]
                 )
                 try db.execute(
                     sql: """
@@ -1221,6 +1250,34 @@ public actor DealRepository {
                     arguments: [id.uuidString]
                 )
             }
+        }
+    }
+
+    /// HLC-guarded compare-and-clear for `deal_sync_state.sync_dirty`.
+    /// Only clears `sync_dirty` when the current `deals.hlc_timestamp` is less than or equal to
+    /// the uploaded record's HLC, preventing concurrent local edits from losing their dirty bit
+    /// while a CloudKit upload is in flight. Returns deal IDs that remained dirty.
+    @discardableResult
+    public func markDealsSynced(syncedHLCByID: [UUID: String]) async throws -> [UUID] {
+        guard !syncedHLCByID.isEmpty else { return [] }
+        return try await dbPool.write { db in
+            var stillDirty: [UUID] = []
+            for (id, uploadedHLC) in syncedHLCByID {
+                let currentHLC = try String.fetchOne(
+                    db,
+                    sql: "SELECT hlc_timestamp FROM deals WHERE id = ?",
+                    arguments: [id.uuidString]
+                )
+                if HybridLogicalClock.compare(currentHLC, uploadedHLC) != .orderedDescending {
+                    try db.execute(
+                        sql: "UPDATE deal_sync_state SET sync_dirty = 0 WHERE deal_id = ?",
+                        arguments: [id.uuidString]
+                    )
+                } else {
+                    stillDirty.append(id)
+                }
+            }
+            return stillDirty
         }
     }
 
@@ -1864,7 +1921,30 @@ public actor DealRepository {
             let txnRow = try TransactionEventRow
                 .filter(TransactionEventRow.CodingKeys.id == matchRow.transactionID.uuidString)
                 .fetchOne(db)
-            let note = txnRow?.sanitizedSnippet ?? matchRow.reason
+            // Build a structured non-SMS summary note so raw bank SMS text (`sanitizedSnippet`)
+            // never leaks into `CampaignProgressEvent.note` or CloudKit sync payloads.
+            let note: String
+            if let txnRow {
+                var noteParts: [String] = []
+                if let direction = TransactionDirection(rawValue: txnRow.direction), direction.isNegative {
+                    noteParts.append(direction.displayName)
+                }
+                if !txnRow.issuerName.isEmpty {
+                    noteParts.append(txnRow.issuerName)
+                }
+                if let last4 = txnRow.cardLast4, !last4.isEmpty {
+                    noteParts.append("*\(last4)")
+                }
+                if let channel = PaymentChannel(rawValue: txnRow.channel), channel != .unknown {
+                    noteParts.append(channel.displayName)
+                }
+                if let merchant = txnRow.merchantName, !merchant.isEmpty {
+                    noteParts.append(merchant)
+                }
+                note = noteParts.isEmpty ? "已确认消费匹配" : noteParts.joined(separator: " · ")
+            } else {
+                note = "已确认消费匹配"
+            }
             let appended = try Self.appendProgressDeltaInTransaction(
                 in: db,
                 nodeID: nodeID,

@@ -643,6 +643,33 @@ extension DealRepository {
         }
     }
 
+    /// HLC-guarded compare-and-clear for `mileage_sync_state.sync_dirty`.
+    /// Preserves `sync_dirty = 1` when a concurrent local mutation advanced `mileage_accounts.hlc_timestamp`
+    /// past `uploadedHLC` while the CloudKit upload was in flight. Returns account IDs that remained dirty.
+    @discardableResult
+    public func markMileageAccountsSynced(syncedHLCByID: [UUID: String]) async throws -> [UUID] {
+        guard !syncedHLCByID.isEmpty else { return [] }
+        return try await dbPool.write { db in
+            var stillDirty: [UUID] = []
+            for (id, uploadedHLC) in syncedHLCByID {
+                let currentHLC = try String.fetchOne(
+                    db,
+                    sql: "SELECT hlc_timestamp FROM mileage_accounts WHERE id = ?",
+                    arguments: [id.uuidString]
+                )
+                if HybridLogicalClock.compare(currentHLC, uploadedHLC) != .orderedDescending {
+                    try db.execute(
+                        sql: "UPDATE mileage_sync_state SET sync_dirty = 0 WHERE account_id = ?",
+                        arguments: [id.uuidString]
+                    )
+                } else {
+                    stillDirty.append(id)
+                }
+            }
+            return stillDirty
+        }
+    }
+
     public func saveMileageCloudKitSystemFields(_ data: Data, for accountID: UUID) async throws {
         try await dbPool.write { db in
             try db.execute(
