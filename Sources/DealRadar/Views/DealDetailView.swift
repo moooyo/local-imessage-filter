@@ -180,46 +180,16 @@ struct DealDetailView: View {
     // MARK: - Header
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            FlowLayout(spacing: 8, lineSpacing: 6) {
-                Menu {
-                    Button {
-                        store.convertOfferKind(deal.id, to: .campaign)
-                    } label: {
-                        Label("活动（有周期与进度追踪）", systemImage: OfferKind.campaign.symbolName)
-                    }
-                    Button {
-                        store.convertOfferKind(deal.id, to: .reward)
-                    } label: {
-                        Label("奖励（点击直接领取/使用）", systemImage: OfferKind.reward.symbolName)
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: deal.offerKind.symbolName)
-                        Text(deal.offerKind.displayName)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2)
-                            .opacity(0.7)
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(deal.offerKind == .campaign ? Color.accentColor : .green)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(
-                        (deal.offerKind == .campaign ? Color.accentColor : Color.green).opacity(0.14),
-                        in: Capsule()
-                    )
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("点击切换「活动 / 奖励」类型")
-
-                HStack(spacing: 6) {
-                    IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 22)
+        VStack(alignment: .leading, spacing: 14) {
+            // Row 1: Calm two-side identity bar (institution left, status + offer-kind switcher right)
+            HStack(alignment: .center, spacing: 10) {
+                HStack(spacing: 7) {
+                    IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 24)
 
                     Text(deal.issuerName)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
 
                     Text("·")
                         .foregroundStyle(.tertiary)
@@ -227,36 +197,100 @@ struct DealDetailView: View {
                     Text(deal.domain.displayName)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                }
-                .fixedSize()
-
-                if deal.isDone {
-                    Label(deal.offerKind == .campaign ? "已完成" : "已使用", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.green)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.green.opacity(0.14), in: Capsule())
-                        .fixedSize()
-                } else if deal.needsReview {
-                    Label("待核对", systemImage: "exclamationmark.circle.fill")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.orange.opacity(0.14), in: Capsule())
-                        .fixedSize()
-                } else if deal.confidence < 0.70 {
-                    Label("建议核对原文", systemImage: "questionmark.circle")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.orange.opacity(0.12), in: Capsule())
-                        .fixedSize()
-                        .help("识别置信度 \(Int(deal.confidence * 100))%，建议核对下方原始信息")
+                        .lineLimit(1)
                 }
 
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    if deal.isDone {
+                        Label(deal.offerKind == .campaign ? "已完成" : "已使用", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                            .fixedSize()
+                    } else if deal.needsReview {
+                        Label("待核对", systemImage: "exclamationmark.circle.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                            .fixedSize()
+                    } else if deal.confidence < 0.70 {
+                        Label("建议核对原文", systemImage: "questionmark.circle")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.12), in: Capsule())
+                            .fixedSize()
+                            .help("识别置信度 \(Int(deal.confidence * 100))%，建议核对下方原始信息")
+                    }
+
+                    Menu {
+                        Button {
+                            store.convertOfferKind(deal.id, to: .campaign)
+                        } label: {
+                            Label("活动（有周期与进度追踪）", systemImage: OfferKind.campaign.symbolName)
+                        }
+                        Button {
+                            store.convertOfferKind(deal.id, to: .reward)
+                        } label: {
+                            Label("奖励（点击直接领取/使用）", systemImage: OfferKind.reward.symbolName)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: deal.offerKind.symbolName)
+                            Text(deal.offerKind.displayName)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                                .opacity(0.7)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(deal.offerKind == .campaign ? Color.accentColor : .green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            (deal.offerKind == .campaign ? Color.accentColor : Color.green).opacity(0.14),
+                            in: Capsule()
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("点击切换「活动 / 奖励」类型")
+                }
+            }
+
+            // Row 2: Focal title + framed benefit callout
+            Text(deal.title)
+                .font(.title2.weight(.bold))
+                .lineSpacing(2)
+                .textSelection(.enabled)
+
+            if !deal.benefitSummary.isEmpty {
+                HStack(spacing: 9) {
+                    Image(systemName: deal.offerKind == .campaign ? "flag.fill" : "gift.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text(deal.benefitSummary)
+                        .font(.headline)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
+                .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.20), lineWidth: 0.75)
+                )
+            }
+
+            // Row 3: Compact metadata strip (region + channel source + timing)
+            FlowLayout(spacing: 8, lineSpacing: 6) {
                 RegionScopeBadge(regionScope: deal.regionScope)
 
                 if !deal.associatedSources.isEmpty {
@@ -279,23 +313,6 @@ struct DealDetailView: View {
                         sender: deal.displaySenderLabel
                     )
                 }
-            }
-
-            Text(deal.title)
-                .font(.title.weight(.bold))
-                .textSelection(.enabled)
-
-            if !deal.benefitSummary.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: deal.offerKind == .campaign ? "flag.fill" : "gift.fill")
-                        .foregroundStyle(Color.accentColor)
-                    Text(deal.benefitSummary)
-                        .font(.headline)
-                        .monospacedDigit()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             FlowLayout(spacing: 14, lineSpacing: 6) {

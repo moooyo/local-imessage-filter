@@ -441,18 +441,23 @@ struct ScanLogDetailView: View {
                             ForEach(Array(entry.validationTrace.enumerated()), id: \.offset) { _, event in
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
+                                        Text(Self.stageDisplayName(event.stage))
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.primary)
                                         Text(event.ruleID)
-                                            .font(.caption.monospaced().weight(.semibold))
-                                        Text(event.stage.rawValue)
-                                            .font(.caption2)
+                                            .font(.caption2.monospaced())
                                             .foregroundStyle(.secondary)
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
                                             .background(Color.secondary.opacity(0.10), in: Capsule())
+                                            .lineLimit(1)
                                         Spacer()
-                                        Text(event.action.rawValue)
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(event.action == .rejected ? .red : .orange)
+                                        Text(Self.actionDisplayName(event.action))
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(Self.actionTint(event.action))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(Self.actionTint(event.action).opacity(0.12), in: Capsule())
                                     }
                                     if !event.before.isEmpty || !event.after.isEmpty {
                                         Text("\(event.field): \(event.before) → \(event.after)")
@@ -603,6 +608,35 @@ struct ScanLogDetailView: View {
         Task {
             await store.reanalyzeLogEntry(entry, overrideMode: mode, userHint: hint)
             isReanalyzing = false
+        }
+    }
+
+    private static func stageDisplayName(_ stage: OfferValidationStage) -> String {
+        switch stage {
+        case .issuerAttribution: "阶段1 · 机构归属"
+        case .safetyAndSemanticGate: "阶段2 · 安全与语义闸门"
+        case .actionVerification: "阶段3 · 链接与券码核验"
+        case .temporalGrounding: "阶段4 · 日期与截止锚定"
+        case .offerKindAndCampaign: "阶段5 · 活动与阶梯规范化"
+        case .stateTransitionGuard: "阶段6 · 状态机护栏"
+        }
+    }
+
+    private static func actionDisplayName(_ action: RuleAuditEvent.Action) -> String {
+        switch action {
+        case .rejected: "已拦截"
+        case .overrodeField: "已修正"
+        case .backfilled: "已补全"
+        case .droppedUnverified: "已移除未验证项"
+        }
+    }
+
+    private static func actionTint(_ action: RuleAuditEvent.Action) -> Color {
+        switch action {
+        case .rejected: .red
+        case .overrodeField: .orange
+        case .backfilled: .green
+        case .droppedUnverified: .secondary
         }
     }
 }

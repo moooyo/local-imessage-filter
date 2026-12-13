@@ -284,22 +284,44 @@ private struct AIEngineSettingsTab: View {
 
                     HStack(spacing: 8) {
                         ForEach(OMLXPreset.allCases) { preset in
+                            let isActive = isPresetActive(preset)
                             Button {
                                 applyOMLXPreset(preset)
                             } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(preset.title)
-                                        .font(.caption.weight(.semibold))
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 4) {
+                                        Text(preset.title)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(isActive ? Color.accentColor : .primary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 2)
+                                        if isActive {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.caption)
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                    }
                                     Text(preset.subtitle)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, 4)
-                                .padding(.horizontal, 6)
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(isActive ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.03))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(
+                                            isActive ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.10),
+                                            lineWidth: isActive ? 1.2 : 0.75
+                                        )
+                                )
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.plain)
                             .disabled(isDiscoveringModels || (preset.enableCascade && !store.appleAIStatus.isAvailable))
                         }
                     }
@@ -523,15 +545,19 @@ private struct AIEngineSettingsTab: View {
                         }
                     }
                     ForEach(Array(recentCascadeDisagreements.enumerated()), id: \.offset) { _, rec in
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
-                                Text("\(rec.tier1Action.rawValue) (\(Int((rec.tier1Confidence * 100).rounded()))%) → \(rec.tier2Action.rawValue) (\(Int((rec.tier2Confidence * 100).rounded()))%)")
-                                    .font(.caption.monospaced())
+                                Text("\(Self.actionLabel(rec.tier1Action)) \(Int((rec.tier1Confidence * 100).rounded()))% → \(Self.actionLabel(rec.tier2Action)) \(Int((rec.tier2Confidence * 100).rounded()))%")
+                                    .font(.caption.weight(.medium))
+                                    .monospacedDigit()
                                     .foregroundStyle(.orange)
                                 Spacer()
-                                Text(rec.escalationReason)
-                                    .font(.caption2.monospaced())
+                                Text(Self.escalationReasonLabel(rec.escalationReason))
+                                    .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.secondary.opacity(0.10), in: Capsule())
                                     .lineLimit(1)
                             }
                             Text(rec.sourceSnippet)
@@ -606,6 +632,46 @@ private struct AIEngineSettingsTab: View {
         } message: {
             Text("开启后，本应用扫描到的全部信息文本与图片将发送至你配置的第三方 AI 服务商，可能包含个人隐私与验证码。请确认你信任所配置的 API 服务商。")
         }
+    }
+
+    private func isPresetActive(_ preset: OMLXPreset) -> Bool {
+        guard store.settings.aiEngineMode == .cloudAPI,
+              store.settings.cloudProvider == .openAICompatible,
+              store.settings.isLocalOrLANEndpoint else {
+            return false
+        }
+        if preset.enableCascade {
+            return store.settings.enableCascadeRouting
+        }
+        guard !store.settings.enableCascadeRouting else { return false }
+        let model = store.settings.cloudModel
+        switch preset {
+        case .flagship35B:
+            return model.localizedCaseInsensitiveContains("35B")
+        case .lightweight4B:
+            return model.localizedCaseInsensitiveContains("4B")
+        case .cascade3BToOMLX:
+            return false
+        }
+    }
+
+    private static func actionLabel(_ action: OfferDecisionActionKind) -> String {
+        switch action {
+        case .reject: "拒绝"
+        case .createNew: "新建"
+        case .mergeInto: "合并补充"
+        case .progressUpdate: "进度更新"
+        case .completeAndReward: "达标发奖"
+        }
+    }
+
+    private static func escalationReasonLabel(_ raw: String) -> String {
+        if raw.hasPrefix("tier1_gray_confidence") { return "灰区置信度" }
+        if raw.hasPrefix("tier1_needs_review") { return "需人工复核" }
+        if raw.hasPrefix("tier1_guard_downgraded") { return "护栏降级复核" }
+        if raw.hasPrefix("tier1_state_machine_active_deals_margin") { return "状态机边际复核" }
+        if raw.hasPrefix("multi_region") || raw.hasPrefix("long_text") { return "复杂多区/长文" }
+        return raw
     }
 
     private func discoverLocalOMLX(switchToCloudMode: Bool) {
