@@ -274,15 +274,21 @@ private struct MileageAccountRow: View {
                 }
 
                 if account.sessionStatus == .active {
-                    Circle().fill(Color.green).frame(width: 6, height: 6)
-                    Text("已连官网")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.green).frame(width: 6, height: 6)
+                        Text("已连官网")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .fixedSize()
                 } else if account.sessionStatus == .expired {
-                    Circle().fill(Color.orange).frame(width: 6, height: 6)
-                    Text("需重登")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.orange).frame(width: 6, height: 6)
+                        Text("需重登")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                    .fixedSize()
                 }
 
                 Spacer(minLength: 4)
@@ -290,15 +296,18 @@ private struct MileageAccountRow: View {
                 if let next = nextBatch {
                     let days = next.daysUntilExpiry()
                     let tint: Color = days <= 30 ? .red : (days <= 90 ? .orange : .secondary)
-                    Text(days <= 0 ? "已到期 \(account.formattedBalance(next.milesAmount))" : "\(days)天后过期 \(account.formattedBalance(next.milesAmount))")
+                    let expiryPrefix = days < 0 ? "已到期" : (days == 0 ? "今日到期" : "\(days)天后过期")
+                    Text("\(expiryPrefix) \(account.formattedBalance(next.milesAmount))")
                         .font(.caption2.weight(.medium))
                         .monospacedDigit()
                         .foregroundStyle(tint)
                         .lineLimit(1)
+                        .fixedSize()
                 }
             }
         }
         .padding(.vertical, 4)
+        .help(account.verifiedAsOf.map { "上次核对：\($0.formatted(date: .abbreviated, time: .shortened))" } ?? "尚未核对余额")
     }
 }
 

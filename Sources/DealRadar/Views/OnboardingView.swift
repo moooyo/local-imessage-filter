@@ -9,6 +9,9 @@ struct OnboardingView: View {
     @State private var apiKeyInput: String = ""
     @State private var loadedKeyProvider: CloudAPIProvider?
     @State private var testStatus: ConnectionTestStatus = .idle
+    @State private var isDiscoveringOMLX: Bool = false
+
+    private static let stepTitles = ["欢迎", "信息权限", "AI 引擎"]
 
     private enum ConnectionTestStatus: Equatable {
         case idle
@@ -24,15 +27,25 @@ struct OnboardingView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                ForEach(0..<3, id: \.self) { idx in
-                    Capsule()
-                        .fill(idx <= step ? Color.accentColor : Color.secondary.opacity(0.22))
-                        .frame(height: 4)
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    ForEach(0..<3, id: \.self) { idx in
+                        Capsule()
+                            .fill(idx <= step ? Color.accentColor : Color.secondary.opacity(0.22))
+                            .frame(height: 4)
+                    }
+                }
+                HStack {
+                    ForEach(0..<3, id: \.self) { idx in
+                        Text("\(idx + 1). \(Self.stepTitles[idx])")
+                            .font(.caption2.weight(idx == step ? .semibold : .regular))
+                            .foregroundStyle(idx == step ? Color.accentColor : (idx < step ? .primary : .secondary))
+                            .frame(maxWidth: .infinity, alignment: idx == 0 ? .leading : (idx == 2 ? .trailing : .center))
+                    }
                 }
             }
             .padding(.horizontal, 28)
-            .padding(.top, 20)
+            .padding(.top, 18)
 
             Group {
                 switch step {
@@ -131,8 +144,8 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 14) {
                 featureRow(
                     icon: "message.badge.waveform",
-                    title: "自动监听 macOS「信息」",
-                    detail: "覆盖 iMessage 与 iPhone 转发短信，自动滤除验证码与垃圾推广。"
+                    title: "自动监听「信息」与微信会话",
+                    detail: "覆盖 iMessage、iPhone 转发短信及已选微信群/订阅号，自动滤除验证码与垃圾推广。"
                 )
                 featureRow(
                     icon: "doc.on.clipboard",
@@ -141,8 +154,8 @@ struct OnboardingView: View {
                 )
                 featureRow(
                     icon: "apple.intelligence",
-                    title: "默认使用本机 Apple AI",
-                    detail: "开箱即用、100% 离线隐私不离机；也支持自由切换为你自配的云端 AI API。"
+                    title: "隐私优先：本机 Apple AI 或本机 oMLX",
+                    detail: "默认 100% 离线运行，也支持一键发现本机 oMLX 大模型或自定义 OpenAI 兼容 API。"
                 )
             }
             .padding(.top, 6)
@@ -200,8 +213,8 @@ struct OnboardingView: View {
                     .font(.title2.weight(.bold))
 
                 Picker("引擎", selection: $selectedEngine) {
-                    Text("本机 Apple AI（免费 · 离线 · 推荐）").tag(AIEngineMode.appleOnDevice)
-                    Text("自定义云端 AI API").tag(AIEngineMode.cloudAPI)
+                    Text("本机 Apple AI（免费 · 离线）").tag(AIEngineMode.appleOnDevice)
+                    Text("本机 oMLX / 云端 API").tag(AIEngineMode.cloudAPI)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -257,25 +270,45 @@ struct OnboardingView: View {
                             .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
                         }
 
-                        Picker("服务商", selection: Binding(
-                            get: { store.settings.cloudProvider },
-                            set: { provider in
-                                let oldProvider = store.settings.cloudProvider
-                                if loadedKeyProvider == oldProvider || !apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    try? KeychainService.saveAPIKey(apiKeyInput, for: oldProvider)
+                        HStack(spacing: 8) {
+                            Picker("服务商", selection: Binding(
+                                get: { store.settings.cloudProvider },
+                                set: { provider in
+                                    let oldProvider = store.settings.cloudProvider
+                                    if loadedKeyProvider == oldProvider || !apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        try? KeychainService.saveAPIKey(apiKeyInput, for: oldProvider)
+                                    }
+                                    store.updateSettings {
+                                        $0.cloudProvider = provider
+                                        $0.cloudBaseURL = provider.defaultBaseURL
+                                        $0.cloudModel = provider.defaultModel
+                                    }
+                                    loadAPIKeyIfNeeded(for: provider, force: true)
+                                    testStatus = .idle
                                 }
-                                store.updateSettings {
-                                    $0.cloudProvider = provider
-                                    $0.cloudBaseURL = provider.defaultBaseURL
-                                    $0.cloudModel = provider.defaultModel
+                            )) {
+                                ForEach(CloudAPIProvider.allCases) { p in
+                                    Text(p.displayName).tag(p)
                                 }
-                                loadAPIKeyIfNeeded(for: provider, force: true)
-                                testStatus = .idle
                             }
-                        )) {
-                            ForEach(CloudAPIProvider.allCases) { p in
-                                Text(p.displayName).tag(p)
+
+                            Button {
+                                discoverLocalOMLX()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isDiscoveringOMLX {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "bolt.horizontal.circle")
+                                    }
+                                    Text(isDiscoveringOMLX ? "探测中…" : "发现本机 oMLX")
+                                }
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isDiscoveringOMLX || testStatus.isTesting)
+                            .help("自动探测本机 http://127.0.0.1:8000/v1 上运行的 oMLX 模型")
                         }
 
                         TextField("Base URL", text: Binding(
@@ -334,6 +367,33 @@ struct OnboardingView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func discoverLocalOMLX() {
+        isDiscoveringOMLX = true
+        testStatus = .idle
+        let defaultURL = "http://127.0.0.1:8000/v1"
+        Task {
+            defer { isDiscoveringOMLX = false }
+            do {
+                let models = try await store.fetchCloudModels(baseURL: defaultURL, apiKey: apiKeyInput)
+                store.updateSettings {
+                    $0.cloudProvider = .openAICompatible
+                    $0.cloudBaseURL = defaultURL
+                    if let first = models.first {
+                        $0.cloudModel = first
+                    }
+                    $0.cloudPrivacyAcknowledged = true
+                }
+                if let first = models.first {
+                    testStatus = .succeeded("已连接本机 oMLX（发现 \(models.count) 个模型，已选 \(first)）")
+                } else {
+                    testStatus = .succeeded("已连接本机 oMLX，但当前未加载模型")
+                }
+            } catch {
+                testStatus = .failed("未检测到本机 oMLX（\(defaultURL)），请确认服务已启动")
+            }
         }
     }
 
