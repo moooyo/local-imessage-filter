@@ -342,7 +342,123 @@ struct AFMDealExtraction {
     var participationGuide: String
 }
 
+// MARK: - Unified Active-Deal State Machine (@Generable for Apple On-Device 3B)
+
+@available(macOS 26.0, iOS 26.0, *)
+@Generable
+enum AFMStateAction: String, CaseIterable {
+    case createNew
+    case mergeInto
+    case progressUpdate
+    case completeAndReward
+    case reject
+
+    var canonicalAction: OfferDecisionActionKind {
+        switch self {
+        case .reject: return .reject
+        case .createNew: return .createNew
+        case .mergeInto: return .mergeInto
+        case .progressUpdate: return .progressUpdate
+        case .completeAndReward: return .completeAndReward
+        }
+    }
+}
+
+@available(macOS 26.0, iOS 26.0, *)
+@Generable
+struct AFMStateRouterVerdict {
+    @Guide(description: "先用一句简短中文分析该消息属于目标优惠、已有活动进度/达标、还是噪音")
+    var reason: String
+
+    @Guide(description: "消息意图分类：银行/卡组织/支付平台/航司的新优惠、补充入口、活动进度播报或达标领奖均为 actionableDeal")
+    var intent: AFMMessageIntent
+
+    @Guide(description: "状态机动作五选一：createNew(新优惠活动或新券)、mergeInto(补充已有D1..D4的链接/延期/细则)、progressUpdate(已有活动D1..D4的当前累计进度，尚未达标)、completeAndReward(已有活动D1..D4已达标完成或发放奖励)、reject(消费扣款/报名回执/办卡广告/噪音)")
+    var action: AFMStateAction
+
+    @Guide(description: "仅当 action 为 mergeInto / progressUpdate / completeAndReward 时填写命中的短编号 D1..D4；createNew 或 reject 必须填空字符串")
+    var targetAlias: String
+
+    @Guide(description: "判定置信度 0.0 到 1.0", .range(0.0...1.0))
+    var confidence: Double
+}
+
+@available(macOS 26.0, iOS 26.0, *)
+@Generable
+struct AFMMergeDelta {
+    @Guide(description: "若本消息补充了更清晰的优惠力度摘要，填写更新后的摘要；否则填空字符串")
+    var updatedBenefitSummary: String
+
+    @Guide(description: "本消息新补充的限制条件数组，无则为空数组")
+    var additionalConditions: [String]
+
+    @Guide(description: "若本消息明确延长或补充了截止时间，填 YYYY-MM-DD 或 YYYY-MM-DD HH:mm；否则填空字符串")
+    var extendedExpireTime: String
+
+    @Guide(description: "本消息新出现的原文优惠码或口令（严禁编造），无则空数组")
+    var codesAndPassphrases: [String]
+
+    @Guide(description: "本消息新出现的原文精确链接（严禁编造），无则空数组")
+    var links: [String]
+
+    @Guide(description: "一句简短中文说明本次合并补充了什么信息")
+    var note: String
+}
+
 // MARK: - Cloud / LAN API Decodable Payloads
+
+struct CloudStateRouterPayload: Decodable {
+    let action: String
+    let targetAlias: String?
+    let messageType: String?
+    let confidence: Double?
+    let reason: String?
+}
+
+struct CloudMergeDeltaPayload: Decodable {
+    let updatedBenefitSummary: String?
+    let additionalConditions: [String]?
+    let extendedExpireTime: String?
+    let codesAndPassphrases: [String]?
+    let links: [String]?
+    let note: String?
+}
+
+struct CloudSinglePassDecisionPayload: Decodable {
+    let action: String
+    let targetAlias: String?
+    let messageType: String?
+    let isDeal: Bool?
+    let confidence: Double?
+    let reason: String?
+    let progressCurrentValue: Double?
+    let progressDelta: Double?
+    let progressTargetValue: Double?
+    let progressIsCompleted: Bool?
+    let progressNote: String?
+    let mergeNote: String?
+    let offerKind: String?
+    let recurrence: String?
+    let recurrenceNote: String?
+    let progressUnit: String?
+    let targetValue: Double?
+    let tiersSummary: [String]?
+    let rewardDescription: String?
+    let payoutTiming: String?
+    let isCompletionNotice: Bool?
+    let completedCampaignHint: String?
+    let domain: String?
+    let issuerName: String?
+    let title: String?
+    let benefitSummary: String?
+    let conditions: [String]?
+    let startTime: String?
+    let expireTime: String?
+    let rawTimeText: String?
+    let codesAndPassphrases: [String]?
+    let links: [String]?
+    let participationGuide: String?
+}
 
 struct CloudExtractionPayload: Decodable {
     let messageType: String?

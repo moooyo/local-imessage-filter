@@ -130,6 +130,45 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         return await backend(for: mode).triageChunkDiagnostics(items: items, settings: settings)
     }
 
+    // MARK: - Unified Active-Deal RAG State Machine (M3)
+
+    public func decide(
+        input: DealAnalysisInput,
+        activeDeals: [ActiveDealContextCard] = [],
+        settings: AppSettings,
+        overrideMode: AIEngineMode? = nil,
+        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
+    ) async throws -> OfferDecisionEnvelope {
+        let activeMode = resolveActiveMode(settings: settings, overrideMode: overrideMode, hasImages: !input.imageURLs.isEmpty)
+        let (ocrText, detectedQRCodes): (String, [DetectedQRCode])
+        if let precomputedOCR {
+            (ocrText, detectedQRCodes) = precomputedOCR
+        } else if let docImages = input.document?.analyzedImages, !docImages.isEmpty {
+            ocrText = input.document?.combinedOCRText ?? ""
+            detectedQRCodes = input.document?.allDetectedQRCodes ?? []
+        } else {
+            (ocrText, detectedQRCodes) = await extractOCRAndQRCodes(from: input.imageURLs)
+        }
+        let effectiveActiveDeals = activeDeals.isEmpty ? input.activeDealContexts : activeDeals
+        let facts = GroundedMessageFacts.extract(
+            input: input,
+            ocrText: ocrText,
+            detectedQRCodes: detectedQRCodes
+        )
+        return try await OfferStateMachine.decide(
+            input: input,
+            activeDeals: effectiveActiveDeals,
+            ocrText: ocrText,
+            detectedQRCodes: detectedQRCodes,
+            facts: facts,
+            settings: settings,
+            activeMode: activeMode,
+            appleOnDeviceBackend: appleOnDeviceBackend,
+            applePCCBackend: applePCCBackend,
+            cloudBackend: cloudBackend
+        )
+    }
+
     // MARK: - Single-Offer Analysis
 
     public func analyze(

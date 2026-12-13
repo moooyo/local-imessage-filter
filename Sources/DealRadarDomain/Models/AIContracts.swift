@@ -66,6 +66,7 @@ public struct DealAnalysisInput: Sendable {
     public var userHint: String?
     public var feedbackExamples: [UserFeedbackExample]
     public var document: NormalizedMessageDocument?
+    public var activeDealContexts: [ActiveDealContextCard]
 
     public init(
         sender: String,
@@ -76,7 +77,8 @@ public struct DealAnalysisInput: Sendable {
         sourceMessageID: String? = nil,
         userHint: String? = nil,
         feedbackExamples: [UserFeedbackExample] = [],
-        document: NormalizedMessageDocument? = nil
+        document: NormalizedMessageDocument? = nil,
+        activeDealContexts: [ActiveDealContextCard] = []
     ) {
         self.sender = sender
         self.text = text
@@ -87,6 +89,7 @@ public struct DealAnalysisInput: Sendable {
         self.userHint = userHint
         self.feedbackExamples = feedbackExamples
         self.document = document
+        self.activeDealContexts = activeDealContexts
     }
 }
 
@@ -243,6 +246,14 @@ public protocol OfferAIPipeline: Sendable {
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
     ) async throws -> [DealAnalysisResult]
 
+    func decide(
+        input: DealAnalysisInput,
+        activeDeals: [ActiveDealContextCard],
+        settings: AppSettings,
+        overrideMode: AIEngineMode?,
+        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
+    ) async throws -> OfferDecisionEnvelope
+
     func judgeSameOffer(
         candidate: DealItem,
         existing: DealItem,
@@ -349,6 +360,43 @@ public extension OfferAIPipeline {
             interceptedJSONBlobs: interceptedJSONBlobs,
             imageURLs: imageURLs,
             settings: settings
+        )
+    }
+
+    func decide(
+        input: DealAnalysisInput,
+        activeDeals: [ActiveDealContextCard] = [],
+        settings: AppSettings,
+        overrideMode: AIEngineMode? = nil,
+        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
+    ) async throws -> OfferDecisionEnvelope {
+        let res = try await analyze(
+            input: input,
+            settings: settings,
+            overrideMode: overrideMode,
+            skipStage1Triage: true,
+            precomputedOCR: precomputedOCR
+        )
+        let mode = overrideMode ?? settings.aiEngineMode
+        let topology = StateExecutionTopology.recommended(for: settings, mode: mode)
+        let tier: RoutingTier = (mode == .appleOnDevice) ? .tier1Edge : .tier2Cloud
+        if !res.isDeal {
+            return OfferDecisionEnvelope(
+                decision: .reject(intent: "other_noise", reason: res.reason),
+                routingTier: tier,
+                executionTopology: topology,
+                confidence: res.confidence,
+                providerName: res.providerName,
+                validationTrace: res.validationTrace
+            )
+        }
+        return OfferDecisionEnvelope(
+            decision: .createNew(offer: res),
+            routingTier: tier,
+            executionTopology: topology,
+            confidence: res.confidence,
+            providerName: res.providerName,
+            validationTrace: res.validationTrace
         )
     }
 

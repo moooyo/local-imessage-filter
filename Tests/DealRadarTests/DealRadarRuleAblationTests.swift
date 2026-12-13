@@ -182,11 +182,11 @@ struct DealRadarRuleAblationTests {
             expected: ExpectedOffer(isDeal: false)
         )
 
-        // Case 3: Genuine positive deal whose title accidentally contains "已领取" brag cue -> personalCreditedBragReject = harmful_overfiltering
+        // Case 3: Genuine positive deal whose title accidentally contains a gray-market phrase -> grayMarketSocialSpamReject = harmful_overfiltering
         let case3 = ExtractionEvalCase(
-            id: "c_overfilter_brag",
+            id: "c_overfilter_spam",
             sender: "95555",
-            text: "【招商银行】您有20元立减金，打开掌上生活领券。",
+            text: "【招商银行】官方活动：好友助力领20元立减金，打开掌上生活领券。",
             receivedAt: now,
             expected: ExpectedOffer(
                 isDeal: true,
@@ -242,7 +242,7 @@ struct DealRadarRuleAblationTests {
             entries: [
                 RecordedExtractionCase(caseID: case1.id, latencyMs: 100, snapshot: makeSnap(caseItem: case1, title: "20元立减金", links: [])),
                 RecordedExtractionCase(caseID: case2.id, latencyMs: 100, snapshot: makeSnap(caseItem: case2, title: "积分抵现", links: [])),
-                RecordedExtractionCase(caseID: case3.id, latencyMs: 100, snapshot: makeSnap(caseItem: case3, title: "20元立减金已领取", links: []))
+                RecordedExtractionCase(caseID: case3.id, latencyMs: 100, snapshot: makeSnap(caseItem: case3, title: "好友助力领20元立减金", links: []))
             ]
         )
 
@@ -252,7 +252,7 @@ struct DealRadarRuleAblationTests {
             entries: [
                 RecordedExtractionCase(caseID: case1.id, latencyMs: 200, snapshot: makeSnap(caseItem: case1, title: "20元立减金", links: ["https://cmbchina.com/c1"])),
                 RecordedExtractionCase(caseID: case2.id, latencyMs: 200, snapshot: makeSnap(caseItem: case2, title: "积分抵现", links: [])),
-                RecordedExtractionCase(caseID: case3.id, latencyMs: 200, snapshot: makeSnap(caseItem: case3, title: "20元立减金已领取", links: []))
+                RecordedExtractionCase(caseID: case3.id, latencyMs: 200, snapshot: makeSnap(caseItem: case3, title: "好友助力领20元立减金", links: []))
             ]
         )
 
@@ -265,7 +265,7 @@ struct DealRadarRuleAblationTests {
         let verdictByRule = Dictionary(uniqueKeysWithValues: report.ruleVerdicts.map { ($0.rule, $0.verdict) })
         #expect(verdictByRule[.verbatimActionBackfill] == .edge3BOnly)
         #expect(verdictByRule[.routinePointsBurnReject] == .keepUniversal)
-        #expect(verdictByRule[.personalCreditedBragReject] == .harmfulOverfiltering)
+        #expect(verdictByRule[.grayMarketSocialSpamReject] == .harmfulOverfiltering)
         #expect(verdictByRule[.coBrandCardNetworkToBank] == .redundant)
 
         // Verify JSON serialization round-trip of recording file
@@ -287,8 +287,6 @@ struct DealRadarRuleAblationTests {
         #expect(edgePolicy.isEnabled(.verbatimActionBackfill) == true)
         #expect(edgePolicy.isEnabled(.routinePointsBurnReject) == true)
         #expect(edgePolicy.isEnabled(.completionNoticeCueGuard) == true)
-        #expect(edgePolicy.isEnabled(.personalCreditedBragReject) == false)
-        #expect(edgePolicy.isEnabled(.retailPaymentAttributionReject) == false)
         #expect(edgePolicy.isEnabled(.coBrandCardNetworkToBank) == true)
 
         #expect(cloudPolicy.isEnabled(.verbatimActionBackfill) == true)

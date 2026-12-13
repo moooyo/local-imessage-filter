@@ -939,6 +939,333 @@ public final class IngestionEngine: Sendable {
         return (parsed, reachedTarget)
     }
 
+    // MARK: - Unified Active-Deal RAG State Machine Ingestion (M3)
+
+    /// Executes the M3 Active-Deal RAG State Machine end-to-end:
+    /// 1. Retrieves Top-4 active deals (`D1..D4`) in `<1ms` from SQLite via `ActiveDealContextRetriever`.
+    /// 2. Invokes `aiPipeline.decide(...)` (RTT-adaptive Two-Stage for Edge/LAN, Single-Pass for Public Cloud)
+    ///    protected by Stage-6 `StateTransitionGuardStage`.
+    /// 3. Atomically commits `.reject`, `.createNew`, `.mergeInto`, `.progressUpdate`, or `.completeAndReward`
+    ///    (with bidirectional `linkedRewardDealIDs`).
+    public func ingestWithStateMachine(
+        _ envelope: RawIngestEnvelope,
+        settings: AppSettings,
+        options: IngestOptions = .liveMessages,
+        now: Date = Date()
+    ) async throws -> (decision: OfferDecisionEnvelope, outcome: IngestOutcome) {
+        let resolvedSender = envelope.resolvedSender
+        let persistedImagePaths: [String]
+        if options.persistAttachments && !envelope.imageURLs.isEmpty {
+            persistedImagePaths = await persistAttachments(from: envelope.imageURLs)
+        } else {
+            persistedImagePaths = envelope.imageURLs.map(\.path)
+        }
+        let persistedURLs = persistedImagePaths.map { URL(fileURLWithPath: $0) }
+
+        let ocrTextHint = envelope.precomputedOCR?.ocrText ?? envelope.document?.combinedOCRText ?? ""
+        let retriever = ActiveDealContextRetriever(repository: repository)
+        let activeDeals = await retriever.retrieveTopCandidates(
+            sender: resolvedSender,
+            text: envelope.text,
+            ocrText: ocrTextHint,
+            receivedAt: envelope.receivedAt,
+            limit: 4
+        )
+
+        let feedback: [UserFeedbackExample]
+        if options.enableFeedbackMemory {
+            feedback = (try? await repository.retrieveFeedbackExamples(for: envelope.text, limit: 2)) ?? []
+        } else {
+            feedback = []
+        }
+
+        let input = DealAnalysisInput(
+            sender: resolvedSender,
+            text: envelope.text,
+            imageURLs: persistedURLs,
+            receivedAt: envelope.receivedAt,
+            sourceKind: envelope.sourceKind,
+            sourceMessageID: envelope.sourceMessageID,
+            userHint: envelope.userHint,
+            feedbackExamples: feedback,
+            document: envelope.document,
+            activeDealContexts: activeDeals
+        )
+
+        let decisionEnvelope = try await aiPipeline.decide(
+            input: input,
+            activeDeals: activeDeals,
+            settings: settings,
+            overrideMode: options.overrideMode,
+            precomputedOCR: envelope.precomputedOCR
+        )
+
+        var postOptions = options
+        postOptions.persistAttachments = false
+        let baseHash = envelope.contentHashOverride
+            ?? DeduplicationService.contentHash(text: envelope.text, imagePaths: persistedImagePaths)
+
+        switch decisionEnvelope.decision {
+        case .reject(_, let reason):
+            let logReason = reason.isEmpty ? "状态机判定为非目标优惠" : reason
+            let logged = options.recordScanLog
+                ? await persistScanLogs(
+                    for: envelope,
+                    resolvedSender: resolvedSender,
+                    persistedImagePaths: persistedImagePaths,
+                    contentHash: baseHash,
+                    outcome: .notDeal,
+                    reason: logReason,
+                    errorMessage: nil,
+                    providerName: decisionEnvelope.providerName,
+                    linkedDealID: nil,
+                    deduplicateFailed: false,
+                    now: now
+                )
+                : []
+            return (
+                decisionEnvelope,
+                IngestOutcome(
+                    rejectedReason: logReason,
+                    scanLogEntry: logged.first,
+                    scanLogEntries: logged,
+                    persistedImagePaths: persistedImagePaths,
+                    logReason: logReason
+                )
+            )
+
+        case .createNew(let offer):
+            let outcome = await persistAnalyzedResults(
+                [offer],
+                envelope: envelope,
+                persistedImagePaths: persistedImagePaths,
+                settings: settings,
+                options: postOptions,
+                now: now
+            )
+            return (decisionEnvelope, outcome)
+
+        case .mergeInto(let targetDealID, _, let delta, let fallbackOffer):
+            guard var existing = await repository.loadDeal(id: targetDealID) else {
+                let outcome = await persistAnalyzedResults(
+                    [fallbackOffer],
+                    envelope: envelope,
+                    persistedImagePaths: persistedImagePaths,
+                    settings: settings,
+                    options: postOptions,
+                    now: now
+                )
+                return (decisionEnvelope, outcome)
+            }
+            if let summary = delta.updatedBenefitSummary, !summary.isEmpty, summary.count > existing.benefitSummary.count {
+                existing.benefitSummary = summary
+            }
+            for cond in delta.additionalConditions where !existing.conditions.contains(cond) {
+                existing.conditions.append(cond)
+            }
+            if let extExp = delta.extendedExpireTime {
+                if let curExp = existing.expireTime {
+                    if extExp > curExp { existing.expireTime = extExp }
+                } else {
+                    existing.expireTime = extExp
+                }
+            }
+            let existingValues = Set(existing.actionEntries.map { $0.value.lowercased() })
+            for entry in delta.newActionEntries where !entry.value.isEmpty && !existingValues.contains(entry.value.lowercased()) {
+                existing.actionEntries.append(entry)
+            }
+            existing.associatedSources.append(AssociatedSource(
+                sourceKind: envelope.sourceKind,
+                sender: resolvedSender,
+                sourceMessageID: envelope.sourceMessageID,
+                rawText: envelope.text,
+                receivedAt: envelope.receivedAt
+            ))
+            let mergedDeal: DealItem
+            if let (hydrated, _) = try? await repository.upsertLocalDeal(
+                existing,
+                origin: options.mutationOrigin,
+                preserveExistingLedger: true
+            ) {
+                mergedDeal = hydrated
+            } else {
+                mergedDeal = existing
+            }
+            let reason = delta.note.isEmpty ? "状态机已合并到已有活动：\(mergedDeal.title)" : delta.note
+            let logged = options.recordScanLog
+                ? await persistScanLogs(
+                    for: envelope,
+                    resolvedSender: resolvedSender,
+                    persistedImagePaths: persistedImagePaths,
+                    contentHash: baseHash,
+                    outcome: .archived,
+                    reason: reason,
+                    errorMessage: nil,
+                    providerName: decisionEnvelope.providerName,
+                    linkedDealID: mergedDeal.id,
+                    deduplicateFailed: false,
+                    now: now
+                )
+                : []
+            return (
+                decisionEnvelope,
+                IngestOutcome(
+                    mergedDeals: [mergedDeal],
+                    scanLogEntry: logged.first,
+                    scanLogEntries: logged,
+                    persistedImagePaths: persistedImagePaths,
+                    logReason: reason,
+                    primaryLinkedDealID: mergedDeal.id
+                )
+            )
+
+        case .progressUpdate(let targetDealID, _, let snapshot):
+            guard let existing = await repository.loadDeal(id: targetDealID) else {
+                return (decisionEnvelope, IngestOutcome(rejectedReason: "未找到目标追踪活动", persistedImagePaths: persistedImagePaths))
+            }
+            var updatedDeal = existing
+            if !snapshot.requiresConfirmation {
+                let effectiveTarget = snapshot.targetValue ?? existing.campaign?.effectiveTarget ?? 0
+                if snapshot.kind == .delta, let deltaVal = snapshot.signedDelta {
+                    if let (hydrated, _, _) = try? await repository.appendProgressDelta(
+                        dealID: targetDealID,
+                        signedDelta: deltaVal,
+                        effectiveAt: envelope.receivedAt,
+                        origin: .autoTransactionDelta,
+                        note: snapshot.summaryNote,
+                        sourceLabel: "状态机进度更新"
+                    ) {
+                        updatedDeal = hydrated
+                    }
+                } else {
+                    let checkpointVal = snapshot.currentValue ?? (snapshot.isCompleted && effectiveTarget > 0 ? effectiveTarget : (existing.campaign?.currentValue ?? 0))
+                    let origin: ProgressEventOrigin = persistedImagePaths.isEmpty ? .manualCheckpoint : .screenshotCheckpoint
+                    if let (hydrated, _, _) = try? await repository.appendProgressCheckpoint(
+                        dealID: targetDealID,
+                        authoritativeValue: checkpointVal,
+                        asOf: envelope.receivedAt,
+                        origin: origin,
+                        targetOverride: snapshot.targetValue,
+                        note: snapshot.summaryNote,
+                        sourceLabel: persistedImagePaths.isEmpty ? "短信进度播报" : "截图进度识别",
+                        forceCompleted: snapshot.isCompleted
+                    ) {
+                        updatedDeal = hydrated
+                    }
+                }
+            }
+            let reason = snapshot.requiresConfirmation
+                ? "低置信度进度更新，已降级待人工确认（\(snapshot.summaryNote)）"
+                : "状态机已更新活动进度：\(updatedDeal.title)"
+            let logged = options.recordScanLog
+                ? await persistScanLogs(
+                    for: envelope,
+                    resolvedSender: resolvedSender,
+                    persistedImagePaths: persistedImagePaths,
+                    contentHash: baseHash,
+                    outcome: .archived,
+                    reason: reason,
+                    errorMessage: nil,
+                    providerName: decisionEnvelope.providerName,
+                    linkedDealID: updatedDeal.id,
+                    deduplicateFailed: false,
+                    now: now
+                )
+                : []
+            return (
+                decisionEnvelope,
+                IngestOutcome(
+                    mergedDeals: [updatedDeal],
+                    scanLogEntry: logged.first,
+                    scanLogEntries: logged,
+                    persistedImagePaths: persistedImagePaths,
+                    logReason: reason,
+                    primaryLinkedDealID: updatedDeal.id
+                )
+            )
+
+        case .completeAndReward(let targetDealID, _, let completionNote, let newReward):
+            var insertedRewards: [DealItem] = []
+            var autoCompleted: [DealItem] = []
+
+            if let newReward, newReward.isDeal {
+                var rewardOptions = postOptions
+                rewardOptions.recordScanLog = false
+                let rewardOutcome = await persistAnalyzedResults(
+                    [newReward],
+                    envelope: envelope,
+                    persistedImagePaths: persistedImagePaths,
+                    settings: settings,
+                    options: rewardOptions,
+                    now: now
+                )
+                insertedRewards = rewardOutcome.insertedDeals + rewardOutcome.mergedDeals
+            }
+
+            if var campaign = await repository.loadDeal(id: targetDealID), campaign.offerKind == .campaign {
+                let targetVal = campaign.campaign?.effectiveTarget ?? 0
+                if targetVal > 0,
+                   let (hydrated, _, _) = try? await repository.appendProgressCheckpoint(
+                    dealID: targetDealID,
+                    authoritativeValue: max(targetVal, campaign.campaign?.currentValue ?? 0),
+                    asOf: envelope.receivedAt,
+                    origin: .completionNoticeCheckpoint,
+                    note: completionNote,
+                    sourceLabel: "活动达标通知",
+                    forceCompleted: true
+                   ) {
+                    campaign = hydrated
+                }
+                if !insertedRewards.isEmpty {
+                    var details = campaign.campaign ?? CampaignDetails()
+                    for r in insertedRewards where !details.linkedRewardDealIDs.contains(r.id) {
+                        details.linkedRewardDealIDs.append(r.id)
+                    }
+                    campaign.campaign = details
+                    campaign.lifecycle = .campaign(.completed)
+                    if let (hydrated, _) = try? await repository.upsertLocalDeal(
+                        campaign,
+                        origin: options.mutationOrigin,
+                        preserveExistingLedger: true
+                    ) {
+                        campaign = hydrated
+                    }
+                }
+                autoCompleted.append(campaign)
+            }
+
+            let primaryID = insertedRewards.first?.id ?? autoCompleted.first?.id
+            let reason = completionNote.isEmpty ? "状态机已标记活动达标并关联奖励" : completionNote
+            let logged = options.recordScanLog
+                ? await persistScanLogs(
+                    for: envelope,
+                    resolvedSender: resolvedSender,
+                    persistedImagePaths: persistedImagePaths,
+                    contentHash: baseHash,
+                    outcome: .archived,
+                    reason: reason,
+                    errorMessage: nil,
+                    providerName: decisionEnvelope.providerName,
+                    linkedDealID: primaryID,
+                    deduplicateFailed: false,
+                    now: now
+                )
+                : []
+            return (
+                decisionEnvelope,
+                IngestOutcome(
+                    insertedDeals: insertedRewards,
+                    autoCompletedCampaigns: autoCompleted,
+                    scanLogEntry: logged.first,
+                    scanLogEntries: logged,
+                    persistedImagePaths: persistedImagePaths,
+                    logReason: reason,
+                    primaryLinkedDealID: primaryID
+                )
+            )
+        }
+    }
+
     // MARK: - Failure Logging
 
     @discardableResult

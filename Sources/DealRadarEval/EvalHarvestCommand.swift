@@ -176,6 +176,9 @@ public enum EvalHarvester {
             case .grayZone:
                 let cases = try EvalFixtureLoader.loadGrayZoneCases(from: url)
                 existingTexts.append(contentsOf: cases.flatMap { [$0.existing.rawText, $0.candidate.rawText] })
+            case .stateMachine:
+                let cases = try EvalFixtureLoader.loadStateMachineCases(from: url)
+                existingTexts.append(contentsOf: cases.map(\.text))
             }
         }
 

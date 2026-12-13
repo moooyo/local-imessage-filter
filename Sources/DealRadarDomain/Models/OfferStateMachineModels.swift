@@ -1,0 +1,294 @@
+import Foundation
+
+/// Short-alias (`D1`..`D4`) active-deal summary injected into the User Prompt tail so the LLM
+/// operates as a stateful CRM over existing offers without ever hallucinating 36-char UUIDs.
+public struct ActiveDealContextCard: Codable, Equatable, Hashable, Sendable {
+    public let alias: String
+    public let dealID: UUID
+    public let issuerName: String
+    public let domain: DealDomain
+    public let offerKind: OfferKind
+    public let title: String
+    public let benefitSummary: String
+    public let lifecycleSummary: String
+    public let periodKey: String?
+    public let progressUnit: ProgressUnit?
+    public let currentValue: Double?
+    public let targetValue: Double?
+    public let expireDateISO: String?
+    public let verifiedCodes: [String]
+    public let verifiedLinks: [String]
+
+    public init(
+        alias: String,
+        dealID: UUID,
+        issuerName: String,
+        domain: DealDomain,
+        offerKind: OfferKind,
+        title: String,
+        benefitSummary: String = "",
+        lifecycleSummary: String = "",
+        periodKey: String? = nil,
+        progressUnit: ProgressUnit? = nil,
+        currentValue: Double? = nil,
+        targetValue: Double? = nil,
+        expireDateISO: String? = nil,
+        verifiedCodes: [String] = [],
+        verifiedLinks: [String] = []
+    ) {
+        self.alias = alias
+        self.dealID = dealID
+        self.issuerName = issuerName
+        self.domain = domain
+        self.offerKind = offerKind
+        self.title = title
+        self.benefitSummary = benefitSummary
+        self.lifecycleSummary = lifecycleSummary
+        self.periodKey = periodKey
+        self.progressUnit = progressUnit
+        self.currentValue = currentValue
+        self.targetValue = targetValue
+        self.expireDateISO = expireDateISO
+        self.verifiedCodes = verifiedCodes
+        self.verifiedLinks = verifiedLinks
+    }
+
+    /// Ultra-compact single-line prompt serialization (`<= 55` tokens per card, keeping 4 cards `<= 220` tokens).
+    public var promptLine: String {
+        let kindLabel = offerKind == .campaign ? "活动" : "权益"
+        let statusPart = lifecycleSummary.isEmpty ? kindLabel : "\(kindLabel)·\(lifecycleSummary)"
+        var parts: [String] = [alias, issuerName, statusPart, String(title.prefix(34))]
+        if offerKind == .campaign, let unit = progressUnit, let target = targetValue, target > 0 {
+            let cur = currentValue ?? 0
+            parts.append("进度\(unit.format(cur))/\(unit.format(target))")
+        } else if !benefitSummary.isEmpty {
+            parts.append(String(benefitSummary.prefix(24)))
+        }
+        if let periodKey, !periodKey.isEmpty, periodKey != "once" {
+            parts.append("周期\(periodKey)")
+        }
+        if let expireDateISO, !expireDateISO.isEmpty {
+            parts.append("截止\(expireDateISO)")
+        }
+        if let firstCode = verifiedCodes.first, !firstCode.isEmpty {
+            parts.append("码:\(firstCode)")
+        }
+        return parts.joined(separator: " | ")
+    }
+}
+
+/// Structured incremental update merged into an existing active deal when `OfferDecision` is `.mergeInto`.
+public struct OfferMergeDelta: Codable, Equatable, Sendable {
+    public var updatedBenefitSummary: String?
+    public var additionalConditions: [String]
+    public var extendedExpireTime: Date?
+    public var newActionEntries: [ActionEntry]
+    public var note: String
+
+    public init(
+        updatedBenefitSummary: String? = nil,
+        additionalConditions: [String] = [],
+        extendedExpireTime: Date? = nil,
+        newActionEntries: [ActionEntry] = [],
+        note: String = ""
+    ) {
+        self.updatedBenefitSummary = updatedBenefitSummary
+        self.additionalConditions = additionalConditions
+        self.extendedExpireTime = extendedExpireTime
+        self.newActionEntries = newActionEntries
+        self.note = note
+    }
+}
+
+/// Unified campaign progress update snapshot emitted by `.progressUpdate` (covering both bank progress SMS
+/// and user-uploaded app screenshots).
+public struct OfferProgressSnapshot: Codable, Equatable, Sendable {
+    public var kind: ProgressEventKind
+    public var currentValue: Double?
+    public var signedDelta: Double?
+    public var targetValue: Double?
+    public var isCompleted: Bool
+    public var summaryNote: String
+    public var confidence: Double
+    /// Set to `true` by `StateTransitionGuardStage` when confidence `< 0.72` so low-confidence
+    /// progress updates never silently overwrite verified ledger values.
+    public var requiresConfirmation: Bool
+
+    public init(
+        kind: ProgressEventKind = .checkpoint,
+        currentValue: Double? = nil,
+        signedDelta: Double? = nil,
+        targetValue: Double? = nil,
+        isCompleted: Bool = false,
+        summaryNote: String = "",
+        confidence: Double = 0.9,
+        requiresConfirmation: Bool = false
+    ) {
+        self.kind = kind
+        self.currentValue = currentValue
+        self.signedDelta = signedDelta
+        self.targetValue = targetValue
+        self.isCompleted = isCompleted
+        self.summaryNote = summaryNote
+        self.confidence = confidence
+        self.requiresConfirmation = requiresConfirmation
+    }
+}
+
+/// Canonical 5-way action kind for the unified Active-Deal RAG State Machine.
+public enum OfferDecisionActionKind: String, Codable, CaseIterable, Hashable, Sendable {
+    case reject = "reject"
+    case createNew = "create_new"
+    case mergeInto = "merge_into"
+    case progressUpdate = "progress_update"
+    case completeAndReward = "complete_and_reward"
+
+    public static func fromModelOutput(_ raw: String?) -> OfferDecisionActionKind {
+        let norm = (raw ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        switch norm {
+        case "reject", "ignore", "none", "not_deal":
+            return .reject
+        case "create_new", "create", "new", "new_deal":
+            return .createNew
+        case "merge_into", "merge", "update_existing", "duplicate":
+            return .mergeInto
+        case "progress_update", "progress", "update_progress":
+            return .progressUpdate
+        case "complete_and_reward", "complete", "completion_reward", "reward_unlock":
+            return .completeAndReward
+        default:
+            return .createNew
+        }
+    }
+}
+
+/// Unified 5-action state machine output replacing separate extraction, gray-zone duplicate judging,
+/// progress extraction, and fuzzy `completedCampaignHint` matching.
+public enum OfferDecision: Sendable {
+    case reject(intent: String, reason: String)
+    case createNew(offer: DealAnalysisResult)
+    case mergeInto(targetDealID: UUID, targetAlias: String, delta: OfferMergeDelta, fallbackOffer: DealAnalysisResult)
+    case progressUpdate(targetDealID: UUID, targetAlias: String, snapshot: OfferProgressSnapshot)
+    case completeAndReward(targetDealID: UUID, targetAlias: String, completionNote: String, newReward: DealAnalysisResult?)
+
+    public var actionKind: OfferDecisionActionKind {
+        switch self {
+        case .reject: return .reject
+        case .createNew: return .createNew
+        case .mergeInto: return .mergeInto
+        case .progressUpdate: return .progressUpdate
+        case .completeAndReward: return .completeAndReward
+        }
+    }
+
+    public var targetDealID: UUID? {
+        switch self {
+        case .reject, .createNew:
+            return nil
+        case .mergeInto(let id, _, _, _),
+             .progressUpdate(let id, _, _),
+             .completeAndReward(let id, _, _, _):
+            return id
+        }
+    }
+
+    public var targetAlias: String? {
+        switch self {
+        case .reject, .createNew:
+            return nil
+        case .mergeInto(_, let alias, _, _),
+             .progressUpdate(_, let alias, _),
+             .completeAndReward(_, let alias, _, _):
+            return alias
+        }
+    }
+}
+
+/// Execution topology automatically chosen from backend network RTT characteristics.
+public enum StateExecutionTopology: String, Codable, Equatable, Sendable {
+    /// Apple On-Device 3B & Local/LAN oMLX (RTT ≈ 0ms):
+    /// Stage A `StateRouter` (~60 tok, strict) -> Stage B narrow `TypedActionExtractor` (0 extraction tokens on `.reject`).
+    case twoStageLocal = "two_stage_local"
+    /// Public Cloud APIs (Anthropic / OpenAI / Gemini; RTT 400-800ms):
+    /// Single HTTP roundtrip emitting state decision + typed payload together.
+    case singlePassCloud = "single_pass_cloud"
+
+    public static func recommended(for settings: AppSettings, mode: AIEngineMode) -> StateExecutionTopology {
+        switch mode {
+        case .appleOnDevice, .applePCC:
+            return .twoStageLocal
+        case .cloudAPI:
+            return settings.isLocalOrLANEndpoint ? .twoStageLocal : .singlePassCloud
+        }
+    }
+}
+
+/// Routing tier recorded for observability and `CascadeRoutingBackend` telemetry.
+public enum RoutingTier: String, Codable, Equatable, Sendable {
+    case tier0Deterministic = "tier0_deterministic"
+    case tier1Edge = "tier1_edge"
+    case tier2Cloud = "tier2_cloud"
+}
+
+/// Full audited output of `OfferAIPipeline.decide(...)`.
+public struct OfferDecisionEnvelope: Sendable {
+    public var decision: OfferDecision
+    public var routingTier: RoutingTier
+    public var executionTopology: StateExecutionTopology
+    public var confidence: Double
+    public var providerName: String
+    public var validationTrace: [RuleAuditEvent]
+    public var downgradedFromAction: OfferDecisionActionKind?
+
+    public init(
+        decision: OfferDecision,
+        routingTier: RoutingTier,
+        executionTopology: StateExecutionTopology,
+        confidence: Double,
+        providerName: String,
+        validationTrace: [RuleAuditEvent] = [],
+        downgradedFromAction: OfferDecisionActionKind? = nil
+    ) {
+        self.decision = decision
+        self.routingTier = routingTier
+        self.executionTopology = executionTopology
+        self.confidence = confidence
+        self.providerName = providerName
+        self.validationTrace = validationTrace
+        self.downgradedFromAction = downgradedFromAction
+    }
+}
+
+/// Diagnostic disagreement event logged when `CascadeRoutingBackend` escalates from Tier 1 (Apple 3B)
+/// to Tier 2 (Local 35B / Cloud API) and the two models disagree (used for `DealRadarEval harvest`).
+public struct CascadeDisagreementRecord: Codable, Equatable, Sendable {
+    public let timestamp: Date
+    public let sourceSnippet: String
+    public let tier1Action: OfferDecisionActionKind
+    public let tier1Confidence: Double
+    public let tier2Action: OfferDecisionActionKind
+    public let tier2Confidence: Double
+    public let escalationReason: String
+
+    public init(
+        timestamp: Date = Date(),
+        sourceSnippet: String,
+        tier1Action: OfferDecisionActionKind,
+        tier1Confidence: Double,
+        tier2Action: OfferDecisionActionKind,
+        tier2Confidence: Double,
+        escalationReason: String
+    ) {
+        self.timestamp = timestamp
+        self.sourceSnippet = sourceSnippet
+        self.tier1Action = tier1Action
+        self.tier1Confidence = tier1Confidence
+        self.tier2Action = tier2Action
+        self.tier2Confidence = tier2Confidence
+        self.escalationReason = escalationReason
+    }
+}
