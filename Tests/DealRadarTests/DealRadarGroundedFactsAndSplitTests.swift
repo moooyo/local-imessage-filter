@@ -250,4 +250,99 @@ struct DealRadarGroundedFactsAndSplitTests {
         #expect(slimReward.contains("中国国航"))
         #expect(slimReward.contains("isCompletionNotice"))
     }
+
+    @Test("Campaign target normalization handles English cumulative USD spend, bonus mileage rewards, and reward-only checklist tasks")
+    func testCampaignTargetNormalizationEdgeCases() {
+        let anchor = ISO8601DateFormatter().date(from: "2026-08-10T12:00:00+08:00")!
+        let settings = AppSettings()
+
+        // 1. "spend a cumulative $500 USD" extracts (.usd, 500) and overrides mistaken .cny
+        let usdTarget = OfferCampaignParser.extractDeterministicCampaignTarget(
+            from: "Visa Overseas Cashback Offer: Register and spend a cumulative $500 USD at overseas merchants to earn $25 USD statement credit."
+        )
+        #expect(usdTarget?.unit == .usd)
+        #expect(usdTarget?.targetValue == 500)
+
+        // 2. "满2次，额外赠送2000凤凰知音奖励里程" overrides mistaken (.cny, 2000) -> (.count, 2)
+        let airChinaInput = DealAnalysisInput(
+            sender: "95583",
+            text: "【中国国航】凤凰知音暑期飞享礼：报名并实际乘坐国航国内航班满2次，额外赠送2000凤凰知音奖励里程，活动结束后15个工作日内入账。",
+            receivedAt: anchor,
+            sourceKind: .messages
+        )
+        let airChinaResult = OfferValidationPipeline.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "campaign",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "cny",
+            targetValue: 2000,
+            tiersSummary: [],
+            rewardDescription: "2000凤凰知音奖励里程",
+            payoutTiming: "15个工作日内入账",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.9,
+            reason: "test",
+            domainRaw: "airline",
+            issuerRaw: "中国国航",
+            title: "凤凰知音暑期飞享礼",
+            benefitSummary: "额外赠送2000里程",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "2026-09-30",
+            rawTimeText: "2026年9月30日",
+            codes: [],
+            links: [],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: airChinaInput,
+            ocrText: "",
+            settings: settings,
+            providerName: "test"
+        )
+        #expect(airChinaResult.campaignDetails?.progressUnit == .count)
+        #expect(airChinaResult.campaignDetails?.targetValue == 2)
+
+        // 3. Checklist task with "最高88元还款金" overrides mistaken (.cny, 88) -> (.checklist, 0)
+        let checklistInput = DealAnalysisInput(
+            sender: "95568",
+            text: "【中国民生银行】8月全民生活打卡礼：2026年8月31日前在全民生活App完成报名并查看本期电子账单，即可参与抽取最高88元还款金。",
+            receivedAt: anchor,
+            sourceKind: .messages
+        )
+        let checklistResult = OfferValidationPipeline.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "campaign",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "cny",
+            targetValue: 88,
+            tiersSummary: [],
+            rewardDescription: "最高88元还款金",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.9,
+            reason: "test",
+            domainRaw: "bank",
+            issuerRaw: "中国民生银行",
+            title: "8月全民生活打卡礼",
+            benefitSummary: "抽取最高88元还款金",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "2026-08-31",
+            rawTimeText: "2026年8月31日",
+            codes: [],
+            links: [],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: checklistInput,
+            ocrText: "",
+            settings: settings,
+            providerName: "test"
+        )
+        #expect(checklistResult.campaignDetails?.progressUnit == .checklist)
+        #expect(checklistResult.campaignDetails?.targetValue == 0)
+    }
 }
