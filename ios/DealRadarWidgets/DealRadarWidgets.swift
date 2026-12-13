@@ -1,4 +1,4 @@
-import DealRadarCore
+import DealRadarExtensionKit
 import SwiftUI
 import WidgetKit
 
@@ -49,7 +49,7 @@ struct DealRadarWidgetEntry: TimelineEntry {
 }
 
 struct DealRadarWidgetProvider: TimelineProvider {
-    private static let appGroupIdentifier = "group.com.dealradar.shared"
+    private static let appGroupIdentifier = DealRadarAppGroup.identifier
 
     func placeholder(in context: Context) -> DealRadarWidgetEntry {
         .placeholder
@@ -370,7 +370,7 @@ struct DealRadarMileageEntry: TimelineEntry {
     var nearestUrgentDays: Int? {
         accounts
             .compactMap(\.nextExpiryDays)
-            .filter { $0 <= 90 }
+            .filter { $0 >= 0 && $0 <= 90 }
             .min()
     }
 
@@ -425,7 +425,7 @@ struct DealRadarMileageEntry: TimelineEntry {
 }
 
 struct DealRadarMileageProvider: TimelineProvider {
-    private static let appGroupIdentifier = "group.com.dealradar.shared"
+    private static let appGroupIdentifier = DealRadarAppGroup.identifier
 
     func placeholder(in context: Context) -> DealRadarMileageEntry {
         .placeholder
@@ -458,14 +458,18 @@ struct DealRadarMileageProvider: TimelineProvider {
             copy.nextExpiryDays = acc.resolvedNextExpiryDays(now: now)
             return copy
         }
-        // Recompute expiring miles across midnight when account dates advance into the 90-day window.
+        // Recompute expiring miles across midnight strictly for non-expired batches (0 <= days <= 90)
+        // so already-expired negative-day batches never remain stuck in the 90-day expiring counter.
         let recomputedExpiring = refreshedAccounts.reduce(0.0) { sum, acc in
-            guard let days = acc.nextExpiryDays, days <= 90, let miles = acc.nextExpiryMiles else {
+            guard let days = acc.nextExpiryDays, days >= 0, days <= 90, let miles = acc.nextExpiryMiles else {
                 return sum
             }
             return sum + miles
         }
-        let effectiveExpiring = max(snapshot.mileageExpiringWithin90Days, recomputedExpiring)
+        let hasExpiredBatchInTop = refreshedAccounts.contains { ($0.nextExpiryDays ?? 0) < 0 }
+        let effectiveExpiring = hasExpiredBatchInTop
+            ? recomputedExpiring
+            : max(snapshot.mileageExpiringWithin90Days, recomputedExpiring)
         return DealRadarMileageEntry(
             date: now,
             totalTrackedMiles: snapshot.totalTrackedMiles,

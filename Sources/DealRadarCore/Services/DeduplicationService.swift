@@ -25,16 +25,78 @@ public enum DeduplicationService {
         "bit.ly", "tinyurl.com", "dwz.cn", "suo.im", "url.cn", "c.tb.cn", "s.click.taobao.com"
     ]
 
-    public static func contentHash(text: String, imagePaths: [String] = []) -> String {
+    private static let maxImageHashBytes: Int64 = 16 * 1024 * 1024
+
+    public static func contentHash(
+        text: String,
+        imagePaths: [String] = [],
+        attachmentSHAs: [String] = []
+    ) -> String {
         let normalized = text
             .lowercased()
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
             .joined(separator: " ")
-        let imageSignature = imagePaths.map { URL(fileURLWithPath: $0).lastPathComponent }.sorted().joined(separator: "|")
+
+        var tokens: [String] = []
+        var seenSHAs = Set<String>()
+        for rawSHA in attachmentSHAs {
+            let clean = rawSHA.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !clean.isEmpty else { continue }
+            if seenSHAs.insert(clean).inserted {
+                tokens.append(clean)
+            }
+        }
+        for path in imagePaths {
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let token = canonicalImageToken(for: trimmed)
+            if isSHA256Hex(token) {
+                if seenSHAs.insert(token).inserted {
+                    tokens.append(token)
+                }
+            } else {
+                tokens.append(token)
+            }
+        }
+        let imageSignature = tokens.sorted().joined(separator: "|")
         let combined = "\(normalized)#\(imageSignature)"
         let digest = SHA256.hash(data: Data(combined.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func isSHA256Hex(_ s: String) -> Bool {
+        s.count == 64 && s.unicodeScalars.allSatisfy {
+            ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f")
+        }
+    }
+
+    /// Resolves a portable attachment digest for `contentHash`:
+    /// 1) Reuses an existing 64-char hex SHA-256 stem (from `AttachmentStore`) with zero disk I/O.
+    /// 2) Hashes raw file bytes on disk when the file exists and is <= 16 MB so identical posters from
+    ///    iMessage, WeChat, and Share Extension produce the exact same `contentHash` regardless of filename.
+    /// 3) Falls back to `lastPathComponent` for non-existent synthetic paths (e.g. unit tests).
+    private static func canonicalImageToken(for path: String) -> String {
+        let lower = path.lowercased()
+        if isSHA256Hex(lower) {
+            return lower
+        }
+        let url = URL(fileURLWithPath: path)
+        let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+        if isSHA256Hex(stem) {
+            return stem
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path),
+           let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+           fileSize >= 0,
+           fileSize <= maxImageHashBytes,
+           let data = try? Data(contentsOf: url, options: .mappedIfSafe) {
+            let digest = SHA256.hash(data: data)
+            return digest.map { String(format: "%02x", $0) }.joined()
+        }
+        return url.lastPathComponent
     }
 
     public static func isShortURL(_ raw: String) -> Bool {
@@ -296,6 +358,12 @@ public enum DeduplicationService {
                 || abs(candidate.discoveredAt.timeIntervalSince(existing.discoveredAt)) <= 21 * 24 * 3600
             guard withinWindow else { continue }
 
+            // Apply the exact same hard exclusions used in Level-2 dedup so gray-zone LLM calls
+            // are never wasted on distinct spend/reward tiers or different calendar months.
+            if hasConflictingKeyNumbers(candidate, existing) || hasConflictingPeriodMonth(candidate, existing) {
+                continue
+            }
+
             let titleSim = jaccardBigrams(candidateTitle, normalize(existing.title))
             let benefitSim = jaccardBigrams(candidateBenefit, normalize(existing.benefitSummary))
 
@@ -543,6 +611,16 @@ public enum DeduplicationService {
     /// Detects conflicting explicit spend/reward numeric tiers (e.g. `满2万返30` vs `满5万返100`, `满20返10` vs `满5000返20`)
     /// so distinct offers from the same bank with similar wording never falsely collapse into one.
     private static func hasConflictingKeyNumbers(_ a: DealItem, _ b: DealItem) -> Bool {
+        if a.offerKind == .campaign, b.offerKind == .campaign,
+           let cA = a.campaign, let cB = b.campaign,
+           cA.progressUnit != .checklist,
+           cA.progressUnit == cB.progressUnit {
+            let tA = cA.effectiveTarget
+            let tB = cB.effectiveTarget
+            if tA > 0 && tB > 0 && abs(tA - tB) / max(tA, tB) > 0.05 {
+                return true
+            }
+        }
         let numsA = extractDealKeyAmounts(from: "\(a.title) \(a.benefitSummary)")
         let numsB = extractDealKeyAmounts(from: "\(b.title) \(b.benefitSummary)")
         guard !numsA.isEmpty, !numsB.isEmpty else { return false }

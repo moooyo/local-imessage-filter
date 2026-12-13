@@ -3,7 +3,11 @@ import Foundation
 
 extension DealStore {
 
-    // MARK: - Deal & Campaign Mutations (Pure DealRepository Writes -> Reactive ValueObservation Updates)
+    private var mutationCoordinator: DealMutationCoordinator {
+        DealMutationCoordinator(repository: repository)
+    }
+
+    // MARK: - Deal & Campaign Mutations (Delegated to Shared `DealMutationCoordinator`)
 
     public func selectDeal(_ id: UUID?) {
         selectedDealID = id
@@ -35,25 +39,14 @@ extension DealStore {
         let summaryKind = dealSummaries.first(where: { $0.id == dealID })?.offerKind
             ?? selectedDealDetail?.deal.offerKind
             ?? .reward
+        let coordinator = mutationCoordinator
 
-        Task { [weak self, repository] in
-            if let (persisted, _) = try? await repository.transitionLifecycle(
+        Task { [weak self] in
+            if await coordinator.transitionLifecycle(
                 dealID: dealID,
                 to: lifecycle,
                 explicitRestore: explicitRestore
-            ) {
-                if lifecycle.isIgnored {
-                    let snippet = persisted.rawText.isEmpty ? persisted.title : persisted.rawText
-                    try? await repository.recordAIFeedback(AIFeedbackRecord(
-                        dealID: persisted.id,
-                        snippet: snippet,
-                        isDeal: false,
-                        issuerName: persisted.issuerName,
-                        domain: persisted.domain,
-                        offerKind: persisted.offerKind,
-                        correctionKind: .ignored
-                    ))
-                }
+            ) != nil {
                 if self?.selectedDealID == dealID, let priorIndex {
                     self?.advanceSelectionAfterRemoval(removedID: dealID, priorIndex: priorIndex)
                 }
@@ -88,27 +81,18 @@ extension DealStore {
     }
 
     public func convertOfferKind(_ dealID: UUID, to kind: OfferKind) {
-        Task { [repository] in
-            if let (persisted, _) = try? await repository.convertOfferKind(dealID: dealID, to: kind) {
-                let snippet = persisted.rawText.isEmpty ? persisted.title : persisted.rawText
-                try? await repository.recordAIFeedback(AIFeedbackRecord(
-                    dealID: persisted.id,
-                    snippet: snippet,
-                    isDeal: true,
-                    issuerName: persisted.issuerName,
-                    domain: persisted.domain,
-                    offerKind: persisted.offerKind,
-                    correctionKind: .reclassified
-                ))
-            }
+        let coordinator = mutationCoordinator
+        Task {
+            await coordinator.convertOfferKind(dealID: dealID, to: kind)
         }
         showToast("已切换为「\(kind.displayName)」")
     }
 
     public func updateCampaignLifecycle(_ dealID: UUID, lifecycle: CampaignLifecycle) {
         let wasDone = (selectedDealDetail?.deal.id == dealID ? selectedDealDetail?.deal.isDone : dealSummaries.first(where: { $0.id == dealID })?.isDone) ?? false
-        Task { [repository] in
-            _ = try? await repository.transitionLifecycle(
+        let coordinator = mutationCoordinator
+        Task {
+            await coordinator.transitionLifecycle(
                 dealID: dealID,
                 to: .campaign(lifecycle),
                 explicitRestore: wasDone && lifecycle != .completed
@@ -127,15 +111,16 @@ extension DealStore {
         asOf: Date = Date(),
         forceCompleted: Bool = false
     ) {
-        Task { [weak self, repository] in
-            if let (_, derived, _) = try? await repository.appendProgressCheckpoint(
+        let coordinator = mutationCoordinator
+        Task { [weak self] in
+            if let derived = await coordinator.setCampaignProgressCheckpoint(
                 dealID: dealID,
-                authoritativeValue: currentValue,
-                asOf: asOf,
-                origin: origin,
+                currentValue: currentValue,
                 targetOverride: targetOverride,
                 note: note,
                 sourceLabel: sourceLabel,
+                origin: origin,
+                asOf: asOf,
                 forceCompleted: forceCompleted
             ) {
                 self?.showToast((forceCompleted || derived.reachedTarget) ? "已达标，进度已推进至「待发奖」" : "活动进度已更新")
@@ -144,12 +129,11 @@ extension DealStore {
     }
 
     public func addCampaignProgressDelta(_ dealID: UUID, delta: Double, note: String = "") {
-        Task { [weak self, repository] in
-            if let (_, derived, _) = try? await repository.appendProgressDelta(
+        let coordinator = mutationCoordinator
+        Task { [weak self] in
+            if let derived = await coordinator.addCampaignProgressDelta(
                 dealID: dealID,
-                signedDelta: delta,
-                effectiveAt: Date(),
-                origin: .manualDelta,
+                delta: delta,
                 note: note,
                 sourceLabel: "手动记账"
             ) {
@@ -159,12 +143,9 @@ extension DealStore {
     }
 
     public func setCampaignProgressEventExcluded(_ dealID: UUID, eventID: UUID, isExcluded: Bool) {
-        Task { [repository] in
-            _ = try? await repository.setProgressEventExcluded(
-                dealID: dealID,
-                eventID: eventID,
-                isExcluded: isExcluded
-            )
+        let coordinator = mutationCoordinator
+        Task {
+            await coordinator.setProgressEventExcluded(dealID: dealID, eventID: eventID, isExcluded: isExcluded)
         }
         showToast(isExcluded ? "已排除此条记录并重算进度" : "已恢复计入此条记录")
     }

@@ -106,9 +106,8 @@ struct DealRadarIOSApp: App {
             ContentView(store: store)
                 .task {
                     appDelegate.store = store
-                    await store.onAppActive()
                 }
-                .onChange(of: scenePhase) { _, newPhase in
+                .onChange(of: scenePhase, initial: true) { _, newPhase in
                     switch newPhase {
                     case .active:
                         DatabaseContainer.postResumeNotification()

@@ -1,5 +1,6 @@
 import CryptoKit
 import Darwin
+import DealRadarCore
 import Foundation
 
 public enum WeChatReaderError: Error, LocalizedError {

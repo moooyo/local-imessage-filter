@@ -1,4 +1,5 @@
 @testable import DealRadarCore
+@testable import DealRadarMacIngestion
 import Foundation
 import Testing
 

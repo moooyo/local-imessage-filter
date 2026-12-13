@@ -8,8 +8,9 @@ import WidgetKit
 @Observable
 @MainActor
 public final class IOSDealStore {
-    public static let appGroupIdentifier = "group.com.dealradar.shared"
+    public static let appGroupIdentifier = DealRadarAppGroup.identifier
     private static let offloadSettingKey = "com.dealradar.ios.offloadAnalysisToMac"
+    private static let regionFilterPrefix = "com.dealradar.ios.regionFilter"
 
     // MARK: - SQL-Pushed Reactive Projections (Zero Full [DealItem] In-Memory List)
 
@@ -46,49 +47,13 @@ public final class IOSDealStore {
             }
         }
     }
-    private static let regionFilterModeKey = "com.dealradar.ios.regionFilter.mode"
-    private static let regionFilterNameKey = "com.dealradar.ios.regionFilter.name"
-    private static let regionFilterIncludeNationalKey = "com.dealradar.ios.regionFilter.includeNational"
-
-    public var regionFilter: DealRegionFilter = IOSDealStore.loadPersistedRegionFilter() {
+    public var regionFilter: DealRegionFilter = RegionFilterStore.load(prefix: IOSDealStore.regionFilterPrefix) {
         didSet {
             if oldValue != regionFilter {
-                Self.savePersistedRegionFilter(regionFilter)
+                RegionFilterStore.save(regionFilter, prefix: Self.regionFilterPrefix)
                 restartRewardsObservation(debounced: false)
                 restartCampaignsObservation(debounced: false)
             }
-        }
-    }
-
-    private static func loadPersistedRegionFilter() -> DealRegionFilter {
-        let defaults = UserDefaults.standard
-        switch defaults.string(forKey: regionFilterModeKey) {
-        case "nationalOnly":
-            return .nationalOnly
-        case "region":
-            if let name = defaults.string(forKey: regionFilterNameKey), !name.isEmpty {
-                let includeNat = defaults.object(forKey: regionFilterIncludeNationalKey) as? Bool ?? true
-                return .region(name: name, includeNational: includeNat)
-            }
-            return .all
-        default:
-            return .all
-        }
-    }
-
-    private static func savePersistedRegionFilter(_ filter: DealRegionFilter) {
-        let defaults = UserDefaults.standard
-        switch filter {
-        case .all:
-            defaults.set("all", forKey: regionFilterModeKey)
-            defaults.removeObject(forKey: regionFilterNameKey)
-        case .nationalOnly:
-            defaults.set("nationalOnly", forKey: regionFilterModeKey)
-            defaults.removeObject(forKey: regionFilterNameKey)
-        case .region(let name, let includeNational):
-            defaults.set("region", forKey: regionFilterModeKey)
-            defaults.set(name, forKey: regionFilterNameKey)
-            defaults.set(includeNational, forKey: regionFilterIncludeNationalKey)
         }
     }
     public var sourceFilter: DealSourceFilter? {
@@ -459,22 +424,21 @@ public final class IOSDealStore {
         return directAPIEndpointCountByIssuer[canonical] ?? 0
     }
 
+    private var mileageService: MileageOperationsService {
+        MileageOperationsService(repository: repository, aiAnalyzer: aiAnalyzer)
+    }
+
+    private var mutationCoordinator: DealMutationCoordinator {
+        DealMutationCoordinator(repository: repository)
+    }
+
     public func refreshAirlineCredentialCache() {
-        var counts: [String: Int] = [:]
-        var issuers = Set(AirlineMileageCatalog.presets.map(\.issuerName))
-        for account in mileageAccounts {
-            let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: account.issuerName)?.canonicalName ?? account.issuerName
-            issuers.insert(canonical)
+        let accountsSnapshot = mileageAccounts
+        let service = mileageService
+        Task { [weak self] in
+            let counts = await service.loadDirectAPIEndpointCounts(for: accountsSnapshot)
+            self?.directAPIEndpointCountByIssuer = counts
         }
-        for issuer in issuers {
-            if let cred = KeychainService.loadAirlineCredential(for: issuer) {
-                let count = cred.effectiveDirectAPIEndpoints.count
-                if count > 0 {
-                    counts[issuer] = count
-                }
-            }
-        }
-        directAPIEndpointCountByIssuer = counts
     }
 
     public func creditRecentAPIGainToCampaign(accountID: UUID, dealID: UUID) {
@@ -499,116 +463,17 @@ public final class IOSDealStore {
 
     @discardableResult
     public func silentRefreshMileageAccount(_ accountID: UUID, showToastFeedback: Bool = true) async -> Bool {
-        let outcome = await runDirectRefreshForMileageAccount(accountID, showToastFeedback: showToastFeedback)
-        if case .success = outcome { return true }
-        return false
-    }
-
-    private func runDirectRefreshForMileageAccount(
-        _ accountID: UUID,
-        showToastFeedback: Bool
-    ) async -> AirlineDirectAPIRefreshOutcome {
-        guard let account = await repository.loadMileageAccount(id: accountID) else {
-            return .failed("未找到该航司账户")
-        }
         refreshingMileageAccountID = accountID
         defer {
             if refreshingMileageAccountID == accountID {
                 refreshingMileageAccountID = nil
             }
         }
-
-        let previousVerified = account.verifiedBalance
-        let previousSegments = account.qualifyingSegments
-        let hadPriorVerification = (account.verifiedAsOf != nil)
-        let outcome = await AirlineMileageAPIClient.refreshDirectly(for: account)
+        let result = await mileageService.refreshAccountDirectly(accountID: accountID, platformPrefix: "iPhone")
+        applyDirectRefreshSideEffects(result, showToastFeedback: showToastFeedback)
         refreshAirlineCredentialCache()
-        switch outcome {
-        case .success(let snapshot, let endpointCount, let elapsedMs):
-            try? await repository.updateMileageSessionStatus(accountID: accountID, status: .active)
-            if let newSeg = snapshot.qualifyingSegments,
-               (hadPriorVerification || previousSegments > 0),
-               newSeg - previousSegments > 0.05 {
-                recentAPISegmentGainByAccountID[accountID] = newSeg - previousSegments
-            }
-            if let balance = snapshot.availableBalance {
-                if let updated = try? await repository.appendMileageCheckpoint(
-                    accountID: accountID,
-                    balance: balance,
-                    asOf: Date(),
-                    source: .webview,
-                    tierName: snapshot.tierName,
-                    memberNumberMasked: snapshot.memberNumberMasked,
-                    qualifyingSegments: snapshot.qualifyingSegments,
-                    qualifyingMiles: snapshot.qualifyingMiles,
-                    expiringBatches: snapshot.expiringBatches,
-                    replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
-                    note: "iPhone 直连 API 刷新（\(endpointCount) 个接口 · \(elapsedMs)ms）",
-                    sourceLabel: "直连 API 刷新"
-                ) {
-                    if hadPriorVerification, balance - previousVerified > 0.5 {
-                        recentAPIMileageGainByAccountID[accountID] = balance - previousVerified
-                    }
-                    notifications.reconcileMileageExpiryReminders(for: updated)
-                    if showToastFeedback {
-                        let segText = snapshot.qualifyingSegments != nil ? " · \(updated.formattedSegments())" : ""
-                        showToast("已刷新 \(updated.issuerName)：\(updated.formattedBalance())\(segText)")
-                    }
-                    return outcome
-                }
-            } else if snapshot.qualifyingSegments != nil || snapshot.qualifyingMiles != nil {
-                if var updated = try? await repository.updateMileageQualification(
-                    accountID: accountID,
-                    qualifyingSegments: snapshot.qualifyingSegments,
-                    qualifyingMiles: snapshot.qualifyingMiles,
-                    tierName: snapshot.tierName,
-                    memberNumberMasked: snapshot.memberNumberMasked,
-                    source: .webview
-                ) {
-                    if !snapshot.expiringBatches.isEmpty,
-                       let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
-                           snapshot.expiringBatches,
-                           accountID: accountID,
-                           source: .webview,
-                           replaceBatchesFromSameSource: true
-                       ) {
-                        updated = withBatches
-                    }
-                    notifications.reconcileMileageExpiryReminders(for: updated)
-                    if showToastFeedback {
-                        showToast("已更新 \(updated.issuerName)：\(updated.formattedSegments())")
-                    }
-                    return outcome
-                }
-            } else if !snapshot.expiringBatches.isEmpty {
-                if let updated = try? await repository.upsertParsedMileageExpiryBatches(
-                    snapshot.expiringBatches,
-                    accountID: accountID,
-                    source: .webview,
-                    replaceBatchesFromSameSource: true
-                ) {
-                    notifications.reconcileMileageExpiryReminders(for: updated)
-                    if showToastFeedback {
-                        showToast("已更新 \(updated.issuerName) \(snapshot.expiringBatches.count) 条到期批次")
-                    }
-                    return outcome
-                }
-            }
-            return .failed("未能写入 \(account.issuerName) 刷新结果")
-
-        case .tokenExpired(let reason):
-            try? await repository.updateMileageSessionStatus(accountID: accountID, status: .expired)
-            if showToastFeedback { showToast(reason) }
-            return outcome
-
-        case .needsWebLogin(let reason):
-            if showToastFeedback { showToast(reason) }
-            return outcome
-
-        case .failed(let msg):
-            if showToastFeedback { showToast(msg) }
-            return outcome
-        }
+        if case .success = result.outcome { return true }
+        return false
     }
 
     @discardableResult
@@ -624,52 +489,39 @@ public final class IOSDealStore {
 
         refreshAirlineCredentialCache()
         let settings = await repository.loadSettings()
-        let accounts = (try? await repository.loadMileageAccounts()) ?? mileageAccounts
-        let intervalHours = settings.clampedMileageAutoRefreshIntervalHours
-        let now = Date()
-
-        var attempted = 0
-        var succeeded = 0
-        var expired = 0
-        var failed = 0
-        var skipped = 0
-
-        for account in accounts {
-            if Task.isCancelled { break }
-            guard let cred = KeychainService.loadAirlineCredential(for: account.issuerName),
-                  cred.hasDirectAPIEndpoints else {
-                skipped += 1
-                continue
+        let summary = await mileageService.refreshAllLinkedAccounts(
+            onlyDue: onlyDue,
+            intervalHours: settings.clampedMileageAutoRefreshIntervalHours,
+            platformPrefix: "iPhone",
+            onAccountStarting: { [weak self] id in
+                await MainActor.run { self?.refreshingMileageAccountID = id }
+            },
+            onAccountFinished: { [weak self] result in
+                await MainActor.run {
+                    if self?.refreshingMileageAccountID == result.accountID {
+                        self?.refreshingMileageAccountID = nil
+                    }
+                    self?.applyDirectRefreshSideEffects(result, showToastFeedback: false)
+                }
             }
-            if onlyDue && !AirlineMileageAPIClient.isDueForScheduledRefresh(credential: cred, intervalHours: intervalHours, now: now) {
-                skipped += 1
-                continue
-            }
-            attempted += 1
-            let outcome = await runDirectRefreshForMileageAccount(account.id, showToastFeedback: false)
-            switch outcome {
-            case .success:
-                succeeded += 1
-            case .tokenExpired:
-                expired += 1
-            case .needsWebLogin:
-                skipped += 1
-            case .failed:
-                failed += 1
-            }
-        }
-
-        let summary = MileageBatchRefreshSummary(
-            attemptedCount: attempted,
-            succeededCount: succeeded,
-            expiredCount: expired,
-            failedCount: failed,
-            skippedCount: skipped
         )
+        refreshAirlineCredentialCache()
         if showToastFeedback {
             showToast(summary.toastSummary)
         }
         return summary
+    }
+
+    private func applyDirectRefreshSideEffects(_ result: MileageDirectRefreshResult, showToastFeedback: Bool) {
+        if let gain = result.mileageGain {
+            recentAPIMileageGainByAccountID[result.accountID] = gain
+        }
+        if let segGain = result.segmentGain {
+            recentAPISegmentGainByAccountID[result.accountID] = segGain
+        }
+        if showToastFeedback {
+            showToast(result.toastMessage)
+        }
     }
 
     public func seedDomesticFourAirlines() {
@@ -698,7 +550,7 @@ public final class IOSDealStore {
         expiryMonths: Int,
         notes: String
     ) {
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             guard var account = await repository.loadMileageAccount(id: accountID) else { return }
             let cleanProgram = programName.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanUnit = unitLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -713,8 +565,6 @@ public final class IOSDealStore {
             account.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
             do {
                 let saved = try await repository.upsertMileageAccount(account)
-                notifications.reconcileMileageExpiryReminders(for: saved)
-                await self?.refreshWidgetSnapshot()
                 self?.showToast("已保存「\(saved.issuerName)」账户信息")
             } catch {
                 self?.showToast("保存失败：\(error.localizedDescription)")
@@ -730,7 +580,7 @@ public final class IOSDealStore {
     }
 
     public func recordMileageCheckpoint(accountID: UUID, balance: Double, note: String = "") {
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             if let updated = try? await repository.appendMileageCheckpoint(
                 accountID: accountID,
                 balance: balance,
@@ -738,14 +588,13 @@ public final class IOSDealStore {
                 note: note,
                 sourceLabel: "iPhone 校准"
             ) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
                 self?.showToast("余额已更新：\(updated.formattedBalance())")
             }
         }
     }
 
     public func addMileageDelta(accountID: UUID, signedDelta: Double, note: String = "") {
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             if let (updated, _) = try? await repository.appendMileageDelta(
                 accountID: accountID,
                 signedDelta: signedDelta,
@@ -753,51 +602,40 @@ public final class IOSDealStore {
                 note: note,
                 sourceLabel: "iPhone 记账"
             ) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
                 self?.showToast("当前余额：\(updated.formattedBalance())")
             }
         }
     }
 
     public func saveMileageExpiryBatch(accountID: UUID, expireDate: Date, milesAmount: Double) {
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             let batch = MileageExpiryBatch(accountID: accountID, expireDate: expireDate, milesAmount: milesAmount, source: .manual)
             try? await repository.upsertMileageExpiryBatch(batch)
-            if let updated = await repository.loadMileageAccount(id: accountID) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
-            }
             self?.showToast("已添加过期批次")
         }
     }
 
     public func setMileageBatchResolved(accountID: UUID, batchID: UUID, isResolved: Bool) {
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             try? await repository.setMileageExpiryBatchResolved(batchID: batchID, accountID: accountID, isResolved: isResolved)
-            if let updated = await repository.loadMileageAccount(id: accountID) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
-            }
             self?.showToast(isResolved ? "已标为已处理" : "已恢复")
         }
     }
 
     public func deleteMileageBatch(accountID: UUID, batchID: UUID) {
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             try? await repository.deleteMileageExpiryBatch(batchID: batchID, accountID: accountID)
-            if let updated = await repository.loadMileageAccount(id: accountID) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
-            }
             self?.showToast("已删除该批次")
         }
     }
 
     public func setMileageEventExcluded(accountID: UUID, eventID: UUID, isExcluded: Bool) {
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             if let updated = try? await repository.setMileageEventExcluded(
                 accountID: accountID,
                 eventID: eventID,
                 isExcluded: isExcluded
             ) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
                 self?.showToast(
                     isExcluded
                         ? "已排除此条记录，当前余额：\(updated.formattedBalance())"
@@ -808,103 +646,19 @@ public final class IOSDealStore {
     }
 
     public func updateMileageFromPhotoData(accountID: UUID, imageData: Data) async {
-        guard let account = await repository.loadMileageAccount(id: accountID),
-              let stored = try? await repository.attachments.ingestImageData(imageData) else {
+        guard let stored = try? await repository.attachments.ingestImageData(imageData) else {
             showToast("读取截图失败")
             return
         }
         let settings = await repository.loadSettings()
-        let snapshot = await aiAnalyzer.analyzeMileageSnapshot(
-            account: account,
+        let result = await mileageService.analyzeAndApplySnapshot(
+            accountID: accountID,
             text: "",
             imageURLs: [stored.fileURL],
-            settings: settings
+            settings: settings,
+            sourceLabelPrefix: "iPhone "
         )
-        guard snapshot.hasUsefulData else {
-            showToast("未能从截图中识别里程余额或到期批次")
-            return
-        }
-        if let balance = snapshot.availableBalance {
-            if let updated = try? await repository.appendMileageCheckpoint(
-                accountID: accountID,
-                balance: balance,
-                source: .screenshot,
-                tierName: snapshot.tierName,
-                memberNumberMasked: snapshot.memberNumberMasked,
-                qualifyingSegments: snapshot.qualifyingSegments,
-                qualifyingMiles: snapshot.qualifyingMiles,
-                expiringBatches: snapshot.expiringBatches,
-                replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
-                note: snapshot.summaryNote,
-                sourceLabel: "iPhone 截图识别"
-            ) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
-                let segText = snapshot.qualifyingSegments != nil ? " · \(updated.formattedSegments())" : ""
-                showToast("已识别更新：\(updated.formattedBalance())\(segText)")
-            }
-        } else if let delta = snapshot.signedDelta {
-            if var (updated, _) = try? await repository.appendMileageDelta(
-                accountID: accountID,
-                signedDelta: delta,
-                source: .screenshot,
-                note: snapshot.summaryNote,
-                sourceLabel: "iPhone 截图识别变动"
-            ) {
-                if snapshot.qualifyingSegments != nil || snapshot.qualifyingMiles != nil,
-                   let withQual = try? await repository.updateMileageQualification(
-                       accountID: accountID,
-                       qualifyingSegments: snapshot.qualifyingSegments,
-                       qualifyingMiles: snapshot.qualifyingMiles,
-                       tierName: snapshot.tierName,
-                       memberNumberMasked: snapshot.memberNumberMasked,
-                       source: .screenshot
-                   ) {
-                    updated = withQual
-                }
-                if !snapshot.expiringBatches.isEmpty,
-                   let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
-                       snapshot.expiringBatches,
-                       accountID: accountID,
-                       source: .screenshot
-                   ) {
-                    updated = withBatches
-                }
-                notifications.reconcileMileageExpiryReminders(for: updated)
-                let sign = delta >= 0 ? "+" : ""
-                showToast("已识别变动：\(sign)\(updated.formattedBalance(delta))")
-            }
-        } else if snapshot.qualifyingSegments != nil || snapshot.qualifyingMiles != nil {
-            if var updated = try? await repository.updateMileageQualification(
-                accountID: accountID,
-                qualifyingSegments: snapshot.qualifyingSegments,
-                qualifyingMiles: snapshot.qualifyingMiles,
-                tierName: snapshot.tierName,
-                memberNumberMasked: snapshot.memberNumberMasked,
-                source: .screenshot
-            ) {
-                if !snapshot.expiringBatches.isEmpty,
-                   let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
-                       snapshot.expiringBatches,
-                       accountID: accountID,
-                       source: .screenshot,
-                       replaceBatchesFromSameSource: true
-                   ) {
-                    updated = withBatches
-                }
-                notifications.reconcileMileageExpiryReminders(for: updated)
-                showToast("已识别更新：\(updated.formattedSegments())")
-            }
-        } else if !snapshot.expiringBatches.isEmpty {
-            if let updated = try? await repository.upsertParsedMileageExpiryBatches(
-                snapshot.expiringBatches,
-                accountID: accountID,
-                source: .screenshot,
-                replaceBatchesFromSameSource: true
-            ) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
-                showToast("已更新 \(snapshot.expiringBatches.count) 条到期批次")
-            }
-        }
+        showToast(result.toastMessage)
     }
 
     public func retryFailedOutboxTasks() async {
@@ -980,41 +734,38 @@ public final class IOSDealStore {
     public func markAsUsed(_ dealID: UUID, offerKind overrideKind: OfferKind? = nil) {
         let kind = overrideKind ?? offerKind(for: dealID)
         let target: DealLifecycle = kind == .campaign ? .campaign(.completed) : .reward(.redeemed)
-        Task { [repository] in
-            _ = try? await repository.transitionLifecycle(dealID: dealID, to: target)
-        }
+        let coordinator = mutationCoordinator
+        Task { await coordinator.transitionLifecycle(dealID: dealID, to: target) }
         showToast(kind == .campaign ? "活动已标为完成，双端提醒已取消" : "已标为已使用，双端提醒已取消")
     }
 
     public func markAsIgnored(_ dealID: UUID, offerKind overrideKind: OfferKind? = nil) {
         let kind = overrideKind ?? offerKind(for: dealID)
         let target: DealLifecycle = kind == .campaign ? .campaign(.ignored) : .reward(.ignored)
-        Task { [repository] in
-            _ = try? await repository.transitionLifecycle(dealID: dealID, to: target)
-        }
+        let coordinator = mutationCoordinator
+        Task { await coordinator.transitionLifecycle(dealID: dealID, to: target) }
         showToast("已忽略此优惠")
     }
 
     public func restoreAsUnused(_ dealID: UUID, offerKind overrideKind: OfferKind? = nil) {
         let kind = overrideKind ?? offerKind(for: dealID)
         let target: DealLifecycle = kind == .campaign ? .campaign(.inProgress) : .reward(.available)
-        Task { [repository] in
-            _ = try? await repository.transitionLifecycle(dealID: dealID, to: target, explicitRestore: true)
-        }
+        let coordinator = mutationCoordinator
+        Task { await coordinator.transitionLifecycle(dealID: dealID, to: target, explicitRestore: true) }
         showToast("已恢复为待处理")
     }
 
     public func deleteDeal(_ dealID: UUID) {
-        Task { [repository] in
-            _ = try? await repository.softDeleteDeals(ids: [dealID])
-        }
+        let coordinator = mutationCoordinator
+        Task { await coordinator.softDeleteDeals(ids: [dealID]) }
         showToast("已删除并同步")
     }
 
     public func updateCampaignLifecycle(_ dealID: UUID, lifecycle: CampaignLifecycle) {
         let wasDone = (inspectedDealDetail?.deal.id == dealID ? inspectedDealDetail?.deal.isDone : false) ?? false
-        Task { [repository] in
-            _ = try? await repository.transitionLifecycle(
+        let coordinator = mutationCoordinator
+        Task {
+            await coordinator.transitionLifecycle(
                 dealID: dealID,
                 to: .campaign(lifecycle),
                 explicitRestore: wasDone && lifecycle != .completed
@@ -1030,26 +781,25 @@ public final class IOSDealStore {
         sourceLabel: String = "iPhone 更新",
         origin: ProgressEventOrigin = .manualCheckpoint
     ) {
-        Task { [repository] in
-            _ = try? await repository.appendProgressCheckpoint(
+        let coordinator = mutationCoordinator
+        Task {
+            await coordinator.setCampaignProgressCheckpoint(
                 dealID: dealID,
-                authoritativeValue: currentValue,
-                asOf: Date(),
-                origin: origin,
+                currentValue: currentValue,
                 note: note,
-                sourceLabel: sourceLabel
+                sourceLabel: sourceLabel,
+                origin: origin
             )
         }
         showToast("活动进度已同步")
     }
 
     public func addCampaignProgressDelta(_ dealID: UUID, delta: Double, note: String = "") {
-        Task { [repository] in
-            _ = try? await repository.appendProgressDelta(
+        let coordinator = mutationCoordinator
+        Task {
+            await coordinator.addCampaignProgressDelta(
                 dealID: dealID,
-                signedDelta: delta,
-                effectiveAt: Date(),
-                origin: .manualDelta,
+                delta: delta,
                 note: note,
                 sourceLabel: "iPhone 记一笔"
             )
@@ -1058,14 +808,14 @@ public final class IOSDealStore {
     }
 
     public func markCampaignTargetReached(_ dealID: UUID, target: Double) {
-        Task { [repository] in
-            _ = try? await repository.appendProgressCheckpoint(
+        let coordinator = mutationCoordinator
+        Task {
+            await coordinator.setCampaignProgressCheckpoint(
                 dealID: dealID,
-                authoritativeValue: max(target, 1),
-                asOf: Date(),
-                origin: .manualCheckpoint,
+                currentValue: max(target, 1),
                 note: "手动标记已达标",
                 sourceLabel: "iPhone 一键达标",
+                origin: .manualCheckpoint,
                 forceCompleted: true
             )
         }
@@ -1073,21 +823,17 @@ public final class IOSDealStore {
     }
 
     public func setCampaignProgressEventExcluded(_ dealID: UUID, eventID: UUID, isExcluded: Bool) {
-        Task { [repository] in
-            _ = try? await repository.setProgressEventExcluded(
-                dealID: dealID,
-                eventID: eventID,
-                isExcluded: isExcluded
-            )
-        }
+        let coordinator = mutationCoordinator
+        Task { await coordinator.setProgressEventExcluded(dealID: dealID, eventID: eventID, isExcluded: isExcluded) }
         showToast(isExcluded ? "已排除此条记录并重算进度" : "已恢复计入此条记录")
     }
 
     public func replaceCampaignCheckpointCutoff(_ dealID: UUID, checkpointEventID: UUID, newAsOf: Date) {
-        Task { [weak self, repository] in
-            if let (_, derived, _) = try? await repository.replaceCheckpointCutoff(
+        let coordinator = mutationCoordinator
+        Task { [weak self] in
+            if let derived = await coordinator.replaceCheckpointCutoff(
                 dealID: dealID,
-                oldEventID: checkpointEventID,
+                checkpointEventID: checkpointEventID,
                 newAsOf: newAsOf
             ) {
                 self?.showToast(derived.reachedTarget ? "已调整对账截止时间，进度已达标" : "已调整对账截止时间并重算进度")
@@ -1101,8 +847,9 @@ public final class IOSDealStore {
         earnedSummary: String = "",
         note: String = ""
     ) {
-        Task { [repository] in
-            _ = try? await repository.advanceCampaignToNextPeriod(
+        let coordinator = mutationCoordinator
+        Task {
+            await coordinator.advanceCampaignToNextPeriod(
                 dealID: dealID,
                 earnedValueCNY: earnedValueCNY,
                 earnedSummary: earnedSummary,
@@ -1113,9 +860,8 @@ public final class IOSDealStore {
     }
 
     public func deleteCampaignCycleRecord(_ dealID: UUID, cycleID: UUID) {
-        Task { [repository] in
-            _ = try? await repository.deleteCampaignCycle(dealID: dealID, cycleID: cycleID)
-        }
+        let coordinator = mutationCoordinator
+        Task { await coordinator.deleteCampaignCycle(dealID: dealID, cycleID: cycleID) }
         showToast("已删除该期归档记录")
     }
 
@@ -1249,21 +995,33 @@ public final class IOSDealStore {
                 continue
             }
 
+            var completedTask = false
             switch task.intent {
             case .importDeal:
-                await ingestTextAndImages(text: task.text, imageURLs: persistedURLs, sourceNote: task.sourceNote)
+                completedTask = await ingestTextAndImages(
+                    text: task.text,
+                    imageURLs: persistedURLs,
+                    sourceNote: task.sourceNote,
+                    receivedAt: task.createdAt,
+                    sourceMessageID: "ios-share:\(task.id.uuidString)"
+                )
             case .updateCampaignProgress:
-                if let targetID = task.targetCampaignID,
-                   let campaign = await repository.loadDeal(id: targetID),
-                   let parsed = try? await aiAnalyzer.analyzeProgressUpdate(
-                       campaign: campaign,
-                       text: task.text,
-                       imageURLs: persistedURLs,
-                       settings: settings
-                   ) {
+                guard let targetID = task.targetCampaignID,
+                      let campaign = await repository.loadDeal(id: targetID) else {
+                    // Target campaign was deleted; retire the orphaned share task cleanly.
+                    completedTask = true
+                    break
+                }
+                do {
+                    let parsed = try await aiAnalyzer.analyzeProgressUpdate(
+                        campaign: campaign,
+                        text: task.text,
+                        imageURLs: persistedURLs,
+                        settings: settings
+                    )
                     let target = parsed.targetValue ?? campaign.campaign?.effectiveTarget ?? 0
                     let value = parsed.currentValue ?? (parsed.isCompleted ? target : (campaign.campaign?.currentValue ?? 0))
-                    _ = try? await repository.appendProgressCheckpoint(
+                    _ = try await repository.appendProgressCheckpoint(
                         dealID: targetID,
                         authoritativeValue: value,
                         asOf: Date(),
@@ -1273,71 +1031,53 @@ public final class IOSDealStore {
                         sourceLabel: "分享截图更新",
                         forceCompleted: parsed.isCompleted
                     )
+                    showToast("已通过分享截图更新活动进度")
+                    completedTask = true
+                } catch {
+                    // Keep the task queued on AI/storage error so the user's progress screenshot is never silently lost.
+                    showToast("进度截图识别失败，将在下次打开重试：\(error.localizedDescription)")
+                    completedTask = false
                 }
             }
-            inboxQueue.markCompleted(task)
+            if completedTask {
+                inboxQueue.markCompleted(task)
+            }
         }
     }
 
-    private func ingestTextAndImages(text: String, imageURLs: [URL], sourceNote: String) async {
+    @discardableResult
+    private func ingestTextAndImages(
+        text: String,
+        imageURLs: [URL],
+        sourceNote: String,
+        receivedAt: Date = Date(),
+        sourceMessageID: String? = nil
+    ) async -> Bool {
         let settings = await repository.loadSettings()
         let kind: SourceKind = imageURLs.isEmpty ? .manualPaste : .manualImage
-        let feedback = (try? await repository.retrieveFeedbackExamples(for: text)) ?? []
-        let input = DealAnalysisInput(
+        let engine = IngestionEngine(repository: repository, aiAnalyzer: aiAnalyzer)
+        let envelope = RawIngestEnvelope(
             sender: sourceNote,
             text: text,
             imageURLs: imageURLs,
-            receivedAt: Date(),
+            receivedAt: receivedAt,
             sourceKind: kind,
-            feedbackExamples: feedback
+            sourceMessageID: sourceMessageID,
+            sourceNote: sourceNote
         )
         do {
-            let results = try await aiAnalyzer.analyzeMultiple(input: input, settings: settings)
-            let valid = results.filter(\.isDeal)
-            guard !valid.isEmpty else {
-                showToast("未识别为目标机构优惠")
-                return
+            let outcome = try await engine.ingest(envelope, settings: settings, options: .iosShare)
+            if !outcome.insertedDeals.isEmpty {
+                showToast("已收录 \(outcome.insertedDeals.count) 条优惠并同步")
+            } else if !outcome.mergedDeals.isEmpty {
+                showToast("已合并到已有优惠")
+            } else {
+                showToast(outcome.rejectedReason ?? "未识别为目标机构优惠")
             }
-            var activeDeals = (try? await repository.loadAllDeals()) ?? []
-            var insertedCount = 0
-            let persistedPaths = imageURLs.map(\.path)
-            for (idx, res) in valid.enumerated() {
-                var segInput = input
-                if valid.count > 1 && segInput.text.isEmpty {
-                    segInput.text = "\(res.issuerName)：\(res.title)\n\(res.benefitSummary)"
-                }
-                let segmentHash: String? = valid.count > 1
-                    ? DeduplicationService.contentHash(
-                        text: "\(res.issuerName)#\(res.title)#\(idx)",
-                        imagePaths: persistedPaths
-                    )
-                    : nil
-                let outcome = DealIngestionPipeline.ingest(
-                    result: res,
-                    input: segInput,
-                    persistedImagePaths: persistedPaths,
-                    deals: &activeDeals,
-                    duplicateHandling: .autoMerge,
-                    notifyUser: false,
-                    contentHashOverride: segmentHash
-                )
-                if let deal = outcome.dealToPersist {
-                    _ = try? await repository.upsertLocalDeal(deal, origin: .localIngestion)
-                }
-                if let completed = outcome.autoCompletedCampaign {
-                    _ = try? await repository.upsertLocalDeal(
-                        completed,
-                        origin: .localIngestion,
-                        preserveExistingLedger: false
-                    )
-                }
-                if case .inserted = outcome.action {
-                    insertedCount += 1
-                }
-            }
-            showToast(insertedCount > 0 ? "已收录 \(insertedCount) 条优惠并同步" : "已合并到已有优惠")
+            return true
         } catch {
             showToast("识别失败：\(error.localizedDescription)")
+            return false
         }
     }
 

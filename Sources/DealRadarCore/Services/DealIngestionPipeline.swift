@@ -3,12 +3,17 @@ import Foundation
 /// Unified, deterministic ingestion pipeline shared by live Messages monitoring,
 /// historical batch rescans, failed-log retries, log re-analysis, and manual quick imports.
 public enum DealIngestionPipeline {
-    public enum DuplicateHandling: Sendable {
+    public enum DuplicateHandling: Sendable, Equatable {
         /// Automatically merge similar deals and refresh unedited exact messages.
         case autoMerge
         /// Do not mutate existing deals; report the duplicate to the caller (e.g. interactive Quick Import).
         case reportDuplicate
+
+        /// Semantic alias for `.autoMerge` used by `IngestionEngine`.
+        public static let mergeIntoExisting: DuplicateHandling = .autoMerge
     }
+
+    public typealias DuplicatePolicy = DuplicateHandling
 
     public enum Action: Sendable {
         case inserted(DealItem)
@@ -88,6 +93,7 @@ public enum DealIngestionPipeline {
         notifyUser: Bool = false,
         contentHashOverride: String? = nil,
         companionSources: [AssociatedSource] = [],
+        eventTime: Date? = nil,
         now: Date = Date()
     ) -> Outcome {
         let candidate = buildDealItem(
@@ -98,8 +104,9 @@ public enum DealIngestionPipeline {
             companionSources: companionSources,
             now: now
         )
+        let effectiveEventTime = eventTime ?? candidate.discoveredAt
 
-        switch DeduplicationService.findDuplicate(for: candidate, in: deals, now: now) {
+        switch DeduplicationService.findDuplicate(for: candidate, in: deals, now: effectiveEventTime) {
         case .unique:
             deals.insert(candidate, at: 0)
             let completedCampaign = autoCompleteMatchingCampaign(
@@ -107,6 +114,7 @@ public enum DealIngestionPipeline {
                 completionHint: result.completedCampaignHint,
                 isCompletionNotice: result.isCompletionNotice,
                 deals: &deals,
+                eventTime: effectiveEventTime,
                 now: now
             )
             return Outcome(
@@ -208,6 +216,7 @@ public enum DealIngestionPipeline {
         completionHint: String,
         isCompletionNotice: Bool,
         deals: inout [DealItem],
+        eventTime: Date? = nil,
         now: Date = Date()
     ) -> DealItem? {
         let textSignalsCompletion = isCompletionNotice
@@ -217,13 +226,15 @@ public enum DealIngestionPipeline {
             || incoming.rawText.contains("已完成活动")
 
         guard textSignalsCompletion else { return nil }
+        let effectiveEventTime = eventTime ?? incoming.discoveredAt
+
         guard let matched = DeduplicationService.findMatchingActiveCampaign(
             issuerName: incoming.issuerName,
             completionHint: completionHint,
             incomingTitle: incoming.title,
             incomingRawText: incoming.rawText,
             in: deals,
-            now: now
+            now: effectiveEventTime
         ),
         matched.id != incoming.id,
         let idx = deals.firstIndex(where: { $0.id == matched.id }) else {
@@ -234,26 +245,50 @@ public enum DealIngestionPipeline {
         let target = details.effectiveTarget
         let hasImmediateVoucher = incoming.offerKind == .reward && !incoming.actionEntries.isEmpty
 
-        // Cross-month completion notice routing:
-        // If this is a recurring campaign within the first 7 days of a new period with 0 current progress,
-        // and the immediately preceding archived cycle closed as inProgress/awaitingPayout, complete that prior cycle.
-        if details.recurrence != .oneTime,
-           details.currentValue <= 0,
-           CampaignCalendar.isWithinFirstDaysOfPeriod(now, recurrence: details.recurrence, days: 7, timeZoneID: details.timezoneID),
-           let prevKey = CampaignCalendar.previousPeriodKey(for: details.recurrence, relativeTo: now, timeZoneID: details.timezoneID),
-           let prevIdx = details.completedCycles.firstIndex(where: {
-               $0.periodKey == prevKey && ($0.lifecycleAtClose == .inProgress || $0.lifecycleAtClose == .awaitingPayout)
-           }) {
-            details.completedCycles[prevIdx].lifecycleAtClose = hasImmediateVoucher ? .completed : .awaitingPayout
-            if target > 0 {
-                details.completedCycles[prevIdx].finalValue = max(details.completedCycles[prevIdx].finalValue, target)
+        // Historical backfill / cross-period completion notice routing evaluated against `effectiveEventTime`:
+        // 1) If this recurring campaign has already rolled past `effectiveEventTime`'s period, complete the
+        //    archived cycle matching `effectiveEventTime`'s own period key.
+        // 2) If `effectiveEventTime` falls within the first 7 days of a new period with 0 current progress
+        //    (or a prior period key), complete the immediately preceding archived cycle.
+        if details.recurrence != .oneTime {
+            let eventPeriodKey = CampaignCalendar.periodKey(
+                for: details.recurrence,
+                date: effectiveEventTime,
+                timeZoneID: details.timezoneID
+            )
+            if eventPeriodKey != details.periodKey,
+               let directIdx = details.completedCycles.firstIndex(where: {
+                   $0.periodKey == eventPeriodKey && ($0.lifecycleAtClose == .inProgress || $0.lifecycleAtClose == .awaitingPayout)
+               }) {
+                details.completedCycles[directIdx].lifecycleAtClose = hasImmediateVoucher ? .completed : .awaitingPayout
+                if target > 0 {
+                    details.completedCycles[directIdx].finalValue = max(details.completedCycles[directIdx].finalValue, target)
+                }
+                if !details.linkedRewardDealIDs.contains(incoming.id) {
+                    details.linkedRewardDealIDs.append(incoming.id)
+                }
+                deals[idx].campaign = details
+                deals[idx].updatedAt = now
+                return deals[idx]
             }
-            if !details.linkedRewardDealIDs.contains(incoming.id) {
-                details.linkedRewardDealIDs.append(incoming.id)
+
+            if (details.currentValue <= 0 || eventPeriodKey != details.periodKey),
+               CampaignCalendar.isWithinFirstDaysOfPeriod(effectiveEventTime, recurrence: details.recurrence, days: 7, timeZoneID: details.timezoneID),
+               let prevKey = CampaignCalendar.previousPeriodKey(for: details.recurrence, relativeTo: effectiveEventTime, timeZoneID: details.timezoneID),
+               let prevIdx = details.completedCycles.firstIndex(where: {
+                   $0.periodKey == prevKey && ($0.lifecycleAtClose == .inProgress || $0.lifecycleAtClose == .awaitingPayout)
+               }) {
+                details.completedCycles[prevIdx].lifecycleAtClose = hasImmediateVoucher ? .completed : .awaitingPayout
+                if target > 0 {
+                    details.completedCycles[prevIdx].finalValue = max(details.completedCycles[prevIdx].finalValue, target)
+                }
+                if !details.linkedRewardDealIDs.contains(incoming.id) {
+                    details.linkedRewardDealIDs.append(incoming.id)
+                }
+                deals[idx].campaign = details
+                deals[idx].updatedAt = now
+                return deals[idx]
             }
-            deals[idx].campaign = details
-            deals[idx].updatedAt = now
-            return deals[idx]
         }
 
         let resolvedValue = target > 0 ? max(details.currentValue, target) : max(details.currentValue, 1)
@@ -266,7 +301,7 @@ public enum DealIngestionPipeline {
             dealID: deals[idx].id,
             periodKey: details.periodKey,
             authoritativeValue: resolvedValue,
-            asOf: now,
+            asOf: effectiveEventTime,
             origin: .completionNoticeCheckpoint,
             note: "识别到达标消息「\(incoming.title)」，已自动标记达标",
             sourceLabel: "达标消息自动完成",
@@ -281,7 +316,7 @@ public enum DealIngestionPipeline {
 
         deals[idx].campaign = details
         deals[idx].lifecycle = .campaign(hasImmediateVoucher ? .completed : .awaitingPayout)
-        deals[idx].lifecycleChangedAt = now
+        deals[idx].lifecycleChangedAt = effectiveEventTime
         deals[idx].hlcTimestamp = hlc
         deals[idx].updatedAt = now
         return deals[idx]

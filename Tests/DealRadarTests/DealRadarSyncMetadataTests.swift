@@ -1,6 +1,7 @@
 import Foundation
 import Testing
-@testable import DealRadar
+@testable import DealRadarCore
+@testable import DealRadarMacIngestion
 
 @Suite("DealRadar Step 2 Sync Metadata, Tombstones & Conflict Merge Tests")
 struct DealRadarSyncMetadataTests {

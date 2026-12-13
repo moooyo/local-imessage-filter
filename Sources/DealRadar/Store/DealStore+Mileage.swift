@@ -3,6 +3,10 @@ import Foundation
 
 extension DealStore {
 
+    private var mileageService: MileageOperationsService {
+        MileageOperationsService(repository: repository, aiAnalyzer: aiAnalyzer)
+    }
+
     // MARK: - Computed Mileage Summaries
 
     public var totalTrackedMiles: Double {
@@ -27,22 +31,14 @@ extension DealStore {
         return directAPIEndpointCountByIssuer[canonical] ?? 0
     }
 
+    /// Refreshes the Keychain endpoint-count cache off `@MainActor` so Keychain IPC never blocks UI frames.
     public func refreshAirlineCredentialCache() {
-        var counts: [String: Int] = [:]
-        var issuers = Set(AirlineMileageCatalog.presets.map(\.issuerName))
-        for account in mileageAccounts {
-            let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: account.issuerName)?.canonicalName ?? account.issuerName
-            issuers.insert(canonical)
+        let accountsSnapshot = mileageAccounts
+        let service = mileageService
+        Task { [weak self] in
+            let counts = await service.loadDirectAPIEndpointCounts(for: accountsSnapshot)
+            self?.directAPIEndpointCountByIssuer = counts
         }
-        for issuer in issuers {
-            if let cred = KeychainService.loadAirlineCredential(for: issuer) {
-                let count = cred.effectiveDirectAPIEndpoints.count
-                if count > 0 {
-                    counts[issuer] = count
-                }
-            }
-        }
-        directAPIEndpointCountByIssuer = counts
     }
 
     public var totalMilesExpiringWithin90Days: Double {
@@ -69,8 +65,6 @@ extension DealStore {
         openDeal(id: dealID, destination: .activeCampaigns)
     }
 
-    /// Credits the positive mileage delta observed during the latest Direct API refresh onto an active airline
-    /// mileage-accumulation campaign, clearing the pending gain banner to prevent accidental double-counting.
     public func creditRecentAPIGainToCampaign(accountID: UUID, dealID: UUID) {
         guard let gain = recentAPIMileageGainByAccountID.removeValue(forKey: accountID), gain > 0 else { return }
         let issuer = mileageAccounts.first(where: { $0.id == accountID })?.issuerName ?? "航司"
@@ -81,8 +75,6 @@ extension DealStore {
         )
     }
 
-    /// Credits the positive qualifying-segment delta observed during the latest Direct API refresh onto
-    /// an active airline flight-segment challenge campaign.
     public func creditRecentAPISegmentsToCampaign(accountID: UUID, dealID: UUID) {
         guard let gain = recentAPISegmentGainByAccountID.removeValue(forKey: accountID), gain > 0 else { return }
         let issuer = mileageAccounts.first(where: { $0.id == accountID })?.issuerName ?? "航司"
@@ -93,7 +85,7 @@ extension DealStore {
         )
     }
 
-    // MARK: - Seeding & CRUD
+    // MARK: - Seeding & CRUD (Expiry Reminders & Widgets Reconciled Reactively by DealRepositorySubscribers)
 
     public func seedDomesticFourAirlines() {
         Task { [weak self, repository] in
@@ -166,10 +158,9 @@ extension DealStore {
     }
 
     public func updateMileageAccount(_ updated: MileageAccount) {
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             do {
                 let saved = try await repository.upsertMileageAccount(updated)
-                notifications.reconcileMileageExpiryReminders(for: saved)
                 self?.showToast("已保存「\(saved.issuerName)」账户信息")
             } catch {
                 self?.showToast("保存失败：\(error.localizedDescription)")
@@ -198,7 +189,7 @@ extension DealStore {
         note: String = "",
         sourceLabel: String = ""
     ) {
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             do {
                 let updated = try await repository.appendMileageCheckpoint(
                     accountID: accountID,
@@ -212,7 +203,6 @@ extension DealStore {
                     note: note,
                     sourceLabel: sourceLabel
                 )
-                notifications.reconcileMileageExpiryReminders(for: updated)
                 self?.showToast("已更新「\(updated.issuerName)」里程余额：\(updated.formattedBalance())")
             } catch {
                 self?.showToast("更新失败：\(error.localizedDescription)")
@@ -221,7 +211,7 @@ extension DealStore {
     }
 
     public func addMileageDelta(accountID: UUID, signedDelta: Double, note: String = "") {
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             do {
                 let (updated, _) = try await repository.appendMileageDelta(
                     accountID: accountID,
@@ -231,7 +221,6 @@ extension DealStore {
                     note: note,
                     sourceLabel: signedDelta >= 0 ? "手动入账" : "手动扣减"
                 )
-                notifications.reconcileMileageExpiryReminders(for: updated)
                 self?.showToast("已记录变动，当前余额 \(updated.formattedBalance())")
             } catch {
                 self?.showToast("记账失败：\(error.localizedDescription)")
@@ -248,7 +237,7 @@ extension DealStore {
 
     public func saveMileageExpiryBatch(accountID: UUID, expireDate: Date, milesAmount: Double, note: String) {
         guard milesAmount > 0 else { return }
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             let batch = MileageExpiryBatch(
                 accountID: accountID,
                 expireDate: expireDate,
@@ -257,260 +246,56 @@ extension DealStore {
                 note: note
             )
             try? await repository.upsertMileageExpiryBatch(batch)
-            if let updated = await repository.loadMileageAccount(id: accountID) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
-            }
             self?.showToast("已添加里程到期批次")
         }
     }
 
     public func setMileageBatchResolved(accountID: UUID, batchID: UUID, isResolved: Bool) {
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             try? await repository.setMileageExpiryBatchResolved(batchID: batchID, accountID: accountID, isResolved: isResolved)
-            if let updated = await repository.loadMileageAccount(id: accountID) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
-            }
             self?.showToast(isResolved ? "已标记该批次处理完成" : "已恢复为待处理")
         }
     }
 
     public func deleteMileageBatch(accountID: UUID, batchID: UUID) {
-        Task { [weak self, repository, notifications] in
+        Task { [weak self, repository] in
             try? await repository.deleteMileageExpiryBatch(batchID: batchID, accountID: accountID)
-            if let updated = await repository.loadMileageAccount(id: accountID) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
-            }
             self?.showToast("已删除该到期批次")
         }
     }
 
-    // MARK: - Multi-Source Sync (Screenshot AI + Direct API Refresh)
+    // MARK: - Multi-Source Sync (Delegated to Shared `MileageOperationsService`)
 
-    /// Parses a pasted text or App screenshot of an airline mileage screen and commits it as an authoritative checkpoint.
     public func analyzeAndApplyMileageFromInput(
         accountID: UUID,
         text: String,
         imageURLs: [URL]
     ) async -> ParsedMileageSnapshot? {
-        guard let account = await repository.loadMileageAccount(id: accountID) else { return nil }
-        let snapshot = await aiAnalyzer.analyzeMileageSnapshot(
-            account: account,
+        let outcome = await mileageService.analyzeAndApplySnapshot(
+            accountID: accountID,
             text: text,
             imageURLs: imageURLs,
             settings: settings
         )
-        guard snapshot.hasUsefulData else {
-            showToast("未能从内容中识别出里程余额或到期批次")
-            return nil
-        }
-        let inputSource: MileageSyncSource = imageURLs.isEmpty ? .manual : .screenshot
-        if let balance = snapshot.availableBalance {
-            if let updated = try? await repository.appendMileageCheckpoint(
-                accountID: accountID,
-                balance: balance,
-                asOf: Date(),
-                source: inputSource,
-                tierName: snapshot.tierName,
-                memberNumberMasked: snapshot.memberNumberMasked,
-                qualifyingSegments: snapshot.qualifyingSegments,
-                qualifyingMiles: snapshot.qualifyingMiles,
-                expiringBatches: snapshot.expiringBatches,
-                replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
-                note: snapshot.summaryNote,
-                sourceLabel: imageURLs.isEmpty ? "文本解析" : "截图识别"
-            ) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
-                let segSuffix = snapshot.qualifyingSegments != nil ? " · \(updated.formattedSegments())" : ""
-                showToast("已更新 \(updated.issuerName)：\(updated.formattedBalance())\(segSuffix)")
-            }
-        } else if let delta = snapshot.signedDelta {
-            if var (updated, _) = try? await repository.appendMileageDelta(
-                accountID: accountID,
-                signedDelta: delta,
-                effectiveAt: Date(),
-                source: inputSource,
-                note: snapshot.summaryNote,
-                sourceLabel: imageURLs.isEmpty ? "文本解析变动" : "截图识别变动"
-            ) {
-                if snapshot.qualifyingSegments != nil || snapshot.qualifyingMiles != nil,
-                   let withQual = try? await repository.updateMileageQualification(
-                       accountID: accountID,
-                       qualifyingSegments: snapshot.qualifyingSegments,
-                       qualifyingMiles: snapshot.qualifyingMiles,
-                       tierName: snapshot.tierName,
-                       memberNumberMasked: snapshot.memberNumberMasked,
-                       source: inputSource
-                   ) {
-                    updated = withQual
-                }
-                if !snapshot.expiringBatches.isEmpty,
-                   let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
-                       snapshot.expiringBatches,
-                       accountID: accountID,
-                       source: inputSource
-                   ) {
-                    updated = withBatches
-                }
-                notifications.reconcileMileageExpiryReminders(for: updated)
-                let sign = delta >= 0 ? "+" : ""
-                showToast("已记录 \(updated.issuerName) \(sign)\(updated.formattedBalance(delta))")
-            }
-        } else if snapshot.qualifyingSegments != nil || snapshot.qualifyingMiles != nil {
-            if var updated = try? await repository.updateMileageQualification(
-                accountID: accountID,
-                qualifyingSegments: snapshot.qualifyingSegments,
-                qualifyingMiles: snapshot.qualifyingMiles,
-                tierName: snapshot.tierName,
-                memberNumberMasked: snapshot.memberNumberMasked,
-                source: inputSource
-            ) {
-                if !snapshot.expiringBatches.isEmpty,
-                   let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
-                       snapshot.expiringBatches,
-                       accountID: accountID,
-                       source: inputSource,
-                       replaceBatchesFromSameSource: inputSource == .screenshot
-                   ) {
-                    updated = withBatches
-                }
-                notifications.reconcileMileageExpiryReminders(for: updated)
-                showToast("已更新 \(updated.issuerName)：\(updated.formattedSegments())")
-            }
-        } else if !snapshot.expiringBatches.isEmpty {
-            if let updated = try? await repository.upsertParsedMileageExpiryBatches(
-                snapshot.expiringBatches,
-                accountID: accountID,
-                source: inputSource,
-                replaceBatchesFromSameSource: inputSource == .screenshot
-            ) {
-                notifications.reconcileMileageExpiryReminders(for: updated)
-                showToast("已更新 \(updated.issuerName) \(snapshot.expiringBatches.count) 条到期批次")
-            }
-        }
-        return snapshot
+        showToast(outcome.toastMessage)
+        return outcome.snapshot
     }
 
-    /// Refreshes mileage balance and expiry batches purely via `URLSession` using the device-local
-    /// Keychain Token/Cookie credential captured during login (zero background WebView DOM scraping).
     @discardableResult
     public func silentRefreshMileageAccount(_ accountID: UUID, showToastFeedback: Bool = true) async -> Bool {
-        let outcome = await runDirectRefreshForMileageAccount(accountID, showToastFeedback: showToastFeedback)
-        if case .success = outcome {
-            return true
-        }
-        return false
-    }
-
-    private func runDirectRefreshForMileageAccount(
-        _ accountID: UUID,
-        showToastFeedback: Bool
-    ) async -> AirlineDirectAPIRefreshOutcome {
-        guard let account = await repository.loadMileageAccount(id: accountID) else {
-            return .failed("未找到该航司里程账户")
-        }
         refreshingMileageAccountID = accountID
         defer {
             if refreshingMileageAccountID == accountID {
                 refreshingMileageAccountID = nil
             }
         }
-
-        let previousVerified = account.verifiedBalance
-        let previousSegments = account.qualifyingSegments
-        let hadPriorVerification = (account.verifiedAsOf != nil)
-        let directOutcome = await AirlineMileageAPIClient.refreshDirectly(for: account)
+        let result = await mileageService.refreshAccountDirectly(accountID: accountID)
+        applyDirectRefreshSideEffects(result, showToastFeedback: showToastFeedback)
         refreshAirlineCredentialCache()
-        switch directOutcome {
-        case .success(let snapshot, let endpointCount, let elapsedMs):
-            try? await repository.updateMileageSessionStatus(accountID: accountID, status: .active)
-            if let newSeg = snapshot.qualifyingSegments,
-               (hadPriorVerification || previousSegments > 0),
-               newSeg - previousSegments > 0.05 {
-                recentAPISegmentGainByAccountID[accountID] = newSeg - previousSegments
-            }
-            if let balance = snapshot.availableBalance {
-                if let updated = try? await repository.appendMileageCheckpoint(
-                    accountID: accountID,
-                    balance: balance,
-                    asOf: Date(),
-                    source: .webview,
-                    tierName: snapshot.tierName,
-                    memberNumberMasked: snapshot.memberNumberMasked,
-                    qualifyingSegments: snapshot.qualifyingSegments,
-                    qualifyingMiles: snapshot.qualifyingMiles,
-                    expiringBatches: snapshot.expiringBatches,
-                    replaceBatchesFromSameSource: !snapshot.expiringBatches.isEmpty,
-                    note: "直连 API 刷新（\(endpointCount) 个接口 · \(elapsedMs)ms）",
-                    sourceLabel: "直连 API 刷新"
-                ) {
-                    if hadPriorVerification, balance - previousVerified > 0.5 {
-                        recentAPIMileageGainByAccountID[accountID] = balance - previousVerified
-                    }
-                    notifications.reconcileMileageExpiryReminders(for: updated)
-                    if showToastFeedback {
-                        let segText = snapshot.qualifyingSegments != nil ? " · \(updated.formattedSegments())" : ""
-                        showToast("已直连 API 刷新 \(updated.issuerName)：\(updated.formattedBalance())\(segText)（\(elapsedMs)ms）")
-                    }
-                    return directOutcome
-                }
-            } else if snapshot.qualifyingSegments != nil || snapshot.qualifyingMiles != nil {
-                if var updated = try? await repository.updateMileageQualification(
-                    accountID: accountID,
-                    qualifyingSegments: snapshot.qualifyingSegments,
-                    qualifyingMiles: snapshot.qualifyingMiles,
-                    tierName: snapshot.tierName,
-                    memberNumberMasked: snapshot.memberNumberMasked,
-                    source: .webview
-                ) {
-                    if !snapshot.expiringBatches.isEmpty,
-                       let withBatches = try? await repository.upsertParsedMileageExpiryBatches(
-                           snapshot.expiringBatches,
-                           accountID: accountID,
-                           source: .webview,
-                           replaceBatchesFromSameSource: true
-                       ) {
-                        updated = withBatches
-                    }
-                    notifications.reconcileMileageExpiryReminders(for: updated)
-                    if showToastFeedback {
-                        showToast("已直连 API 更新 \(updated.issuerName)：\(updated.formattedSegments())（\(elapsedMs)ms）")
-                    }
-                    return directOutcome
-                }
-            } else if !snapshot.expiringBatches.isEmpty {
-                if let updated = try? await repository.upsertParsedMileageExpiryBatches(
-                    snapshot.expiringBatches,
-                    accountID: accountID,
-                    source: .webview,
-                    replaceBatchesFromSameSource: true
-                ) {
-                    notifications.reconcileMileageExpiryReminders(for: updated)
-                    if showToastFeedback {
-                        showToast("已直连 API 更新 \(updated.issuerName) \(snapshot.expiringBatches.count) 条到期批次（\(elapsedMs)ms）")
-                    }
-                    return directOutcome
-                }
-            }
-            return .failed("未能写入 \(account.issuerName) 刷新结果")
-
-        case .tokenExpired(let reason):
-            try? await repository.updateMileageSessionStatus(accountID: accountID, status: .expired)
-            if showToastFeedback { showToast(reason) }
-            return directOutcome
-
-        case .needsWebLogin(let reason):
-            if showToastFeedback { showToast(reason) }
-            return directOutcome
-
-        case .failed(let msg):
-            if showToastFeedback { showToast(msg) }
-            return directOutcome
-        }
+        if case .success = result.outcome { return true }
+        return false
     }
 
-    /// Batch-refreshes all linked airline accounts sequentially via `AirlineMileageAPIClient`.
-    /// When `onlyDue == true` (scheduled background ticks), only accounts whose credential has exceeded
-    /// `settings.clampedMileageAutoRefreshIntervalHours` since `lastDirectRefreshAt` are queried.
     @discardableResult
     public func refreshAllLinkedMileageAccounts(
         onlyDue: Bool = false,
@@ -523,52 +308,38 @@ extension DealStore {
         defer { isBatchRefreshingMileage = false }
 
         refreshAirlineCredentialCache()
-        let accounts = (try? await repository.loadMileageAccounts()) ?? mileageAccounts
-        let intervalHours = settings.clampedMileageAutoRefreshIntervalHours
-        let now = Date()
-
-        var attempted = 0
-        var succeeded = 0
-        var expired = 0
-        var failed = 0
-        var skipped = 0
-
-        for account in accounts {
-            if Task.isCancelled { break }
-            guard let cred = KeychainService.loadAirlineCredential(for: account.issuerName),
-                  cred.hasDirectAPIEndpoints else {
-                skipped += 1
-                continue
+        let summary = await mileageService.refreshAllLinkedAccounts(
+            onlyDue: onlyDue,
+            intervalHours: settings.clampedMileageAutoRefreshIntervalHours,
+            onAccountStarting: { [weak self] id in
+                await MainActor.run { self?.refreshingMileageAccountID = id }
+            },
+            onAccountFinished: { [weak self] result in
+                await MainActor.run {
+                    if self?.refreshingMileageAccountID == result.accountID {
+                        self?.refreshingMileageAccountID = nil
+                    }
+                    self?.applyDirectRefreshSideEffects(result, showToastFeedback: false)
+                }
             }
-            if onlyDue && !AirlineMileageAPIClient.isDueForScheduledRefresh(credential: cred, intervalHours: intervalHours, now: now) {
-                skipped += 1
-                continue
-            }
-            attempted += 1
-            let outcome = await runDirectRefreshForMileageAccount(account.id, showToastFeedback: false)
-            switch outcome {
-            case .success:
-                succeeded += 1
-            case .tokenExpired:
-                expired += 1
-            case .needsWebLogin:
-                skipped += 1
-            case .failed:
-                failed += 1
-            }
-        }
-
-        let summary = MileageBatchRefreshSummary(
-            attemptedCount: attempted,
-            succeededCount: succeeded,
-            expiredCount: expired,
-            failedCount: failed,
-            skippedCount: skipped
         )
+        refreshAirlineCredentialCache()
         if showToastFeedback {
             showToast(summary.toastSummary)
         }
         return summary
+    }
+
+    private func applyDirectRefreshSideEffects(_ result: MileageDirectRefreshResult, showToastFeedback: Bool) {
+        if let gain = result.mileageGain {
+            recentAPIMileageGainByAccountID[result.accountID] = gain
+        }
+        if let segGain = result.segmentGain {
+            recentAPISegmentGainByAccountID[result.accountID] = segGain
+        }
+        if showToastFeedback {
+            showToast(result.toastMessage)
+        }
     }
 
     // MARK: - Scheduled Background Auto-Refresh
@@ -599,14 +370,12 @@ extension DealStore {
             return
         }
         mileageAutoRefreshTask = Task { [weak self] in
-            // Allow initial UI hydration and CloudKit startup to settle before the first due-check.
             try? await Task.sleep(for: .seconds(15))
             while !Task.isCancelled {
                 guard let self else { return }
                 if self.settings.mileageAutoRefreshEnabled {
                     _ = await self.refreshAllLinkedMileageAccounts(onlyDue: true, showToastFeedback: false)
                 }
-                // Check every 30 minutes whether any airline credential has exceeded the configured interval.
                 try? await Task.sleep(for: .seconds(1800))
             }
         }

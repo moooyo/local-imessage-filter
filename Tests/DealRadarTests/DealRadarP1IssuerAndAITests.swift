@@ -1,8 +1,8 @@
 import AppKit
 import Foundation
 import Testing
-@testable import DealRadar
 @testable import DealRadarCore
+@testable import DealRadarMacIngestion
 
 @Suite("DealRadar P1 Issuer Registry & AI Optimization Tests")
 struct DealRadarP1IssuerAndAITests {
