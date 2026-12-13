@@ -420,6 +420,7 @@ public struct DealRadarEvalMain {
         var providerRaw: String?
         var baseURL: String?
         var modelName: String?
+        var apiKey: String?
         var concurrency = 1
         var reasoningEffort: String?
         var thinkingBudget: Int?
@@ -463,6 +464,8 @@ public struct DealRadarEvalMain {
                 baseURL = requireValue(arg)
             case "--model":
                 modelName = requireValue(arg)
+            case "--api-key":
+                apiKey = requireValue(arg)
             case "--concurrency":
                 concurrency = max(1, Int(requireValue(arg)) ?? 1)
             case "--reasoning-effort":
@@ -523,6 +526,24 @@ public struct DealRadarEvalMain {
         }
         if let modelName {
             settings.cloudModel = modelName
+        }
+
+        let isOfflineReplay = (replayCachePath != nil && resolvedSuite == "extraction")
+        let keyPlan = prepareCloudAPIKeyPlan(
+            settings: settings,
+            cliAPIKey: apiKey,
+            isOfflineReplay: isOfflineReplay,
+            environment: ProcessInfo.processInfo.environment
+        )
+        if let err = keyPlan.errorMessage {
+            printError(err)
+            exit(1)
+        }
+        if keyPlan.shouldSetSkipKeychainLAN {
+            setenv("DEALRADAR_SKIP_KEYCHAIN_LAN", "1", 1)
+        }
+        if let cachedKey = keyPlan.resolvedAPIKeyToCache {
+            setenv("DEALRADAR_API_KEY", cachedKey, 1)
         }
 
         let analyzer = AIAnalyzerService()
@@ -1630,9 +1651,83 @@ public struct DealRadarEvalMain {
           DealRadarEval diff <baseline.json> <candidate.json>
           DealRadarEval harvest [--db <path>] --output <draft.jsonl> [--limit N] [--dedup-against <existing.jsonl>...]
           DealRadarEval ablate <fixture.jsonl> --raw <raw1.json> [--raw <raw2.json> ...] [--output <report.json>]
-          DealRadarEval run --fixture <path> [--suite extraction|triage|multi_offer|gray_zone|progress|all] [--backend appleOnDevice|applePCC|cloudAPI] [--provider <name>] [--base-url <url>] [--model <name>] [--concurrency N] [--reasoning-effort <level>] [--thinking-budget N] [--output <report.json>] [--baseline <baseline.json>] [--triage-output <triage.json>] [--triage-baseline <triage-baseline.json>] [--record-cache <cache.jsonl>] [--record-raw <raw.json>] [--replay-cache <cache.jsonl>]
+          DealRadarEval run --fixture <path> [--suite extraction|triage|multi_offer|gray_zone|progress|all] [--backend appleOnDevice|applePCC|cloudAPI] [--provider <name>] [--base-url <url>] [--model <name>] [--api-key <key>] [--concurrency N] [--reasoning-effort <level>] [--thinking-budget N] [--output <report.json>] [--baseline <baseline.json>] [--triage-output <triage.json>] [--triage-baseline <triage-baseline.json>] [--record-cache <cache.jsonl>] [--record-raw <raw.json>] [--replay-cache <cache.jsonl>]
         """
         print(usage)
+    }
+
+    struct CloudAPIKeyPlan: Equatable, Sendable {
+        let shouldSetSkipKeychainLAN: Bool
+        let resolvedAPIKeyToCache: String?
+        let errorMessage: String?
+    }
+
+    /// Plans how `DealRadarEval run` resolves Cloud/LAN API keys before spawning concurrent workers.
+    /// Defaults local/LAN OpenAI-compatible runs to skip macOS Login Keychain (since SwiftPM CLI builds
+    /// are ad-hoc signed and have a different code identity from DealRadar.app), and pre-resolves public
+    /// cloud Keychain items at most once so concurrent workers never trigger repeated password prompts.
+    static func prepareCloudAPIKeyPlan(
+        settings: AppSettings,
+        cliAPIKey: String?,
+        isOfflineReplay: Bool,
+        environment: [String: String],
+        keychainLoader: (CloudAPIProvider) -> String = KeychainService.loadAPIKey(for:)
+    ) -> CloudAPIKeyPlan {
+        guard settings.aiEngineMode == .cloudAPI, !isOfflineReplay else {
+            return CloudAPIKeyPlan(shouldSetSkipKeychainLAN: false, resolvedAPIKeyToCache: nil, errorMessage: nil)
+        }
+
+        if let trimmedCLI = cliAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedCLI.isEmpty {
+            return CloudAPIKeyPlan(shouldSetSkipKeychainLAN: false, resolvedAPIKeyToCache: trimmedCLI, errorMessage: nil)
+        }
+
+        if let existingEnvKey = environment["DEALRADAR_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existingEnvKey.isEmpty {
+            return CloudAPIKeyPlan(shouldSetSkipKeychainLAN: false, resolvedAPIKeyToCache: nil, errorMessage: nil)
+        }
+
+        var effectiveEnv = environment
+        let shouldSetSkipLAN = (environment["DEALRADAR_SKIP_KEYCHAIN_LAN"] == nil)
+        if shouldSetSkipLAN {
+            effectiveEnv["DEALRADAR_SKIP_KEYCHAIN_LAN"] = "1"
+        }
+
+        let isLANOpenAICompat = settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint
+        if isLANOpenAICompat && effectiveEnv["DEALRADAR_SKIP_KEYCHAIN_LAN"] == "1" {
+            return CloudAPIKeyPlan(
+                shouldSetSkipKeychainLAN: shouldSetSkipLAN,
+                resolvedAPIKeyToCache: nil,
+                errorMessage: nil
+            )
+        }
+
+        let loaded = AIAnalyzerService.resolveCloudAPIKey(
+            for: settings,
+            environment: effectiveEnv,
+            keychainLoader: keychainLoader
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if loaded.isEmpty && !isLANOpenAICompat {
+            return CloudAPIKeyPlan(
+                shouldSetSkipKeychainLAN: shouldSetSkipLAN,
+                resolvedAPIKeyToCache: nil,
+                errorMessage: "Missing API key for cloud provider '\(settings.cloudProvider.rawValue)'. Pass --api-key <key> or set DEALRADAR_API_KEY (or save it in Keychain)."
+            )
+        }
+
+        if loaded.isEmpty && isLANOpenAICompat {
+            return CloudAPIKeyPlan(
+                shouldSetSkipKeychainLAN: true,
+                resolvedAPIKeyToCache: nil,
+                errorMessage: nil
+            )
+        }
+
+        return CloudAPIKeyPlan(
+            shouldSetSkipKeychainLAN: shouldSetSkipLAN,
+            resolvedAPIKeyToCache: loaded,
+            errorMessage: nil
+        )
     }
 
     static func printError(_ message: String) {
