@@ -1,0 +1,146 @@
+{
+  "actionHallucinationRate" : 0,
+  "actionRecall" : 1,
+  "avgLatencyMs" : 21955.857945999996,
+  "backend" : "cloudAPI:Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP(off)",
+  "crossOfferPollutionRate" : 0,
+  "diagnostics" : [
+    {
+      "caseID" : "mo_single_card_rules_abc_01",
+      "expectedOfferCount" : 1,
+      "isInfraError" : false,
+      "latencyMs" : 17819.96675,
+      "matchedOfferCount" : 1,
+      "passed" : true,
+      "predictedOfferCount" : 1,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_single_multitier_cmb_02",
+      "expectedOfferCount" : 1,
+      "isInfraError" : false,
+      "latencyMs" : 21474.751417,
+      "matchedOfferCount" : 1,
+      "passed" : true,
+      "predictedOfferCount" : 1,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_two_banks_distinct_urls_03",
+      "expectedOfferCount" : 2,
+      "isInfraError" : false,
+      "latencyMs" : 31081.693917,
+      "matchedOfferCount" : 2,
+      "passed" : true,
+      "predictedOfferCount" : 2,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_bank_and_payment_codes_04",
+      "expectedOfferCount" : 2,
+      "isInfraError" : false,
+      "latencyMs" : 32575.988709,
+      "matchedOfferCount" : 2,
+      "passed" : true,
+      "predictedOfferCount" : 2,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_three_offer_digest_05",
+      "expectedOfferCount" : 3,
+      "isInfraError" : false,
+      "latencyMs" : 37666.407625,
+      "matchedOfferCount" : 3,
+      "passed" : true,
+      "predictedOfferCount" : 3,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_mixed_positive_and_noise_06",
+      "expectedOfferCount" : 1,
+      "isInfraError" : false,
+      "latencyMs" : 19928.605167,
+      "matchedOfferCount" : 1,
+      "passed" : true,
+      "predictedOfferCount" : 1,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_airline_and_cardnetwork_07",
+      "expectedOfferCount" : 2,
+      "isInfraError" : false,
+      "latencyMs" : 23571.958417,
+      "matchedOfferCount" : 2,
+      "passed" : true,
+      "predictedOfferCount" : 2,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_pure_negative_chatter_08",
+      "expectedOfferCount" : 0,
+      "isInfraError" : false,
+      "latencyMs" : 6994.929916,
+      "matchedOfferCount" : 0,
+      "passed" : true,
+      "predictedOfferCount" : 0,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_single_card_steps_bocom_09",
+      "expectedOfferCount" : 1,
+      "isInfraError" : false,
+      "latencyMs" : 11007.672042,
+      "matchedOfferCount" : 1,
+      "passed" : true,
+      "predictedOfferCount" : 1,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "mo_two_regional_offers_10",
+      "expectedOfferCount" : 2,
+      "isInfraError" : false,
+      "latencyMs" : 17436.6055,
+      "matchedOfferCount" : 2,
+      "passed" : true,
+      "predictedOfferCount" : 2,
+      "reasons" : [
+
+      ]
+    }
+  ],
+  "evaluatedCases" : 10,
+  "exactCountMatchRate" : 1,
+  "generatedAt" : "2026-12-13T10:55:12Z",
+  "infraErrorCount" : 0,
+  "infraErrorRate" : 0,
+  "matchedOffers" : 15,
+  "offerF1" : 1,
+  "offerPrecision" : 1,
+  "offerRecall" : 1,
+  "overSplitRate" : 0,
+  "p50LatencyMs" : 20701.678292,
+  "p95LatencyMs" : 35375.7191128,
+  "reportType" : "multi_offer",
+  "totalCases" : 10,
+  "totalExpectedOffers" : 15,
+  "totalPredictedOffers" : 15,
+  "underSplitRate" : 0
+}

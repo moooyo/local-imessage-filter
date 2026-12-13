@@ -1167,6 +1167,12 @@ public enum EvalFixtureLoader {
             if json["offerF1"] != nil && json["exactCountMatchRate"] != nil {
                 return "multi_offer"
             }
+            if json["falseMergeRate"] != nil {
+                return "gray_zone"
+            }
+            if json["exactAllFieldsRate"] != nil && json["completionAccuracy"] != nil {
+                return "progress"
+            }
         }
         return "extraction"
     }

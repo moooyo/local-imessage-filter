@@ -103,6 +103,11 @@ public final class AIAnalyzerService: Sendable {
             ocrText = await ocrTask
             detectedQRCodes = await qrTask
         }
+        let facts = GroundedMessageFacts.extract(
+            input: input,
+            ocrText: ocrText,
+            detectedQRCodes: detectedQRCodes
+        )
         let instructions = buildInstructions(
             settings: settings,
             anchorDate: input.receivedAt,
@@ -116,6 +121,7 @@ public final class AIAnalyzerService: Sendable {
                 input: input,
                 ocrText: ocrText,
                 detectedQRCodes: detectedQRCodes,
+                facts: facts,
                 instructions: instructions,
                 settings: settings,
                 skipStage1Triage: skipStage1Triage
@@ -125,6 +131,7 @@ public final class AIAnalyzerService: Sendable {
                 input: input,
                 ocrText: ocrText,
                 detectedQRCodes: detectedQRCodes,
+                facts: facts,
                 instructions: instructions,
                 settings: settings
             )
@@ -133,6 +140,7 @@ public final class AIAnalyzerService: Sendable {
                 input: input,
                 ocrText: ocrText,
                 detectedQRCodes: detectedQRCodes,
+                facts: facts,
                 settings: settings
             )
         }
@@ -164,15 +172,21 @@ public final class AIAnalyzerService: Sendable {
             detectedQRCodes = await qrTask
         }
 
-        let segments = await splitIntoOfferSegments(
+        let parentFacts = GroundedMessageFacts.extract(
             input: input,
             ocrText: ocrText,
+            detectedQRCodes: detectedQRCodes
+        )
+        let rawSegments = await splitIntoOfferSegments(
+            input: input,
+            ocrText: ocrText,
+            facts: parentFacts,
             settings: settings,
             activeMode: activeMode
         )
 
         // Single offer (or split not needed): run the full multimodal single-item pipeline directly.
-        if segments.count <= 1 {
+        if rawSegments.count <= 1 {
             let instructions = buildInstructions(
                 settings: settings,
                 anchorDate: input.receivedAt,
@@ -186,6 +200,7 @@ public final class AIAnalyzerService: Sendable {
                     input: input,
                     ocrText: ocrText,
                     detectedQRCodes: detectedQRCodes,
+                    facts: parentFacts,
                     instructions: instructions,
                     settings: settings,
                     skipStage1Triage: true
@@ -195,6 +210,7 @@ public final class AIAnalyzerService: Sendable {
                     input: input,
                     ocrText: ocrText,
                     detectedQRCodes: detectedQRCodes,
+                    facts: parentFacts,
                     instructions: instructions,
                     settings: settings
                 )
@@ -203,14 +219,19 @@ public final class AIAnalyzerService: Sendable {
                     input: input,
                     ocrText: ocrText,
                     detectedQRCodes: detectedQRCodes,
+                    facts: parentFacts,
                     settings: settings
                 )
             }
             return [single]
         }
 
+        // Deterministically re-attach any verbatim parent URLs, coupon codes, or passphrases that `offer_split`
+        // paraphrased away onto their exact 1-to-1 matched segments before Stage-2 per-segment extraction.
+        let segments = parentFacts.reattachDroppedActions(to: Array(rawSegments.prefix(8)))
+
         // Multiple distinct offers detected: extract each segment independently (text-isolated so cards never bleed
-        // into each other), then attach the original poster/QR entries onto each extracted offer.
+        // into each other), then attach only relevant poster/QR entries (preventing cross-offer QR URL pollution).
         let qrAndPosterEntries: [ActionEntry] = {
             var list: [ActionEntry] = []
             var covered = Set<String>()
@@ -238,24 +259,19 @@ public final class AIAnalyzerService: Sendable {
             return list
         }()
 
-        let parentGrounding = IssuerRegistry.extractGroundingHints(
-            sender: input.sender,
-            text: input.text,
-            ocrText: ocrText
-        )
-        let parentURLs = parentGrounding.extractedURLs
-        let parentDistinctPrimaryIssuerCount = Self.countDistinctPrimaryIssuers(in: [input.text, ocrText])
+        let parentURLs = parentFacts.extractedURLs
+        let parentDistinctPrimaryIssuerCount = parentFacts.distinctPrimaryIssuerCount
         let anySegmentContainedParentURL: Bool = {
             guard parentURLs.count == 1, let parentURL = parentURLs.first else { return false }
             let normalizedParent = Self.normalizeURLForComparison(parentURL)
-            return segments.prefix(8).contains { seg in
+            return segments.contains { seg in
                 let segURLs = IssuerRegistry.extractGroundingHints(sender: input.sender, text: seg, ocrText: "").extractedURLs
                 return segURLs.contains { Self.normalizeURLForComparison($0) == normalizedParent }
             }
         }()
 
         var results: [DealAnalysisResult] = []
-        for segment in segments.prefix(8) {
+        for segment in segments {
             let segInput = DealAnalysisInput(
                 sender: input.sender,
                 text: segment,
@@ -274,9 +290,6 @@ public final class AIAnalyzerService: Sendable {
                     skipStage1Triage: true
                 )
                 if res.isDeal {
-                    if !qrAndPosterEntries.isEmpty {
-                        res.actionEntries.append(contentsOf: qrAndPosterEntries)
-                    }
                     Self.backfillSingleParentURLIfNeeded(
                         into: &res.actionEntries,
                         parentURLs: parentURLs,
@@ -290,6 +303,30 @@ public final class AIAnalyzerService: Sendable {
                 }
             } catch {
                 continue
+            }
+        }
+
+        // Attach poster/QR entries selectively so a QR URL belonging exclusively to offer A never leaks onto offer B.
+        if !qrAndPosterEntries.isEmpty && !results.isEmpty {
+            let allClaimedNormalizedLinks: [Set<String>] = results.map { res in
+                Set(res.actionEntries
+                    .filter { $0.kind == .link && !$0.value.isEmpty }
+                    .map { GroundedMessageFacts.normalizeURL($0.value) })
+            }
+            let unionClaimedLinks = allClaimedNormalizedLinks.reduce(into: Set<String>()) { $0.formUnion($1) }
+
+            for idx in results.indices {
+                let myLinks = allClaimedNormalizedLinks[idx]
+                for entry in qrAndPosterEntries {
+                    if !entry.value.isEmpty {
+                        let normQR = GroundedMessageFacts.normalizeURL(entry.value)
+                        // If another split offer explicitly owns this URL and this offer does not, skip to prevent pollution.
+                        if unionClaimedLinks.contains(normQR) && !myLinks.contains(normQR) {
+                            continue
+                        }
+                    }
+                    results[idx].actionEntries.append(entry)
+                }
             }
         }
 
@@ -449,6 +486,7 @@ public final class AIAnalyzerService: Sendable {
     private func splitIntoOfferSegments(
         input: DealAnalysisInput,
         ocrText: String,
+        facts: GroundedMessageFacts? = nil,
         settings: AppSettings,
         activeMode: AIEngineMode
     ) async -> [String] {
@@ -462,11 +500,13 @@ public final class AIAnalyzerService: Sendable {
         1. 一张活动卡片 = cards 里的 1 个对象。绝对不要把同一张卡片里的“●名额限2.5万份”“●领取后限当日使用”这类 bullet 规则拆成独立活动，它们必须全部合并进该卡片的 details 字段！
         2. issuerName 填该卡片真正的发起机构（微信转发卡片底部图标旁的名字如“中国农业银行”才是发起机构，即使标题里提到“京东支付”也填“中国农业银行”）。
         3. 绝对不要重复输出同一张卡片；忽略手机状态栏时间、聊天时间（如 01:32）和系统截屏限制提示。
+        4. 若原文包含该条活动对应的网址链接（https://...）、兑换码或口令（如「口令：xxx」「兑换码 xxx」），必须逐字原样保留在该卡片的 details 字段中，严禁省略、截断或改写 URL/码。
         """
         let promptBody = buildPromptBody(
             input: input,
             ocrText: ocrText,
-            maxOCRChars: activeMode == .appleOnDevice ? 2400 : 6000
+            maxOCRChars: activeMode == .appleOnDevice ? 2400 : 6000,
+            facts: facts
         )
 
         func formatUniqueCards(_ cards: [(issuer: String, title: String, details: String)]) -> [String] {

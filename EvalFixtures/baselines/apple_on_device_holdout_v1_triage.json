@@ -1,0 +1,36 @@
+{
+  "avgLatencyMs" : 300.89255325,
+  "backend" : "appleOnDevice",
+  "batchCount" : 6,
+  "batchFallbackCount" : 0,
+  "batchFallbackRate" : 0,
+  "evaluatedCases" : 36,
+  "fallbackItemCount" : 0,
+  "fallbackItemRate" : 0,
+  "falseNegatives" : 1,
+  "falsePositiveIDs" : [
+    "holdout_neg_phishing_20",
+    "holdout_neg_points_burn_23",
+    "holdout_wx_neg_scalper_32",
+    "holdout_wx_neg_region_placeholder_35",
+    "holdout_wx_neg_group_chatter_question_36"
+  ],
+  "falsePositives" : 5,
+  "generatedAt" : "2026-12-13T10:59:02Z",
+  "hardNegativeRejectionRate" : 0.6666666666666666,
+  "infraErrorCount" : 0,
+  "infraErrorIDs" : [
+
+  ],
+  "missedPositiveIDs" : [
+    "holdout_bank_gw_infix_14"
+  ],
+  "p95LatencyMs" : 326.31177083333336,
+  "reportType" : "triage",
+  "totalCases" : 36,
+  "triageF1" : 0.8695652173913043,
+  "triagePrecision" : 0.8,
+  "triageRecall" : 0.9523809523809523,
+  "trueNegatives" : 10,
+  "truePositives" : 20
+}

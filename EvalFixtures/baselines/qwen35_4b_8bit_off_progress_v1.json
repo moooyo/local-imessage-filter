@@ -1,0 +1,224 @@
+{
+  "avgLatencyMs" : 3352.101690214285,
+  "backend" : "cloudAPI:Qwen3.5-4B-8bit(off)",
+  "completionAccuracy" : 1,
+  "currentValueAccuracy" : 1,
+  "diagnostics" : [
+    {
+      "caseID" : "prog_cny_partial_cmb_01",
+      "expectedCurrentValue" : 8500,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 20000,
+      "isInfraError" : false,
+      "latencyMs" : 4966.933417,
+      "passed" : true,
+      "predictedCurrentValue" : 8500,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 20000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_cny_completed_icbc_02",
+      "expectedCurrentValue" : 10680,
+      "expectedIsCompleted" : true,
+      "expectedTargetValue" : 10000,
+      "isInfraError" : false,
+      "latencyMs" : 4966.907083,
+      "passed" : true,
+      "predictedCurrentValue" : 10680,
+      "predictedIsCompleted" : true,
+      "predictedTargetValue" : 10000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_usd_partial_visa_03",
+      "expectedCurrentValue" : 320.5,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 500,
+      "isInfraError" : false,
+      "latencyMs" : 4417.839458,
+      "passed" : true,
+      "predictedCurrentValue" : 320.5,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 500,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_usd_completed_boc_04",
+      "expectedCurrentValue" : 1050,
+      "expectedIsCompleted" : true,
+      "expectedTargetValue" : 1000,
+      "isInfraError" : false,
+      "latencyMs" : 3889.11325,
+      "passed" : true,
+      "predictedCurrentValue" : 1050,
+      "predictedIsCompleted" : true,
+      "predictedTargetValue" : 1000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_count_partial_alipay_05",
+      "expectedCurrentValue" : 4,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 6,
+      "isInfraError" : false,
+      "latencyMs" : 3233.955,
+      "passed" : true,
+      "predictedCurrentValue" : 4,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 6,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_count_completed_ccb_06",
+      "expectedCurrentValue" : 5,
+      "expectedIsCompleted" : true,
+      "expectedTargetValue" : 5,
+      "isInfraError" : false,
+      "latencyMs" : 2607.6688329999997,
+      "passed" : true,
+      "predictedCurrentValue" : 5,
+      "predictedIsCompleted" : true,
+      "predictedTargetValue" : 5,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_airline_flights_completed_csair_07",
+      "expectedCurrentValue" : 2,
+      "expectedIsCompleted" : true,
+      "expectedTargetValue" : 2,
+      "isInfraError" : false,
+      "latencyMs" : 2607.5805410000003,
+      "passed" : true,
+      "predictedCurrentValue" : 2,
+      "predictedIsCompleted" : true,
+      "predictedTargetValue" : 2,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_airline_flights_partial_cea_08",
+      "expectedCurrentValue" : 1,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 4,
+      "isInfraError" : false,
+      "latencyMs" : 3889.014041,
+      "passed" : true,
+      "predictedCurrentValue" : 1,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 4,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_miles_partial_airchina_09",
+      "expectedCurrentValue" : 6400,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 10000,
+      "isInfraError" : false,
+      "latencyMs" : 3149.194125,
+      "passed" : true,
+      "predictedCurrentValue" : 6400,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 10000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_multitier_intermediate_spdb_10",
+      "expectedCurrentValue" : 8200,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 20000,
+      "isInfraError" : false,
+      "latencyMs" : 3619.715166,
+      "passed" : true,
+      "predictedCurrentValue" : 8200,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 20000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_missing_unparseable_abc_11",
+      "expectedIsCompleted" : false,
+      "isInfraError" : false,
+      "latencyMs" : 2103.936125,
+      "passed" : true,
+      "predictedIsCompleted" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_comma_amount_bocom_12",
+      "expectedCurrentValue" : 12450.5,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 20000,
+      "isInfraError" : false,
+      "latencyMs" : 2988.098041,
+      "passed" : true,
+      "predictedCurrentValue" : 12450.5,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 20000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_remaining_only_cgb_13",
+      "expectedCurrentValue" : 5600,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 8000,
+      "isInfraError" : false,
+      "latencyMs" : 2260.693625,
+      "passed" : true,
+      "predictedCurrentValue" : 5600,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 8000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_percentage_only_pingan_14",
+      "expectedCurrentValue" : 6500,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 10000,
+      "isInfraError" : false,
+      "latencyMs" : 2228.774958,
+      "passed" : true,
+      "predictedCurrentValue" : 6500,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 10000,
+      "reasons" : [
+
+      ]
+    }
+  ],
+  "evaluatedCases" : 14,
+  "exactAllFieldsRate" : 1,
+  "generatedAt" : "2026-12-13T10:46:34Z",
+  "infraErrorCount" : 0,
+  "infraErrorRate" : 0,
+  "p50LatencyMs" : 3191.5745625,
+  "p95LatencyMs" : 4966.9162999,
+  "reportType" : "progress",
+  "targetValueAccuracy" : 1,
+  "totalCases" : 14
+}

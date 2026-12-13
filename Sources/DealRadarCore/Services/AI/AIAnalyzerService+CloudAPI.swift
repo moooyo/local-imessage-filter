@@ -535,6 +535,7 @@ extension AIAnalyzerService {
         input: DealAnalysisInput,
         ocrText: String,
         detectedQRCodes: [DetectedQRCode],
+        facts: GroundedMessageFacts? = nil,
         settings: AppSettings,
         overrideKey: String? = nil
     ) async throws -> DealAnalysisResult {
@@ -554,8 +555,12 @@ extension AIAnalyzerService {
         严格只返回符合指定 Schema 的合法 JSON 对象，不要包含 Markdown 代码块或任何多余说明；所有 JSON 字符串值内部严禁出现英文双引号 "（如需引号请改用「」）。
         """
         // Volatile per-message anchorDate, feedbackExamples, userHint, OCR, and QR codes go in XML-fenced User Role.
-        let enrichedOCR = Self.combineOCRWithQRPayloads(ocrText: ocrText, detectedQRCodes: detectedQRCodes)
-        let userPrompt = buildCloudUserPromptBody(input: input, ocrText: enrichedOCR)
+        let resolvedFacts = facts ?? GroundedMessageFacts.extract(
+            input: input,
+            ocrText: ocrText,
+            detectedQRCodes: detectedQRCodes
+        )
+        let userPrompt = buildCloudUserPromptBody(input: input, ocrText: resolvedFacts.ocrWithQR, facts: resolvedFacts)
 
         var payload: CloudExtractionPayload = try await withRetry(maxAttempts: 3) {
             let rawJSONString = try await self.invokeCloudProvider(
@@ -578,7 +583,7 @@ extension AIAnalyzerService {
         // `auto_credited_notice`. Run a single focused verification pass only on that exact contradiction.
         if !effectiveIsDeal && Self.isUnmistakableCompletionRewardWithManualAction(
             sender: input.sender,
-            sourceText: "\(input.text)\n\(enrichedOCR)"
+            sourceText: "\(input.text)\n\(resolvedFacts.ocrWithQR)"
         ) {
             let verificationPrompt = """
             \(userPrompt)
@@ -645,7 +650,8 @@ extension AIAnalyzerService {
             input: input,
             ocrText: ocrText,
             settings: settings,
-            providerName: providerLabel
+            providerName: providerLabel,
+            precomputedFacts: resolvedFacts
         )
     }
 
@@ -662,7 +668,7 @@ extension AIAnalyzerService {
         let jsonPrompt = """
         \(splitInstructions)
         严格只返回合法 JSON 对象，字符串值内不要出现英文双引号 "：
-        {"cards": [{"issuerName": "中国农业银行", "title": "活动1完整标题", "details": "该卡片的全部门槛、名额与时间"}]}
+        {"cards": [{"issuerName": "中国农业银行", "title": "活动1完整标题", "details": "该卡片的全部门槛、名额、时间，以及逐字保留的原始网址 https://...、兑换码或口令"}]}
         """
         let raw = try await invokeCloudProvider(
             settings: settings,
