@@ -441,8 +441,7 @@ extension AIAnalyzerService {
 
         // Reject pure settled transaction/balance/credit-limit alerts (e.g. "尾号9043消费2600.00元，当前可用额度70685.04元")
         // that contain zero deal/promo/reward cues. Hybrid spend+promo SMS still pass.
-        if effectiveIsDeal && input.imageURLs.isEmpty && ocrText.isEmpty
-            && Self.isPureTransactionNotification(sender: input.sender, text: input.text) {
+        if effectiveIsDeal && ocrText.isEmpty && facts.isPureTransaction {
             effectiveIsDeal = false
             effectiveReason = "普通消费/交易变动提醒，无优惠或活动信息"
         }
@@ -509,11 +508,13 @@ extension AIAnalyzerService {
         }
         let linkSet = Set(normalizedLinks.map { $0.lowercased() })
 
-        // Combine model-extracted codes with deterministic passphrase cues (e.g. "口令：...", "#CODE#")
-        // so Chinese passphrases and symbol-wrapped codes are never silently dropped.
+        // Combine model-extracted codes with deterministic passphrase cues pre-extracted in `GroundedMessageFacts`
+        // so Chinese passphrases and symbol-wrapped codes are never silently dropped or re-scanned.
+        let groundedPassphrases = facts.explicitPassphrases
+        let groundedPassphraseSet = Set(groundedPassphrases.map { $0.lowercased() })
         var combinedCodes = codes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         var seenCodeKeys = Set(combinedCodes.map { $0.lowercased() })
-        for extractedPassphrase in Self.extractExplicitPassphrases(from: combinedSourceForGuard) {
+        for extractedPassphrase in groundedPassphrases {
             let key = extractedPassphrase.lowercased()
             if seenCodeKeys.insert(key).inserted {
                 combinedCodes.append(extractedPassphrase)
@@ -528,7 +529,11 @@ extension AIAnalyzerService {
                 || lowered.hasPrefix("https://")
                 || linkSet.contains(lowered)
                 || normalizedLinks.contains(where: { $0.lowercased().contains(lowered) })
-                || Self.isLikelyBrandOrNoiseCode(code, sourceText: combinedSourceForGuard) {
+                || Self.isLikelyBrandOrNoiseCode(
+                    code,
+                    sourceText: combinedSourceForGuard,
+                    knownExplicitPassphrases: groundedPassphraseSet
+                ) {
                 continue
             }
             let hasChinese = code.range(of: #"\p{Han}"#, options: .regularExpression) != nil
@@ -940,6 +945,29 @@ extension AIAnalyzerService {
     /// repayment, bill notices) that carry ZERO deal, reward, discount, rebate, or campaign cues.
     /// Hybrid messages that append an offer/campaign footer (e.g. "消费500元...【活动】本月消费满3000返100元")
     /// or instant discount ("随机立减5元") always return `false` so real deals are never dropped.
+    /// Shared Stage-1 triage pre-filter: resolves pure transaction/balance alerts deterministically
+    /// without consuming LLM tokens, returning only remaining items for Apple FM or Cloud triage.
+    static func partitionPureTransactionTriageItems(
+        _ items: [(sender: String, text: String)]
+    ) -> (
+        finalResults: [Result<Bool, Error>?],
+        llmIndices: [Int],
+        llmItems: [(sender: String, text: String)]
+    ) {
+        var finalResults: [Result<Bool, Error>?] = Array(repeating: nil, count: items.count)
+        var llmIndices: [Int] = []
+        var llmItems: [(sender: String, text: String)] = []
+        for (idx, item) in items.enumerated() {
+            if isPureTransactionNotification(sender: item.sender, text: item.text) {
+                finalResults[idx] = .success(false)
+            } else {
+                llmIndices.append(idx)
+                llmItems.append(item)
+            }
+        }
+        return (finalResults, llmIndices, llmItems)
+    }
+
     public static func isPureTransactionNotification(sender: String, text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -1407,44 +1435,19 @@ extension AIAnalyzerService {
         return placeholderHosts.contains { low.contains($0) }
     }
 
-    /// Deterministically extracts explicit passphrases (`口令：...`, `#CODE#`, `￥CODE￥`) from source text
-    /// when small models omit them from `codesAndPassphrases`.
+    /// Delegates to the single canonical deterministic passphrase extractor in `GroundedMessageFacts`.
     public static func extractExplicitPassphrases(from text: String) -> [String] {
-        guard !text.isEmpty else { return [] }
-        var found: [String] = []
-        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
-
-        // 1. Symbol-delimited passphrases (e.g., `#DY2026PAY88#`, `￥ABC123￥`).
-        if let symRegex = try? NSRegularExpression(pattern: #"([#￥¥][A-Za-z0-9\p{Han}\-_]{4,28}[#￥¥])"#) {
-            for match in symRegex.matches(in: text, range: nsRange) {
-                if let r = Range(match.range(at: 1), in: text) {
-                    let val = String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if val.first == val.last, !found.contains(val) {
-                        found.append(val)
-                    }
-                }
-            }
-        }
-
-        // 2. Explicit Chinese passphrase cues: `搜索口令：微信支付领10元立减金`, `复制口令：...`.
-        if let cueRegex = try? NSRegularExpression(pattern: #"(?:搜索|复制|输入)?(?:口令|暗号)[：:]\s*([^\s，,。；;！!（）()「」""'']{3,28})"#) {
-            for match in cueRegex.matches(in: text, range: nsRange) {
-                if let r = Range(match.range(at: 1), in: text) {
-                    let val = String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !val.isEmpty && !val.lowercased().hasPrefix("http") && !found.contains(val) {
-                        found.append(val)
-                    }
-                }
-            }
-        }
-
-        return found
+        GroundedMessageFacts.extractExplicitPassphrases(from: text)
     }
 
     /// Rejects OCR brand logo phrases (e.g., "BAXK OF CHEXA") and plain Chinese discount prose (e.g., "返20元")
     /// while preserving legitimate symbol-wrapped passphrases (`#...#`) and Chinese passphrases backed by
     /// explicit `口令`/`暗号` context in the source text.
-    public static func isLikelyBrandOrNoiseCode(_ code: String, sourceText: String = "") -> Bool {
+    public static func isLikelyBrandOrNoiseCode(
+        _ code: String,
+        sourceText: String = "",
+        knownExplicitPassphrases: Set<String>? = nil
+    ) -> Bool {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasPassphraseSymbol = trimmed.contains("#") || trimmed.contains("￥") || trimmed.contains("¥")
         if hasPassphraseSymbol {
@@ -1453,8 +1456,14 @@ extension AIAnalyzerService {
         let hasChinese = trimmed.range(of: #"\p{Han}"#, options: .regularExpression) != nil
         if hasChinese {
             // Preserve genuine Chinese passphrases explicitly introduced by a passphrase cue in the source text.
-            let isExplicitPassphrase = !sourceText.isEmpty
-                && extractExplicitPassphrases(from: sourceText).contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame })
+            let isExplicitPassphrase: Bool
+            if let knownExplicitPassphrases {
+                isExplicitPassphrase = knownExplicitPassphrases.contains(trimmed.lowercased())
+            } else {
+                isExplicitPassphrase = !sourceText.isEmpty
+                    && GroundedMessageFacts.extractExplicitPassphrases(from: sourceText)
+                        .contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame })
+            }
             if isExplicitPassphrase {
                 return false
             }

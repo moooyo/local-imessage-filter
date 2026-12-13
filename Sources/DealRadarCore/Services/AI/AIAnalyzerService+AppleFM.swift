@@ -33,17 +33,7 @@ extension AIAnalyzerService {
         guard !items.isEmpty else { return TriageChunkOutcome(results: []) }
 
         // Deterministic pre-filter: pure transaction/balance alerts skip Stage-1 LLM calls entirely.
-        var finalResults: [Result<Bool, Error>?] = Array(repeating: nil, count: items.count)
-        var llmIndices: [Int] = []
-        var llmItems: [(sender: String, text: String)] = []
-        for (idx, item) in items.enumerated() {
-            if Self.isPureTransactionNotification(sender: item.sender, text: item.text) {
-                finalResults[idx] = .success(false)
-            } else {
-                llmIndices.append(idx)
-                llmItems.append(item)
-            }
-        }
+        var (finalResults, llmIndices, llmItems) = Self.partitionPureTransactionTriageItems(items)
         if llmItems.isEmpty {
             return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
@@ -451,7 +441,7 @@ extension AIAnalyzerService {
     /// false-positive on-device safety refusals.
     static func maskSensitiveTokensForGuardrailRetry(_ text: String) -> String {
         var result = text
-        let urls = extractOrderedURLs(from: text)
+        let urls = IssuerRegistry.extractOrderedURLs(from: text)
         for (idx, url) in urls.enumerated() {
             result = result.replacingOccurrences(of: url, with: "[URL_\(idx + 1)]")
         }
@@ -462,25 +452,8 @@ extension AIAnalyzerService {
         return result
     }
 
-    private static func extractOrderedURLs(from text: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]+"#) else {
-            return []
-        }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        var urls: [String] = []
-        for match in regex.matches(in: text, range: range) {
-            if let r = Range(match.range, in: text) {
-                let cleaned = String(text[r]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?，。；：！？"))
-                if !cleaned.isEmpty && !urls.contains(cleaned) {
-                    urls.append(cleaned)
-                }
-            }
-        }
-        return urls
-    }
-
     static func restoreMaskedURLs(_ extractedLinks: [String], from originalPromptBody: String) -> [String] {
-        let originals = extractOrderedURLs(from: originalPromptBody)
+        let originals = IssuerRegistry.extractOrderedURLs(from: originalPromptBody)
         guard !originals.isEmpty else { return extractedLinks }
         return extractedLinks.map { link in
             let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -497,7 +470,7 @@ extension AIAnalyzerService {
     /// Restores any inline `[URL_N]` placeholders inside free-text fields (e.g. split offer `details`)
     /// after a guardrail-masked retry so downstream single-offer extraction sees the original URLs.
     static func restoreMaskedURLsInText(_ text: String, from originalPromptBody: String) -> String {
-        let originals = extractOrderedURLs(from: originalPromptBody)
+        let originals = IssuerRegistry.extractOrderedURLs(from: originalPromptBody)
         guard !originals.isEmpty, text.contains("[URL_") else { return text }
         var restored = text
         for (idx, url) in originals.enumerated() {

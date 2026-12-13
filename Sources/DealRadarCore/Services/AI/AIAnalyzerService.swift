@@ -106,7 +106,8 @@ public final class AIAnalyzerService: Sendable {
         let facts = GroundedMessageFacts.extract(
             input: input,
             ocrText: ocrText,
-            detectedQRCodes: detectedQRCodes
+            detectedQRCodes: detectedQRCodes,
+            precomputedIsPureTransaction: false
         )
         let instructions = buildInstructions(
             settings: settings,
@@ -265,7 +266,7 @@ public final class AIAnalyzerService: Sendable {
             guard parentURLs.count == 1, let parentURL = parentURLs.first else { return false }
             let normalizedParent = Self.normalizeURLForComparison(parentURL)
             return segments.contains { seg in
-                let segURLs = IssuerRegistry.extractGroundingHints(sender: input.sender, text: seg, ocrText: "").extractedURLs
+                let segURLs = IssuerRegistry.extractOrderedURLs(from: seg)
                 return segURLs.contains { Self.normalizeURLForComparison($0) == normalizedParent }
             }
         }()

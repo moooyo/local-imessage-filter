@@ -396,17 +396,7 @@ extension AIAnalyzerService {
         guard !items.isEmpty else { return TriageChunkOutcome(results: []) }
 
         // Deterministic pre-filter: pure transaction/balance alerts skip Stage-1 Cloud API calls entirely.
-        var finalResults: [Result<Bool, Error>?] = Array(repeating: nil, count: items.count)
-        var llmIndices: [Int] = []
-        var llmItems: [(sender: String, text: String)] = []
-        for (idx, item) in items.enumerated() {
-            if Self.isPureTransactionNotification(sender: item.sender, text: item.text) {
-                finalResults[idx] = .success(false)
-            } else {
-                llmIndices.append(idx)
-                llmItems.append(item)
-            }
-        }
+        var (finalResults, llmIndices, llmItems) = Self.partitionPureTransactionTriageItems(items)
         if llmItems.isEmpty {
             return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
