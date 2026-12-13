@@ -1,0 +1,37 @@
+{
+  "avgLatencyMs" : 188.5412308705884,
+  "backend" : "cloudAPI:Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP(off)",
+  "batchCount" : 6,
+  "batchFallbackCount" : 0,
+  "batchFallbackRate" : 0,
+  "evaluatedCases" : 85,
+  "fallbackItemCount" : 0,
+  "fallbackItemRate" : 0,
+  "falseNegatives" : 0,
+  "falsePositiveIDs" : [
+    "neg_enrollment_receipt_49",
+    "neg_auto_credited_50",
+    "neg_auto_credited_51",
+    "neg_points_burn_unseen_goods_59",
+    "wx_neg_unbranded_aum_ranking_75",
+    "wx_neg_group_name_no_bank_81"
+  ],
+  "falsePositives" : 6,
+  "generatedAt" : "2026-12-13T10:48:53Z",
+  "hardNegativeRejectionRate" : 0.8181818181818182,
+  "infraErrorCount" : 0,
+  "infraErrorIDs" : [
+
+  ],
+  "missedPositiveIDs" : [
+
+  ],
+  "p95LatencyMs" : 637.6907994375,
+  "reportType" : "triage",
+  "totalCases" : 85,
+  "triageF1" : 0.9454545454545454,
+  "triagePrecision" : 0.896551724137931,
+  "triageRecall" : 1,
+  "trueNegatives" : 27,
+  "truePositives" : 52
+}

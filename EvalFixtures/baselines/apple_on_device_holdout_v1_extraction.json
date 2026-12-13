@@ -1,0 +1,466 @@
+{
+  "actionHallucinationRate" : 0,
+  "actionRecall" : 1,
+  "avgLatencyMs" : 7183.605921428573,
+  "backend" : "appleOnDevice",
+  "campaignKeywordsAccuracy" : 0.8888888888888888,
+  "campaignRecurrenceAccuracy" : 1,
+  "campaignTargetAccuracy" : 0.8571428571428571,
+  "campaignTiersF1" : 1,
+  "completionHintAccuracy" : 1,
+  "completionNoticeF1" : 1,
+  "dealF1" : 1,
+  "dealPrecision" : 1,
+  "dealRecall" : 1,
+  "diagnostics" : [
+    {
+      "caseID" : "holdout_bank_campaign_psbc_01",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 10170.079583,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_bank_campaign_monthly_02",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 12182.363291,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_bank_reward_regional_03",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 9468.125792,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_bank_reward_completion_04",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 9428.639333,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_bank_partner_airport_05",
+      "expectedIsDeal" : true,
+      "isInfraError" : true,
+      "latencyMs" : 16684.658208,
+      "passed" : false,
+      "predictedIsDeal" : false,
+      "reasons" : [
+        "Infra/runtime error: Failed to parse generated content."
+      ]
+    },
+    {
+      "caseID" : "holdout_bank_rel_month_06",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 9911.4715,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_card_amex_english_07",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 12708.871917,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_card_visa_reward_08",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 9267.08375,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_payment_jdpay_reward_09",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 9342.909667,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_payment_wechat_campaign_10",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 10415.541666,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_payment_alipay_passphrase_11",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 9102.237292,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_airline_hainan_campaign_12",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 12327.451708,
+      "passed" : false,
+      "predictedIsDeal" : true,
+      "reasons" : [
+        "campaign target mismatch: expected (count, 3.0), got (cny, 3000.0)",
+        "campaign rewardDescription missing keywords [\"3000\", \"积分\"]: got '金鹏积分'"
+      ]
+    },
+    {
+      "caseID" : "holdout_airline_xiamen_reward_13",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 8620.895417,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_bank_gw_infix_14",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 8983.90275,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_neg_card_apply_15",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 3255.425625,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_neg_installment_16",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 3148.3002500000002,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_neg_enroll_receipt_17",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 3023.131958,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_neg_auto_credit_18",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 2401.0944170000002,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_neg_insurance_19",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 2834.959333,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_neg_phishing_20",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 2961.460583,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_neg_12306_21",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 3000.059542,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_neg_taopiaopiao_22",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 3109.129542,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_neg_points_burn_23",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 2667.39625,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_neg_debit_alert_24",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 0.555334,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_wx_funding_suica_cmb_25",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 9094.149833,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_wx_mixed_rebate_points_26",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 15126.923791,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_wx_traditional_hangseng_27",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 8696.627458,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_wx_url_host_icbc_qr_28",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 9084.879916,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_wx_crossyear_feb_29",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 11390.119917,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_wx_neg_payment_receipt_30",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 0.053375,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_wx_neg_bill_statement_31",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 0.259084,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_wx_neg_scalper_32",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 8366.486459,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_wx_airline_csair_memberday_33",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 10008.079583,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_bank_points_annual_fee_34",
+      "expectedIsDeal" : true,
+      "isInfraError" : false,
+      "latencyMs" : 8803.515917,
+      "passed" : true,
+      "predictedIsDeal" : true,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_wx_neg_region_placeholder_35",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 9275.46175,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "holdout_wx_neg_group_chatter_question_36",
+      "expectedIsDeal" : false,
+      "isInfraError" : false,
+      "latencyMs" : 3248.563667,
+      "passed" : true,
+      "predictedIsDeal" : false,
+      "reasons" : [
+
+      ]
+    }
+  ],
+  "domainAccuracy" : 1,
+  "evaluatedCases" : 36,
+  "expireTimeAccuracy" : 1,
+  "falseNegatives" : 0,
+  "falsePositives" : 0,
+  "generatedAt" : "2026-12-13T11:03:31Z",
+  "hardNegativeRejectionRate" : 1,
+  "infraErrorCount" : 1,
+  "infraErrorRate" : 0.027777777777777776,
+  "issuerCanonicalAccuracy" : 1,
+  "messageTypeBreakdown" : {
+    "actionable_deal" : {
+      "infraErrors" : 1,
+      "passed" : 19,
+      "total" : 21
+    },
+    "auto_credited_notice" : {
+      "infraErrors" : 0,
+      "passed" : 1,
+      "total" : 1
+    },
+    "card_or_limit_ad" : {
+      "infraErrors" : 0,
+      "passed" : 2,
+      "total" : 2
+    },
+    "enrollment_receipt" : {
+      "infraErrors" : 0,
+      "passed" : 1,
+      "total" : 1
+    },
+    "insurance_or_wealth" : {
+      "infraErrors" : 0,
+      "passed" : 1,
+      "total" : 1
+    },
+    "other_noise" : {
+      "infraErrors" : 0,
+      "passed" : 10,
+      "total" : 10
+    }
+  },
+  "needsReviewErrorCaptureRate" : 0,
+  "needsReviewRate" : 0,
+  "offerKindAccuracy" : 1,
+  "p50LatencyMs" : 8983.90275,
+  "p95LatencyMs" : 12441.877770699999,
+  "reportType" : "extraction",
+  "startTimeAccuracy" : 1,
+  "totalCases" : 36,
+  "trueNegatives" : 15,
+  "truePositives" : 20
+}

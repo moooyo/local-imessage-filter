@@ -107,7 +107,8 @@ extension AIAnalyzerService {
     func buildCloudUserPromptBody(
         input: DealAnalysisInput,
         ocrText: String,
-        maxOCRChars: Int = 6000
+        maxOCRChars: Int = 6000,
+        facts: GroundedMessageFacts? = nil
     ) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
@@ -123,7 +124,7 @@ extension AIAnalyzerService {
         if let hint = input.userHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
             sections.append("<user_hint>\n\(hint)\n</user_hint>")
         }
-        sections.append("<message>\n\(buildPromptBody(input: input, ocrText: ocrText, maxOCRChars: maxOCRChars))\n</message>")
+        sections.append("<message>\n\(buildPromptBody(input: input, ocrText: ocrText, maxOCRChars: maxOCRChars, facts: facts))\n</message>")
         return sections.joined(separator: "\n\n")
     }
 
@@ -188,14 +189,20 @@ extension AIAnalyzerService {
         return "\(head)\(marker)\(tail)"
     }
 
-    func buildPromptBody(input: DealAnalysisInput, ocrText: String, maxOCRChars: Int = 6000) -> String {
+    func buildPromptBody(
+        input: DealAnalysisInput,
+        ocrText: String,
+        maxOCRChars: Int = 6000,
+        facts: GroundedMessageFacts? = nil
+    ) -> String {
         var sections: [String] = []
         if !input.sender.isEmpty {
             sections.append("来源/发件人：\(input.sender)")
         }
-        let grounding = IssuerRegistry.extractGroundingHints(sender: input.sender, text: input.text, ocrText: ocrText)
-        if !grounding.isEmpty {
-            sections.append("确定性前置解析线索（供核对机构与精确链接，勿编造）：\n\(grounding.formattedForPrompt())")
+        let resolvedFacts = facts ?? GroundedMessageFacts.extract(input: input, ocrText: ocrText)
+        let promptHints = resolvedFacts.formattedForPrompt()
+        if !promptHints.isEmpty {
+            sections.append("确定性前置解析线索（供核对机构与精确链接，勿编造）：\n\(promptHints)")
         }
         if !input.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             sections.append("原始文本：\n\(input.text)")
@@ -238,7 +245,8 @@ extension AIAnalyzerService {
         input: DealAnalysisInput,
         ocrText: String,
         settings: AppSettings,
-        providerName: String
+        providerName: String,
+        precomputedFacts: GroundedMessageFacts? = nil
     ) -> DealAnalysisResult {
         // Normalize known institution aliases & regional branches via open-world IssuerRegistry
         // while preserving unseen real institutions untouched.
@@ -248,11 +256,14 @@ extension AIAnalyzerService {
         var resolvedDomain = resolved.domain
         var normalizedIssuer = resolved.issuerName
 
-        // Deterministic issuer grounding: if an official SMS shortcode, recognized 【signature】, or QR/link
-        // official bank URL host proves the real institution, override small-model misattribution.
-        let ocrWithQR = Self.combineOCRWithQRPayloads(ocrText: ocrText, detectedQRCodes: detectedQRCodes)
-        let sourceWithSender = "\(input.sender)\n\(input.text)\n\(ocrWithQR)"
-        let groundingHints = IssuerRegistry.extractGroundingHints(sender: input.sender, text: input.text, ocrText: ocrWithQR)
+        // Reuse the single pre-extracted `GroundedMessageFacts` snapshot instead of re-running scattered regex passes.
+        let facts = precomputedFacts ?? GroundedMessageFacts.extract(
+            input: input,
+            ocrText: ocrText,
+            detectedQRCodes: detectedQRCodes
+        )
+        let sourceWithSender = facts.sourceWithSender
+        let groundingHints = facts.issuerHints
         if let grounded = Self.groundedCanonicalIssuer(
             hints: groundingHints,
             sourceWithSender: sourceWithSender,
@@ -612,15 +623,15 @@ extension AIAnalyzerService {
         }
         verification = (filteredEntries, stillHasUnverified)
 
-        let combinedSource = "\(input.text)\n\(ocrText)"
-        let sourceWithoutPublishTimestamps = Self.strippingPublishTimestamps(from: combinedSource)
-        let sourceHasExplicitTime = Self.containsExplicitTimeExpression(in: sourceWithoutPublishTimestamps)
-        let sourceHasDeadlineCue = Self.containsExplicitDeadlineOrMonthCue(in: sourceWithoutPublishTimestamps)
+        let combinedSource = facts.combinedSource
+        let sourceWithoutPublishTimestamps = facts.sourceWithoutPublishTimestamps
+        let sourceHasExplicitTime = facts.hasExplicitTimeExpression
+        let sourceHasDeadlineCue = facts.hasExplicitDeadlineOrMonthCue
         var parsedStart = sourceHasExplicitTime ? Self.parseDateString(startTimeRaw, role: .start) : nil
         var parsedExpire = sourceHasDeadlineCue ? Self.parseDateString(expireTimeRaw, role: .expire) : nil
         // Deterministic explicit-deadline grounding: overrides small-model month-end rounding and prioritizes
         // validity/expiry deadlines over earlier enrollment deadlines; also anchors explicit "今晚/今日" cues.
-        if let explicitDeadline = Self.extractExplicitDeadlineDate(from: sourceWithoutPublishTimestamps, anchorDate: input.receivedAt) {
+        if let explicitDeadline = facts.explicitDeadlineDate {
             if let modelExpire = parsedExpire {
                 if abs(modelExpire.timeIntervalSince(explicitDeadline)) > 2 * 3600 {
                     parsedExpire = explicitDeadline
@@ -660,11 +671,11 @@ extension AIAnalyzerService {
 
         // Guard against small-model false-positive `isCompletionNotice` on ordinary voucher/birthday drops
         // so unrelated active campaigns are never prematurely marked 100% complete.
-        let effectiveIsCompletionNotice = isCompletionNotice && Self.hasExplicitCompletionNoticeCue(in: combinedSource)
+        let effectiveIsCompletionNotice = isCompletionNotice && facts.hasExplicitCompletionNoticeCue
 
         var resolvedOfferKind = OfferKind.fromModelOutput(offerKindRaw)
         let modelTiers = Self.parseTiers(from: tiersSummary)
-        let deterministicTiers = Self.extractDeterministicCampaignTiers(from: combinedSource)
+        let deterministicTiers = facts.deterministicTiers
         let parsedTiers: [CampaignTier] = {
             guard deterministicTiers.count >= 2 else { return modelTiers }
             let modelTargets = modelTiers.compactMap { Self.safeTargetKey($0.targetValue) }
@@ -768,14 +779,21 @@ extension AIAnalyzerService {
             var effectiveTarget = max(cleanTarget, maxTierTarget)
 
             // Deterministic fallback when small on-device models omit `targetValue` (0/-1), omit `progressUnit`,
+            // mistake the reward bonus miles/amount for the threshold (e.g., "乘机满2次赠2000里程" -> 2000 instead of 2),
             // or pick a lower tier despite explicit spend/count thresholds in the raw message.
-            if let fallback = Self.extractDeterministicCampaignTarget(from: combinedSource) {
+            if let fallback = facts.deterministicTarget {
                 if effectiveTarget <= 0 {
                     effectiveTarget = fallback.targetValue
                     unit = fallback.unit
                 } else {
                     if unit == .checklist || (fallback.unit == .usd && unit == .cny && abs(fallback.targetValue - effectiveTarget) < 1e-6) {
                         unit = fallback.unit
+                    } else if fallback.unit == .count && unit == .points && effectiveTarget > fallback.targetValue * 10 {
+                        let rewardClausePattern = "(?:赠|赠送|送|返|奖|获得)\\s*\(Int(effectiveTarget))\\s*(?:里程|积分|积点|分|公里)"
+                        if combinedSource.range(of: rewardClausePattern, options: .regularExpression) != nil {
+                            unit = .count
+                            effectiveTarget = fallback.targetValue
+                        }
                     }
                     if fallback.unit == unit && fallback.targetValue > effectiveTarget && fallback.isMultiTierMax {
                         effectiveTarget = fallback.targetValue

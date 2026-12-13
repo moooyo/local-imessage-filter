@@ -134,6 +134,7 @@ extension AIAnalyzerService {
         input: DealAnalysisInput,
         ocrText: String,
         detectedQRCodes: [DetectedQRCode],
+        facts: GroundedMessageFacts? = nil,
         instructions: String,
         settings: AppSettings,
         skipStage1Triage: Bool = false
@@ -152,8 +153,12 @@ extension AIAnalyzerService {
             providerLabel = "本机 Apple AI"
         }
 
-        let enrichedOCR = Self.combineOCRWithQRPayloads(ocrText: ocrText, detectedQRCodes: detectedQRCodes)
-        let promptBody = buildPromptBody(input: input, ocrText: enrichedOCR, maxOCRChars: 2400)
+        let resolvedFacts = facts ?? GroundedMessageFacts.extract(
+            input: input,
+            ocrText: ocrText,
+            detectedQRCodes: detectedQRCodes
+        )
+        let promptBody = buildPromptBody(input: input, ocrText: resolvedFacts.ocrWithQR, maxOCRChars: 2400, facts: resolvedFacts)
 
         // Stage 1: Ultra-fast Bool-only AI triage for single real-time text messages (~250ms).
         if !skipStage1Triage && input.imageURLs.isEmpty && (input.userHint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
@@ -242,7 +247,8 @@ extension AIAnalyzerService {
                 input: input,
                 ocrText: ocrText,
                 settings: settings,
-                providerName: providerLabel
+                providerName: providerLabel,
+                precomputedFacts: resolvedFacts
             )
         }
 
@@ -290,7 +296,8 @@ extension AIAnalyzerService {
                 input: input,
                 ocrText: ocrText,
                 settings: settings,
-                providerName: providerLabel
+                providerName: providerLabel,
+                precomputedFacts: resolvedFacts
             )
         } else {
             let rewardOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 640)
@@ -333,7 +340,8 @@ extension AIAnalyzerService {
                 input: input,
                 ocrText: ocrText,
                 settings: settings,
-                providerName: providerLabel
+                providerName: providerLabel,
+                precomputedFacts: resolvedFacts
             )
         }
     }
@@ -498,7 +506,7 @@ extension AIAnalyzerService {
     ) async throws -> [(issuer: String, title: String, details: String)] {
         let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
         guard model.isAvailable else { return [] }
-        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 420)
+        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 560)
         let split: AFMOfferSplit = try await respondWithGuardrailFallback(
             model: model,
             instructions: splitInstructions,
@@ -591,6 +599,7 @@ extension AIAnalyzerService {
         input: DealAnalysisInput,
         ocrText: String,
         detectedQRCodes: [DetectedQRCode],
+        facts: GroundedMessageFacts? = nil,
         instructions: String,
         settings: AppSettings
     ) async throws -> DealAnalysisResult {
@@ -606,8 +615,12 @@ extension AIAnalyzerService {
             ])
         }
 
-        let enrichedOCR = Self.combineOCRWithQRPayloads(ocrText: ocrText, detectedQRCodes: detectedQRCodes)
-        let promptBody = buildPromptBody(input: input, ocrText: enrichedOCR)
+        let resolvedFacts = facts ?? GroundedMessageFacts.extract(
+            input: input,
+            ocrText: ocrText,
+            detectedQRCodes: detectedQRCodes
+        )
+        let promptBody = buildPromptBody(input: input, ocrText: resolvedFacts.ocrWithQR, facts: resolvedFacts)
         let session = LanguageModelSession(model: pcc, instructions: instructions)
         let pccOptions = GenerationOptions(samplingMode: .greedy)
         let extracted: AFMDealExtraction
@@ -656,7 +669,8 @@ extension AIAnalyzerService {
             input: input,
             ocrText: ocrText,
             settings: settings,
-            providerName: "Apple 私有云计算"
+            providerName: "Apple 私有云计算",
+            precomputedFacts: resolvedFacts
         )
     }
 }

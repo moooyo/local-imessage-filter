@@ -2199,6 +2199,32 @@ public actor DealRepository {
         }
     }
 
+    /// Loads recent AI feedback records (newest first) for offline evaluation harvesting.
+    public func loadAIFeedbackRecords(limit: Int = 200) async throws -> [AIFeedbackRecord] {
+        guard limit > 0 else { return [] }
+        return try await dbPool.read { db in
+            let rows = try AIFeedbackRow
+                .order(AIFeedbackRow.CodingKeys.updatedAt.desc)
+                .limit(limit)
+                .fetchAll(db)
+            return rows.map { row in
+                AIFeedbackRecord(
+                    id: row.id,
+                    dealID: row.dealID,
+                    snippet: row.snippet,
+                    normalizedText: row.normalizedText,
+                    isDeal: row.isDeal,
+                    issuerName: row.issuerName,
+                    domain: DealDomain(rawValue: row.domain) ?? .bank,
+                    offerKind: OfferKind(rawValue: row.offerKind) ?? .reward,
+                    correctionKind: AIFeedbackCorrectionKind(rawValue: row.correctionKind) ?? .editedMetadata,
+                    createdAt: row.createdAt,
+                    updatedAt: row.updatedAt
+                )
+            }
+        }
+    }
+
     public func retrieveFeedbackExamples(for probeText: String, limit: Int = 2) async throws -> [UserFeedbackExample] {
         guard limit > 0 else { return [] }
         let probeNorm = AIFeedbackRecord.normalize(probeText)

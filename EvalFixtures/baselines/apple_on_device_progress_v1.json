@@ -1,0 +1,223 @@
+{
+  "avgLatencyMs" : 1203.5375119285713,
+  "backend" : "appleOnDevice",
+  "completionAccuracy" : 1,
+  "currentValueAccuracy" : 0.8571428571428571,
+  "diagnostics" : [
+    {
+      "caseID" : "prog_cny_partial_cmb_01",
+      "expectedCurrentValue" : 8500,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 20000,
+      "isInfraError" : false,
+      "latencyMs" : 1404.479625,
+      "passed" : true,
+      "predictedCurrentValue" : 8500,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 20000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_cny_completed_icbc_02",
+      "expectedCurrentValue" : 10680,
+      "expectedIsCompleted" : true,
+      "expectedTargetValue" : 10000,
+      "isInfraError" : false,
+      "latencyMs" : 1141.5709160000001,
+      "passed" : true,
+      "predictedCurrentValue" : 10680,
+      "predictedIsCompleted" : true,
+      "predictedTargetValue" : 10000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_usd_partial_visa_03",
+      "expectedCurrentValue" : 320.5,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 500,
+      "isInfraError" : false,
+      "latencyMs" : 1165.624084,
+      "passed" : true,
+      "predictedCurrentValue" : 320.5,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 500,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_usd_completed_boc_04",
+      "expectedCurrentValue" : 1050,
+      "expectedIsCompleted" : true,
+      "expectedTargetValue" : 1000,
+      "isInfraError" : false,
+      "latencyMs" : 1242.143083,
+      "passed" : true,
+      "predictedCurrentValue" : 1050,
+      "predictedIsCompleted" : true,
+      "predictedTargetValue" : 1000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_count_partial_alipay_05",
+      "expectedCurrentValue" : 4,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 6,
+      "isInfraError" : false,
+      "latencyMs" : 1025.110833,
+      "passed" : true,
+      "predictedCurrentValue" : 4,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 6,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_count_completed_ccb_06",
+      "expectedCurrentValue" : 5,
+      "expectedIsCompleted" : true,
+      "expectedTargetValue" : 5,
+      "isInfraError" : false,
+      "latencyMs" : 1056.517833,
+      "passed" : true,
+      "predictedCurrentValue" : 5,
+      "predictedIsCompleted" : true,
+      "predictedTargetValue" : 5,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_airline_flights_completed_csair_07",
+      "expectedCurrentValue" : 2,
+      "expectedIsCompleted" : true,
+      "expectedTargetValue" : 2,
+      "isInfraError" : false,
+      "latencyMs" : 1129.8788749999999,
+      "passed" : true,
+      "predictedCurrentValue" : 2,
+      "predictedIsCompleted" : true,
+      "predictedTargetValue" : 2,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_airline_flights_partial_cea_08",
+      "expectedCurrentValue" : 1,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 4,
+      "isInfraError" : false,
+      "latencyMs" : 1139.930375,
+      "passed" : true,
+      "predictedCurrentValue" : 1,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 4,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_miles_partial_airchina_09",
+      "expectedCurrentValue" : 6400,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 10000,
+      "isInfraError" : false,
+      "latencyMs" : 1245.50475,
+      "passed" : true,
+      "predictedCurrentValue" : 6400,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 10000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_multitier_intermediate_spdb_10",
+      "expectedCurrentValue" : 8200,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 20000,
+      "isInfraError" : false,
+      "latencyMs" : 1373.545417,
+      "passed" : true,
+      "predictedCurrentValue" : 8200,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 20000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_missing_unparseable_abc_11",
+      "expectedIsCompleted" : false,
+      "isInfraError" : false,
+      "latencyMs" : 1093.87525,
+      "passed" : true,
+      "predictedIsCompleted" : false,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_comma_amount_bocom_12",
+      "expectedCurrentValue" : 12450.5,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 20000,
+      "isInfraError" : false,
+      "latencyMs" : 1306.145709,
+      "passed" : true,
+      "predictedCurrentValue" : 12450.5,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 20000,
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "prog_remaining_only_cgb_13",
+      "expectedCurrentValue" : 5600,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 8000,
+      "isInfraError" : false,
+      "latencyMs" : 1392.795333,
+      "passed" : false,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 8000,
+      "reasons" : [
+        "currentValue missing: expected 5600.0, got nil"
+      ]
+    },
+    {
+      "caseID" : "prog_percentage_only_pingan_14",
+      "expectedCurrentValue" : 6500,
+      "expectedIsCompleted" : false,
+      "expectedTargetValue" : 10000,
+      "isInfraError" : false,
+      "latencyMs" : 1132.403084,
+      "passed" : false,
+      "predictedCurrentValue" : 65,
+      "predictedIsCompleted" : false,
+      "predictedTargetValue" : 10000,
+      "reasons" : [
+        "currentValue mismatch: expected 6500.0, got 65.0"
+      ]
+    }
+  ],
+  "evaluatedCases" : 14,
+  "exactAllFieldsRate" : 0.8571428571428571,
+  "generatedAt" : "2026-12-13T10:58:52Z",
+  "infraErrorCount" : 0,
+  "infraErrorRate" : 0,
+  "p50LatencyMs" : 1153.5975,
+  "p95LatencyMs" : 1396.8848352,
+  "reportType" : "progress",
+  "targetValueAccuracy" : 1,
+  "totalCases" : 14
+}

@@ -22,6 +22,8 @@ public struct DealRadarEvalMain {
             runSanitizeImage(args: rest)
         case "diff":
             runDiff(args: rest)
+        case "harvest":
+            await runHarvest(args: rest)
         case "run":
             await runEval(args: rest)
         case "-h", "--help", "help":
@@ -69,6 +71,62 @@ public struct DealRadarEvalMain {
                 )
                 print("Fixture (multi_offer): \(url.path)")
                 print("Total cases: \(summary.totalCases) (0-offer: \(summary.zeroOfferCases), 1-offer: \(summary.singleOfferCases), 2+ offers: \(summary.multiOfferCases), expected offers: \(summary.totalExpectedOffers))")
+                if !summary.duplicateIDs.isEmpty {
+                    printError("Duplicate case IDs: \(summary.duplicateIDs.joined(separator: ", "))")
+                }
+                for leak in summary.piiLeaks {
+                    printError("PII leak: \(leak)")
+                }
+                for err in summary.schemaErrors {
+                    printError("Schema error: \(err)")
+                }
+                for warning in summary.warnings {
+                    print("Warning: \(warning)")
+                }
+                if !summary.isValid {
+                    exit(1)
+                }
+                print("Validation PASSED.")
+                return
+            }
+
+            if detectedKind == .grayZone {
+                let cases = try EvalFixtureLoader.loadGrayZoneCases(from: url)
+                let summary = EvalFixtureLoader.validateGrayZone(cases)
+                print("Fixture (gray_zone): \(url.path)")
+                print("Total cases: \(summary.totalCases) (same-offer positive: \(summary.positiveCases), distinct negative: \(summary.negativeCases))")
+                if !summary.duplicateIDs.isEmpty {
+                    printError("Duplicate case IDs: \(summary.duplicateIDs.joined(separator: ", "))")
+                }
+                for leak in summary.piiLeaks {
+                    printError("PII leak: \(leak)")
+                }
+                for err in summary.schemaErrors {
+                    printError("Schema error: \(err)")
+                }
+                for warning in summary.warnings {
+                    print("Warning: \(warning)")
+                }
+                if !summary.isValid {
+                    exit(1)
+                }
+                print("Validation PASSED.")
+                return
+            }
+
+            if detectedKind == .progress {
+                let cases = try EvalFixtureLoader.loadProgressCases(from: url)
+                let summary = EvalFixtureLoader.validateProgress(
+                    cases,
+                    fixtureDirectory: fixtureDir,
+                    auditImages: auditImages
+                )
+                print("Fixture (progress): \(url.path)")
+                print("Total cases: \(summary.totalCases) (completed: \(summary.completedCases), in-progress: \(summary.inProgressCases), missing-value: \(summary.missingValueCases))")
+                print("Units:")
+                for unit in ProgressUnit.allCases where summary.unitCounts[unit, default: 0] > 0 {
+                    print("  - \(unit.rawValue): \(summary.unitCounts[unit, default: 0])")
+                }
                 if !summary.duplicateIDs.isEmpty {
                     printError("Duplicate case IDs: \(summary.duplicateIDs.joined(separator: ", "))")
                 }
@@ -146,6 +204,30 @@ public struct DealRadarEvalMain {
                 let cases = try EvalFixtureLoader.loadMultiOfferCases(from: url)
                 let result = EvalScorer.runMultiOfferSelfCheck(cases: cases)
                 print("Multi-Offer Self-Check on \(url.lastPathComponent) (\(cases.count) cases):")
+                print("  Oracle (gold) pass      : \(result.oraclePassed ? "PASS" : "FAIL")")
+                print("  Null baseline rejected  : \(result.nullBaselineRejected ? "PASS" : "FAIL")")
+                for issue in result.issues {
+                    printError("  - \(issue)")
+                }
+                exit(result.passed ? 0 : 1)
+            }
+
+            if kind == .grayZone {
+                let cases = try EvalFixtureLoader.loadGrayZoneCases(from: url)
+                let result = EvalScorer.runGrayZoneSelfCheck(cases: cases)
+                print("Gray-Zone Self-Check on \(url.lastPathComponent) (\(cases.count) cases):")
+                print("  Oracle (gold) pass      : \(result.oraclePassed ? "PASS" : "FAIL")")
+                print("  Null baseline rejected  : \(result.nullBaselineRejected ? "PASS" : "FAIL")")
+                for issue in result.issues {
+                    printError("  - \(issue)")
+                }
+                exit(result.passed ? 0 : 1)
+            }
+
+            if kind == .progress {
+                let cases = try EvalFixtureLoader.loadProgressCases(from: url)
+                let result = EvalScorer.runProgressSelfCheck(cases: cases)
+                print("Progress Self-Check on \(url.lastPathComponent) (\(cases.count) cases):")
                 print("  Oracle (gold) pass      : \(result.oraclePassed ? "PASS" : "FAIL")")
                 print("  Null baseline rejected  : \(result.nullBaselineRejected ? "PASS" : "FAIL")")
                 for issue in result.issues {
@@ -297,6 +379,18 @@ public struct DealRadarEvalMain {
                 let diffResult = RegressionDiffer.diffMultiOffer(baseline: baseline, candidate: candidate)
                 printDiff(baselineBackend: baseline.backend, candidateBackend: candidate.backend, suiteLabel: "Multi-Offer", diffResult: diffResult)
                 exit(diffResult.passed ? 0 : 1)
+            case "gray_zone":
+                let baseline = try EvalFixtureLoader.loadGrayZoneReport(from: baselineURL)
+                let candidate = try EvalFixtureLoader.loadGrayZoneReport(from: candidateURL)
+                let diffResult = RegressionDiffer.diffGrayZone(baseline: baseline, candidate: candidate)
+                printDiff(baselineBackend: baseline.backend, candidateBackend: candidate.backend, suiteLabel: "Gray-Zone Dedup", diffResult: diffResult)
+                exit(diffResult.passed ? 0 : 1)
+            case "progress":
+                let baseline = try EvalFixtureLoader.loadProgressReport(from: baselineURL)
+                let candidate = try EvalFixtureLoader.loadProgressReport(from: candidateURL)
+                let diffResult = RegressionDiffer.diffProgress(baseline: baseline, candidate: candidate)
+                printDiff(baselineBackend: baseline.backend, candidateBackend: candidate.backend, suiteLabel: "Progress Update", diffResult: diffResult)
+                exit(diffResult.passed ? 0 : 1)
             default:
                 let baseline = try EvalFixtureLoader.loadReport(from: baselineURL)
                 let candidate = try EvalFixtureLoader.loadReport(from: candidateURL)
@@ -384,7 +478,7 @@ public struct DealRadarEvalMain {
         }
 
         guard let fixturePath else {
-            printError("Usage: DealRadarEval run --fixture <path> [--suite extraction|triage|multi_offer|all] [--backend appleOnDevice|applePCC|cloudAPI] [--output <report.json>]")
+            printError("Usage: DealRadarEval run --fixture <path> [--suite extraction|triage|multi_offer|gray_zone|progress|all] [--backend appleOnDevice|applePCC|cloudAPI] [--output <report.json>]")
             exit(1)
         }
 
@@ -401,11 +495,16 @@ public struct DealRadarEvalMain {
             resolvedSuite = suiteRaw
         } else {
             let detected = (try? EvalFixtureLoader.detectFixtureKind(at: fixtureURL)) ?? .extraction
-            resolvedSuite = detected == .multiOffer ? "multi_offer" : "extraction"
+            switch detected {
+            case .multiOffer: resolvedSuite = "multi_offer"
+            case .grayZone: resolvedSuite = "gray_zone"
+            case .progress: resolvedSuite = "progress"
+            case .extraction: resolvedSuite = "extraction"
+            }
         }
 
-        guard ["extraction", "triage", "multi_offer", "all"].contains(resolvedSuite) else {
-            printError("Invalid --suite value '\(resolvedSuite)'. Expected extraction, triage, multi_offer, or all.")
+        guard ["extraction", "triage", "multi_offer", "gray_zone", "progress", "all"].contains(resolvedSuite) else {
+            printError("Invalid --suite value '\(resolvedSuite)'. Expected extraction, triage, multi_offer, gray_zone, progress, or all.")
             exit(1)
         }
 
@@ -428,6 +527,39 @@ public struct DealRadarEvalMain {
         // Multi-offer suite
         if resolvedSuite == "multi_offer" {
             await runMultiOfferSuite(
+                fixtureURL: fixtureURL,
+                fixtureDir: fixtureDir,
+                analyzer: analyzer,
+                settings: settings,
+                engineMode: engineMode,
+                backendLabel: backendLabel,
+                concurrency: concurrency,
+                outputPath: outputPath,
+                baselinePath: baselinePath,
+                clock: clock
+            )
+            return
+        }
+
+        // Gray-zone deduplication suite
+        if resolvedSuite == "gray_zone" {
+            await runGrayZoneSuite(
+                fixtureURL: fixtureURL,
+                analyzer: analyzer,
+                settings: settings,
+                engineMode: engineMode,
+                backendLabel: backendLabel,
+                concurrency: concurrency,
+                outputPath: outputPath,
+                baselinePath: baselinePath,
+                clock: clock
+            )
+            return
+        }
+
+        // Campaign progress update suite
+        if resolvedSuite == "progress" {
+            await runProgressSuite(
                 fixtureURL: fixtureURL,
                 fixtureDir: fixtureDir,
                 analyzer: analyzer,
@@ -843,6 +975,284 @@ public struct DealRadarEvalMain {
         }
     }
 
+    private static func runGrayZoneSuite(
+        fixtureURL: URL,
+        analyzer: AIAnalyzerService,
+        settings: AppSettings,
+        engineMode: AIEngineMode,
+        backendLabel: String,
+        concurrency: Int,
+        outputPath: String?,
+        baselinePath: String?,
+        clock: ContinuousClock
+    ) async {
+        let cases: [GrayZoneEvalCase]
+        do {
+            cases = try EvalFixtureLoader.loadGrayZoneCases(from: fixtureURL)
+        } catch {
+            printError("Failed to load gray_zone fixture: \(error.localizedDescription)")
+            exit(1)
+        }
+
+        var settingsSnapshot = settings
+        settingsSnapshot.aiEngineMode = engineMode
+        let effectiveConcurrency = (engineMode == .cloudAPI) ? concurrency : 1
+        let wallStart = clock.now
+        print("Running \(cases.count) gray_zone cases on backend '\(backendLabel)' (concurrency=\(effectiveConcurrency))...")
+
+        var ordered = Array<GrayZoneEvalPrediction?>(repeating: nil, count: cases.count)
+        let frozenSettings = settingsSnapshot
+        await withTaskGroup(of: (Int, GrayZoneEvalPrediction).self) { group in
+            var nextIndex = 0
+            func enqueueNext() {
+                guard nextIndex < cases.count else { return }
+                let idx = nextIndex
+                let evalCase = cases[idx]
+                nextIndex += 1
+                group.addTask {
+                    let existingItem = evalCase.existing.toDealItem()
+                    let candidateItem = evalCase.candidate.toDealItem()
+                    let start = clock.now
+                    let isSame = await analyzer.judgeSameOffer(
+                        candidate: candidateItem,
+                        existing: existingItem,
+                        settings: frozenSettings
+                    )
+                    let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
+                    return (idx, GrayZoneEvalPrediction(caseID: evalCase.id, predictedSameOffer: isSame, latencyMs: latencyMs))
+                }
+            }
+            for _ in 0..<min(effectiveConcurrency, cases.count) {
+                enqueueNext()
+            }
+            for await (idx, pred) in group {
+                ordered[idx] = pred
+                enqueueNext()
+            }
+        }
+
+        let wallSec = durationToMilliseconds(wallStart.duration(to: clock.now)) / 1000.0
+        print(String(format: "  Wall-clock total: %.1f s (effective %.2f s/case)", wallSec, wallSec / Double(max(1, cases.count))))
+
+        let predictions = ordered.compactMap { $0 }
+        let report = EvalScorer.scoreGrayZone(cases: cases, predictions: predictions, backend: backendLabel)
+        printGrayZoneSummary(report)
+
+        if let outputPath {
+            let outURL = URL(fileURLWithPath: outputPath)
+            do {
+                try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try EvalFixtureLoader.writeGrayZoneReport(report, to: outURL)
+                print("Gray-zone report written to \(outURL.path)")
+            } catch {
+                printError("Failed to write gray-zone report: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+
+        if let baselinePath {
+            do {
+                let baseline = try EvalFixtureLoader.loadGrayZoneReport(from: URL(fileURLWithPath: baselinePath))
+                let diffResult = RegressionDiffer.diffGrayZone(baseline: baseline, candidate: report)
+                print("")
+                printDiff(baselineBackend: baseline.backend, candidateBackend: report.backend, suiteLabel: "Gray-Zone Dedup", diffResult: diffResult)
+                if !diffResult.passed {
+                    exit(1)
+                }
+            } catch {
+                printError("Failed to load gray-zone baseline: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+    }
+
+    private static func runProgressSuite(
+        fixtureURL: URL,
+        fixtureDir: URL,
+        analyzer: AIAnalyzerService,
+        settings: AppSettings,
+        engineMode: AIEngineMode,
+        backendLabel: String,
+        concurrency: Int,
+        outputPath: String?,
+        baselinePath: String?,
+        clock: ContinuousClock
+    ) async {
+        let cases: [ProgressEvalCase]
+        do {
+            cases = try EvalFixtureLoader.loadProgressCases(from: fixtureURL)
+        } catch {
+            printError("Failed to load progress fixture: \(error.localizedDescription)")
+            exit(1)
+        }
+
+        var settingsSnapshot = settings
+        settingsSnapshot.aiEngineMode = engineMode
+        let effectiveConcurrency = (engineMode == .cloudAPI) ? concurrency : 1
+        let wallStart = clock.now
+        print("Running \(cases.count) progress cases on backend '\(backendLabel)' (concurrency=\(effectiveConcurrency))...")
+
+        var ordered = Array<ProgressEvalPrediction?>(repeating: nil, count: cases.count)
+        let frozenSettings = settingsSnapshot
+        await withTaskGroup(of: (Int, ProgressEvalPrediction).self) { group in
+            var nextIndex = 0
+            func enqueueNext() {
+                guard nextIndex < cases.count else { return }
+                let idx = nextIndex
+                let evalCase = cases[idx]
+                nextIndex += 1
+                group.addTask {
+                    let campaignDeal = evalCase.campaign.toDealItem()
+                    let imageURLs = evalCase.imageRelativePaths.map {
+                        EvalFixtureLoader.resolveImageURL(relativePath: $0, fixtureDirectory: fixtureDir)
+                    }
+                    let start = clock.now
+                    do {
+                        let result = try await analyzer.analyzeProgressUpdate(
+                            campaign: campaignDeal,
+                            text: evalCase.text,
+                            imageURLs: imageURLs,
+                            settings: frozenSettings
+                        )
+                        let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
+                        return (idx, ProgressEvalPrediction(caseID: evalCase.id, result: result, latencyMs: latencyMs))
+                    } catch {
+                        let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
+                        return (idx, ProgressEvalPrediction(
+                            caseID: evalCase.id,
+                            latencyMs: latencyMs,
+                            errorMessage: error.localizedDescription
+                        ))
+                    }
+                }
+            }
+            for _ in 0..<min(effectiveConcurrency, cases.count) {
+                enqueueNext()
+            }
+            for await (idx, pred) in group {
+                ordered[idx] = pred
+                enqueueNext()
+            }
+        }
+
+        let wallSec = durationToMilliseconds(wallStart.duration(to: clock.now)) / 1000.0
+        print(String(format: "  Wall-clock total: %.1f s (effective %.2f s/case)", wallSec, wallSec / Double(max(1, cases.count))))
+
+        let predictions = ordered.compactMap { $0 }
+        let report = EvalScorer.scoreProgress(cases: cases, predictions: predictions, backend: backendLabel)
+        printProgressSummary(report)
+
+        if let outputPath {
+            let outURL = URL(fileURLWithPath: outputPath)
+            do {
+                try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try EvalFixtureLoader.writeProgressReport(report, to: outURL)
+                print("Progress report written to \(outURL.path)")
+            } catch {
+                printError("Failed to write progress report: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+
+        if let baselinePath {
+            do {
+                let baseline = try EvalFixtureLoader.loadProgressReport(from: URL(fileURLWithPath: baselinePath))
+                let diffResult = RegressionDiffer.diffProgress(baseline: baseline, candidate: report)
+                print("")
+                printDiff(baselineBackend: baseline.backend, candidateBackend: report.backend, suiteLabel: "Progress Update", diffResult: diffResult)
+                if !diffResult.passed {
+                    exit(1)
+                }
+            } catch {
+                printError("Failed to load progress baseline: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+    }
+
+    private static func runHarvest(args: [String]) async {
+        var dbPath: String?
+        var outputPath: String?
+        var limit = 200
+        var dedupPaths: [String] = []
+
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            func requireValue(_ flag: String) -> String {
+                guard i + 1 < args.count else {
+                    printError("Missing value for \(flag)")
+                    exit(1)
+                }
+                let val = args[i + 1]
+                i += 2
+                return val
+            }
+            switch arg {
+            case "--db":
+                dbPath = requireValue(arg)
+            case "--output", "-o":
+                outputPath = requireValue(arg)
+            case "--limit":
+                let raw = requireValue(arg)
+                guard let parsed = Int(raw), parsed > 0 else {
+                    printError("Invalid --limit value '\(raw)'. Expected positive integer.")
+                    exit(1)
+                }
+                limit = parsed
+            case "--dedup-against":
+                dedupPaths.append(requireValue(arg))
+            default:
+                printError("Unknown option for harvest: \(arg)")
+                exit(1)
+            }
+        }
+
+        guard let outputPath else {
+            printError("Usage: DealRadarEval harvest [--db <path>] --output <draft.jsonl> [--limit N] [--dedup-against <existing.jsonl>...]")
+            exit(1)
+        }
+
+        do {
+            let dbURL: URL
+            if let dbPath {
+                dbURL = URL(fileURLWithPath: dbPath)
+                guard FileManager.default.fileExists(atPath: dbURL.path) else {
+                    printError("Database not found at \(dbURL.path)")
+                    exit(1)
+                }
+            } else {
+                dbURL = try DatabaseContainer.defaultDatabaseURL()
+            }
+
+            let repository = try DealRepository(databaseURL: dbURL)
+            let dedupURLs = dedupPaths.map { URL(fileURLWithPath: $0) }
+            let result = try await EvalHarvester.harvestFromRepository(
+                repository,
+                limit: limit,
+                dedupAgainstURLs: dedupURLs
+            )
+
+            let outURL = URL(fileURLWithPath: outputPath)
+            try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try EvalFixtureLoader.writeExtractionCases(result.cases, to: outURL)
+
+            print("Harvest Summary (db=\(dbURL.path))")
+            print("  Feedback records read : \(result.totalRecordsRead)")
+            print("  Harvested draft cases : \(result.cases.count)")
+            print("  Skipped duplicates    : \(result.skippedDuplicateCount)")
+            print("  Skipped empty         : \(result.skippedEmptyCount)")
+            print("  Skipped residual PII  : \(result.skippedResidualPIICount)")
+            for detail in result.residualPIIDetails {
+                printError("  [PII skipped] \(detail)")
+            }
+            print("Draft fixture written to \(outURL.path)")
+        } catch {
+            printError("Harvest failed: \(error.localizedDescription)")
+            exit(1)
+        }
+    }
+
     // MARK: - Formatting Helpers
 
     private static func makeBackendLabel(
@@ -950,6 +1360,40 @@ public struct DealRadarEvalMain {
         }
     }
 
+    private static func printGrayZoneSummary(_ report: GrayZoneMetricsReport) {
+        print("Gray-Zone Dedup Summary [\(report.backend)]")
+        print("  Cases: \(report.evaluatedCases)/\(report.totalCases) (TP=\(report.truePositives), FP=\(report.falsePositives), TN=\(report.trueNegatives), FN=\(report.falseNegatives), InfraErr=\(report.infraErrorCount))")
+        print(String(format: "  Precision / Recall / F1        : %.4f / %.4f / %.4f", report.precision, report.recall, report.f1))
+        print(String(format: "  False Merge Rate (FP/(TN+FP))  : %.4f", report.falseMergeRate))
+        print(String(format: "  Latency (avg / p50 / p95)      : %.1f / %.1f / %.1f ms", report.avgLatencyMs, report.p50LatencyMs, report.p95LatencyMs))
+
+        let failedCases = report.diagnostics.filter { !$0.passed }
+        if !failedCases.isEmpty {
+            print("Failed cases (\(failedCases.count)):")
+            for diag in failedCases {
+                print("  - \(diag.caseID): \(diag.reasons.joined(separator: "; "))")
+            }
+        }
+    }
+
+    private static func printProgressSummary(_ report: ProgressMetricsReport) {
+        print("Progress Update Summary [\(report.backend)]")
+        print("  Cases: \(report.evaluatedCases)/\(report.totalCases) (InfraErr=\(report.infraErrorCount))")
+        print("  Current Value Accuracy         : \(fmtOpt(report.currentValueAccuracy))")
+        print("  Target Value Accuracy          : \(fmtOpt(report.targetValueAccuracy))")
+        print(String(format: "  Completion Accuracy            : %.4f", report.completionAccuracy))
+        print(String(format: "  Exact All-Fields Rate          : %.4f", report.exactAllFieldsRate))
+        print(String(format: "  Latency (avg / p50 / p95)      : %.1f / %.1f / %.1f ms", report.avgLatencyMs, report.p50LatencyMs, report.p95LatencyMs))
+
+        let failedCases = report.diagnostics.filter { !$0.passed }
+        if !failedCases.isEmpty {
+            print("Failed cases (\(failedCases.count)):")
+            for diag in failedCases {
+                print("  - \(diag.caseID): \(diag.reasons.joined(separator: "; "))")
+            }
+        }
+    }
+
     private static func printDiff(
         baselineBackend: String,
         candidateBackend: String,
@@ -1007,7 +1451,8 @@ public struct DealRadarEvalMain {
           DealRadarEval sanitize <text>
           DealRadarEval sanitize-image <input...> --output <file|dir> [--redact-all-qr] [--keep-urls]
           DealRadarEval diff <baseline.json> <candidate.json>
-          DealRadarEval run --fixture <path> [--suite extraction|triage|multi_offer|all] [--backend appleOnDevice|applePCC|cloudAPI] [--provider <name>] [--base-url <url>] [--model <name>] [--concurrency N] [--reasoning-effort <level>] [--thinking-budget N] [--output <report.json>] [--baseline <baseline.json>] [--triage-output <triage.json>] [--triage-baseline <triage-baseline.json>] [--record-cache <cache.jsonl>] [--replay-cache <cache.jsonl>]
+          DealRadarEval harvest [--db <path>] --output <draft.jsonl> [--limit N] [--dedup-against <existing.jsonl>...]
+          DealRadarEval run --fixture <path> [--suite extraction|triage|multi_offer|gray_zone|progress|all] [--backend appleOnDevice|applePCC|cloudAPI] [--provider <name>] [--base-url <url>] [--model <name>] [--concurrency N] [--reasoning-effort <level>] [--thinking-budget N] [--output <report.json>] [--baseline <baseline.json>] [--triage-output <triage.json>] [--triage-baseline <triage-baseline.json>] [--record-cache <cache.jsonl>] [--replay-cache <cache.jsonl>]
         """
         print(usage)
     }
