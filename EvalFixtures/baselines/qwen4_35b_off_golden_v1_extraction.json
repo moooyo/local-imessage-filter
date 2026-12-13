@@ -1,11 +1,11 @@
 {
   "actionHallucinationRate" : 0,
   "actionRecall" : 1,
-  "avgLatencyMs" : 10471.554048564707,
+  "avgLatencyMs" : 6376.494531917646,
   "backend" : "cloudAPI:Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP(off)",
   "campaignKeywordsAccuracy" : 0.9333333333333333,
   "campaignRecurrenceAccuracy" : 1,
-  "campaignTargetAccuracy" : 0.92,
+  "campaignTargetAccuracy" : 0.96,
   "campaignTiersF1" : 1,
   "completionHintAccuracy" : 1,
   "completionNoticeF1" : 1,
@@ -17,7 +17,7 @@
       "caseID" : "bank_campaign_multitier_01",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 34847.356791,
+      "latencyMs" : 8808.526792,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -28,7 +28,7 @@
       "caseID" : "bank_campaign_monthly_02",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 26475.552792,
+      "latencyMs" : 7080.040084,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -39,7 +39,7 @@
       "caseID" : "bank_campaign_weekly_03",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 25042.892459,
+      "latencyMs" : 7187.867541,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -50,7 +50,7 @@
       "caseID" : "bank_reward_voucher_04",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 29443.884125,
+      "latencyMs" : 6365.509583,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -61,7 +61,7 @@
       "caseID" : "bank_reward_completion_05",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 13671.699333,
+      "latencyMs" : 7840.357084,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -72,7 +72,7 @@
       "caseID" : "card_campaign_usd_06",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10756.632333,
+      "latencyMs" : 8477.84725,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -83,7 +83,7 @@
       "caseID" : "card_campaign_amex_07",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 12340.137959,
+      "latencyMs" : 8223.644209,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -94,7 +94,7 @@
       "caseID" : "card_reward_unionpay_08",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 9893.356584,
+      "latencyMs" : 6829.302667,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -105,7 +105,7 @@
       "caseID" : "payment_campaign_alipay_09",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11689.916334,
+      "latencyMs" : 8151.52025,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -116,7 +116,7 @@
       "caseID" : "payment_reward_completion_10",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11238.523709,
+      "latencyMs" : 6833.584125,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -127,7 +127,7 @@
       "caseID" : "payment_reward_wechat_11",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10106.66625,
+      "latencyMs" : 6888.419541,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -138,7 +138,7 @@
       "caseID" : "payment_reward_unionpayapp_12",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 9490.206042,
+      "latencyMs" : 6873.812167,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -149,7 +149,7 @@
       "caseID" : "airline_campaign_airchina_13",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11110.148458,
+      "latencyMs" : 7541.052708,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -160,7 +160,7 @@
       "caseID" : "airline_reward_csair_14",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11911.458041,
+      "latencyMs" : 8187.88475,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -171,7 +171,7 @@
       "caseID" : "airline_reward_ceair_15",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 9175.339667,
+      "latencyMs" : 5706.338042,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -182,7 +182,7 @@
       "caseID" : "neg_otp_16",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 4802.202292,
+      "latencyMs" : 3705.082667,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -193,7 +193,7 @@
       "caseID" : "neg_debit_alert_17",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 1.106708,
+      "latencyMs" : 1.022667,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -204,7 +204,7 @@
       "caseID" : "neg_express_pickup_18",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 6876.452542,
+      "latencyMs" : 4519.183709,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -215,7 +215,7 @@
       "caseID" : "neg_points_burn_19",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 11271.457875,
+      "latencyMs" : 4445.174458,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -226,7 +226,7 @@
       "caseID" : "neg_retail_mall_ad_20",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 8014.242417,
+      "latencyMs" : 5265.552459,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -237,7 +237,7 @@
       "caseID" : "bank_rel_tonight_21",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11780.248125,
+      "latencyMs" : 6797.977292,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -248,7 +248,7 @@
       "caseID" : "bank_rel_implicit_month_22",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10776.212459,
+      "latencyMs" : 6335.70925,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -259,7 +259,7 @@
       "caseID" : "bank_rel_month_end_23",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 9283.902042,
+      "latencyMs" : 5824.338958,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -270,7 +270,7 @@
       "caseID" : "bank_undated_publish_ts_24",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 6878.215333,
+      "latencyMs" : 5489.34375,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -281,7 +281,7 @@
       "caseID" : "bank_regional_sz_abc_25",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 8514.548709,
+      "latencyMs" : 5420.216,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -292,7 +292,7 @@
       "caseID" : "bank_regional_sz_cib_26",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11879.093125,
+      "latencyMs" : 7898.546625,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -303,7 +303,7 @@
       "caseID" : "bank_gateway_infix_no_bracket_27",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 9278.267083,
+      "latencyMs" : 6635.939333,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -314,7 +314,7 @@
       "caseID" : "bank_cobrand_payment_channel_28",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 12204.159041,
+      "latencyMs" : 10539.446542,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -325,7 +325,7 @@
       "caseID" : "bank_partner_dragonpass_29",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11728.876,
+      "latencyMs" : 9201.542541,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -336,7 +336,7 @@
       "caseID" : "card_mastercard_canonical_30",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 12011.310375,
+      "latencyMs" : 9523.582709,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -347,7 +347,7 @@
       "caseID" : "card_jcb_reward_31",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11086.226,
+      "latencyMs" : 8369.814583,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -358,7 +358,7 @@
       "caseID" : "bank_limit_1_count_vs_spend_32",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10643.182167,
+      "latencyMs" : 9723.001208,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -369,7 +369,7 @@
       "caseID" : "bank_multitier_wan_unit_33",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10846.234167,
+      "latencyMs" : 11029.311083,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -380,7 +380,7 @@
       "caseID" : "bank_enroll_deadline_vs_expiry_34",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11003.016,
+      "latencyMs" : 7616.791959,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -391,7 +391,7 @@
       "caseID" : "airline_campaign_miles_target_35",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 13024.075917,
+      "latencyMs" : 7777.2125,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -402,7 +402,7 @@
       "caseID" : "airline_reward_miles_expiry_36",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10318.313875,
+      "latencyMs" : 7485.276792,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -413,7 +413,7 @@
       "caseID" : "bank_net_positive_points_bonus_37",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11646.48525,
+      "latencyMs" : 7461.57425,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -424,7 +424,7 @@
       "caseID" : "bank_zero_interest_cashback_38",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 13997.044583,
+      "latencyMs" : 7933.009834,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -435,7 +435,7 @@
       "caseID" : "bank_non_completion_past_month_39",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10217.393875,
+      "latencyMs" : 7273.8445,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -446,7 +446,7 @@
       "caseID" : "payment_symbol_passphrase_40",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10631.110167,
+      "latencyMs" : 6001.954583,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -457,7 +457,7 @@
       "caseID" : "payment_campaign_daily_41",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11812.61075,
+      "latencyMs" : 6434.435416,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -468,7 +468,7 @@
       "caseID" : "bank_campaign_checklist_42",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11033.590459,
+      "latencyMs" : 6764.69375,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -479,7 +479,7 @@
       "caseID" : "neg_new_card_apply_gift_43",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 8649.820875,
+      "latencyMs" : 5410.959584,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -490,7 +490,7 @@
       "caseID" : "neg_card_upgrade_44",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 8426.998583,
+      "latencyMs" : 5187.162458,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -501,7 +501,7 @@
       "caseID" : "neg_credit_limit_increase_45",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 7320.941625,
+      "latencyMs" : 5810.927875,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -512,7 +512,7 @@
       "caseID" : "neg_installment_discount_46",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 9197.055166,
+      "latencyMs" : 6053.0265,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -523,7 +523,7 @@
       "caseID" : "neg_cash_loan_preapproval_47",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 6150.913042,
+      "latencyMs" : 5091.637083,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -534,7 +534,7 @@
       "caseID" : "neg_enrollment_receipt_48",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 6859.1470420000005,
+      "latencyMs" : 5213.879792,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -545,7 +545,7 @@
       "caseID" : "neg_enrollment_receipt_49",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 6955.539833,
+      "latencyMs" : 4932.428,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -556,7 +556,7 @@
       "caseID" : "neg_auto_credited_50",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 7557.430417,
+      "latencyMs" : 4930.326166,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -567,7 +567,7 @@
       "caseID" : "neg_auto_credited_51",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 6623.476625,
+      "latencyMs" : 6233.86975,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -578,7 +578,7 @@
       "caseID" : "neg_insurance_suhuibao_52",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 8648.984167,
+      "latencyMs" : 6286.955417,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -589,7 +589,7 @@
       "caseID" : "neg_wealth_fund_53",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 5901.8635,
+      "latencyMs" : 5160.124125,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -600,7 +600,7 @@
       "caseID" : "neg_phishing_unseen_sig_54",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 9372.084625,
+      "latencyMs" : 5717.3622080000005,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -611,7 +611,7 @@
       "caseID" : "neg_nontarget_hotel_55",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 10623.942625,
+      "latencyMs" : 6325.169166,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -622,7 +622,7 @@
       "caseID" : "neg_nontarget_telecom_56",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 7221.546625,
+      "latencyMs" : 4533.962208,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -633,7 +633,7 @@
       "caseID" : "neg_retail_meituan_waimai_57",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 7866.229666,
+      "latencyMs" : 4524.423875,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -644,7 +644,7 @@
       "caseID" : "neg_statement_repayment_58",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 0.496417,
+      "latencyMs" : 0.594834,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -655,7 +655,7 @@
       "caseID" : "neg_points_burn_unseen_goods_59",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 10940.710041,
+      "latencyMs" : 4436.404792,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -666,7 +666,7 @@
       "caseID" : "neg_retail_douyin_mall_60",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 8554.773958,
+      "latencyMs" : 5564.505875,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -677,7 +677,7 @@
       "caseID" : "wx_funding_octopus_boc_61",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11766.190625,
+      "latencyMs" : 7040.001209,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -688,7 +688,7 @@
       "caseID" : "wx_funding_icbc_alipay_62",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10391.388333,
+      "latencyMs" : 6913.742833,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -699,7 +699,7 @@
       "caseID" : "wx_openworld_nbcb_alipay_63",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10980.153667,
+      "latencyMs" : 5444.33275,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -710,7 +710,7 @@
       "caseID" : "wx_cobrand_pab_mastercard_64",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11294.355833,
+      "latencyMs" : 6700.660792,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -721,7 +721,7 @@
       "caseID" : "wx_alipayhk_crossborder_65",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 12020.2035,
+      "latencyMs" : 6353.194,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -732,7 +732,7 @@
       "caseID" : "wx_traditional_hsbc_hk_66",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10273.800625,
+      "latencyMs" : 8350.5655,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -743,7 +743,7 @@
       "caseID" : "wx_pairing_text_card_ccb_67",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 12149.118875,
+      "latencyMs" : 6159.649667,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -754,7 +754,7 @@
       "caseID" : "wx_crossyear_q4_to_q1_68",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 14780.424542,
+      "latencyMs" : 8548.5165,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -765,7 +765,7 @@
       "caseID" : "wx_spend_task_promote_campaign_69",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11799.279042,
+      "latencyMs" : 6397.149042,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -776,7 +776,7 @@
       "caseID" : "wx_wechatpay_coupon_expiry_70",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10872.535334,
+      "latencyMs" : 6167.269042,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -787,7 +787,7 @@
       "caseID" : "wx_neg_wechatpay_receipt_71",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 0.124958,
+      "latencyMs" : 0.571833,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -798,7 +798,7 @@
       "caseID" : "wx_neg_gray_market_scalper_72",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 8700.633458,
+      "latencyMs" : 5060.445167,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -809,7 +809,7 @@
       "caseID" : "wx_neg_social_boost_spam_73",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 7613.26175,
+      "latencyMs" : 5364.602084,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -820,7 +820,7 @@
       "caseID" : "wx_neg_ultrashort_fragment_74",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 5057.531625,
+      "latencyMs" : 4236.86175,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -831,7 +831,7 @@
       "caseID" : "wx_neg_unbranded_aum_ranking_75",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 11928.374375,
+      "latencyMs" : 4925.609709,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -842,7 +842,7 @@
       "caseID" : "wx_neg_telecom_roaming_76",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 6551.508459,
+      "latencyMs" : 4811.990917,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -853,7 +853,7 @@
       "caseID" : "wx_slang_abc_hb04_neigou_77",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 16997.95075,
+      "latencyMs" : 10445.372083,
       "passed" : false,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -865,7 +865,7 @@
       "caseID" : "wx_url_only_pingan_78",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 10114.437083,
+      "latencyMs" : 7157.01,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -876,11 +876,10 @@
       "caseID" : "wx_alias_welab_bank_79",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 11625.062584,
+      "latencyMs" : 9478.918083,
       "passed" : false,
       "predictedIsDeal" : true,
       "reasons" : [
-        "campaign target mismatch: expected (cny, 3000.0), got (usd, 3000.0)",
         "campaign rewardDescription missing keywords [\"150\", \"返\"]: got '150港币现金回赠'"
       ]
     },
@@ -888,7 +887,7 @@
       "caseID" : "wx_quoted_reply_boc_autocard_80",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 12618.036166,
+      "latencyMs" : 7472.142,
       "passed" : true,
       "predictedIsDeal" : true,
       "reasons" : [
@@ -899,7 +898,7 @@
       "caseID" : "wx_neg_group_name_no_bank_81",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 7285.275125,
+      "latencyMs" : 5532.874667,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -910,7 +909,7 @@
       "caseID" : "wx_neg_personal_brag_claimed_82",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 8049.330333,
+      "latencyMs" : 5949.650375,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -921,7 +920,7 @@
       "caseID" : "wx_neg_pos_acquirer_lakala_83",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 7153.461791,
+      "latencyMs" : 5764.218333,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -932,7 +931,7 @@
       "caseID" : "wx_neg_airline_pr_article_84",
       "expectedIsDeal" : false,
       "isInfraError" : false,
-      "latencyMs" : 6551.755,
+      "latencyMs" : 4904.684208,
       "passed" : true,
       "predictedIsDeal" : false,
       "reasons" : [
@@ -943,20 +942,20 @@
       "caseID" : "wx_card_rules_single_url_abc_85",
       "expectedIsDeal" : true,
       "isInfraError" : false,
-      "latencyMs" : 7882.59725,
-      "passed" : true,
+      "latencyMs" : 4938.99675,
+      "passed" : false,
       "predictedIsDeal" : true,
       "reasons" : [
-
+        "expireTime missing: expected 2026-12-31, got nil"
       ]
     }
   ],
   "domainAccuracy" : 1,
   "evaluatedCases" : 85,
-  "expireTimeAccuracy" : 1,
+  "expireTimeAccuracy" : 0.9807692307692307,
   "falseNegatives" : 0,
   "falsePositives" : 0,
-  "generatedAt" : "2026-12-13T10:52:38Z",
+  "generatedAt" : "2026-12-13T15:42:35Z",
   "hardNegativeRejectionRate" : 1,
   "infraErrorCount" : 0,
   "infraErrorRate" : 0,
@@ -964,7 +963,7 @@
   "messageTypeBreakdown" : {
     "actionable_deal" : {
       "infraErrors" : 0,
-      "passed" : 50,
+      "passed" : 49,
       "total" : 52
     },
     "auto_credited_notice" : {
@@ -996,8 +995,8 @@
   "needsReviewErrorCaptureRate" : 0,
   "needsReviewRate" : 0,
   "offerKindAccuracy" : 1,
-  "p50LatencyMs" : 10391.388333,
-  "p95LatencyMs" : 16554.445508399993,
+  "p50LatencyMs" : 6335.70925,
+  "p95LatencyMs" : 9514.6497838,
   "reportType" : "extraction",
   "startTimeAccuracy" : 1,
   "totalCases" : 85,

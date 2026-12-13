@@ -288,11 +288,11 @@ struct DealRadarRuleAblationTests {
         #expect(edgePolicy.isEnabled(.completionNoticeCueGuard) == true)
         #expect(edgePolicy.isEnabled(.personalCreditedBragReject) == false)
         #expect(edgePolicy.isEnabled(.retailPaymentAttributionReject) == false)
-        #expect(edgePolicy.isEnabled(.coBrandCardNetworkToBank) == false)
+        #expect(edgePolicy.isEnabled(.coBrandCardNetworkToBank) == true)
 
         #expect(cloudPolicy.isEnabled(.verbatimActionBackfill) == true)
         #expect(cloudPolicy.isEnabled(.routinePointsBurnReject) == false)
-        #expect(cloudPolicy.isEnabled(.completionNoticeCueGuard) == false)
+        #expect(cloudPolicy.isEnabled(.completionNoticeCueGuard) == true)
         #expect(cloudPolicy.isEnabled(.issuerCanonicalOverride) == true)
         #expect(cloudPolicy.isEnabled(.explicitDeadlineAndRollover) == true)
         #expect(cloudPolicy.isEnabled(.campaignFieldBackfill) == true)

@@ -1,5 +1,5 @@
 {
-  "avgLatencyMs" : 188.5412308705884,
+  "avgLatencyMs" : 100.17680784705877,
   "backend" : "cloudAPI:Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP(off)",
   "batchCount" : 6,
   "batchFallbackCount" : 0,
@@ -17,7 +17,7 @@
     "wx_neg_group_name_no_bank_81"
   ],
   "falsePositives" : 6,
-  "generatedAt" : "2026-12-13T10:48:53Z",
+  "generatedAt" : "2026-12-13T15:27:54Z",
   "hardNegativeRejectionRate" : 0.8181818181818182,
   "infraErrorCount" : 0,
   "infraErrorIDs" : [
@@ -26,7 +26,7 @@
   "missedPositiveIDs" : [
 
   ],
-  "p95LatencyMs" : 637.6907994375,
+  "p95LatencyMs" : 133.48671874999997,
   "reportType" : "triage",
   "totalCases" : 85,
   "triageF1" : 0.9454545454545454,
