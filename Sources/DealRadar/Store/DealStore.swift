@@ -837,11 +837,30 @@ public final class DealStore {
 
     public var activeEngineLabel: String {
         switch settings.aiEngineMode {
-        case .appleOnDevice: "本机 Apple AI"
-        case .applePCC: "Apple 私有云"
+        case .appleOnDevice:
+            return "本机 Apple AI"
+        case .applePCC:
+            return "Apple 私有云"
         case .cloudAPI:
-            settings.isLocalOrLANEndpoint ? "局域网 AI" : settings.cloudProvider.displayName
+            let shortModel = Self.compactModelName(settings.cloudModel)
+            if settings.enableCascadeRouting && appleAIStatus.isAvailable {
+                return shortModel.isEmpty ? "分级 · 3B→API" : "分级 · 3B→\(shortModel)"
+            }
+            if settings.isLocalOrLANEndpoint {
+                return shortModel.isEmpty ? "本机 oMLX" : "本机 AI · \(shortModel)"
+            }
+            return settings.cloudProvider.displayName
         }
+    }
+
+    private static func compactModelName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.localizedCaseInsensitiveContains("Qwen4-35B") { return "Qwen4-35B" }
+        if trimmed.localizedCaseInsensitiveContains("Qwen3.5-4B-8bit") { return "Qwen3.5-4B" }
+        if trimmed.localizedCaseInsensitiveContains("Qwen3.5-4B-4bit") { return "Qwen3.5-4B-4bit" }
+        if trimmed.localizedCaseInsensitiveContains("Qwen3.5-9B") { return "Qwen3.5-9B" }
+        return trimmed.count <= 18 ? trimmed : String(trimmed.prefix(16)) + "…"
     }
 
     public var isIssuerDestination: Bool {

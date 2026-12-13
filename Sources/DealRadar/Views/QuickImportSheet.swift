@@ -43,9 +43,21 @@ struct QuickImportSheet: View {
 
     private var headerBar: some View {
         HStack {
-            Text("扫描录入")
+            Label("扫描录入", systemImage: "doc.viewfinder")
                 .font(.headline)
             Spacer()
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("关闭 (Esc)")
+            .accessibilityLabel("关闭")
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
@@ -152,8 +164,12 @@ struct QuickImportSheet: View {
             }
 
             HStack(spacing: 6) {
-                Image(systemName: store.settings.aiEngineMode == .appleOnDevice ? "lock.shield" : "network")
-                    .foregroundStyle(store.settings.aiEngineMode == .appleOnDevice ? .green : .orange)
+                let isPrivateLocal = store.settings.aiEngineMode == .appleOnDevice
+                    || (store.settings.aiEngineMode == .cloudAPI && store.settings.isLocalOrLANEndpoint)
+                Image(systemName: store.settings.aiEngineMode == .appleOnDevice
+                      ? "lock.shield"
+                      : (isPrivateLocal ? "network.badge.shield.half.filled" : "network"))
+                    .foregroundStyle(isPrivateLocal ? .green : .orange)
                 Text(engineCaption)
                     .font(.caption)
                     .foregroundStyle(.secondary)

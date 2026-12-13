@@ -28,11 +28,17 @@ struct DealListView: View {
         store.dealSummaries.reduce(0) { $0 + (!$1.isRead ? 1 : 0) }
     }
 
+    private var activeFilterCount: Int {
+        var count = 0
+        if store.sourceFilter != nil { count += 1 }
+        if store.regionFilter.isActive { count += 1 }
+        if hideCompletedEffective { count += 1 }
+        if onlyMyCardIssuersEffective { count += 1 }
+        return count
+    }
+
     private var hasActiveListFilters: Bool {
-        store.sourceFilter != nil
-            || store.regionFilter.isActive
-            || hideCompletedEffective
-            || onlyMyCardIssuersEffective
+        activeFilterCount > 0
     }
 
     private var supportsSectionGrouping: Bool {
@@ -374,6 +380,18 @@ struct DealListView: View {
                 }
             }
             Spacer(minLength: 4)
+            if activeFilterCount >= 2 {
+                Button("清除") {
+                    store.sourceFilter = nil
+                    store.regionFilter = .all
+                    store.hideCompletedInOverview = false
+                    store.onlyMyCardIssuers = false
+                }
+                .buttonStyle(.plain)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+                .help("清除当前所有筛选条件")
+            }
             Text("\(store.dealSummaries.count) 条")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
@@ -517,6 +535,28 @@ private struct DealListRow: View {
 
                 if isHovered && isActive {
                     HStack(spacing: 6) {
+                        if let code = deal.primaryCodeValue, !code.isEmpty {
+                            Button {
+                                onCopyCode(code)
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(Color.accentColor)
+                            .help("复制券码：\(code)")
+                        } else if let url = deal.primaryLaunchURL {
+                            Button {
+                                NSWorkspace.shared.open(url)
+                            } label: {
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(Color.accentColor)
+                            .help("直达活动链接")
+                        }
+
                         Button(action: onMarkUsed) {
                             Label(deal.offerKind == .campaign ? "完成" : "已使用", systemImage: "checkmark.circle.fill")
                                 .font(.caption2.weight(.medium))
@@ -534,6 +574,7 @@ private struct DealListRow: View {
                         .help("忽略")
                     }
                     .fixedSize()
+                    .transition(.opacity)
                 } else if deal.isDone {
                     Label(deal.offerKind == .campaign ? "已完成" : "已使用", systemImage: "checkmark.circle.fill")
                         .font(.caption2.weight(.medium))
@@ -545,6 +586,7 @@ private struct DealListRow: View {
                 }
             }
             .frame(height: 18)
+            .animation(.easeInOut(duration: 0.14), value: isHovered)
 
             Text(deal.title)
                 .font(.headline)
