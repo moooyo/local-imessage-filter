@@ -1,3 +1,4 @@
+import DealRadarCore
 import Foundation
 
 /// A coherent conversational unit formed by grouping consecutive WeChat messages from the same sender

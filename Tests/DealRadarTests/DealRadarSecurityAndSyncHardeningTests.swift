@@ -1,4 +1,5 @@
 import DealRadarCore
+import DealRadarMacIngestion
 import DealRadarSync
 import Foundation
 import GRDB

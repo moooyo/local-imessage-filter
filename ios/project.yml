@@ -45,6 +45,8 @@ targets:
         NSPhotoLibraryUsageDescription: "用于选取银行 App 活动进度截图或优惠海报进行识别。"
     dependencies:
       - package: DealRadarPackage
+        product: DealRadarExtensionKit
+      - package: DealRadarPackage
         product: DealRadarCore
       - package: DealRadarPackage
         product: DealRadarSync
@@ -80,9 +82,7 @@ targets:
               NSExtensionActivationSupportsText: true
     dependencies:
       - package: DealRadarPackage
-        product: DealRadarCore
-      - package: DealRadarPackage
-        product: DealRadarSync
+        product: DealRadarExtensionKit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.dealradar.ios.share
@@ -106,7 +106,7 @@ targets:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     dependencies:
       - package: DealRadarPackage
-        product: DealRadarCore
+        product: DealRadarExtensionKit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.dealradar.ios.widgets

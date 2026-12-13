@@ -1,5 +1,6 @@
 import CryptoKit
 import DealRadarCore
+import DealRadarMacIngestion
 import Foundation
 import GRDB
 import SQLite3

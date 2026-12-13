@@ -1,3 +1,4 @@
+import DealRadarCore
 import Foundation
 
 /// Decodes raw WeChat 4.x `Msg_<md5>` rows (Zstd decompression, group `wxid:\n` prefix stripping,

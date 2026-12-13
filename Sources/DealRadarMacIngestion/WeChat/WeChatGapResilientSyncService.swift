@@ -1,3 +1,4 @@
+import DealRadarCore
 import Foundation
 
 public struct WeChatIncrementalSyncBatch: Sendable {

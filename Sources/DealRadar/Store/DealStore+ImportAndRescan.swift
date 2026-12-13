@@ -4,6 +4,11 @@ import Foundation
 
 extension DealStore {
 
+    /// Lightweight `Sendable` unified ingestion coordinator wrapping `repository` & `aiAnalyzer`.
+    public var ingestionEngine: IngestionEngine {
+        IngestionEngine(repository: repository, aiAnalyzer: aiAnalyzer)
+    }
+
     // MARK: - Single Item & Snippet Rescan
 
     public func reanalyzeDeal(_ deal: DealItem, overrideMode: AIEngineMode? = nil, userHint: String? = nil) async {
@@ -80,26 +85,30 @@ extension DealStore {
         reanalyzingDealID = parentDeal.id
         defer { reanalyzingDealID = nil }
 
-        let input = DealAnalysisInput(
+        let envelope = RawIngestEnvelope(
             sender: parentDeal.sender,
             text: trimmed,
             receivedAt: parentDeal.discoveredAt,
             sourceKind: .snippetRescan
         )
+        var options = IngestOptions.snippetRescan
+        options.fallbackProviderName = activeEngineLabel
 
         do {
-            let result = try await aiAnalyzer.analyze(input: input, settings: settings)
-            if result.isDeal {
-                let newDeal = DealIngestionPipeline.buildDealItem(
-                    from: result,
-                    input: input,
-                    persistedImagePaths: []
-                )
-                _ = try? await repository.upsertLocalDeal(newDeal, origin: .localIngestion)
-                selectedDealID = newDeal.id
-                showToast("已从选中文本提取新\(newDeal.offerKind.displayName)")
+            let outcome = try await ingestionEngine.ingest(envelope, settings: settings, options: options)
+            appendVisibleScanLog(outcome.scanLogEntry)
+            if let inserted = outcome.insertedDeals.first {
+                selectedDealID = inserted.id
+                if let completed = outcome.autoCompletedCampaigns.first {
+                    showToast("已从选中文本提取新\(inserted.offerKind.displayName)，并自动完成活动「\(completed.title)」")
+                } else {
+                    showToast("已从选中文本提取新\(inserted.offerKind.displayName)")
+                }
+            } else if let merged = outcome.mergedDeals.first {
+                selectedDealID = merged.id
+                showToast("选中文本与已有优惠重复，已合并至「\(merged.title)」")
             } else {
-                showToast("选中文本未识别为目标优惠：\(result.reason)")
+                showToast("选中文本未识别为目标优惠：\(outcome.rejectedReason ?? "")")
             }
         } catch {
             globalErrorBanner = "片段扫描失败：\(error.localizedDescription)"
@@ -107,7 +116,7 @@ extension DealStore {
     }
 
     public func reanalyzeLogEntry(_ entry: ScanLogEntry, overrideMode: AIEngineMode? = nil, userHint: String? = nil) async {
-        let input = DealAnalysisInput(
+        let envelope = RawIngestEnvelope(
             sender: entry.sender,
             text: entry.rawText,
             imageURLs: entry.imageFilePaths.map { URL(fileURLWithPath: $0) },
@@ -116,33 +125,38 @@ extension DealStore {
             sourceMessageID: entry.sourceMessageID,
             userHint: userHint
         )
-        do {
-            let result = try await aiAnalyzer.analyze(input: input, settings: settings, overrideMode: overrideMode)
-            var updatedEntry = entry
-            updatedEntry.aiReason = result.reason
-            updatedEntry.errorMessage = nil
-            updatedEntry.providerName = result.providerName
+        let options = IngestOptions(
+            enableURLMetadataEnrichment: false,
+            enableMultiOfferSplit: false,
+            enableGrayZoneJudge: true,
+            enableFeedbackMemory: true,
+            duplicatePolicy: .mergeIntoExisting,
+            persistAttachments: true,
+            recordScanLog: false,
+            skipStage1Triage: true,
+            overrideMode: overrideMode,
+            mutationOrigin: .localIngestion,
+            fallbackProviderName: activeEngineLabel
+        )
 
-            if result.isDeal {
-                var activeDeals = (try? await repository.loadAllDeals()) ?? []
-                let ingested = DealIngestionPipeline.ingest(
-                    result: result,
-                    input: input,
-                    persistedImagePaths: entry.imageFilePaths,
-                    deals: &activeDeals,
-                    duplicateHandling: .autoMerge,
-                    notifyUser: false
-                )
-                await applyIngestionSideEffects(ingested, notifyUser: false)
-                updatedEntry.aiReason = ingested.logReason
+        do {
+            let outcome = try await ingestionEngine.ingest(envelope, settings: settings, options: options)
+            let firstResult = outcome.analysisResults.first
+            var updatedEntry = entry
+            updatedEntry.errorMessage = nil
+            updatedEntry.providerName = (firstResult?.providerName.isEmpty == false ? firstResult!.providerName : activeEngineLabel)
+            if !outcome.persistedImagePaths.isEmpty {
+                updatedEntry.imageFilePaths = outcome.persistedImagePaths
+            }
+
+            if let targetDeal = outcome.insertedDeals.first ?? outcome.mergedDeals.first {
+                updatedEntry.aiReason = outcome.logReason.isEmpty ? (firstResult?.reason ?? "") : outcome.logReason
                 updatedEntry.outcome = .archived
-                updatedEntry.linkedDealID = ingested.linkedDealID
-                if let targetID = ingested.linkedDealID,
-                   let targetDeal = activeDeals.first(where: { $0.id == targetID }) {
-                    openDeal(id: targetDeal.id, destination: destination(for: targetDeal))
-                    showToast("重新分析命中\(targetDeal.offerKind.displayName)，已收录")
-                }
+                updatedEntry.linkedDealID = outcome.primaryLinkedDealID ?? targetDeal.id
+                openDeal(id: targetDeal.id, destination: destination(for: targetDeal))
+                showToast("重新分析命中\(targetDeal.offerKind.displayName)，已收录")
             } else {
+                updatedEntry.aiReason = outcome.rejectedReason ?? firstResult?.reason ?? ""
                 updatedEntry.outcome = .notDeal
                 showToast("重新分析结果仍为非目标优惠")
             }
@@ -255,157 +269,96 @@ extension DealStore {
         showQuickImportSheet = true
     }
 
-    public func runQuickImport(text: String, imageURLs: [URL], sourceNote: String) async -> QuickImportOutcome {
-        let persistedPaths = await persistAttachments(from: imageURLs)
-        let persistedURLs = persistedPaths.map { URL(fileURLWithPath: $0) }
-        let kind: SourceKind = persistedPaths.isEmpty ? .manualPaste : .manualImage
-        let sender = sourceNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "手动录入" : sourceNote.trimmingCharacters(in: .whitespacesAndNewlines)
+    public func runQuickImport(
+        text: String,
+        imageURLs: [URL],
+        sourceNote: String,
+        duplicatePolicy: DealIngestionPipeline.DuplicatePolicy = .reportDuplicate
+    ) async -> QuickImportOutcome {
+        let sender = sourceNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "手动录入"
+            : sourceNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind: SourceKind = imageURLs.isEmpty ? .manualPaste : .manualImage
+        let envelope = RawIngestEnvelope(
+            sender: sender,
+            text: text,
+            imageURLs: imageURLs,
+            receivedAt: Date(),
+            sourceKind: kind,
+            sourceNote: sourceNote
+        )
+        var options = IngestOptions.manualQuickImport
+        options.duplicatePolicy = duplicatePolicy
+        options.fallbackProviderName = activeEngineLabel
 
-        // When user pastes a bare URL (no screenshot and minimal copy), fetch page metadata (HTTP + headless WKWebView).
-        var enrichedText = text
-        if persistedPaths.isEmpty,
-           URLMetadataService.isMostlyBareURL(text),
-           let url = URLMetadataService.extractFirstURL(from: text) {
-            let meta = await URLMetadataService.fetchMetadata(for: url)
-            if meta.hasUsefulContent {
-                enrichedText = "\(text)\n\n\(meta.combinedSummary)"
-            } else if meta.isOpaqueAppRedirect {
-                let placeholderDeal = DealItem(
-                    issuerName: url.host ?? "未注明机构",
-                    title: url.host ?? "活动链接",
-                    actionEntries: [ActionEntry(kind: .link, label: "活动链接", value: url.absoluteString, verifiedInSource: true)],
-                    sourceKind: .manualPaste,
+        do {
+            let outcome = try await ingestionEngine.ingest(envelope, settings: settings, options: options)
+
+            if outcome.isOpaqueAppRedirect {
+                let candidate = outcome.rejectedCandidate ?? DealItem(
+                    issuerName: "未注明机构",
+                    title: "活动链接",
+                    sourceKind: kind,
                     sender: sender,
                     rawText: text
                 )
                 return .notDeal(
-                    reason: "该链接为 App 加密唤起页，网页本身不含活动文案。请返回补充粘贴活动标题，或直接拖入微信/银行卡片截图（链接已保留）。",
-                    candidate: placeholderDeal
+                    reason: outcome.rejectedReason ?? "该链接为 App 加密唤起页，网页本身不含活动文案。",
+                    candidate: candidate
                 )
             }
-        }
 
-        let feedback = (try? await repository.retrieveFeedbackExamples(for: enrichedText)) ?? []
-        let input = DealAnalysisInput(
-            sender: sender,
-            text: enrichedText,
-            imageURLs: persistedURLs,
-            receivedAt: Date(),
-            sourceKind: kind,
-            feedbackExamples: feedback
-        )
+            appendVisibleScanLog(outcome.scanLogEntry)
 
-        do {
-            let results = try await aiAnalyzer.analyzeMultiple(input: input, settings: settings)
-            let validResults = results.filter(\.isDeal)
-
-            if validResults.isEmpty {
-                let first = results.first
-                let fallbackCandidate = first.map {
-                    DealIngestionPipeline.buildDealItem(from: $0, input: input, persistedImagePaths: persistedPaths)
-                } ?? DealItem(issuerName: "未注明机构", title: String(text.prefix(32)), rawText: text, imageFilePaths: persistedPaths)
-                let reason = first?.reason ?? ""
-                recordLog(
-                    for: input,
-                    persistedPaths: persistedPaths,
-                    outcome: .notDeal,
-                    reason: reason,
-                    errorMessage: nil,
-                    providerName: first?.providerName ?? activeEngineLabel,
-                    linkedDealID: nil
-                )
-                return .notDeal(reason: reason.isEmpty ? "不属于当前关注的银行、卡组织、支付平台或航司优惠活动" : reason, candidate: fallbackCandidate)
+            let validCount = outcome.analysisResults.filter(\.isDeal).count
+            if validCount == 0 {
+                let fallbackCandidate = outcome.rejectedCandidate
+                    ?? DealItem(issuerName: "未注明机构", title: String(text.prefix(32)), rawText: text, imageFilePaths: outcome.persistedImagePaths)
+                let reason = outcome.rejectedReason ?? "不属于当前关注的银行、卡组织、支付平台或航司优惠活动"
+                return .notDeal(reason: reason, candidate: fallbackCandidate)
             }
 
-            var activeDeals = (try? await repository.loadAllDeals()) ?? []
-
-            if validResults.count == 1, let result = validResults.first {
-                let candidatePreview = DealIngestionPipeline.buildDealItem(from: result, input: input, persistedImagePaths: persistedPaths)
-                if case .unique = DeduplicationService.findDuplicate(for: candidatePreview, in: activeDeals) {
-                    let grayZone = DeduplicationService.findGrayZoneCandidates(for: candidatePreview, in: activeDeals)
-                    for item in grayZone {
-                        if await aiAnalyzer.judgeSameOffer(candidate: candidatePreview, existing: item.existing, settings: settings) {
-                            return .duplicate(existing: item.existing, candidate: candidatePreview)
-                        }
-                    }
-                }
-                let ingested = DealIngestionPipeline.ingest(
-                    result: result,
-                    input: input,
-                    persistedImagePaths: persistedPaths,
-                    deals: &activeDeals,
-                    duplicateHandling: .reportDuplicate,
-                    notifyUser: false
-                )
-                switch ingested.action {
-                case .inserted(let savedDeal):
-                    let completedTitle = await applyIngestionSideEffects(ingested, notifyUser: false)
-                    recordLog(for: input, persistedPaths: persistedPaths, outcome: .archived, reason: savedDeal.aiReason, errorMessage: nil, providerName: result.providerName, linkedDealID: savedDeal.id)
+            if validCount == 1 {
+                if let savedDeal = outcome.insertedDeals.first {
                     openDeal(id: savedDeal.id, destination: destination(for: savedDeal))
-                    if let completedTitle {
+                    if let completedTitle = outcome.autoCompletedCampaigns.first?.title {
                         showToast("已收录\(savedDeal.offerKind.displayName)，并自动完成活动「\(completedTitle)」")
                     } else {
                         showToast("已识别并收录\(savedDeal.offerKind.displayName)")
                     }
                     return .saved(savedDeal)
-                case .duplicateFound(let existing, let candidate):
-                    return .duplicate(existing: existing, candidate: candidate)
-                case .updatedExact(let deal), .mergedSimilar(let deal):
-                    return .saved(deal)
+                }
+                if let dupPair = outcome.duplicatePairs.first {
+                    return .duplicate(existing: dupPair.existing, candidate: dupPair.candidate)
+                }
+                if let mergedDeal = outcome.mergedDeals.first {
+                    openDeal(id: mergedDeal.id, destination: destination(for: mergedDeal))
+                    showToast("已合并到已有优惠")
+                    return .saved(mergedDeal)
                 }
             }
 
-            // Multiple distinct offers split from one screenshot or pasted list: save each unique deal independently.
-            var savedDeals: [DealItem] = []
-            var duplicateCount = 0
-            for (idx, result) in validResults.enumerated() {
-                var segInput = input
-                if segInput.text.isEmpty {
-                    segInput.text = "\(result.issuerName)：\(result.title)\n\(result.benefitSummary)"
-                }
-                // Give each split card a distinct contentHash so two cards from the same image never collide on Level-1 hash.
-                let segmentHash = DeduplicationService.contentHash(
-                    text: "\(result.issuerName)#\(result.title)#\(idx)",
-                    imagePaths: persistedPaths
-                )
-                let ingested = DealIngestionPipeline.ingest(
-                    result: result,
-                    input: segInput,
-                    persistedImagePaths: persistedPaths,
-                    deals: &activeDeals,
-                    duplicateHandling: .reportDuplicate,
-                    notifyUser: false,
-                    contentHashOverride: segmentHash
-                )
-                switch ingested.action {
-                case .inserted(let savedDeal):
-                    await applyIngestionSideEffects(ingested, notifyUser: false)
-                    recordLog(
-                        for: segInput,
-                        persistedPaths: persistedPaths,
-                        outcome: .archived,
-                        reason: result.reason,
-                        errorMessage: nil,
-                        providerName: result.providerName,
-                        linkedDealID: savedDeal.id
-                    )
-                    savedDeals.append(savedDeal)
-                case .duplicateFound, .updatedExact, .mergedSimilar:
-                    duplicateCount += 1
-                }
-            }
-
+            // Multiple distinct offers split from one screenshot or pasted list.
+            let savedDeals = outcome.insertedDeals
+            let duplicateCount = outcome.duplicateMatches.count + outcome.mergedDeals.count
             if let firstSaved = savedDeals.first {
                 openDeal(id: firstSaved.id, destination: destination(for: firstSaved))
                 let dupSuffix = duplicateCount > 0 ? "（跳过 \(duplicateCount) 条重复）" : ""
                 showToast("已拆分并收录 \(savedDeals.count) 条优惠\(dupSuffix)")
                 return .savedMultiple(saved: savedDeals, skippedDuplicates: duplicateCount)
             } else {
-                showToast("识别到 \(validResults.count) 条活动，均已存在未重复收录")
+                showToast("识别到 \(validCount) 条活动，均已存在未重复收录")
                 return .savedMultiple(saved: [], skippedDuplicates: duplicateCount)
             }
         } catch {
-            recordLog(for: input, persistedPaths: persistedPaths, outcome: .failed, reason: "", errorMessage: error.localizedDescription, providerName: activeEngineLabel, linkedDealID: nil)
+            let persistedPaths = await ingestionEngine.persistAttachments(from: imageURLs)
+            let failedEntry = await ingestionEngine.recordFailedScanLog(
+                for: envelope,
+                persistedImagePaths: persistedPaths,
+                errorDescription: error.localizedDescription,
+                providerName: activeEngineLabel
+            )
+            appendVisibleScanLog(failedEntry)
             return .failed(error.localizedDescription)
         }
     }
@@ -458,20 +411,12 @@ extension DealStore {
     }
 
     func shouldSkipMessage(_ message: IncomingMessage, rescanMode: RescanMode) async -> Bool {
-        let hash = DeduplicationService.contentHash(text: message.text, imagePaths: message.attachmentPaths)
-        let alreadyInDeals = await repository.hasDealMatching(sourceMessageID: message.sourceMessageID, contentHash: hash)
-        let existingLog = scanLogs.first(where: { $0.sourceMessageID == message.sourceMessageID || $0.contentHash == hash })
-
-        switch rescanMode {
-        case .unscannedAndFailed:
-            if alreadyInDeals { return true }
-            if let log = existingLog, log.outcome != .failed { return true }
-            return false
-        case .includeNotDeals:
-            return alreadyInDeals
-        case .full:
-            return false
-        }
+        await ingestionEngine.shouldSkipMessageInSQLite(
+            sourceMessageID: message.sourceMessageID,
+            text: message.text,
+            imagePaths: message.attachmentPaths,
+            rescanMode: rescanMode
+        )
     }
 
     func applyAnalysisResult(
@@ -482,7 +427,7 @@ extension DealStore {
         deferLogUIRefresh: Bool = false,
         suppressGlobalErrorBanner: Bool = false
     ) async -> Bool {
-        let input = DealAnalysisInput(
+        let envelope = RawIngestEnvelope(
             sender: message.sender,
             text: message.text,
             imageURLs: message.attachmentPaths.map { URL(fileURLWithPath: $0) },
@@ -493,37 +438,38 @@ extension DealStore {
 
         switch outcome {
         case .success(let result):
-            guard result.isDeal else {
-                recordLog(for: input, persistedPaths: message.attachmentPaths, outcome: .notDeal, reason: result.reason, errorMessage: nil, providerName: result.providerName, linkedDealID: nil, updateMemoryList: !deferLogUIRefresh)
-                return false
+            var options = IngestOptions.liveMessages
+            options.notifyUser = notifyUser
+            options.fallbackProviderName = fallbackProviderName
+            let ingested = await ingestionEngine.persistAnalyzedResults(
+                [result],
+                envelope: envelope,
+                persistedImagePaths: [],
+                settings: settings,
+                options: options
+            )
+            if notifyUser && settings.notifyNewDeals {
+                for deal in ingested.insertedDeals {
+                    notifications.notifyNewDeal(deal)
+                }
             }
+            if !deferLogUIRefresh {
+                appendVisibleScanLog(ingested.scanLogEntry)
+            }
+            return !ingested.insertedDeals.isEmpty
 
-            var activeDeals = (try? await repository.loadAllDeals()) ?? []
-            let ingested = DealIngestionPipeline.ingest(
-                result: result,
-                input: input,
-                persistedImagePaths: message.attachmentPaths,
-                deals: &activeDeals,
-                duplicateHandling: .autoMerge,
-                notifyUser: notifyUser
-            )
-            await applyIngestionSideEffects(ingested, notifyUser: notifyUser)
-            recordLog(
-                for: input,
-                persistedPaths: message.attachmentPaths,
-                outcome: .archived,
-                reason: ingested.logReason,
-                errorMessage: nil,
-                providerName: result.providerName,
-                linkedDealID: ingested.linkedDealID,
-                updateMemoryList: !deferLogUIRefresh
-            )
-            if case .inserted = ingested.action {
-                return true
-            }
-            return false
         case .failure(let error):
-            recordLog(for: input, persistedPaths: message.attachmentPaths, outcome: .failed, reason: "", errorMessage: error.localizedDescription, providerName: fallbackProviderName, linkedDealID: nil, updateMemoryList: !deferLogUIRefresh)
+            let failedEntry = await ingestionEngine.recordFailedScanLog(
+                for: envelope,
+                persistedImagePaths: message.attachmentPaths,
+                errorDescription: error.localizedDescription,
+                providerName: fallbackProviderName
+            )
+            if !deferLogUIRefresh {
+                appendVisibleScanLog(failedEntry)
+            } else {
+                failedScanLogsCount += 1
+            }
             if settings.aiEngineMode == .cloudAPI && !suppressGlobalErrorBanner {
                 globalErrorBanner = error.localizedDescription
             }
@@ -536,109 +482,59 @@ extension DealStore {
             return .skipped
         }
 
-        let feedback = (try? await repository.retrieveFeedbackExamples(for: message.text)) ?? []
-        let input = DealAnalysisInput(
+        let envelope = RawIngestEnvelope(
             sender: message.sender,
             text: message.text,
             imageURLs: message.attachmentPaths.map { URL(fileURLWithPath: $0) },
             receivedAt: message.date,
             sourceKind: .messages,
-            sourceMessageID: message.sourceMessageID,
-            feedbackExamples: feedback
+            sourceMessageID: message.sourceMessageID
         )
+        var options = IngestOptions.liveMessages
+        options.notifyUser = notifyUser
+        options.fallbackProviderName = activeEngineLabel
 
-        let result: Result<DealAnalysisResult, Error>
         do {
-            let analyzed = try await aiAnalyzer.analyze(input: input, settings: settings)
-            // Gray-zone cross-source deduplication refinement for live incoming messages.
-            if analyzed.isDeal {
-                let activeDeals = (try? await repository.loadAllDeals()) ?? []
-                let preview = DealIngestionPipeline.buildDealItem(from: analyzed, input: input, persistedImagePaths: message.attachmentPaths)
-                if case .unique = DeduplicationService.findDuplicate(for: preview, in: activeDeals) {
-                    let grayZone = DeduplicationService.findGrayZoneCandidates(for: preview, in: activeDeals)
-                    for item in grayZone {
-                        if await aiAnalyzer.judgeSameOffer(candidate: preview, existing: item.existing, settings: settings) {
-                            let merged = DeduplicationService.merge(incoming: preview, into: item.existing)
-                            _ = try? await repository.upsertLocalDeal(merged, origin: .localIngestion)
-                            recordLog(
-                                for: input,
-                                persistedPaths: message.attachmentPaths,
-                                outcome: .archived,
-                                reason: "灰区语义判重已合并到：\(item.existing.title)",
-                                errorMessage: nil,
-                                providerName: analyzed.providerName,
-                                linkedDealID: item.existing.id
-                            )
-                            return .analyzedNoDeal
-                        }
-                    }
+            let outcome = try await ingestionEngine.ingest(envelope, settings: settings, options: options)
+            if notifyUser && settings.notifyNewDeals {
+                for deal in outcome.insertedDeals {
+                    notifications.notifyNewDeal(deal)
                 }
             }
-            result = .success(analyzed)
+            appendVisibleScanLog(outcome.scanLogEntry)
+            return outcome.insertedDeals.isEmpty ? .analyzedNoDeal : .foundDeal
         } catch {
-            result = .failure(error)
+            let failedEntry = await ingestionEngine.recordFailedScanLog(
+                for: envelope,
+                persistedImagePaths: message.attachmentPaths,
+                errorDescription: error.localizedDescription,
+                providerName: activeEngineLabel
+            )
+            appendVisibleScanLog(failedEntry)
+            if settings.aiEngineMode == .cloudAPI {
+                globalErrorBanner = error.localizedDescription
+            }
+            return .analyzedNoDeal
         }
-        let found = await applyAnalysisResult(result, for: message, notifyUser: notifyUser, fallbackProviderName: activeEngineLabel)
-        return found ? .foundDeal : .analyzedNoDeal
     }
 
-    func recordLog(
-        for input: DealAnalysisInput,
-        persistedPaths: [String],
-        outcome: ScanOutcome,
-        reason: String,
-        errorMessage: String?,
-        providerName: String,
-        linkedDealID: UUID?,
-        updateMemoryList: Bool = true
-    ) {
-        let baseText = input.text.isEmpty ? "[图片] \(persistedPaths.count) 张" : input.text
-        let snippet = baseText.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        let entry = ScanLogEntry(
-            timestamp: Date(),
-            messageDate: input.receivedAt,
-            sourceKind: input.sourceKind,
-            sender: input.sender,
-            sourceMessageID: input.sourceMessageID,
-            contentHash: DeduplicationService.contentHash(text: input.text, imagePaths: persistedPaths),
-            snippet: String(snippet.prefix(120)),
-            rawText: input.text,
-            imageFilePaths: persistedPaths,
-            outcome: outcome,
-            aiReason: reason,
-            errorMessage: errorMessage,
-            providerName: providerName,
-            linkedDealID: linkedDealID
-        )
-        Task { [repository] in
-            try? await repository.upsertScanLog(entry)
-        }
-        if outcome == .failed {
+    func appendVisibleScanLog(_ entry: ScanLogEntry?) {
+        guard let entry else { return }
+        if entry.outcome == .failed {
             failedScanLogsCount += 1
         }
-        if updateMemoryList {
-            if matchesCurrentScanLogFilters(entry) {
-                scanLogs.insert(entry, at: 0)
-                if scanLogs.count > 500 {
-                    scanLogs = Array(scanLogs.prefix(500))
-                }
+        if matchesCurrentScanLogFilters(entry) {
+            scanLogs.insert(entry, at: 0)
+            if scanLogs.count > 500 {
+                scanLogs = Array(scanLogs.prefix(500))
             }
-            if outcome == .failed && matchesCurrentScanLogFilters(entry, ignoreOutcomeFilter: true) {
-                failedScanLogs.insert(entry, at: 0)
-            }
+        }
+        if entry.outcome == .failed && matchesCurrentScanLogFilters(entry, ignoreOutcomeFilter: true) {
+            failedScanLogs.insert(entry, at: 0)
         }
     }
 
     func persistAttachments(from urls: [URL]) async -> [String] {
-        var saved: [String] = []
-        for url in urls {
-            if let data = try? Data(contentsOf: url),
-               let stored = try? await repository.attachments.ingestImageData(data) {
-                saved.append(stored.fileURL.path)
-            } else if FileManager.default.fileExists(atPath: url.path) {
-                saved.append(url.path)
-            }
-        }
-        return saved
+        await ingestionEngine.persistAttachments(from: urls)
     }
 }

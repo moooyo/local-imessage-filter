@@ -233,6 +233,12 @@ private struct DealDetailContentView: View {
             }
         }
         .task(id: dealID) {
+            // Root sheets reuse `store.inspectedDealDetail` already observed by `IOSDealStore.beginInspectingDeal`
+            // instead of starting a duplicate GRDB ValueObservation stream. Only nested pushed deals observe locally.
+            if isRootSheet && store.inspectedDealID == dealID {
+                isLoading = false
+                return
+            }
             isLoading = (liveDeal == nil)
             do {
                 for try await projection in store.repository.observeDealDetail(id: dealID) {

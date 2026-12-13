@@ -1,7 +1,8 @@
 import Foundation
 import SQLite3
 import Testing
-@testable import DealRadar
+@testable import DealRadarCore
+@testable import DealRadarMacIngestion
 
 @Suite("DealRadar P0 Architecture & Eval Suite")
 struct DealRadarP0ArchitectureTests {

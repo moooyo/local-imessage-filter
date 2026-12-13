@@ -139,9 +139,7 @@ public final class DealStore {
             }
         }
     }
-    private static let regionFilterModeKey = "com.dealradar.macos.regionFilter.mode"
-    private static let regionFilterNameKey = "com.dealradar.macos.regionFilter.name"
-    private static let regionFilterIncludeNationalKey = "com.dealradar.macos.regionFilter.includeNational"
+    private static let regionFilterPrefix = "com.dealradar.macos.regionFilter"
     private static let onlyMyCardIssuersKey = "com.dealradar.macos.onlyMyCardIssuers"
 
     public var sourceFilter: DealSourceFilter? {
@@ -151,10 +149,10 @@ public final class DealStore {
             }
         }
     }
-    public var regionFilter: DealRegionFilter = DealStore.loadPersistedRegionFilter() {
+    public var regionFilter: DealRegionFilter = RegionFilterStore.load(prefix: DealStore.regionFilterPrefix) {
         didSet {
             if oldValue != regionFilter {
-                Self.savePersistedRegionFilter(regionFilter)
+                RegionFilterStore.save(regionFilter, prefix: Self.regionFilterPrefix)
                 restartDealSummariesObservation(debounced: false)
             }
         }
@@ -175,38 +173,6 @@ public final class DealStore {
                 .map { IssuerRegistry.canonicalName(for: $0.issuerName) }
                 .filter { !$0.isEmpty }
         )
-    }
-
-    private static func loadPersistedRegionFilter() -> DealRegionFilter {
-        let defaults = UserDefaults.standard
-        switch defaults.string(forKey: regionFilterModeKey) {
-        case "nationalOnly":
-            return .nationalOnly
-        case "region":
-            if let name = defaults.string(forKey: regionFilterNameKey), !name.isEmpty {
-                let includeNat = defaults.object(forKey: regionFilterIncludeNationalKey) as? Bool ?? true
-                return .region(name: name, includeNational: includeNat)
-            }
-            return .all
-        default:
-            return .all
-        }
-    }
-
-    private static func savePersistedRegionFilter(_ filter: DealRegionFilter) {
-        let defaults = UserDefaults.standard
-        switch filter {
-        case .all:
-            defaults.set("all", forKey: regionFilterModeKey)
-            defaults.removeObject(forKey: regionFilterNameKey)
-        case .nationalOnly:
-            defaults.set("nationalOnly", forKey: regionFilterModeKey)
-            defaults.removeObject(forKey: regionFilterNameKey)
-        case .region(let name, let includeNational):
-            defaults.set("region", forKey: regionFilterModeKey)
-            defaults.set(name, forKey: regionFilterNameKey)
-            defaults.set(includeNational, forKey: regionFilterIncludeNationalKey)
-        }
     }
     public var offerKindFilter: OfferKind? {
         didSet {
@@ -574,12 +540,7 @@ public final class DealStore {
             let shouldDeleteRemoteTask: Bool
             switch task.intent {
             case .importDeal:
-                let outcome = await runQuickImport(text: task.rawText, imageURLs: imageURLs, sourceNote: task.sourceNote)
-                if case .failed = outcome {
-                    shouldDeleteRemoteTask = false
-                } else {
-                    shouldDeleteRemoteTask = true
-                }
+                shouldDeleteRemoteTask = await ingestRemoteInboxTaskSilently(task, imageURLs: imageURLs)
             case .updateCampaignProgress:
                 if let rawTargetID = task.targetCampaignID {
                     let canonicalTargetID = await repository.resolveCanonicalDealID(for: rawTargetID)
@@ -590,17 +551,41 @@ public final class DealStore {
                         shouldDeleteRemoteTask = false
                     }
                 } else {
-                    let outcome = await runQuickImport(text: task.rawText, imageURLs: imageURLs, sourceNote: task.sourceNote)
-                    if case .failed = outcome {
-                        shouldDeleteRemoteTask = false
-                    } else {
-                        shouldDeleteRemoteTask = true
-                    }
+                    shouldDeleteRemoteTask = await ingestRemoteInboxTaskSilently(task, imageURLs: imageURLs)
                 }
             }
             if shouldDeleteRemoteTask {
                 await syncCoordinator.deleteRemoteInboxTask(id: task.id)
             }
+        }
+    }
+
+    /// Processes a phone-offloaded deal via the unified `IngestionEngine` using `.remoteInbox`
+    /// (`.mergeIntoExisting`, zero duplicate drop, zero desktop navigation hijack).
+    private func ingestRemoteInboxTaskSilently(_ task: RemoteInboxTask, imageURLs: [URL]) async -> Bool {
+        let sourceKind: SourceKind = imageURLs.isEmpty ? .manualPaste : .manualImage
+        let envelope = RawIngestEnvelope(
+            sender: task.sourceNote.isEmpty ? "iPhone 分享" : task.sourceNote,
+            text: task.rawText,
+            imageURLs: imageURLs,
+            receivedAt: task.createdAt,
+            sourceKind: sourceKind,
+            sourceMessageID: "remote-inbox:\(task.id.uuidString)",
+            sourceNote: task.sourceNote
+        )
+        do {
+            let outcome = try await ingestionEngine.ingest(
+                envelope,
+                settings: settings,
+                options: .remoteInbox
+            )
+            let savedTotal = outcome.insertedDeals.count + outcome.mergedDeals.count
+            if savedTotal > 0 {
+                showToast("已接收并处理 iPhone 分享的 \(savedTotal) 条优惠")
+            }
+            return true
+        } catch {
+            return false
         }
     }
 

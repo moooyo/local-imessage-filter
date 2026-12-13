@@ -1,6 +1,7 @@
 import Foundation
 import Testing
-@testable import DealRadar
+@testable import DealRadarCore
+@testable import DealRadarMacIngestion
 
 @Suite("DealRadar Relational GRDB, FTS5 & Gray-Zone Dedup Tests")
 struct DealRadarRelationalFTSAndGrayZoneTests {

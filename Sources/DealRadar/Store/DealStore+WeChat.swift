@@ -18,6 +18,15 @@ public enum RescanSourceScope: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+private struct PrecomputedWeChatOCRResult: Sendable {
+    let bundleID: String
+    let persistedPaths: [String]
+    let ocrText: String
+    let qrCodes: [DetectedQRCode]
+    let combinedTriageText: String
+    let rejectedAsNoise: Bool
+}
+
 extension DealStore {
     private static let maxAutomaticWeChatRetries = 3
 
@@ -599,22 +608,25 @@ extension DealStore {
         let textOnlyBundles = pendingBundles.filter { !$0.hasImages }
         let imageBundles = pendingBundles.filter(\.hasImages)
 
-        // When using `ocrTextOnlyToCloud`, decode `.dat` images and run fast local Vision OCR/QR in parallel
-        // FIRST so image bundles ALSO benefit from 4090 Stage-1 dense batch triage (dropping meme/bill screenshots
-        // in milliseconds!) and full 16-way 4090 Stage-2 extraction.
-        var precomputedOCRByBundleID: [String: String] = [:]
+        // When using `ocrTextOnlyToCloud`, decode `.dat` images into scratch files, run Vision OCR/QR ONCE,
+        // and apply the 2-case local noise pre-filter BEFORE copying into `AttachmentStore` so memes and
+        // payment receipts never touch disk storage and Vision OCR never runs twice!
+        var precomputedTriageOCRByBundleID: [String: String] = [:]
+        var precomputedOCRTupleByBundleID: [String: (ocrText: String, qrCodes: [DetectedQRCode])] = [:]
         var precomputedPathsByBundleID: [String: [String]] = [:]
+        var noiseRejectedBundleIDs = Set<String>()
+
         if useOCRTextOnlyToCloud && !imageBundles.isEmpty {
-            scanProgress?.statusLabel = "正在对 \(imageBundles.count) 组含图消息进行本地 Vision OCR 与二维码识别…"
+            scanProgress?.statusLabel = "正在对 \(imageBundles.count) 组含图消息进行本地 Vision OCR 与噪音预筛…"
             let accCopy = account
             let cfgCopy = weChatConfig
+            let settingsCopy = settings
             let readerCopy = weChatReader
             let repoCopy = repository
-            await withTaskGroup(of: (String, [String], String).self) { ocrGroup in
+            await withTaskGroup(of: PrecomputedWeChatOCRResult.self) { ocrGroup in
                 for bundle in imageBundles {
                     ocrGroup.addTask {
-                        var persistedPaths: [String] = []
-                        var seen = Set<String>()
+                        var decodedPayloads: [Data] = []
                         for imgMsg in bundle.imageMessages {
                             let imgData: Data?
                             if let existingPath = imgMsg.decodedImagePath {
@@ -625,35 +637,185 @@ extension DealStore {
                             } else {
                                 imgData = nil
                             }
-                            if let imgData, let stored = try? await repoCopy.attachments.ingestImageData(imgData) {
+                            if let imgData {
+                                decodedPayloads.append(imgData)
+                            }
+                        }
+                        guard !decodedPayloads.isEmpty else {
+                            return PrecomputedWeChatOCRResult(
+                                bundleID: bundle.primaryMessageID,
+                                persistedPaths: [],
+                                ocrText: "",
+                                qrCodes: [],
+                                combinedTriageText: "",
+                                rejectedAsNoise: false
+                            )
+                        }
+
+                        let scratchDir = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("dealradar-wx-ocr-\(UUID().uuidString)", isDirectory: true)
+                        try? FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
+                        defer { try? FileManager.default.removeItem(at: scratchDir) }
+
+                        var scratchURLs: [URL] = []
+                        var dataByScratchPath: [String: Data] = [:]
+                        for (idx, data) in decodedPayloads.enumerated() {
+                            let tmpURL = scratchDir.appendingPathComponent("img_\(idx).bin")
+                            if (try? data.write(to: tmpURL, options: .atomic)) != nil {
+                                scratchURLs.append(tmpURL)
+                                dataByScratchPath[tmpURL.path] = data
+                            }
+                        }
+                        guard !scratchURLs.isEmpty else {
+                            return PrecomputedWeChatOCRResult(
+                                bundleID: bundle.primaryMessageID,
+                                persistedPaths: [],
+                                ocrText: "",
+                                qrCodes: [],
+                                combinedTriageText: "",
+                                rejectedAsNoise: false
+                            )
+                        }
+
+                        async let ocrTask = VisionOCRService.recognizeText(from: scratchURLs)
+                        async let qrTask = VisionOCRService.detectQRCodes(from: scratchURLs)
+                        let ocr = await ocrTask.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let qrs = await qrTask
+
+                        let shouldPreFilter = WeChatMessageBundler.shouldRunLocalGroupImagePreFilter(
+                            talkerCategory: bundle.talkerCategory,
+                            settings: settingsCopy
+                        )
+                        if shouldPreFilter {
+                            let imgKind = WeChatMessageBundler.classifyImageRelevance(
+                                ocrText: ocr,
+                                qrPayloads: qrs.map(\.payload)
+                            )
+                            if imgKind == .noise {
+                                let textWithoutImgMarker = bundle.messages
+                                    .filter { $0.imageMD5 == nil && $0.decodedImagePath == nil }
+                                    .map(\.formattedForAI)
+                                    .joined(separator: "\n")
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                if textWithoutImgMarker.isEmpty || bundle.messages.count == 1 {
+                                    return PrecomputedWeChatOCRResult(
+                                        bundleID: bundle.primaryMessageID,
+                                        persistedPaths: [],
+                                        ocrText: ocr,
+                                        qrCodes: [],
+                                        combinedTriageText: "",
+                                        rejectedAsNoise: true
+                                    )
+                                }
+                                // Keep accompanying non-image text, drop noise image before touching AttachmentStore.
+                                return PrecomputedWeChatOCRResult(
+                                    bundleID: bundle.primaryMessageID,
+                                    persistedPaths: [],
+                                    ocrText: "",
+                                    qrCodes: [],
+                                    combinedTriageText: "",
+                                    rejectedAsNoise: false
+                                )
+                            }
+                        }
+
+                        // Passed filter (or pre-filter disabled): ingest into AttachmentStore & remap QR image paths.
+                        var persistedPaths: [String] = []
+                        var seen = Set<String>()
+                        var scratchToPersisted: [String: String] = [:]
+                        for tmpURL in scratchURLs {
+                            if let data = dataByScratchPath[tmpURL.path],
+                               let stored = try? await repoCopy.attachments.ingestImageData(data) {
+                                scratchToPersisted[tmpURL.path] = stored.fileURL.path
                                 if seen.insert(stored.fileURL.path).inserted {
                                     persistedPaths.append(stored.fileURL.path)
                                 }
                             }
                         }
-                        guard !persistedPaths.isEmpty else { return (bundle.primaryMessageID, [], "") }
-                        let urls = persistedPaths.map { URL(fileURLWithPath: $0) }
-                        async let ocrTask = VisionOCRService.recognizeText(from: urls)
-                        async let qrTask = VisionOCRService.detectQRCodes(from: urls)
-                        let ocr = await ocrTask.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let qrs = await qrTask
-                        var combined = ocr
-                        if !qrs.isEmpty {
-                            combined += "\n【二维码】" + qrs.map(\.payload).joined(separator: " ")
+                        let remappedQRs = qrs.map { qr in
+                            DetectedQRCode(
+                                payload: qr.payload,
+                                imagePath: scratchToPersisted[qr.imagePath] ?? qr.imagePath
+                            )
                         }
-                        return (bundle.primaryMessageID, persistedPaths, combined.trimmingCharacters(in: .whitespacesAndNewlines))
+                        var combined = ocr
+                        if !remappedQRs.isEmpty {
+                            combined += "\n【二维码】" + remappedQRs.map(\.payload).joined(separator: " ")
+                        }
+                        return PrecomputedWeChatOCRResult(
+                            bundleID: bundle.primaryMessageID,
+                            persistedPaths: persistedPaths,
+                            ocrText: ocr,
+                            qrCodes: remappedQRs,
+                            combinedTriageText: combined.trimmingCharacters(in: .whitespacesAndNewlines),
+                            rejectedAsNoise: false
+                        )
                     }
                 }
-                for await (id, paths, ocr) in ocrGroup {
-                    precomputedPathsByBundleID[id] = paths
-                    if !ocr.isEmpty { precomputedOCRByBundleID[id] = ocr }
+                for await res in ocrGroup {
+                    if res.rejectedAsNoise {
+                        noiseRejectedBundleIDs.insert(res.bundleID)
+                    } else {
+                        precomputedPathsByBundleID[res.bundleID] = res.persistedPaths
+                        precomputedOCRTupleByBundleID[res.bundleID] = (ocrText: res.ocrText, qrCodes: res.qrCodes)
+                        if !res.combinedTriageText.isEmpty {
+                            precomputedTriageOCRByBundleID[res.bundleID] = res.combinedTriageText
+                        }
+                    }
                 }
             }
         }
 
-        let bundlesForTriage = useOCRTextOnlyToCloud ? pendingBundles : textOnlyBundles
-        let triageTextForBundle: @Sendable (WeChatMessageBundle) -> String = { [precomputedOCRByBundleID] bundle in
-            if let ocr = precomputedOCRByBundleID[bundle.primaryMessageID], !ocr.isEmpty {
+        var succeededCursorsByTalker: [String: [WeChatSyncCursor]] = [:]
+        let existingCursorTalkers = Set(((try? await repository.loadWeChatCursors(accountID: accountID)) ?? [:]).keys)
+
+        if !noiseRejectedBundleIDs.isEmpty {
+            let now = Date()
+            var noiseLogs: [ScanLogEntry] = []
+            for bundle in imageBundles where noiseRejectedBundleIDs.contains(bundle.primaryMessageID) {
+                completed += 1
+                let hash = DeduplicationService.contentHash(text: bundle.canonicalContentForHash, imagePaths: [])
+                let aiText = bundle.formattedForAI
+                for msgID in bundle.allSourceMessageIDs {
+                    noiseLogs.append(ScanLogEntry(
+                        timestamp: now,
+                        messageDate: bundle.createTime,
+                        sourceKind: .wechat,
+                        sender: bundle.talkerDisplayName,
+                        sourceMessageID: msgID,
+                        contentHash: hash,
+                        snippet: String(aiText.prefix(120)),
+                        rawText: aiText,
+                        imageFilePaths: [],
+                        outcome: .notDeal,
+                        aiReason: "本地图片预筛判定为非活动噪音图片",
+                        errorMessage: nil,
+                        providerName: activeEngineLabel,
+                        linkedDealID: nil
+                    ))
+                }
+                if existingCursorTalkers.contains(bundle.talker) {
+                    succeededCursorsByTalker[bundle.talker, default: []].append(WeChatSyncCursor(
+                        accountID: accountID,
+                        talker: bundle.talker,
+                        lastSortSeq: bundle.maxSortSeq,
+                        lastCreateTime: bundle.maxCreateTime,
+                        lastServerID: bundle.maxServerID,
+                        updatedAt: now
+                    ))
+                }
+            }
+            if !noiseLogs.isEmpty {
+                try? await repository.upsertScanLogs(noiseLogs)
+            }
+            scanProgress?.completed = min(total, progressBaseCompleted + completed)
+        }
+
+        let bundlesForTriage = useOCRTextOnlyToCloud
+            ? pendingBundles.filter { !noiseRejectedBundleIDs.contains($0.primaryMessageID) }
+            : textOnlyBundles
+        let triageTextForBundle: @Sendable (WeChatMessageBundle) -> String = { [precomputedTriageOCRByBundleID] bundle in
+            if let ocr = precomputedTriageOCRByBundleID[bundle.primaryMessageID], !ocr.isEmpty {
                 return bundle.formattedForAI + "\n【图片OCR】" + String(ocr.prefix(800))
             }
             return bundle.formattedForAI
@@ -691,8 +853,6 @@ extension DealStore {
         var found = 0
         var failed = 0
         var minFailedSeqByTalker: [String: Int64] = [:]
-        var succeededCursorsByTalker: [String: [WeChatSyncCursor]] = [:]
-        let existingCursorTalkers = Set(((try? await repository.loadWeChatCursors(accountID: accountID)) ?? [:]).keys)
 
         let aiSettingsSnapshot = settings
         let weChatConfigSnapshot = weChatConfig
@@ -744,6 +904,7 @@ extension DealStore {
                 }
                 let stage1Passed = ((!bundle.hasImages || useOCRTextOnlyToCloud) && skipTriageFlag)
                 let prePaths = precomputedPathsByBundleID[bundle.primaryMessageID]
+                let preOCR = precomputedOCRTupleByBundleID[bundle.primaryMessageID]
                 group.addTask {
                     let extraction = await Self.extractWeChatBundleConcurrently(
                         bundle,
@@ -752,6 +913,7 @@ extension DealStore {
                         rescanMode: mode,
                         skipStage1AlreadyPassed: stage1Passed,
                         preIngestedImagePaths: prePaths,
+                        precomputedOCR: preOCR,
                         settings: aiSettingsSnapshot,
                         repository: repo,
                         reader: reader,
@@ -936,20 +1098,30 @@ extension DealStore {
         rescanMode: RescanMode,
         skipStage1AlreadyPassed: Bool,
         preIngestedImagePaths: [String]? = nil,
+        precomputedOCR precomputedOCRInput: (ocrText: String, qrCodes: [DetectedQRCode])? = nil,
         settings: AppSettings,
         repository: DealRepository,
         reader: WeChatDatabaseReader,
         analyzer: AIAnalyzerService
     ) async -> WeChatPreparedExtraction {
-        let processedKeys = await repository.loadProcessedNonFailedKeys()
+        let engine = IngestionEngine(repository: repository, aiAnalyzer: analyzer)
         var allInDealsByID = true
+        var allInLogsByID = true
         for id in bundle.allSourceMessageIDs {
-            if !(await repository.hasDealMatching(sourceMessageID: id, contentHash: "")) {
-                allInDealsByID = false
+            if allInDealsByID {
+                if !(await repository.hasDealMatching(sourceMessageID: id, contentHash: "")) {
+                    allInDealsByID = false
+                }
+            }
+            if allInLogsByID {
+                if !(await engine.hasProcessedNonFailedScanLog(sourceMessageID: id, contentHash: "")) {
+                    allInLogsByID = false
+                }
+            }
+            if !allInDealsByID && !allInLogsByID {
                 break
             }
         }
-        let allInLogsByID = bundle.allSourceMessageIDs.allSatisfy { processedKeys.messageIDs.contains($0) }
         let shouldSkipByID: Bool = switch rescanMode {
         case .unscannedAndFailed: allInDealsByID || allInLogsByID
         case .includeNotDeals: allInDealsByID
@@ -968,11 +1140,12 @@ extension DealStore {
         // `AttachmentStore`, so memes and payment/repayment receipts NEVER touch disk storage and Vision OCR/QR
         // only runs ONCE per kept image!
         var persistedImagePaths: [String] = []
-        var precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
+        var precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = precomputedOCRInput
 
         if let preIngestedImagePaths {
             persistedImagePaths = preIngestedImagePaths
-            if !persistedImagePaths.isEmpty && shouldRunLocalImagePreFilter {
+            // Only run OCR here if caller supplied pre-ingested paths without already precomputing OCR/QR.
+            if precomputedOCR == nil && !persistedImagePaths.isEmpty && shouldRunLocalImagePreFilter {
                 let urls = persistedImagePaths.map { URL(fileURLWithPath: $0) }
                 async let ocrT = VisionOCRService.recognizeText(from: urls)
                 async let qrT = VisionOCRService.detectQRCodes(from: urls)
@@ -1096,7 +1269,7 @@ extension DealStore {
         let aiText = bundle.formattedForAI
         let contentHash = DeduplicationService.contentHash(text: bundle.canonicalContentForHash, imagePaths: persistedImagePaths)
         let alreadyInDealsByHash = await repository.hasDealMatching(sourceMessageID: nil, contentHash: contentHash)
-        let alreadyInLogsByHash = processedKeys.contentHashes.contains(contentHash)
+        let alreadyInLogsByHash = await engine.hasProcessedNonFailedScanLog(sourceMessageID: nil, contentHash: contentHash)
         let shouldSkipByHash: Bool = switch rescanMode {
         case .unscannedAndFailed: alreadyInDealsByHash || alreadyInLogsByHash
         case .includeNotDeals: alreadyInDealsByHash
@@ -1226,31 +1399,6 @@ extension DealStore {
             return .failed
 
         case .analyzed(let input, let contentHash, let persistedImagePaths, let results):
-            let positiveDeals = results.filter(\.isDeal)
-            guard !positiveDeals.isEmpty else {
-                let first = results.first
-                let fallbackReason = first?.reason.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                await persistBundleScanLogs(
-                    bundle: bundle,
-                    input: input,
-                    contentHash: contentHash,
-                    persistedPaths: persistedImagePaths,
-                    outcome: .notDeal,
-                    reason: fallbackReason.isEmpty ? "非目标银行/航司优惠" : fallbackReason,
-                    errorMessage: nil,
-                    providerName: first?.providerName ?? activeEngineLabel,
-                    linkedDealID: nil,
-                    deduplicateFailed: false
-                )
-                return .analyzedNoDeal
-            }
-
-            // Full 3-level cross-source deduplication per extracted offer (WeChat <-> SMS <-> Manual).
-            var activeDeals = (try? await repository.loadAllDeals()) ?? []
-            var insertedCount = 0
-            var firstLinkedID: UUID?
-            var logReasons: [String] = []
-
             let companionSources: [AssociatedSource] = bundle.messages.dropFirst().map { companion in
                 AssociatedSource(
                     sourceKind: .wechat,
@@ -1260,71 +1408,38 @@ extension DealStore {
                     receivedAt: companion.createTime
                 )
             }
+            let envelope = RawIngestEnvelope(
+                sender: input.sender,
+                text: input.text,
+                imageURLs: persistedImagePaths.map { URL(fileURLWithPath: $0) },
+                receivedAt: bundle.createTime,
+                sourceKind: .wechat,
+                sourceMessageID: bundle.primaryMessageID,
+                companionSources: companionSources,
+                contentHashOverride: contentHash,
+                allSourceMessageIDsForLog: bundle.allSourceMessageIDs
+            )
+            var options = IngestOptions.wechatBundle
+            options.notifyUser = notifyUser
+            options.persistAttachments = false // Already persisted into AttachmentStore during concurrent extraction.
+            options.fallbackProviderName = activeEngineLabel
 
-            for (offerIdx, analyzed) in positiveDeals.enumerated() {
-                let itemMsgID = positiveDeals.count > 1 ? "\(bundle.primaryMessageID)#\(offerIdx)" : bundle.primaryMessageID
-                let itemHash = positiveDeals.count > 1 ? "\(contentHash)#\(offerIdx)" : contentHash
-                var itemInput = input
-                itemInput.sourceMessageID = itemMsgID
-
-                let preview = DealIngestionPipeline.buildDealItem(
-                    from: analyzed,
-                    input: itemInput,
-                    persistedImagePaths: persistedImagePaths,
-                    contentHashOverride: itemHash,
-                    companionSources: companionSources
-                )
-
-                var mergedViaSemanticJudge = false
-                if case .unique = DeduplicationService.findDuplicate(for: preview, in: activeDeals) {
-                    let grayZone = DeduplicationService.findGrayZoneCandidates(for: preview, in: activeDeals)
-                    for candidate in grayZone {
-                        if await aiAnalyzer.judgeSameOffer(candidate: preview, existing: candidate.existing, settings: settings) {
-                            let merged = DeduplicationService.merge(incoming: preview, into: candidate.existing)
-                            _ = try? await repository.upsertLocalDeal(merged, origin: .localIngestion)
-                            if let existingIdx = activeDeals.firstIndex(where: { $0.id == candidate.existing.id }) {
-                                activeDeals[existingIdx] = merged
-                            }
-                            firstLinkedID = firstLinkedID ?? candidate.existing.id
-                            logReasons.append("跨源语义判重合并：\(candidate.existing.title)")
-                            mergedViaSemanticJudge = true
-                            break
-                        }
-                    }
-                }
-                if mergedViaSemanticJudge { continue }
-
-                let ingested = DealIngestionPipeline.ingest(
-                    result: analyzed,
-                    input: itemInput,
-                    persistedImagePaths: persistedImagePaths,
-                    deals: &activeDeals,
-                    duplicateHandling: .autoMerge,
-                    notifyUser: notifyUser,
-                    contentHashOverride: itemHash,
-                    companionSources: companionSources
-                )
-                await applyIngestionSideEffects(ingested, notifyUser: notifyUser)
-                firstLinkedID = firstLinkedID ?? ingested.linkedDealID
-                logReasons.append(ingested.logReason)
-                if case .inserted = ingested.action {
-                    insertedCount += 1
+            let outcome = await ingestionEngine.persistAnalyzedResults(
+                results,
+                envelope: envelope,
+                persistedImagePaths: persistedImagePaths,
+                settings: settings,
+                options: options
+            )
+            if notifyUser && settings.notifyNewDeals {
+                for deal in outcome.insertedDeals {
+                    notifications.notifyNewDeal(deal)
                 }
             }
-
-            await persistBundleScanLogs(
-                bundle: bundle,
-                input: input,
-                contentHash: contentHash,
-                persistedPaths: persistedImagePaths,
-                outcome: .archived,
-                reason: logReasons.joined(separator: "；"),
-                errorMessage: nil,
-                providerName: positiveDeals.first?.providerName ?? activeEngineLabel,
-                linkedDealID: firstLinkedID,
-                deduplicateFailed: false
-            )
-            return insertedCount > 0 ? .foundDeal(insertedCount) : .analyzedNoDeal
+            if selectedDestination == .scanLog {
+                await reloadScanLogsFromDisk()
+            }
+            return outcome.insertedDeals.isEmpty ? .analyzedNoDeal : .foundDeal(outcome.insertedDeals.count)
         }
     }
 

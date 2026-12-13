@@ -1,5 +1,6 @@
 import Darwin
 import DealRadarCore
+import DealRadarMacIngestion
 import Foundation
 
 extension DealRadarOpsMain {

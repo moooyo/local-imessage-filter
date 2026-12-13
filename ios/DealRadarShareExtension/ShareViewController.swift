@@ -1,5 +1,4 @@
-import DealRadarCore
-import DealRadarSync
+import DealRadarExtensionKit
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -9,7 +8,7 @@ import UniformTypeIdentifiers
 /// into the shared App Group `SharedInboxQueue` for the main App (or Mac) to process.
 @objc(ShareViewController)
 final class ShareViewController: UIViewController {
-    private static let appGroupIdentifier = "group.com.dealradar.shared"
+    private static let appGroupIdentifier = DealRadarAppGroup.identifier
 
     override func viewDidLoad() {
         super.viewDidLoad()

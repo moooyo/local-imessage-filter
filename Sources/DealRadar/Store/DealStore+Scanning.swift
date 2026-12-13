@@ -569,7 +569,7 @@ extension DealStore {
                         updated.errorMessage = nil
                         updated.providerName = result.providerName
                         if result.isDeal {
-                            let input = DealAnalysisInput(
+                            let envelope = RawIngestEnvelope(
                                 sender: entry.sender,
                                 text: entry.rawText,
                                 imageURLs: entry.imageFilePaths.map { URL(fileURLWithPath: $0) },
@@ -577,21 +577,32 @@ extension DealStore {
                                 sourceKind: entry.sourceKind,
                                 sourceMessageID: entry.sourceMessageID
                             )
-                            var activeDeals = (try? await repository.loadAllDeals()) ?? []
-                            let ingested = DealIngestionPipeline.ingest(
-                                result: result,
-                                input: input,
-                                persistedImagePaths: entry.imageFilePaths,
-                                deals: &activeDeals,
-                                duplicateHandling: .autoMerge,
-                                notifyUser: false
+                            let retryOptions = IngestOptions(
+                                enableURLMetadataEnrichment: false,
+                                enableMultiOfferSplit: false,
+                                enableGrayZoneJudge: true,
+                                enableFeedbackMemory: false,
+                                duplicatePolicy: .mergeIntoExisting,
+                                persistAttachments: true,
+                                recordScanLog: false,
+                                skipStage1Triage: true,
+                                mutationOrigin: .localIngestion,
+                                notifyUser: false,
+                                fallbackProviderName: result.providerName
                             )
-                            await applyIngestionSideEffects(ingested, notifyUser: false)
-                            if case .inserted = ingested.action {
-                                newlyFoundCount += 1
+                            let ingested = await ingestionEngine.persistAnalyzedResults(
+                                [result],
+                                envelope: envelope,
+                                persistedImagePaths: entry.imageFilePaths,
+                                settings: settingsSnapshot,
+                                options: retryOptions
+                            )
+                            newlyFoundCount += ingested.insertedDeals.count
+                            updated.aiReason = ingested.logReason.isEmpty ? result.reason : ingested.logReason
+                            updated.linkedDealID = ingested.primaryLinkedDealID
+                            if !ingested.persistedImagePaths.isEmpty {
+                                updated.imageFilePaths = ingested.persistedImagePaths
                             }
-                            updated.aiReason = ingested.logReason
-                            updated.linkedDealID = ingested.linkedDealID
                             updated.outcome = .archived
                         } else {
                             updated.outcome = .notDeal

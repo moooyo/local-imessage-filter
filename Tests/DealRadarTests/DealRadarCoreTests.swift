@@ -1,7 +1,8 @@
 import AppKit
 import Foundation
 import Testing
-@testable import DealRadar
+@testable import DealRadarCore
+@testable import DealRadarMacIngestion
 
 @Suite("DealRadar Core Tests")
 struct DealRadarCoreTests {

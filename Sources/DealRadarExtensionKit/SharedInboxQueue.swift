@@ -1,6 +1,9 @@
+import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
-/// Lightweight task written by iOS Share Extension (staying well under the 120MB extension memory limit)
+/// Lightweight task written by iOS Share Extension (staying well under the 30MB extension memory limit)
 /// and consumed asynchronously by the main App or offloaded to Mac.
 public struct SharedInboxTask: Identifiable, Codable, Hashable, Sendable {
     public enum Intent: String, Codable, Sendable {
@@ -35,7 +38,8 @@ public struct SharedInboxTask: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-/// File-backed App Group inbox queue bridging Share Extension -> Main App cleanly on macOS & iOS.
+/// File-backed App Group inbox queue bridging Share Extension -> Main App cleanly on macOS & iOS
+/// with zero CloudKit, GRDB, or AI framework dependencies.
 public final class SharedInboxQueue: Sendable {
     public let directoryURL: URL
 
@@ -44,16 +48,16 @@ public final class SharedInboxQueue: Sendable {
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
     }
 
-    public convenience init(appGroupIdentifier: String) throws {
+    public convenience init(appGroupIdentifier: String = DealRadarAppGroup.identifier) throws {
         guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier) else {
-            throw NSError(domain: "DealRadar.Sync", code: 404, userInfo: [
+            throw NSError(domain: "DealRadar.Extension", code: 404, userInfo: [
                 NSLocalizedDescriptionKey: "App Group container unavailable: \(appGroupIdentifier)"
             ])
         }
         try self.init(directoryURL: container.appendingPathComponent("SharedInbox", isDirectory: true))
     }
 
-    /// Enqueues a new share task, compressing/copying images into the shared inbox folder atomically.
+    /// Enqueues a new share task, downscaling & compressing images into the shared inbox folder atomically.
     @discardableResult
     public func enqueue(
         intent: SharedInboxTask.Intent,
@@ -65,7 +69,7 @@ public final class SharedInboxQueue: Sendable {
         let taskID = UUID()
         var savedFilenames: [String] = []
         for (idx, rawData) in imageDataList.prefix(3).enumerated() {
-            let compressed = DealRecordCodec.compressImageData(rawData) ?? rawData
+            let compressed = Self.compressImageData(rawData) ?? rawData
             let filename = "\(taskID.uuidString)-\(idx).jpg"
             let imageURL = directoryURL.appendingPathComponent(filename)
             try compressed.write(to: imageURL, options: .atomic)
@@ -123,5 +127,37 @@ public final class SharedInboxQueue: Sendable {
             let imgURL = directoryURL.appendingPathComponent(filename)
             try? FileManager.default.removeItem(at: imgURL)
         }
+    }
+
+    /// Downscales and JPEG-compresses raw image bytes via ImageIO so extension memory stays low.
+    public static func compressImageData(
+        _ data: Data,
+        maxDimension: CGFloat = 1600,
+        quality: CGFloat = 0.78
+    ) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
+        let mutableData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        let destOptions: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality
+        ]
+        CGImageDestinationAddImage(destination, cgImage, destOptions as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return mutableData as Data
     }
 }
