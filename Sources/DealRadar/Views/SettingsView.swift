@@ -156,6 +156,68 @@ private struct AIEngineSettingsTab: View {
     @State private var offendingRuleHotspots: [(ruleID: String, count: Int)] = []
     @State private var cascadeDisagreementCount: Int = 0
     @State private var recentCascadeDisagreements: [CascadeDisagreementRecord] = []
+    @State private var discoveredModels: [String] = []
+    @State private var isDiscoveringModels = false
+    @State private var discoveryStatusMessage: String?
+    @State private var discoverySucceeded = false
+
+    private enum OMLXPreset: String, CaseIterable, Identifiable {
+        case flagship35B
+        case lightweight4B
+        case cascade3BToOMLX
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .flagship35B: "主力满血 · 35B"
+            case .lightweight4B: "轻量省内存 · 4B"
+            case .cascade3BToOMLX: "分级省电 · 3B→oMLX"
+            }
+        }
+
+        var subtitle: String {
+            switch self {
+            case .flagship35B: "Qwen4-35B-A3B · 128/128 全满分"
+            case .lightweight4B: "Qwen3.5-4B-8bit · 128/128 低显存"
+            case .cascade3BToOMLX: "常规离线 3B，灰区/多卡自动升 oMLX"
+            }
+        }
+
+        var defaultModelID: String {
+            switch self {
+            case .flagship35B, .cascade3BToOMLX: "Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP"
+            case .lightweight4B: "Qwen3.5-4B-8bit"
+            }
+        }
+
+        var enableCascade: Bool {
+            self == .cascade3BToOMLX
+        }
+
+        func resolveModelID(from available: [String]) -> String {
+            switch self {
+            case .flagship35B:
+                return available.first(where: { $0.localizedCaseInsensitiveContains("Qwen4-35B") })
+                    ?? available.first(where: { $0.localizedCaseInsensitiveContains("35B") })
+                    ?? available.first
+                    ?? defaultModelID
+            case .lightweight4B:
+                return available.first(where: { $0.localizedCaseInsensitiveContains("Qwen3.5-4B-8bit") })
+                    ?? available.first(where: { $0.localizedCaseInsensitiveContains("4B-8bit") })
+                    ?? available.first(where: { $0.localizedCaseInsensitiveContains("4B") })
+                    ?? available.first
+                    ?? defaultModelID
+            case .cascade3BToOMLX:
+                return available.first(where: { $0.localizedCaseInsensitiveContains("Qwen4-35B") })
+                    ?? available.first(where: { $0.localizedCaseInsensitiveContains("Qwen3.5-4B-8bit") })
+                    ?? available.first
+                    ?? defaultModelID
+            }
+        }
+    }
+
+    private static let defaultOMLXBaseURL = "http://127.0.0.1:8000/v1"
 
     var body: some View {
         Form {
@@ -198,6 +260,51 @@ private struct AIEngineSettingsTab: View {
                             .foregroundStyle(store.applePCCAvailable ? .green : .orange)
                     }
                 }
+            }
+
+            Section("本机 oMLX 一键预设") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button {
+                            discoverLocalOMLX(switchToCloudMode: true)
+                        } label: {
+                            Label(isDiscoveringModels ? "正在扫描本机 oMLX…" : "发现本机 oMLX", systemImage: "magnifyingglass.circle")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isDiscoveringModels)
+
+                        if let msg = discoveryStatusMessage {
+                            Text(msg)
+                                .font(.caption)
+                                .foregroundStyle(discoverySucceeded ? .green : .orange)
+                                .lineLimit(2)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        ForEach(OMLXPreset.allCases) { preset in
+                            Button {
+                                applyOMLXPreset(preset)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(preset.title)
+                                        .font(.caption.weight(.semibold))
+                                    Text(preset.subtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 4)
+                                .padding(.horizontal, 6)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isDiscoveringModels || (preset.enableCascade && !store.appleAIStatus.isAvailable))
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
             }
 
             if selectedMode == .cloudAPI {
@@ -261,10 +368,41 @@ private struct AIEngineSettingsTab: View {
                         set: { value in store.updateSettings { $0.cloudBaseURL = value } }
                     ))
 
-                    TextField("Model ID", text: Binding(
-                        get: { store.settings.cloudModel },
-                        set: { value in store.updateSettings { $0.cloudModel = value } }
-                    ))
+                    HStack(spacing: 8) {
+                        TextField("Model ID", text: Binding(
+                            get: { store.settings.cloudModel },
+                            set: { value in store.updateSettings { $0.cloudModel = value } }
+                        ))
+
+                        if store.settings.cloudProvider == .openAICompatible {
+                            Button {
+                                refreshModelsFromCurrentEndpoint()
+                            } label: {
+                                Text(isDiscoveringModels ? "拉取中…" : "拉取模型")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isDiscoveringModels)
+                        }
+                    }
+
+                    if store.settings.cloudProvider == .openAICompatible && !discoveredModels.isEmpty {
+                        Picker("已发现模型", selection: Binding(
+                            get: {
+                                discoveredModels.contains(store.settings.cloudModel)
+                                    ? store.settings.cloudModel
+                                    : (discoveredModels.first ?? "")
+                            },
+                            set: { value in
+                                guard !value.isEmpty else { return }
+                                store.updateSettings { $0.cloudModel = value }
+                            }
+                        )) {
+                            ForEach(discoveredModels, id: \.self) { modelID in
+                                Text(modelID).tag(modelID)
+                            }
+                        }
+                    }
 
                     HStack(spacing: 8) {
                         SecureField(
@@ -431,6 +569,9 @@ private struct AIEngineSettingsTab: View {
             let cascadeSummary = await store.loadCascadeDisagreementsSummary(limit: 5)
             cascadeDisagreementCount = cascadeSummary.totalCount
             recentCascadeDisagreements = cascadeSummary.recent
+            if store.settings.cloudProvider == .openAICompatible && store.settings.isLocalOrLANEndpoint {
+                refreshModelsFromCurrentEndpoint(silent: true)
+            }
         }
         .onAppear {
             selectedMode = store.settings.aiEngineMode
@@ -464,6 +605,95 @@ private struct AIEngineSettingsTab: View {
             }
         } message: {
             Text("开启后，本应用扫描到的全部信息文本与图片将发送至你配置的第三方 AI 服务商，可能包含个人隐私与验证码。请确认你信任所配置的 API 服务商。")
+        }
+    }
+
+    private func discoverLocalOMLX(switchToCloudMode: Bool) {
+        isDiscoveringModels = true
+        discoveryStatusMessage = nil
+        Task {
+            do {
+                let models = try await store.fetchCloudModels(baseURL: Self.defaultOMLXBaseURL, apiKey: "")
+                discoveredModels = models
+                discoverySucceeded = true
+                discoveryStatusMessage = models.isEmpty
+                    ? "已连接本机 oMLX，但当前未加载模型"
+                    : "已发现本机 oMLX（\(models.count) 个模型）"
+                if switchToCloudMode {
+                    selectedMode = .cloudAPI
+                    let preferred = models.contains(store.settings.cloudModel)
+                        ? store.settings.cloudModel
+                        : OMLXPreset.flagship35B.resolveModelID(from: models)
+                    store.updateSettings {
+                        $0.aiEngineMode = .cloudAPI
+                        $0.cloudProvider = .openAICompatible
+                        $0.cloudBaseURL = Self.defaultOMLXBaseURL
+                        $0.cloudModel = preferred
+                        $0.cloudVisionStrategy = .ocrTextOnlyToCloud
+                        $0.cloudConcurrency = min($0.clampedCloudConcurrency, 4)
+                    }
+                    loadAPIKeyIfNeeded(for: .openAICompatible)
+                }
+            } catch {
+                discoverySucceeded = false
+                discoveryStatusMessage = "未检测到本机 oMLX（127.0.0.1:8000）：\(error.localizedDescription)"
+            }
+            isDiscoveringModels = false
+        }
+    }
+
+    private func refreshModelsFromCurrentEndpoint(silent: Bool = false) {
+        let baseURL = store.settings.cloudBaseURL
+        let key = apiKeyInput
+        isDiscoveringModels = true
+        if !silent {
+            discoveryStatusMessage = nil
+        }
+        Task {
+            do {
+                let models = try await store.fetchCloudModels(baseURL: baseURL, apiKey: key)
+                discoveredModels = models
+                if !silent {
+                    discoverySucceeded = true
+                    discoveryStatusMessage = "已拉取 \(models.count) 个可用模型"
+                }
+            } catch {
+                if !silent {
+                    discoverySucceeded = false
+                    discoveryStatusMessage = "拉取模型失败：\(error.localizedDescription)"
+                }
+            }
+            isDiscoveringModels = false
+        }
+    }
+
+    private func applyOMLXPreset(_ preset: OMLXPreset) {
+        isDiscoveringModels = true
+        discoveryStatusMessage = nil
+        Task {
+            let liveModels = (try? await store.fetchCloudModels(baseURL: Self.defaultOMLXBaseURL, apiKey: "")) ?? discoveredModels
+            if !liveModels.isEmpty {
+                discoveredModels = liveModels
+            }
+            let chosenModel = preset.resolveModelID(from: liveModels)
+            selectedMode = .cloudAPI
+            store.updateSettings {
+                $0.aiEngineMode = .cloudAPI
+                $0.cloudProvider = .openAICompatible
+                $0.cloudBaseURL = Self.defaultOMLXBaseURL
+                $0.cloudModel = chosenModel
+                $0.cloudConcurrency = 2
+                $0.cloudBatchSize = 12
+                $0.cloudVisionStrategy = .ocrTextOnlyToCloud
+                $0.enableCascadeRouting = preset.enableCascade && store.appleAIStatus.isAvailable
+            }
+            loadAPIKeyIfNeeded(for: .openAICompatible)
+            discoverySucceeded = !liveModels.isEmpty
+            discoveryStatusMessage = liveModels.isEmpty
+                ? "已套用「\(preset.title)」预设（请确认本机 oMLX 已启动）"
+                : "已套用「\(preset.title)」→ \(chosenModel)"
+            isDiscoveringModels = false
+            store.showToast("已切换至 \(preset.title)")
         }
     }
 

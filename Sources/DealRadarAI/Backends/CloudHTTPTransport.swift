@@ -283,6 +283,56 @@ public final class CloudHTTPTransport: Sendable {
         return content
     }
 
+    /// Parses model IDs from an OpenAI-compatible `GET /v1/models` response payload (`{"data": [{"id": "..."}]}`).
+    public static func parseOpenAIModelIDs(from data: Data) throws -> [String] {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = root["data"] as? [[String: Any]] else {
+            throw NSError(domain: "DealRadar.AI", code: 500, userInfo: [NSLocalizedDescriptionKey: "无法解析 /v1/models 响应格式"])
+        }
+        var seen = Set<String>()
+        var ids: [String] = []
+        for item in list {
+            if let raw = item["id"] as? String {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && seen.insert(trimmed).inserted {
+                    ids.append(trimmed)
+                }
+            }
+        }
+        return ids
+    }
+
+    /// Queries an OpenAI-compatible endpoint (such as local oMLX at `http://127.0.0.1:8000/v1`) for loaded models.
+    public func fetchOpenAICompatibleModels(baseURL rawBaseURL: String, apiKey: String) async throws -> [String] {
+        let trimmedBase = rawBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmedBase.isEmpty else {
+            throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "请先填写 Base URL"])
+        }
+        let endpointString: String
+        if trimmedBase.hasSuffix("/models") {
+            endpointString = trimmedBase
+        } else if trimmedBase.hasSuffix("/v1") {
+            endpointString = "\(trimmedBase)/models"
+        } else {
+            endpointString = "\(trimmedBase)/v1/models"
+        }
+        guard let url = URL(string: endpointString) else {
+            throw NSError(domain: "DealRadar.AI", code: 400, userInfo: [NSLocalizedDescriptionKey: "Base URL 格式无效"])
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 5
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await urlSession.data(for: request)
+        try CloudJSONUtilities.validateHTTP(response: response, data: data)
+        return try Self.parseOpenAIModelIDs(from: data)
+    }
+
     public static func buildAnthropicRequestBody(
         model: String,
         systemPrompt: String,

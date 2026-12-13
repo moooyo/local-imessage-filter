@@ -740,6 +740,10 @@ public final class DealStore {
         try await aiPipeline.testCloudConnection(settings: settings, apiKey: apiKey)
     }
 
+    public func fetchCloudModels(baseURL: String, apiKey: String) async throws -> [String] {
+        try await aiPipeline.fetchAvailableCloudModels(baseURL: baseURL, apiKey: apiKey)
+    }
+
     public func loadOffendingRuleHotspots(minCount: Int = 1) async -> [(ruleID: String, count: Int)] {
         (try? await SemanticFeedbackStore(repository: repository).loadOffendingRuleHotspots(minCount: minCount)) ?? []
     }

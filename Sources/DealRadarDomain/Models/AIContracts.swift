@@ -229,6 +229,7 @@ public protocol OfferAIPipeline: Sendable {
     func checkAppleAIAvailability() -> AppleAIAvailabilityStatus
     func isApplePCCAvailable() -> Bool
     func testCloudConnection(settings: AppSettings, apiKey: String) async throws -> String
+    func fetchAvailableCloudModels(baseURL: String, apiKey: String) async throws -> [String]
 
     func extractOCRAndQRCodes(from imageURLs: [URL]) async -> (ocrText: String, qrCodes: [DetectedQRCode])
     func analyzePosterImages(from imageURLs: [URL]) async -> [AnalyzedPosterImage]
@@ -300,6 +301,10 @@ public protocol OfferAIPipeline: Sendable {
 }
 
 public extension OfferAIPipeline {
+    func fetchAvailableCloudModels(baseURL: String, apiKey: String) async throws -> [String] {
+        []
+    }
+
     func analyzePosterImages(from imageURLs: [URL]) async -> [AnalyzedPosterImage] {
         guard !imageURLs.isEmpty else { return [] }
         let (ocr, qrs) = await extractOCRAndQRCodes(from: imageURLs)

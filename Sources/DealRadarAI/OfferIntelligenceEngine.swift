@@ -74,6 +74,10 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         try await cloudBackend.testConnection(settings: settings, apiKey: apiKey)
     }
 
+    public func fetchAvailableCloudModels(baseURL: String, apiKey: String) async throws -> [String] {
+        try await cloudBackend.fetchAvailableModels(baseURL: baseURL, apiKey: apiKey)
+    }
+
     // MARK: - Single-Pass Vision Perception (OCR + QR + Spatial Layout Clustering)
 
     public func analyzePosterImages(from imageURLs: [URL]) async -> [AnalyzedPosterImage] {

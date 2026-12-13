@@ -41,6 +41,10 @@ public struct CloudAPIBackend: AIInferenceBackend {
         return "连接成功（\(result.providerName)）"
     }
 
+    public func fetchAvailableModels(baseURL: String, apiKey: String) async throws -> [String] {
+        try await transport.fetchOpenAICompatibleModels(baseURL: baseURL, apiKey: apiKey)
+    }
+
     public func triageChunkDiagnostics(
         items: [(sender: String, text: String)],
         settings: AppSettings,
