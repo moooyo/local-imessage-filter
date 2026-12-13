@@ -61,6 +61,8 @@ public final class DealStore {
     var recentWeChatGroupTextsBySender: [String: [WeChatDecodedMessage]] = [:]
     public var isManualPollingNow: Bool = false
     public var lastManualPollSummary: String?
+    public var isBackfillingTransactions: Bool = false
+    public var lastTransactionBackfillSummary: String?
 
     public var scanLogs: [ScanLogEntry] = []
     public var failedScanLogs: [ScanLogEntry] = []
@@ -210,6 +212,7 @@ public final class DealStore {
     public var showOnboardingSheet: Bool = false
 
     public let repository: DealRepository
+    public let transactionIngestion: TransactionIngestionService
     public let messagesReader: MessagesReaderService
     public let weChatReader: WeChatDatabaseReader = WeChatDatabaseReader()
     public let aiAnalyzer: AIAnalyzerService
@@ -255,6 +258,7 @@ public final class DealStore {
                 fatalError("Failed to initialize DealRadar GRDB repository: \(error)")
             }
         }
+        self.transactionIngestion = TransactionIngestionService(repository: self.repository)
         self.messagesReader = messagesReader
         self.aiAnalyzer = aiAnalyzer
         self.notifications = notifications

@@ -725,6 +725,52 @@ private struct WalletSettingsTab: View {
 
     var body: some View {
         Form {
+            Section("动账自动进度") {
+                Picker(
+                    "匹配入账策略",
+                    selection: Binding(
+                        get: { store.settings.transactionAutoProgressMode },
+                        set: { store.setTransactionAutoProgressMode($0) }
+                    )
+                ) {
+                    Text("默认待确认（推荐 · 人工审核后入账）").tag(AutoProgressMode.pendingConfirm)
+                    Text("高置信度自动入账（同卡同渠道且无歧义时直接计入）").tag(AutoProgressMode.autoApply)
+                }
+                .pickerStyle(.radioGroup)
+
+                Text("当短信缺少卡种、或同银行登记了多张卡而短信未携带尾号时，无论模式设置均自动降级为待确认。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    Button {
+                        store.backfillTransactionsFromMessages(days: 30)
+                    } label: {
+                        Label("回扫近 30 天消费短信", systemImage: "clock.arrow.circlepath")
+                    }
+                    .disabled(store.isBackfillingTransactions || store.permissionStatus != .authorized)
+
+                    Button {
+                        store.reEvaluateRecentTransactions(days: 30)
+                    } label: {
+                        Label("重算近期动账匹配", systemImage: "arrow.trianglehead.2.clockwise")
+                    }
+                    .disabled(store.isBackfillingTransactions)
+
+                    if store.isBackfillingTransactions {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+
+                if let summary = store.lastTransactionBackfillSummary {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+
             Section("本地卡包（用于动账进度区分多卡与卡组织）") {
                 Text("卡片信息与动账短信仅保存在本机 SQLite 中，永不发送至云端 AI，也永不同步至 iCloud。")
                     .font(.caption)

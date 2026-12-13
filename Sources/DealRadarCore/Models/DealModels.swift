@@ -1142,6 +1142,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var mileageAutoRefreshEnabled: Bool = true
     /// Minimum hours between automatic scheduled direct API refreshes per airline (clamped to 1...48).
     public var mileageAutoRefreshIntervalHours: Int = 6
+    /// Global mode for strictly local SMS transaction auto-progress matching (`pendingConfirm` vs `autoApply`).
+    public var transactionAutoProgressMode: AutoProgressMode = .pendingConfirm
 
     public init() {}
 
@@ -1166,6 +1168,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
         mileageAutoRefreshEnabled = try c.decodeIfPresent(Bool.self, forKey: .mileageAutoRefreshEnabled) ?? true
         mileageAutoRefreshIntervalHours = try c.decodeIfPresent(Int.self, forKey: .mileageAutoRefreshIntervalHours) ?? 6
+        transactionAutoProgressMode = try c.decodeIfPresent(AutoProgressMode.self, forKey: .transactionAutoProgressMode) ?? .pendingConfirm
     }
 
     public var clampedMileageAutoRefreshIntervalHours: Int {
