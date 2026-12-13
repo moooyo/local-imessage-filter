@@ -279,10 +279,10 @@ public enum OfferCampaignParser {
             }
         }
 
-        // 2b. English spend-amount thresholds (e.g., "spend $800 USD", "spend 800 USD", "spend ¥3,000").
+        // 2b. English spend-amount thresholds (e.g., "spend $800 USD", "spend a cumulative $500 USD", "spend 800 USD", "spend ¥3,000").
         // Word boundary `\b` prevents matching "surcharge $50" or "recharge $20".
         if let engSpendRegex = try? NSRegularExpression(
-            pattern: #"\b(?:spend|purchase|charge)\s+(?:at\s+least\s+)?(?:(\$|USD\s*|US\$\s*|¥|CNY\s*|RMB\s*)(\d[\d,]*(?:\.\d+)?)(?:\s*(USD|CNY|RMB))?|(\d[\d,]*(?:\.\d+)?)\s*(USD|CNY|RMB)\b)"#,
+            pattern: #"\b(?:spend|purchase|charge)\s+(?:(?:(?:a\s+)?(?:cumulative|total(?:\s+of)?)|at\s+least|over|more\s+than)\s+)?(?:(\$|USD\s*|US\$\s*|¥|CNY\s*|RMB\s*)(\d[\d,]*(?:\.\d+)?)(?:\s*(USD|CNY|RMB))?|(\d[\d,]*(?:\.\d+)?)\s*(USD|CNY|RMB)\b)"#,
             options: [.caseInsensitive]
         ) {
             var usdValues: [Double] = []

@@ -176,7 +176,7 @@ struct OfferKindAndCampaignStageRule: OfferValidationRule {
                     if unit == .checklist || (fallback.unit == .usd && unit == .cny && abs(fallback.targetValue - effectiveTarget) < 1e-6) {
                         unit = fallback.unit
                     } else if fallback.unit == .count && (unit == .points || unit == .cny) && effectiveTarget > fallback.targetValue * 10 {
-                        let rewardClausePattern = "(?:赠|赠送|送|返|奖|获得|额外赠|额外送)\\s*\(Int(effectiveTarget))\\s*(?:金鹏|凤凰知音|东方万里行|明珠|白鹭)?(?:里程|积分|积点|分|公里)"
+                        let rewardClausePattern = "(?:额外)?(?:赠送|赠|送|返|奖励|奖|获得|领|领取)\\s*\(Int(effectiveTarget))\\s*(?:[\\u4e00-\\u9fa5]{0,8})?(?:里程|积分|积点|分|公里)"
                         if combinedSource.range(of: rewardClausePattern, options: .regularExpression) != nil {
                             unit = .count
                             effectiveTarget = fallback.targetValue
@@ -220,6 +220,22 @@ struct OfferKindAndCampaignStageRule: OfferValidationRule {
                 || combinedSource.range(of: #"\d+\s*[笔次]"#, options: .regularExpression) != nil
             if unit == .cny && effectiveTarget > 0 && effectiveTarget <= 5 && hasActionCountCue && !hasSmallMoneyCue {
                 unit = .count
+            }
+            if context.facts.deterministicTarget == nil
+                && parsedTiers.isEmpty
+                && unit == .cny
+                && effectiveTarget > 0
+                && !hasMoneySpendTarget {
+                let intTarget = Int(effectiveTarget)
+                let rewardAmountPattern = "(?:最高|抽取|抽|立减|减|返现|返|赠送|赠|送|领取|领|获得|赢取|赢|享)\\s*\(intTarget)\\s*(?:元|人民币|CNY|RMB)"
+                let hasAnySpendCue = combinedSource.range(
+                    of: #"(?:消费|刷卡|支付|交易|单笔|累计|实付)\s*(?:满|达|≥|>=|不少于|不低于|超过)"#,
+                    options: .regularExpression
+                ) != nil
+                if !hasAnySpendCue && combinedSource.range(of: rewardAmountPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                    unit = .checklist
+                    effectiveTarget = 0
+                }
             }
 
             if abs(effectiveTarget - initialTarget) > 1e-6 || unit != initialUnit {
