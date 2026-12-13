@@ -9,8 +9,6 @@ public enum PostValidationRuleGroup: String, Codable, CaseIterable, Hashable, Se
     // Semantic rejection patches
     case routinePointsBurnReject = "routine_points_burn_reject"
     case grayMarketSocialSpamReject = "gray_market_social_spam_reject"
-    case retailPaymentAttributionReject = "retail_payment_attribution_reject"
-    case personalCreditedBragReject = "personal_credited_brag_reject"
 
     // Issuer grounding & attribution patches
     case issuerCanonicalOverride = "issuer_canonical_override"
@@ -32,8 +30,7 @@ public enum PostValidationRuleGroup: String, Codable, CaseIterable, Hashable, Se
 
     public var category: Category {
         switch self {
-        case .routinePointsBurnReject, .grayMarketSocialSpamReject,
-             .retailPaymentAttributionReject, .personalCreditedBragReject:
+        case .routinePointsBurnReject, .grayMarketSocialSpamReject:
             return .semanticReject
         case .issuerCanonicalOverride, .paymentToBankPromotion, .coBrandCardNetworkToBank:
             return .issuerAttribution
@@ -49,10 +46,6 @@ public enum PostValidationRuleGroup: String, Codable, CaseIterable, Hashable, Se
             return "Reject routine points-for-cash offset & ordinary mall points exchange"
         case .grayMarketSocialSpamReject:
             return "Reject gray-market cashout/scalper ads and social-boost spam"
-        case .retailPaymentAttributionReject:
-            return "Reject retail/pharmacy/delivery promos misfiled under payment channels"
-        case .personalCreditedBragReject:
-            return "Reject personal 'already credited/claimed' brag posts"
         case .issuerCanonicalOverride:
             return "Override/recover canonical issuer from sender shortcodes, official URLs, and text cues"
         case .paymentToBankPromotion:
@@ -73,13 +66,14 @@ public enum PostValidationRuleGroup: String, Codable, CaseIterable, Hashable, Se
     }
 }
 
-/// Ordered stages inside `OfferValidationPipeline`.
+/// Ordered 6 stages inside `OfferValidationPipeline`.
 public enum OfferValidationStage: String, Codable, CaseIterable, Sendable {
     case issuerAttribution = "issuer_attribution"
     case safetyAndSemanticGate = "safety_and_semantic_gate"
     case actionVerification = "action_verification"
     case temporalGrounding = "temporal_grounding"
     case offerKindAndCampaign = "offer_kind_and_campaign"
+    case stateTransitionGuard = "state_transition_guard"
 }
 
 /// Structured audit entry emitted whenever a deterministic validation rule rejects an offer
@@ -133,27 +127,19 @@ public struct PostValidationPolicy: Codable, Equatable, Sendable {
     /// Hard safety & privacy invariants only — all 12 heuristic rule groups disabled.
     public static let bareMinimum = PostValidationPolicy(disabledRules: Set(PostValidationRuleGroup.allCases))
 
-    /// Three-model ablation-verified redundant semantic-rejection heuristic groups
-    /// (0 impact across 121 golden + holdout cases on 3B, 4B, and 35B; already covered by OfferPolicySpec).
-    public static let redundantRules: Set<PostValidationRuleGroup> = [
-        .retailPaymentAttributionReject,
-        .personalCreditedBragReject
-    ]
+    /// Redundant semantic-rejection heuristics were permanently deleted in M3 after 3-model ablation.
+    public static let redundantRules: Set<PostValidationRuleGroup> = []
 
     /// Three-model ablation-verified edge-3B-only heuristic groups (needed by Apple 3B, 0 impact on 4B & 35B).
-    /// Note: `verbatimActionBackfill` and `completionNoticeCueGuard` stay universal because both are
-    /// zero-false-positive deterministic invariants verified against explicit source text cues.
     public static let edge3BOnlyRules: Set<PostValidationRuleGroup> = [
         .routinePointsBurnReject
     ]
 
-    /// Recommended production policy for Apple On-Device 3B:
-    /// enables the 6 universal rules + 3 edge-3B rules, while skipping the 3 proven-redundant heuristics.
-    public static let edge3BRecommended = PostValidationPolicy(disabledRules: redundantRules)
+    /// Recommended production policy for Apple On-Device 3B.
+    public static let edge3BRecommended = PostValidationPolicy(disabledRules: [])
 
-    /// Recommended production policy for Cloud / local Qwen 4B+ models:
-    /// enables only the 6 universal rules + hard safety invariants, skipping edge-3B-only & redundant patches.
-    public static let cloudRecommended = PostValidationPolicy(disabledRules: redundantRules.union(edge3BOnlyRules))
+    /// Recommended production policy for Cloud / local Qwen 4B+ models.
+    public static let cloudRecommended = PostValidationPolicy(disabledRules: edge3BOnlyRules)
 
     /// Selects the ablation-verified policy tier for a given inference engine mode.
     public static func forEngineMode(_ mode: AIEngineMode) -> PostValidationPolicy {

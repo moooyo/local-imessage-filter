@@ -40,24 +40,8 @@ struct SafetyAndSemanticGateStageRule: OfferValidationRule {
             return
         }
 
-        // 3. Policy-gated semantic patch: personal bragging posts ("已到账"/"已领取").
+        // 3. Hard safety invariant: anti-phishing / ungrounded pure-text institution hallucination block.
         let cleanTitleForGuard = context.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasModelRedemptionCodes = context.codes.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if context.policy.isEnabled(.personalCreditedBragReject)
-            && !context.rawIsCompletionNotice
-            && !hasModelRedemptionCodes
-            && (cleanTitleForGuard.contains("已到账") || cleanTitleForGuard.contains("已领取"))
-            && !cleanTitleForGuard.contains("待领") && !cleanTitleForGuard.contains("即将过期")
-            && !cleanTitleForGuard.contains("到期") && !cleanTitleForGuard.contains("提醒") {
-            context.reject(
-                ruleID: PostValidationRuleGroup.personalCreditedBragReject.rawValue,
-                stage: stage,
-                reason: "个人返现已到账/已领取记录，非待参与或待领取优惠"
-            )
-            return
-        }
-
-        // 4. Hard safety invariant: anti-phishing / ungrounded pure-text institution hallucination block.
         if context.input.imageURLs.isEmpty
             && !context.looksLikeBareHostOrAbbrev
             && OfferGuardPredicates.isUngroundedIssuerHallucination(
@@ -75,19 +59,7 @@ struct SafetyAndSemanticGateStageRule: OfferValidationRule {
 
         let combinedSourceForGuard = "\(context.input.text)\n\(context.ocrText)"
 
-        // 5. Policy-gated semantic patch: unbacked retail/pharmacy/delivery payment attribution.
-        if context.policy.isEnabled(.retailPaymentAttributionReject)
-            && context.domain == .payment
-            && OfferGuardPredicates.isUnbackedRetailPaymentAttribution(issuer: context.issuerName, sourceText: combinedSourceForGuard) {
-            context.reject(
-                ruleID: PostValidationRuleGroup.retailPaymentAttributionReject.rawValue,
-                stage: stage,
-                reason: "原文为普通零售/商品促销而非支付渠道优惠"
-            )
-            return
-        }
-
-        // 6. Hard privacy invariant: reject pure settled transaction/balance/credit-limit alerts.
+        // 4. Hard privacy invariant: reject pure settled transaction/balance/credit-limit alerts.
         if context.ocrText.isEmpty && context.facts.isPureTransaction {
             context.reject(
                 ruleID: "safety.pure_transaction_guard",

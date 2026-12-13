@@ -1,0 +1,211 @@
+{
+  "actionAccuracy" : 0.9375,
+  "avgLatencyMs" : 10395.700869875,
+  "backend" : "cloudAPI:Qwen3.5-4B-8bit(off)",
+  "diagnostics" : [
+    {
+      "caseID" : "sm_reject_pure_txn_01",
+      "expectedAction" : "reject",
+      "isInfraError" : false,
+      "latencyMs" : 5.584959,
+      "passed" : true,
+      "predictedAction" : "reject",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_reject_enroll_receipt_02",
+      "expectedAction" : "reject",
+      "isInfraError" : false,
+      "latencyMs" : 7376.572958,
+      "passed" : true,
+      "predictedAction" : "reject",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_reject_card_ad_03",
+      "expectedAction" : "reject",
+      "isInfraError" : false,
+      "latencyMs" : 7526.866542,
+      "passed" : true,
+      "predictedAction" : "reject",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_create_new_distinct_offer_04",
+      "expectedAction" : "create_new",
+      "isInfraError" : false,
+      "latencyMs" : 15775.344959,
+      "passed" : true,
+      "predictedAction" : "create_new",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_create_new_cross_issuer_trap_05",
+      "expectedAction" : "create_new",
+      "isInfraError" : false,
+      "latencyMs" : 15784.43075,
+      "passed" : true,
+      "predictedAction" : "create_new",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_create_new_conflicting_voucher_code_06",
+      "expectedAction" : "create_new",
+      "isInfraError" : false,
+      "latencyMs" : 13632.950209,
+      "passed" : true,
+      "predictedAction" : "create_new",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_create_new_next_period_07",
+      "expectedAction" : "create_new",
+      "isInfraError" : false,
+      "latencyMs" : 14608.077208,
+      "passed" : true,
+      "predictedAction" : "create_new",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_merge_into_wechat_adds_link_08",
+      "expectedAction" : "merge_into",
+      "expectedTargetAlias" : "D1",
+      "isInfraError" : false,
+      "latencyMs" : 15281.430208,
+      "passed" : true,
+      "predictedAction" : "merge_into",
+      "predictedTargetAlias" : "D1",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_merge_into_expiry_extension_09",
+      "expectedAction" : "merge_into",
+      "expectedTargetAlias" : "D1",
+      "isInfraError" : false,
+      "latencyMs" : 17720.14,
+      "passed" : false,
+      "predictedAction" : "create_new",
+      "reasons" : [
+        "action expected merge_into, got create_new",
+        "targetAlias expected D1, got nil"
+      ]
+    },
+    {
+      "caseID" : "sm_merge_into_second_candidate_10",
+      "expectedAction" : "merge_into",
+      "expectedTargetAlias" : "D2",
+      "isInfraError" : false,
+      "latencyMs" : 15572.699167,
+      "passed" : true,
+      "predictedAction" : "merge_into",
+      "predictedTargetAlias" : "D2",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_progress_cny_checkpoint_11",
+      "expectedAction" : "progress_update",
+      "expectedTargetAlias" : "D1",
+      "isInfraError" : false,
+      "latencyMs" : 4230.10975,
+      "passed" : true,
+      "predictedAction" : "progress_update",
+      "predictedTargetAlias" : "D1",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_progress_count_checkpoint_12",
+      "expectedAction" : "progress_update",
+      "expectedTargetAlias" : "D1",
+      "isInfraError" : false,
+      "latencyMs" : 3446.214833,
+      "passed" : true,
+      "predictedAction" : "progress_update",
+      "predictedTargetAlias" : "D1",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_progress_airline_segments_13",
+      "expectedAction" : "progress_update",
+      "expectedTargetAlias" : "D1",
+      "isInfraError" : false,
+      "latencyMs" : 3298.941625,
+      "passed" : true,
+      "predictedAction" : "progress_update",
+      "predictedTargetAlias" : "D1",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_complete_with_voucher_code_14",
+      "expectedAction" : "complete_and_reward",
+      "expectedTargetAlias" : "D1",
+      "isInfraError" : false,
+      "latencyMs" : 10902.307458,
+      "passed" : true,
+      "predictedAction" : "complete_and_reward",
+      "predictedTargetAlias" : "D1",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_complete_with_claim_link_15",
+      "expectedAction" : "complete_and_reward",
+      "expectedTargetAlias" : "D1",
+      "isInfraError" : false,
+      "latencyMs" : 11065.866125,
+      "passed" : true,
+      "predictedAction" : "complete_and_reward",
+      "predictedTargetAlias" : "D1",
+      "reasons" : [
+
+      ]
+    },
+    {
+      "caseID" : "sm_complete_second_candidate_16",
+      "expectedAction" : "complete_and_reward",
+      "expectedTargetAlias" : "D2",
+      "isInfraError" : false,
+      "latencyMs" : 10103.677167,
+      "passed" : true,
+      "predictedAction" : "complete_and_reward",
+      "predictedTargetAlias" : "D2",
+      "reasons" : [
+
+      ]
+    }
+  ],
+  "evaluatedCases" : 16,
+  "exactTransitionRate" : 0.9375,
+  "generatedAt" : "2026-12-13T17:15:36Z",
+  "infraErrorCount" : 0,
+  "infraErrorRate" : 0,
+  "p50LatencyMs" : 11065.866125,
+  "p95LatencyMs" : 15784.43075,
+  "reportType" : "state_machine",
+  "targetAliasAccuracy" : 0.8888888888888888,
+  "totalCases" : 16
+}

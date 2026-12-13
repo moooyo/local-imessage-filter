@@ -212,6 +212,84 @@ public enum CloudJSONSchemaSpec {
         ]
     }
 
+    /// Compact (~60 tokens) strict Stage-A StateRouter schema for Edge / LAN two-stage execution.
+    public static func stateRouter() -> [String: Any] {
+        [
+            "type": "object",
+            "additionalProperties": false,
+            "properties": [
+                "action": [
+                    "type": "string",
+                    "enum": ["reject", "create_new", "merge_into", "progress_update", "complete_and_reward"]
+                ],
+                "targetAlias": [
+                    "type": "string",
+                    "description": "命中的已有活动编号 D1..D4，无则空字符串"
+                ],
+                "messageType": [
+                    "type": "string",
+                    "enum": [
+                        "actionable_deal",
+                        "card_or_limit_ad",
+                        "enrollment_receipt",
+                        "auto_credited_notice",
+                        "insurance_or_wealth",
+                        "other_noise"
+                    ]
+                ],
+                "confidence": ["type": "number"],
+                "reason": ["type": "string"]
+            ],
+            "required": ["action", "targetAlias", "messageType", "confidence", "reason"]
+        ]
+    }
+
+    /// Narrow strict Stage-B schema for `.mergeInto` incremental delta extraction.
+    public static func mergeDelta() -> [String: Any] {
+        [
+            "type": "object",
+            "additionalProperties": false,
+            "properties": [
+                "updatedBenefitSummary": ["type": "string"],
+                "additionalConditions": ["type": "array", "items": ["type": "string"]],
+                "extendedExpireTime": ["type": "string"],
+                "codesAndPassphrases": ["type": "array", "items": ["type": "string"]],
+                "links": ["type": "array", "items": ["type": "string"]],
+                "note": ["type": "string"]
+            ],
+            "required": ["updatedBenefitSummary", "additionalConditions", "extendedExpireTime", "codesAndPassphrases", "links", "note"]
+        ]
+    }
+
+    /// Single-pass Cloud API schema combining state decision + typed payload in 1 HTTP roundtrip (0 extra RTT).
+    public static func singlePassDecision() -> [String: Any] {
+        var props = (extraction()["properties"] as? [String: Any]) ?? [:]
+        props["action"] = [
+            "type": "string",
+            "enum": ["reject", "create_new", "merge_into", "progress_update", "complete_and_reward"]
+        ]
+        props["targetAlias"] = ["type": "string"]
+        props["progressCurrentValue"] = ["type": ["number", "null"]]
+        props["progressDelta"] = ["type": ["number", "null"]]
+        props["progressTargetValue"] = ["type": ["number", "null"]]
+        props["progressIsCompleted"] = ["type": "boolean"]
+        props["progressNote"] = ["type": "string"]
+        props["mergeNote"] = ["type": "string"]
+
+        var req = (extraction()["required"] as? [String]) ?? []
+        req.append(contentsOf: [
+            "action", "targetAlias",
+            "progressCurrentValue", "progressDelta", "progressTargetValue",
+            "progressIsCompleted", "progressNote", "mergeNote"
+        ])
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "properties": props,
+            "required": req
+        ]
+    }
+
     /// Converts a standard JSON Schema into Gemini's OpenAPI 3.0 `responseSchema` subset
     /// (removes `additionalProperties` and converts `["number", "null"]` unions to `type: "number", nullable: true`).
     static func toGeminiSchema(_ node: [String: Any]) -> [String: Any] {

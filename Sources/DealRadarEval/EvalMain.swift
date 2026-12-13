@@ -121,6 +121,24 @@ public struct DealRadarEvalMain {
                 return
             }
 
+            if detectedKind == .stateMachine {
+                let cases = try EvalFixtureLoader.loadStateMachineCases(from: url)
+                let summary = EvalFixtureLoader.validateStateMachine(cases)
+                print("Fixture (state_machine): \(url.path)")
+                print("Total cases: \(summary.totalCases)")
+                for action in OfferDecisionActionKind.allCases where summary.actionCounts[action, default: 0] > 0 {
+                    print("  - \(action.rawValue): \(summary.actionCounts[action, default: 0])")
+                }
+                if !summary.duplicateIDs.isEmpty {
+                    printError("Duplicate case IDs: \(summary.duplicateIDs.joined(separator: ", "))")
+                }
+                for leak in summary.piiLeaks { printError("PII leak: \(leak)") }
+                for err in summary.schemaErrors { printError("Schema error: \(err)") }
+                if !summary.isValid { exit(1) }
+                print("Validation PASSED.")
+                return
+            }
+
             if detectedKind == .progress {
                 let cases = try EvalFixtureLoader.loadProgressCases(from: url)
                 let summary = EvalFixtureLoader.validateProgress(
@@ -228,6 +246,16 @@ public struct DealRadarEvalMain {
                 for issue in result.issues {
                     printError("  - \(issue)")
                 }
+                exit(result.passed ? 0 : 1)
+            }
+
+            if kind == .stateMachine {
+                let cases = try EvalFixtureLoader.loadStateMachineCases(from: url)
+                let result = EvalScorer.runStateMachineSelfCheck(cases: cases)
+                print("State-Machine Self-Check on \(url.lastPathComponent) (\(cases.count) cases):")
+                print("  Oracle (gold) pass      : \(result.oraclePassed ? "PASS" : "FAIL")")
+                print("  Null baseline rejected  : \(result.nullBaselineRejected ? "PASS" : "FAIL")")
+                for issue in result.issues { printError("  - \(issue)") }
                 exit(result.passed ? 0 : 1)
             }
 
@@ -510,12 +538,13 @@ public struct DealRadarEvalMain {
             case .multiOffer: resolvedSuite = "multi_offer"
             case .grayZone: resolvedSuite = "gray_zone"
             case .progress: resolvedSuite = "progress"
+            case .stateMachine: resolvedSuite = "state_machine"
             case .extraction: resolvedSuite = "extraction"
             }
         }
 
-        guard ["extraction", "triage", "multi_offer", "gray_zone", "progress", "all"].contains(resolvedSuite) else {
-            printError("Invalid --suite value '\(resolvedSuite)'. Expected extraction, triage, multi_offer, gray_zone, progress, or all.")
+        guard ["extraction", "triage", "multi_offer", "gray_zone", "progress", "state_machine", "all"].contains(resolvedSuite) else {
+            printError("Invalid --suite value '\(resolvedSuite)'. Expected extraction, triage, multi_offer, gray_zone, progress, state_machine, or all.")
             exit(1)
         }
 
@@ -573,6 +602,22 @@ public struct DealRadarEvalMain {
         // Gray-zone deduplication suite
         if resolvedSuite == "gray_zone" {
             await runGrayZoneSuite(
+                fixtureURL: fixtureURL,
+                analyzer: analyzer,
+                settings: settings,
+                engineMode: engineMode,
+                backendLabel: backendLabel,
+                concurrency: concurrency,
+                outputPath: outputPath,
+                baselinePath: baselinePath,
+                clock: clock
+            )
+            return
+        }
+
+        // Unified Active-Deal RAG State Machine suite
+        if resolvedSuite == "state_machine" {
+            await runStateMachineSuite(
                 fixtureURL: fixtureURL,
                 analyzer: analyzer,
                 settings: settings,
@@ -1142,6 +1187,122 @@ public struct DealRadarEvalMain {
                 }
             } catch {
                 printError("Failed to load gray-zone baseline: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+    }
+
+    private static func runStateMachineSuite(
+        fixtureURL: URL,
+        analyzer: OfferIntelligenceEngine,
+        settings: AppSettings,
+        engineMode: AIEngineMode,
+        backendLabel: String,
+        concurrency: Int,
+        outputPath: String?,
+        baselinePath: String?,
+        clock: ContinuousClock
+    ) async {
+        let cases: [StateMachineEvalCase]
+        do {
+            cases = try EvalFixtureLoader.loadStateMachineCases(from: fixtureURL)
+        } catch {
+            printError("Failed to load state_machine fixture: \(error.localizedDescription)")
+            exit(1)
+        }
+
+        let effectiveConcurrency = (engineMode == .cloudAPI) ? max(1, concurrency) : 1
+        print("Running \(cases.count) state_machine cases on backend '\(backendLabel)' (concurrency=\(effectiveConcurrency))...")
+        let wallStart = clock.now
+        var ordered = Array<StateMachineEvalPrediction?>(repeating: nil, count: cases.count)
+        let settingsSnapshot = settings
+
+        await withTaskGroup(of: (Int, StateMachineEvalPrediction).self) { group in
+            var nextIndex = 0
+            func enqueueNext() {
+                guard nextIndex < cases.count else { return }
+                let idx = nextIndex
+                let c = cases[idx]
+                nextIndex += 1
+                group.addTask {
+                    let input = DealAnalysisInput(
+                        sender: c.sender,
+                        text: c.text,
+                        imageURLs: [],
+                        receivedAt: c.receivedAt,
+                        sourceKind: c.sourceKind,
+                        activeDealContexts: c.activeDeals
+                    )
+                    let start = clock.now
+                    do {
+                        let env = try await analyzer.decide(
+                            input: input,
+                            activeDeals: c.activeDeals,
+                            settings: settingsSnapshot,
+                            overrideMode: engineMode
+                        )
+                        let ms = durationToMilliseconds(start.duration(to: clock.now))
+                        return (idx, StateMachineEvalPrediction(caseID: c.id, envelope: env, latencyMs: ms))
+                    } catch {
+                        let ms = durationToMilliseconds(start.duration(to: clock.now))
+                        return (idx, StateMachineEvalPrediction(
+                            caseID: c.id,
+                            action: .reject,
+                            latencyMs: ms,
+                            errorMessage: error.localizedDescription
+                        ))
+                    }
+                }
+            }
+            for _ in 0..<min(effectiveConcurrency, cases.count) { enqueueNext() }
+            for await (idx, pred) in group {
+                ordered[idx] = pred
+                enqueueNext()
+            }
+        }
+
+        let wallSec = durationToMilliseconds(wallStart.duration(to: clock.now)) / 1000.0
+        print(String(format: "  Wall-clock total: %.1f s (effective %.2f s/case)", wallSec, wallSec / Double(max(1, cases.count))))
+
+        let predictions = ordered.compactMap { $0 }
+        let report = EvalScorer.evaluateStateMachine(cases: cases, predictions: predictions, backend: backendLabel)
+        let tgtStr = report.targetAliasAccuracy.map { String(format: "%.4f", $0) } ?? "N/A"
+        print("State-Machine Summary [\(report.backend)]")
+        print("  Cases: \(report.evaluatedCases)/\(report.totalCases) (InfraErr=\(report.infraErrorCount))")
+        print(String(format: "  Action Accuracy       : %.4f", report.actionAccuracy))
+        print("  Target Alias Accuracy : \(tgtStr)")
+        print(String(format: "  Exact Transition Rate : %.4f", report.exactTransitionRate))
+        print(String(format: "  Latency (avg/p50/p95) : %.1f / %.1f / %.1f ms", report.avgLatencyMs, report.p50LatencyMs, report.p95LatencyMs))
+        let failed = report.diagnostics.filter { !$0.passed }
+        if !failed.isEmpty {
+            print("Failed cases (\(failed.count)):")
+            for f in failed {
+                print("  - \(f.caseID): \(f.reasons.joined(separator: "; "))")
+            }
+        }
+
+        if let outputPath {
+            let outURL = URL(fileURLWithPath: outputPath)
+            do {
+                try EvalFixtureLoader.writeStateMachineReport(report, to: outURL)
+                print("State-machine report written to \(outURL.path)")
+            } catch {
+                printError("Failed to write state_machine report: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+
+        if let baselinePath {
+            do {
+                let baseline = try EvalFixtureLoader.loadStateMachineReport(from: URL(fileURLWithPath: baselinePath))
+                let diffResult = EvalScorer.compareStateMachine(baseline: baseline, candidate: report)
+                print("")
+                printDiff(baselineBackend: baseline.backend, candidateBackend: report.backend, suiteLabel: "State Machine", diffResult: diffResult)
+                if !diffResult.passed {
+                    exit(1)
+                }
+            } catch {
+                printError("Failed to compare state_machine baseline: \(error.localizedDescription)")
                 exit(1)
             }
         }

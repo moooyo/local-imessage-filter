@@ -42,7 +42,7 @@ struct DealRadarEvalBenchCompareTests {
     @Test("EvalSuiteTarget.resolve expands aliases and rejects unknown suite names")
     func suiteTargetAliasResolution() throws {
         let all = try EvalSuiteTarget.resolve("all")
-        #expect(all.count == 7)
+        #expect(all.count == 8)
 
         let fast = try EvalSuiteTarget.resolve("fast")
         #expect(fast == [.holdoutTriage, .holdoutExtraction, .multiOffer, .grayZone, .progress])
@@ -120,20 +120,21 @@ struct DealRadarEvalBenchCompareTests {
         #expect(decoded.suites[0].disagreements.count == 1)
     }
 
-    @Test("EvalComparisonEngine compares all 21 committed baselines cleanly")
+    @Test("EvalComparisonEngine compares all 24 committed baselines across 8 suites cleanly")
     func comparesAllCommittedBaselines() throws {
         let baselinesDir = repoRootURL.appendingPathComponent("EvalFixtures/baselines")
         let urls = try EvalComparisonEngine.discoverReportURLs(from: [baselinesDir])
-        #expect(urls.count == 21)
+        #expect(urls.count == 24)
 
         let report = try EvalComparisonEngine.compare(reportURLs: urls)
         #expect(report.models.count == 3)
-        #expect(report.suites.count == 7)
+        #expect(report.suites.count == 8)
 
         let md = try EvalComparisonEngine.render(report, format: .markdown, includeDisagreements: true)
         #expect(md.contains("holdout/extract"))
         #expect(md.contains("multi_offer"))
         #expect(md.contains("gray_zone"))
         #expect(md.contains("progress"))
+        #expect(md.contains("state_machine"))
     }
 }

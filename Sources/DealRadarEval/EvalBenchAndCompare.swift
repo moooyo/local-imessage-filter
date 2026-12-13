@@ -102,6 +102,7 @@ public enum EvalSuiteTarget: String, Codable, CaseIterable, Hashable, Sendable {
     case multiOffer = "multi_offer_v1"
     case grayZone = "gray_zone_v1"
     case progress = "progress_v1"
+    case stateMachine = "state_machine_v1"
 
     public var fixtureFilename: String {
         switch self {
@@ -110,6 +111,7 @@ public enum EvalSuiteTarget: String, Codable, CaseIterable, Hashable, Sendable {
         case .multiOffer: return "multi_offer_v1.jsonl"
         case .grayZone: return "gray_zone_v1.jsonl"
         case .progress: return "progress_v1.jsonl"
+        case .stateMachine: return "state_machine_v1.jsonl"
         }
     }
 
@@ -120,6 +122,7 @@ public enum EvalSuiteTarget: String, Codable, CaseIterable, Hashable, Sendable {
         case .multiOffer: return "multi_offer"
         case .grayZone: return "gray_zone"
         case .progress: return "progress"
+        case .stateMachine: return "state_machine"
         }
     }
 
@@ -136,6 +139,7 @@ public enum EvalSuiteTarget: String, Codable, CaseIterable, Hashable, Sendable {
         case .multiOffer: return "multi_offer"
         case .grayZone: return "gray_zone"
         case .progress: return "progress"
+        case .stateMachine: return "state_machine"
         }
     }
 
@@ -183,6 +187,8 @@ public enum EvalSuiteTarget: String, Codable, CaseIterable, Hashable, Sendable {
                 add(.grayZone)
             case "progress", "progress_v1":
                 add(.progress)
+            case "state_machine", "state_machine_v1":
+                add(.stateMachine)
             default:
                 throw NSError(domain: "DealRadarEval.Bench", code: 400, userInfo: [
                     NSLocalizedDescriptionKey: "Unknown suite token '\(token)'. Expected all, fast, extraction, triage, holdout, golden, or specific suite names."
@@ -490,6 +496,36 @@ public enum EvalComparisonEngine {
                 primaryScoreName: "ExactAll",
                 primaryScore: r.exactAllFieldsRate,
                 secondaryMetricSummary: String(format: "cur=%@ tgt=%@ done=%.2f", curStr, tgtStr, r.completionAccuracy),
+                avgLatencyMs: r.avgLatencyMs,
+                p95LatencyMs: r.p95LatencyMs,
+                caseFailures: failures,
+                casePassSet: passSet
+            )
+
+        case "state_machine":
+            let r = try EvalFixtureLoader.loadStateMachineReport(from: url)
+            let suiteKey = EvalSuiteTarget.stateMachine.rawValue
+            var failures: [String: String] = [:]
+            var passSet = Set<String>()
+            for d in r.diagnostics {
+                if d.passed {
+                    passSet.insert(d.caseID)
+                } else {
+                    failures[d.caseID] = d.reasons.joined(separator: "; ")
+                }
+            }
+            let tgtStr = r.targetAliasAccuracy.map { String(format: "%.2f", $0) } ?? "N/A"
+            return ModelSuiteScoreRow(
+                suiteKey: suiteKey,
+                reportType: reportType,
+                backend: r.backend,
+                sourceFile: filename,
+                totalCases: r.totalCases,
+                passedCases: passSet.count,
+                infraErrorCount: r.infraErrorCount,
+                primaryScoreName: "Exact",
+                primaryScore: r.exactTransitionRate,
+                secondaryMetricSummary: String(format: "act=%.2f tgt=%@", r.actionAccuracy, tgtStr),
                 avgLatencyMs: r.avgLatencyMs,
                 p95LatencyMs: r.p95LatencyMs,
                 caseFailures: failures,

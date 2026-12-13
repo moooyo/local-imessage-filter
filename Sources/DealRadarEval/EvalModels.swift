@@ -7,6 +7,7 @@ public enum EvalCaseKind: String, Codable, CaseIterable, Sendable {
     case multiOffer = "multi_offer"
     case progress
     case grayZone = "gray_zone"
+    case stateMachine = "state_machine"
 }
 
 /// Expected tier specification inside a multi-tier campaign evaluation fixture.
