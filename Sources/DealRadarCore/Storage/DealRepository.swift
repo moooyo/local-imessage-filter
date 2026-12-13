@@ -355,6 +355,7 @@ public actor DealRepository {
             DELETE FROM scan_log_attachments;
             DELETE FROM scan_logs;
             DELETE FROM ai_feedback_records;
+            DELETE FROM cascade_disagreements;
             DELETE FROM transaction_matches;
             DELETE FROM transaction_events;
             DELETE FROM user_cards;

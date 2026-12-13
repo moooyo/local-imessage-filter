@@ -380,4 +380,43 @@ extension DealRepository {
     public func retrieveFeedbackExamples(for probeText: String, limit: Int = 2) async throws -> [UserFeedbackExample] {
         try await SemanticFeedbackStore(repository: self).retrieveExamples(for: probeText, limit: limit)
     }
+
+    // MARK: - Cascade Routing Disagreement Telemetry (`cascade_disagreements`)
+
+    public func recordCascadeDisagreement(_ record: CascadeDisagreementRecord) async throws {
+        try await dbPool.write { db in
+            try CascadeDisagreementRow(from: record).insert(db)
+            // Keep latest 500 disagreement records bounded so local telemetry never grows unbounded.
+            try db.execute(sql: """
+                DELETE FROM cascade_disagreements
+                WHERE id NOT IN (
+                    SELECT id FROM cascade_disagreements
+                    ORDER BY timestamp DESC
+                    LIMIT 500
+                )
+            """)
+        }
+    }
+
+    public func loadCascadeDisagreements(limit: Int = 50) async throws -> [CascadeDisagreementRecord] {
+        try await dbPool.read { db in
+            let rows = try CascadeDisagreementRow
+                .order(CascadeDisagreementRow.CodingKeys.timestamp.desc)
+                .limit(max(1, limit))
+                .fetchAll(db)
+            return rows.map(\.asDomainRecord)
+        }
+    }
+
+    public func countCascadeDisagreements() async -> Int {
+        (try? await dbPool.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM cascade_disagreements") ?? 0
+        }) ?? 0
+    }
+
+    public func clearCascadeDisagreements() async throws {
+        try await dbPool.write { db in
+            try db.execute(sql: "DELETE FROM cascade_disagreements")
+        }
+    }
 }

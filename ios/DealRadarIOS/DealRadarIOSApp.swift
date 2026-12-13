@@ -99,14 +99,29 @@ final class DealRadarIOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNoti
 @main
 struct DealRadarIOSApp: App {
     @UIApplicationDelegateAdaptor(DealRadarIOSAppDelegate.self) private var appDelegate
-    @State private var store = IOSDealStore(
-        aiPipeline: OfferIntelligenceEngine(
+    @State private var store: IOSDealStore
+    @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        let repo: DealRepository
+        do {
+            let privateDBURL = try DatabaseContainer.defaultDatabaseURL()
+            repo = try DealRepository(databaseURL: privateDBURL)
+        } catch {
+            fatalError("Failed to initialize iOS DealRadar GRDB repository: \(error)")
+        }
+        let pipeline = OfferIntelligenceEngine(
             executionConfig: AIExecutionConfig(
-                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver()
+                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver(),
+                onCascadeDisagreement: { record in
+                    Task {
+                        try? await repo.recordCascadeDisagreement(record)
+                    }
+                }
             )
         )
-    )
-    @Environment(\.scenePhase) private var scenePhase
+        _store = State(initialValue: IOSDealStore(repository: repo, aiPipeline: pipeline))
+    }
 
     var body: some Scene {
         WindowGroup {

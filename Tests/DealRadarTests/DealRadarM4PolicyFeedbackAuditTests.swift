@@ -274,4 +274,43 @@ struct DealRadarM4PolicyFeedbackAuditTests {
         #expect(guarded.decision.actionKind == .reject)
         #expect(guarded.validationTrace.contains(where: { $0.ruleID == "state_guard.enrollment_receipt_not_progress" }))
     }
+
+    @Test("CascadeDisagreementRecord persists, queries, counts, and clears cleanly in SQLite (v12 migration)")
+    func cascadeDisagreementSQLiteRoundTrip() async throws {
+        let (repo, dir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let older = CascadeDisagreementRecord(
+            timestamp: Date(timeIntervalSince1970: 1_765_000_000),
+            sourceSnippet: "【招商银行】消费满20000元返88元",
+            tier1Action: .reject,
+            tier1Confidence: 0.52,
+            tier2Action: .createNew,
+            tier2Confidence: 0.96,
+            escalationReason: "tier1_gray_confidence:0.52"
+        )
+        let newer = CascadeDisagreementRecord(
+            timestamp: Date(timeIntervalSince1970: 1_765_000_120),
+            sourceSnippet: "【中国国航】活动截止延长至2027年1月15日",
+            tier1Action: .progressUpdate,
+            tier1Confidence: 0.68,
+            tier2Action: .mergeInto,
+            tier2Confidence: 0.94,
+            escalationReason: "tier1_state_machine_active_deals_margin:0.68"
+        )
+
+        try await repo.recordCascadeDisagreement(older)
+        try await repo.recordCascadeDisagreement(newer)
+
+        #expect(await repo.countCascadeDisagreements() == 2)
+        let loaded = try await repo.loadCascadeDisagreements(limit: 5)
+        #expect(loaded.count == 2)
+        #expect(loaded[0].tier1Action == .progressUpdate)
+        #expect(loaded[0].tier2Action == .mergeInto)
+        #expect(loaded[0].escalationReason == "tier1_state_machine_active_deals_margin:0.68")
+        #expect(loaded[1].tier2Action == .createNew)
+
+        try await repo.clearCascadeDisagreements()
+        #expect(await repo.countCascadeDisagreements() == 0)
+    }
 }
