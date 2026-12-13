@@ -120,7 +120,7 @@ public struct GroundedMessageFacts: Sendable {
         detectedQRCodes: [DetectedQRCode] = [],
         precomputedIsPureTransaction: Bool? = nil
     ) -> GroundedMessageFacts {
-        let ocrWithQR = AIAnalyzerService.combineOCRWithQRPayloads(
+        let ocrWithQR = OfferIntelligenceEngine.combineOCRWithQRPayloads(
             ocrText: ocrText,
             detectedQRCodes: detectedQRCodes
         )
@@ -133,19 +133,19 @@ public struct GroundedMessageFacts: Sendable {
         )
         let isPureTx = precomputedIsPureTransaction ?? (
             input.imageURLs.isEmpty
-                && AIAnalyzerService.isPureTransactionNotification(sender: input.sender, text: input.text)
+                && OfferGuardPredicates.isPureTransactionNotification(sender: input.sender, text: input.text)
         )
 
-        let sourceWithoutPublish = AIAnalyzerService.strippingPublishTimestamps(from: combinedSource)
-        let hasExplicitTime = AIAnalyzerService.containsExplicitTimeExpression(in: sourceWithoutPublish)
-        let hasDeadlineCue = AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: sourceWithoutPublish)
-        let explicitDeadline = AIAnalyzerService.extractExplicitDeadlineDate(
+        let sourceWithoutPublish = OfferTemporalParser.strippingPublishTimestamps(from: combinedSource)
+        let hasExplicitTime = OfferTemporalParser.containsExplicitTimeExpression(in: sourceWithoutPublish)
+        let hasDeadlineCue = OfferTemporalParser.containsExplicitDeadlineOrMonthCue(in: sourceWithoutPublish)
+        let explicitDeadline = OfferTemporalParser.extractExplicitDeadlineDate(
             from: sourceWithoutPublish,
             anchorDate: input.receivedAt
         )
-        let hasCompletionCue = AIAnalyzerService.hasExplicitCompletionNoticeCue(in: combinedSource)
-        let deterministicTiers = AIAnalyzerService.extractDeterministicCampaignTiers(from: combinedSource)
-        let deterministicTarget = AIAnalyzerService.extractDeterministicCampaignTarget(from: combinedSource)
+        let hasCompletionCue = OfferGuardPredicates.hasExplicitCompletionNoticeCue(in: combinedSource)
+        let deterministicTiers = OfferCampaignParser.extractDeterministicCampaignTiers(from: combinedSource)
+        let deterministicTarget = OfferCampaignParser.extractDeterministicCampaignTarget(from: combinedSource)
 
         let combinedWithQR = "\(input.text)\n\(ocrWithQR)"
         let urlAnchors = extractURLAnchors(urls: issuerHints.extractedURLs, from: combinedWithQR)

@@ -2,11 +2,43 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-extension AIAnalyzerService {
+/// Provider-agnostic HTTP transport & VLM image encoder for OpenAI-compatible, Anthropic, and Gemini APIs.
+/// Zero Keychain calls and zero `ProcessInfo.environment` reads: all credentials and thinking options
+/// are supplied explicitly via `AIExecutionConfig`.
+public final class CloudHTTPTransport: Sendable {
+    public enum OpenAIResponseFormatMode: Sendable {
+        case strictSchema
+        case jsonObject
+        case plain
+    }
 
-    // MARK: - Provider Dispatch & HTTP Transports
+    private let urlSession: URLSession
+    public let executionConfig: AIExecutionConfig
 
-    func invokeCloudProvider(
+    public init(
+        executionConfig: AIExecutionConfig = AIExecutionConfig(),
+        urlSession: URLSession? = nil
+    ) {
+        self.executionConfig = executionConfig
+        if let urlSession {
+            self.urlSession = urlSession
+        } else {
+            let cfg = URLSessionConfiguration.default
+            cfg.httpMaximumConnectionsPerHost = 12
+            cfg.timeoutIntervalForRequest = 180
+            cfg.timeoutIntervalForResource = 300
+            self.urlSession = URLSession(configuration: cfg)
+        }
+    }
+
+    public func resolveAPIKey(for settings: AppSettings, overrideKey: String? = nil) -> String {
+        if let overrideKey {
+            return overrideKey
+        }
+        return executionConfig.apiKeyResolver(settings)
+    }
+
+    public func invoke(
         settings: AppSettings,
         apiKey: String,
         systemPrompt: String,
@@ -16,8 +48,6 @@ extension AIAnalyzerService {
         schemaName: String? = nil,
         jsonSchema: [String: Any]? = nil
     ) async throws -> String {
-        // When configured for text-only upstream (`ocrTextOnlyToCloud`), skip sending raw images (OCR + QR text
-        // is already embedded in `userText`) so LAN/text-only servers avoid wasted HTTP 400 vision roundtrips.
         let effectiveImageURLs: [URL] = (settings.cloudVisionStrategy == .ocrTextOnlyToCloud) ? [] : imageURLs
         switch settings.cloudProvider {
         case .openAICompatible:
@@ -58,39 +88,8 @@ extension AIAnalyzerService {
         }
     }
 
-    /// Optional thinking/effort configuration for OpenAI-compatible local/LAN servers (e.g. oMLX).
-    /// Defaults to thinking disabled (`enable_thinking: false` + strict `json_schema`).
-    struct OpenAIThinkingOptions: Sendable, Equatable {
-        let reasoningEffort: String?
-        let thinkingBudget: Int?
-
-        var isThinkingEnabled: Bool {
-            if let effort = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !effort.isEmpty, effort != "off", effort != "none" {
-                return true
-            }
-            if let budget = thinkingBudget, budget > 0 {
-                return true
-            }
-            return false
-        }
-
-        static func fromEnvironment() -> OpenAIThinkingOptions {
-            let env = ProcessInfo.processInfo.environment
-            let effort = env["DEALRADAR_OPENAI_REASONING_EFFORT"]?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            let budget = env["DEALRADAR_OPENAI_THINKING_BUDGET"]
-                .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            return OpenAIThinkingOptions(
-                reasoningEffort: (effort?.isEmpty == false) ? effort : nil,
-                thinkingBudget: budget
-            )
-        }
-    }
-
-    /// Builds the OpenAI-compatible request body (exposed internally for unit testing).
-    static func buildOpenAICompatibleBody(
+    /// Builds the OpenAI-compatible request body (pure static function for unit testing).
+    public static func buildOpenAICompatibleBody(
         model: String,
         systemPrompt: String,
         userPayload: Any,
@@ -100,7 +99,7 @@ extension AIAnalyzerService {
         schemaName: String?,
         jsonSchema: [String: Any]?,
         includeQwenNoThinking: Bool,
-        thinkingOptions: OpenAIThinkingOptions = OpenAIThinkingOptions(reasoningEffort: nil, thinkingBudget: nil)
+        thinkingOptions: AIThinkingConfig = .disabled
     ) -> [String: Any] {
         let thinkingActive = isLocalOrLAN && thinkingOptions.isThinkingEnabled
         let effectiveSystemPrompt: String = {
@@ -165,20 +164,12 @@ extension AIAnalyzerService {
                 body["thinking_budget"] = budget
             }
         } else if includeQwenNoThinking && isLocalOrLAN && model.lowercased().contains("qwen") {
-            // Only send Qwen-specific `chat_template_kwargs` on local/LAN endpoints running a Qwen model,
-            // avoiding HTTP 400 rejections on strict OpenAI-compatible proxies (LiteLLM, LM Studio, Ollama, etc.).
             body["chat_template_kwargs"] = ["enable_thinking": false]
         }
         return body
     }
 
-    enum OpenAIResponseFormatMode {
-        case strictSchema
-        case jsonObject
-        case plain
-    }
-
-    func callOpenAICompatible(
+    private func callOpenAICompatible(
         baseURL: String,
         model: String,
         apiKey: String,
@@ -199,7 +190,7 @@ extension AIAnalyzerService {
             Self.encodeImageForCloudVision(at: $0)
         }
 
-        let thinkingOptions = Self.OpenAIThinkingOptions.fromEnvironment()
+        let thinkingOptions = executionConfig.thinkingConfigProvider()
         let thinkingActive = isLocalOrLAN && thinkingOptions.isThinkingEnabled
 
         func sendRequest(
@@ -242,12 +233,10 @@ extension AIAnalyzerService {
                 request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
             }
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            return try await cloudURLSession.data(for: request)
+            return try await urlSession.data(for: request)
         }
 
         var includeImages = !normalizedImages.isEmpty
-        // When thinking is enabled on local/LAN oMLX, omit `response_format` because oMLX's xgrammar
-        // otherwise suppresses `<think>` tokens unless a model-specific reasoning_parser is configured.
         var formatMode: OpenAIResponseFormatMode = thinkingActive
             ? .plain
             : ((schemaName != nil && jsonSchema != nil) ? .strictSchema : .jsonObject)
@@ -258,7 +247,6 @@ extension AIAnalyzerService {
             formatMode: formatMode,
             includeQwenNoThinking: includeQwen
         )
-        // 1. If a text-only LAN server rejects `image_url`, seamlessly retry with local OCR text only.
         if includeImages, let http = response as? HTTPURLResponse, http.statusCode == 400 || http.statusCode == 422 {
             includeImages = false
             (data, response) = try await sendRequest(
@@ -267,7 +255,6 @@ extension AIAnalyzerService {
                 includeQwenNoThinking: includeQwen
             )
         }
-        // 2. If server rejects `json_schema` or `chat_template_kwargs`, downgrade to `json_object` without custom kwargs.
         if let http = response as? HTTPURLResponse, (http.statusCode == 400 || http.statusCode == 422 || http.statusCode == 502),
            formatMode == .strictSchema || includeQwen {
             formatMode = .jsonObject
@@ -278,7 +265,6 @@ extension AIAnalyzerService {
                 includeQwenNoThinking: false
             )
         }
-        // 3. Final fallback: plain text JSON without `response_format`.
         if let http = response as? HTTPURLResponse, (http.statusCode == 400 || http.statusCode == 422 || http.statusCode == 502) {
             (data, response) = try await sendRequest(
                 includeImages: includeImages,
@@ -286,7 +272,7 @@ extension AIAnalyzerService {
                 includeQwenNoThinking: false
             )
         }
-        try validateHTTP(response: response, data: data)
+        try CloudJSONUtilities.validateHTTP(response: response, data: data)
 
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = root["choices"] as? [[String: Any]],
@@ -297,29 +283,22 @@ extension AIAnalyzerService {
         return content
     }
 
-    /// Builds the Anthropic Messages API body using `output_config.format` (native structured outputs),
-    /// `output_config.effort = "low"`, and ephemeral prompt caching on the static system prompt.
-    /// Does NOT send `temperature`/`top_p` or forced `tool_choice` (rejected with 400 on Claude 5/5.5 models).
-    static func buildAnthropicRequestBody(
+    public static func buildAnthropicRequestBody(
         model: String,
         systemPrompt: String,
         contentBlocks: [[String: Any]],
         maxTokens: Int,
         jsonSchema: [String: Any]?
     ) -> [String: Any] {
-        var outputConfig: [String: Any] = [
-            "effort": "low"
-        ]
+        var outputConfig: [String: Any] = ["effort": "low"]
         if let jsonSchema {
             outputConfig["format"] = [
                 "type": "json_schema",
                 "schema": jsonSchema
             ]
         }
-
         return [
             "model": model,
-            // Provide sufficient headroom alongside adaptive thinking so structured JSON is never clipped.
             "max_tokens": max(maxTokens, 2048),
             "output_config": outputConfig,
             "system": [
@@ -335,7 +314,7 @@ extension AIAnalyzerService {
         ]
     }
 
-    func callAnthropic(
+    private func callAnthropic(
         baseURL: String,
         model: String,
         apiKey: String,
@@ -381,8 +360,8 @@ extension AIAnalyzerService {
         request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await cloudURLSession.data(for: request)
-        try validateHTTP(response: response, data: data)
+        let (data, response) = try await urlSession.data(for: request)
+        try CloudJSONUtilities.validateHTTP(response: response, data: data)
 
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NSError(domain: "DealRadar.AI", code: 500, userInfo: [NSLocalizedDescriptionKey: "无法解析 Anthropic API 响应"])
@@ -402,9 +381,7 @@ extension AIAnalyzerService {
         return text
     }
 
-    /// Builds the Gemini `generateContent` request body with `maxOutputTokens`, deterministic `temperature: 0`,
-    /// and OpenAPI-compatible `responseSchema` (exposed internally for unit testing).
-    static func buildGeminiRequestBody(
+    public static func buildGeminiRequestBody(
         systemPrompt: String,
         parts: [[String: Any]],
         maxTokens: Int,
@@ -425,7 +402,7 @@ extension AIAnalyzerService {
         ]
     }
 
-    func callGemini(
+    private func callGemini(
         baseURL: String,
         model: String,
         apiKey: String,
@@ -465,8 +442,8 @@ extension AIAnalyzerService {
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await cloudURLSession.data(for: request)
-        try validateHTTP(response: response, data: data)
+        let (data, response) = try await urlSession.data(for: request)
+        try CloudJSONUtilities.validateHTTP(response: response, data: data)
 
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let candidates = root["candidates"] as? [[String: Any]],
@@ -478,18 +455,15 @@ extension AIAnalyzerService {
         return text
     }
 
-    /// Builds the Gemini REST endpoint URL without embedding the API key in the query string.
     public static func buildGeminiEndpointURL(baseURL: String, model: String) -> URL? {
         let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return URL(string: "\(base)/v1beta/models/\(model):generateContent")
     }
 
-    // MARK: - Cloud Vision Image Normalization
-
-    /// Normalizes any local image (including HEIC, HEIF, TIFF, PNG, WebP, JPEG) by applying EXIF orientation,
-    /// downscaling the longest edge to `maxPixelDimension` (default 1024px — ~57% fewer VLM image tokens while
-    /// preserving crisp poster legibility; local Vision OCR runs independently at 1600px), and encoding as compact JPEG.
-    static func encodeImageForCloudVision(
+    /// Normalizes any local image (HEIC/TIFF/PNG/WebP/JPEG), applies EXIF orientation, downscales longest edge
+    /// to `maxPixelDimension` (default 1024px — ~57% fewer VLM image tokens while Vision OCR stays at 1600px),
+    /// and encodes as compact JPEG.
+    public static func encodeImageForCloudVision(
         at url: URL,
         maxPixelDimension: Int = 1024,
         jpegQuality: Double = 0.78

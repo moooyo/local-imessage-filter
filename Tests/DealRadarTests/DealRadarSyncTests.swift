@@ -21,7 +21,7 @@ struct DealRadarSyncTests {
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
         // Create a real PNG poster image using VisionOCRService's cross-platform CGImage generator.
-        let qrCGImage = try #require(VisionOCRService.generateQRCodeCGImage(from: "https://cmbchina.com/sync-test", dimension: 320))
+        let qrCGImage = try #require(QRCodeRenderer.generateCGImage(from: "https://cmbchina.com/sync-test", dimension: 320))
         let posterURL = macAttachments.appendingPathComponent("mac-poster.png")
         let dest = try #require(CGImageDestinationCreateWithURL(posterURL as CFURL, UTType.png.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(dest, qrCGImage, nil)
@@ -104,7 +104,7 @@ struct DealRadarSyncTests {
         let queue = try SharedInboxQueue(directoryURL: tempDir)
         let campaignID = UUID()
 
-        let qrCGImage = try #require(VisionOCRService.generateQRCodeCGImage(from: "progress-test", dimension: 240))
+        let qrCGImage = try #require(QRCodeRenderer.generateCGImage(from: "progress-test", dimension: 240))
         let mutableData = NSMutableData()
         let dest = try #require(CGImageDestinationCreateWithData(mutableData, UTType.png.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(dest, qrCGImage, nil)
@@ -149,7 +149,7 @@ struct DealRadarSyncTests {
         try FileManager.default.createDirectory(at: macDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        let qrCGImage = try #require(VisionOCRService.generateQRCodeCGImage(from: "offload-test", dimension: 240))
+        let qrCGImage = try #require(QRCodeRenderer.generateCGImage(from: "offload-test", dimension: 240))
         let imgURL = phoneDir.appendingPathComponent("bank-progress.png")
         let dest = try #require(CGImageDestinationCreateWithURL(imgURL as CFURL, UTType.png.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(dest, qrCGImage, nil)
@@ -227,7 +227,7 @@ struct DealRadarSyncTests {
         try FileManager.default.createDirectory(at: attachmentsDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        let qrCGImage = try #require(VisionOCRService.generateQRCodeCGImage(from: "manifest-test", dimension: 240))
+        let qrCGImage = try #require(QRCodeRenderer.generateCGImage(from: "manifest-test", dimension: 240))
         let posterURL = attachmentsDir.appendingPathComponent("poster.png")
         let dest = try #require(CGImageDestinationCreateWithURL(posterURL as CFURL, UTType.png.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(dest, qrCGImage, nil)
@@ -345,8 +345,8 @@ struct DealRadarSyncTests {
         let repo = try DealRepository(databaseURL: tempRoot.appendingPathComponent("gc.sqlite"))
         let t0 = Date(timeIntervalSince1970: 1_760_000_000)
 
-        let qr1 = try #require(VisionOCRService.generateQRCodeCGImage(from: "active-img", dimension: 120))
-        let qr2 = try #require(VisionOCRService.generateQRCodeCGImage(from: "outbox-img", dimension: 120))
+        let qr1 = try #require(QRCodeRenderer.generateCGImage(from: "active-img", dimension: 120))
+        let qr2 = try #require(QRCodeRenderer.generateCGImage(from: "outbox-img", dimension: 120))
         func toPNG(_ img: CGImage) throws -> Data {
             let m = NSMutableData()
             let d = try #require(CGImageDestinationCreateWithData(m, UTType.png.identifier as CFString, 1, nil))

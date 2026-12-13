@@ -218,8 +218,8 @@ struct OfferValidationContext: Sendable {
     }
 }
 
-/// Ordered 5-stage deterministic validation pipeline replacing the monolithic 730-line `finalizeResult`.
-enum OfferValidationPipeline {
+/// Ordered 5-stage deterministic validation pipeline.
+public enum OfferValidationPipeline {
     private static let stages: [any OfferValidationRule] = [
         IssuerAttributionStageRule(),
         SafetyAndSemanticGateStageRule(),
@@ -233,5 +233,177 @@ enum OfferValidationPipeline {
             stage.apply(to: &context)
         }
         return context.buildResult()
+    }
+
+    public static func finalizeResult(
+        isDeal: Bool,
+        offerKindRaw: String,
+        recurrenceRaw: String,
+        recurrenceNote: String,
+        progressUnitRaw: String,
+        targetValue: Double,
+        tiersSummary: [String],
+        rewardDescription: String,
+        payoutTiming: String,
+        isCompletionNotice: Bool,
+        completedCampaignHint: String,
+        confidence: Double,
+        reason: String,
+        domainRaw: String,
+        issuerRaw: String,
+        title: String,
+        benefitSummary: String,
+        conditions: [String],
+        startTimeRaw: String,
+        expireTimeRaw: String,
+        rawTimeText: String,
+        codes: [String],
+        links: [String],
+        participationGuide: String,
+        detectedQRCodes: [DetectedQRCode],
+        input: DealAnalysisInput,
+        ocrText: String,
+        settings: AppSettings,
+        providerName: String,
+        precomputedFacts: GroundedMessageFacts? = nil,
+        policy: PostValidationPolicy = .allEnabled
+    ) -> DealAnalysisResult {
+        if let recorder = OfferIntelligenceEngine.currentRecorder {
+            recorder.record(RawExtractionSnapshot(
+                isDeal: isDeal,
+                offerKindRaw: offerKindRaw,
+                recurrenceRaw: recurrenceRaw,
+                recurrenceNote: recurrenceNote,
+                progressUnitRaw: progressUnitRaw,
+                targetValue: targetValue,
+                tiersSummary: tiersSummary,
+                rewardDescription: rewardDescription,
+                payoutTiming: payoutTiming,
+                isCompletionNotice: isCompletionNotice,
+                completedCampaignHint: completedCampaignHint,
+                confidence: confidence,
+                reason: reason,
+                domainRaw: domainRaw,
+                issuerRaw: issuerRaw,
+                title: title,
+                benefitSummary: benefitSummary,
+                conditions: conditions,
+                startTimeRaw: startTimeRaw,
+                expireTimeRaw: expireTimeRaw,
+                rawTimeText: rawTimeText,
+                codes: codes,
+                links: links,
+                participationGuide: participationGuide,
+                detectedQRCodes: detectedQRCodes,
+                sender: input.sender,
+                text: input.text,
+                imageFilePaths: input.imageURLs.map(\.path),
+                receivedAt: input.receivedAt,
+                sourceKind: input.sourceKind,
+                sourceMessageID: input.sourceMessageID,
+                userHint: input.userHint,
+                ocrText: ocrText,
+                providerName: providerName
+            ))
+        }
+
+        let facts = precomputedFacts ?? GroundedMessageFacts.extract(
+            input: input,
+            ocrText: ocrText,
+            detectedQRCodes: detectedQRCodes
+        )
+        var context = OfferValidationContext(
+            isDeal: isDeal,
+            offerKindRaw: offerKindRaw,
+            recurrenceRaw: recurrenceRaw,
+            recurrenceNote: recurrenceNote,
+            progressUnitRaw: progressUnitRaw,
+            targetValue: targetValue,
+            tiersSummary: tiersSummary,
+            rewardDescription: rewardDescription,
+            payoutTiming: payoutTiming,
+            isCompletionNotice: isCompletionNotice,
+            completedCampaignHint: completedCampaignHint,
+            confidence: confidence,
+            reason: reason,
+            domainRaw: domainRaw,
+            issuerRaw: issuerRaw,
+            title: title,
+            benefitSummary: benefitSummary,
+            conditions: conditions,
+            startTimeRaw: startTimeRaw,
+            expireTimeRaw: expireTimeRaw,
+            rawTimeText: rawTimeText,
+            codes: codes,
+            links: links,
+            participationGuide: participationGuide,
+            detectedQRCodes: detectedQRCodes,
+            input: input,
+            ocrText: ocrText,
+            settings: settings,
+            providerName: providerName,
+            facts: facts,
+            policy: policy
+        )
+        return run(&context)
+    }
+
+    public static func replayFinalize(
+        snapshot: RawExtractionSnapshot,
+        settings: AppSettings = AppSettings(),
+        policy: PostValidationPolicy = .allEnabled
+    ) -> DealAnalysisResult {
+        if snapshot.wasShortCircuitedAsPureTransaction {
+            return DealAnalysisResult(
+                isDeal: false,
+                offerKind: .reward,
+                confidence: snapshot.confidence,
+                reason: snapshot.reason,
+                issuerName: "",
+                domain: .bank,
+                title: "",
+                benefitSummary: "",
+                conditions: [],
+                startTime: nil,
+                expireTime: nil,
+                rawTimeText: "",
+                actionEntries: [],
+                needsReview: false,
+                ocrText: "",
+                providerName: snapshot.providerName
+            )
+        }
+        return finalizeResult(
+            isDeal: snapshot.isDeal,
+            offerKindRaw: snapshot.offerKindRaw,
+            recurrenceRaw: snapshot.recurrenceRaw,
+            recurrenceNote: snapshot.recurrenceNote,
+            progressUnitRaw: snapshot.progressUnitRaw,
+            targetValue: snapshot.targetValue,
+            tiersSummary: snapshot.tiersSummary,
+            rewardDescription: snapshot.rewardDescription,
+            payoutTiming: snapshot.payoutTiming,
+            isCompletionNotice: snapshot.isCompletionNotice,
+            completedCampaignHint: snapshot.completedCampaignHint,
+            confidence: snapshot.confidence,
+            reason: snapshot.reason,
+            domainRaw: snapshot.domainRaw,
+            issuerRaw: snapshot.issuerRaw,
+            title: snapshot.title,
+            benefitSummary: snapshot.benefitSummary,
+            conditions: snapshot.conditions,
+            startTimeRaw: snapshot.startTimeRaw,
+            expireTimeRaw: snapshot.expireTimeRaw,
+            rawTimeText: snapshot.rawTimeText,
+            codes: snapshot.codes,
+            links: snapshot.links,
+            participationGuide: snapshot.participationGuide,
+            detectedQRCodes: snapshot.detectedQRCodes,
+            input: snapshot.makeAnalysisInput(),
+            ocrText: snapshot.ocrText,
+            settings: settings,
+            providerName: snapshot.providerName,
+            policy: policy
+        )
     }
 }

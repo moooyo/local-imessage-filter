@@ -1,3 +1,4 @@
+@testable import DealRadarAI
 @testable import DealRadarCore
 @testable import DealRadarMacIngestion
 import Foundation
@@ -290,10 +291,10 @@ struct DealRadarRegionAndSourceChannelTests {
     @Test("Routine points-burn guard preserves mixed cash-rebate promos while still rejecting pure points offsets")
     func pointsBurnGuardPreservesCashRebates() {
         let mixedCoffee = "【农行信用卡咖啡福利上新】星巴克周一专属满40返10元；瑞幸云闪付积分抵现最高抵扣5元"
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(sourceText: mixedCoffee) == false)
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(sourceText: mixedCoffee) == false)
 
         let pureOffset = "【中国农业银行】农行积分抵现金！12月31日前单笔最高抵扣10%，最高抵扣10元"
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(sourceText: pureOffset) == true)
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(sourceText: pureOffset) == true)
     }
 
     @Test("CloudExtractionPayload throws on empty/missing-isDeal JSON so retry triggers instead of silent notDeal")
@@ -317,12 +318,12 @@ struct DealRadarRegionAndSourceChannelTests {
         #expect(validNegative.isDeal == false)
         #expect(validNegative.reason == "普通闲聊")
 
-        #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: true, messageType: "actionable_deal") == true)
-        #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: true, messageType: "reward") == true)
-        #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: true, messageType: "campaign") == true)
-        #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: true, messageType: "card_or_limit_ad") == false)
-        #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: true, messageType: "other_noise") == false)
-        #expect(AIAnalyzerService.isActionableCloudVerdict(isDeal: false, messageType: "actionable_deal") == false)
+        #expect(CloudAPIBackend.isActionableCloudVerdict(isDeal: true, messageType: "actionable_deal") == true)
+        #expect(CloudAPIBackend.isActionableCloudVerdict(isDeal: true, messageType: "reward") == true)
+        #expect(CloudAPIBackend.isActionableCloudVerdict(isDeal: true, messageType: "campaign") == true)
+        #expect(CloudAPIBackend.isActionableCloudVerdict(isDeal: true, messageType: "card_or_limit_ad") == false)
+        #expect(CloudAPIBackend.isActionableCloudVerdict(isDeal: true, messageType: "other_noise") == false)
+        #expect(CloudAPIBackend.isActionableCloudVerdict(isDeal: false, messageType: "actionable_deal") == false)
     }
 
     @Test("shouldAttemptOfferSplit skips single SMS/WeChat cards and runs on bundles, multi-URL, or posters")
@@ -332,21 +333,21 @@ struct DealRadarRegionAndSourceChannelTests {
             text: "【微信订阅号：招商银行信用卡】\n标题：招行12月消费满2万返50元立减金\n链接：https://cmbt.cn/abc123",
             sourceKind: .wechat
         )
-        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: singleCard, ocrText: "") == false)
+        #expect(OfferIntelligenceEngine.shouldAttemptOfferSplit(input: singleCard, ocrText: "") == false)
 
         let multiBundle = DealAnalysisInput(
             sender: "羊毛群",
             text: "【微信群：羊毛群】（同发送者连续消息：用户A，共 2 条）\n[1] 建行满100减20\n[2] 农行满200返30",
             sourceKind: .wechat
         )
-        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: multiBundle, ocrText: "") == true)
+        #expect(OfferIntelligenceEngine.shouldAttemptOfferSplit(input: multiBundle, ocrText: "") == true)
 
         let multiURL = DealAnalysisInput(
             sender: "手动录入",
             text: "活动1 https://ccb.com/a\n活动2 https://abchina.com/b",
             sourceKind: .manualPaste
         )
-        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: multiURL, ocrText: "") == true)
+        #expect(OfferIntelligenceEngine.shouldAttemptOfferSplit(input: multiURL, ocrText: "") == true)
 
         let posterWithOCR = DealAnalysisInput(
             sender: "手动录入",
@@ -354,7 +355,7 @@ struct DealRadarRegionAndSourceChannelTests {
             imageURLs: [URL(fileURLWithPath: "/tmp/poster.jpg")],
             sourceKind: .manualImage
         )
-        #expect(AIAnalyzerService.shouldAttemptOfferSplit(
+        #expect(OfferIntelligenceEngine.shouldAttemptOfferSplit(
             input: posterWithOCR,
             ocrText: String(repeating: "农行信用卡满减活动规则说明与参与方式详情内容", count: 5)
         ) == true)
@@ -376,7 +377,7 @@ struct DealRadarRegionAndSourceChannelTests {
             """,
             sourceKind: .wechat
         )
-        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: singleCardWithNumberedTips, ocrText: "") == false)
+        #expect(OfferIntelligenceEngine.shouldAttemptOfferSplit(input: singleCardWithNumberedTips, ocrText: "") == false)
 
         // Genuine numbered multi-offer roundup BEFORE a trailing `温馨提示：` still splits.
         let roundupBeforeTips = DealAnalysisInput(
@@ -390,7 +391,7 @@ struct DealRadarRegionAndSourceChannelTests {
             """,
             sourceKind: .wechat
         )
-        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: roundupBeforeTips, ocrText: "") == true)
+        #expect(OfferIntelligenceEngine.shouldAttemptOfferSplit(input: roundupBeforeTips, ocrText: "") == true)
     }
 
     @Test("backfillSingleParentURLIfNeeded restores dropped parent URL for single-issuer or URL-less splits")
@@ -400,7 +401,7 @@ struct DealRadarRegionAndSourceChannelTests {
         var singleIssuerEntries: [ActionEntry] = [
             ActionEntry(kind: .steps, label: "参与步骤", value: "农行掌银领券")
         ]
-        AIAnalyzerService.backfillSingleParentURLIfNeeded(
+        OfferIntelligenceEngine.backfillSingleParentURLIfNeeded(
             into: &singleIssuerEntries,
             parentURLs: [parentURL],
             parentDistinctPrimaryIssuerCount: 1,
@@ -412,7 +413,7 @@ struct DealRadarRegionAndSourceChannelTests {
         var otherBankEntries: [ActionEntry] = [
             ActionEntry(kind: .steps, label: "参与步骤", value: "建行App报名")
         ]
-        AIAnalyzerService.backfillSingleParentURLIfNeeded(
+        OfferIntelligenceEngine.backfillSingleParentURLIfNeeded(
             into: &otherBankEntries,
             parentURLs: [parentURL],
             parentDistinctPrimaryIssuerCount: 2,
@@ -463,7 +464,7 @@ struct DealRadarRegionAndSourceChannelTests {
 
     @Test("Funding-issuer attribution promotes transit cards and payment-channel bank offers to true issuing bank and blocks carriers/group names")
     func fundingIssuerAttributionHardening() {
-        let ai = AIAnalyzerService()
+        _ = OfferIntelligenceEngine()
         let settings = AppSettings()
 
         // 1. BOC Octopus/Suica top-up mistakenly emitted as 八达通 -> recovers to 中国银行
@@ -473,7 +474,7 @@ struct DealRadarRegionAndSourceChannelTests {
             sourceKind: .wechat,
             sourceMessageID: "wx:123@chatroom:1"
         )
-        let transitResult = ai.finalizeResult(
+        let transitResult = OfferValidationPipeline.finalizeResult(
             isDeal: true,
             offerKindRaw: "reward",
             recurrenceRaw: "one_time",
@@ -515,7 +516,7 @@ struct DealRadarRegionAndSourceChannelTests {
             sourceKind: .wechat,
             sourceMessageID: "wx:123@chatroom:2"
         )
-        let icbcResult = ai.finalizeResult(
+        let icbcResult = OfferValidationPipeline.finalizeResult(
             isDeal: true,
             offerKindRaw: "campaign",
             recurrenceRaw: "one_time",
@@ -557,7 +558,7 @@ struct DealRadarRegionAndSourceChannelTests {
             sourceKind: .wechat,
             sourceMessageID: "wx:123@chatroom:3"
         )
-        let hkResult = ai.finalizeResult(
+        let hkResult = OfferValidationPipeline.finalizeResult(
             isDeal: true,
             offerKindRaw: "reward",
             recurrenceRaw: "one_time",
@@ -600,7 +601,7 @@ struct DealRadarRegionAndSourceChannelTests {
             sourceKind: .wechat,
             sourceMessageID: "wx:123@chatroom:4"
         )
-        let unbrandedResult = ai.finalizeResult(
+        let unbrandedResult = OfferValidationPipeline.finalizeResult(
             isDeal: true,
             offerKindRaw: "campaign",
             recurrenceRaw: "one_time",
@@ -639,7 +640,7 @@ struct DealRadarRegionAndSourceChannelTests {
             text: "【中国联通】年终限时漫游特惠，15.9元/天起",
             sourceKind: .messages
         )
-        let carrierResult = ai.finalizeResult(
+        let carrierResult = OfferValidationPipeline.finalizeResult(
             isDeal: true,
             offerKindRaw: "reward",
             recurrenceRaw: "one_time",
@@ -701,26 +702,26 @@ struct DealRadarRegionAndSourceChannelTests {
     @Test("Gray-market cashout/social-boost spam, cross-year expiry rollover, 5 new aliases, and future spend campaign promotion")
     func spamGuardrailsYearRolloverAliasesAndCampaignPromotion() {
         // 1. Gray-market cashout / scalper / social-boost spam
-        #expect(AIAnalyzerService.isGrayMarketOrSocialSpam(title: "万30收支付宝不分期", sourceText: "万30收支付宝不分期") == true)
-        #expect(AIAnalyzerService.isGrayMarketOrSocialSpam(title: "邮储208立减礼包", sourceText: "85出208致富宝邮政信用卡立减金，我会私发给你一个链接") == true)
-        #expect(AIAnalyzerService.isGrayMarketOrSocialSpam(title: "找搭子，抽至高333元红包", sourceText: "邀好友助力，点击助力同享奖励") == true)
-        #expect(AIAnalyzerService.isGrayMarketOrSocialSpam(title: "招行12月消费满2万返50", sourceText: "报名后12月消费满2万元返50元立减金") == false)
+        #expect(OfferGuardPredicates.isGrayMarketOrSocialSpam(title: "万30收支付宝不分期", sourceText: "万30收支付宝不分期") == true)
+        #expect(OfferGuardPredicates.isGrayMarketOrSocialSpam(title: "邮储208立减礼包", sourceText: "85出208致富宝邮政信用卡立减金，我会私发给你一个链接") == true)
+        #expect(OfferGuardPredicates.isGrayMarketOrSocialSpam(title: "找搭子，抽至高333元红包", sourceText: "邀好友助力，点击助力同享奖励") == true)
+        #expect(OfferGuardPredicates.isGrayMarketOrSocialSpam(title: "招行12月消费满2万返50", sourceText: "报名后12月消费满2万元返50元立减金") == false)
 
         // 2. Cross-year month rollover (Dec 2026 anchor + "1月份活动" parsed as Jan 2026 -> rolls to Jan 2027)
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone.current
         let dec2026 = cal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 12))!
         let jan2026 = cal.date(from: DateComponents(year: 2026, month: 1, day: 31, hour: 23, minute: 59))!
-        let rolled = AIAnalyzerService.rollOverCrossYearExpiryIfNeeded(jan2026, anchorDate: dec2026, sourceText: "安徽建行私行客户1月份活动")
+        let rolled = OfferTemporalParser.rollOverCrossYearExpiryIfNeeded(jan2026, anchorDate: dec2026, sourceText: "安徽建行私行客户1月份活动")
         #expect(cal.component(.year, from: rolled) == 2027)
         #expect(cal.component(.month, from: rolled) == 1)
         // Explicit past year stays untouched
-        let pinned = AIAnalyzerService.rollOverCrossYearExpiryIfNeeded(jan2026, anchorDate: dec2026, sourceText: "有效期至2026年1月31日")
+        let pinned = OfferTemporalParser.rollOverCrossYearExpiryIfNeeded(jan2026, anchorDate: dec2026, sourceText: "有效期至2026年1月31日")
         #expect(cal.component(.year, from: pinned) == 2026)
 
         // End-to-end finalizeResult rolls BOTH startTime and expireTime forward on undated Q4->Q1 ranges (e.g. "2月1日至2月28日")
-        let aiForRollover = AIAnalyzerService()
-        let crossYearResult = aiForRollover.finalizeResult(
+        _ = OfferIntelligenceEngine()
+        let crossYearResult = OfferValidationPipeline.finalizeResult(
             isDeal: true, offerKindRaw: "campaign", recurrenceRaw: "one_time", recurrenceNote: "",
             progressUnitRaw: "cny", targetValue: 8000, tiersSummary: [], rewardDescription: "88元刷卡金",
             payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
@@ -742,7 +743,7 @@ struct DealRadarRegionAndSourceChannelTests {
         #expect(crossYearResult.expireTime.map { cal.component(.month, from: $0) } == 2)
 
         // Explicit past 4-digit year in start date stays untouched
-        let explicitYearResult = aiForRollover.finalizeResult(
+        let explicitYearResult = OfferValidationPipeline.finalizeResult(
             isDeal: true, offerKindRaw: "campaign", recurrenceRaw: "one_time", recurrenceNote: "",
             progressUnitRaw: "cny", targetValue: 8000, tiersSummary: [], rewardDescription: "88元刷卡金",
             payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
@@ -766,13 +767,13 @@ struct DealRadarRegionAndSourceChannelTests {
         #expect(IssuerRegistry.canonicalName(for: "财付通") == "微信支付")
         #expect(IssuerRegistry.canonicalName(for: "WeLab Bank") == "汇立银行")
         #expect(IssuerRegistry.canonicalName(for: "武汉工商信用卡") == "中国工商银行")
-        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("湖南信用卡") == true)
+        #expect(OfferGuardPredicates.isGenericOrSuspiciousIssuer("湖南信用卡") == true)
 
         // 4. Policy A: cumulative/enrollment/recurring spend task promotes reward -> campaign,
         //    while one-shot instant checkout/recharge discounts without enrollment/accumulation/recurrence normalize to reward.
-        let ai = AIAnalyzerService()
+        _ = OfferIntelligenceEngine()
         let settings = AppSettings()
-        let futureTask = ai.finalizeResult(
+        let futureTask = OfferValidationPipeline.finalizeResult(
             isDeal: true, offerKindRaw: "reward", recurrenceRaw: "one_time", recurrenceNote: "",
             progressUnitRaw: "cny", targetValue: 5000, tiersSummary: [], rewardDescription: "返20元刷卡金",
             payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
@@ -786,7 +787,7 @@ struct DealRadarRegionAndSourceChannelTests {
         )
         #expect(futureTask.offerKind == .campaign)
 
-        let oneShotInstantRebate = ai.finalizeResult(
+        let oneShotInstantRebate = OfferValidationPipeline.finalizeResult(
             isDeal: true, offerKindRaw: "campaign", recurrenceRaw: "one_time", recurrenceNote: "",
             progressUnitRaw: "cny", targetValue: 1000, tiersSummary: [], rewardDescription: "返30元刷卡金",
             payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
@@ -800,7 +801,7 @@ struct DealRadarRegionAndSourceChannelTests {
         )
         #expect(oneShotInstantRebate.offerKind == .reward)
 
-        let oneShotRechargeDiscount = ai.finalizeResult(
+        let oneShotRechargeDiscount = OfferValidationPipeline.finalizeResult(
             isDeal: true, offerKindRaw: "campaign", recurrenceRaw: "one_time", recurrenceNote: "",
             progressUnitRaw: "cny", targetValue: 100, tiersSummary: [], rewardDescription: "随机立减5-20元",
             payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
@@ -814,7 +815,7 @@ struct DealRadarRegionAndSourceChannelTests {
         )
         #expect(oneShotRechargeDiscount.offerKind == .reward)
 
-        let hkInstantDiscount = ai.finalizeResult(
+        let hkInstantDiscount = OfferValidationPipeline.finalizeResult(
             isDeal: true, offerKindRaw: "campaign", recurrenceRaw: "one_time", recurrenceNote: "",
             progressUnitRaw: "cny", targetValue: 300, tiersSummary: [], rewardDescription: "即減 HK$30",
             payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
@@ -830,7 +831,7 @@ struct DealRadarRegionAndSourceChannelTests {
 
         // Small-model cumulative & recurring source-text rescue: even when 3B omits "累计"/"每月" in its short title
         // and routes to reward with empty recurrenceRaw, finalizeResult promotes to campaign and backfills recurrence.
-        let rescuedCumulative = ai.finalizeResult(
+        let rescuedCumulative = OfferValidationPipeline.finalizeResult(
             isDeal: true, offerKindRaw: "reward", recurrenceRaw: "", recurrenceNote: "",
             progressUnitRaw: "", targetValue: 0, tiersSummary: [], rewardDescription: "",
             payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
@@ -844,7 +845,7 @@ struct DealRadarRegionAndSourceChannelTests {
         #expect(rescuedCumulative.offerKind == .campaign)
         #expect(rescuedCumulative.campaignDetails?.targetValue == 1000)
 
-        let rescuedWeeklyCount = ai.finalizeResult(
+        let rescuedWeeklyCount = OfferValidationPipeline.finalizeResult(
             isDeal: true, offerKindRaw: "reward", recurrenceRaw: "", recurrenceNote: "",
             progressUnitRaw: "", targetValue: 0, tiersSummary: [], rewardDescription: "",
             payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
@@ -861,7 +862,7 @@ struct DealRadarRegionAndSourceChannelTests {
         #expect(rescuedWeeklyCount.campaignDetails?.targetValue == 3)
 
         // "次月月底" contains substring "月月" but is a payout timing phrase, NOT a monthly recurring campaign.
-        let oneTimeWithNextMonthEndPayout = ai.finalizeResult(
+        let oneTimeWithNextMonthEndPayout = OfferValidationPipeline.finalizeResult(
             isDeal: true, offerKindRaw: "campaign", recurrenceRaw: "one_time", recurrenceNote: "",
             progressUnitRaw: "points", targetValue: 1500, tiersSummary: [], rewardDescription: "加赠500奖励里程",
             payoutTiming: "次月月底前到账", isCompletionNotice: false, completedCampaignHint: "",
@@ -879,7 +880,7 @@ struct DealRadarRegionAndSourceChannelTests {
         )
         #expect(oneTimeWithNextMonthEndPayout.campaignDetails?.recurrence == .oneTime)
 
-        let alreadyEarned = ai.finalizeResult(
+        let alreadyEarned = OfferValidationPipeline.finalizeResult(
             isDeal: true, offerKindRaw: "reward", recurrenceRaw: "one_time", recurrenceNote: "",
             progressUnitRaw: "checklist", targetValue: 0, tiersSummary: [], rewardDescription: "",
             payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",
@@ -896,16 +897,16 @@ struct DealRadarRegionAndSourceChannelTests {
 
     @Test("Ultra-short fragment guard blocks 2-char hallucination triggers and bill-statement guard blocks credit card bills")
     func ultraShortTextAndBillStatementGuards() {
-        #expect(AIAnalyzerService.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n浦发") == true)
-        #expect(AIAnalyzerService.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n工银微信信用卡") == true)
-        #expect(AIAnalyzerService.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n上海建行新活动") == true)
+        #expect(OfferGuardPredicates.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n浦发") == true)
+        #expect(OfferGuardPredicates.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n工银微信信用卡") == true)
+        #expect(OfferGuardPredicates.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n上海建行新活动") == true)
         // Concrete compact shorthand with discount math still passes
-        #expect(AIAnalyzerService.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n中行50-10") == false)
-        #expect(AIAnalyzerService.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n抖音建行还款1000-5") == false)
+        #expect(OfferGuardPredicates.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n中行50-10") == false)
+        #expect(OfferGuardPredicates.isUltraShortTextWithoutOfferDetail("【微信群：VIP群】\n抖音建行还款1000-5") == false)
 
         // Credit card monthly bill statement must be deterministically rejected
         let billSMS = "【中国农业银行】您尾号8773的信用卡12月账单人民币应还款额20509.61元，最低还款额2050.97元，到期还款日1月4日。"
-        #expect(AIAnalyzerService.isPureTransactionNotification(sender: "95599", text: billSMS) == true)
+        #expect(OfferGuardPredicates.isPureTransactionNotification(sender: "95599", text: billSMS) == true)
     }
 
     @Test("WeChatMessageBundler attaches prior text to structured cards & QR images, absorbs duplicate standalone text, and preserves cross-poll context without ID collision")
@@ -1015,7 +1016,7 @@ struct DealRadarRegionAndSourceChannelTests {
     @Test("Bare QR code URL payloads ground official bank domain for Apple On-Device AI prompts and finalizeResult")
     func qrPayloadGroundsOfficialBankHost() {
         let qr = DetectedQRCode(payload: "https://mobile.ccb.com/e_report/outlink/index.html?id=1", imagePath: "/tmp/qr.jpg")
-        let enrichedOCR = AIAnalyzerService.combineOCRWithQRPayloads(ocrText: "", detectedQRCodes: [qr])
+        let enrichedOCR = OfferIntelligenceEngine.combineOCRWithQRPayloads(ocrText: "", detectedQRCodes: [qr])
         #expect(enrichedOCR.contains("https://mobile.ccb.com/e_report/outlink/index.html?id=1"))
 
         let hints = IssuerRegistry.extractGroundingHints(sender: "羊毛群", text: "[附图片]", ocrText: enrichedOCR)
@@ -1047,8 +1048,8 @@ struct DealRadarRegionAndSourceChannelTests {
         #expect(genericSubHints.bracketSignatures == ["招商银行"])
 
         // Even if Apple AI emitted generic "银行" on a bare QR image with empty printed OCR, finalizeResult grounds it to 中国建设银行.
-        let ai = AIAnalyzerService()
-        let result = ai.finalizeResult(
+        _ = OfferIntelligenceEngine()
+        let result = OfferValidationPipeline.finalizeResult(
             isDeal: true, offerKindRaw: "reward", recurrenceRaw: "one_time", recurrenceNote: "",
             progressUnitRaw: "checklist", targetValue: 0, tiersSummary: [], rewardDescription: "",
             payoutTiming: "", isCompletionNotice: false, completedCampaignHint: "",

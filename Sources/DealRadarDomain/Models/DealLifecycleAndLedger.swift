@@ -470,6 +470,32 @@ public struct DerivedCampaignProgress: Equatable, Hashable, Sendable {
     public let reachedTarget: Bool
     public let reachedTierIDs: [UUID]
 
+    public init(
+        periodKey: String,
+        verifiedValue: Double,
+        verifiedAsOf: Date?,
+        estimatedDelta: Double,
+        currentValue: Double,
+        activeCheckpointID: UUID?,
+        supersededDeltaIDs: Set<UUID>,
+        postCheckpointDeltaIDs: Set<UUID>,
+        effectiveTarget: Double,
+        reachedTarget: Bool,
+        reachedTierIDs: [UUID]
+    ) {
+        self.periodKey = periodKey
+        self.verifiedValue = verifiedValue
+        self.verifiedAsOf = verifiedAsOf
+        self.estimatedDelta = estimatedDelta
+        self.currentValue = currentValue
+        self.activeCheckpointID = activeCheckpointID
+        self.supersededDeltaIDs = supersededDeltaIDs
+        self.postCheckpointDeltaIDs = postCheckpointDeltaIDs
+        self.effectiveTarget = effectiveTarget
+        self.reachedTarget = reachedTarget
+        self.reachedTierIDs = reachedTierIDs
+    }
+
     /// Dual-component UI breakdown ("银行核对 + 短信估算" / "官方核对 + 手动估算").
     public func formattedBreakdown(unit: ProgressUnit, domain: DealDomain = .bank) -> String {
         let verifiedLabel = domain == .airline ? "官方核对" : "银行核对"

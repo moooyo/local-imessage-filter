@@ -93,7 +93,7 @@ public final class IOSDealStore {
     public var toastMessage: String?
 
     public let repository: DealRepository
-    public let aiAnalyzer: AIAnalyzerService
+    public let aiPipeline: any OfferAIPipeline
     public let notifications: NotificationService
     public let syncCoordinator: CloudKitSyncCoordinator
     public let inboxQueue: SharedInboxQueue?
@@ -118,7 +118,7 @@ public final class IOSDealStore {
     private var startupTask: Task<Void, Never>?
     private var dayChangedObserver: NSObjectProtocol?
 
-    public init(repository: DealRepository? = nil) {
+    public init(repository: DealRepository? = nil, aiPipeline: any OfferAIPipeline) {
         if let repository {
             self.repository = repository
         } else {
@@ -131,7 +131,7 @@ public final class IOSDealStore {
                 fatalError("Failed to initialize iOS DealRadar GRDB repository: \(error)")
             }
         }
-        self.aiAnalyzer = AIAnalyzerService()
+        self.aiPipeline = aiPipeline
         self.notifications = NotificationService()
         self.syncCoordinator = CloudKitSyncCoordinator(repository: self.repository)
         self.inboxQueue = try? SharedInboxQueue(appGroupIdentifier: Self.appGroupIdentifier)
@@ -175,7 +175,7 @@ public final class IOSDealStore {
         if UserDefaults.standard.object(forKey: Self.offloadSettingKey) != nil {
             self.offloadAnalysisToMac = UserDefaults.standard.bool(forKey: Self.offloadSettingKey)
         } else {
-            self.offloadAnalysisToMac = !aiAnalyzer.checkAppleAIAvailability().isAvailable
+            self.offloadAnalysisToMac = !aiPipeline.checkAppleAIAvailability().isAvailable
         }
 
         let initialSettings = self.repository.loadSettingsSync()
@@ -435,7 +435,7 @@ public final class IOSDealStore {
     }
 
     private var mileageService: MileageOperationsService {
-        MileageOperationsService(repository: repository, aiAnalyzer: aiAnalyzer)
+        MileageOperationsService(repository: repository, aiPipeline: aiPipeline)
     }
 
     private var mutationCoordinator: DealMutationCoordinator {
@@ -901,7 +901,7 @@ public final class IOSDealStore {
 
         let settings = await repository.loadSettings()
         do {
-            let parsed = try await aiAnalyzer.analyzeProgressUpdate(
+            let parsed = try await aiPipeline.analyzeProgressUpdate(
                 campaign: campaign,
                 text: "",
                 imageURLs: [stored.fileURL],
@@ -1024,7 +1024,7 @@ public final class IOSDealStore {
                     break
                 }
                 do {
-                    let parsed = try await aiAnalyzer.analyzeProgressUpdate(
+                    let parsed = try await aiPipeline.analyzeProgressUpdate(
                         campaign: campaign,
                         text: task.text,
                         imageURLs: persistedURLs,
@@ -1066,7 +1066,7 @@ public final class IOSDealStore {
     ) async -> Bool {
         let settings = await repository.loadSettings()
         let kind: SourceKind = imageURLs.isEmpty ? .manualPaste : .manualImage
-        let engine = IngestionEngine(repository: repository, aiAnalyzer: aiAnalyzer)
+        let engine = IngestionEngine(repository: repository, aiPipeline: aiPipeline)
         let envelope = RawIngestEnvelope(
             sender: sourceNote,
             text: text,

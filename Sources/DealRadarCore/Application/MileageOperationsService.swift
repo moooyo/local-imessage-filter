@@ -34,11 +34,11 @@ public struct MileageDirectRefreshResult: Sendable {
 /// `DealRepositorySubscribers` on `.mileageAccountsChanged` — callers never trigger duplicate manual reconciles.
 public final class MileageOperationsService: Sendable {
     public let repository: DealRepository
-    public let aiAnalyzer: AIAnalyzerService
+    public let aiPipeline: any OfferAIPipeline
 
-    public init(repository: DealRepository, aiAnalyzer: AIAnalyzerService) {
+    public init(repository: DealRepository, aiPipeline: any OfferAIPipeline) {
         self.repository = repository
-        self.aiAnalyzer = aiAnalyzer
+        self.aiPipeline = aiPipeline
     }
 
     /// Queries Keychain off `@MainActor` to compute direct-API endpoint counts per canonical airline issuer.
@@ -74,7 +74,7 @@ public final class MileageOperationsService: Sendable {
         guard let account = await repository.loadMileageAccount(id: accountID) else {
             return (nil, nil, "未找到该航司里程账户")
         }
-        let snapshot = await aiAnalyzer.analyzeMileageSnapshot(
+        let snapshot = await aiPipeline.analyzeMileageSnapshot(
             account: account,
             text: text,
             imageURLs: imageURLs,

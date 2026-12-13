@@ -1,3 +1,4 @@
+@testable import DealRadarAI
 @testable import DealRadarCore
 import DealRadarSync
 import Foundation
@@ -516,10 +517,10 @@ struct DealRadarPhase3CMileageTests {
     func pureTransactionGuardAndDirectMileageAPIClient() async throws {
         // 1. Exact real-world CCB spend alert MUST be deterministically rejected as a pure transaction notification.
         let ccbSpendSMS = "【建设银行】您尾号9043的龙卡信用卡12月11日16:35在财付通-尹山湖景...消费2600.00元，当前可用额度70685.04元。"
-        #expect(AIAnalyzerService.isPureTransactionNotification(sender: "106980095533", text: ccbSpendSMS) == true)
+        #expect(OfferGuardPredicates.isPureTransactionNotification(sender: "106980095533", text: ccbSpendSMS) == true)
 
-        // Short-circuit inside `AIAnalyzerService.analyze` returns `isDeal = false` without touching any LLM.
-        let analyzer = AIAnalyzerService()
+        // Short-circuit inside `OfferIntelligenceEngine.analyze` returns `isDeal = false` without touching any LLM.
+        let analyzer = OfferIntelligenceEngine()
         let result = try await analyzer.analyze(
             input: DealAnalysisInput(sender: "106980095533", text: ccbSpendSMS, receivedAt: Date()),
             settings: AppSettings()
@@ -529,10 +530,10 @@ struct DealRadarPhase3CMileageTests {
 
         // Hybrid spend + promo SMS and instant discount receipts MUST NOT be blocked.
         let hybridSMS = "【建设银行】您尾号9043的龙卡信用卡12月11日消费500元，可用额度70000元。【活动】本月累计消费满3000元返100元立减金。"
-        #expect(AIAnalyzerService.isPureTransactionNotification(sender: "95533", text: hybridSMS) == false)
+        #expect(OfferGuardPredicates.isPureTransactionNotification(sender: "95533", text: hybridSMS) == false)
 
         let discountReceipt = "【招商银行】尾号1234消费100.00元，随机立减5.00元，当前可用额度50000元。"
-        #expect(AIAnalyzerService.isPureTransactionNotification(sender: "95555", text: discountReceipt) == false)
+        #expect(OfferGuardPredicates.isPureTransactionNotification(sender: "95555", text: discountReceipt) == false)
 
         // 2. AirlineAuthSessionCredential cookie matching, domain whitelist, and privacy-safe schema summary.
         let cred = AirlineAuthSessionCredential(
@@ -637,20 +638,20 @@ struct DealRadarPhase3CMileageTests {
     func airlineCampaignTiersFormattingAndObservation() async throws {
         // 1. Multi-tier flight-segment challenge rewarding miles, elite segments, and cash.
         let segmentCampaignText = "【中国国航】金秋飞行挑战：活动期内飞满2个航段赠1000里程，飞满4个航段赠2个定级航段，飞满6个航段返200元现金。"
-        let segmentTiers = AIAnalyzerService.extractDeterministicCampaignTiers(from: segmentCampaignText)
+        let segmentTiers = OfferCampaignParser.extractDeterministicCampaignTiers(from: segmentCampaignText)
         #expect(segmentTiers.count == 3)
         #expect(segmentTiers.map(\.targetValue) == [2, 4, 6])
-        let segmentTarget = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(from: segmentCampaignText))
+        let segmentTarget = try #require(OfferCampaignParser.extractDeterministicCampaignTarget(from: segmentCampaignText))
         #expect(segmentTarget.unit == .count)
         #expect(segmentTarget.targetValue == 6)
         #expect(segmentTarget.isMultiTierMax == true)
 
         // 2. Multi-tier mileage accumulation challenge.
         let milesCampaignText = "【中国东方航空】定级里程加赠：累计满5000定级里程赠2000里程，累计满1万定级里程赠5000里程。"
-        let milesTiers = AIAnalyzerService.extractDeterministicCampaignTiers(from: milesCampaignText)
+        let milesTiers = OfferCampaignParser.extractDeterministicCampaignTiers(from: milesCampaignText)
         #expect(milesTiers.count == 2)
         #expect(milesTiers.map(\.targetValue) == [5000, 10_000])
-        let milesTarget = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(from: milesCampaignText))
+        let milesTarget = try #require(OfferCampaignParser.extractDeterministicCampaignTarget(from: milesCampaignText))
         #expect(milesTarget.unit == .points)
         #expect(milesTarget.targetValue == 10_000)
 
@@ -727,7 +728,7 @@ struct DealRadarPhase3CMileageTests {
             expiringBatches: [],
             summaryNote: ""
         )
-        let filled = AIAnalyzerService.mergeMileageSnapshot(
+        let filled = MileageSnapshotAI.mergeMileageSnapshot(
             deterministic: partialDeterministic,
             availableBalance: 42_680,
             tierName: "金卡",
@@ -749,7 +750,7 @@ struct DealRadarPhase3CMileageTests {
             expiringBatches: [],
             summaryNote: ""
         )
-        let preserved = AIAnalyzerService.mergeMileageSnapshot(
+        let preserved = MileageSnapshotAI.mergeMileageSnapshot(
             deterministic: verifiedDeterministic,
             availableBalance: 999_999_999,
             tierName: "白金卡",

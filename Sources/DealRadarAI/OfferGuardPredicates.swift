@@ -1,6 +1,6 @@
 import Foundation
 
-extension AIAnalyzerService {
+public enum OfferGuardPredicates {
 
     // MARK: - Deterministic Guardrail & Issuer Grounding Predicates
 

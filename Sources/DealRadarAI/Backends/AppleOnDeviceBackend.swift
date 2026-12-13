@@ -1,39 +1,45 @@
 import Foundation
 import FoundationModels
 
-extension AIAnalyzerService {
-    // MARK: - On-Device Apple AI Triage
+/// On-device Apple FoundationModels inference backend (macOS 26+ / iOS 26+).
+public struct AppleOnDeviceBackend: AIInferenceBackend {
+    public let engineMode: AIEngineMode = .appleOnDevice
 
-    /// Dense batch Stage-1 triage for on-device Apple AI historical backfills.
-    /// Automatically falls back to single-item triage if a batch triggers safety guardrails or omits any index.
-    public func triageChunkWithAppleOnDevice(
-        texts: [String],
-        settings: AppSettings
-    ) async -> [Result<Bool, Error>] {
-        await triageChunkWithAppleOnDevice(
-            items: texts.map { (sender: "", text: $0) },
-            settings: settings
-        )
+    public init() {}
+
+    public func checkAvailability() -> AppleAIAvailabilityStatus {
+        let model = SystemLanguageModel.default
+        switch model.availability {
+        case .available:
+            if #available(macOS 27.0, iOS 27.0, *) {
+                return .available(
+                    modelName: model.variant.displayName,
+                    supportsVision: model.capabilities.contains(.vision),
+                    contextSize: model.contextSize
+                )
+            }
+            return .available(modelName: "Apple Intelligence", supportsVision: false, contextSize: model.contextSize)
+        case .unavailable(let reason):
+            switch reason {
+            case .deviceNotEligible:
+                return .unavailable(reason: "当前 Mac 硬件不支持 Apple Intelligence")
+            case .appleIntelligenceNotEnabled:
+                return .unavailable(reason: "尚未在「系统设置 → Apple 智能与 Siri」中开启 Apple Intelligence")
+            case .modelNotReady:
+                return .unavailable(reason: "本机 Apple AI 模型正在下载或准备中，请稍后再试")
+            @unknown default:
+                return .unavailable(reason: "本机 Apple AI 暂不可用")
+            }
+        }
     }
 
-    /// Sender-aware dense batch Stage-1 triage for on-device Apple AI preserving official bank shortcodes
-    /// and fencing each message in `<msg id="N">...</msg>` tags so internal newlines cannot corrupt indexing.
-    public func triageChunkWithAppleOnDevice(
-        items: [(sender: String, text: String)],
-        settings: AppSettings
-    ) async -> [Result<Bool, Error>] {
-        await triageChunkWithAppleOnDeviceDiagnostics(items: items, settings: settings).results
-    }
-
-    /// Sender-aware dense batch Stage-1 triage returning per-chunk fallback diagnostics for evaluation telemetry.
-    public func triageChunkWithAppleOnDeviceDiagnostics(
+    public func triageChunkDiagnostics(
         items: [(sender: String, text: String)],
         settings: AppSettings
     ) async -> TriageChunkOutcome {
         guard !items.isEmpty else { return TriageChunkOutcome(results: []) }
 
-        // Deterministic pre-filter: pure transaction/balance alerts skip Stage-1 LLM calls entirely.
-        var (finalResults, llmIndices, llmItems) = Self.partitionPureTransactionTriageItems(items)
+        var (finalResults, llmIndices, llmItems) = OfferGuardPredicates.partitionPureTransactionTriageItems(items)
         if llmItems.isEmpty {
             return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
@@ -48,14 +54,14 @@ extension AIAnalyzerService {
         }
 
         if llmItems.count == 1 {
-            let singleBody = Self.formatFencedBatchMessages(llmItems)
-            finalResults[llmIndices[0]] = await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings)
+            let singleBody = OfferPromptBuilder.formatFencedBatchMessages(llmItems)
+            finalResults[llmIndices[0]] = await singleTriage(text: singleBody, model: model, settings: settings)
             return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
 
-        let triageInstructions = buildTriageInstructions(settings: settings)
+        let triageInstructions = OfferPromptBuilder.buildTriageInstructions(settings: settings)
             + "\n逐条输出 `<msg id=\"1\">` 到 `<msg id=\"\(llmItems.count)\">` 每条短信的判定结果，不得遗漏任何编号。"
-        let prompt = Self.formatFencedBatchMessages(llmItems)
+        let prompt = OfferPromptBuilder.formatFencedBatchMessages(llmItems)
 
         do {
             let session = LanguageModelSession(model: model, instructions: triageInstructions)
@@ -73,8 +79,8 @@ extension AIAnalyzerService {
                     finalResults[origIdx] = .success(verdict)
                 } else {
                     fallbackItems += 1
-                    let singleBody = Self.formatFencedBatchMessages([llmItems[pos]])
-                    finalResults[origIdx] = await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings)
+                    let singleBody = OfferPromptBuilder.formatFencedBatchMessages([llmItems[pos]])
+                    finalResults[origIdx] = await singleTriage(text: singleBody, model: model, settings: settings)
                 }
             }
             return TriageChunkOutcome(
@@ -83,10 +89,9 @@ extension AIAnalyzerService {
                 fallbackItemCount: fallbackItems
             )
         } catch {
-            // Safety guardrail or transient error on one message in the batch: isolate by falling back per item.
             for (pos, origIdx) in llmIndices.enumerated() {
-                let singleBody = Self.formatFencedBatchMessages([llmItems[pos]])
-                finalResults[origIdx] = await singleTriageWithAppleOnDevice(text: singleBody, model: model, settings: settings)
+                let singleBody = OfferPromptBuilder.formatFencedBatchMessages([llmItems[pos]])
+                finalResults[origIdx] = await singleTriage(text: singleBody, model: model, settings: settings)
             }
             return TriageChunkOutcome(
                 results: finalResults.map { $0 ?? .success(false) },
@@ -96,12 +101,12 @@ extension AIAnalyzerService {
         }
     }
 
-    private func singleTriageWithAppleOnDevice(
+    private func singleTriage(
         text: String,
         model: SystemLanguageModel,
         settings: AppSettings
     ) async -> Result<Bool, Error> {
-        let triageInstructions = buildTriageInstructions(settings: settings)
+        let triageInstructions = OfferPromptBuilder.buildTriageInstructions(settings: settings)
         let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 16)
         do {
             let res: AFMTriageResult = try await respondWithGuardrailFallback(
@@ -118,16 +123,13 @@ extension AIAnalyzerService {
         }
     }
 
-    // MARK: - On-Device Apple AI (Two-Stage Fast Triage -> Full Extraction)
-
-    func analyzeWithAppleOnDevice(
+    public func analyzeSingle(
         input: DealAnalysisInput,
         ocrText: String,
         detectedQRCodes: [DetectedQRCode],
-        facts: GroundedMessageFacts? = nil,
-        instructions: String,
+        facts: GroundedMessageFacts,
         settings: AppSettings,
-        skipStage1Triage: Bool = false
+        skipStage1Triage: Bool
     ) async throws -> DealAnalysisResult {
         let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
         guard model.isAvailable else {
@@ -143,16 +145,16 @@ extension AIAnalyzerService {
             providerLabel = "本机 Apple AI"
         }
 
-        let resolvedFacts = facts ?? GroundedMessageFacts.extract(
+        let promptBody = OfferPromptBuilder.buildPromptBody(
             input: input,
-            ocrText: ocrText,
-            detectedQRCodes: detectedQRCodes
+            ocrText: facts.ocrWithQR,
+            maxOCRChars: 2400,
+            facts: facts
         )
-        let promptBody = buildPromptBody(input: input, ocrText: resolvedFacts.ocrWithQR, maxOCRChars: 2400, facts: resolvedFacts)
 
         // Stage 1: Ultra-fast Bool-only AI triage for single real-time text messages (~250ms).
         if !skipStage1Triage && input.imageURLs.isEmpty && (input.userHint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
-            let triageInstructions = buildTriageInstructions(settings: settings)
+            let triageInstructions = OfferPromptBuilder.buildTriageInstructions(settings: settings)
             let fastOptions = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 16)
             let triage: AFMTriageResult = try await respondWithGuardrailFallback(
                 model: model,
@@ -188,10 +190,8 @@ extension AIAnalyzerService {
             }
         }
 
-        // Stage 2A: Focused, strongly-typed `@Generable enum` intent, issuer, domain, & offerKind classification.
-        // Uses a concise classification-only instruction set so the 3B on-device model accurately rejects hard negatives
-        // without drowning in extraction rules, and short-circuits immediately on non-actionable messages.
-        let intentInstructions = buildIntentClassificationInstructions(
+        // Stage 2A: Strongly-typed `@Generable enum` intent, issuer, domain, & offerKind classification.
+        let intentInstructions = OfferPromptBuilder.buildIntentClassificationInstructions(
             settings: settings,
             userHint: input.userHint,
             feedbackExamples: input.feedbackExamples
@@ -208,7 +208,7 @@ extension AIAnalyzerService {
 
         let routedIsDeal = routed.intent.isActionable && routed.domain != .none
         if !routedIsDeal {
-            return finalizeResult(
+            return OfferValidationPipeline.finalizeResult(
                 isDeal: false,
                 offerKindRaw: routed.offerKind.offerKindRaw,
                 recurrenceRaw: "",
@@ -238,14 +238,12 @@ extension AIAnalyzerService {
                 ocrText: ocrText,
                 settings: settings,
                 providerName: providerLabel,
-                precomputedFacts: resolvedFacts,
+                precomputedFacts: facts,
                 policy: .forEngineMode(.appleOnDevice)
             )
         }
 
-        // Stage 2B: Extract structured fields for confirmed deals using a focused, schema-specific extraction prompt
-        // derived from `OfferPolicySpec` (carrying Stage-2A's locked issuer/domain/offerKind instead of repeating
-        // ~1,800 chars of negative-rejection rules, cutting prefill latency and saving 8K on-device context).
+        // Stage 2B: Focused schema-specific extraction carrying Stage-2A's locked issuer/domain/offerKind.
         let resolvedKind = OfferKind.fromModelOutput(routed.offerKind.offerKindRaw)
         let lockedDomain = DealDomain.fromModelOutput(routed.domain.domainRaw) ?? .bank
         let stage2BInstructions = OfferPolicySpec.buildOnDeviceStage2BInstructions(
@@ -267,7 +265,7 @@ extension AIAnalyzerService {
             )
             let restoredLinks = Self.restoreMaskedURLs(details.links, from: promptBody)
 
-            return finalizeResult(
+            return OfferValidationPipeline.finalizeResult(
                 isDeal: true,
                 offerKindRaw: "campaign",
                 recurrenceRaw: details.recurrence.recurrenceRaw,
@@ -297,7 +295,7 @@ extension AIAnalyzerService {
                 ocrText: ocrText,
                 settings: settings,
                 providerName: providerLabel,
-                precomputedFacts: resolvedFacts,
+                precomputedFacts: facts,
                 policy: .forEngineMode(.appleOnDevice)
             )
         } else {
@@ -312,7 +310,7 @@ extension AIAnalyzerService {
             )
             let restoredLinks = Self.restoreMaskedURLs(details.links, from: promptBody)
 
-            return finalizeResult(
+            return OfferValidationPipeline.finalizeResult(
                 isDeal: true,
                 offerKindRaw: "reward",
                 recurrenceRaw: "",
@@ -342,18 +340,130 @@ extension AIAnalyzerService {
                 ocrText: ocrText,
                 settings: settings,
                 providerName: providerLabel,
-                precomputedFacts: resolvedFacts,
+                precomputedFacts: facts,
                 policy: .forEngineMode(.appleOnDevice)
             )
         }
     }
 
-    /// Executes an Apple FoundationModels guided-generation call with deterministic guardrail & transient-decoding
-    /// recovery:
-    /// 1. Benign bank URLs / `尾号xxxx` that trigger a false-positive safety refusal are masked to `[URL_N]` / `信用卡`.
-    /// 2. Multimodal image attachments that trigger Apple's vision guardrail automatically fall back to pure masked
-    ///    text + local Vision OCR & decoded QR URLs (already embedded in `promptBody`).
-    /// 3. Transient guided-decoding boundary errors retry once with extra response-token headroom.
+    public func splitOffers(
+        promptBody: String,
+        imageURLs: [URL],
+        splitInstructions: String,
+        settings: AppSettings
+    ) async throws -> (cards: [(issuer: String, title: String, details: String)], fallbackSegments: [String]) {
+        let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+        guard model.isAvailable else { return ([], []) }
+        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 640)
+        let split: AFMOfferSplit = try await respondWithGuardrailFallback(
+            model: model,
+            instructions: splitInstructions,
+            promptBody: promptBody,
+            imageURLs: Array(imageURLs.prefix(1)),
+            generating: AFMOfferSplit.self,
+            options: options
+        )
+        let cards = split.cards.map {
+            (
+                $0.issuerName,
+                Self.restoreMaskedURLsInText($0.title, from: promptBody),
+                Self.restoreMaskedURLsInText($0.details, from: promptBody)
+            )
+        }
+        return (cards, [])
+    }
+
+    public func judgeSameOffer(
+        instructions: String,
+        prompt: String,
+        settings: AppSettings
+    ) async throws -> Bool {
+        let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+        guard model.isAvailable else { return false }
+        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 24)
+        let verdict: AFMDuplicateVerdict = try await respondWithGuardrailFallback(
+            model: model,
+            instructions: instructions,
+            promptBody: prompt,
+            imageURLs: [],
+            generating: AFMDuplicateVerdict.self,
+            options: options
+        )
+        return verdict.isSameOffer
+    }
+
+    public func analyzeProgress(
+        instructions: String,
+        promptBody: String,
+        imageURLs: [URL],
+        ocrText: String,
+        settings: AppSettings
+    ) async throws -> ProgressUpdateResult {
+        let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+        guard model.isAvailable else {
+            throw NSError(domain: "DealRadar.AI", code: 503, userInfo: [NSLocalizedDescriptionKey: "本机 Apple AI 当前不可用"])
+        }
+        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 160)
+        let extracted: AFMProgressExtraction = try await respondWithGuardrailFallback(
+            model: model,
+            instructions: instructions,
+            promptBody: promptBody,
+            imageURLs: Array(imageURLs.prefix(1)),
+            generating: AFMProgressExtraction.self,
+            options: options
+        )
+        return ProgressUpdateResult(
+            currentValue: extracted.currentValue >= 0 ? extracted.currentValue : nil,
+            targetValue: extracted.targetValue > 0 ? extracted.targetValue : nil,
+            isCompleted: extracted.isCompleted,
+            summaryNote: extracted.summaryNote.trimmingCharacters(in: .whitespacesAndNewlines),
+            ocrText: ocrText
+        )
+    }
+
+    public func analyzeMileageSnapshot(
+        account: MileageAccount,
+        combinedText: String,
+        imageURLs: [URL],
+        deterministic: ParsedMileageSnapshot,
+        settings: AppSettings
+    ) async -> ParsedMileageSnapshot {
+        guard !combinedText.isEmpty || !imageURLs.isEmpty else { return deterministic }
+        let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+        guard model.isAvailable else { return deterministic }
+
+        let truncated = OfferPromptBuilder.truncateOCRText(combinedText, maxChars: 2400)
+        let instructions = """
+        你是航司里程账单解析器。只从用户提供的原文或截图中提取 \(account.issuerName)（\(account.programName)）的可用里程余额、当前已累计定级航段、定级里程、会员等级和即将到期里程批次。
+        严禁编造数字；若某项未明确出现，数字填 -1、字符串填空、数组为空。
+        """
+        let prompt = truncated.isEmpty ? "请读取截图中的可用里程余额、定级航段、等级和到期里程。" : truncated
+        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 256)
+        do {
+            let parsed: GenerableMileageSnapshot = try await respondWithGuardrailFallback(
+                model: model,
+                instructions: instructions,
+                promptBody: prompt,
+                imageURLs: Array(imageURLs.prefix(1)),
+                generating: GenerableMileageSnapshot.self,
+                options: options
+            )
+            return MileageSnapshotAI.mergeMileageSnapshot(
+                deterministic: deterministic,
+                availableBalance: parsed.availableBalance >= 0 ? parsed.availableBalance : nil,
+                qualifyingSegments: parsed.qualifyingSegments >= 0 ? parsed.qualifyingSegments : nil,
+                qualifyingMiles: parsed.qualifyingMiles >= 0 ? parsed.qualifyingMiles : nil,
+                tierName: parsed.tierName,
+                expiringBatches: parsed.expiringBatches,
+                summaryNote: parsed.summaryNote
+            )
+        } catch {
+            return deterministic
+        }
+    }
+
+    // MARK: - Guardrail & Transient Decoding Recovery
+
     private func respondWithGuardrailFallback<T: Generable>(
         model: SystemLanguageModel,
         instructions: String,
@@ -394,7 +504,7 @@ extension AIAnalyzerService {
         }
     }
 
-    static func executeWithGuardrailFallback<T>(
+    public static func executeWithGuardrailFallback<T>(
         promptBody: String,
         hasVisionAttachments: Bool,
         attempt: (_ body: String, _ includeImages: Bool, _ expandTokens: Bool) async throws -> T
@@ -412,8 +522,6 @@ extension AIAnalyzerService {
                             return try await attempt(sanitized, false, false)
                         }
                     }
-                    // No maskable text tokens changed; the image attachment itself tripped the vision guardrail.
-                    // Fall back to pure text + local Vision OCR/QR payloads.
                     return try await attempt(sanitized, false, false)
                 }
                 return try await attempt(sanitized, false, false)
@@ -440,9 +548,7 @@ extension AIAnalyzerService {
         return error.localizedDescription.lowercased().contains("failed to parse generated content")
     }
 
-    /// Masks URLs (`[URL_1]`, `[URL_2]`, ...) and card last-4 patterns so benign bank SMS links do not trigger
-    /// false-positive on-device safety refusals.
-    static func maskSensitiveTokensForGuardrailRetry(_ text: String) -> String {
+    public static func maskSensitiveTokensForGuardrailRetry(_ text: String) -> String {
         var result = text
         let urls = IssuerRegistry.extractOrderedURLs(from: text)
         for (idx, url) in urls.enumerated() {
@@ -455,7 +561,7 @@ extension AIAnalyzerService {
         return result
     }
 
-    static func restoreMaskedURLs(_ extractedLinks: [String], from originalPromptBody: String) -> [String] {
+    public static func restoreMaskedURLs(_ extractedLinks: [String], from originalPromptBody: String) -> [String] {
         let originals = IssuerRegistry.extractOrderedURLs(from: originalPromptBody)
         guard !originals.isEmpty else { return extractedLinks }
         return extractedLinks.map { link in
@@ -470,9 +576,7 @@ extension AIAnalyzerService {
         }
     }
 
-    /// Restores any inline `[URL_N]` placeholders inside free-text fields (e.g. split offer `details`)
-    /// after a guardrail-masked retry so downstream single-offer extraction sees the original URLs.
-    static func restoreMaskedURLsInText(_ text: String, from originalPromptBody: String) -> String {
+    public static func restoreMaskedURLsInText(_ text: String, from originalPromptBody: String) -> String {
         let originals = IssuerRegistry.extractOrderedURLs(from: originalPromptBody)
         guard !originals.isEmpty, text.contains("[URL_") else { return text }
         var restored = text
@@ -481,112 +585,39 @@ extension AIAnalyzerService {
         }
         return restored
     }
+}
 
-    // MARK: - Multi-Offer Splitting, Duplicate Judge & Progress Extraction (Apple AI)
+/// Apple Private Cloud Compute inference backend (macOS 27+ / iOS 27+).
+/// Delegates lightweight local helpers (triage, duplicate judge, progress, mileage) to `AppleOnDeviceBackend`.
+public struct ApplePCCBackend: AIInferenceBackend {
+    public let engineMode: AIEngineMode = .applePCC
+    private let onDeviceFallback: AppleOnDeviceBackend
 
-    func splitOffersWithAppleOnDevice(
-        promptBody: String,
-        imageURLs: [URL],
-        splitInstructions: String
-    ) async throws -> [(issuer: String, title: String, details: String)] {
-        let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
-        guard model.isAvailable else { return [] }
-        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 640)
-        let split: AFMOfferSplit = try await respondWithGuardrailFallback(
-            model: model,
-            instructions: splitInstructions,
-            promptBody: promptBody,
-            imageURLs: Array(imageURLs.prefix(1)),
-            generating: AFMOfferSplit.self,
-            options: options
-        )
-        return split.cards.map {
-            (
-                $0.issuerName,
-                Self.restoreMaskedURLsInText($0.title, from: promptBody),
-                Self.restoreMaskedURLsInText($0.details, from: promptBody)
-            )
+    public init(onDeviceFallback: AppleOnDeviceBackend = AppleOnDeviceBackend()) {
+        self.onDeviceFallback = onDeviceFallback
+    }
+
+    public func isAvailable() -> Bool {
+        if #available(macOS 27.0, iOS 27.0, *) {
+            return PrivateCloudComputeLanguageModel().isAvailable
         }
+        return false
     }
 
-    func splitOffersWithApplePCC(
-        promptBody: String,
-        imageURLs: [URL],
-        splitInstructions: String
-    ) async throws -> [(issuer: String, title: String, details: String)] {
-        guard #available(macOS 27.0, iOS 27.0, *) else { return [] }
-        let pcc = PrivateCloudComputeLanguageModel()
-        guard pcc.isAvailable else { return [] }
-        let session = LanguageModelSession(model: pcc, instructions: splitInstructions)
-        let cards: [AFMOfferCard]
-        if let firstImage = imageURLs.first {
-            let resp = try await session.respond(generating: AFMOfferSplit.self) {
-                promptBody
-                Attachment(imageURL: firstImage)
-            }
-            cards = resp.content.cards
-        } else {
-            let resp = try await session.respond(to: promptBody, generating: AFMOfferSplit.self)
-            cards = resp.content.cards
-        }
-        return cards.map { ($0.issuerName, $0.title, $0.details) }
+    public func triageChunkDiagnostics(
+        items: [(sender: String, text: String)],
+        settings: AppSettings
+    ) async -> TriageChunkOutcome {
+        await onDeviceFallback.triageChunkDiagnostics(items: items, settings: settings)
     }
 
-    func judgeSameOfferWithAppleOnDevice(
-        instructions: String,
-        prompt: String
-    ) async throws -> Bool {
-        let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
-        guard model.isAvailable else { return false }
-        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 24)
-        let verdict: AFMDuplicateVerdict = try await respondWithGuardrailFallback(
-            model: model,
-            instructions: instructions,
-            promptBody: prompt,
-            imageURLs: [],
-            generating: AFMDuplicateVerdict.self,
-            options: options
-        )
-        return verdict.isSameOffer
-    }
-
-    func analyzeProgressWithAppleOnDevice(
-        instructions: String,
-        promptBody: String,
-        imageURLs: [URL],
-        ocrText: String
-    ) async throws -> ProgressUpdateResult {
-        let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
-        guard model.isAvailable else {
-            throw NSError(domain: "DealRadar.AI", code: 503, userInfo: [NSLocalizedDescriptionKey: "本机 Apple AI 当前不可用"])
-        }
-        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 160)
-        let extracted: AFMProgressExtraction = try await respondWithGuardrailFallback(
-            model: model,
-            instructions: instructions,
-            promptBody: promptBody,
-            imageURLs: Array(imageURLs.prefix(1)),
-            generating: AFMProgressExtraction.self,
-            options: options
-        )
-        return ProgressUpdateResult(
-            currentValue: extracted.currentValue >= 0 ? extracted.currentValue : nil,
-            targetValue: extracted.targetValue > 0 ? extracted.targetValue : nil,
-            isCompleted: extracted.isCompleted,
-            summaryNote: extracted.summaryNote.trimmingCharacters(in: .whitespacesAndNewlines),
-            ocrText: ocrText
-        )
-    }
-
-    // MARK: - Apple Private Cloud Compute (macOS 27+)
-
-    func analyzeWithApplePCC(
+    public func analyzeSingle(
         input: DealAnalysisInput,
         ocrText: String,
         detectedQRCodes: [DetectedQRCode],
-        facts: GroundedMessageFacts? = nil,
-        instructions: String,
-        settings: AppSettings
+        facts: GroundedMessageFacts,
+        settings: AppSettings,
+        skipStage1Triage: Bool
     ) async throws -> DealAnalysisResult {
         guard #available(macOS 27.0, iOS 27.0, *) else {
             throw NSError(domain: "DealRadar.AI", code: 501, userInfo: [
@@ -600,12 +631,13 @@ extension AIAnalyzerService {
             ])
         }
 
-        let resolvedFacts = facts ?? GroundedMessageFacts.extract(
-            input: input,
-            ocrText: ocrText,
-            detectedQRCodes: detectedQRCodes
+        let instructions = OfferPromptBuilder.buildInstructions(
+            settings: settings,
+            anchorDate: input.receivedAt,
+            userHint: input.userHint,
+            feedbackExamples: input.feedbackExamples
         )
-        let promptBody = buildPromptBody(input: input, ocrText: resolvedFacts.ocrWithQR, facts: resolvedFacts)
+        let promptBody = OfferPromptBuilder.buildPromptBody(input: input, ocrText: facts.ocrWithQR, facts: facts)
         let session = LanguageModelSession(model: pcc, instructions: instructions)
         let pccOptions = GenerationOptions(samplingMode: .greedy)
         let extracted: AFMDealExtraction
@@ -625,7 +657,7 @@ extension AIAnalyzerService {
 
         let extractedIsDeal = extracted.intent.isActionable && extracted.domain != .none
 
-        return finalizeResult(
+        return OfferValidationPipeline.finalizeResult(
             isDeal: extractedIsDeal,
             offerKindRaw: extracted.offerKind.offerKindRaw,
             recurrenceRaw: extracted.recurrence.recurrenceRaw,
@@ -655,8 +687,72 @@ extension AIAnalyzerService {
             ocrText: ocrText,
             settings: settings,
             providerName: "Apple 私有云计算",
-            precomputedFacts: resolvedFacts,
+            precomputedFacts: facts,
             policy: .forEngineMode(.applePCC)
+        )
+    }
+
+    public func splitOffers(
+        promptBody: String,
+        imageURLs: [URL],
+        splitInstructions: String,
+        settings: AppSettings
+    ) async throws -> (cards: [(issuer: String, title: String, details: String)], fallbackSegments: [String]) {
+        guard #available(macOS 27.0, iOS 27.0, *) else { return ([], []) }
+        let pcc = PrivateCloudComputeLanguageModel()
+        guard pcc.isAvailable else { return ([], []) }
+        let session = LanguageModelSession(model: pcc, instructions: splitInstructions)
+        let cards: [AFMOfferCard]
+        if let firstImage = imageURLs.first {
+            let resp = try await session.respond(generating: AFMOfferSplit.self) {
+                promptBody
+                Attachment(imageURL: firstImage)
+            }
+            cards = resp.content.cards
+        } else {
+            let resp = try await session.respond(to: promptBody, generating: AFMOfferSplit.self)
+            cards = resp.content.cards
+        }
+        return (cards.map { ($0.issuerName, $0.title, $0.details) }, [])
+    }
+
+    public func judgeSameOffer(
+        instructions: String,
+        prompt: String,
+        settings: AppSettings
+    ) async throws -> Bool {
+        try await onDeviceFallback.judgeSameOffer(instructions: instructions, prompt: prompt, settings: settings)
+    }
+
+    public func analyzeProgress(
+        instructions: String,
+        promptBody: String,
+        imageURLs: [URL],
+        ocrText: String,
+        settings: AppSettings
+    ) async throws -> ProgressUpdateResult {
+        try await onDeviceFallback.analyzeProgress(
+            instructions: instructions,
+            promptBody: promptBody,
+            imageURLs: imageURLs,
+            ocrText: ocrText,
+            settings: settings
+        )
+    }
+
+    public func analyzeMileageSnapshot(
+        account: MileageAccount,
+        combinedText: String,
+        imageURLs: [URL],
+        deterministic: ParsedMileageSnapshot,
+        settings: AppSettings
+    ) async -> ParsedMileageSnapshot {
+        await onDeviceFallback.analyzeMileageSnapshot(
+            account: account,
+            combinedText: combinedText,
+            imageURLs: imageURLs,
+            deterministic: deterministic,
+            settings: settings
         )
     }
 }

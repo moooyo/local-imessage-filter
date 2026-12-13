@@ -19,11 +19,11 @@ struct ActionVerificationStageRule: OfferValidationRule {
 
         var normalizedLinks = context.links
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && $0.contains(".") && !AIAnalyzerService.isPlaceholderURL($0) && !isSubsumedByQR($0) }
+            .filter { !$0.isEmpty && $0.contains(".") && !OfferGuardPredicates.isPlaceholderURL($0) && !isSubsumedByQR($0) }
 
         if context.policy.isEnabled(.verbatimActionBackfill) && context.isDeal {
             var seenLinks = Set(normalizedLinks.map { $0.lowercased() })
-            for verbatimURL in context.groundingHints.extractedURLs where !AIAnalyzerService.isPlaceholderURL(verbatimURL) {
+            for verbatimURL in context.groundingHints.extractedURLs where !OfferGuardPredicates.isPlaceholderURL(verbatimURL) {
                 let key = verbatimURL.lowercased()
                 if isSubsumedByQR(key) { continue }
                 if seenLinks.insert(key).inserted {
@@ -69,7 +69,7 @@ struct ActionVerificationStageRule: OfferValidationRule {
                 || lowered.hasPrefix("https://")
                 || linkSet.contains(lowered)
                 || normalizedLinks.contains(where: { $0.lowercased().contains(lowered) })
-                || AIAnalyzerService.isLikelyBrandOrNoiseCode(
+                || OfferGuardPredicates.isLikelyBrandOrNoiseCode(
                     code,
                     sourceText: combinedSourceForGuard,
                     knownExplicitPassphrases: groundedPassphraseSet
@@ -186,8 +186,8 @@ struct TemporalGroundingStageRule: OfferValidationRule {
         let sourceHasExplicitTime = context.facts.hasExplicitTimeExpression
         let sourceHasDeadlineCue = context.facts.hasExplicitDeadlineOrMonthCue
 
-        var parsedStart = sourceHasExplicitTime ? AIAnalyzerService.parseDateString(context.startTimeRaw, role: .start) : nil
-        var parsedExpire = sourceHasDeadlineCue ? AIAnalyzerService.parseDateString(context.expireTimeRaw, role: .expire) : nil
+        var parsedStart = sourceHasExplicitTime ? OfferTemporalParser.parseDateString(context.startTimeRaw, role: .start) : nil
+        var parsedExpire = sourceHasDeadlineCue ? OfferTemporalParser.parseDateString(context.expireTimeRaw, role: .expire) : nil
 
         if context.policy.isEnabled(.explicitDeadlineAndRollover) {
             if let explicitDeadline = context.facts.explicitDeadlineDate {
@@ -218,7 +218,7 @@ struct TemporalGroundingStageRule: OfferValidationRule {
             }
 
             if let start = parsedStart {
-                let rolled = AIAnalyzerService.rollOverCrossYearExpiryIfNeeded(
+                let rolled = OfferTemporalParser.rollOverCrossYearExpiryIfNeeded(
                     start,
                     anchorDate: context.input.receivedAt,
                     sourceText: sourceWithoutPublishTimestamps
@@ -238,7 +238,7 @@ struct TemporalGroundingStageRule: OfferValidationRule {
             }
 
             if let expire = parsedExpire {
-                let rolled = AIAnalyzerService.rollOverCrossYearExpiryIfNeeded(
+                let rolled = OfferTemporalParser.rollOverCrossYearExpiryIfNeeded(
                     expire,
                     anchorDate: context.input.receivedAt,
                     sourceText: sourceWithoutPublishTimestamps

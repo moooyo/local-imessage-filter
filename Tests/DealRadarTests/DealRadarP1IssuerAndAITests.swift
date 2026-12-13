@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Testing
+@testable import DealRadarAI
 @testable import DealRadarCore
 @testable import DealRadarMacIngestion
 
@@ -154,34 +155,34 @@ struct DealRadarP1IssuerAndAITests {
     @Test("Deterministic post-validation guards explicit deadlines, completion cues, card-network grounding, and passphrase rewards")
     func deterministicEvalDrivenGuards() throws {
         // 1. Explicit deadline extraction overrides month-end rounding.
-        let deadline = try #require(AIAnalyzerService.extractExplicitDeadlineDate(
+        let deadline = try #require(OfferTemporalParser.extractExplicitDeadlineDate(
             from: "【中国建设银行】20元星巴克代金券已发放，请于2026年9月15日前在建行生活App兑换使用。"
         ))
         let comps = Calendar.current.dateComponents([.year, .month, .day], from: deadline)
         #expect(comps.year == 2026 && comps.month == 9 && comps.day == 15)
 
-        let isoDeadline = try #require(AIAnalyzerService.extractExplicitDeadlineDate(
+        let isoDeadline = try #require(OfferTemporalParser.extractExplicitDeadlineDate(
             from: "Spend $500 USD with your Visa card by 2026-10-31 to earn $25 statement credit."
         ))
         let isoComps = Calendar.current.dateComponents([.year, .month, .day], from: isoDeadline)
         #expect(isoComps.year == 2026 && isoComps.month == 10 && isoComps.day == 31)
 
         // 2. Completion notice cue rejects ordinary voucher/birthday drops while accepting true achievements.
-        #expect(AIAnalyzerService.hasExplicitCompletionNoticeCue(in: "【中国南方航空】明珠会员生日礼遇：赠送您50元国内机票代金券一张") == false)
-        #expect(AIAnalyzerService.hasExplicitCompletionNoticeCue(in: "【支付宝】恭喜您在“8月月月刷”活动中达标档位2，获得15元立减金") == true)
+        #expect(OfferGuardPredicates.hasExplicitCompletionNoticeCue(in: "【中国南方航空】明珠会员生日礼遇：赠送您50元国内机票代金券一张") == false)
+        #expect(OfferGuardPredicates.hasExplicitCompletionNoticeCue(in: "【支付宝】恭喜您在“8月月月刷”活动中达标档位2，获得15元立减金") == true)
 
         // 3. Card-network grounding corrects mismatched small-model issuer.
-        #expect(AIAnalyzerService.groundedCardNetworkIssuer(
+        #expect(OfferGuardPredicates.groundedCardNetworkIssuer(
             in: "VisaAlerts\nVisa Overseas Cashback Offer with your Visa card",
             currentIssuer: "美国运通"
         ) == "Visa")
-        #expect(AIAnalyzerService.groundedCardNetworkIssuer(
+        #expect(OfferGuardPredicates.groundedCardNetworkIssuer(
             in: "Amex\n美国运通百夫长专属礼遇",
             currentIssuer: "美国运通"
         ) == nil)
 
         // 4. Passphrase-claim instant voucher normalizes from campaign -> reward.
-        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+        #expect(OfferCampaignParser.shouldNormalizeCampaignToReward(
             sourceText: "【微信支付】打开微信搜索口令：微信支付领10元立减金，即可直接领取满20减10元微信支付立减金。",
             hasDirectRedeemCode: false,
             isCompletionNotice: false,
@@ -195,7 +196,7 @@ struct DealRadarP1IssuerAndAITests {
             text: "【交通银行】最红星期五每周福利！每周五单笔消费满100元享5%返现。",
             ocrText: ""
         )
-        let groundedBOCOM = AIAnalyzerService.groundedCanonicalIssuer(
+        let groundedBOCOM = OfferGuardPredicates.groundedCanonicalIssuer(
             hints: bocomHints,
             sourceWithSender: "95559\n【交通银行】最红星期五每周福利！",
             currentIssuer: "中国农业银行",
@@ -204,12 +205,12 @@ struct DealRadarP1IssuerAndAITests {
         #expect(groundedBOCOM?.issuerName == "交通银行")
 
         // 6. Deterministic campaign target fallback recovers omitted count targets and multi-tier top targets.
-        let countFallback = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(
+        let countFallback = try #require(OfferCampaignParser.extractDeterministicCampaignTarget(
             from: "【中国工商银行】每月使用工行信用卡微信支付满5笔（单笔满18元），即可领取30元微信立减金。"
         ))
         #expect(countFallback.unit == .count && countFallback.targetValue == 5)
 
-        let multiTierFallback = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(
+        let multiTierFallback = try #require(OfferCampaignParser.extractDeterministicCampaignTarget(
             from: "累计消费满5000元赠20元刷卡金，满20000元赠88元刷卡金。"
         ))
         #expect(multiTierFallback.unit == .cny && multiTierFallback.targetValue == 20_000 && multiTierFallback.isMultiTierMax == true)
@@ -239,35 +240,35 @@ struct DealRadarP1IssuerAndAITests {
         #expect(ProgressUnit.fromModelOutput(AFMProgressUnit.points.progressUnitRaw) == .points)
 
         let body = "【招商银行】尾号1234点击 https://example.invalid/a 与 https://t.invalid/b 领取。"
-        let masked = AIAnalyzerService.maskSensitiveTokensForGuardrailRetry(body)
+        let masked = AppleOnDeviceBackend.maskSensitiveTokensForGuardrailRetry(body)
         #expect(!masked.contains("https://example.invalid/a"))
         #expect(!masked.contains("尾号1234"))
         #expect(masked.contains("[URL_1]"))
         #expect(masked.contains("[URL_2]"))
 
-        let restored = AIAnalyzerService.restoreMaskedURLs(["[URL_2]", "[URL_1]", "https://other.invalid/c"], from: body)
+        let restored = AppleOnDeviceBackend.restoreMaskedURLs(["[URL_2]", "[URL_1]", "https://other.invalid/c"], from: body)
         #expect(restored == ["https://t.invalid/b", "https://example.invalid/a", "https://other.invalid/c"])
     }
 
     @Test("Deterministic date, issuer, passphrase, tier, target, and short-URL fixes cover all regression edge cases")
     func deterministicFixesRegressionSuite() throws {
         // 1. Date parsing role (start 00:00 vs expire 23:59) + strict Gregorian validation (no Feb 30 rollover)
-        let start = try #require(AIAnalyzerService.parseDateString("2026-08-01", role: .start))
-        let end = try #require(AIAnalyzerService.parseDateString("2026-08-01", role: .expire))
+        let start = try #require(OfferTemporalParser.parseDateString("2026-08-01", role: .start))
+        let end = try #require(OfferTemporalParser.parseDateString("2026-08-01", role: .expire))
         #expect(abs(end.timeIntervalSince(start) - (23 * 3600 + 59 * 60)) < 1.0)
-        #expect(AIAnalyzerService.parseDateString("2026-02-30", role: .expire) == nil)
+        #expect(OfferTemporalParser.parseDateString("2026-02-30", role: .expire) == nil)
 
         // 2. Deadline priority: activity validity beats earlier enrollment deadline; publish timestamps stripped; "今晚" anchored
         let multiDate = "请于2026年8月15日前完成报名，活动消费有效期至2026年9月30日，累计消费满8000元返66元。"
-        let resolvedMulti = try #require(AIAnalyzerService.extractExplicitDeadlineDate(from: multiDate))
+        let resolvedMulti = try #require(OfferTemporalParser.extractExplicitDeadlineDate(from: multiDate))
         let compsMulti = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: resolvedMulti)
         #expect(compsMulti.year == 2026 && compsMulti.month == 9 && compsMulti.day == 30)
 
         let undatedWithPublish = "20:47\n【兴业银行】免费领取2次机场快速安检礼遇。\n消息发布时间：2026/08/10 20:10"
-        #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: undatedWithPublish) == false)
+        #expect(OfferTemporalParser.containsExplicitDeadlineOrMonthCue(in: undatedWithPublish) == false)
 
-        let anchor = try #require(AIAnalyzerService.parseDateString("2026-08-19 10:00"))
-        let tonight = try #require(AIAnalyzerService.extractExplicitDeadlineDate(from: "请于今晚23:59前使用", anchorDate: anchor))
+        let anchor = try #require(OfferTemporalParser.parseDateString("2026-08-19 10:00"))
+        let tonight = try #require(OfferTemporalParser.extractExplicitDeadlineDate(from: "请于今晚23:59前使用", anchorDate: anchor))
         let compsTonight = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day, .hour, .minute], from: tonight)
         #expect(compsTonight.year == 2026 && compsTonight.month == 8 && compsTonight.day == 19 && compsTonight.hour == 23 && compsTonight.minute == 59)
 
@@ -277,22 +278,22 @@ struct DealRadarP1IssuerAndAITests {
         #expect(IssuerRegistry.resolve(rawIssuer: "深圳兴业", modelDomain: .bank) == ("兴业银行", .bank))
         #expect(IssuerRegistry.canonicalName(for: "深圳农行") == "中国农业银行")
         #expect(IssuerRegistry.canonicalName(for: "深圳兴业") == "兴业银行")
-        #expect(AIAnalyzerService.groundedCardNetworkIssuer(in: "Mastercard overseas offer", currentIssuer: "美国运通") == "万事达")
+        #expect(OfferGuardPredicates.groundedCardNetworkIssuer(in: "Mastercard overseas offer", currentIssuer: "美国运通") == "万事达")
 
         // 4. Passphrases & noise codes
         let chineseSMS = "【微信支付】打开微信搜索口令：微信支付领10元立减金，即可直接领取。"
-        #expect(AIAnalyzerService.extractExplicitPassphrases(from: chineseSMS) == ["微信支付领10元立减金"])
-        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("微信支付领10元立减金", sourceText: chineseSMS) == false)
-        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("返20元", sourceText: "满100返20元") == true)
-        #expect(AIAnalyzerService.extractExplicitPassphrases(from: "复制口令 #DY2026PAY88# 打开抖音") == ["#DY2026PAY88#"])
+        #expect(GroundedMessageFacts.extractExplicitPassphrases(from: chineseSMS) == ["微信支付领10元立减金"])
+        #expect(OfferGuardPredicates.isLikelyBrandOrNoiseCode("微信支付领10元立减金", sourceText: chineseSMS) == false)
+        #expect(OfferGuardPredicates.isLikelyBrandOrNoiseCode("返20元", sourceText: "满100返20元") == true)
+        #expect(GroundedMessageFacts.extractExplicitPassphrases(from: "复制口令 #DY2026PAY88# 打开抖音") == ["#DY2026PAY88#"])
 
         // 5. Tiers "万" multiplier & target cap exclusion
-        let wanTiers = AIAnalyzerService.parseTiers(from: ["1万元:30元刷卡金", "2万元:88元刷卡金"])
+        let wanTiers = OfferCampaignParser.parseTiers(from: ["1万元:30元刷卡金", "2万元:88元刷卡金"])
         #expect(wanTiers.count == 2)
         #expect(wanTiers[0].targetValue == 10_000)
         #expect(wanTiers[1].targetValue == 20_000)
 
-        let capTarget = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(
+        let capTarget = try #require(OfferCampaignParser.extractDeterministicCampaignTarget(
             from: "活动期间每人限参与1次，累计消费满20000元即可获赠100元京东E卡。"
         ))
         #expect(capTarget.unit == .cny && capTarget.targetValue == 20_000)
@@ -313,30 +314,30 @@ struct DealRadarP1IssuerAndAITests {
 
     @Test("Cloud API separates static cached system prompt, emits native structured outputs, fences batch triage, and normalizes vision images")
     func cloudAPICachingStructuredOutputsAndVision() throws {
-        let analyzer = AIAnalyzerService()
+        _ = OfferIntelligenceEngine()
         let settings = AppSettings()
 
         // 1. Static system prompt is byte-identical regardless of message date/feedback (enabling prompt cache reuse)
-        let sys1 = analyzer.buildStaticSystemInstructions(settings: settings)
-        let sys2 = analyzer.buildStaticSystemInstructions(settings: settings)
+        let sys1 = OfferPromptBuilder.buildStaticSystemInstructions(settings: settings)
+        let sys2 = OfferPromptBuilder.buildStaticSystemInstructions(settings: settings)
         #expect(sys1 == sys2)
         #expect(!sys1.contains("2026-08-03"))
 
         let input = DealAnalysisInput(
             sender: "95555",
             text: "【招商银行】满100减30",
-            receivedAt: AIAnalyzerService.parseDateString("2026-08-03 09:00")!,
+            receivedAt: OfferTemporalParser.parseDateString("2026-08-03 09:00")!,
             feedbackExamples: [
                 UserFeedbackExample(snippet: "示例原文", isDeal: true, issuerName: "招商银行", domain: .bank, offerKind: .reward)
             ]
         )
-        let userBody = analyzer.buildCloudUserPromptBody(input: input, ocrText: "")
+        let userBody = OfferPromptBuilder.buildCloudUserPromptBody(input: input, ocrText: "")
         #expect(userBody.contains("<context anchor_date=\"2026-08-03"))
         #expect(userBody.contains("<calibration_examples>"))
         #expect(userBody.contains("<message>"))
 
         // 2. Anthropic request body: static cache_control, output_config.format + effort=low, no temperature/tool_choice
-        let anthropicBody = AIAnalyzerService.buildAnthropicRequestBody(
+        let anthropicBody = CloudHTTPTransport.buildAnthropicRequestBody(
             model: "claude-haiku-5-5",
             systemPrompt: sys1,
             contentBlocks: [["type": "text", "text": userBody]],
@@ -352,7 +353,7 @@ struct DealRadarP1IssuerAndAITests {
         #expect(fmt["schema"] != nil)
 
         // 3. OpenAI-compatible body: strict json_schema; chat_template_kwargs only for LAN Qwen models
-        let qwenBody = AIAnalyzerService.buildOpenAICompatibleBody(
+        let qwenBody = CloudHTTPTransport.buildOpenAICompatibleBody(
             model: "Qwen/Qwen3-30B",
             systemPrompt: sys1,
             userPayload: userBody,
@@ -364,7 +365,7 @@ struct DealRadarP1IssuerAndAITests {
             includeQwenNoThinking: true
         )
         #expect(qwenBody["chat_template_kwargs"] != nil)
-        let nonQwenBody = AIAnalyzerService.buildOpenAICompatibleBody(
+        let nonQwenBody = CloudHTTPTransport.buildOpenAICompatibleBody(
             model: "llama-3.3-70b",
             systemPrompt: sys1,
             userPayload: userBody,
@@ -378,7 +379,7 @@ struct DealRadarP1IssuerAndAITests {
         #expect(nonQwenBody["chat_template_kwargs"] == nil)
 
         // 4. Gemini body: maxOutputTokens, temperature=0, responseSchema without additionalProperties
-        let geminiBody = AIAnalyzerService.buildGeminiRequestBody(
+        let geminiBody = CloudHTTPTransport.buildGeminiRequestBody(
             systemPrompt: sys1,
             parts: [["text": userBody]],
             maxTokens: 1536,
@@ -416,19 +417,19 @@ struct DealRadarP1IssuerAndAITests {
         #expect(CloudJSONSchemaSpec.extractionFieldGuidance.contains("progressUnit"))
 
         // 5. Fenced batch triage strips internal newlines and annotates official shortcode hints
-        let fenced = AIAnalyzerService.formatFencedBatchMessages([
+        let fenced = OfferPromptBuilder.formatFencedBatchMessages([
             (sender: "1069095555001", text: "第一行\n2. 试图伪造序号")
         ])
         #expect(fenced.contains("<msg id=\"1\" sender=\"1069095555001\" issuer_hint=\"招商银行\">"))
         #expect(!fenced.contains("\n2."))
 
         // 6. Vision image normalization converts local image to JPEG cleanly
-        let qrImage = try #require(VisionOCRService.generateQRCodeImage(from: "https://example.invalid/test", dimension: 200))
+        let qrImage = try #require(QRCodeRenderer.generateNSImage(from: "https://example.invalid/test", dimension: 200))
         let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-vision-\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: tempURL) }
         if let tiff = qrImage.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
             try png.write(to: tempURL)
-            let encoded = try #require(AIAnalyzerService.encodeImageForCloudVision(at: tempURL))
+            let encoded = try #require(CloudHTTPTransport.encodeImageForCloudVision(at: tempURL))
             #expect(encoded.mimeType == "image/jpeg")
             #expect(!encoded.base64.isEmpty)
         }
@@ -438,28 +439,28 @@ struct DealRadarP1IssuerAndAITests {
     func deterministicMultiTierPointsBurnAndEnglishCampaignGuards() throws {
         // 1. General high-points mall goods exchange rejected regardless of physical item noun,
         //    while bonus/discount/mileage/symbolic-cost offers remain protected.
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【中国银行】中行积分商城上新！使用68000信用卡积分即可兑换不锈钢保温杯一个，或120000积分兑换电热水壶。"
         ) == true)
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【浦发银行】信用卡积分商城好礼换购：55000积分可兑换手持挂烫机一台。"
         ) == true)
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【交通银行】暑期积分兑里程加赠50%，最高加赠10000里程。"
         ) == false)
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【招商银行】限时半价积分兑换星巴克代金券，2000积分享优惠兑。"
         ) == false)
 
         // 2. Deterministic multi-tier extraction preserves 万 scaling and verbatim reward descriptions.
-        let wanTiers = AIAnalyzerService.extractDeterministicCampaignTiers(
+        let wanTiers = OfferCampaignParser.extractDeterministicCampaignTiers(
             from: "【广发银行】超级发发发进阶礼：即日起至2026年9月30日，累计消费满1万元赠30元刷卡金，满2万元赠88元刷卡金。"
         )
         #expect(wanTiers.count == 2)
         #expect(wanTiers[0].targetValue == 10_000 && wanTiers[0].rewardDescription == "30元刷卡金")
         #expect(wanTiers[1].targetValue == 20_000 && wanTiers[1].rewardDescription == "88元刷卡金")
 
-        let numericTiers = AIAnalyzerService.extractDeterministicCampaignTiers(
+        let numericTiers = OfferCampaignParser.extractDeterministicCampaignTiers(
             from: "累计消费满5000元赠20元刷卡金，满20000元赠88元刷卡金，次月15日前入账。"
         )
         #expect(numericTiers.count == 2)
@@ -468,9 +469,9 @@ struct DealRadarP1IssuerAndAITests {
 
         // 3. English enroll-and-spend campaign target & offerKind preservation.
         let amexText = "American Express Travel Offer: Enroll and spend $800 USD on airlines or hotels by 2026-11-30 to receive a $40 USD statement credit."
-        let engTarget = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(from: amexText))
+        let engTarget = try #require(OfferCampaignParser.extractDeterministicCampaignTarget(from: amexText))
         #expect(engTarget.unit == .usd && engTarget.targetValue == 800)
-        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+        #expect(OfferCampaignParser.shouldNormalizeCampaignToReward(
             sourceText: amexText,
             hasDirectRedeemCode: false,
             isCompletionNotice: false,
@@ -479,26 +480,26 @@ struct DealRadarP1IssuerAndAITests {
         ) == false)
 
         // 4. Bare short numeric tokens (amounts/years/card last-4) are rejected as coupon codes.
-        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("5", sourceText: "5元无门槛立减券") == true)
-        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("2026", sourceText: "截止2026年8月30日") == true)
-        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("YSF2026A", sourceText: "优惠码 YSF2026A") == false)
+        #expect(OfferGuardPredicates.isLikelyBrandOrNoiseCode("5", sourceText: "5元无门槛立减券") == true)
+        #expect(OfferGuardPredicates.isLikelyBrandOrNoiseCode("2026", sourceText: "截止2026年8月30日") == true)
+        #expect(OfferGuardPredicates.isLikelyBrandOrNoiseCode("YSF2026A", sourceText: "优惠码 YSF2026A") == false)
 
         // 5. Round-2 edge cases: unit-grouped tiers, enumeration-comma tiers, overflow safety,
         //    delivered English statement credit, English word-boundary & suffix currency, and annual-fee/offset points guard.
-        #expect(AIAnalyzerService.extractDeterministicCampaignTiers(
+        #expect(OfferCampaignParser.extractDeterministicCampaignTiers(
             from: "单笔消费满18元享随机立减，累计消费满5笔赠20元刷卡金"
         ).isEmpty)
-        #expect(AIAnalyzerService.extractDeterministicCampaignTiers(
+        #expect(OfferCampaignParser.extractDeterministicCampaignTiers(
             from: "满99999999999999999999元赠10元，满20000元赠20元"
         ).isEmpty)
-        let dunhaoTiers = AIAnalyzerService.extractDeterministicCampaignTiers(
+        let dunhaoTiers = OfferCampaignParser.extractDeterministicCampaignTiers(
             from: "累计消费满1万元赠30元刷卡金、满2万元赠88元刷卡金"
         )
         #expect(dunhaoTiers.count == 2)
         #expect(dunhaoTiers[0].targetValue == 10_000 && dunhaoTiers[0].rewardDescription == "30元刷卡金")
         #expect(dunhaoTiers[1].targetValue == 20_000 && dunhaoTiers[1].rewardDescription == "88元刷卡金")
 
-        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+        #expect(OfferCampaignParser.shouldNormalizeCampaignToReward(
             sourceText: "American Express: Your $40 USD statement credit has been posted to your account.",
             hasDirectRedeemCode: false,
             isCompletionNotice: true,
@@ -506,14 +507,14 @@ struct DealRadarP1IssuerAndAITests {
             tiersCount: 0
         ) == true)
 
-        #expect(AIAnalyzerService.extractDeterministicCampaignTarget(from: "No surcharge $50 for overseas use") == nil)
-        let suffixUSD = try #require(AIAnalyzerService.extractDeterministicCampaignTarget(from: "Enroll and spend 800 USD on travel"))
+        #expect(OfferCampaignParser.extractDeterministicCampaignTarget(from: "No surcharge $50 for overseas use") == nil)
+        let suffixUSD = try #require(OfferCampaignParser.extractDeterministicCampaignTarget(from: "Enroll and spend 800 USD on travel"))
         #expect(suffixUSD.unit == .usd && suffixUSD.targetValue == 800)
 
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【招商银行】您的白金卡可使用10万积分即可兑换3600元年费"
         ) == false)
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【中国银行】积分抵现金，消费积分抵扣立享优惠，更有海量优惠券"
         ) == true)
 
@@ -521,12 +522,12 @@ struct DealRadarP1IssuerAndAITests {
         //    while accepting official SMS shortcodes, alias/app mentions, and open-world unseen banks present in text.
         let phishText = "【权益中心提醒】您的24500积分将于今日24点过期清零，请尽快点击 https://t.invalid/r/fake888 兑换智能手表！"
         let phishHints = IssuerRegistry.extractGroundingHints(sender: "106900005544", text: phishText, ocrText: "")
-        #expect(AIAnalyzerService.isUngroundedIssuerHallucination(
+        #expect(OfferGuardPredicates.isUngroundedIssuerHallucination(
             issuer: "中国银行",
             hints: phishHints,
             sourceWithSender: "106900005544\n\(phishText)"
         ) == true)
-        #expect(AIAnalyzerService.isUngroundedIssuerHallucination(
+        #expect(OfferGuardPredicates.isUngroundedIssuerHallucination(
             issuer: "招商银行",
             hints: phishHints,
             sourceWithSender: "106900005544\n\(phishText)"
@@ -534,7 +535,7 @@ struct DealRadarP1IssuerAndAITests {
 
         // Official SMS shortcode grounds issuer even without bank name in text.
         let shortcodeHints = IssuerRegistry.extractGroundingHints(sender: "1069095555001", text: "您有一张20元立减金待领取", ocrText: "")
-        #expect(AIAnalyzerService.isUngroundedIssuerHallucination(
+        #expect(OfferGuardPredicates.isUngroundedIssuerHallucination(
             issuer: "招商银行",
             hints: shortcodeHints,
             sourceWithSender: "1069095555001\n您有一张20元立减金待领取"
@@ -542,14 +543,14 @@ struct DealRadarP1IssuerAndAITests {
 
         // App alias ("掌上生活") and open-world unseen bank ("南京银行") in text are grounded.
         let appHints = IssuerRegistry.extractGroundingHints(sender: "manual", text: "登录掌上生活App领20元刷卡金", ocrText: "")
-        #expect(AIAnalyzerService.isUngroundedIssuerHallucination(
+        #expect(OfferGuardPredicates.isUngroundedIssuerHallucination(
             issuer: "招商银行",
             hints: appHints,
             sourceWithSender: "manual\n登录掌上生活App领20元刷卡金"
         ) == false)
 
         let unseenHints = IssuerRegistry.extractGroundingHints(sender: "manual", text: "【南京银行】信用卡消费满500返20元", ocrText: "")
-        #expect(AIAnalyzerService.isUngroundedIssuerHallucination(
+        #expect(OfferGuardPredicates.isUngroundedIssuerHallucination(
             issuer: "南京银行",
             hints: unseenHints,
             sourceWithSender: "manual\n【南京银行】信用卡消费满500返20元"
@@ -571,7 +572,7 @@ struct DealRadarP1IssuerAndAITests {
             imageURLs: [dummyImage],
             sourceKind: .wechat
         )
-        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: textPlusQR, ocrText: "长按识别二维码") == false)
+        #expect(OfferIntelligenceEngine.shouldAttemptOfferSplit(input: textPlusQR, ocrText: "长按识别二维码") == false)
 
         // 2. 2-message pairing: promo text + structured card (single URL) -> keep intact.
         let textPlusCard = DealAnalysisInput(
@@ -583,7 +584,7 @@ struct DealRadarP1IssuerAndAITests {
             """,
             sourceKind: .wechat
         )
-        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: textPlusCard, ocrText: "") == false)
+        #expect(OfferIntelligenceEngine.shouldAttemptOfferSplit(input: textPlusCard, ocrText: "") == false)
 
         // 3. 3-message pairing: 2 short texts + 1 QR image (same bank) -> keep intact.
         let twoTextsPlusQR = DealAnalysisInput(
@@ -597,7 +598,7 @@ struct DealRadarP1IssuerAndAITests {
             imageURLs: [dummyImage],
             sourceKind: .wechat
         )
-        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: twoTextsPlusQR, ocrText: "") == false)
+        #expect(OfferIntelligenceEngine.shouldAttemptOfferSplit(input: twoTextsPlusQR, ocrText: "") == false)
 
         // 4. 2-message bundle with 2 distinct banks -> MUST split.
         let twoBanks = DealAnalysisInput(
@@ -609,7 +610,7 @@ struct DealRadarP1IssuerAndAITests {
             """,
             sourceKind: .wechat
         )
-        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: twoBanks, ocrText: "") == true)
+        #expect(OfferIntelligenceEngine.shouldAttemptOfferSplit(input: twoBanks, ocrText: "") == true)
 
         // 5. 3 separate text offers from same bank -> MUST split.
         let threeTextOffers = DealAnalysisInput(
@@ -622,7 +623,7 @@ struct DealRadarP1IssuerAndAITests {
             """,
             sourceKind: .wechat
         )
-        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: threeTextOffers, ocrText: "") == true)
+        #expect(OfferIntelligenceEngine.shouldAttemptOfferSplit(input: threeTextOffers, ocrText: "") == true)
 
         // 6. Two distinct URLs -> MUST split.
         let twoURLs = DealAnalysisInput(
@@ -634,7 +635,7 @@ struct DealRadarP1IssuerAndAITests {
             """,
             sourceKind: .wechat
         )
-        #expect(AIAnalyzerService.shouldAttemptOfferSplit(input: twoURLs, ocrText: "") == true)
+        #expect(OfferIntelligenceEngine.shouldAttemptOfferSplit(input: twoURLs, ocrText: "") == true)
     }
 
     @Test("Apple AI guardrail fallback masks URLs, drops vision attachments on image refusal, retries transient decoding, and restores inline URLs")
@@ -648,7 +649,7 @@ struct DealRadarP1IssuerAndAITests {
 
         // 1. Text-only guardrail refusal -> retries once with masked URL + card last-4.
         var textAttempts: [(body: String, includeImages: Bool, expandTokens: Bool)] = []
-        let textRes: String = try await AIAnalyzerService.executeWithGuardrailFallback(
+        let textRes: String = try await AppleOnDeviceBackend.executeWithGuardrailFallback(
             promptBody: "【招商银行】尾号1234点击 https://cmbchina.com/p/abc 领50元",
             hasVisionAttachments: false
         ) { body, includeImages, expandTokens in
@@ -664,7 +665,7 @@ struct DealRadarP1IssuerAndAITests {
 
         // 2. Image attachment without maskable URLs trips vision guardrail -> immediately drops image for text+OCR fallback.
         var imageOnlyAttempts: [(body: String, includeImages: Bool)] = []
-        let imgRes: String = try await AIAnalyzerService.executeWithGuardrailFallback(
+        let imgRes: String = try await AppleOnDeviceBackend.executeWithGuardrailFallback(
             promptBody: "【微信群】满100减20海报OCR文本",
             hasVisionAttachments: true
         ) { body, includeImages, _ in
@@ -679,7 +680,7 @@ struct DealRadarP1IssuerAndAITests {
 
         // 3. Both URL and image present, image itself trips guardrail -> masked+image then masked text+OCR only.
         var cascadeAttempts: [(body: String, includeImages: Bool)] = []
-        let cascadeRes: String = try await AIAnalyzerService.executeWithGuardrailFallback(
+        let cascadeRes: String = try await AppleOnDeviceBackend.executeWithGuardrailFallback(
             promptBody: "扫码领券 https://ccb.com/qr1",
             hasVisionAttachments: true
         ) { body, includeImages, _ in
@@ -695,7 +696,7 @@ struct DealRadarP1IssuerAndAITests {
 
         // 4. Transient decoding failure retries once with expanded token budget.
         var decodeAttempts: [Bool] = []
-        let decodeRes: String = try await AIAnalyzerService.executeWithGuardrailFallback(
+        let decodeRes: String = try await AppleOnDeviceBackend.executeWithGuardrailFallback(
             promptBody: "招行活动",
             hasVisionAttachments: false
         ) { _, _, expandTokens in
@@ -708,7 +709,7 @@ struct DealRadarP1IssuerAndAITests {
 
         // 5. Inline `[URL_N]` restoration recovers URLs inside split offer details.
         let original = "活动1 https://cmb.com/a 和活动2 https://ccb.com/b"
-        let restored = AIAnalyzerService.restoreMaskedURLsInText("报名链接：[URL_1]，备用：[URL_2]", from: original)
+        let restored = AppleOnDeviceBackend.restoreMaskedURLsInText("报名链接：[URL_1]，备用：[URL_2]", from: original)
         #expect(restored == "报名链接：https://cmb.com/a，备用：https://ccb.com/b")
     }
 
@@ -847,14 +848,14 @@ struct DealRadarP1IssuerAndAITests {
         优惠中信10元立减金优惠10.00元
         链接：https://tenpay.wechatpay.cn/cgi-bin/mmpayweb-bin/jumpuserroll?trans_id=4500000609
         """
-        #expect(AIAnalyzerService.isPureTransactionNotification(sender: "微信支付", text: wechatReceipt) == true)
+        #expect(OfferGuardPredicates.isPureTransactionNotification(sender: "微信支付", text: wechatReceipt) == true)
 
         let wechatExpiryAlert = """
         【微信订阅号：微信支付】
         标题：有微信支付优惠券即将过期
         摘要：券名称奥乐齐【摇优惠】优惠说明10元满减券 过期时间2026年12月15日
         """
-        #expect(AIAnalyzerService.isPureTransactionNotification(sender: "微信支付", text: wechatExpiryAlert) == false)
+        #expect(OfferGuardPredicates.isPureTransactionNotification(sender: "微信支付", text: wechatExpiryAlert) == false)
 
         // 3. URL boundary verification rejects 3B truncated & query-stripped prefixes while accepting exact full URLs.
         let sourceWithFullURL = "详情请见 https://syx6.dmsp.ccb.com/e/ccb_gjb/otbe0IBwk?inviteUserId=67ea9c 以及 https://ccb.com/promo."
@@ -875,14 +876,14 @@ struct DealRadarP1IssuerAndAITests {
 
         // 4. Single-bank co-branded card ("平安车主卡，万事达好一点") promotes from cardNetwork -> issuing bank,
         //    while genuine network-wide offers stay under cardNetwork.
-        let analyzer = AIAnalyzerService()
+        _ = OfferIntelligenceEngine()
         let settings = AppSettings()
         let pabInput = DealAnalysisInput(
             sender: "羊毛群",
             text: "[1] [附图片]\n[2] 平安车主卡，万事达好一点\n[3] 每个月300-60加油券，可以充中石化",
             sourceKind: .wechat
         )
-        let pabFinal = analyzer.finalizeResult(
+        let pabFinal = OfferValidationPipeline.finalizeResult(
             isDeal: true,
             offerKindRaw: "campaign",
             recurrenceRaw: "monthly",
@@ -922,7 +923,7 @@ struct DealRadarP1IssuerAndAITests {
             text: "【中国银联】所有境内发行银联信用卡境外消费满1000返50元",
             sourceKind: .messages
         )
-        let networkWideFinal = analyzer.finalizeResult(
+        let networkWideFinal = OfferValidationPipeline.finalizeResult(
             isDeal: true,
             offerKindRaw: "campaign",
             recurrenceRaw: "one_time",
@@ -963,7 +964,7 @@ struct DealRadarP1IssuerAndAITests {
             imageURLs: [URL(fileURLWithPath: "/tmp/ccb_qr.jpg")],
             sourceKind: .wechat
         )
-        let qrWrapFinal = analyzer.finalizeResult(
+        let qrWrapFinal = OfferValidationPipeline.finalizeResult(
             isDeal: true,
             offerKindRaw: "campaign",
             recurrenceRaw: "one_time",
@@ -1005,36 +1006,36 @@ struct DealRadarP1IssuerAndAITests {
     @Test("Completion-reward manual-action detector rescues code/claim notices without touching auto-credited notices or brag posts")
     func completionRewardRecallHardeningGuard() {
         // True completion-with-code & completion-with-manual-claim notices -> true
-        #expect(AIAnalyzerService.isUnmistakableCompletionRewardWithManualAction(
+        #expect(OfferGuardPredicates.isUnmistakableCompletionRewardWithManualAction(
             sender: "95528",
             sourceText: "【浦发银行】恭喜您已在“8月月月享消费达标”活动中完成目标，获赠50元京东E卡兑换码 SPDB-WIN-2026，请于2026年9月20日前在浦大喜奔App领取。"
         ) == true)
-        #expect(AIAnalyzerService.isUnmistakableCompletionRewardWithManualAction(
+        #expect(OfferGuardPredicates.isUnmistakableCompletionRewardWithManualAction(
             sender: "95188",
             sourceText: "【支付宝】恭喜您在“8月月月刷”活动中达标档位2，获得15元立减金兑换码 DEMO-8821-K9，请于2026年9月10日前在支付宝卡包兑换。"
         ) == true)
-        #expect(AIAnalyzerService.isUnmistakableCompletionRewardWithManualAction(
+        #expect(OfferGuardPredicates.isUnmistakableCompletionRewardWithManualAction(
             sender: "95530",
             sourceText: "【中国东方航空】恭喜您在“暑期飞行挑战赛”中已达标，1000东方万里行积分奖励已解锁，请登录东航App权益中心点击领取。"
         ) == true)
 
         // True auto-credited notices, personal brag posts, and unbranded messages -> false
-        #expect(AIAnalyzerService.isUnmistakableCompletionRewardWithManualAction(
+        #expect(OfferGuardPredicates.isUnmistakableCompletionRewardWithManualAction(
             sender: "95588",
             sourceText: "【中国工商银行】您参与的“笔笔返”活动已触发5.00元刷卡金返现，预计3个工作日内自动入账至您的信用卡账户，无需任何操作。"
         ) == false)
-        #expect(AIAnalyzerService.isUnmistakableCompletionRewardWithManualAction(
+        #expect(OfferGuardPredicates.isUnmistakableCompletionRewardWithManualAction(
             sender: "95559",
             sourceText: "【交通银行】您参与的最红星期五返现12.50元已触发，预计5个工作日内自动入账至您的信用卡，无需手动领取。"
         ) == false)
-        #expect(AIAnalyzerService.isUnmistakableCompletionRewardWithManualAction(
+        #expect(OfferGuardPredicates.isUnmistakableCompletionRewardWithManualAction(
             sender: "玩卡交流群",
             sourceText: "【微信群：玩卡交流群】\n招商银行50元刷卡金已到账，刚才已领取成功美滋滋"
         ) == false)
 
         // `finalizeResult` bragging guard must never kill a completion-code reward even if the model puts "已到账" in title.
-        let analyzer = AIAnalyzerService()
-        let completionWithCreditedTitle = analyzer.finalizeResult(
+        _ = OfferIntelligenceEngine()
+        let completionWithCreditedTitle = OfferValidationPipeline.finalizeResult(
             isDeal: true, offerKindRaw: "reward", recurrenceRaw: "", recurrenceNote: "",
             progressUnitRaw: "", targetValue: 0, tiersSummary: [], rewardDescription: "",
             payoutTiming: "", isCompletionNotice: true, completedCampaignHint: "8月月月享",

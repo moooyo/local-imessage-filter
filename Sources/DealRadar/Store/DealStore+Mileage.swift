@@ -4,7 +4,7 @@ import Foundation
 extension DealStore {
 
     private var mileageService: MileageOperationsService {
-        MileageOperationsService(repository: repository, aiAnalyzer: aiAnalyzer)
+        MileageOperationsService(repository: repository, aiPipeline: aiPipeline)
     }
 
     // MARK: - Computed Mileage Summaries

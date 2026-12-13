@@ -1,6 +1,6 @@
 import Foundation
 
-/// Categorizes ablatable post-LLM heuristic rule groups inside `AIAnalyzerService.finalizeResult`.
+/// Categorizes ablatable post-LLM heuristic rule groups inside `OfferValidationPipeline.finalizeResult`.
 ///
 /// Hard safety & privacy invariants (pure-transaction privacy guard, verbatim URL/code verification,
 /// placeholder URL removal, anonymous/phishing/ungrounded issuer blocking, and user domain scope)
@@ -341,7 +341,7 @@ public struct RawExtractionSnapshot: Codable, Equatable, Sendable {
     }
 }
 
-/// Task-isolated recorder capturing the raw pre-validation snapshot during a single `AIAnalyzerService.analyze` call.
+/// Task-isolated recorder capturing the raw pre-validation snapshot during a single `OfferIntelligenceEngine.analyze` call.
 public final class RawExtractionRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var _snapshot: RawExtractionSnapshot?

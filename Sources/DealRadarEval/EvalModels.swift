@@ -700,7 +700,7 @@ public struct TriageGateThresholds: Codable, Equatable, Sendable {
 
 // MARK: - Multi-Offer Splitting Suite Models
 
-/// Fixture case for evaluating `AIAnalyzerService.analyzeMultiple(...)` (splitting, anti-over-split, and parent URL/QR fidelity).
+/// Fixture case for evaluating `OfferIntelligenceEngine.analyzeMultiple(...)` (splitting, anti-over-split, and parent URL/QR fidelity).
 public struct MultiOfferEvalCase: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let schemaVersion: Int

@@ -7,7 +7,7 @@ struct IssuerAttributionStageRule: OfferValidationRule {
 
     func apply(to context: inout OfferValidationContext) {
         if context.policy.isEnabled(.issuerCanonicalOverride) {
-            if let grounded = AIAnalyzerService.groundedCanonicalIssuer(
+            if let grounded = OfferGuardPredicates.groundedCanonicalIssuer(
                 hints: context.groundingHints,
                 sourceWithSender: context.sourceWithSender,
                 currentIssuer: context.issuerName,
@@ -29,7 +29,7 @@ struct IssuerAttributionStageRule: OfferValidationRule {
             }
 
             if context.domain == .cardNetwork,
-               let groundedNetwork = AIAnalyzerService.groundedCardNetworkIssuer(
+               let groundedNetwork = OfferGuardPredicates.groundedCardNetworkIssuer(
                    in: context.sourceWithSender,
                    currentIssuer: context.issuerName
                ),
@@ -66,11 +66,11 @@ struct IssuerAttributionStageRule: OfferValidationRule {
         context.isWeChatGroupNameIssuer = isWeChatGroupNameIssuer
 
         let isTransitTargetIssuer = IssuerRegistry.isTransitCardChannel(context.issuerName)
-        let needsIssuerRecovery = AIAnalyzerService.isGenericOrSuspiciousIssuer(context.issuerName)
+        let needsIssuerRecovery = OfferGuardPredicates.isGenericOrSuspiciousIssuer(context.issuerName)
             || looksLikeBareHostOrAbbrev
             || isWeChatGroupNameIssuer
             || isTransitTargetIssuer
-            || AIAnalyzerService.isUngroundedIssuerHallucination(
+            || OfferGuardPredicates.isUngroundedIssuerHallucination(
                 issuer: context.issuerName,
                 hints: context.groundingHints,
                 sourceWithSender: context.sourceWithSender

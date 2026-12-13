@@ -752,7 +752,7 @@ struct DealRadarEvalTests {
         }
 
         // Explicit DEALRADAR_API_KEY bypasses Keychain for both public and LAN providers
-        let explicitPublic = AIAnalyzerService.resolveCloudAPIKey(
+        let explicitPublic = CloudAPIKeyResolver.resolveCloudAPIKey(
             for: publicSettings,
             environment: ["DEALRADAR_API_KEY": "  sk-explicit  "],
             keychainLoader: loader
@@ -761,7 +761,7 @@ struct DealRadarEvalTests {
         #expect(keychainCalls == 0)
 
         // DEALRADAR_SKIP_KEYCHAIN_LAN=1 bypasses Keychain for local/LAN OpenAI-compatible endpoints
-        let lanNoKey = AIAnalyzerService.resolveCloudAPIKey(
+        let lanNoKey = CloudAPIKeyResolver.resolveCloudAPIKey(
             for: lanSettings,
             environment: ["DEALRADAR_SKIP_KEYCHAIN_LAN": "1"],
             keychainLoader: loader
@@ -769,7 +769,7 @@ struct DealRadarEvalTests {
         #expect(lanNoKey == "")
         #expect(keychainCalls == 0)
 
-        let lanWithEnvKey = AIAnalyzerService.resolveCloudAPIKey(
+        let lanWithEnvKey = CloudAPIKeyResolver.resolveCloudAPIKey(
             for: lanSettings,
             environment: ["DEALRADAR_SKIP_KEYCHAIN_LAN": "1", "DEALRADAR_LAN_API_KEY": " lan-token "],
             keychainLoader: loader
@@ -778,7 +778,7 @@ struct DealRadarEvalTests {
         #expect(keychainCalls == 0)
 
         // Public endpoints still fall back to Keychain when DEALRADAR_API_KEY is unset
-        let publicFallback = AIAnalyzerService.resolveCloudAPIKey(
+        let publicFallback = CloudAPIKeyResolver.resolveCloudAPIKey(
             for: publicSettings,
             environment: ["DEALRADAR_SKIP_KEYCHAIN_LAN": "1"],
             keychainLoader: loader

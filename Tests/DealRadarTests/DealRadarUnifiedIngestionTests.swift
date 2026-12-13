@@ -3,6 +3,7 @@ import Foundation
 import ImageIO
 import Testing
 import UniformTypeIdentifiers
+@testable import DealRadarAI
 @testable import DealRadarCore
 
 @Suite("DealRadar Unified IngestionEngine & Dedup Suite")
@@ -256,7 +257,7 @@ struct DealRadarUnifiedIngestionTests {
             databaseURL: tempDir.appendingPathComponent("deals.sqlite"),
             attachmentsDirectoryURL: tempDir.appendingPathComponent("Attachments", isDirectory: true)
         )
-        let engine = IngestionEngine(repository: repo, aiAnalyzer: AIAnalyzerService())
+        let engine = IngestionEngine(repository: repo, aiPipeline: OfferIntelligenceEngine())
         let settings = AppSettings()
         let now = Date()
 

@@ -1,6 +1,7 @@
 import Foundation
 import SQLite3
 import Testing
+@testable import DealRadarAI
 @testable import DealRadarCore
 @testable import DealRadarMacIngestion
 
@@ -343,7 +344,7 @@ struct DealRadarP0ArchitectureTests {
 
     @Test("Gemini endpoint URL never leaks API key in query string")
     func geminiEndpointHasNoQueryKey() {
-        let url = AIAnalyzerService.buildGeminiEndpointURL(
+        let url = CloudHTTPTransport.buildGeminiEndpointURL(
             baseURL: "https://generativelanguage.googleapis.com/",
             model: "gemini-2.5-flash"
         )
@@ -358,7 +359,7 @@ struct DealRadarP0ArchitectureTests {
         let tail = "活动截止至2026年12月31日"
         let longOCR = "\(head)\n\(filler)\n\(tail)"
 
-        let truncated = AIAnalyzerService.truncateOCRText(longOCR, maxChars: 600)
+        let truncated = OfferPromptBuilder.truncateOCRText(longOCR, maxChars: 600)
         #expect(truncated.count <= 600)
         #expect(truncated.hasPrefix(head))
         #expect(truncated.hasSuffix(tail))
@@ -376,7 +377,7 @@ struct DealRadarP0ArchitectureTests {
             "【建设银行】1000积分抵1元，结账时直接积分抵扣"
         ]
         for sample in pointsBurnNegatives {
-            #expect(AIAnalyzerService.isRoutinePointsBurnPromo(sourceText: sample) == true, "Expected reject: \(sample)")
+            #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(sourceText: sample) == true, "Expected reject: \(sample)")
         }
 
         // Points-burn hard positives (must preserve)
@@ -387,34 +388,34 @@ struct DealRadarP0ArchitectureTests {
             "【中信银行】积分抵现再送10元微信立减金"
         ]
         for sample in pointsBurnPositives {
-            #expect(AIAnalyzerService.isRoutinePointsBurnPromo(sourceText: sample) == false, "Expected preserve: \(sample)")
+            #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(sourceText: sample) == false, "Expected preserve: \(sample)")
         }
 
         // Retail-to-payment misattribution negatives
-        #expect(AIAnalyzerService.isUnbackedRetailPaymentAttribution(
+        #expect(OfferGuardPredicates.isUnbackedRetailPaymentAttribution(
             issuer: "京东支付",
             sourceText: "【京东买药】春季囤药节，感冒药满99减20"
         ) == true)
-        #expect(AIAnalyzerService.isUnbackedRetailPaymentAttribution(
+        #expect(OfferGuardPredicates.isUnbackedRetailPaymentAttribution(
             issuer: "京东支付",
             sourceText: "【京东支付】绑卡付款立减15元，名额有限"
         ) == false)
 
         // Phishing / anonymous issuer negatives
         for suspicious in ["", "用户通知", "品兑好货", "积分通知", "未知机构"] {
-            #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer(suspicious) == true)
+            #expect(OfferGuardPredicates.isGenericOrSuspiciousIssuer(suspicious) == true)
         }
-        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("中国农业银行") == false)
+        #expect(OfferGuardPredicates.isGenericOrSuspiciousIssuer("中国农业银行") == false)
 
         // Campaign vs Reward normalization
-        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+        #expect(OfferCampaignParser.shouldNormalizeCampaignToReward(
             sourceText: "【美国运通】您已满足超然5万档条件，点击领取50元星巴克券",
             hasDirectRedeemCode: false,
             isCompletionNotice: true,
             targetValue: 0,
             tiersCount: 0
         ) == true)
-        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+        #expect(OfferCampaignParser.shouldNormalizeCampaignToReward(
             sourceText: "【中国农业银行】点击报名后累计消费满20000元返50元刷卡金",
             hasDirectRedeemCode: false,
             isCompletionNotice: false,

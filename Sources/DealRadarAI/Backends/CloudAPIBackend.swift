@@ -1,122 +1,23 @@
 import Foundation
 
-extension AIAnalyzerService {
+/// Cloud & local/LAN OpenAI-compatible (oMLX/vLLM/Ollama), Anthropic, and Gemini inference backend.
+public struct CloudAPIBackend: AIInferenceBackend {
+    public let engineMode: AIEngineMode = .cloudAPI
+    public let transport: CloudHTTPTransport
 
-    // MARK: - CLI & Keychain Cloud API Key Resolution
-
-    public struct CLICloudAPIKeyPlan: Equatable, Sendable {
-        public let shouldSetSkipKeychainLAN: Bool
-        public let resolvedAPIKeyToCache: String?
-        public let errorMessage: String?
-
-        public init(
-            shouldSetSkipKeychainLAN: Bool,
-            resolvedAPIKeyToCache: String?,
-            errorMessage: String?
-        ) {
-            self.shouldSetSkipKeychainLAN = shouldSetSkipKeychainLAN
-            self.resolvedAPIKeyToCache = resolvedAPIKeyToCache
-            self.errorMessage = errorMessage
-        }
+    public init(transport: CloudHTTPTransport) {
+        self.transport = transport
     }
 
-    /// Plans how CLI tools (`DealRadarEval`, `DealRadarOps`) resolve Cloud/LAN API keys before running
-    /// batch/concurrent loops. Defaults local/LAN OpenAI-compatible endpoints to skip macOS Login Keychain
-    /// (since SwiftPM CLI binaries are ad-hoc signed and have a different code identity from `DealRadar.app`),
-    /// and pre-resolves public cloud Keychain items at most once to prevent repeated password prompts.
-    public static func prepareCLICloudAPIKeyPlan(
-        settings: AppSettings,
-        cliAPIKey: String? = nil,
-        isOfflineReplay: Bool = false,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        keychainLoader: (CloudAPIProvider) -> String = KeychainService.loadAPIKey(for:)
-    ) -> CLICloudAPIKeyPlan {
-        guard settings.aiEngineMode == .cloudAPI, !isOfflineReplay else {
-            return CLICloudAPIKeyPlan(shouldSetSkipKeychainLAN: false, resolvedAPIKeyToCache: nil, errorMessage: nil)
+    public static func isActionableCloudVerdict(isDeal: Bool, messageType: String?) -> Bool {
+        guard isDeal else { return false }
+        if let canonical = CanonicalMessageIntent.fromCloudMessageType(messageType) {
+            return canonical.isActionable
         }
-
-        if let trimmedCLI = cliAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedCLI.isEmpty {
-            return CLICloudAPIKeyPlan(shouldSetSkipKeychainLAN: false, resolvedAPIKeyToCache: trimmedCLI, errorMessage: nil)
-        }
-
-        if let existingEnvKey = environment["DEALRADAR_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !existingEnvKey.isEmpty {
-            return CLICloudAPIKeyPlan(shouldSetSkipKeychainLAN: false, resolvedAPIKeyToCache: nil, errorMessage: nil)
-        }
-
-        var effectiveEnv = environment
-        let shouldSetSkipLAN = (environment["DEALRADAR_SKIP_KEYCHAIN_LAN"] == nil)
-        if shouldSetSkipLAN {
-            effectiveEnv["DEALRADAR_SKIP_KEYCHAIN_LAN"] = "1"
-        }
-
-        let isLANOpenAICompat = settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint
-        if isLANOpenAICompat && effectiveEnv["DEALRADAR_SKIP_KEYCHAIN_LAN"] == "1" {
-            return CLICloudAPIKeyPlan(
-                shouldSetSkipKeychainLAN: shouldSetSkipLAN,
-                resolvedAPIKeyToCache: nil,
-                errorMessage: nil
-            )
-        }
-
-        let loaded = resolveCloudAPIKey(
-            for: settings,
-            environment: effectiveEnv,
-            keychainLoader: keychainLoader
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if loaded.isEmpty && !isLANOpenAICompat {
-            return CLICloudAPIKeyPlan(
-                shouldSetSkipKeychainLAN: shouldSetSkipLAN,
-                resolvedAPIKeyToCache: nil,
-                errorMessage: "Missing API key for cloud provider '\(settings.cloudProvider.rawValue)'. Pass --api-key <key> or set DEALRADAR_API_KEY (or save it in Keychain)."
-            )
-        }
-
-        if loaded.isEmpty && isLANOpenAICompat {
-            return CLICloudAPIKeyPlan(
-                shouldSetSkipKeychainLAN: true,
-                resolvedAPIKeyToCache: nil,
-                errorMessage: nil
-            )
-        }
-
-        return CLICloudAPIKeyPlan(
-            shouldSetSkipKeychainLAN: shouldSetSkipLAN,
-            resolvedAPIKeyToCache: loaded,
-            errorMessage: nil
-        )
+        return true
     }
 
-    /// Applies a `CLICloudAPIKeyPlan` to the current process environment (must be called before spawning workers).
-    public static func applyCLICloudAPIKeyPlan(_ plan: CLICloudAPIKeyPlan) {
-        if plan.shouldSetSkipKeychainLAN {
-            setenv("DEALRADAR_SKIP_KEYCHAIN_LAN", "1", 1)
-        }
-        if let cachedKey = plan.resolvedAPIKeyToCache {
-            setenv("DEALRADAR_API_KEY", cachedKey, 1)
-        }
-    }
-
-    public static func resolveCloudAPIKey(
-        for settings: AppSettings,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        keychainLoader: (CloudAPIProvider) -> String = KeychainService.loadAPIKey(for:)
-    ) -> String {
-        if let explicitKey = environment["DEALRADAR_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicitKey.isEmpty {
-            return explicitKey
-        }
-        if settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint,
-           environment["DEALRADAR_SKIP_KEYCHAIN_LAN"] == "1" {
-            return (environment["DEALRADAR_LAN_API_KEY"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return keychainLoader(settings.cloudProvider)
-    }
-
-    // MARK: - Cloud / LAN AI Connection & Triage
-
-    public func testCloudConnection(settings: AppSettings, apiKey: String) async throws -> String {
+    public func testConnection(settings: AppSettings, apiKey: String) async throws -> String {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             throw NSError(domain: "DealRadar.AI", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先填写 API Key"])
@@ -127,73 +28,31 @@ extension AIAnalyzerService {
             receivedAt: Date(),
             sourceKind: .manualPaste
         )
-        let result = try await analyzeWithCloudAPI(
+        let facts = GroundedMessageFacts.extract(input: sample, ocrText: "")
+        let result = try await analyzeSingle(
             input: sample,
             ocrText: "",
             detectedQRCodes: [],
+            facts: facts,
             settings: settings,
+            skipStage1Triage: true,
             overrideKey: trimmedKey
         )
         return "连接成功（\(result.providerName)）"
     }
 
-    /// Formats messages into XML-fenced `<msg>` blocks so internal newlines or numeric prefixes inside an SMS
-    /// can never corrupt batch index alignment or inject prompt instructions.
-    static func formatFencedBatchMessages(_ items: [(sender: String, text: String)]) -> String {
-        items.enumerated().map { idx, item in
-            let cleanText = item.text
-                .replacingOccurrences(of: "\r\n", with: " ")
-                .replacingOccurrences(of: "\n", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let senderAttr: String
-            if !item.sender.isEmpty {
-                let escapedSender = item.sender.replacingOccurrences(of: "\"", with: "")
-                if let grounded = IssuerRegistry.matchSenderShortcode(item.sender) {
-                    senderAttr = " sender=\"\(escapedSender)\" issuer_hint=\"\(grounded.canonicalName)\""
-                } else {
-                    senderAttr = " sender=\"\(escapedSender)\""
-                }
-            } else {
-                senderAttr = ""
-            }
-            return "<msg id=\"\(idx + 1)\"\(senderAttr)>\(cleanText)</msg>"
-        }.joined(separator: "\n")
-    }
-
-    /// Compact batch Stage-1 triage for Cloud / LAN AI APIs (`{"hits":[2,5]}`).
-    /// Returns only hit indices (~1.5 output tokens/msg instead of ~10) for 2-3x faster throughput,
-    /// while falling back per item if the batch call fails or returns malformed JSON.
-    public func triageChunkWithCloudAPI(
-        texts: [String],
-        settings: AppSettings
-    ) async -> [Result<Bool, Error>] {
-        await triageChunkWithCloudAPI(
-            items: texts.map { (sender: "", text: $0) },
-            settings: settings
-        )
-    }
-
-    /// Sender-aware batch Stage-1 triage for Cloud / LAN AI APIs preserving official bank shortcodes.
-    public func triageChunkWithCloudAPI(
-        items: [(sender: String, text: String)],
-        settings: AppSettings
-    ) async -> [Result<Bool, Error>] {
-        await triageChunkWithCloudAPIDiagnostics(items: items, settings: settings).results
-    }
-
-    public func triageChunkWithCloudAPIDiagnostics(
+    public func triageChunkDiagnostics(
         items: [(sender: String, text: String)],
         settings: AppSettings
     ) async -> TriageChunkOutcome {
         guard !items.isEmpty else { return TriageChunkOutcome(results: []) }
 
-        // Deterministic pre-filter: pure transaction/balance alerts skip Stage-1 Cloud API calls entirely.
-        var (finalResults, llmIndices, llmItems) = Self.partitionPureTransactionTriageItems(items)
+        var (finalResults, llmIndices, llmItems) = OfferGuardPredicates.partitionPureTransactionTriageItems(items)
         if llmItems.isEmpty {
             return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
 
-        let apiKey = Self.resolveCloudAPIKey(for: settings)
+        let apiKey = transport.resolveAPIKey(for: settings)
         if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             let err = NSError(domain: "DealRadar.AI", code: 401, userInfo: [
                 NSLocalizedDescriptionKey: "尚未配置 \(settings.cloudProvider.displayName) 的 API Key，请前往「设置 → AI 引擎」填写"
@@ -203,22 +62,21 @@ extension AIAnalyzerService {
         }
 
         if llmItems.count == 1 {
-            let singleBody = Self.formatFencedBatchMessages(llmItems)
-            finalResults[llmIndices[0]] = await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings)
+            let singleBody = OfferPromptBuilder.formatFencedBatchMessages(llmItems)
+            finalResults[llmIndices[0]] = await singleTriage(text: singleBody, apiKey: apiKey, settings: settings)
             return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
 
-        // Keep system prompt static across batches of the same chunk size so prompt caching stays warm.
         let systemPrompt = """
-        \(buildTriageInstructions(settings: settings))
+        \(OfferPromptBuilder.buildTriageInstructions(settings: settings))
         用户消息中包含若干条 `<msg id="N">...</msg>` 标签封装的独立短信，请逐条独立判断。
         只返回命中目标优惠的 id 整数数组（全部非目标优惠时返回空数组 []）。严格只输出合法 JSON 对象：
         {"hits": [2, 5]}
         """
-        let userText = "<messages count=\"\(llmItems.count)\">\n\(Self.formatFencedBatchMessages(llmItems))\n</messages>"
+        let userText = "<messages count=\"\(llmItems.count)\">\n\(OfferPromptBuilder.formatFencedBatchMessages(llmItems))\n</messages>"
 
         do {
-            let raw = try await invokeCloudProvider(
+            let raw = try await transport.invoke(
                 settings: settings,
                 apiKey: apiKey,
                 systemPrompt: systemPrompt,
@@ -228,7 +86,7 @@ extension AIAnalyzerService {
                 schemaName: "batch_triage",
                 jsonSchema: CloudJSONSchemaSpec.batchTriage()
             )
-            let payload = try decodeJSONWithQuoteRepair(CloudBatchTriagePayload.self, from: raw)
+            let payload = try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudBatchTriagePayload.self, from: raw)
             if let hits = payload.hits {
                 let hitSet = Set(hits.filter { $0 >= 1 && $0 <= llmItems.count })
                 for (pos, origIdx) in llmIndices.enumerated() {
@@ -247,8 +105,8 @@ extension AIAnalyzerService {
                         finalResults[origIdx] = .success(verdict)
                     } else {
                         fallbackItems += 1
-                        let singleBody = Self.formatFencedBatchMessages([llmItems[pos]])
-                        finalResults[origIdx] = await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings)
+                        let singleBody = OfferPromptBuilder.formatFencedBatchMessages([llmItems[pos]])
+                        finalResults[origIdx] = await singleTriage(text: singleBody, apiKey: apiKey, settings: settings)
                     }
                 }
                 return TriageChunkOutcome(
@@ -260,8 +118,8 @@ extension AIAnalyzerService {
             throw NSError(domain: "DealRadar.AI", code: 422, userInfo: [NSLocalizedDescriptionKey: "批量快筛缺少 hits 字段"])
         } catch {
             for (pos, origIdx) in llmIndices.enumerated() {
-                let singleBody = Self.formatFencedBatchMessages([llmItems[pos]])
-                finalResults[origIdx] = await singleTriageWithCloudAPI(text: singleBody, apiKey: apiKey, settings: settings)
+                let singleBody = OfferPromptBuilder.formatFencedBatchMessages([llmItems[pos]])
+                finalResults[origIdx] = await singleTriage(text: singleBody, apiKey: apiKey, settings: settings)
             }
             return TriageChunkOutcome(
                 results: finalResults.map { $0 ?? .success(false) },
@@ -271,18 +129,18 @@ extension AIAnalyzerService {
         }
     }
 
-    private func singleTriageWithCloudAPI(
+    private func singleTriage(
         text: String,
         apiKey: String,
         settings: AppSettings
     ) async -> Result<Bool, Error> {
         let systemPrompt = """
-        \(buildTriageInstructions(settings: settings))
+        \(OfferPromptBuilder.buildTriageInstructions(settings: settings))
         严格只返回合法 JSON：{"isDeal": true} 或 {"isDeal": false}
         """
         do {
-            let payload: CloudSingleTriagePayload = try await withRetry(maxAttempts: 3) {
-                let raw = try await self.invokeCloudProvider(
+            let payload: CloudSingleTriagePayload = try await CloudJSONUtilities.withRetry(maxAttempts: 3) {
+                let raw = try await transport.invoke(
                     settings: settings,
                     apiKey: apiKey,
                     systemPrompt: systemPrompt,
@@ -292,7 +150,7 @@ extension AIAnalyzerService {
                     schemaName: "single_triage",
                     jsonSchema: CloudJSONSchemaSpec.singleTriage()
                 )
-                return try self.decodeJSONWithQuoteRepair(CloudSingleTriagePayload.self, from: raw)
+                return try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudSingleTriagePayload.self, from: raw)
             }
             return .success(payload.isDeal)
         } catch {
@@ -300,27 +158,35 @@ extension AIAnalyzerService {
         }
     }
 
-    // MARK: - User-Configured Cloud AI Use Cases
-
-    /// Evaluates whether a Cloud/LAN extraction verdict is actionable using the canonical intent taxonomy.
-    /// Rejects explicit exclusion types while tolerating models that emit `"reward"` or `"campaign"` in `messageType`.
-    static func isActionableCloudVerdict(isDeal: Bool, messageType: String?) -> Bool {
-        guard isDeal else { return false }
-        if let canonical = CanonicalMessageIntent.fromCloudMessageType(messageType) {
-            return canonical.isActionable
-        }
-        return true
-    }
-
-    func analyzeWithCloudAPI(
+    public func analyzeSingle(
         input: DealAnalysisInput,
         ocrText: String,
         detectedQRCodes: [DetectedQRCode],
-        facts: GroundedMessageFacts? = nil,
+        facts: GroundedMessageFacts,
         settings: AppSettings,
-        overrideKey: String? = nil
+        skipStage1Triage: Bool
     ) async throws -> DealAnalysisResult {
-        let apiKey = overrideKey ?? Self.resolveCloudAPIKey(for: settings)
+        try await analyzeSingle(
+            input: input,
+            ocrText: ocrText,
+            detectedQRCodes: detectedQRCodes,
+            facts: facts,
+            settings: settings,
+            skipStage1Triage: skipStage1Triage,
+            overrideKey: nil
+        )
+    }
+
+    public func analyzeSingle(
+        input: DealAnalysisInput,
+        ocrText: String,
+        detectedQRCodes: [DetectedQRCode],
+        facts: GroundedMessageFacts,
+        settings: AppSettings,
+        skipStage1Triage: Bool,
+        overrideKey: String?
+    ) async throws -> DealAnalysisResult {
+        let apiKey = transport.resolveAPIKey(for: settings, overrideKey: overrideKey)
         if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             throw NSError(domain: "DealRadar.AI", code: 401, userInfo: [
                 NSLocalizedDescriptionKey: "尚未配置 \(settings.cloudProvider.displayName) 的 API Key，请前往「设置 → AI 引擎」填写"
@@ -328,25 +194,21 @@ extension AIAnalyzerService {
         }
 
         let extractionSchema = CloudJSONSchemaSpec.extraction()
-
-        // Static System Prompt (zero per-message timestamps/feedback -> maximizes Anthropic, OpenAI, and oMLX prefix cache hits).
         let staticSystemPrompt = """
-        \(buildStaticSystemInstructions(settings: settings))
+        \(OfferPromptBuilder.buildStaticSystemInstructions(settings: settings))
 
         \(CloudJSONSchemaSpec.extractionFieldGuidance)
 
         严格只返回符合指定 Schema 的合法 JSON 对象，不要包含 Markdown 代码块或任何多余说明；所有 JSON 字符串值内部严禁出现英文双引号 "（如需引号请改用「」）。
         """
-        // Volatile per-message anchorDate, feedbackExamples, userHint, OCR, and QR codes go in XML-fenced User Role.
-        let resolvedFacts = facts ?? GroundedMessageFacts.extract(
+        let userPrompt = OfferPromptBuilder.buildCloudUserPromptBody(
             input: input,
-            ocrText: ocrText,
-            detectedQRCodes: detectedQRCodes
+            ocrText: facts.ocrWithQR,
+            facts: facts
         )
-        let userPrompt = buildCloudUserPromptBody(input: input, ocrText: resolvedFacts.ocrWithQR, facts: resolvedFacts)
 
-        var payload: CloudExtractionPayload = try await withRetry(maxAttempts: 3) {
-            let rawJSONString = try await self.invokeCloudProvider(
+        var payload: CloudExtractionPayload = try await CloudJSONUtilities.withRetry(maxAttempts: 3) {
+            let rawJSONString = try await transport.invoke(
                 settings: settings,
                 apiKey: apiKey,
                 systemPrompt: staticSystemPrompt,
@@ -356,17 +218,14 @@ extension AIAnalyzerService {
                 schemaName: "deal_extraction",
                 jsonSchema: extractionSchema
             )
-            return try self.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: rawJSONString)
+            return try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: rawJSONString)
         }
         var payloadType = payload.messageType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         var effectiveIsDeal = Self.isActionableCloudVerdict(isDeal: payload.isDeal, messageType: payload.messageType)
 
-        // Completion-reward recall hardening: quantized KV caches (e.g. 4-bit TurboQuant) occasionally misfile
-        // an explicit campaign-completion reward carrying a redemption code or manual claim deadline as
-        // `auto_credited_notice`. Run a single focused verification pass only on that exact contradiction.
-        if !effectiveIsDeal && Self.isUnmistakableCompletionRewardWithManualAction(
+        if !effectiveIsDeal && OfferGuardPredicates.isUnmistakableCompletionRewardWithManualAction(
             sender: input.sender,
-            sourceText: "\(input.text)\n\(resolvedFacts.ocrWithQR)"
+            sourceText: "\(input.text)\n\(facts.ocrWithQR)"
         ) {
             let verificationPrompt = """
             \(userPrompt)
@@ -375,7 +234,7 @@ extension AIAnalyzerService {
             请重新核对：原文包含活动达标后发来的兑换码/券码或限时主动领取/兑换提示，且未声明自动入账无需操作。此类达标领奖通知不属于 auto_credited_notice；若确需用户主动领取或凭码兑换，请判为 actionable_deal（isDeal=true、offerKind=reward、isCompletionNotice=true）并完整提取优惠码、原活动简称与截止时间。
             </verification_note>
             """
-            if let retriedRaw = try? await self.invokeCloudProvider(
+            if let retriedRaw = try? await transport.invoke(
                 settings: settings,
                 apiKey: apiKey,
                 systemPrompt: staticSystemPrompt,
@@ -385,12 +244,13 @@ extension AIAnalyzerService {
                 schemaName: "deal_extraction",
                 jsonSchema: extractionSchema
             ),
-               let retriedPayload = try? self.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: retriedRaw) {
+               let retriedPayload = try? CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: retriedRaw) {
                 payload = retriedPayload
                 payloadType = payload.messageType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
                 effectiveIsDeal = Self.isActionableCloudVerdict(isDeal: payload.isDeal, messageType: payload.messageType)
             }
         }
+
         let rawReason = payload.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedReason: String = {
             if !rawReason.isEmpty { return rawReason }
@@ -404,7 +264,7 @@ extension AIAnalyzerService {
             ? "局域网 AI · \(settings.cloudModel)"
             : "\(settings.cloudProvider.displayName) · \(settings.cloudModel)"
 
-        return finalizeResult(
+        return OfferValidationPipeline.finalizeResult(
             isDeal: effectiveIsDeal,
             offerKindRaw: payload.offerKind ?? "reward",
             recurrenceRaw: payload.recurrence ?? "one_time",
@@ -434,18 +294,18 @@ extension AIAnalyzerService {
             ocrText: ocrText,
             settings: settings,
             providerName: providerLabel,
-            precomputedFacts: resolvedFacts,
+            precomputedFacts: facts,
             policy: .forEngineMode(.cloudAPI)
         )
     }
 
-    func splitOffersWithCloudAPI(
+    public func splitOffers(
         promptBody: String,
         imageURLs: [URL],
         splitInstructions: String,
         settings: AppSettings
     ) async throws -> (cards: [(issuer: String, title: String, details: String)], fallbackSegments: [String]) {
-        let apiKey = Self.resolveCloudAPIKey(for: settings)
+        let apiKey = transport.resolveAPIKey(for: settings)
         if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             return ([], [])
         }
@@ -454,7 +314,7 @@ extension AIAnalyzerService {
         严格只返回合法 JSON 对象，字符串值内不要出现英文双引号 "：
         {"cards": [{"issuerName": "中国农业银行", "title": "活动1完整标题", "details": "该卡片的全部门槛、名额、时间，以及逐字保留的原始网址 https://...、兑换码或口令"}]}
         """
-        let raw = try await invokeCloudProvider(
+        let raw = try await transport.invoke(
             settings: settings,
             apiKey: apiKey,
             systemPrompt: jsonPrompt,
@@ -464,7 +324,7 @@ extension AIAnalyzerService {
             schemaName: "offer_split",
             jsonSchema: CloudJSONSchemaSpec.offerSplit()
         )
-        let payload = try decodeJSONWithQuoteRepair(CloudOfferSplitPayload.self, from: raw)
+        let payload = try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudOfferSplitPayload.self, from: raw)
         if let cards = payload.cards, !cards.isEmpty {
             return (cards.map { ($0.issuerName ?? "", $0.title ?? "", $0.details ?? "") }, [])
         }
@@ -474,17 +334,17 @@ extension AIAnalyzerService {
         return ([], segs.count >= 2 ? segs : [])
     }
 
-    func judgeSameOfferWithCloudAPI(
+    public func judgeSameOffer(
         instructions: String,
         prompt: String,
         settings: AppSettings
     ) async throws -> Bool {
-        let apiKey = Self.resolveCloudAPIKey(for: settings)
+        let apiKey = transport.resolveAPIKey(for: settings)
         if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             return false
         }
         struct VerdictJSON: Decodable { let isSameOffer: Bool }
-        let raw = try await invokeCloudProvider(
+        let raw = try await transport.invoke(
             settings: settings,
             apiKey: apiKey,
             systemPrompt: "\(instructions)\n严格只返回合法 JSON：{\"isSameOffer\": true} 或 {\"isSameOffer\": false}",
@@ -494,17 +354,17 @@ extension AIAnalyzerService {
             schemaName: "duplicate_verdict",
             jsonSchema: CloudJSONSchemaSpec.duplicateVerdict()
         )
-        return try decodeJSONWithQuoteRepair(VerdictJSON.self, from: raw).isSameOffer
+        return try CloudJSONUtilities.decodeJSONWithQuoteRepair(VerdictJSON.self, from: raw).isSameOffer
     }
 
-    func analyzeProgressWithCloudAPI(
+    public func analyzeProgress(
         instructions: String,
         promptBody: String,
         imageURLs: [URL],
         ocrText: String,
         settings: AppSettings
     ) async throws -> ProgressUpdateResult {
-        let apiKey = Self.resolveCloudAPIKey(for: settings)
+        let apiKey = transport.resolveAPIKey(for: settings)
         if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
             throw NSError(domain: "DealRadar.AI", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先配置云端 API Key"])
         }
@@ -512,7 +372,7 @@ extension AIAnalyzerService {
         \(instructions)
         严格只返回合法 JSON：{"currentValue": 数字或null, "targetValue": 数字或null, "isCompleted": true/false, "summaryNote": "简短总结"}
         """
-        let raw = try await invokeCloudProvider(
+        let raw = try await transport.invoke(
             settings: settings,
             apiKey: apiKey,
             systemPrompt: jsonPrompt,
@@ -522,7 +382,7 @@ extension AIAnalyzerService {
             schemaName: "progress_extraction",
             jsonSchema: CloudJSONSchemaSpec.progress()
         )
-        let payload = try decodeJSONWithQuoteRepair(CloudProgressPayload.self, from: raw)
+        let payload = try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudProgressPayload.self, from: raw)
         return ProgressUpdateResult(
             currentValue: payload.currentValue.flatMap { $0 >= 0 ? $0 : nil },
             targetValue: payload.targetValue.flatMap { $0 > 0 ? $0 : nil },
@@ -530,5 +390,52 @@ extension AIAnalyzerService {
             summaryNote: payload.summaryNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
             ocrText: ocrText
         )
+    }
+
+    public func analyzeMileageSnapshot(
+        account: MileageAccount,
+        combinedText: String,
+        imageURLs: [URL],
+        deterministic: ParsedMileageSnapshot,
+        settings: AppSettings
+    ) async -> ParsedMileageSnapshot {
+        guard !combinedText.isEmpty || !imageURLs.isEmpty else { return deterministic }
+        let apiKey = transport.resolveAPIKey(for: settings)
+        let canCallCloud = !apiKey.isEmpty || (settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint)
+        guard canCallCloud else { return deterministic }
+
+        let truncated = OfferPromptBuilder.truncateOCRText(combinedText, maxChars: 6000)
+        let systemPrompt = MileageSnapshotAI.cloudSystemPrompt
+        let bodyText = truncated.isEmpty
+            ? "请直接读取截图中的可用里程余额、定级航段、会员等级与即将到期里程批次。"
+            : "原文 / OCR 识别文字：\n\(truncated)"
+        let userPrompt = """
+        目标航司：\(account.issuerName)（\(account.programName)，单位：\(account.unitLabel)）。
+        \(bodyText)
+        """
+        do {
+            let raw = try await transport.invoke(
+                settings: settings,
+                apiKey: apiKey,
+                systemPrompt: systemPrompt,
+                userText: userPrompt,
+                imageURLs: imageURLs,
+                maxTokens: 384,
+                schemaName: "mileage_snapshot",
+                jsonSchema: CloudJSONSchemaSpec.mileageSnapshot()
+            )
+            let payload = try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudMileageSnapshotPayload.self, from: raw)
+            return MileageSnapshotAI.mergeMileageSnapshot(
+                deterministic: deterministic,
+                availableBalance: payload.availableBalance,
+                qualifyingSegments: payload.qualifyingSegments,
+                qualifyingMiles: payload.qualifyingMiles,
+                tierName: payload.tierName,
+                expiringBatches: payload.expiringBatches ?? [],
+                summaryNote: payload.summaryNote
+            )
+        } catch {
+            return deterministic
+        }
     }
 }

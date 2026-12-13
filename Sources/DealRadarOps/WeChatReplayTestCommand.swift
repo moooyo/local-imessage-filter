@@ -1,4 +1,5 @@
 import Darwin
+import DealRadarAI
 import DealRadarCore
 import DealRadarMacIngestion
 import Foundation
@@ -89,7 +90,11 @@ extension DealRadarOpsMain {
             setenv("DEALRADAR_LAN_API_KEY", injectedKey, 1)
         }
 
-        let analyzer = AIAnalyzerService()
+        let analyzer = OfferIntelligenceEngine(
+            executionConfig: AIExecutionConfig(
+                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver()
+            )
+        )
         print("=== DealRadar WeChat Vision-OCR -> 4090 Real-DB Replay Test ===")
         print("Account: \(config.accountID) | Targets: \(config.monitoredTargets.count)")
         print("Window: \(fromISO) -> \(isoParser.string(from: endDate)) | Cap: latest \(maxMessages) messages")
@@ -271,7 +276,7 @@ extension DealRadarOpsMain {
             return bundle.formattedForAI
         }
 
-        let triageChunks = AIAnalyzerService.makeDenseTriageChunks(
+        let triageChunks = TriageBatchChunker.makeDenseChunks(
             items: activeBundles,
             maxCount: settings.clampedCloudBatchSize,
             maxChars: settings.cloudBatchMaxChars,
@@ -302,7 +307,7 @@ extension DealRadarOpsMain {
                 active4090 += 1
                 group.addTask {
                     let items = chunk.map { (sender: $0.talkerDisplayName, text: triageTextFor($0)) }
-                    let verdicts = await analyzer.triageChunkWithCloudAPI(items: items, settings: settingsSnap)
+                    let verdicts = await analyzer.triageChunk(items: items, settings: settingsSnap, overrideMode: .cloudAPI).results
                     var rej: [WeChatMessageBundle] = []
                     var hits: [WeChatMessageBundle] = []
                     var failed: [WeChatMessageBundle] = []
@@ -629,7 +634,7 @@ extension DealRadarOpsMain {
         account: WeChatAccountCandidate,
         config: WeChatSyncConfig,
         reader: WeChatDatabaseReader,
-        analyzer: AIAnalyzerService
+        analyzer: OfferIntelligenceEngine
     ) async {
         let start = Date()
         var settings = AppSettings()
@@ -718,7 +723,7 @@ extension DealRadarOpsMain {
         // Stage-1 Apple AI batch triage on 1-by-1 text messages (2-way concurrent, 6 per batch)
         var textHits: [WeChatDecodedMessage] = []
         var textFiltered = 0
-        let chunks = AIAnalyzerService.makeDenseTriageChunks(items: textMsgs, maxCount: 6, maxChars: 1100, textLength: { $0.formattedForAI.count })
+        let chunks = TriageBatchChunker.makeDenseChunks(items: textMsgs, maxCount: 6, maxChars: 1100, textLength: { $0.formattedForAI.count })
         let settingsSnap = settings
         await withTaskGroup(of: (Int, [WeChatDecodedMessage], Int).self) { tGroup in
             var nextIdx = 0
@@ -731,7 +736,7 @@ extension DealRadarOpsMain {
                     active += 1
                     tGroup.addTask {
                         let items = chunk.map { (sender: $0.talkerDisplayName, text: $0.formattedForAI) }
-                        let verdicts = await analyzer.triageChunkWithAppleOnDevice(items: items, settings: settingsSnap)
+                        let verdicts = await analyzer.triageChunk(items: items, settings: settingsSnap, overrideMode: .appleOnDevice).results
                         var hits: [WeChatDecodedMessage] = []
                         var rej = 0
                         for (m, v) in zip(chunk, verdicts) {
@@ -804,7 +809,7 @@ extension DealRadarOpsMain {
 
     private static func runDiagnoseAppleMissed(
         messages: [WeChatDecodedMessage],
-        analyzer: AIAnalyzerService
+        analyzer: OfferIntelligenceEngine
     ) async {
         var settings = AppSettings()
         settings.aiEngineMode = .appleOnDevice
@@ -818,9 +823,9 @@ extension DealRadarOpsMain {
             let txt = m.formattedForAI
             let snippet = txt.replacingOccurrences(of: "\n", with: " // ")
             print("\n[\(idx + 1)] \(m.talkerDisplayName) | msgType=\(m.msgType) | text=\(snippet.prefix(160))")
-            let isPureTxn = AIAnalyzerService.isPureTransactionNotification(sender: m.talkerDisplayName, text: txt)
+            let isPureTxn = OfferGuardPredicates.isPureTransactionNotification(sender: m.talkerDisplayName, text: txt)
             print("    PureTxnGuard: \(isPureTxn)")
-            let triage = await analyzer.triageChunkWithAppleOnDevice(items: [(sender: m.talkerDisplayName, text: txt)], settings: settings).first
+            let triage = (await analyzer.triageChunk(items: [(sender: m.talkerDisplayName, text: txt)], settings: settings, overrideMode: .appleOnDevice).results).first
             print("    Stage-1 Triage: \(String(describing: triage))")
             let input = DealAnalysisInput(sender: m.talkerDisplayName, text: txt, receivedAt: m.createTime, sourceKind: .wechat, sourceMessageID: m.sourceMessageID)
             do {
@@ -873,7 +878,7 @@ extension DealRadarOpsMain {
             let benefit = deal.benefitSummary
             let combo = "\(title) \(benefit)"
             var fpReason: String?
-            if AIAnalyzerService.isGenericOrSuspiciousIssuer(deal.issuerName) {
+            if OfferGuardPredicates.isGenericOrSuspiciousIssuer(deal.issuerName) {
                 fpReason = "占位或非目标POS收单机构 (\(deal.issuerName))"
             } else if deal.issuerName == "京东金融" {
                 fpReason = "非目标机构 (京东金融)"
@@ -1021,14 +1026,18 @@ extension DealRadarOpsMain {
         settings.cloudModel = model
         settings.cloudVisionStrategy = .ocrTextOnlyToCloud
 
-        let keyPlan = AIAnalyzerService.prepareCLICloudAPIKeyPlan(settings: settings, cliAPIKey: apiKey)
+        let keyPlan = CloudAPIKeyResolver.prepareCLICloudAPIKeyPlan(settings: settings, cliAPIKey: apiKey)
         if let err = keyPlan.errorMessage {
             printError(err)
             exit(1)
         }
-        AIAnalyzerService.applyCLICloudAPIKeyPlan(keyPlan)
+        CloudAPIKeyResolver.applyCLICloudAPIKeyPlan(keyPlan)
 
-        let ai = AIAnalyzerService()
+        let ai = OfferIntelligenceEngine(
+            executionConfig: AIExecutionConfig(
+                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver()
+            )
+        )
         var deals = (try? await repo.loadAllDeals()) ?? []
         var recoveredCount = 0
         var mergedCount = 0
@@ -1148,14 +1157,18 @@ extension DealRadarOpsMain {
         settings.cloudModel = model
         settings.cloudVisionStrategy = .ocrTextOnlyToCloud
 
-        let keyPlan = AIAnalyzerService.prepareCLICloudAPIKeyPlan(settings: settings, cliAPIKey: apiKey)
+        let keyPlan = CloudAPIKeyResolver.prepareCLICloudAPIKeyPlan(settings: settings, cliAPIKey: apiKey)
         if let err = keyPlan.errorMessage {
             printError(err)
             exit(1)
         }
-        AIAnalyzerService.applyCLICloudAPIKeyPlan(keyPlan)
+        CloudAPIKeyResolver.applyCLICloudAPIKeyPlan(keyPlan)
 
-        let ai = AIAnalyzerService()
+        let ai = OfferIntelligenceEngine(
+            executionConfig: AIExecutionConfig(
+                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver()
+            )
+        )
         let allDeals = (try? await repo.loadAllDeals()) ?? []
         let byID = Dictionary(uniqueKeysWithValues: allDeals.map { ($0.id, $0) })
         var otherDeals = allDeals.filter { !targetIDs.contains($0.id) }

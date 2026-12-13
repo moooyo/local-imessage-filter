@@ -10,7 +10,9 @@ let package = Package(
     ],
     products: [
         .library(name: "DealRadarExtensionKit", targets: ["DealRadarExtensionKit"]),
+        .library(name: "DealRadarDomain", targets: ["DealRadarDomain"]),
         .library(name: "DealRadarCore", targets: ["DealRadarCore"]),
+        .library(name: "DealRadarAI", targets: ["DealRadarAI"]),
         .library(name: "DealRadarSync", targets: ["DealRadarSync"]),
         .library(name: "DealRadarMacIngestion", targets: ["DealRadarMacIngestion"]),
         .executable(name: "DealRadar", targets: ["DealRadar"]),
@@ -30,6 +32,13 @@ let package = Package(
                 .copy("Resources/IssuerLogos")
             ]
         ),
+        // Pure-Swift domain models, deterministic services, and AI pipeline contracts
+        // (zero GRDB, zero Keychain, zero Vision, zero FoundationModels, zero SwiftUI).
+        .target(
+            name: "DealRadarDomain",
+            dependencies: ["DealRadarExtensionKit"],
+            path: "Sources/DealRadarDomain"
+        ),
         .target(
             name: "CZstdDecompress",
             path: "Sources/CZstdDecompress",
@@ -39,16 +48,25 @@ let package = Package(
                 .define("ZSTD_DISABLE_ASM", to: "1")
             ]
         ),
+        // Storage (GRDB), Keychain, IngestionEngine (protocol-based OfferAIPipeline), Mileage, and Transactions
+        // (zero Vision, zero FoundationModels, zero LLM HTTP).
         .target(
             name: "DealRadarCore",
             dependencies: [
-                "DealRadarExtensionKit",
+                "DealRadarDomain",
                 .product(name: "GRDB", package: "GRDB.swift")
             ],
             path: "Sources/DealRadarCore",
             linkerSettings: [
                 .linkedLibrary("sqlite3")
             ]
+        ),
+        // Sibling AI module: Vision OCR/QR, Apple FoundationModels, Cloud/LAN HTTP backends, and 5-stage validation
+        // (depends ONLY on DealRadarDomain — zero GRDB, zero Keychain, zero ProcessInfo.environment, zero UI).
+        .target(
+            name: "DealRadarAI",
+            dependencies: ["DealRadarDomain"],
+            path: "Sources/DealRadarAI"
         ),
         .target(
             name: "DealRadarSync",
@@ -66,7 +84,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "DealRadar",
-            dependencies: ["DealRadarCore", "DealRadarSync", "DealRadarMacIngestion"],
+            dependencies: ["DealRadarCore", "DealRadarAI", "DealRadarSync", "DealRadarMacIngestion"],
             path: "Sources/DealRadar",
             linkerSettings: [
                 .linkedLibrary("sqlite3")
@@ -74,17 +92,25 @@ let package = Package(
         ),
         .executableTarget(
             name: "DealRadarEval",
-            dependencies: ["DealRadarCore"],
+            dependencies: ["DealRadarCore", "DealRadarAI"],
             path: "Sources/DealRadarEval"
         ),
         .executableTarget(
             name: "DealRadarOps",
-            dependencies: ["DealRadarCore", "DealRadarMacIngestion"],
+            dependencies: ["DealRadarCore", "DealRadarAI", "DealRadarMacIngestion"],
             path: "Sources/DealRadarOps"
         ),
         .testTarget(
             name: "DealRadarTests",
-            dependencies: ["DealRadarExtensionKit", "DealRadarCore", "DealRadarSync", "DealRadarMacIngestion", "DealRadarEval"],
+            dependencies: [
+                "DealRadarExtensionKit",
+                "DealRadarDomain",
+                "DealRadarCore",
+                "DealRadarAI",
+                "DealRadarSync",
+                "DealRadarMacIngestion",
+                "DealRadarEval"
+            ],
             path: "Tests/DealRadarTests"
         )
     ]

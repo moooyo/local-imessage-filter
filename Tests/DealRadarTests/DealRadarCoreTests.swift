@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Testing
+@testable import DealRadarAI
 @testable import DealRadarCore
 @testable import DealRadarMacIngestion
 
@@ -35,11 +36,11 @@ struct DealRadarCoreTests {
 
     @Test("Explicit time expression detector prevents fake anchor timestamps and recognizes month ranges")
     func explicitTimeDetection() {
-        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "【中国银行】消费达标100%中奖，最高得1888元立减金券包") == false)
-        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "【招商银行】明晚20点开抢，7天内有效") == true)
-        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "截止至2026年12月31日") == true)
-        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "2026年8-12月境外消费累计满5000美元") == true)
-        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "积分有效期为09月") == true)
+        #expect(OfferTemporalParser.containsExplicitTimeExpression(in: "【中国银行】消费达标100%中奖，最高得1888元立减金券包") == false)
+        #expect(OfferTemporalParser.containsExplicitTimeExpression(in: "【招商银行】明晚20点开抢，7天内有效") == true)
+        #expect(OfferTemporalParser.containsExplicitTimeExpression(in: "截止至2026年12月31日") == true)
+        #expect(OfferTemporalParser.containsExplicitTimeExpression(in: "2026年8-12月境外消费累计满5000美元") == true)
+        #expect(OfferTemporalParser.containsExplicitTimeExpression(in: "积分有效期为09月") == true)
     }
 
     @Test("Distinct coupon codes sharing the same redemption URL are never merged")
@@ -191,18 +192,18 @@ struct DealRadarCoreTests {
 
     @Test("Date string parsing handles date-only and full timestamps")
     func dateParsing() {
-        let full = AIAnalyzerService.parseDateString("2026-12-16 18:00")
+        let full = OfferTemporalParser.parseDateString("2026-12-16 18:00")
         #expect(full != nil)
-        let dateOnly = AIAnalyzerService.parseDateString("2026-12-15")
+        let dateOnly = OfferTemporalParser.parseDateString("2026-12-15")
         #expect(dateOnly != nil)
-        let empty = AIAnalyzerService.parseDateString("")
+        let empty = OfferTemporalParser.parseDateString("")
         #expect(empty == nil)
     }
 
     @Test("QR code generation and Vision barcode detection round-trip accurately")
     func qrCodeRoundTrip() async throws {
         let payload = "https://mbs.boc.cn/v/JjIJN"
-        let qrImage = VisionOCRService.generateQRCodeImage(from: payload, dimension: 240)
+        let qrImage = QRCodeRenderer.generateNSImage(from: payload, dimension: 240)
         #expect(qrImage != nil)
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-qr-\(UUID().uuidString)")
@@ -222,7 +223,7 @@ struct DealRadarCoreTests {
 
     @Test("Campaign tier parsing and completion matching work accurately")
     func campaignTiersAndCompletionMatching() {
-        let tiers = AIAnalyzerService.parseTiers(from: ["5000:多倍积分券", "20000：30元刷卡金"])
+        let tiers = OfferCampaignParser.parseTiers(from: ["5000:多倍积分券", "20000：30元刷卡金"])
         #expect(tiers.count == 2)
         #expect(tiers[0].targetValue == 5000)
         #expect(tiers[1].targetValue == 20000)
@@ -270,7 +271,7 @@ struct DealRadarCoreTests {
             String(repeating: "d", count: 1500), // oversized single message -> own chunk
             "1", "2", "3", "4", "5", "6", "7" // 7 short items -> chunk of 6 + chunk of 1
         ]
-        let chunks = AIAnalyzerService.makeDenseTriageChunks(items: texts, maxCount: 6, maxChars: 1200, textLength: \.count)
+        let chunks = TriageBatchChunker.makeDenseChunks(items: texts, maxCount: 6, maxChars: 1200, textLength: \.count)
         #expect(chunks.count == 5)
         #expect(chunks[0].count == 2)
         #expect(chunks[1].count == 1)
@@ -306,24 +307,24 @@ struct DealRadarCoreTests {
     @Test("JSON quote repair rescues unescaped quotes emitted inside LLM string values")
     func jsonQuoteRepair() throws {
         let broken = #"{"messageType":"actionable_deal","isDeal":true,"title":"无限次机场贵宾厅","participationGuide":"打开农行掌银App → 点击"我的" → 进入"礼券"查看详情，或登录"我的优惠券",即可使用。"}"#
-        let repaired = AIAnalyzerService.repairUnescapedQuotesInJSON(broken)
+        let repaired = CloudJSONUtilities.repairUnescapedQuotesInJSON(broken)
         let data = try #require(repaired.data(using: .utf8))
         let dict = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(dict["isDeal"] as? Bool == true)
         #expect((dict["participationGuide"] as? String)?.contains("我的") == true)
         #expect((dict["participationGuide"] as? String)?.contains("我的优惠券") == true)
 
-        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "12月通过微信使用浦发借记卡消费达100元") == true)
-        #expect(AIAnalyzerService.containsExplicitTimeExpression(in: "8月通过链接查看账单次月得微信立减金") == true)
+        #expect(OfferTemporalParser.containsExplicitTimeExpression(in: "12月通过微信使用浦发借记卡消费达100元") == true)
+        #expect(OfferTemporalParser.containsExplicitTimeExpression(in: "8月通过链接查看账单次月得微信立减金") == true)
     }
 
     @Test("Same explicit-expiry reminders sent months apart merge while expired prior-month deals never merge into active ones")
     func explicitExpiryDeduplicationAndExpiredGuard() throws {
-        let dec31 = try #require(AIAnalyzerService.parseDateString("2026-12-31"))
-        let jul31 = try #require(AIAnalyzerService.parseDateString("2026-07-31"))
-        let aug06 = try #require(AIAnalyzerService.parseDateString("2026-08-06"))
-        let sep01 = try #require(AIAnalyzerService.parseDateString("2026-09-01"))
-        let dec01 = try #require(AIAnalyzerService.parseDateString("2026-12-01"))
+        let dec31 = try #require(OfferTemporalParser.parseDateString("2026-12-31"))
+        let jul31 = try #require(OfferTemporalParser.parseDateString("2026-07-31"))
+        let aug06 = try #require(OfferTemporalParser.parseDateString("2026-08-06"))
+        let sep01 = try #require(OfferTemporalParser.parseDateString("2026-09-01"))
+        let dec01 = try #require(OfferTemporalParser.parseDateString("2026-12-01"))
 
         let earlierReminder = DealItem(
             issuerName: "中国农业银行",
@@ -415,27 +416,27 @@ struct DealRadarCoreTests {
 
     @Test("Small-model campaign-to-reward guard rescues vouchers and earned perks while preserving spend campaigns")
     func rewardNormalizationGuard() {
-        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+        #expect(OfferCampaignParser.shouldNormalizeCampaignToReward(
             sourceText: "【兴业银行】恭喜获得8.8元微信立减金，券码为05B58D6D80003395",
             hasDirectRedeemCode: true, isCompletionNotice: false, targetValue: 0, tiersCount: 0
         ) == true)
-        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+        #expect(OfferCampaignParser.shouldNormalizeCampaignToReward(
             sourceText: "【中国国航】您有一张50元机票优惠券到账，2026年12月31日前有效",
             hasDirectRedeemCode: false, isCompletionNotice: false, targetValue: 0, tiersCount: 0
         ) == true)
-        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+        #expect(OfferCampaignParser.shouldNormalizeCampaignToReward(
             sourceText: "【中国农业银行】尊敬的客户，您已满足运通超然商务卡消费达标12万档活动条件，点击领取800元机票券",
             hasDirectRedeemCode: false, isCompletionNotice: true, targetValue: 120000, tiersCount: 0
         ) == true)
-        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+        #expect(OfferCampaignParser.shouldNormalizeCampaignToReward(
             sourceText: "【中国农业银行】1分起购5元支付宝立减金，戳链接抢购",
             hasDirectRedeemCode: false, isCompletionNotice: false, targetValue: 0, tiersCount: 0
         ) == true)
-        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+        #expect(OfferCampaignParser.shouldNormalizeCampaignToReward(
             sourceText: "【中国农业银行】12月底前登录掌银报名后，境外消费享精选商户返10%、超额返3%",
             hasDirectRedeemCode: false, isCompletionNotice: false, targetValue: 0, tiersCount: 0
         ) == false)
-        #expect(AIAnalyzerService.shouldNormalizeCampaignToReward(
+        #expect(OfferCampaignParser.shouldNormalizeCampaignToReward(
             sourceText: "【浦发银行】12月通过微信/支付宝使用浦发借记卡消费满100元抽支付红包",
             hasDirectRedeemCode: false, isCompletionNotice: false, targetValue: 100, tiersCount: 0
         ) == false)
@@ -456,31 +457,31 @@ struct DealRadarCoreTests {
         )
         #expect(entry.effectiveMessageDate == originalDate)
 
-        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("银行") == true)
-        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("用户 通知") == true)
-        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("品兑好货") == true)
-        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("") == true)
-        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("中国农业银行") == false)
-        #expect(AIAnalyzerService.isGenericOrSuspiciousIssuer("美国运通") == false)
+        #expect(OfferGuardPredicates.isGenericOrSuspiciousIssuer("银行") == true)
+        #expect(OfferGuardPredicates.isGenericOrSuspiciousIssuer("用户 通知") == true)
+        #expect(OfferGuardPredicates.isGenericOrSuspiciousIssuer("品兑好货") == true)
+        #expect(OfferGuardPredicates.isGenericOrSuspiciousIssuer("") == true)
+        #expect(OfferGuardPredicates.isGenericOrSuspiciousIssuer("中国农业银行") == false)
+        #expect(OfferGuardPredicates.isGenericOrSuspiciousIssuer("美国运通") == false)
     }
 
     @Test("Multimodal guardrails filter placeholder links, OCR logo codes, and bare screenshot timestamps")
     func multimodalGuardrails() {
-        #expect(AIAnalyzerService.isPlaceholderURL("https://www.example.com") == true)
-        #expect(AIAnalyzerService.isPlaceholderURL("https://go.abchina.com/k/Adh") == false)
+        #expect(OfferGuardPredicates.isPlaceholderURL("https://www.example.com") == true)
+        #expect(OfferGuardPredicates.isPlaceholderURL("https://go.abchina.com/k/Adh") == false)
 
-        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("BAXK OF CHEXA") == true)
-        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("BANK OF CHINA") == true)
-        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("返20元") == true)
-        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("￥4N1+1K6C￥") == false)
-        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("CMB30") == false)
-        #expect(AIAnalyzerService.isLikelyBrandOrNoiseCode("05B58D6D80003395") == false)
+        #expect(OfferGuardPredicates.isLikelyBrandOrNoiseCode("BAXK OF CHEXA") == true)
+        #expect(OfferGuardPredicates.isLikelyBrandOrNoiseCode("BANK OF CHINA") == true)
+        #expect(OfferGuardPredicates.isLikelyBrandOrNoiseCode("返20元") == true)
+        #expect(OfferGuardPredicates.isLikelyBrandOrNoiseCode("￥4N1+1K6C￥") == false)
+        #expect(OfferGuardPredicates.isLikelyBrandOrNoiseCode("CMB30") == false)
+        #expect(OfferGuardPredicates.isLikelyBrandOrNoiseCode("05B58D6D80003395") == false)
 
-        #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: "消息详情\n消费进阶享多倍福气值\n2026/12/10 20:10\n点击报名") == false)
-        #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: "刷卡达标享好礼-消费5千返20元刷卡金（12月）") == true)
-        #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: "12月31日前有效") == true)
-        #expect(AIAnalyzerService.containsExplicitDeadlineOrMonthCue(in: "南航联名卡 即日起至12.15 刷卡累计1500里程获赠500里程") == true)
-        #expect(AIAnalyzerService.parseDateString("2026.12.15") != nil)
+        #expect(OfferTemporalParser.containsExplicitDeadlineOrMonthCue(in: "消息详情\n消费进阶享多倍福气值\n2026/12/10 20:10\n点击报名") == false)
+        #expect(OfferTemporalParser.containsExplicitDeadlineOrMonthCue(in: "刷卡达标享好礼-消费5千返20元刷卡金（12月）") == true)
+        #expect(OfferTemporalParser.containsExplicitDeadlineOrMonthCue(in: "12月31日前有效") == true)
+        #expect(OfferTemporalParser.containsExplicitDeadlineOrMonthCue(in: "南航联名卡 即日起至12.15 刷卡累计1500里程获赠500里程") == true)
+        #expect(OfferTemporalParser.parseDateString("2026.12.15") != nil)
 
         #expect(ProgressUnit.fromModelOutput("里程") == .points)
         #expect(ProgressUnit.fromModelOutput("points") == .points)
@@ -520,19 +521,19 @@ struct DealRadarCoreTests {
 
     @Test("Retail ads like 京东买药 or 抖音商城 are not misattributed to payment platforms")
     func retailPaymentGuard() {
-        #expect(AIAnalyzerService.isUnbackedRetailPaymentAttribution(
+        #expect(OfferGuardPredicates.isUnbackedRetailPaymentAttribution(
             issuer: "京东支付",
             sourceText: "【京东买药】双12好价补贴来袭！诺和忻司美格鲁肽片7mg×3盒，到手价228元/盒"
         ) == true)
-        #expect(AIAnalyzerService.isUnbackedRetailPaymentAttribution(
+        #expect(OfferGuardPredicates.isUnbackedRetailPaymentAttribution(
             issuer: "京东支付",
             sourceText: "【京东支付】买单领权益！您通过农行卡*5312支付26.89元，天天领红包"
         ) == false)
-        #expect(AIAnalyzerService.isUnbackedRetailPaymentAttribution(
+        #expect(OfferGuardPredicates.isUnbackedRetailPaymentAttribution(
             issuer: "抖音支付",
             sourceText: "【抖音商城】双12羽绒服限时直降200元，速抢"
         ) == true)
-        #expect(AIAnalyzerService.isUnbackedRetailPaymentAttribution(
+        #expect(OfferGuardPredicates.isUnbackedRetailPaymentAttribution(
             issuer: "抖音支付",
             sourceText: "【抖音支付】绑卡消费满100元立减10元"
         ) == false)
@@ -540,25 +541,25 @@ struct DealRadarCoreTests {
 
     @Test("Routine points-burn promos are rejected while bonus points, expiry alerts, and symbolic-cost rebates stay")
     func routinePointsBurnGuard() {
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【中国农业银行】农行积分抵现金！12月31日前在12306、麦当劳付款，单笔最高抵扣10%，最高抵扣10元"
         ) == true)
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【中国农业银行】观影优惠来袭！12月31日前用农行信用卡在掌银猫眼购票可享积分抵扣，最高可抵100元"
         ) == true)
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【东方航空】尊敬的会员，您可用4800积分兑金龙鱼御品生态东北大米10斤"
         ) == true)
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【中国农业银行】6积分兑换乘车券，乘车满1元享0.5-1元刷卡金返现，每人最多10笔"
         ) == false)
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【中国农业银行】美团农行日，每周四通过美团支付-农行信用卡付款享2倍积分"
         ) == false)
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【南航】您尾号7382的会员卡有500里程将在2027-02-01零点到期"
         ) == false)
-        #expect(AIAnalyzerService.isRoutinePointsBurnPromo(
+        #expect(OfferGuardPredicates.isRoutinePointsBurnPromo(
             sourceText: "【中国农业银行】积分抵现限时加赠！使用积分抵扣消费再送10元立减金"
         ) == false)
     }

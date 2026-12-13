@@ -19,7 +19,7 @@ struct SafetyAndSemanticGateStageRule: OfferValidationRule {
             let issuerTrim = context.issuerName.trimmingCharacters(in: .whitespacesAndNewlines)
             return !issuerTrim.isEmpty && (senderTrim.localizedCaseInsensitiveContains(issuerTrim) || issuerTrim.localizedCaseInsensitiveContains(senderTrim))
         }()
-        if AIAnalyzerService.isGenericOrSuspiciousIssuer(context.issuerName)
+        if OfferGuardPredicates.isGenericOrSuspiciousIssuer(context.issuerName)
             || stillIsWeChatGroupName
             || IssuerRegistry.isTransitCardChannel(context.issuerName) {
             context.reject(
@@ -60,7 +60,7 @@ struct SafetyAndSemanticGateStageRule: OfferValidationRule {
         // 4. Hard safety invariant: anti-phishing / ungrounded pure-text institution hallucination block.
         if context.input.imageURLs.isEmpty
             && !context.looksLikeBareHostOrAbbrev
-            && AIAnalyzerService.isUngroundedIssuerHallucination(
+            && OfferGuardPredicates.isUngroundedIssuerHallucination(
                 issuer: context.issuerName,
                 hints: context.groundingHints,
                 sourceWithSender: context.sourceWithSender
@@ -78,7 +78,7 @@ struct SafetyAndSemanticGateStageRule: OfferValidationRule {
         // 5. Policy-gated semantic patch: unbacked retail/pharmacy/delivery payment attribution.
         if context.policy.isEnabled(.retailPaymentAttributionReject)
             && context.domain == .payment
-            && AIAnalyzerService.isUnbackedRetailPaymentAttribution(issuer: context.issuerName, sourceText: combinedSourceForGuard) {
+            && OfferGuardPredicates.isUnbackedRetailPaymentAttribution(issuer: context.issuerName, sourceText: combinedSourceForGuard) {
             context.reject(
                 ruleID: PostValidationRuleGroup.retailPaymentAttributionReject.rawValue,
                 stage: stage,
@@ -99,7 +99,7 @@ struct SafetyAndSemanticGateStageRule: OfferValidationRule {
 
         // 7. Policy-gated semantic patch (edge-3B-only in recommended tier): routine points-burn promos.
         if context.policy.isEnabled(.routinePointsBurnReject)
-            && AIAnalyzerService.isRoutinePointsBurnPromo(sourceText: combinedSourceForGuard) {
+            && OfferGuardPredicates.isRoutinePointsBurnPromo(sourceText: combinedSourceForGuard) {
             context.reject(
                 ruleID: PostValidationRuleGroup.routinePointsBurnReject.rawValue,
                 stage: stage,
@@ -110,7 +110,7 @@ struct SafetyAndSemanticGateStageRule: OfferValidationRule {
 
         // 8. Policy-gated semantic patch (universal): gray-market cashout/scalper & social-boost spam.
         if context.policy.isEnabled(.grayMarketSocialSpamReject)
-            && AIAnalyzerService.isGrayMarketOrSocialSpam(title: cleanTitleForGuard, sourceText: combinedSourceForGuard) {
+            && OfferGuardPredicates.isGrayMarketOrSocialSpam(title: cleanTitleForGuard, sourceText: combinedSourceForGuard) {
             context.reject(
                 ruleID: PostValidationRuleGroup.grayMarketSocialSpamReject.rawValue,
                 stage: stage,
@@ -123,7 +123,7 @@ struct SafetyAndSemanticGateStageRule: OfferValidationRule {
         if context.input.imageURLs.isEmpty
             && context.ocrText.isEmpty
             && context.groundingHints.extractedURLs.isEmpty
-            && AIAnalyzerService.isUltraShortTextWithoutOfferDetail(context.input.text) {
+            && OfferGuardPredicates.isUltraShortTextWithoutOfferDetail(context.input.text) {
             context.reject(
                 ruleID: "safety.ultra_short_fragment",
                 stage: stage,

@@ -191,45 +191,14 @@ extension DealStore {
         text: String,
         imageURLs: [URL]
     ) async -> Result<ProgressUpdateResult, Error> {
-        guard let deal = await repository.loadDeal(id: dealID) else {
-            return .failure(NSError(domain: "DealRadar", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该活动"]))
-        }
-        let persistedPaths = await persistAttachments(from: imageURLs)
-        let persistedURLs = persistedPaths.map { URL(fileURLWithPath: $0) }
-
         do {
-            let parsed = try await aiAnalyzer.analyzeProgressUpdate(
-                campaign: deal,
+            let (parsed, reachedTarget) = try await ingestionEngine.analyzeAndApplyProgressUpdate(
+                dealID: dealID,
                 text: text,
-                imageURLs: persistedURLs,
+                imageURLs: imageURLs,
                 settings: settings
             )
-
-            let existingValue = deal.campaign?.currentValue ?? 0
-            let effectiveTarget = parsed.targetValue ?? deal.campaign?.effectiveTarget ?? 0
-            let newValue: Double
-            if let v = parsed.currentValue {
-                newValue = v
-            } else if parsed.isCompleted && effectiveTarget > 0 {
-                newValue = effectiveTarget
-            } else {
-                newValue = existingValue
-            }
-
-            let sourceLabel = persistedURLs.isEmpty ? "粘贴文本解析" : "截图识别更新"
-            let origin: ProgressEventOrigin = persistedURLs.isEmpty ? .manualCheckpoint : .screenshotCheckpoint
-            if let (_, derived, _) = try? await repository.appendProgressCheckpoint(
-                dealID: dealID,
-                authoritativeValue: newValue,
-                asOf: Date(),
-                origin: origin,
-                targetOverride: parsed.targetValue,
-                note: parsed.summaryNote,
-                sourceLabel: sourceLabel,
-                forceCompleted: parsed.isCompleted
-            ) {
-                showToast((parsed.isCompleted || derived.reachedTarget) ? "已达标，进度已推进至「待发奖」" : "活动进度已更新")
-            }
+            showToast(reachedTarget ? "已达标，进度已推进至「待发奖」" : "活动进度已更新")
             return .success(parsed)
         } catch {
             return .failure(error)

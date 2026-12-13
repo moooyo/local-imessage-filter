@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import DealRadarAI
 @testable import DealRadarCore
 @testable import DealRadarEval
 
@@ -17,7 +18,7 @@ struct DealRadarRuleAblationTests {
 
     @Test("TaskLocal RawExtractionRecorder captures exact snapshot and isolates concurrent tasks")
     func taskLocalRecorderIsolationAndRoundTrip() async throws {
-        let analyzer = AIAnalyzerService()
+        let analyzer = OfferIntelligenceEngine()
         let now = makeDate()
 
         let results = await withTaskGroup(of: (String, RawExtractionSnapshot?, DealAnalysisResult).self) { group in
@@ -26,7 +27,7 @@ struct DealRadarRuleAblationTests {
                     let recorder = RawExtractionRecorder()
                     let text = "【招商银行】您尾号8848信用卡05月10日消费人民币\(idx * 100).00元，可用额度42000元。"
                     let input = DealAnalysisInput(sender: "95555", text: text, receivedAt: now)
-                    let res = try! await AIAnalyzerService.$currentRecorder.withValue(recorder) {
+                    let res = try! await OfferIntelligenceEngine.$currentRecorder.withValue(recorder) {
                         try await analyzer.analyze(input: input, settings: AppSettings(), overrideMode: .appleOnDevice)
                     }
                     return ("case_\(idx)", recorder.snapshot, res)
@@ -55,7 +56,7 @@ struct DealRadarRuleAblationTests {
 
     @Test("PostValidationPolicy disables only targeted heuristic rules while preserving hard safety invariants")
     func policyTogglesHeuristicsWithoutWeakeningSafetyInvariants() {
-        let analyzer = AIAnalyzerService()
+        let analyzer = OfferIntelligenceEngine()
         let now = makeDate()
 
         // 1. Routine points-burn promo: rejected under .allEnabled, passes when routinePointsBurnReject disabled
@@ -277,7 +278,7 @@ struct DealRadarRuleAblationTests {
 
     @Test("5-stage OfferValidationPipeline emits structured RuleAuditEvent trace and tiered engine policies")
     func validationPipelineEmitsAuditTraceAndEnginePolicies() {
-        let analyzer = AIAnalyzerService()
+        let analyzer = OfferIntelligenceEngine()
         let now = makeDate(year: 2026, month: 5, day: 10)
 
         // 1. Verify ablation-derived engine policy tiers
@@ -366,7 +367,7 @@ struct DealRadarRuleAblationTests {
         // Previously ~5.2 KB with duplicated multi-sentence Chinese descriptions; now slimmed well below 3 KB.
         #expect(schemaBytes < 3200)
 
-        let strictBody = AIAnalyzerService.buildOpenAICompatibleBody(
+        let strictBody = CloudHTTPTransport.buildOpenAICompatibleBody(
             model: "Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP",
             systemPrompt: "sys",
             userPayload: "usr",

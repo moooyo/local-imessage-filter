@@ -1,3 +1,4 @@
+import DealRadarAI
 import DealRadarCore
 import DealRadarExtensionKit
 import Foundation
@@ -77,7 +78,7 @@ struct DealRadarSharedUseCasesTests {
         let (repo, dir) = try makeTempRepository()
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let service = MileageOperationsService(repository: repo, aiAnalyzer: AIAnalyzerService())
+        let service = MileageOperationsService(repository: repo, aiPipeline: OfferIntelligenceEngine())
         let created = try await repo.seedPresetMileageAccounts([AirlineMileageCatalog.presets[0]])
         let account = try #require(created.first)
 

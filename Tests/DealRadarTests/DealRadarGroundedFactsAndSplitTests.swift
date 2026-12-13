@@ -1,3 +1,4 @@
+@testable import DealRadarAI
 @testable import DealRadarCore
 import Foundation
 import Testing
@@ -121,8 +122,7 @@ struct DealRadarGroundedFactsAndSplitTests {
             sourceKind: .wechat
         )
         let facts = GroundedMessageFacts.extract(input: input, ocrText: "")
-        let analyzer = AIAnalyzerService()
-        let result = analyzer.finalizeResult(
+        let result = OfferValidationPipeline.finalizeResult(
             isDeal: true,
             offerKindRaw: "campaign",
             recurrenceRaw: "one_time",
@@ -170,8 +170,7 @@ struct DealRadarGroundedFactsAndSplitTests {
             sourceKind: .wechat
         )
         let facts = GroundedMessageFacts.extract(input: input, ocrText: "")
-        let analyzer = AIAnalyzerService()
-        let result = analyzer.finalizeResult(
+        let result = OfferValidationPipeline.finalizeResult(
             isDeal: true,
             offerKindRaw: "reward",
             recurrenceRaw: "",
@@ -230,7 +229,7 @@ struct DealRadarGroundedFactsAndSplitTests {
         #expect(CanonicalMessageIntent.fromCloudMessageType("auto_credited_notice")?.isActionable == false)
 
         let anchor = ISO8601DateFormatter().date(from: "2026-12-10T10:00:00+08:00")!
-        let fullStatic = AIAnalyzerService().buildStaticSystemInstructions(settings: AppSettings())
+        let fullStatic = OfferPromptBuilder.buildStaticSystemInstructions(settings: AppSettings())
         let slimCampaign = OfferPolicySpec.buildOnDeviceStage2BInstructions(
             offerKind: .campaign,
             lockedIssuer: "招商银行",

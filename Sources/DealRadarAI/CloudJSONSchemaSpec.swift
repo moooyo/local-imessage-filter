@@ -2,7 +2,7 @@ import Foundation
 
 /// JSON Schema factories compatible with Anthropic `output_config.format`, OpenAI `json_schema` (`strict: true`),
 /// and (via `toGeminiSchema`) Gemini `responseSchema`.
-enum CloudJSONSchemaSpec {
+public enum CloudJSONSchemaSpec {
     /// Static field-semantics contract appended to Cloud/LAN system prompts so grammar-only OpenAI-compatible
     /// servers (such as oMLX, vLLM, llama.cpp, or LM Studio) that ignore `json_schema` `description` fields
     /// still follow the exact same field definitions as Apple FoundationModels `@Guide` annotations.

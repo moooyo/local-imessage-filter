@@ -1,3 +1,4 @@
+import DealRadarAI
 import DealRadarCore
 import Foundation
 
@@ -482,12 +483,10 @@ public struct DealRadarEvalMain {
             }
         }
 
-        if let reasoningEffort {
-            setenv("DEALRADAR_OPENAI_REASONING_EFFORT", reasoningEffort, 1)
-        }
-        if let thinkingBudget {
-            setenv("DEALRADAR_OPENAI_THINKING_BUDGET", String(thinkingBudget), 1)
-        }
+        let thinkingConfig = AIThinkingConfig(
+            reasoningEffort: reasoningEffort,
+            thinkingBudget: thinkingBudget
+        )
 
         guard let fixturePath else {
             printError("Usage: DealRadarEval run --fixture <path> [--suite extraction|triage|multi_offer|gray_zone|progress|all] [--backend appleOnDevice|applePCC|cloudAPI] [--output <report.json>]")
@@ -543,9 +542,14 @@ public struct DealRadarEvalMain {
             printError(err)
             exit(1)
         }
-        AIAnalyzerService.applyCLICloudAPIKeyPlan(keyPlan)
+        CloudAPIKeyResolver.applyCLICloudAPIKeyPlan(keyPlan)
 
-        let analyzer = AIAnalyzerService()
+        let analyzer = OfferIntelligenceEngine(
+            executionConfig: AIExecutionConfig(
+                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver(),
+                thinkingConfigProvider: { thinkingConfig }
+            )
+        )
         let clock = ContinuousClock()
         let backendLabel = makeBackendLabel(engineMode: engineMode, modelName: modelName, reasoningEffort: reasoningEffort, thinkingBudget: thinkingBudget)
 
@@ -693,7 +697,7 @@ public struct DealRadarEvalMain {
                     let recorder = shouldRecordRaw ? RawExtractionRecorder() : nil
                     let start = clock.now
                     do {
-                        let result = try await AIAnalyzerService.$currentRecorder.withValue(recorder) {
+                        let result = try await OfferIntelligenceEngine.$currentRecorder.withValue(recorder) {
                             try await analyzer.analyze(
                                 input: input,
                                 settings: settingsSnapshot,
@@ -725,7 +729,7 @@ public struct DealRadarEvalMain {
                     }
                 }
             } else {
-                // Share the single `AIAnalyzerService` (`Sendable`) across workers so HTTP keep-alive & connection pooling stay warm.
+                // Share the single `OfferIntelligenceEngine` (`Sendable`) across workers so HTTP keep-alive & connection pooling stay warm.
                 var ordered = Array<EvalPrediction?>(repeating: nil, count: extractionCases.count)
                 var orderedRaw = Array<RecordedExtractionCase?>(repeating: nil, count: extractionCases.count)
                 await withTaskGroup(of: (Int, EvalPrediction, RecordedExtractionCase?).self) { group in
@@ -750,7 +754,7 @@ public struct DealRadarEvalMain {
                             let recorder = shouldRecordRaw ? RawExtractionRecorder() : nil
                             let start = clock.now
                             do {
-                                let result = try await AIAnalyzerService.$currentRecorder.withValue(recorder) {
+                                let result = try await OfferIntelligenceEngine.$currentRecorder.withValue(recorder) {
                                     try await analyzer.analyze(
                                         input: input,
                                         settings: settingsSnapshot,
@@ -874,7 +878,7 @@ public struct DealRadarEvalMain {
 
     private static func runTriageSuite(
         cases: [ExtractionEvalCase],
-        analyzer: AIAnalyzerService,
+        analyzer: OfferIntelligenceEngine,
         settings: AppSettings,
         engineMode: AIEngineMode,
         backendLabel: String,
@@ -882,7 +886,7 @@ public struct DealRadarEvalMain {
     ) async -> EvalTriageMetricsReport {
         let maxCount = engineMode == .cloudAPI ? settings.clampedCloudBatchSize : 6
         let maxChars = engineMode == .cloudAPI ? settings.cloudBatchMaxChars : 1200
-        let chunks = AIAnalyzerService.makeDenseTriageChunks(
+        let chunks = TriageBatchChunker.makeDenseChunks(
             items: cases,
             maxCount: maxCount,
             maxChars: maxChars,
@@ -897,13 +901,11 @@ public struct DealRadarEvalMain {
         for chunk in chunks {
             let triageItems = chunk.map { (sender: $0.sender, text: $0.text) }
             let start = clock.now
-            let outcome: TriageChunkOutcome
-            switch engineMode {
-            case .appleOnDevice, .applePCC:
-                outcome = await analyzer.triageChunkWithAppleOnDeviceDiagnostics(items: triageItems, settings: settings)
-            case .cloudAPI:
-                outcome = await analyzer.triageChunkWithCloudAPIDiagnostics(items: triageItems, settings: settings)
-            }
+            let outcome = await analyzer.triageChunk(
+                items: triageItems,
+                settings: settings,
+                overrideMode: engineMode
+            )
             let elapsedMs = durationToMilliseconds(start.duration(to: clock.now))
             let perItemMs = chunk.isEmpty ? 0.0 : elapsedMs / Double(chunk.count)
             if outcome.batchDidFallback {
@@ -948,7 +950,7 @@ public struct DealRadarEvalMain {
     private static func runMultiOfferSuite(
         fixtureURL: URL,
         fixtureDir: URL,
-        analyzer: AIAnalyzerService,
+        analyzer: OfferIntelligenceEngine,
         settings: AppSettings,
         engineMode: AIEngineMode,
         backendLabel: String,
@@ -1056,7 +1058,7 @@ public struct DealRadarEvalMain {
 
     private static func runGrayZoneSuite(
         fixtureURL: URL,
-        analyzer: AIAnalyzerService,
+        analyzer: OfferIntelligenceEngine,
         settings: AppSettings,
         engineMode: AIEngineMode,
         backendLabel: String,
@@ -1148,7 +1150,7 @@ public struct DealRadarEvalMain {
     private static func runProgressSuite(
         fixtureURL: URL,
         fixtureDir: URL,
-        analyzer: AIAnalyzerService,
+        analyzer: OfferIntelligenceEngine,
         settings: AppSettings,
         engineMode: AIEngineMode,
         backendLabel: String,
@@ -1994,7 +1996,7 @@ public struct DealRadarEvalMain {
         print(usage)
     }
 
-    typealias CloudAPIKeyPlan = AIAnalyzerService.CLICloudAPIKeyPlan
+    typealias CloudAPIKeyPlan = CloudAPIKeyResolver.CLICloudAPIKeyPlan
 
     static func prepareCloudAPIKeyPlan(
         settings: AppSettings,
@@ -2003,7 +2005,7 @@ public struct DealRadarEvalMain {
         environment: [String: String],
         keychainLoader: (CloudAPIProvider) -> String = KeychainService.loadAPIKey(for:)
     ) -> CloudAPIKeyPlan {
-        AIAnalyzerService.prepareCLICloudAPIKeyPlan(
+        CloudAPIKeyResolver.prepareCLICloudAPIKeyPlan(
             settings: settings,
             cliAPIKey: cliAPIKey,
             isOfflineReplay: isOfflineReplay,
