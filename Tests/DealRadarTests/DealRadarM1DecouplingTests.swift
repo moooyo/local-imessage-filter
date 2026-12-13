@@ -2,6 +2,7 @@ import DealRadarAI
 import DealRadarCore
 import DealRadarDomain
 import DealRadarExtensionKit
+import DealRadarMacIngestion
 import Foundation
 import Testing
 
@@ -397,5 +398,201 @@ struct DealRadarM1DecouplingTests {
         #expect(remainingFailed.isEmpty)
         let allDeals = try await repo.loadAllDeals()
         #expect(allDeals.count == 2)
+    }
+
+    @Test("IngestionEngine.ingestWeChatReplay runs Stage-1 triage recall injection, Stage-2 extraction, and advances per-talker cursors strictly below failed sortSeq")
+    func ingestionEngineWeChatReplayPoolAndSafeCursorCeiling() async throws {
+        let (repo, dir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let accountID = "wx-test-acc"
+        let talker = "123456@chatroom"
+        let baseDate = Date(timeIntervalSince1970: 1_765_000_000)
+
+        // Seed existing cursor at sortSeq=10 so replay advances cursor safely
+        try await repo.advanceWeChatCursors([
+            WeChatSyncCursor(
+                accountID: accountID,
+                talker: talker,
+                lastSortSeq: 10,
+                lastCreateTime: Int64(baseDate.timeIntervalSince1970) - 3600,
+                lastServerID: 10,
+                updatedAt: baseDate.addingTimeInterval(-3600)
+            )
+        ])
+
+        // Seed one rescued False Negative for Stage-1 triage recall injection
+        try await repo.recordAIFeedback(AIFeedbackRecord(
+            snippet: "【交通银行】周五大润发满100立减20元券开抢",
+            isDeal: true,
+            issuerName: "交通银行",
+            domain: .bank,
+            offerKind: .reward,
+            correctionKind: .rescuedFalseNegative,
+            failedStage: .triage
+        ))
+
+        actor WXMockState {
+            var observedRecall = 0
+            func recordRecall(_ n: Int) { observedRecall = max(observedRecall, n) }
+        }
+
+        final class WeChatMockPipeline: OfferAIPipeline {
+            let state = WXMockState()
+            func checkAppleAIAvailability() -> AppleAIAvailabilityStatus { .unavailable(reason: "mock") }
+            func isApplePCCAvailable() -> Bool { false }
+            func testCloudConnection(settings: AppSettings, apiKey: String) async throws -> String { "OK" }
+            func extractOCRAndQRCodes(from imageURLs: [URL]) async -> (ocrText: String, qrCodes: [DetectedQRCode]) { ("", []) }
+
+            func triageChunk(
+                items: [(sender: String, text: String)],
+                settings: AppSettings,
+                overrideMode: AIEngineMode?,
+                recallExamples: [UserFeedbackExample]
+            ) async -> TriageChunkOutcome {
+                await state.recordRecall(recallExamples.count)
+                return TriageChunkOutcome(results: items.map { item in
+                    .success(item.text.contains("满100立减20") || item.text.contains("触发失败") || item.text.contains("满500返30"))
+                })
+            }
+
+            func analyze(
+                input: DealAnalysisInput,
+                settings: AppSettings,
+                overrideMode: AIEngineMode?,
+                skipStage1Triage: Bool,
+                precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
+            ) async throws -> DealAnalysisResult {
+                if input.text.contains("触发失败") {
+                    throw NSError(domain: "WXMock", code: 502, userInfo: [NSLocalizedDescriptionKey: "Gateway 502"])
+                }
+                let isBocom = input.text.contains("交通银行")
+                return DealAnalysisResult(
+                    isDeal: true,
+                    offerKind: .reward,
+                    confidence: 0.94,
+                    reason: "WeChat bundle deal",
+                    issuerName: isBocom ? "交通银行" : "中国银行",
+                    domain: .bank,
+                    title: isBocom ? "周五大润发满100立减20" : "周末满500返30刷卡金",
+                    benefitSummary: isBocom ? "满100立减20元" : "满500返30元",
+                    providerName: "WXMock"
+                )
+            }
+
+            func analyzeMultiple(
+                input: DealAnalysisInput,
+                settings: AppSettings,
+                overrideMode: AIEngineMode?,
+                precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
+            ) async throws -> [DealAnalysisResult] {
+                [try await analyze(input: input, settings: settings, overrideMode: overrideMode, skipStage1Triage: true, precomputedOCR: precomputedOCR)]
+            }
+
+            func judgeSameOffer(candidate: DealItem, existing: DealItem, settings: AppSettings) async -> Bool { false }
+            func analyzeProgressUpdate(campaign: DealItem, text: String, imageURLs: [URL], settings: AppSettings) async throws -> ProgressUpdateResult {
+                ProgressUpdateResult(currentValue: nil, targetValue: nil, isCompleted: false, summaryNote: "")
+            }
+            func analyzeMileageSnapshot(account: MileageAccount, text: String, interceptedJSONBlobs: [String], imageURLs: [URL], settings: AppSettings) async -> ParsedMileageSnapshot {
+                ParsedMileageSnapshot()
+            }
+            func replayFinalize(snapshot: RawExtractionSnapshot, settings: AppSettings, policy: PostValidationPolicy) -> DealAnalysisResult {
+                DealAnalysisResult(isDeal: false, offerKind: .reward, confidence: 0, reason: "", issuerName: "", domain: .bank, title: "", benefitSummary: "")
+            }
+        }
+
+        let pipeline = WeChatMockPipeline()
+        let engine = IngestionEngine(repository: repo, aiPipeline: pipeline)
+        let reader = WeChatDatabaseReader()
+        var settings = AppSettings()
+        settings.aiEngineMode = .cloudAPI
+        settings.cloudConcurrency = 4
+
+        // Four messages from different senders (separate bundles) with ascending sortSeq:
+        // seq 20: noise (rejected by Stage-1) -> OK
+        // seq 30: deal (Bocom) -> OK -> safe cursor ceiling should advance to 30!
+        // seq 40: flaky deal -> FAILS -> cursor MUST NOT cross 40!
+        // seq 50: deal (BOC) -> OK (completed out of order / after failure, still persisted, cursor held at 30)
+        let messages = [
+            WeChatDecodedMessage(
+                sourceMessageID: "wx:\(talker):20",
+                talker: talker,
+                talkerDisplayName: "羊毛交流群",
+                talkerCategory: .group,
+                senderUsername: "u1",
+                senderDisplayName: "群友A",
+                sortSeq: 20,
+                serverID: 20,
+                createTime: baseDate.addingTimeInterval(60),
+                msgType: 1,
+                textContent: "早安大家"
+            ),
+            WeChatDecodedMessage(
+                sourceMessageID: "wx:\(talker):30",
+                talker: talker,
+                talkerDisplayName: "羊毛交流群",
+                talkerCategory: .group,
+                senderUsername: "u2",
+                senderDisplayName: "群友B",
+                sortSeq: 30,
+                serverID: 30,
+                createTime: baseDate.addingTimeInterval(300),
+                msgType: 1,
+                textContent: "【交通银行】周五大润发满100立减20元券开抢"
+            ),
+            WeChatDecodedMessage(
+                sourceMessageID: "wx:\(talker):40",
+                talker: talker,
+                talkerDisplayName: "羊毛交流群",
+                talkerCategory: .group,
+                senderUsername: "u3",
+                senderDisplayName: "群友C",
+                sortSeq: 40,
+                serverID: 40,
+                createTime: baseDate.addingTimeInterval(600),
+                msgType: 1,
+                textContent: "【招商银行】触发失败测试活动"
+            ),
+            WeChatDecodedMessage(
+                sourceMessageID: "wx:\(talker):50",
+                talker: talker,
+                talkerDisplayName: "羊毛交流群",
+                talkerCategory: .group,
+                senderUsername: "u4",
+                senderDisplayName: "群友D",
+                sortSeq: 50,
+                serverID: 50,
+                createTime: baseDate.addingTimeInterval(900),
+                msgType: 1,
+                textContent: "【中国银行】周末满500返30刷卡金"
+            )
+        ]
+
+        let summary = await engine.ingestWeChatReplay(
+            messages: messages,
+            account: nil,
+            accountID: accountID,
+            weChatConfig: WeChatSyncConfig(),
+            reader: reader,
+            rescanMode: .unscannedAndFailed,
+            settings: settings,
+            fallbackProviderName: "WXMock"
+        )
+
+        #expect(summary.totalBundles == 4)
+        #expect(summary.found == 2)
+        #expect(summary.failed == 1)
+        #expect(summary.wasCancelled == false)
+        #expect(await pipeline.state.observedRecall >= 1)
+
+        // Cursor must advance to 30 (strictly below failed sortSeq 40, NOT 50!)
+        let cursors = try await repo.loadWeChatCursors(accountID: accountID)
+        #expect(cursors[talker]?.lastSortSeq == 30)
+
+        // Stage-1 rejected bundle should carry stateAction == .reject in ScanLogEntry
+        let logs = try await repo.loadAllScanLogs(limit: 20)
+        let noiseLog = logs.first { $0.sourceMessageID == "wx:\(talker):20" }
+        #expect(noiseLog?.outcome == .notDeal)
+        #expect(noiseLog?.stateAction == .reject)
     }
 }
