@@ -11,6 +11,7 @@ public final class IOSDealStore {
     public static let appGroupIdentifier = DealRadarAppGroup.identifier
     private static let offloadSettingKey = "com.dealradar.ios.offloadAnalysisToMac"
     private static let regionFilterPrefix = "com.dealradar.ios.regionFilter"
+    private static let sortOrderKey = "com.dealradar.ios.sortOrder"
 
     // MARK: - SQL-Pushed Reactive Projections (Zero Full [DealItem] In-Memory List)
 
@@ -56,9 +57,10 @@ public final class IOSDealStore {
             }
         }
     }
-    public var sortOrder: DealSortOrder = .newest {
+    public var sortOrder: DealSortOrder = SortOrderStore.load(key: IOSDealStore.sortOrderKey) {
         didSet {
             if oldValue != sortOrder {
+                SortOrderStore.save(sortOrder, key: Self.sortOrderKey)
                 restartRewardsObservation(debounced: false)
                 restartCampaignsObservation(debounced: false)
             }

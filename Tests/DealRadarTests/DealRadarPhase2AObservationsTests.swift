@@ -295,4 +295,59 @@ struct DealRadarPhase2AObservationsTests {
         )
         #expect(expiringRows.map(\.id) == [olderButExpiringSoon.id, newerWithLaterExpiry.id])
     }
+
+    @Test("SortOrderStore persists user preference with .newest default and MenuBar highlights honor sortOrder")
+    func testSortOrderPersistenceAndMenuBarOrdering() async throws {
+        let suiteName = "com.dealradar.test.sortOrder.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let key = "sortOrder"
+        #expect(SortOrderStore.load(key: key, defaults: defaults) == .newest)
+
+        SortOrderStore.save(.expiringSoon, key: key, defaults: defaults)
+        #expect(SortOrderStore.load(key: key, defaults: defaults) == .expiringSoon)
+
+        SortOrderStore.save(.newest, key: key, defaults: defaults)
+        #expect(SortOrderStore.load(key: key, defaults: defaults) == .newest)
+
+        defaults.set("invalid_order", forKey: key)
+        #expect(SortOrderStore.load(key: key, defaults: defaults) == .newest)
+
+        let (repo, dir) = try makeTempRepository()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let olderReward = DealItem(
+            offerKind: .reward,
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "较早发现的临期立减金",
+            benefitSummary: "10 元立减金",
+            expireTime: now.addingTimeInterval(6 * 3600),
+            lifecycle: .reward(.available),
+            discoveredAt: now.addingTimeInterval(-3600)
+        )
+        let newerCampaign = DealItem(
+            offerKind: .campaign,
+            issuerName: "建设银行",
+            domain: .bank,
+            title: "刚刚发现的月度达标活动",
+            benefitSummary: "满 5000 领 50 元",
+            expireTime: now.addingTimeInterval(15 * 24 * 3600),
+            lifecycle: .campaign(.inProgress),
+            discoveredAt: now
+        )
+
+        _ = try await repo.upsertLocalDeal(olderReward, origin: .localIngestion)
+        _ = try await repo.upsertLocalDeal(newerCampaign, origin: .localIngestion)
+
+        var newestStream = repo.observeMenuBarHighlights(limit: 5, nowProvider: { now }).makeAsyncIterator()
+        let newestRows = try #require(try await newestStream.next())
+        #expect(newestRows.map(\.id) == [newerCampaign.id, olderReward.id])
+
+        var expiringStream = repo.observeMenuBarHighlights(limit: 5, sortOrder: .expiringSoon, nowProvider: { now }).makeAsyncIterator()
+        let expiringRows = try #require(try await expiringStream.next())
+        #expect(expiringRows.map(\.id) == [olderReward.id, newerCampaign.id])
+    }
 }
