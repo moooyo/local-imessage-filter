@@ -39,6 +39,12 @@ struct IOSMileageTab: View {
                                     .foregroundStyle(.orange)
                                     .monospacedDigit()
                             }
+                        } else {
+                            LabeledContent("到期风险") {
+                                Label("近期无过期风险", systemImage: "checkmark.shield.fill")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.green)
+                            }
                         }
                     }
                 }
@@ -121,6 +127,7 @@ struct IOSMileageTab: View {
                     .contextMenu {
                         if store.directAPIEndpointCount(for: account.issuerName) > 0 {
                             Button("直连 API 刷新", systemImage: "bolt.horizontal.circle") {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 Task { await store.silentRefreshMileageAccount(account.id) }
                             }
                             .disabled(store.refreshingMileageAccountID == account.id || store.isBatchRefreshingMileage)
@@ -151,9 +158,15 @@ struct IOSMileageTab: View {
                         Text("一键添加国内三大航 + 吉祥航空，拍照/截屏核对里程余额并追踪到期提醒。")
                     } actions: {
                         Button("一键添加三大航 + 吉祥") {
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
                             store.seedDomesticFourAirlines()
                         }
                         .buttonStyle(.glassProminent)
+
+                        Button("自定义添加航司") {
+                            showAddSheet = true
+                        }
+                        .buttonStyle(.bordered)
                     }
                 }
             }
