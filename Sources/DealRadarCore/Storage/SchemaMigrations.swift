@@ -12,6 +12,7 @@ public enum SchemaMigrations {
     public static let v7MigrationID = "v7_wechat_cursor_baseline_backfill"
     public static let v8MigrationID = "v8_deal_region_scope_and_scanlog_index"
     public static let v9MigrationID = "v9_mileage_qualifying_segments"
+    public static let v10MigrationID = "v10_transaction_channels_and_window_index"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -96,6 +97,9 @@ public enum SchemaMigrations {
             ALTER TABLE mileage_accounts
             ADD COLUMN qualifying_miles REAL NOT NULL DEFAULT 0 CHECK (qualifying_miles >= 0);
             """)
+        }
+        migrator.registerMigration(v10MigrationID, foreignKeyChecks: .deferred) { db in
+            try db.execute(sql: v10TransactionChannelsSchemaSQL)
         }
         return migrator
     }
@@ -874,5 +878,55 @@ public enum SchemaMigrations {
         ck_system_fields    BLOB,
         updated_at          REAL NOT NULL
     );
+    """
+
+    public static let v10TransactionChannelsSchemaSQL = """
+    -- ========================================================================
+    -- 21. Expanded Retail Payment Channels & Sliding-Window Index
+    -- ========================================================================
+    CREATE TABLE transaction_events_v10 (
+        id                  TEXT PRIMARY KEY,
+        issuer_name         TEXT NOT NULL,
+        card_last4          TEXT,
+        card_kind           TEXT NOT NULL DEFAULT 'unknown'
+                            CHECK (card_kind IN ('credit', 'debit', 'unknown')),
+        matched_card_id     TEXT REFERENCES user_cards(id) ON DELETE SET NULL,
+        transaction_time    REAL NOT NULL,
+        amount              REAL NOT NULL CHECK (amount >= 0),
+        currency            TEXT NOT NULL DEFAULT 'CNY',
+        direction           TEXT NOT NULL CHECK (direction IN ('debit', 'refund', 'reversal')),
+        channel             TEXT NOT NULL DEFAULT 'unknown'
+                            CHECK (channel IN (
+                                'wechatPay', 'alipay', 'unionPay', 'applePay',
+                                'jdPay', 'meituanPay', 'douyinPay',
+                                'pos', 'online', 'unknown'
+                            )),
+        merchant_name       TEXT,
+        source_message_id   TEXT NOT NULL UNIQUE,
+        dedup_hash          TEXT NOT NULL,
+        sanitized_snippet   TEXT NOT NULL DEFAULT '',
+        confidence          REAL NOT NULL DEFAULT 0.95,
+        extraction_method   TEXT NOT NULL DEFAULT 'deterministic'
+                            CHECK (extraction_method IN ('deterministic', 'onDeviceLLM', 'manual')),
+        created_at          REAL NOT NULL
+    );
+
+    INSERT INTO transaction_events_v10 (
+        id, issuer_name, card_last4, card_kind, matched_card_id, transaction_time,
+        amount, currency, direction, channel, merchant_name, source_message_id,
+        dedup_hash, sanitized_snippet, confidence, extraction_method, created_at
+    )
+    SELECT
+        id, issuer_name, card_last4, card_kind, matched_card_id, transaction_time,
+        amount, currency, direction, channel, merchant_name, source_message_id,
+        dedup_hash, sanitized_snippet, confidence, extraction_method, created_at
+    FROM transaction_events;
+
+    DROP TABLE transaction_events;
+    ALTER TABLE transaction_events_v10 RENAME TO transaction_events;
+
+    CREATE INDEX idx_txn_dedup_hash     ON transaction_events(dedup_hash);
+    CREATE INDEX idx_txn_issuer_time    ON transaction_events(issuer_name, transaction_time DESC);
+    CREATE INDEX idx_txn_sliding_window ON transaction_events(direction, currency, transaction_time);
     """
 }

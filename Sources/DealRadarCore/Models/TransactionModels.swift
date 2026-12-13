@@ -37,6 +37,9 @@ public enum PaymentChannel: String, Codable, CaseIterable, Hashable, Sendable {
     case alipay
     case unionPay
     case applePay
+    case jdPay
+    case meituanPay
+    case douyinPay
     case pos
     case online
     case unknown
@@ -47,6 +50,9 @@ public enum PaymentChannel: String, Codable, CaseIterable, Hashable, Sendable {
         case .alipay: "支付宝"
         case .unionPay: "云闪付"
         case .applePay: "Apple Pay"
+        case .jdPay: "京东支付"
+        case .meituanPay: "美团支付"
+        case .douyinPay: "抖音支付"
         case .pos: "POS 刷卡"
         case .online: "线上支付"
         case .unknown: "其他渠道"
@@ -60,6 +66,9 @@ public enum PaymentChannel: String, Codable, CaseIterable, Hashable, Sendable {
         case .alipay: "支付宝"
         case .unionPay: "云闪付"
         case .applePay: "Apple Pay"
+        case .jdPay: "京东支付"
+        case .meituanPay: "美团支付"
+        case .douyinPay: "抖音支付"
         case .pos, .online, .unknown: nil
         }
     }

@@ -101,11 +101,36 @@ public enum TransactionCampaignMatcher {
                 }
             }
 
-            // Card kind filter.
+            // Card kind filter: reject explicit mismatches (e.g. debit card on credit-only campaign),
+            // while allowing `.unknown` SMS card kind through as `.pendingConfirm` when no contradictory
+            // card is registered for this issuer, avoiding silent drops on terse bank SMS.
+            var forcePendingDueToAmbiguity = false
             if !rules.allowedCardKinds.isEmpty {
-                guard effectiveCardKind != .unknown,
-                      rules.allowedCardKinds.contains(effectiveCardKind) else {
-                    continue
+                if effectiveCardKind == .unknown {
+                    let issuerCards = userCards.filter {
+                        $0.isActive && IssuerRegistry.canonicalName(for: $0.issuerName) == canonicalTxnIssuer
+                    }
+                    let allContradictory = !issuerCards.isEmpty && issuerCards.allSatisfy {
+                        $0.cardKind != .unknown && !rules.allowedCardKinds.contains($0.cardKind)
+                    }
+                    guard !allContradictory else { continue }
+                    forcePendingDueToAmbiguity = true
+                } else {
+                    guard rules.allowedCardKinds.contains(effectiveCardKind) else { continue }
+                }
+            }
+
+            // Multi-card ambiguity guard: if SMS omitted cardLast4 and the user owns 2+ active cards
+            // with distinct last-4s at this issuer, never auto-apply without confirmation.
+            if transaction.cardLast4 == nil {
+                let activeLast4s = Set(
+                    userCards
+                        .filter { $0.isActive && IssuerRegistry.canonicalName(for: $0.issuerName) == canonicalTxnIssuer }
+                        .map(\.cardLast4)
+                        .filter { !$0.isEmpty }
+                )
+                if activeLast4s.count >= 2 {
+                    forcePendingDueToAmbiguity = true
                 }
             }
 
@@ -162,7 +187,15 @@ public enum TransactionCampaignMatcher {
                 }
             }
 
-            // Idempotency check against existing matches: (transactionID, dealID, periodKey) and dedupHash.
+            // Idempotency check against existing matches: (transactionID, dealID, periodKey), dedupHash,
+            // and 120s sliding-window same-delta guard (prevents cross-minute-boundary double counting
+            // when a bank SMS at 14:01:59 and payment SMS at 14:02:01 straddle a fixed bucket).
+            let expectedMagnitude: Double = switch campaign.progressUnit {
+            case .cny, .usd: transaction.amount
+            case .count: 1.0
+            case .points, .checklist: 0.0
+            }
+            let expectedSignedDelta = transaction.direction.isNegative ? -expectedMagnitude : expectedMagnitude
             let alreadyMatched = existingMatches.contains { record in
                 guard record.dealID == deal.id && record.periodKey == eventPeriodKey else {
                     return false
@@ -174,6 +207,12 @@ public enum TransactionCampaignMatcher {
                    !existingHash.isEmpty,
                    !transaction.dedupHash.isEmpty,
                    existingHash == transaction.dedupHash {
+                    return true
+                }
+                // Sliding-window cross-channel duplicate guard (only for exact same amount/sign within 120s)
+                if campaign.progressUnit != .count,
+                   abs(record.deltaValue - expectedSignedDelta) < 0.005,
+                   abs(record.matchedAt.timeIntervalSince(transaction.transactionTime)) <= 120.0 {
                     return true
                 }
                 return false
@@ -197,19 +236,16 @@ public enum TransactionCampaignMatcher {
             }
 
             // Signed delta computation.
-            let magnitude: Double = switch campaign.progressUnit {
-            case .cny, .usd: transaction.amount
-            case .count: 1.0
-            case .points, .checklist: 0.0
-            }
+            let magnitude = expectedMagnitude
             guard magnitude > 0 else { continue }
 
-            let deltaValue = transaction.direction.isNegative ? -magnitude : magnitude
+            let deltaValue = expectedSignedDelta
 
             // Determine recommended status according to AutoProgressMode, per-campaign rules, and safety guards.
             let recommendedStatus: TransactionMatchStatus = {
-                // Restricted-merchant / MCC-gated campaigns ALWAYS require explicit user confirmation.
-                if rules.requiresManualConfirm {
+                // Restricted-merchant / MCC-gated campaigns or ambiguous card-kind/multi-card matches
+                // ALWAYS require explicit user confirmation.
+                if rules.requiresManualConfirm || forcePendingDueToAmbiguity {
                     return .pendingConfirm
                 }
                 let allowAutoApply = (mode == .autoApply || rules.autoApply)
@@ -399,6 +435,15 @@ public enum TransactionCampaignMatcher {
         if combined.range(of: #"(Apple\s*Pay|苹果支付)"#, options: [.regularExpression, .caseInsensitive]) != nil {
             rules.allowedChannels.insert(.applePay)
         }
+        if combined.range(of: #"(京东支付|京东白条|使用京东支付)"#, options: .regularExpression) != nil {
+            rules.allowedChannels.insert(.jdPay)
+        }
+        if combined.range(of: #"(美团支付|美团月付|使用美团支付)"#, options: .regularExpression) != nil {
+            rules.allowedChannels.insert(.meituanPay)
+        }
+        if combined.range(of: #"(抖音支付|使用抖音支付|抖音还款)"#, options: .regularExpression) != nil {
+            rules.allowedChannels.insert(.douyinPay)
+        }
 
         // 3. Card kind constraints.
         let mentionsCredit = combined.contains("信用卡") || combined.contains("贷记卡")
@@ -457,7 +502,7 @@ public enum TransactionCampaignMatcher {
 
     // MARK: - Helpers
 
-    private static func resolveCard(
+    public static func resolveCard(
         issuerName: String,
         cardLast4: String?,
         userCards: [UserCard]

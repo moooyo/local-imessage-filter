@@ -1753,16 +1753,160 @@ public actor DealRepository {
         broadcast(.walletChanged)
     }
 
-    @discardableResult
-    public func insertTransactionEventIfNew(_ event: TransactionEvent) async throws -> Bool {
-        let inserted = try await dbPool.write { db -> Bool in
+    public enum TransactionUpsertStatus: Sendable, Equatable {
+        case inserted
+        case mergedIntoExisting
+        case duplicateSourceMessage
+    }
+
+    /// Inserts a local `TransactionEvent` or merges/enriches an existing paired alert within a sliding time window
+    /// (default `±120s`), eliminating fixed 2-minute bucket boundary misses when bank SMS and payment-platform SMS
+    /// arrive straddling a minute boundary (e.g., `14:01:59` vs `14:02:01`), and populates `matched_card_id`.
+    public func upsertTransactionEventSlidingWindow(
+        _ event: TransactionEvent,
+        resolvedCardID: UUID? = nil,
+        windowSeconds: TimeInterval = 120
+    ) async throws -> (event: TransactionEvent, status: TransactionUpsertStatus) {
+        let outcome: (event: TransactionEvent, status: TransactionUpsertStatus) = try await dbPool.write { db in
+            // 1. Exact sourceMessageID idempotency
+            if let existingRow = try TransactionEventRow.fetchOne(
+                db,
+                sql: "SELECT * FROM transaction_events WHERE source_message_id = ?",
+                arguments: [event.sourceMessageID]
+            ) {
+                return (Self.hydrateTransactionEvent(existingRow), .duplicateSourceMessage)
+            }
+
+            // 2. Sliding-window lookup for paired alerts (same amount/currency/direction within ±windowSeconds)
+            let lowTime = event.transactionTime.timeIntervalSince1970 - windowSeconds
+            let highTime = event.transactionTime.timeIntervalSince1970 + windowSeconds
+            let candidates = try TransactionEventRow.fetchAll(
+                db,
+                sql: """
+                SELECT * FROM transaction_events
+                WHERE transaction_time BETWEEN ? AND ?
+                  AND UPPER(currency) = UPPER(?)
+                  AND direction = ?
+                  AND ABS(amount - ?) < 0.005
+                ORDER BY ABS(transaction_time - ?) ASC
+                """,
+                arguments: [
+                    lowTime,
+                    highTime,
+                    event.currency,
+                    event.direction.rawValue,
+                    event.amount,
+                    event.transactionTime.timeIntervalSince1970
+                ]
+            )
+
+            let incomingCanonical = IssuerRegistry.canonicalName(for: event.issuerName)
+            let incomingDomain = IssuerRegistry.matchKnownIssuer(rawIssuer: incomingCanonical)?.domain
+
+            if let pairedRow = candidates.first(where: { candidate in
+                let candCanonical = IssuerRegistry.canonicalName(for: candidate.issuerName)
+                let candDomain = IssuerRegistry.matchKnownIssuer(rawIssuer: candCanonical)?.domain
+                let candChannel = PaymentChannel(rawValue: candidate.channel) ?? .unknown
+
+                // Case A: Same canonical issuer and compatible cardLast4 (nil matches anything; both non-nil must match)
+                if candCanonical == incomingCanonical {
+                    if let c4 = candidate.cardLast4, let i4 = event.cardLast4, !c4.isEmpty, !i4.isEmpty, c4 != i4 {
+                        return false
+                    }
+                    return true
+                }
+
+                // Case B: Paired bank/cardNetwork SMS + payment-platform SMS (e.g., 招商银行 + 支付宝 / 微信支付 / 京东支付)
+                let isBankAndPaymentPair = (
+                    (candDomain == .bank || candDomain == .cardNetwork) && incomingDomain == .payment
+                ) || (
+                    candDomain == .payment && (incomingDomain == .bank || incomingDomain == .cardNetwork)
+                )
+                guard isBankAndPaymentPair else { return false }
+
+                if let c4 = candidate.cardLast4, let i4 = event.cardLast4, !c4.isEmpty, !i4.isEmpty, c4 != i4 {
+                    return false
+                }
+                // If both carry specific payment channels, they must agree
+                if candChannel.canonicalPaymentIssuerName != nil,
+                   event.channel.canonicalPaymentIssuerName != nil,
+                   candChannel != event.channel {
+                    return false
+                }
+                return true
+            }) {
+                // Merge & enrich the paired row while keeping its original `id`, `source_message_id`, and `dedup_hash`
+                let existing = Self.hydrateTransactionEvent(pairedRow)
+                let candCanonical = IssuerRegistry.canonicalName(for: existing.issuerName)
+                let candDomain = IssuerRegistry.matchKnownIssuer(rawIssuer: candCanonical)?.domain
+
+                let mergedIssuer: String = {
+                    if candDomain == .payment && (incomingDomain == .bank || incomingDomain == .cardNetwork) {
+                        return event.issuerName
+                    }
+                    return existing.issuerName
+                }()
+                let mergedLast4 = (existing.cardLast4?.isEmpty == false) ? existing.cardLast4 : event.cardLast4
+                let mergedCardKind: CardKind = existing.cardKind != .unknown ? existing.cardKind : event.cardKind
+                let mergedChannel: PaymentChannel = {
+                    if existing.channel.canonicalPaymentIssuerName != nil { return existing.channel }
+                    if event.channel.canonicalPaymentIssuerName != nil { return event.channel }
+                    if existing.channel != .unknown { return existing.channel }
+                    return event.channel
+                }()
+                let mergedMerchant: String? = {
+                    if let m = existing.merchantName, !m.isEmpty { return m }
+                    return event.merchantName
+                }()
+                let mergedTime = min(existing.transactionTime, event.transactionTime)
+                let mergedConfidence = max(existing.confidence, event.confidence)
+                let mergedCardID = pairedRow.matchedCardID ?? resolvedCardID
+
+                try db.execute(
+                    sql: """
+                    UPDATE transaction_events
+                    SET issuer_name = ?,
+                        card_last4 = ?,
+                        card_kind = ?,
+                        transaction_time = ?,
+                        channel = ?,
+                        merchant_name = ?,
+                        matched_card_id = ?,
+                        confidence = ?
+                    WHERE id = ?
+                    """,
+                    arguments: [
+                        mergedIssuer,
+                        mergedLast4,
+                        mergedCardKind.rawValue,
+                        mergedTime.timeIntervalSince1970,
+                        mergedChannel.rawValue,
+                        mergedMerchant,
+                        mergedCardID?.uuidString,
+                        mergedConfidence,
+                        existing.id.uuidString
+                    ]
+                )
+
+                var enriched = existing
+                enriched.issuerName = mergedIssuer
+                enriched.cardLast4 = mergedLast4
+                enriched.cardKind = mergedCardKind
+                enriched.transactionTime = mergedTime
+                enriched.channel = mergedChannel
+                enriched.merchantName = mergedMerchant
+                enriched.confidence = mergedConfidence
+                return (enriched, .mergedIntoExisting)
+            }
+
+            // 3. Insert fresh transaction event with resolved `matched_card_id`
             try db.execute(
                 sql: """
                 INSERT OR IGNORE INTO transaction_events (
                     id, issuer_name, card_last4, card_kind, transaction_time, amount,
-                    currency, direction, channel, merchant_name, source_message_id,
+                    currency, direction, channel, merchant_name, matched_card_id, source_message_id,
                     dedup_hash, sanitized_snippet, confidence, extraction_method, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 arguments: [
                     event.id.uuidString,
@@ -1775,6 +1919,7 @@ public actor DealRepository {
                     event.direction.rawValue,
                     event.channel.rawValue,
                     event.merchantName,
+                    resolvedCardID?.uuidString,
                     event.sourceMessageID,
                     event.dedupHash,
                     event.sanitizedSnippet,
@@ -1783,12 +1928,39 @@ public actor DealRepository {
                     Date().timeIntervalSince1970
                 ]
             )
-            return db.changesCount > 0
+            return (event, db.changesCount > 0 ? .inserted : .duplicateSourceMessage)
         }
-        if inserted {
+
+        if outcome.status != .duplicateSourceMessage {
             broadcast(.transactionsChanged)
         }
-        return inserted
+        return outcome
+    }
+
+    @discardableResult
+    public func insertTransactionEventIfNew(_ event: TransactionEvent) async throws -> Bool {
+        let result = try await upsertTransactionEventSlidingWindow(event)
+        return result.status == .inserted
+    }
+
+    private static func hydrateTransactionEvent(_ row: TransactionEventRow) -> TransactionEvent {
+        TransactionEvent(
+            id: row.id,
+            issuerName: row.issuerName,
+            cardLast4: row.cardLast4,
+            cardKind: CardKind(rawValue: row.cardKind) ?? .unknown,
+            transactionTime: row.transactionTime,
+            amount: row.amount,
+            currency: row.currency,
+            direction: TransactionDirection(rawValue: row.direction) ?? .debit,
+            channel: PaymentChannel(rawValue: row.channel) ?? .unknown,
+            merchantName: row.merchantName,
+            sourceMessageID: row.sourceMessageID,
+            dedupHash: row.dedupHash,
+            sanitizedSnippet: row.sanitizedSnippet,
+            confidence: row.confidence,
+            extractionMethod: TransactionExtractionMethod(rawValue: row.extractionMethod) ?? .deterministic
+        )
     }
 
     public func loadRecentTransactionEvents(limit: Int = 300) async throws -> [TransactionEvent] {
@@ -1797,25 +1969,23 @@ public actor DealRepository {
                 .order(TransactionEventRow.CodingKeys.transactionTime.desc)
                 .limit(limit)
                 .fetchAll(db)
-            return rows.map {
-                TransactionEvent(
-                    id: $0.id,
-                    issuerName: $0.issuerName,
-                    cardLast4: $0.cardLast4,
-                    cardKind: CardKind(rawValue: $0.cardKind) ?? .unknown,
-                    transactionTime: $0.transactionTime,
-                    amount: $0.amount,
-                    currency: $0.currency,
-                    direction: TransactionDirection(rawValue: $0.direction) ?? .debit,
-                    channel: PaymentChannel(rawValue: $0.channel) ?? .unknown,
-                    merchantName: $0.merchantName,
-                    sourceMessageID: $0.sourceMessageID,
-                    dedupHash: $0.dedupHash,
-                    sanitizedSnippet: $0.sanitizedSnippet,
-                    confidence: $0.confidence,
-                    extractionMethod: TransactionExtractionMethod(rawValue: $0.extractionMethod) ?? .deterministic
-                )
-            }
+            return rows.map(Self.hydrateTransactionEvent)
+        }
+    }
+
+    public func loadTransactionEvents(since startDate: Date, limit: Int = 2000) async throws -> [TransactionEvent] {
+        try await dbPool.read { db in
+            let rows = try TransactionEventRow.fetchAll(
+                db,
+                sql: """
+                SELECT * FROM transaction_events
+                WHERE transaction_time >= ?
+                ORDER BY transaction_time ASC
+                LIMIT ?
+                """,
+                arguments: [startDate.timeIntervalSince1970, limit]
+            )
+            return rows.map(Self.hydrateTransactionEvent)
         }
     }
 

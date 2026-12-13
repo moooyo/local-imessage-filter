@@ -121,6 +121,24 @@ extension DealStore {
                     return
                 }
 
+                scanProgress = ScanProgress(total: messages.count, completed: 0, newlyFound: 0, isPaused: false, statusLabel: "正在本地回扫动账短信…")
+
+                // Strictly local (<1ms/msg) historical transaction backfill runs before AI offer scanning
+                // so previously received spend/refund SMS also populate sliding-window transactions & progress matches.
+                let txnBatch = messages.map {
+                    RawTransactionMessage(
+                        sender: $0.sender,
+                        text: $0.text,
+                        receivedAt: $0.date,
+                        sourceMessageID: $0.sourceMessageID,
+                        rowID: $0.rowID
+                    )
+                }
+                _ = await transactionIngestion.ingestMessagesBatch(
+                    txnBatch,
+                    mode: settings.transactionAutoProgressMode
+                )
+
                 scanProgress = ScanProgress(total: messages.count, completed: 0, newlyFound: 0, isPaused: false, statusLabel: "正在扫描")
 
                 var foundCount = 0

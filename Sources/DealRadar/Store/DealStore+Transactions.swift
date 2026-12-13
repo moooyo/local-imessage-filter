@@ -26,81 +26,128 @@ extension DealStore {
     /// and never syncs raw transaction records to CloudKit — only confirmed aggregate campaign progress syncs.
     @discardableResult
     public func ingestTransactionFromMessage(_ message: IncomingMessage) async -> Int {
-        guard TransactionExtractorService.isCandidateTransactionMessage(sender: message.sender, text: message.text),
-              let event = TransactionExtractorService.extract(
-                sender: message.sender,
-                text: message.text,
-                receivedAt: message.date,
-                sourceMessageID: message.sourceMessageID
-              ) else {
-            return 0
-        }
-
-        let inserted = (try? await repository.insertTransactionEventIfNew(event)) ?? false
-        guard inserted else { return 0 }
-
-        let activeDeals = (try? await repository.loadAllDeals()) ?? []
-        let existingMatches = (try? await repository.loadTransactionMatches()) ?? []
-        let proposals = TransactionCampaignMatcher.match(
-            transaction: event,
-            against: activeDeals,
-            userCards: userCards,
-            existingMatches: existingMatches,
-            mode: .pendingConfirm
+        let raw = RawTransactionMessage(
+            sender: message.sender,
+            text: message.text,
+            receivedAt: message.date,
+            sourceMessageID: message.sourceMessageID,
+            rowID: message.rowID
         )
-        guard !proposals.isEmpty else { return 0 }
+        let summary = await transactionIngestion.ingestMessage(
+            raw,
+            mode: settings.transactionAutoProgressMode
+        )
 
-        var appliedCount = 0
-        var pendingCount = 0
+        if summary.appliedMatchCount > 0 {
+            showToast("动账自动更新 \(summary.appliedMatchCount) 个活动进度")
+        } else if summary.pendingMatchCount > 0 {
+            showToast("检测到 \(summary.pendingMatchCount) 条待确认动账进度")
+        }
+        return summary.totalProposalCount
+    }
 
-        for proposal in proposals {
-            let record = TransactionMatchRecord(
-                transactionID: event.id,
-                dealID: proposal.dealID,
-                periodKey: proposal.periodKey,
-                deltaValue: proposal.deltaValue,
-                unit: proposal.unit,
-                status: proposal.recommendedStatus,
-                matchedAt: event.transactionTime,
-                reason: proposal.reason,
-                transactionDedupHash: event.dedupHash
-            )
+    /// Backfills local transaction events & campaign progress proposals from the last `days` of macOS Messages.
+    /// Runs strictly locally (<1ms/msg) with zero AI or network calls.
+    public func backfillTransactionsFromMessages(days: Int = 30) {
+        guard permissionStatus == .authorized else {
+            globalErrorBanner = "未获得「完全磁盘访问权限」，无法读取 macOS 信息进行动账回扫。"
+            return
+        }
+        guard !isBackfillingTransactions else { return }
 
-            if proposal.recommendedStatus == .applied {
-                var noteParts: [String] = []
-                if event.direction.isNegative { noteParts.append(event.direction.displayName) }
-                noteParts.append(event.issuerName)
-                if let last4 = event.cardLast4 { noteParts.append("*\(last4)") }
-                if event.channel != .unknown { noteParts.append(event.channel.displayName) }
-                if let merchant = event.merchantName, !merchant.isEmpty { noteParts.append(merchant) }
+        isBackfillingTransactions = true
+        lastTransactionBackfillSummary = "正在本地扫描近 \(days) 天动账短信…"
+        let mode = settings.transactionAutoProgressMode
 
-                if let res = try? await repository.appendProgressDeltaReturningEvent(
-                    dealID: proposal.dealID,
-                    signedDelta: proposal.deltaValue,
-                    effectiveAt: event.transactionTime,
-                    origin: proposal.deltaValue < 0 ? .transactionReversalDelta : .autoTransactionDelta,
-                    transactionEventID: event.id,
-                    note: noteParts.joined(separator: " · "),
-                    sourceLabel: proposal.deltaValue < 0 ? "自动冲正" : "自动入账",
-                    changeOrigin: .localTransaction
-                ) {
-                    try? await repository.upsertTransactionMatch(record, progressEventID: res.event.id)
-                    appliedCount += 1
+        Task { [weak self, messagesReader, transactionIngestion] in
+            guard let self else { return }
+            defer { self.isBackfillingTransactions = false }
+
+            let endDate = Date()
+            let clampedDays = max(1, min(365, days))
+            let startDate = Calendar.current.date(byAdding: .day, value: -clampedDays, to: endDate)
+                ?? endDate.addingTimeInterval(-Double(clampedDays) * 86400)
+
+            do {
+                let messages = try await messagesReader.fetchMessagesAsync(from: startDate, to: endDate, limit: 200_000)
+                let rawBatch = messages.map {
+                    RawTransactionMessage(
+                        sender: $0.sender,
+                        text: $0.text,
+                        receivedAt: $0.date,
+                        sourceMessageID: $0.sourceMessageID,
+                        rowID: $0.rowID
+                    )
                 }
-            } else if proposal.recommendedStatus == .pendingConfirm {
-                try? await repository.upsertTransactionMatch(record)
-                pendingCount += 1
+                let summary = await transactionIngestion.ingestMessagesBatch(rawBatch, mode: mode)
+                let text = Self.formatBackfillSummary(summary, days: clampedDays)
+                self.lastTransactionBackfillSummary = text
+                self.showToast(text)
+            } catch {
+                let errText = "动账回扫失败：\(error.localizedDescription)"
+                self.lastTransactionBackfillSummary = errText
+                self.showToast(errText)
             }
         }
+    }
 
-        try? await repository.saveLastTransactionRowID(message.rowID)
-
-        if appliedCount > 0 {
-            showToast("动账自动更新 \(appliedCount) 个活动进度")
-        } else if pendingCount > 0 {
-            showToast("检测到 \(pendingCount) 条待确认动账进度")
+    /// Re-evaluates already-ingested local transactions from the last `days` days against current active campaigns
+    /// (or a single campaign), without re-reading Messages `chat.db`.
+    public func reEvaluateRecentTransactions(days: Int = 30, targetDealID: UUID? = nil, silentIfEmpty: Bool = false) {
+        let mode = settings.transactionAutoProgressMode
+        Task { [weak self, transactionIngestion] in
+            guard let self else { return }
+            let summary = await transactionIngestion.reEvaluateRecentTransactions(
+                days: days,
+                targetDealID: targetDealID,
+                mode: mode
+            )
+            if summary.totalProposalCount > 0 {
+                let msg = Self.formatReEvaluationSummary(summary)
+                if targetDealID == nil {
+                    self.lastTransactionBackfillSummary = msg
+                }
+                self.showToast(msg)
+            } else if !silentIfEmpty {
+                let msg = "已重算近 \(days) 天 \(summary.scannedCount) 条本地动账，无新增匹配"
+                if targetDealID == nil {
+                    self.lastTransactionBackfillSummary = msg
+                }
+                self.showToast(msg)
+            }
         }
-        return proposals.count
+    }
+
+    public func setTransactionAutoProgressMode(_ mode: AutoProgressMode) {
+        updateSettings { $0.transactionAutoProgressMode = mode }
+        showToast(mode == .autoApply ? "已开启高置信度动账自动入账" : "已切换为动账先待确认模式")
+    }
+
+    private static func formatBackfillSummary(_ s: TransactionIngestionSummary, days: Int) -> String {
+        var parts = ["近 \(days) 天扫描 \(s.scannedCount) 条短信，识别 \(s.extractedCount) 笔动账"]
+        if s.mergedCount > 0 {
+            parts.append("合并双提醒 \(s.mergedCount) 笔")
+        }
+        if s.appliedMatchCount > 0 {
+            parts.append("自动入账 \(s.appliedMatchCount) 条")
+        }
+        if s.pendingMatchCount > 0 {
+            parts.append("待确认 \(s.pendingMatchCount) 条")
+        } else if s.appliedMatchCount == 0 {
+            parts.append("无新增匹配")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func formatReEvaluationSummary(_ s: TransactionIngestionSummary) -> String {
+        var parts: [String] = ["重算本地动账"]
+        if s.appliedMatchCount > 0 {
+            parts.append("自动入账 \(s.appliedMatchCount) 条")
+        }
+        if s.pendingMatchCount > 0 {
+            parts.append("新增待确认 \(s.pendingMatchCount) 条")
+        }
+        return parts.joined(separator: " · ")
     }
 
     /// Confirms a pending transaction match and applies its delta to the target campaign via `DealRepository`.
@@ -123,24 +170,34 @@ extension DealStore {
         showToast("已忽略该条动账匹配")
     }
 
-    /// Updates per-campaign transaction auto-matching rules (card last-4, channel, min amount, auto-apply toggle).
+    /// Updates per-campaign transaction auto-matching rules (card last-4, channel, min amount, auto-apply toggle)
+    /// and immediately re-evaluates recent local transactions against this campaign.
     public func updateCampaignAutoMatchRules(_ dealID: UUID, rules: CampaignAutoMatchRules) {
         var sanitized = rules
         if sanitized.requiresManualConfirm {
             sanitized.autoApply = false
         }
-        Task { [repository] in
+        let mode = settings.transactionAutoProgressMode
+        Task { [weak self, repository, transactionIngestion] in
             guard var deal = await repository.loadDeal(id: dealID) else { return }
             var campaign = deal.campaign ?? CampaignDetails(rewardDescription: deal.benefitSummary)
             campaign.autoMatchRules = sanitized
             deal.campaign = campaign
             deal.userEdited = true
             _ = try? await repository.upsertLocalDeal(deal, origin: .localUser)
+            let summary = await transactionIngestion.reEvaluateRecentTransactions(
+                days: 30,
+                targetDealID: dealID,
+                mode: mode
+            )
+            if summary.totalProposalCount > 0 {
+                self?.showToast("规则已更新 · \(Self.formatReEvaluationSummary(summary))")
+            }
         }
         showToast("已更新动账匹配规则")
     }
 
-    /// Adds or updates a card in the strictly local "My Wallet" profile.
+    /// Adds or updates a card in the strictly local "My Wallet" profile and re-evaluates recent local transactions.
     public func saveUserCard(_ card: UserCard) {
         let canonical = IssuerRegistry.canonicalName(for: card.issuerName)
         var normalized = card
@@ -150,8 +207,13 @@ extension DealStore {
         } else {
             userCards.append(normalized)
         }
-        Task { [repository] in
+        let mode = settings.transactionAutoProgressMode
+        Task { [weak self, repository, transactionIngestion] in
             try? await repository.upsertUserCard(normalized)
+            let summary = await transactionIngestion.reEvaluateRecentTransactions(days: 30, mode: mode)
+            if summary.totalProposalCount > 0 {
+                self?.showToast("已保存卡片 · \(Self.formatReEvaluationSummary(summary))")
+            }
         }
         showToast("已保存卡片 \(normalized.issuerName) *\(normalized.cardLast4)")
     }

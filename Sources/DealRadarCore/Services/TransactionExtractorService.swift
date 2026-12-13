@@ -45,6 +45,7 @@ public enum TransactionExtractorService {
 
     private static let channelOnlyNames: Set<String> = [
         "微信支付", "微信", "财付通", "支付宝", "云闪付", "银联", "银联在线",
+        "京东支付", "网银在线", "美团支付", "抖音支付", "合众易宝",
         "网联", "快捷支付", "网上支付", "在线支付", "apple pay", "苹果支付", "pos"
     ]
 
@@ -98,7 +99,7 @@ public enum TransactionExtractorService {
     )
 
     private static let merchantAtVerbRegex = try! NSRegularExpression(
-        pattern: #"在([^，,。；;\n【】]{1,28}?)(?:消费|支出|付款|支付|退款|退货|交易)"#
+        pattern: #"在([^，,。；;\n【】]{1,28}?)(?:消费|支出|付款|支付(?![\-－/])|退款|退货|交易)"#
     )
 
     private static let merchantParenRegex = try! NSRegularExpression(
@@ -311,6 +312,9 @@ public enum TransactionExtractorService {
         case "微信支付": .wechatPay
         case "云闪付", "中国银联": .unionPay
         case "Apple Pay": .applePay
+        case "京东支付": .jdPay
+        case "美团支付": .meituanPay
+        case "抖音支付": .douyinPay
         default: nil
         }
 
@@ -478,6 +482,15 @@ public enum TransactionExtractorService {
         // Note: "网联" (NUCC) clears WeChat Pay / Alipay transactions, NOT UnionPay / Cloud QuickPass.
         if text.contains("云闪付") || text.contains("银联") || lowered.contains("unionpay") {
             return .unionPay
+        }
+        if text.contains("京东支付") || text.contains("京东白条") || text.contains("网银在线") || lowered.contains("jdpay") {
+            return .jdPay
+        }
+        if text.contains("美团支付") || text.contains("美团月付") || lowered.contains("meituanpay") {
+            return .meituanPay
+        }
+        if text.contains("抖音支付") || text.contains("字节跳动支付") || text.contains("合众易宝") || lowered.contains("douyinpay") {
+            return .douyinPay
         }
         if let platformFallback {
             return platformFallback
