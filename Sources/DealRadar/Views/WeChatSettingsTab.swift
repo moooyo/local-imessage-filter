@@ -18,7 +18,9 @@ struct WeChatSettingsTab: View {
     @State private var showClearCacheConfirm = false
 
     private var hasUnsavedCredentialChanges: Bool {
-        draftConfig.accountID != store.weChatConfig.accountID
+        let accountChanged = !store.weChatConfig.accountID.isEmpty
+            && draftConfig.accountID != store.weChatConfig.accountID
+        return accountChanged
             || draftConfig.dbKeyHex != store.weChatConfig.dbKeyHex
             || draftConfig.imageV2Key != store.weChatConfig.imageV2Key
             || draftConfig.imageXorKeyHex != store.weChatConfig.imageXorKeyHex

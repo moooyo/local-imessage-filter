@@ -483,5 +483,11 @@ struct DealRadarM4PolicyFeedbackAuditTests {
         """#.utf8)
         let ids = try CloudHTTPTransport.parseOpenAIModelIDs(from: json)
         #expect(ids == ["Qwen3.5-4B-8bit", "Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP"])
+
+        #expect(try CloudHTTPTransport.openAICompatibleModelsURL(from: "http://127.0.0.1:8000").absoluteString == "http://127.0.0.1:8000/v1/models")
+        #expect(try CloudHTTPTransport.openAICompatibleModelsURL(from: "http://127.0.0.1:8000/v1/").absoluteString == "http://127.0.0.1:8000/v1/models")
+        #expect(try CloudHTTPTransport.openAICompatibleModelsURL(from: "https://ark.cn-beijing.volces.com/api/v3").absoluteString == "https://ark.cn-beijing.volces.com/api/v3/models")
+        #expect(try CloudHTTPTransport.openAICompatibleModelsURL(from: "https://generativelanguage.googleapis.com/v1beta/openai").absoluteString == "https://generativelanguage.googleapis.com/v1beta/openai/models")
+        #expect(try CloudHTTPTransport.openAICompatibleModelsURL(from: "http://127.0.0.1:8000/v1/models").absoluteString == "http://127.0.0.1:8000/v1/models")
     }
 }

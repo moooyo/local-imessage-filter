@@ -229,7 +229,7 @@ private struct AIEngineSettingsTab: View {
                 }
                 .pickerStyle(.radioGroup)
                 .onChange(of: selectedMode) { _, newValue in
-                    if newValue == .cloudAPI && !store.settings.cloudPrivacyAcknowledged {
+                    if newValue == .cloudAPI && !store.settings.cloudPrivacyAcknowledged && !store.settings.isLocalOrLANEndpoint {
                         showCloudPrivacyAlert = true
                     } else {
                         store.updateSettings { $0.aiEngineMode = newValue }
@@ -409,17 +409,20 @@ private struct AIEngineSettingsTab: View {
                     }
 
                     if store.settings.cloudProvider == .openAICompatible && !discoveredModels.isEmpty {
+                        let hasCurrentModelInList = discoveredModels.contains(store.settings.cloudModel)
                         Picker("已发现模型", selection: Binding(
                             get: {
-                                discoveredModels.contains(store.settings.cloudModel)
-                                    ? store.settings.cloudModel
-                                    : (discoveredModels.first ?? "")
+                                hasCurrentModelInList ? store.settings.cloudModel : ""
                             },
                             set: { value in
                                 guard !value.isEmpty else { return }
                                 store.updateSettings { $0.cloudModel = value }
                             }
                         )) {
+                            if !hasCurrentModelInList {
+                                Text(store.settings.cloudModel.isEmpty ? "请选择模型…" : "自定义（\(store.settings.cloudModel)）")
+                                    .tag("")
+                            }
                             ForEach(discoveredModels, id: \.self) { modelID in
                                 Text(modelID).tag(modelID)
                             }
@@ -686,7 +689,6 @@ private struct AIEngineSettingsTab: View {
                     ? "已连接本机 oMLX，但当前未加载模型"
                     : "已发现本机 oMLX（\(models.count) 个模型）"
                 if switchToCloudMode {
-                    selectedMode = .cloudAPI
                     let preferred = models.contains(store.settings.cloudModel)
                         ? store.settings.cloudModel
                         : OMLXPreset.flagship35B.resolveModelID(from: models)
@@ -698,6 +700,7 @@ private struct AIEngineSettingsTab: View {
                         $0.cloudVisionStrategy = .ocrTextOnlyToCloud
                         $0.cloudConcurrency = min($0.clampedCloudConcurrency, 4)
                     }
+                    selectedMode = .cloudAPI
                     loadAPIKeyIfNeeded(for: .openAICompatible)
                 }
             } catch {
@@ -742,7 +745,6 @@ private struct AIEngineSettingsTab: View {
                 discoveredModels = liveModels
             }
             let chosenModel = preset.resolveModelID(from: liveModels)
-            selectedMode = .cloudAPI
             store.updateSettings {
                 $0.aiEngineMode = .cloudAPI
                 $0.cloudProvider = .openAICompatible
@@ -753,6 +755,7 @@ private struct AIEngineSettingsTab: View {
                 $0.cloudVisionStrategy = .ocrTextOnlyToCloud
                 $0.enableCascadeRouting = preset.enableCascade && store.appleAIStatus.isAvailable
             }
+            selectedMode = .cloudAPI
             loadAPIKeyIfNeeded(for: .openAICompatible)
             discoverySucceeded = !liveModels.isEmpty
             discoveryStatusMessage = liveModels.isEmpty

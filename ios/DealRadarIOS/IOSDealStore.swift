@@ -162,9 +162,13 @@ public final class IOSDealStore {
             notifications: self.notifications
         )
         if let snapshotURL = WidgetSnapshotStore.snapshotURL(appGroupIdentifier: Self.appGroupIdentifier) {
+            let sortOrderKey = Self.sortOrderKey
             self.widgetSubscriberTask = DealRepositorySubscribers.startWidgetSnapshotSubscriber(
                 repository: self.repository,
                 snapshotURL: snapshotURL,
+                sortOrderProvider: {
+                    SortOrderStore.load(key: sortOrderKey)
+                },
                 onSnapshotWritten: {
                     WidgetCenter.shared.reloadAllTimelines()
                 }
