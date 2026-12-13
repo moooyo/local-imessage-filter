@@ -1,37 +1,33 @@
 {
-  "avgLatencyMs" : 100.17680784705877,
+  "avgLatencyMs" : 86.00246814117641,
   "backend" : "cloudAPI:Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP(off)",
-  "batchCount" : 6,
+  "batchCount" : 8,
   "batchFallbackCount" : 0,
   "batchFallbackRate" : 0,
   "evaluatedCases" : 85,
   "fallbackItemCount" : 0,
   "fallbackItemRate" : 0,
-  "falseNegatives" : 0,
+  "falseNegatives" : 1,
   "falsePositiveIDs" : [
-    "neg_enrollment_receipt_49",
-    "neg_auto_credited_50",
-    "neg_auto_credited_51",
     "neg_points_burn_unseen_goods_59",
-    "wx_neg_unbranded_aum_ranking_75",
-    "wx_neg_group_name_no_bank_81"
+    "wx_neg_unbranded_aum_ranking_75"
   ],
-  "falsePositives" : 6,
-  "generatedAt" : "2026-12-13T15:27:54Z",
-  "hardNegativeRejectionRate" : 0.8181818181818182,
+  "falsePositives" : 2,
+  "generatedAt" : "2026-12-13T23:32:05Z",
+  "hardNegativeRejectionRate" : 0.9393939393939394,
   "infraErrorCount" : 0,
   "infraErrorIDs" : [
 
   ],
   "missedPositiveIDs" : [
-
+    "bank_zero_interest_cashback_38"
   ],
-  "p95LatencyMs" : 133.48671874999997,
+  "p95LatencyMs" : 146.31532929999997,
   "reportType" : "triage",
   "totalCases" : 85,
-  "triageF1" : 0.9454545454545454,
-  "triagePrecision" : 0.896551724137931,
-  "triageRecall" : 1,
-  "trueNegatives" : 27,
-  "truePositives" : 52
+  "triageF1" : 0.9714285714285713,
+  "triagePrecision" : 0.9622641509433962,
+  "triageRecall" : 0.9807692307692307,
+  "trueNegatives" : 31,
+  "truePositives" : 51
 }
