@@ -297,12 +297,13 @@ private struct DealDetailContentView: View {
     @ViewBuilder
     private func headerSection(for deal: DealItem) -> some View {
         Section {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 24)
                     Text("\(deal.issuerName) · \(deal.domain.displayName)")
-                        .font(.caption.weight(.semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     Spacer(minLength: 4)
                     HStack(spacing: 3) {
                         Image(systemName: deal.isRegionalScope ? "mappin.and.ellipse" : "globe.asia.australia")
@@ -315,6 +316,31 @@ private struct DealDetailContentView: View {
                     .padding(.vertical, 2)
                     .background((deal.isRegionalScope ? Color.indigo : Color.secondary).opacity(0.12), in: Capsule())
                 }
+
+                Text(deal.title)
+                    .font(.title3.weight(.bold))
+                    .lineSpacing(2)
+
+                if !deal.benefitSummary.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: deal.offerKind == .campaign ? "flag.fill" : "gift.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.accentColor)
+                        Text(deal.benefitSummary)
+                            .font(.subheadline.weight(.semibold))
+                            .monospacedDigit()
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.20), lineWidth: 0.75)
+                    )
+                }
+
                 let channel = deal.sourceChannelKind
                 let channelTint: Color = switch channel {
                 case .messages: .blue
@@ -338,13 +364,6 @@ private struct DealDetailContentView: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2.5)
                 .background(channelTint.opacity(0.12), in: Capsule())
-                Text(deal.title)
-                    .font(.title3.weight(.semibold))
-                if !deal.benefitSummary.isEmpty {
-                    Text(deal.benefitSummary)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
                 if let expire = deal.expireTime {
                     Label(
                         "截止：\(expire.formatted(date: .abbreviated, time: .shortened))",
@@ -1392,6 +1411,7 @@ private struct DealDetailContentView: View {
                 }
             } else {
                 Button {
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
                     store.markAsUsed(deal.id, offerKind: deal.offerKind)
                     dismiss()
                 } label: {
@@ -1423,6 +1443,7 @@ private struct DealDetailContentView: View {
 
     private func copyEntry(_ value: String, id: UUID, toast: String) {
         UIPasteboard.general.string = value
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
         store.showToast(toast)
         withAnimation(.snappy) {
             copiedEntryID = id
