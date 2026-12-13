@@ -314,12 +314,20 @@ enum CloudJSONSchemaSpec {
 }
 
 extension AIAnalyzerService {
-    static func resolveCloudAPIKey(for settings: AppSettings) -> String {
-        if settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint,
-           ProcessInfo.processInfo.environment["DEALRADAR_SKIP_KEYCHAIN_LAN"] == "1" {
-            return ProcessInfo.processInfo.environment["DEALRADAR_LAN_API_KEY"] ?? ""
+    public static func resolveCloudAPIKey(
+        for settings: AppSettings,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        keychainLoader: (CloudAPIProvider) -> String = KeychainService.loadAPIKey(for:)
+    ) -> String {
+        if let explicitKey = environment["DEALRADAR_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicitKey.isEmpty {
+            return explicitKey
         }
-        return KeychainService.loadAPIKey(for: settings.cloudProvider)
+        if settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint,
+           environment["DEALRADAR_SKIP_KEYCHAIN_LAN"] == "1" {
+            return (environment["DEALRADAR_LAN_API_KEY"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return keychainLoader(settings.cloudProvider)
     }
 
     // MARK: - Cloud / LAN AI Connection & Triage

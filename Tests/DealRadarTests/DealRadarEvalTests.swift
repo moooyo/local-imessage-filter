@@ -730,4 +730,161 @@ struct DealRadarEvalTests {
         #expect(outProps?[kCGImagePropertyGPSDictionary] == nil)
         #expect(outProps?[kCGImagePropertyTIFFDictionary] == nil)
     }
+
+    // MARK: - DealRadarEval Keychain Bypass & Single-Shot Key Resolution
+
+    @Test("resolveCloudAPIKey honors DEALRADAR_API_KEY and LAN skip without touching Keychain")
+    func resolveCloudAPIKeyEnvironmentOverrides() {
+        var lanSettings = AppSettings()
+        lanSettings.aiEngineMode = .cloudAPI
+        lanSettings.cloudProvider = .openAICompatible
+        lanSettings.cloudBaseURL = "http://127.0.0.1:8000/v1"
+
+        var publicSettings = AppSettings()
+        publicSettings.aiEngineMode = .cloudAPI
+        publicSettings.cloudProvider = .openAICompatible
+        publicSettings.cloudBaseURL = "https://api.openai.com/v1"
+
+        var keychainCalls = 0
+        let loader: (CloudAPIProvider) -> String = { _ in
+            keychainCalls += 1
+            return "from-keychain"
+        }
+
+        // Explicit DEALRADAR_API_KEY bypasses Keychain for both public and LAN providers
+        let explicitPublic = AIAnalyzerService.resolveCloudAPIKey(
+            for: publicSettings,
+            environment: ["DEALRADAR_API_KEY": "  sk-explicit  "],
+            keychainLoader: loader
+        )
+        #expect(explicitPublic == "sk-explicit")
+        #expect(keychainCalls == 0)
+
+        // DEALRADAR_SKIP_KEYCHAIN_LAN=1 bypasses Keychain for local/LAN OpenAI-compatible endpoints
+        let lanNoKey = AIAnalyzerService.resolveCloudAPIKey(
+            for: lanSettings,
+            environment: ["DEALRADAR_SKIP_KEYCHAIN_LAN": "1"],
+            keychainLoader: loader
+        )
+        #expect(lanNoKey == "")
+        #expect(keychainCalls == 0)
+
+        let lanWithEnvKey = AIAnalyzerService.resolveCloudAPIKey(
+            for: lanSettings,
+            environment: ["DEALRADAR_SKIP_KEYCHAIN_LAN": "1", "DEALRADAR_LAN_API_KEY": " lan-token "],
+            keychainLoader: loader
+        )
+        #expect(lanWithEnvKey == "lan-token")
+        #expect(keychainCalls == 0)
+
+        // Public endpoints still fall back to Keychain when DEALRADAR_API_KEY is unset
+        let publicFallback = AIAnalyzerService.resolveCloudAPIKey(
+            for: publicSettings,
+            environment: ["DEALRADAR_SKIP_KEYCHAIN_LAN": "1"],
+            keychainLoader: loader
+        )
+        #expect(publicFallback == "from-keychain")
+        #expect(keychainCalls == 1)
+    }
+
+    @Test("DealRadarEval defaults local/LAN endpoints to skip Keychain and pre-resolves public keys once")
+    func evalCloudAPIKeyPlanPreventsRepeatedKeychainPrompts() {
+        var lanSettings = AppSettings()
+        lanSettings.aiEngineMode = .cloudAPI
+        lanSettings.cloudProvider = .openAICompatible
+        lanSettings.cloudBaseURL = "http://127.0.0.1:8000/v1"
+
+        var publicSettings = AppSettings()
+        publicSettings.aiEngineMode = .cloudAPI
+        publicSettings.cloudProvider = .openAICompatible
+        publicSettings.cloudBaseURL = "https://api.openai.com/v1"
+
+        // 1. Default LAN eval run skips Keychain completely (0 prompts)
+        var calls = 0
+        let lanPlan = DealRadarEvalMain.prepareCloudAPIKeyPlan(
+            settings: lanSettings,
+            cliAPIKey: nil,
+            isOfflineReplay: false,
+            environment: [:],
+            keychainLoader: { _ in calls += 1; return "should-not-read" }
+        )
+        #expect(lanPlan.shouldSetSkipKeychainLAN == true)
+        #expect(lanPlan.resolvedAPIKeyToCache == nil)
+        #expect(lanPlan.errorMessage == nil)
+        #expect(calls == 0)
+
+        // 2. Explicit --api-key bypasses Keychain for public cloud endpoints
+        let cliPlan = DealRadarEvalMain.prepareCloudAPIKeyPlan(
+            settings: publicSettings,
+            cliAPIKey: "  sk-cli-123  ",
+            isOfflineReplay: false,
+            environment: [:],
+            keychainLoader: { _ in calls += 1; return "should-not-read" }
+        )
+        #expect(cliPlan.resolvedAPIKeyToCache == "sk-cli-123")
+        #expect(cliPlan.errorMessage == nil)
+        #expect(calls == 0)
+
+        // 3. Explicit DEALRADAR_API_KEY env bypasses Keychain
+        let envPlan = DealRadarEvalMain.prepareCloudAPIKeyPlan(
+            settings: publicSettings,
+            cliAPIKey: nil,
+            isOfflineReplay: false,
+            environment: ["DEALRADAR_API_KEY": "sk-env-456"],
+            keychainLoader: { _ in calls += 1; return "should-not-read" }
+        )
+        #expect(envPlan.resolvedAPIKeyToCache == nil)
+        #expect(envPlan.errorMessage == nil)
+        #expect(calls == 0)
+
+        // 4. Public cloud without explicit key resolves Keychain ONCE and caches it for all workers
+        let publicKeychainPlan = DealRadarEvalMain.prepareCloudAPIKeyPlan(
+            settings: publicSettings,
+            cliAPIKey: nil,
+            isOfflineReplay: false,
+            environment: [:],
+            keychainLoader: { _ in calls += 1; return "sk-keychain-789" }
+        )
+        #expect(publicKeychainPlan.resolvedAPIKeyToCache == "sk-keychain-789")
+        #expect(publicKeychainPlan.errorMessage == nil)
+        #expect(calls == 1)
+
+        // 5. Public cloud with denied/missing Keychain fails fast instead of prompting per fixture
+        calls = 0
+        let missingPublicPlan = DealRadarEvalMain.prepareCloudAPIKeyPlan(
+            settings: publicSettings,
+            cliAPIKey: nil,
+            isOfflineReplay: false,
+            environment: [:],
+            keychainLoader: { _ in calls += 1; return "" }
+        )
+        #expect(missingPublicPlan.resolvedAPIKeyToCache == nil)
+        #expect(missingPublicPlan.errorMessage != nil)
+        #expect(calls == 1)
+
+        // 6. Explicit DEALRADAR_SKIP_KEYCHAIN_LAN=0 probes Keychain once and suppresses further prompts if empty/denied
+        calls = 0
+        let optInLanDeniedPlan = DealRadarEvalMain.prepareCloudAPIKeyPlan(
+            settings: lanSettings,
+            cliAPIKey: nil,
+            isOfflineReplay: false,
+            environment: ["DEALRADAR_SKIP_KEYCHAIN_LAN": "0"],
+            keychainLoader: { _ in calls += 1; return "" }
+        )
+        #expect(optInLanDeniedPlan.shouldSetSkipKeychainLAN == true)
+        #expect(optInLanDeniedPlan.errorMessage == nil)
+        #expect(calls == 1)
+
+        // 7. Offline replay never touches Keychain even for public cloud settings
+        calls = 0
+        let replayPlan = DealRadarEvalMain.prepareCloudAPIKeyPlan(
+            settings: publicSettings,
+            cliAPIKey: nil,
+            isOfflineReplay: true,
+            environment: [:],
+            keychainLoader: { _ in calls += 1; return "should-not-read" }
+        )
+        #expect(replayPlan.errorMessage == nil)
+        #expect(calls == 0)
+    }
 }
