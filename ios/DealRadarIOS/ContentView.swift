@@ -433,6 +433,7 @@ private struct IOSActiveFilterStrip: View {
                         }
 
                         Button("清除筛选") {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             store.regionFilter = .all
                             store.sourceFilter = nil
                         }
@@ -557,17 +558,23 @@ private struct PendingRewardsTab: View {
                         Button {
                             selectedDealID = deal.id
                         } label: {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 5) {
                                 HStack(spacing: 6) {
+                                    if !deal.isRead {
+                                        Circle()
+                                            .fill(Color.accentColor)
+                                            .frame(width: 6, height: 6)
+                                    }
                                     IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
                                     Text(deal.issuerName)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
+                                    Spacer(minLength: 4)
                                     IOSExpiryBadge(urgency: deal.expiryUrgency(), rawTimeText: deal.rawTimeText)
                                 }
                                 Text(deal.title)
-                                    .font(.body.weight(.medium))
+                                    .font(.body.weight(.semibold))
                                     .foregroundStyle(.primary)
                                     .multilineTextAlignment(.leading)
                                     .lineLimit(2)
@@ -579,6 +586,7 @@ private struct PendingRewardsTab: View {
                                 }
                                 IOSDealMetaFooter(deal: deal)
                             }
+                            .padding(.vertical, 2)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
                         }
@@ -595,6 +603,7 @@ private struct PendingRewardsTab: View {
                         if let code = deal.primaryCodeValue, !code.isEmpty {
                             Button("复制券码", systemImage: "doc.on.doc") {
                                 UIPasteboard.general.string = code
+                                UINotificationFeedbackGenerator().notificationOccurred(.success)
                                 store.showToast("已复制：\(code)")
                             }
                         }
@@ -603,6 +612,7 @@ private struct PendingRewardsTab: View {
                         }
                         Divider()
                         Button("标为已使用", systemImage: "checkmark.circle.fill") {
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
                             store.markAsUsed(deal.id, offerKind: .reward)
                         }
                         Button("忽略", systemImage: "eye.slash") {
@@ -615,6 +625,7 @@ private struct PendingRewardsTab: View {
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button("已使用") {
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
                             store.markAsUsed(deal.id, offerKind: .reward)
                         }
                         .tint(.green)
@@ -707,6 +718,7 @@ private struct PendingRewardsTab: View {
         } else if let code = deal.primaryCodeValue, !code.isEmpty {
             Button("复制码") {
                 UIPasteboard.general.string = code
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
                 store.showToast("已复制：\(code)")
             }
             .buttonStyle(.bordered)
@@ -751,6 +763,11 @@ private struct ActiveCampaignsTab: View {
                         VStack(alignment: .leading, spacing: 6) {
                             ViewThatFits(in: .horizontal) {
                                 HStack(spacing: 6) {
+                                    if !deal.isRead {
+                                        Circle()
+                                            .fill(Color.accentColor)
+                                            .frame(width: 6, height: 6)
+                                    }
                                     IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
                                     Text(deal.issuerName)
                                         .font(.caption.weight(.semibold))
@@ -764,6 +781,11 @@ private struct ActiveCampaignsTab: View {
 
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: 6) {
+                                        if !deal.isRead {
+                                            Circle()
+                                                .fill(Color.accentColor)
+                                                .frame(width: 6, height: 6)
+                                        }
                                         IssuerBrandBadge(issuerName: deal.issuerName, domain: deal.domain, size: 20)
                                         Text(deal.issuerName)
                                             .font(.caption.weight(.semibold))
@@ -778,7 +800,7 @@ private struct ActiveCampaignsTab: View {
                                 }
                             }
                             Text(deal.title)
-                                .font(.body.weight(.medium))
+                                .font(.body.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .multilineTextAlignment(.leading)
                                 .lineLimit(2)
@@ -804,6 +826,7 @@ private struct ActiveCampaignsTab: View {
                     .contextMenu {
                         if deal.domain == .airline && deal.progressUnit == .count && deal.effectiveTarget > 0 {
                             Button("+1 航段", systemImage: "airplane.departure") {
+                                UINotificationFeedbackGenerator().notificationOccurred(.success)
                                 store.addCampaignProgressDelta(deal.id, delta: 1, note: "实飞 +1 航段")
                             }
                         }
@@ -815,6 +838,7 @@ private struct ActiveCampaignsTab: View {
                         if let code = deal.primaryCodeValue, !code.isEmpty {
                             Button("复制券码", systemImage: "doc.on.doc") {
                                 UIPasteboard.general.string = code
+                                UINotificationFeedbackGenerator().notificationOccurred(.success)
                                 store.showToast("已复制：\(code)")
                             }
                         }
@@ -823,6 +847,7 @@ private struct ActiveCampaignsTab: View {
                         }
                         Divider()
                         Button("标为已完成", systemImage: "checkmark.circle.fill") {
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
                             store.markAsUsed(deal.id, offerKind: .campaign)
                         }
                         Button("忽略", systemImage: "eye.slash") {
@@ -835,6 +860,7 @@ private struct ActiveCampaignsTab: View {
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button("完成") {
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
                             store.markAsUsed(deal.id, offerKind: .campaign)
                         }
                         .tint(.green)
@@ -956,6 +982,15 @@ private struct SyncAndImportTab: View {
         return false
     }
 
+    private var syncStatusDotColor: Color {
+        switch store.syncStatus {
+        case .succeeded: .green
+        case .syncing: .blue
+        case .failed, .unavailable: .orange
+        case .idle: .secondary
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -994,10 +1029,20 @@ private struct SyncAndImportTab: View {
 
                 Section("iCloud 私有同步与算力") {
                     Toggle("卸载 AI 识别给 Mac 后台代算", isOn: $store.offloadAnalysisToMac)
+                    LabeledContent("当前识别模式") {
+                        Text(store.offloadAnalysisToMac ? "Mac 后台代算（支持 oMLX / 35B）" : "本机 Apple AI 离线识别")
+                            .font(.caption)
+                            .foregroundStyle(store.offloadAnalysisToMac ? Color.accentColor : .green)
+                    }
                     LabeledContent("同步状态") {
-                        Text(syncStatusLabel)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(syncStatusDotColor)
+                                .frame(width: 7, height: 7)
+                            Text(syncStatusLabel)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     LabeledContent("待同步本地变更") {
                         Text(store.syncHealth.totalDirtyCount == 0 ? "全部已同步" : "\(store.syncHealth.totalDirtyCount) 条")
