@@ -218,6 +218,7 @@ public struct NormalizedMessageDocument: Codable, Equatable, Sendable {
     public var sender: String
     public var receivedAt: Date
     public var sourceKind: SourceKind
+    public var channelProfile: ChannelProfile
     public var sourceMessageID: String?
     public var blocks: [DocumentBlock]
     public var analyzedImages: [AnalyzedPosterImage]
@@ -227,6 +228,7 @@ public struct NormalizedMessageDocument: Codable, Equatable, Sendable {
         sender: String,
         receivedAt: Date = Date(),
         sourceKind: SourceKind = .messages,
+        channelProfile: ChannelProfile? = nil,
         sourceMessageID: String? = nil,
         blocks: [DocumentBlock] = [],
         analyzedImages: [AnalyzedPosterImage] = []
@@ -235,6 +237,11 @@ public struct NormalizedMessageDocument: Codable, Equatable, Sendable {
         self.sender = sender
         self.receivedAt = receivedAt
         self.sourceKind = sourceKind
+        self.channelProfile = channelProfile ?? ChannelProfile.infer(
+            sourceKind: sourceKind,
+            sourceMessageID: sourceMessageID,
+            text: channelHeader
+        )
         self.sourceMessageID = sourceMessageID
         self.blocks = blocks
         self.analyzedImages = analyzedImages

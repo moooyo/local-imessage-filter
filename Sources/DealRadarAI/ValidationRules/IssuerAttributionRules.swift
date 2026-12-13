@@ -51,8 +51,7 @@ struct IssuerAttributionStageRule: OfferValidationRule {
         let looksLikeBareHostOrAbbrev = (context.issuerName.contains(".") || context.issuerName.lowercased() == "cup")
             && !context.issuerName.contains("银行") && !context.issuerName.contains("航空")
         let isWeChatGroupNameIssuer: Bool = {
-            guard context.input.sourceKind == .wechat,
-                  let msgID = context.input.sourceMessageID, msgID.contains("@chatroom") else {
+            guard context.input.channelProfile.senderTrust == .untrustedGroupName else {
                 return false
             }
             let senderTrim = context.input.sender.trimmingCharacters(in: .whitespacesAndNewlines)

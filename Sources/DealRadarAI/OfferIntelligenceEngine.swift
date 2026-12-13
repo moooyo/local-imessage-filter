@@ -127,11 +127,28 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         overrideMode: AIEngineMode? = nil,
         recallExamples: [UserFeedbackExample] = []
     ) async -> TriageChunkOutcome {
+        await triageChunk(
+            items: items,
+            settings: settings,
+            overrideMode: overrideMode,
+            recallExamples: recallExamples,
+            channelProfile: .manual
+        )
+    }
+
+    public func triageChunk(
+        items: [(sender: String, text: String)],
+        settings: AppSettings,
+        overrideMode: AIEngineMode? = nil,
+        recallExamples: [UserFeedbackExample] = [],
+        channelProfile: ChannelProfile = .sms
+    ) async -> TriageChunkOutcome {
         let mode = resolveActiveMode(settings: settings, overrideMode: overrideMode, hasImages: false)
         return await backend(for: mode).triageChunkDiagnostics(
             items: items,
             settings: settings,
-            recallExamples: recallExamples
+            recallExamples: recallExamples,
+            channelProfile: channelProfile
         )
     }
 
@@ -201,7 +218,9 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
     ) async throws -> DealAnalysisResult {
         // Zero-cost deterministic short-circuit for pure transaction/balance/credit-limit SMS.
-        if input.imageURLs.isEmpty && OfferGuardPredicates.isPureTransactionNotification(sender: input.sender, text: input.text) {
+        if input.channelProfile.enablesPureTransactionShortCircuit
+            && input.imageURLs.isEmpty
+            && OfferGuardPredicates.isPureTransactionNotification(sender: input.sender, text: input.text) {
             Self.currentRecorder?.record(.pureTransactionShortCircuit(input: input))
             return DealAnalysisResult(
                 isDeal: false,
@@ -917,7 +936,28 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
             }
         }
 
-        // 2. Remaining-gap-only phrasing (e.g. "距离达标还差 2400 元", "再消费 2 笔即可达标") when no completed figure was extracted.
+        // 2. Explicit completed figure fallback when LLM omitted currentValue despite explicit phrasing
+        //    (e.g. "本月已累计消费12500元", "当前已完成4笔").
+        if out.currentValue == nil,
+           let completedRegex = try? NSRegularExpression(
+               pattern: #"(?:已累计(?:合格)?(?:消费|刷卡|乘机|里程)?|当前累计(?:消费)?|已消费|已完成|已刷|已飞|实飞(?:有效航段)?|已累积(?:合格里程)?)\s*(?:¥|￥|人民币|\$)?\s*(\d[\d,]*(?:\.\d+)?)\s*(万|千)?"#
+           ),
+           let match = completedRegex.firstMatch(in: sourceText, range: nsRange),
+           let numRange = Range(match.range(at: 1), in: sourceText),
+           var completedVal = Double(sourceText[numRange].replacingOccurrences(of: ",", with: "")) {
+            if let mulRange = Range(match.range(at: 2), in: sourceText) {
+                switch sourceText[mulRange] {
+                case "万": completedVal *= 10_000
+                case "千": completedVal *= 1_000
+                default: break
+                }
+            }
+            out.currentValue = completedVal
+            if completedVal >= target { out.isCompleted = true }
+            return out
+        }
+
+        // 3. Remaining-gap-only phrasing (e.g. "距离达标还差 2400 元", "再消费 2 笔即可达标") when no completed figure was extracted.
         let explicitCompletedPattern = #"(?:已累计|当前累计|已消费|已完成|已刷|已飞|实飞|已累积)[^\d\n]{0,12}\d"#
         let hasExplicitCompletedFigure = sourceText.range(of: explicitCompletedPattern, options: .regularExpression) != nil
         if out.currentValue == nil && !hasExplicitCompletedFigure {

@@ -125,7 +125,10 @@ public enum StateTransitionGuardStage {
                 }
 
                 if let targetVal = target.targetValue, targetVal > 0,
-                   let incomingVal = fallbackOffer.campaignDetails?.effectiveTarget, incomingVal > 0 {
+                   let incomingCamp = fallbackOffer.campaignDetails,
+                   let targetUnit = target.progressUnit,
+                   targetUnit == incomingCamp.progressUnit,
+                   case let incomingVal = incomingCamp.effectiveTarget, incomingVal > 0 {
                     let ratio = abs(incomingVal - targetVal) / max(targetVal, incomingVal)
                     if ratio > 0.25 {
                         result.downgradedFromAction = .mergeInto

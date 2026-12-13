@@ -943,25 +943,34 @@ public struct DealRadarEvalMain {
     ) async -> EvalTriageMetricsReport {
         let maxCount = engineMode == .cloudAPI ? settings.clampedCloudBatchSize : 6
         let maxChars = engineMode == .cloudAPI ? settings.cloudBatchMaxChars : 1200
-        let chunks = TriageBatchChunker.makeDenseChunks(
-            items: cases,
-            maxCount: maxCount,
-            maxChars: maxChars,
-            textLength: { $0.text.count }
-        )
+        // Bucket eval cases by inferred `ChannelProfile` to mirror production's per-channel KV-cached triage pools.
+        let chunks: [(ChannelProfile, [ExtractionEvalCase])] = ChannelProfile.allCases.flatMap { profile in
+            let bucket = cases.filter {
+                ChannelProfile.infer(sourceKind: $0.sourceKind, text: $0.text) == profile
+            }
+            guard !bucket.isEmpty else { return [(ChannelProfile, [ExtractionEvalCase])]() }
+            return TriageBatchChunker.makeDenseChunks(
+                items: bucket,
+                maxCount: maxCount,
+                maxChars: maxChars,
+                textLength: { $0.text.count }
+            ).map { (profile, $0) }
+        }
 
         var preds: [EvalTriagePrediction] = []
         preds.reserveCapacity(cases.count)
         var batchFallbackCount = 0
         var fallbackItemCount = 0
 
-        for chunk in chunks {
+        for (profile, chunk) in chunks {
             let triageItems = chunk.map { (sender: $0.sender, text: $0.text) }
             let start = clock.now
             let outcome = await analyzer.triageChunk(
                 items: triageItems,
                 settings: settings,
-                overrideMode: engineMode
+                overrideMode: engineMode,
+                recallExamples: [],
+                channelProfile: profile
             )
             let elapsedMs = durationToMilliseconds(start.duration(to: clock.now))
             let perItemMs = chunk.isEmpty ? 0.0 : elapsedMs / Double(chunk.count)

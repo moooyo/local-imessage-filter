@@ -65,6 +65,7 @@ public struct DealAnalysisInput: Sendable {
     public var imageURLs: [URL]
     public var receivedAt: Date
     public var sourceKind: SourceKind
+    public var channelProfile: ChannelProfile
     public var sourceMessageID: String?
     public var userHint: String?
     public var feedbackExamples: [UserFeedbackExample]
@@ -77,6 +78,7 @@ public struct DealAnalysisInput: Sendable {
         imageURLs: [URL] = [],
         receivedAt: Date = Date(),
         sourceKind: SourceKind = .messages,
+        channelProfile: ChannelProfile? = nil,
         sourceMessageID: String? = nil,
         userHint: String? = nil,
         feedbackExamples: [UserFeedbackExample] = [],
@@ -88,6 +90,9 @@ public struct DealAnalysisInput: Sendable {
         self.imageURLs = imageURLs
         self.receivedAt = receivedAt
         self.sourceKind = sourceKind
+        self.channelProfile = channelProfile
+            ?? document?.channelProfile
+            ?? ChannelProfile.infer(sourceKind: sourceKind, sourceMessageID: sourceMessageID, text: text)
         self.sourceMessageID = sourceMessageID
         self.userHint = userHint
         self.feedbackExamples = feedbackExamples
@@ -235,6 +240,14 @@ public protocol OfferAIPipeline: Sendable {
         recallExamples: [UserFeedbackExample]
     ) async -> TriageChunkOutcome
 
+    func triageChunk(
+        items: [(sender: String, text: String)],
+        settings: AppSettings,
+        overrideMode: AIEngineMode?,
+        recallExamples: [UserFeedbackExample],
+        channelProfile: ChannelProfile
+    ) async -> TriageChunkOutcome
+
     func analyze(
         input: DealAnalysisInput,
         settings: AppSettings,
@@ -311,6 +324,21 @@ public extension OfferAIPipeline {
                 renderedText: ocr
             )
         ]
+    }
+
+    func triageChunk(
+        items: [(sender: String, text: String)],
+        settings: AppSettings,
+        overrideMode: AIEngineMode? = nil,
+        recallExamples: [UserFeedbackExample] = [],
+        channelProfile: ChannelProfile = .sms
+    ) async -> TriageChunkOutcome {
+        await triageChunk(
+            items: items,
+            settings: settings,
+            overrideMode: overrideMode,
+            recallExamples: recallExamples
+        )
     }
 
     func triageChunk(

@@ -7,22 +7,24 @@ import FoundationModels
 /// - **Public Cloud APIs (Anthropic / OpenAI / Gemini):** Single-pass decision + payload in 1 HTTP roundtrip.
 /// Every emitted decision passes through Stage 6 `StateTransitionGuardStage` before touching SQLite.
 public enum OfferStateMachine {
-    static let routerSystemInstructions: String = """
-    你是 DealRadar 银行/卡组织/支付平台/航司优惠状态机路由器。请结合新消息与 `<active_deals>` 中已有记录（短编号 D1..D4），严格五选一输出动作 `action`：
+    static func routerSystemInstructions(for channelProfile: ChannelProfile = .manual) -> String {
+        """
+        你是 DealRadar 银行/卡组织/支付平台/航司优惠状态机路由器。请结合新消息与 `<active_deals>` 中已有记录（短编号 D1..D4），严格五选一输出动作 `action`：
 
-    1. `create_new`：目标机构（银行/卡组织/支付平台/航司）的新优惠券、新立减、新消费达标活动，且与 `<active_deals>` 中记录不属于同一活动（不同机构、不同月份周期如2027年1月 vs 2026-12、或新发来的不同兑换码券，均必须选 `create_new`；绝不能因为与 D1 不同机构就选 `reject`）。
-    2. `merge_into`：与 `<active_deals>` 中某条 `D1..D4` 是**同一机构、同一周期、同一活动主题**，只是补充了直达链接/入口、延期截止时间或补充细则（只要同机构同周期同主题，选 `merge_into` 并填对应 `D1..D4`；若兑换码不同、机构不同或月份不同则选 `create_new`）。
-    3. `progress_update`：播报 `<active_deals>` 中某条活动 `D1..D4` 当前的累计进度（如「已累计消费12500元，还差7500元」「已完成4笔，再消费2笔达标」「已完成2次有效乘机，再飞1次获赠」）。凡是原文仍写「还差/再消费/再飞」尚未达标，必须选 `progress_update`，绝不选 `complete_and_reward`。
-    4. `complete_and_reward`：明确宣布 `<active_deals>` 中某条活动 `D1..D4` 已全部达标/已完成/奖励已解锁并提醒领取或附带兑换码。注意：「您已成功报名某活动」只是报名回执，必须选 `reject`，绝不是 `complete_and_reward`。
-    5. `reject`：非目标优惠或无需操作的消息。
+        1. `create_new`：目标机构（银行/卡组织/支付平台/航司）的新优惠券、新立减、新消费达标活动，且与 `<active_deals>` 中记录不属于同一活动（不同机构、不同月份周期如2027年1月 vs 2026-12、或新发来的不同兑换码券，均必须选 `create_new`；绝不能因为与 D1 不同机构就选 `reject`）。
+        2. `merge_into`：与 `<active_deals>` 中某条 `D1..D4` 是**同一机构、同一周期、同一活动主题**，只是补充了直达链接/入口、延期截止时间或补充细则（只要同机构同周期同主题，选 `merge_into` 并填对应 `D1..D4`；若兑换码不同、机构不同或月份不同则选 `create_new`）。
+        3. `progress_update`：播报 `<active_deals>` 中某条活动 `D1..D4` 当前的累计进度（如「已累计消费12500元，还差7500元」「已完成4笔，再消费2笔达标」「已完成2次有效乘机，再飞1次获赠」）。凡是原文仍写「还差/再消费/再飞」尚未达标，必须选 `progress_update`，绝不选 `complete_and_reward`。
+        4. `complete_and_reward`：明确宣布 `<active_deals>` 中某条活动 `D1..D4` 已全部达标/已完成/奖励已解锁并提醒领取或附带兑换码。注意：「您已成功报名某活动」只是报名回执，必须选 `reject`，绝不是 `complete_and_reward`。
+        5. `reject`：非目标优惠或无需操作的消息。
 
-    【统一策略边界（PolicyCompiler 编译）】
-    \(PolicyCompiler.compileTriageClauses())
+        【统一策略边界（PolicyCompiler 编译）】
+        \(PolicyCompiler.compileTriageClauses(for: channelProfile))
 
-    【硬性约束】
-    - 仅当 `action` 为 `merge_into` / `progress_update` / `complete_and_reward` 时填写 `targetAlias`（`D1`..`D4`）；`create_new` 和 `reject` 必须留空 `""`。
-    - 严禁跨机构引用（例如工商银行消息绝不能引用招商银行的 D1，应直接选 `create_new`）。
-    """
+        【硬性约束】
+        - 仅当 `action` 为 `merge_into` / `progress_update` / `complete_and_reward` 时填写 `targetAlias`（`D1`..`D4`）；`create_new` 和 `reject` 必须留空 `""`。
+        - 严禁跨机构引用（例如工商银行消息绝不能引用招商银行的 D1，应直接选 `create_new`）。
+        """
+    }
 
     static let mergeDeltaInstructions = """
     你正在把一条补充消息合并到用户已有的优惠记录中。请只提取本消息相比已有记录**新增或更新**的信息（切勿编造原文未出现的链接或兑换码）：
@@ -182,6 +184,18 @@ public enum OfferStateMachine {
         let byAlias = Dictionary(uniqueKeysWithValues: activeDeals.map { ($0.alias.uppercased(), $0) })
         let normalizedAlias = routerVerdict.targetAlias.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
 
+        // Universal pure enrollment-receipt guard: a confirmation receipt ("您已成功报名...") with zero
+        // progress numbers, zero links/codes, and zero reward terms must never mutate an active deal ledger.
+        if routerVerdict.action != .reject && OfferGuardPredicates.isPureEnrollmentReceipt(in: facts.combinedSource) {
+            return OfferDecisionEnvelope(
+                decision: .reject(intent: "enrollment_receipt", reason: "单纯报名成功回执，无新增优惠或消费进度数值"),
+                routingTier: tier,
+                executionTopology: .twoStageLocal,
+                confidence: max(routerVerdict.confidence, 0.92),
+                providerName: providerLabel
+            )
+        }
+
         switch routerVerdict.action {
         case .reject:
             // Zero Stage-B extraction tokens!
@@ -225,13 +239,12 @@ public enum OfferStateMachine {
                 }
             }
 
-            // Edge 3B safety net: when the compact 5-way StateRouter rejects a message that carries
+            // Two-stage local/edge safety net: when the compact 5-way StateRouter rejects a message that carries
             // a verified URL and a known target institution (and is not an enrollment receipt or pure txn),
             // verify with Stage-2 single extraction (which achieves ~100% accuracy on holdout) to avoid
-            // cross-issuer/supplement false rejects.
+            // cross-issuer/supplement false rejects on small 3B/4B local models.
             let combinedRejectCheck = "\(input.text)\n\(facts.ocrWithQR)"
-            if activeMode == .appleOnDevice
-                && !facts.extractedURLs.isEmpty
+            if !facts.extractedURLs.isEmpty
                 && !OfferGuardPredicates.isPureEnrollmentReceipt(in: combinedRejectCheck)
                 && (facts.issuerHints.senderIssuer != nil || IssuerRegistry.findFirstKnownIssuer(in: combinedRejectCheck) != nil) {
                 let verified = try await backend.analyzeSingle(
@@ -437,7 +450,14 @@ public enum OfferStateMachine {
                     targetPeriodKey: targetCard.periodKey
                 ) != nil
                 && !containsLiveProgressBroadcastCue(in: facts.combinedSource)
-            if isCrossIssuerProgress || isCrossPeriodNewCampaign {
+            let isCurrencyUnitMismatchNewOffer: Bool = {
+                guard targetCard.progressUnit == .usd,
+                      !containsLiveProgressBroadcastCue(in: facts.combinedSource) else { return false }
+                let mentionsUSD = facts.combinedSource.range(of: #"(?:美元|美金|USD|\$)"#, options: [.regularExpression, .caseInsensitive]) != nil
+                let mentionsCNY = facts.combinedSource.range(of: #"\d+\s*元"#, options: .regularExpression) != nil
+                return mentionsCNY && !mentionsUSD
+            }()
+            if isCrossIssuerProgress || isCrossPeriodNewCampaign || isCurrencyUnitMismatchNewOffer {
                 let analyzed = try await backend.analyzeSingle(
                     input: input,
                     ocrText: ocrText,
@@ -609,6 +629,7 @@ public enum OfferStateMachine {
         let activeBlock = formatActiveDealsContextBlock(activeDeals)
         let userPrompt = activeBlock.isEmpty ? baseBody : "\(baseBody)\n\n\(activeBlock)"
 
+        let routerInstructions = routerSystemInstructions(for: input.channelProfile)
         switch activeMode {
         case .appleOnDevice, .applePCC:
             let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
@@ -623,7 +644,7 @@ public enum OfferStateMachine {
                 let opt = expand
                     ? GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 200)
                     : options
-                let session = LanguageModelSession(model: model, instructions: routerSystemInstructions)
+                let session = LanguageModelSession(model: model, instructions: routerInstructions)
                 return try await session.respond(to: body, generating: AFMStateRouterVerdict.self, options: opt).content
             }
             return (
@@ -640,7 +661,7 @@ public enum OfferStateMachine {
                 throw NSError(domain: "DealRadar.AI", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先配置云端 API Key"])
             }
             let systemPrompt = """
-            \(routerSystemInstructions)
+            \(routerInstructions)
             严格只返回合法 JSON 对象：
             {"action": "reject|create_new|merge_into|progress_update|complete_and_reward", "targetAlias": "D1或空字符串", "messageType": "actionable_deal|card_or_limit_ad|enrollment_receipt|auto_credited_notice|insurance_or_wealth|other_noise", "confidence": 0.9, "reason": "简短中文理由"}
             """
@@ -826,9 +847,9 @@ public enum OfferStateMachine {
         }
 
         let staticSystemPrompt = """
-        \(OfferPromptBuilder.buildStaticSystemInstructions(settings: settings))
+        \(OfferPromptBuilder.buildStaticSystemInstructions(settings: settings, channelProfile: input.channelProfile))
 
-        \(routerSystemInstructions)
+        \(routerSystemInstructions(for: input.channelProfile))
 
         \(CloudJSONSchemaSpec.extractionFieldGuidance)
         - progressCurrentValue / progressDelta / progressTargetValue / progressIsCompleted / progressNote：仅当 action == "progress_update" 时填写，其余 action 填 null / false / 空字符串。

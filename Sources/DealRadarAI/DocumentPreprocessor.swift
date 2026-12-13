@@ -24,10 +24,9 @@ public enum DocumentPreprocessor {
         let trimmed = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
         var blocks: [DocumentBlock] = []
         if !trimmed.isEmpty {
-            switch input.sourceKind {
-            case .messages:
+            if input.channelProfile == .sms {
                 blocks.append(.smsText(body: trimmed))
-            case .wechat, .manualPaste, .manualImage, .snippetRescan:
+            } else {
                 blocks.append(.plainText(body: trimmed))
             }
         }
@@ -37,6 +36,7 @@ public enum DocumentPreprocessor {
             sender: input.sender,
             receivedAt: input.receivedAt,
             sourceKind: input.sourceKind,
+            channelProfile: input.channelProfile,
             sourceMessageID: input.sourceMessageID,
             blocks: blocks,
             analyzedImages: analyzedImages

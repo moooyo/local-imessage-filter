@@ -505,14 +505,20 @@ public extension IngestionEngine {
             return bundle.formattedForAI
         }
 
-        let triageChunks: [[WeChatMessageBundle]] = (settings.aiEngineMode == .applePCC)
+        // Bucket Stage-1 triage chunks by `ChannelProfile` (`.wechatSubscription` vs `.wechatGroup`)
+        // so subscription pushes and noisy group chats each get their own tailored static prompt & 100% KV cache hit.
+        let triageChunks: [(ChannelProfile, [WeChatMessageBundle])] = (settings.aiEngineMode == .applePCC)
             ? []
-            : TriageBatchChunker.makeDenseChunks(
-                items: bundlesForTriage,
-                maxCount: batchMaxCount,
-                maxChars: batchMaxChars,
-                textLength: { triageTextForBundle($0).count }
-            )
+            : [ChannelProfile.wechatSubscription, ChannelProfile.wechatGroup].flatMap { profile in
+                let bucket = bundlesForTriage.filter { $0.channelProfile == profile }
+                guard !bucket.isEmpty else { return [(ChannelProfile, [WeChatMessageBundle])]() }
+                return TriageBatchChunker.makeDenseChunks(
+                    items: bucket,
+                    maxCount: batchMaxCount,
+                    maxChars: batchMaxChars,
+                    textLength: { triageTextForBundle($0).count }
+                ).map { (profile, $0) }
+            }
 
         var pendingPrimaryStage2: [WeChatMessageBundle] = []
         if settings.aiEngineMode == .applePCC {
@@ -554,7 +560,11 @@ public extension IngestionEngine {
             var activePrimary = 0
             var activeLocalImages = 0
 
-            func enqueueTriageChunk(_ chunk: [WeChatMessageBundle], into group: inout TaskGroup<WeChatReplayPoolEvent>) {
+            func enqueueTriageChunk(
+                profile: ChannelProfile,
+                chunk: [WeChatMessageBundle],
+                into group: inout TaskGroup<WeChatReplayPoolEvent>
+            ) {
                 activePrimary += 1
                 group.addTask {
                     let items = chunk.map { (sender: $0.talkerDisplayName, text: triageTextForBundle($0)) }
@@ -565,7 +575,9 @@ public extension IngestionEngine {
                     let verdicts = await pipeline.triageChunk(
                         items: items,
                         settings: settings,
-                        recallExamples: recallExamples
+                        overrideMode: nil,
+                        recallExamples: recallExamples,
+                        channelProfile: profile
                     ).results
                     var rejected: [WeChatMessageBundle] = []
                     var hits: [WeChatMessageBundle] = []
@@ -622,9 +634,9 @@ public extension IngestionEngine {
                         let nextBundle = pendingPrimaryStage2.removeFirst()
                         enqueueExtraction(nextBundle, isLocalImageLane: false, into: &group)
                     } else if nextChunkIdx < triageChunks.count {
-                        let chunk = triageChunks[nextChunkIdx]
+                        let (profile, chunk) = triageChunks[nextChunkIdx]
                         nextChunkIdx += 1
-                        enqueueTriageChunk(chunk, into: &group)
+                        enqueueTriageChunk(profile: profile, chunk: chunk, into: &group)
                     } else {
                         break
                     }
@@ -981,6 +993,7 @@ public extension IngestionEngine {
             imageURLs: persistedImagePaths.map { URL(fileURLWithPath: $0) },
             receivedAt: bundle.createTime,
             sourceKind: .wechat,
+            channelProfile: bundle.channelProfile,
             sourceMessageID: bundle.primaryMessageID,
             feedbackExamples: (try? await repository.retrieveFeedbackExamples(for: aiText)) ?? [],
             document: normalizedDoc
@@ -995,7 +1008,9 @@ public extension IngestionEngine {
                 let triageVerdict = (await aiPipeline.triageChunk(
                     items: [(sender: bundle.talkerDisplayName, text: aiText)],
                     settings: settings,
-                    recallExamples: recallExamples
+                    overrideMode: nil,
+                    recallExamples: recallExamples,
+                    channelProfile: bundle.channelProfile
                 ).results).first ?? .success(true)
                 if case .success(false) = triageVerdict {
                     return .stage1Rejected(input: input, contentHash: contentHash, persistedPaths: persistedImagePaths)
@@ -1025,6 +1040,7 @@ public extension IngestionEngine {
                     imageURLs: persistedImagePaths.map { URL(fileURLWithPath: $0) },
                     receivedAt: bundle.createTime,
                     sourceKind: .wechat,
+                    channelProfile: bundle.channelProfile,
                     sourceMessageID: bundle.primaryMessageID,
                     precomputedOCR: precomputedOCR,
                     companionSources: companionSources,

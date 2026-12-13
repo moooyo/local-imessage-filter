@@ -57,11 +57,28 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
         overrideMode: AIEngineMode?,
         recallExamples: [UserFeedbackExample]
     ) async -> TriageChunkOutcome {
+        await triageChunk(
+            items: items,
+            settings: settings,
+            overrideMode: overrideMode,
+            recallExamples: recallExamples,
+            channelProfile: .manual
+        )
+    }
+
+    public func triageChunk(
+        items: [(sender: String, text: String)],
+        settings: AppSettings,
+        overrideMode: AIEngineMode?,
+        recallExamples: [UserFeedbackExample],
+        channelProfile: ChannelProfile
+    ) async -> TriageChunkOutcome {
         await tier1Pipeline.triageChunk(
             items: items,
             settings: settings,
             overrideMode: overrideMode ?? .appleOnDevice,
-            recallExamples: recallExamples
+            recallExamples: recallExamples,
+            channelProfile: channelProfile
         )
     }
 
@@ -84,7 +101,9 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
         }
 
         // Tier 0 deterministic pure-transaction short-circuit (<1ms, 0 tokens).
-        if input.imageURLs.isEmpty && OfferGuardPredicates.isPureTransactionNotification(sender: input.sender, text: input.text) {
+        if input.channelProfile.enablesPureTransactionShortCircuit
+            && input.imageURLs.isEmpty
+            && OfferGuardPredicates.isPureTransactionNotification(sender: input.sender, text: input.text) {
             return DealAnalysisResult(
                 isDeal: false,
                 offerKind: .reward,
@@ -163,7 +182,8 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
         }
 
         // Tier 0 deterministic pure-transaction short-circuit (<1ms, 0 tokens), preserving explicit progress cues.
-        if input.imageURLs.isEmpty
+        if input.channelProfile.enablesPureTransactionShortCircuit
+            && input.imageURLs.isEmpty
             && OfferGuardPredicates.isPureTransactionNotification(sender: input.sender, text: input.text)
             && !OfferStateMachine.containsExplicitCampaignProgressCue(in: input.text) {
             return OfferDecisionEnvelope(

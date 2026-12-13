@@ -226,12 +226,18 @@ public extension IngestionEngine {
 
             let textOnly = toAnalyze.filter { $0.imageURLs.isEmpty }
             let imageItems = toAnalyze.filter { !$0.imageURLs.isEmpty }
-            let triageChunks = TriageBatchChunker.makeDenseChunks(
-                items: textOnly,
-                maxCount: batchMaxCount,
-                maxChars: batchMaxChars,
-                textLength: { $0.text.count }
-            )
+            // Bucket text-only messages by `ChannelProfile` before dense chunking so every triage batch
+            // compiles a single channel-specialized static prompt with 100% KV prefix cache hits.
+            let triageChunks: [(ChannelProfile, [RawIngestEnvelope])] = ChannelProfile.allCases.flatMap { profile in
+                let bucket = textOnly.filter { $0.channelProfile == profile }
+                guard !bucket.isEmpty else { return [(ChannelProfile, [RawIngestEnvelope])]() }
+                return TriageBatchChunker.makeDenseChunks(
+                    items: bucket,
+                    maxCount: batchMaxCount,
+                    maxChars: batchMaxChars,
+                    textLength: { $0.text.count }
+                ).map { (profile, $0) }
+            }
 
             await withTaskGroup(of: BatchPoolEvent.self) { group in
                 var nextChunkIndex = 0
@@ -247,6 +253,7 @@ public extension IngestionEngine {
                             imageURLs: env.imageURLs,
                             receivedAt: env.receivedAt,
                             sourceKind: env.sourceKind,
+                            channelProfile: env.channelProfile,
                             sourceMessageID: env.sourceMessageID,
                             userHint: env.userHint,
                             document: env.document
@@ -265,7 +272,11 @@ public extension IngestionEngine {
                     }
                 }
 
-                func enqueueTriageChunk(_ chunk: [RawIngestEnvelope], into group: inout TaskGroup<BatchPoolEvent>) {
+                func enqueueTriageChunk(
+                    profile: ChannelProfile,
+                    chunk: [RawIngestEnvelope],
+                    into group: inout TaskGroup<BatchPoolEvent>
+                ) {
                     activeTasks += 1
                     group.addTask {
                         let triageItems = chunk.map { (sender: $0.resolvedSender, text: $0.text) }
@@ -276,7 +287,9 @@ public extension IngestionEngine {
                         let verdicts = await pipeline.triageChunk(
                             items: triageItems,
                             settings: settings,
-                            recallExamples: recallExamples
+                            overrideMode: nil,
+                            recallExamples: recallExamples,
+                            channelProfile: profile
                         ).results
 
                         var rejected: [RawIngestEnvelope] = []
@@ -299,9 +312,9 @@ public extension IngestionEngine {
                             let nextEnv = pendingStage2.removeFirst()
                             enqueueExtraction(nextEnv, into: &group)
                         } else if nextChunkIndex < triageChunks.count {
-                            let chunk = triageChunks[nextChunkIndex]
+                            let (profile, chunk) = triageChunks[nextChunkIndex]
                             nextChunkIndex += 1
-                            enqueueTriageChunk(chunk, into: &group)
+                            enqueueTriageChunk(profile: profile, chunk: chunk, into: &group)
                         } else {
                             break
                         }

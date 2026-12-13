@@ -44,7 +44,8 @@ public struct CloudAPIBackend: AIInferenceBackend {
     public func triageChunkDiagnostics(
         items: [(sender: String, text: String)],
         settings: AppSettings,
-        recallExamples: [UserFeedbackExample] = []
+        recallExamples: [UserFeedbackExample] = [],
+        channelProfile: ChannelProfile = .sms
     ) async -> TriageChunkOutcome {
         guard !items.isEmpty else { return TriageChunkOutcome(results: []) }
 
@@ -66,13 +67,13 @@ public struct CloudAPIBackend: AIInferenceBackend {
         if llmItems.count == 1 {
             let baseSingle = OfferPromptBuilder.formatFencedBatchMessages(llmItems)
             let singleBody = recallTail.isEmpty ? baseSingle : "\(baseSingle)\n\n\(recallTail)"
-            finalResults[llmIndices[0]] = await singleTriage(text: singleBody, apiKey: apiKey, settings: settings)
+            finalResults[llmIndices[0]] = await singleTriage(text: singleBody, apiKey: apiKey, settings: settings, channelProfile: channelProfile)
             return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
 
         let systemPrompt = """
-        \(OfferPromptBuilder.buildTriageInstructions(settings: settings))
-        用户消息中包含若干条 `<msg id="N">...</msg>` 标签封装的独立短信，请逐条独立判断。
+        \(OfferPromptBuilder.buildTriageInstructions(settings: settings, channelProfile: channelProfile))
+        用户消息中包含若干条 `<msg id="N">...</msg>` 标签封装的独立消息，请逐条独立判断。
         只返回命中目标优惠的 id 整数数组（全部非目标优惠时返回空数组 []）。严格只输出合法 JSON 对象：
         {"hits": [2, 5]}
         """
@@ -110,7 +111,7 @@ public struct CloudAPIBackend: AIInferenceBackend {
                     } else {
                         fallbackItems += 1
                         let singleBody = OfferPromptBuilder.formatFencedBatchMessages([llmItems[pos]])
-                        finalResults[origIdx] = await singleTriage(text: singleBody, apiKey: apiKey, settings: settings)
+                        finalResults[origIdx] = await singleTriage(text: singleBody, apiKey: apiKey, settings: settings, channelProfile: channelProfile)
                     }
                 }
                 return TriageChunkOutcome(
@@ -123,7 +124,7 @@ public struct CloudAPIBackend: AIInferenceBackend {
         } catch {
             for (pos, origIdx) in llmIndices.enumerated() {
                 let singleBody = OfferPromptBuilder.formatFencedBatchMessages([llmItems[pos]])
-                finalResults[origIdx] = await singleTriage(text: singleBody, apiKey: apiKey, settings: settings)
+                finalResults[origIdx] = await singleTriage(text: singleBody, apiKey: apiKey, settings: settings, channelProfile: channelProfile)
             }
             return TriageChunkOutcome(
                 results: finalResults.map { $0 ?? .success(false) },
@@ -136,10 +137,11 @@ public struct CloudAPIBackend: AIInferenceBackend {
     private func singleTriage(
         text: String,
         apiKey: String,
-        settings: AppSettings
+        settings: AppSettings,
+        channelProfile: ChannelProfile = .sms
     ) async -> Result<Bool, Error> {
         let systemPrompt = """
-        \(OfferPromptBuilder.buildTriageInstructions(settings: settings))
+        \(OfferPromptBuilder.buildTriageInstructions(settings: settings, channelProfile: channelProfile))
         严格只返回合法 JSON：{"isDeal": true} 或 {"isDeal": false}
         """
         do {
@@ -199,7 +201,7 @@ public struct CloudAPIBackend: AIInferenceBackend {
 
         let extractionSchema = CloudJSONSchemaSpec.extraction()
         let staticSystemPrompt = """
-        \(OfferPromptBuilder.buildStaticSystemInstructions(settings: settings))
+        \(OfferPromptBuilder.buildStaticSystemInstructions(settings: settings, channelProfile: input.channelProfile))
 
         \(CloudJSONSchemaSpec.extractionFieldGuidance)
 
