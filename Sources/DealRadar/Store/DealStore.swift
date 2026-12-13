@@ -235,6 +235,8 @@ public final class DealStore {
     private var earningsObservationTask: Task<Void, Never>?
     private var syncHealthObservationTask: Task<Void, Never>?
     private var mileageObservationTask: Task<Void, Never>?
+    private var hasLoadedAirlineCredentialCache = false
+    private var lastObservedMileageIssuers: Set<String> = []
     private var airlineCampaignsObservationTask: Task<Void, Never>?
     var mileageAutoRefreshTask: Task<Void, Never>?
     private var cloudKitStartTask: Task<Void, Never>?
@@ -312,7 +314,6 @@ public final class DealStore {
     public func loadInitialState() {
         settings = repository.loadSettingsSync()
         refreshSystemStatus()
-        refreshAirlineCredentialCache()
 
         if Bundle.main.bundleURL.pathExtension == "app" {
             settings.launchAtLogin = (SMAppService.mainApp.status == .enabled)
@@ -382,7 +383,14 @@ public final class DealStore {
                     if Task.isCancelled { break }
                     guard let self else { break }
                     self.mileageAccounts = accounts
-                    self.refreshAirlineCredentialCache()
+                    let canonicalIssuers = Set(
+                        accounts.map { IssuerRegistry.matchKnownIssuer(rawIssuer: $0.issuerName)?.canonicalName ?? $0.issuerName }
+                    )
+                    if !self.hasLoadedAirlineCredentialCache || canonicalIssuers != self.lastObservedMileageIssuers {
+                        self.hasLoadedAirlineCredentialCache = true
+                        self.lastObservedMileageIssuers = canonicalIssuers
+                        self.refreshAirlineCredentialCache()
+                    }
                     if let sel = self.selectedMileageAccountID,
                        !accounts.contains(where: { $0.id == sel }) {
                         self.selectedMileageAccountID = accounts.first?.id

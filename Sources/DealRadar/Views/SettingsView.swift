@@ -148,6 +148,7 @@ private struct AIEngineSettingsTab: View {
     @State private var selectedMode: AIEngineMode = .appleOnDevice
     @State private var apiKeyInput: String = ""
     @State private var savedAPIKey: String = ""
+    @State private var loadedKeyProvider: CloudAPIProvider?
     @State private var testStatusMessage: String?
     @State private var testSucceeded = false
     @State private var isTesting = false
@@ -167,6 +168,9 @@ private struct AIEngineSettingsTab: View {
                         showCloudPrivacyAlert = true
                     } else {
                         store.updateSettings { $0.aiEngineMode = newValue }
+                        if newValue == .cloudAPI {
+                            loadAPIKeyIfNeeded(for: store.settings.cloudProvider)
+                        }
                     }
                 }
 
@@ -233,7 +237,7 @@ private struct AIEngineSettingsTab: View {
                         get: { store.settings.cloudProvider },
                         set: { provider in
                             let oldProvider = store.settings.cloudProvider
-                            if apiKeyInput != savedAPIKey {
+                            if loadedKeyProvider == oldProvider && apiKeyInput != savedAPIKey {
                                 try? KeychainService.saveAPIKey(apiKeyInput, for: oldProvider)
                             }
                             store.updateSettings {
@@ -241,9 +245,7 @@ private struct AIEngineSettingsTab: View {
                                 $0.cloudBaseURL = provider.defaultBaseURL
                                 $0.cloudModel = provider.defaultModel
                             }
-                            let loaded = KeychainService.loadAPIKey(for: provider)
-                            apiKeyInput = loaded
-                            savedAPIKey = loaded
+                            loadAPIKeyIfNeeded(for: provider, force: true)
                         }
                     )) {
                         ForEach(CloudAPIProvider.allCases) { provider in
@@ -347,17 +349,20 @@ private struct AIEngineSettingsTab: View {
         .formStyle(.grouped)
         .onAppear {
             selectedMode = store.settings.aiEngineMode
-            let loaded = KeychainService.loadAPIKey(for: store.settings.cloudProvider)
-            apiKeyInput = loaded
-            savedAPIKey = loaded
+            if selectedMode == .cloudAPI {
+                loadAPIKeyIfNeeded(for: store.settings.cloudProvider)
+            }
         }
         .onChange(of: store.settings.aiEngineMode) { _, newValue in
             if selectedMode != newValue {
                 selectedMode = newValue
             }
+            if newValue == .cloudAPI {
+                loadAPIKeyIfNeeded(for: store.settings.cloudProvider)
+            }
         }
         .onDisappear {
-            if apiKeyInput != savedAPIKey {
+            if loadedKeyProvider == store.settings.cloudProvider && apiKeyInput != savedAPIKey {
                 persistAPIKey(showFeedback: false)
             }
         }
@@ -367,6 +372,7 @@ private struct AIEngineSettingsTab: View {
                     $0.cloudPrivacyAcknowledged = true
                     $0.aiEngineMode = .cloudAPI
                 }
+                loadAPIKeyIfNeeded(for: store.settings.cloudProvider)
             }
             Button("取消", role: .cancel) {
                 selectedMode = store.settings.aiEngineMode
@@ -376,10 +382,30 @@ private struct AIEngineSettingsTab: View {
         }
     }
 
+    private func loadAPIKeyIfNeeded(for provider: CloudAPIProvider, force: Bool = false) {
+        guard force || loadedKeyProvider != provider else { return }
+        loadedKeyProvider = nil
+        apiKeyInput = ""
+        savedAPIKey = ""
+        Task {
+            let loaded = await Task.detached(priority: .userInitiated) {
+                KeychainService.loadAPIKey(for: provider)
+            }.value
+            guard store.settings.cloudProvider == provider else { return }
+            if apiKeyInput.isEmpty {
+                apiKeyInput = loaded
+            }
+            savedAPIKey = loaded
+            loadedKeyProvider = provider
+        }
+    }
+
     private func persistAPIKey(showFeedback: Bool) {
+        let provider = store.settings.cloudProvider
         do {
-            try KeychainService.saveAPIKey(apiKeyInput, for: store.settings.cloudProvider)
+            try KeychainService.saveAPIKey(apiKeyInput, for: provider)
             savedAPIKey = apiKeyInput
+            loadedKeyProvider = provider
             if showFeedback {
                 store.showToast("API Key 已保存到钥匙串")
             }

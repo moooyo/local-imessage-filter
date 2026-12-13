@@ -112,6 +112,8 @@ public final class IOSDealStore {
     private var earningsObservationTask: Task<Void, Never>?
     private var syncHealthObservationTask: Task<Void, Never>?
     private var mileageObservationTask: Task<Void, Never>?
+    private var hasLoadedAirlineCredentialCache = false
+    private var lastObservedMileageIssuers: Set<String> = []
     private var inspectedDetailTask: Task<Void, Never>?
     private var startupTask: Task<Void, Never>?
     private var dayChangedObserver: NSObjectProtocol?
@@ -260,8 +262,16 @@ public final class IOSDealStore {
             do {
                 for try await accounts in repository.observeMileageAccounts() {
                     if Task.isCancelled { break }
-                    self?.mileageAccounts = accounts
-                    self?.refreshAirlineCredentialCache()
+                    guard let self else { break }
+                    self.mileageAccounts = accounts
+                    let canonicalIssuers = Set(
+                        accounts.map { IssuerRegistry.matchKnownIssuer(rawIssuer: $0.issuerName)?.canonicalName ?? $0.issuerName }
+                    )
+                    if !self.hasLoadedAirlineCredentialCache || canonicalIssuers != self.lastObservedMileageIssuers {
+                        self.hasLoadedAirlineCredentialCache = true
+                        self.lastObservedMileageIssuers = canonicalIssuers
+                        self.refreshAirlineCredentialCache()
+                    }
                 }
             } catch {}
         }
@@ -487,7 +497,6 @@ public final class IOSDealStore {
         isBatchRefreshingMileage = true
         defer { isBatchRefreshingMileage = false }
 
-        refreshAirlineCredentialCache()
         let settings = await repository.loadSettings()
         let summary = await mileageService.refreshAllLinkedAccounts(
             onlyDue: onlyDue,
@@ -505,7 +514,9 @@ public final class IOSDealStore {
                 }
             }
         )
-        refreshAirlineCredentialCache()
+        if summary.attemptedCount > 0 {
+            refreshAirlineCredentialCache()
+        }
         if showToastFeedback {
             showToast(summary.toastSummary)
         }
