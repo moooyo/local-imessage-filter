@@ -85,14 +85,16 @@ extension DealRadarOpsMain {
         settings.cloudBatchSize = batchSize
         settings.cloudVisionStrategy = .ocrTextOnlyToCloud
 
-        setenv("DEALRADAR_SKIP_KEYCHAIN_LAN", "1", 1)
-        if let injectedKey = providerCfg?.apiKey, !injectedKey.isEmpty {
-            setenv("DEALRADAR_LAN_API_KEY", injectedKey, 1)
-        }
+        let injectedKey = providerCfg?.apiKey.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let keyPlan = CloudAPIKeyResolver.CLICloudAPIKeyPlan(
+            shouldSetSkipKeychainLAN: true,
+            resolvedAPIKeyToCache: injectedKey.isEmpty ? nil : injectedKey,
+            errorMessage: nil
+        )
 
         let analyzer = OfferIntelligenceEngine(
             executionConfig: AIExecutionConfig(
-                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver()
+                apiKeyResolver: CloudAPIKeyResolver.makeResolver(for: keyPlan)
             )
         )
         print("=== DealRadar WeChat Vision-OCR -> 4090 Real-DB Replay Test ===")
@@ -1031,11 +1033,10 @@ extension DealRadarOpsMain {
             printError(err)
             exit(1)
         }
-        CloudAPIKeyResolver.applyCLICloudAPIKeyPlan(keyPlan)
 
         let ai = OfferIntelligenceEngine(
             executionConfig: AIExecutionConfig(
-                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver()
+                apiKeyResolver: CloudAPIKeyResolver.makeResolver(for: keyPlan)
             )
         )
         var deals = (try? await repo.loadAllDeals()) ?? []
@@ -1162,11 +1163,10 @@ extension DealRadarOpsMain {
             printError(err)
             exit(1)
         }
-        CloudAPIKeyResolver.applyCLICloudAPIKeyPlan(keyPlan)
 
         let ai = OfferIntelligenceEngine(
             executionConfig: AIExecutionConfig(
-                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver()
+                apiKeyResolver: CloudAPIKeyResolver.makeResolver(for: keyPlan)
             )
         )
         let allDeals = (try? await repo.loadAllDeals()) ?? []
