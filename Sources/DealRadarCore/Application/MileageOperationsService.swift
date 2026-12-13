@@ -199,7 +199,8 @@ public final class MileageOperationsService: Sendable {
     /// Refreshes a single mileage account via `AirlineMileageAPIClient` and persists its snapshot + session status.
     public func refreshAccountDirectly(
         accountID: UUID,
-        platformPrefix: String = ""
+        platformPrefix: String = "",
+        credentialOverride: AirlineAuthSessionCredential? = nil
     ) async -> MileageDirectRefreshResult {
         guard let account = await repository.loadMileageAccount(id: accountID) else {
             return MileageDirectRefreshResult(
@@ -213,7 +214,10 @@ public final class MileageOperationsService: Sendable {
         let previousSegments = account.qualifyingSegments
         let hadPriorVerification = (account.verifiedAsOf != nil)
 
-        let directOutcome = await AirlineMileageAPIClient.refreshDirectly(for: account)
+        let directOutcome = await AirlineMileageAPIClient.refreshDirectly(
+            for: account,
+            credentialOverride: credentialOverride
+        )
         switch directOutcome {
         case .success(let snapshot, let endpointCount, let elapsedMs):
             try? await repository.updateMileageSessionStatus(accountID: accountID, status: .active)
@@ -278,17 +282,18 @@ public final class MileageOperationsService: Sendable {
         let accounts = (try? await repository.loadMileageAccounts()) ?? []
         let now = Date()
 
-        // Filter due accounts off MainActor so Keychain reads never stall UI.
-        let dueDecision: [(account: MileageAccount, shouldRun: Bool)] = await Task.detached(priority: .utility) {
+        // Filter due accounts off MainActor so Keychain reads never stall UI, and forward the
+        // loaded credential into `refreshAccountDirectly` to avoid reading Keychain a second time.
+        let dueDecision: [(account: MileageAccount, credential: AirlineAuthSessionCredential?)] = await Task.detached(priority: .utility) {
             accounts.map { acc in
                 guard let cred = KeychainService.loadAirlineCredential(for: acc.issuerName),
                       cred.hasDirectAPIEndpoints else {
-                    return (acc, false)
+                    return (acc, nil)
                 }
                 if onlyDue && !AirlineMileageAPIClient.isDueForScheduledRefresh(credential: cred, intervalHours: intervalHours, now: now) {
-                    return (acc, false)
+                    return (acc, nil)
                 }
-                return (acc, true)
+                return (acc, cred)
             }
         }.value
 
@@ -300,13 +305,17 @@ public final class MileageOperationsService: Sendable {
 
         for item in dueDecision {
             if Task.isCancelled { break }
-            guard item.shouldRun else {
+            guard let credential = item.credential else {
                 skipped += 1
                 continue
             }
             attempted += 1
             await onAccountStarting?(item.account.id)
-            let result = await refreshAccountDirectly(accountID: item.account.id, platformPrefix: platformPrefix)
+            let result = await refreshAccountDirectly(
+                accountID: item.account.id,
+                platformPrefix: platformPrefix,
+                credentialOverride: credential
+            )
             await onAccountFinished?(result)
             switch result.outcome {
             case .success: succeeded += 1

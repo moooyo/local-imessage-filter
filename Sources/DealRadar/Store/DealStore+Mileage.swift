@@ -307,7 +307,6 @@ extension DealStore {
         isBatchRefreshingMileage = true
         defer { isBatchRefreshingMileage = false }
 
-        refreshAirlineCredentialCache()
         let summary = await mileageService.refreshAllLinkedAccounts(
             onlyDue: onlyDue,
             intervalHours: settings.clampedMileageAutoRefreshIntervalHours,
@@ -323,7 +322,9 @@ extension DealStore {
                 }
             }
         )
-        refreshAirlineCredentialCache()
+        if summary.attemptedCount > 0 {
+            refreshAirlineCredentialCache()
+        }
         if showToastFeedback {
             showToast(summary.toastSummary)
         }

@@ -7,6 +7,7 @@ struct OnboardingView: View {
     @State private var step: Int = 0
     @State private var selectedEngine: AIEngineMode = .appleOnDevice
     @State private var apiKeyInput: String = ""
+    @State private var loadedKeyProvider: CloudAPIProvider?
     @State private var testStatus: ConnectionTestStatus = .idle
 
     private enum ConnectionTestStatus: Equatable {
@@ -99,7 +100,16 @@ struct OnboardingView: View {
         .onAppear {
             store.refreshSystemStatus()
             selectedEngine = store.appleAIStatus.isAvailable ? .appleOnDevice : .cloudAPI
-            apiKeyInput = KeychainService.loadAPIKey(for: store.settings.cloudProvider)
+        }
+        .onChange(of: step) { _, newStep in
+            if newStep >= 2 && selectedEngine == .cloudAPI {
+                loadAPIKeyIfNeeded(for: store.settings.cloudProvider)
+            }
+        }
+        .onChange(of: selectedEngine) { _, newEngine in
+            if step >= 2 && newEngine == .cloudAPI {
+                loadAPIKeyIfNeeded(for: store.settings.cloudProvider)
+            }
         }
     }
 
@@ -250,13 +260,16 @@ struct OnboardingView: View {
                         Picker("服务商", selection: Binding(
                             get: { store.settings.cloudProvider },
                             set: { provider in
-                                try? KeychainService.saveAPIKey(apiKeyInput, for: store.settings.cloudProvider)
+                                let oldProvider = store.settings.cloudProvider
+                                if loadedKeyProvider == oldProvider || !apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    try? KeychainService.saveAPIKey(apiKeyInput, for: oldProvider)
+                                }
                                 store.updateSettings {
                                     $0.cloudProvider = provider
                                     $0.cloudBaseURL = provider.defaultBaseURL
                                     $0.cloudModel = provider.defaultModel
                                 }
-                                apiKeyInput = KeychainService.loadAPIKey(for: provider)
+                                loadAPIKeyIfNeeded(for: provider, force: true)
                                 testStatus = .idle
                             }
                         )) {
@@ -365,8 +378,25 @@ struct OnboardingView: View {
         }
     }
 
+    private func loadAPIKeyIfNeeded(for provider: CloudAPIProvider, force: Bool = false) {
+        guard force || loadedKeyProvider != provider else { return }
+        loadedKeyProvider = nil
+        apiKeyInput = ""
+        Task {
+            let loaded = await Task.detached(priority: .userInitiated) {
+                KeychainService.loadAPIKey(for: provider)
+            }.value
+            guard store.settings.cloudProvider == provider else { return }
+            if apiKeyInput.isEmpty {
+                apiKeyInput = loaded
+            }
+            loadedKeyProvider = provider
+        }
+    }
+
     private func finishOnboarding() {
-        if selectedEngine == .cloudAPI {
+        if selectedEngine == .cloudAPI,
+           loadedKeyProvider == store.settings.cloudProvider || !apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             try? KeychainService.saveAPIKey(apiKeyInput, for: store.settings.cloudProvider)
         }
         store.updateSettings {

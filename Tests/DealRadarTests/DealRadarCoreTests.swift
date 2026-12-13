@@ -562,4 +562,96 @@ struct DealRadarCoreTests {
             sourceText: "【中国农业银行】积分抵现限时加赠！使用积分抵扣消费再送10元立减金"
         ) == false)
     }
+
+    @Test("KeychainMemoryCache caches hits & misses, invalidates on mutations, and never caches transient errors")
+    func keychainMemoryCacheBehavior() {
+        let cache = KeychainMemoryCache()
+
+        // 1. API Key: hit cached, notFound negative-cached, transientError NOT cached
+        var apiCalls = 0
+        let firstHit = cache.loadAPIKey(for: .openAICompatible) {
+            apiCalls += 1
+            return .hit("sk-cached-1")
+        }
+        let secondHit = cache.loadAPIKey(for: .openAICompatible) {
+            apiCalls += 1
+            return .hit("sk-should-not-run")
+        }
+        #expect(firstHit == "sk-cached-1")
+        #expect(secondHit == "sk-cached-1")
+        #expect(apiCalls == 1)
+
+        // Store updates cache immediately without touching Keychain
+        cache.storeAPIKey("sk-updated-2", for: .openAICompatible)
+        let afterStore = cache.loadAPIKey(for: .openAICompatible) {
+            apiCalls += 1
+            return .hit("sk-stale")
+        }
+        #expect(afterStore == "sk-updated-2")
+        #expect(apiCalls == 1)
+
+        // Negative cache for .notFound avoids repeated IPC for empty providers
+        var anthropicCalls = 0
+        #expect(cache.loadAPIKey(for: .anthropic) { anthropicCalls += 1; return .notFound } == "")
+        #expect(cache.loadAPIKey(for: .anthropic) { anthropicCalls += 1; return .hit("later") } == "")
+        #expect(anthropicCalls == 1)
+
+        // Transient error (e.g., locked Keychain) must NOT be cached
+        var geminiCalls = 0
+        #expect(cache.loadAPIKey(for: .gemini) { geminiCalls += 1; return .transientError } == "")
+        #expect(cache.loadAPIKey(for: .gemini) { geminiCalls += 1; return .hit("sk-after-unlock") } == "sk-after-unlock")
+        #expect(geminiCalls == 2)
+
+        // 2. Airline credentials: hit, negative cache, delete single, delete all, transient error
+        var airlineCalls = 0
+        let cred = AirlineAuthSessionCredential(issuerName: "中国国航")
+        let loadedCred = cache.loadAirlineCredential(for: "中国国航") {
+            airlineCalls += 1
+            return .hit(cred)
+        }
+        #expect(loadedCred?.issuerName == "中国国航")
+        _ = cache.loadAirlineCredential(for: "中国国航") {
+            airlineCalls += 1
+            return .notFound
+        }
+        #expect(airlineCalls == 1)
+
+        var missingIssuerCalls = 0
+        #expect(cache.loadAirlineCredential(for: "中国东方航空") { missingIssuerCalls += 1; return .notFound } == nil)
+        #expect(cache.loadAirlineCredential(for: "中国东方航空") { missingIssuerCalls += 1; return .hit(cred) } == nil)
+        #expect(missingIssuerCalls == 1)
+
+        cache.removeAllAirlineCredentials()
+        _ = cache.loadAirlineCredential(for: "中国国航") {
+            airlineCalls += 1
+            return .notFound
+        }
+        #expect(airlineCalls == 2)
+
+        // 3. WeChat config: .failed(OSStatus) is NEVER cached so CloudKit upload stays locked-safe
+        var wechatCalls = 0
+        let firstFail = cache.loadWeChatConfig {
+            wechatCalls += 1
+            return .failed(errSecInteractionNotAllowed)
+        }
+        if case .failed(let code) = firstFail {
+            #expect(code == errSecInteractionNotAllowed)
+        } else {
+            Issue.record("Expected .failed result")
+        }
+        let recovered = cache.loadWeChatConfig {
+            wechatCalls += 1
+            return .notFound
+        }
+        if case .notFound = recovered {
+            // expected
+        } else {
+            Issue.record("Expected .notFound after retry")
+        }
+        _ = cache.loadWeChatConfig {
+            wechatCalls += 1
+            return .failed(errSecAuthFailed)
+        }
+        #expect(wechatCalls == 2)
+    }
 }
