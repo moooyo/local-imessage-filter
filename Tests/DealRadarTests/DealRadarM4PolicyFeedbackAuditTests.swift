@@ -467,4 +467,21 @@ struct DealRadarM4PolicyFeedbackAuditTests {
         )
         #expect(validated.isDeal == false)
     }
+
+    @Test("CloudHTTPTransport parses and deduplicates OpenAI-compatible /v1/models payloads for oMLX discovery")
+    func parseOpenAICompatibleModelListForOMLX() throws {
+        let json = Data(#"""
+        {
+          "object": "list",
+          "data": [
+            {"id": "Qwen3.5-4B-8bit", "object": "model"},
+            {"id": "Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP", "object": "model"},
+            {"id": "Qwen3.5-4B-8bit", "object": "model"},
+            {"id": "   ", "object": "model"}
+          ]
+        }
+        """#.utf8)
+        let ids = try CloudHTTPTransport.parseOpenAIModelIDs(from: json)
+        #expect(ids == ["Qwen3.5-4B-8bit", "Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP"])
+    }
 }

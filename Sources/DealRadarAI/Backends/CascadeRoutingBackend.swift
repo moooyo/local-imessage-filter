@@ -43,6 +43,10 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
         try await tier2Pipeline.testCloudConnection(settings: tier2SettingsOverride ?? settings, apiKey: apiKey)
     }
 
+    public func fetchAvailableCloudModels(baseURL: String, apiKey: String) async throws -> [String] {
+        try await tier2Pipeline.fetchAvailableCloudModels(baseURL: baseURL, apiKey: apiKey)
+    }
+
     public func extractOCRAndQRCodes(from imageURLs: [URL]) async -> (ocrText: String, qrCodes: [DetectedQRCode]) {
         await tier1Pipeline.extractOCRAndQRCodes(from: imageURLs)
     }
