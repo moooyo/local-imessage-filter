@@ -46,13 +46,16 @@ public struct AIThinkingConfig: Codable, Equatable, Sendable {
 public struct AIExecutionConfig: Sendable {
     public let apiKeyResolver: @Sendable (AppSettings) -> String
     public let thinkingConfigProvider: @Sendable () -> AIThinkingConfig
+    public let onCascadeDisagreement: (@Sendable (CascadeDisagreementRecord) -> Void)?
 
     public init(
         apiKeyResolver: @escaping @Sendable (AppSettings) -> String = { _ in "" },
-        thinkingConfigProvider: @escaping @Sendable () -> AIThinkingConfig = { .disabled }
+        thinkingConfigProvider: @escaping @Sendable () -> AIThinkingConfig = { .disabled },
+        onCascadeDisagreement: (@Sendable (CascadeDisagreementRecord) -> Void)? = nil
     ) {
         self.apiKeyResolver = apiKeyResolver
         self.thinkingConfigProvider = thinkingConfigProvider
+        self.onCascadeDisagreement = onCascadeDisagreement
     }
 }
 

@@ -7,18 +7,21 @@ import FoundationModels
 /// - **Public Cloud APIs (Anthropic / OpenAI / Gemini):** Single-pass decision + payload in 1 HTTP roundtrip.
 /// Every emitted decision passes through Stage 6 `StateTransitionGuardStage` before touching SQLite.
 public enum OfferStateMachine {
-    static let routerSystemInstructions = """
+    static let routerSystemInstructions: String = """
     你是 DealRadar 银行/卡组织/支付平台/航司优惠状态机路由器。请结合新消息与 `<active_deals>` 中已有记录（短编号 D1..D4），严格五选一输出动作 `action`：
 
-    1. `create_new`：目标机构（银行/卡组织/支付平台/航司）的新优惠券、新立减、新消费达标活动，且与 `<active_deals>` 中记录不属于同一活动（不同机构、不同月份周期如2027年1月 vs 2026-12、或新发来的不同兑换码券，均必须选 `create_new`）。
+    1. `create_new`：目标机构（银行/卡组织/支付平台/航司）的新优惠券、新立减、新消费达标活动，且与 `<active_deals>` 中记录不属于同一活动（不同机构、不同月份周期如2027年1月 vs 2026-12、或新发来的不同兑换码券，均必须选 `create_new`；绝不能因为与 D1 不同机构就选 `reject`）。
     2. `merge_into`：与 `<active_deals>` 中某条 `D1..D4` 是**同一机构、同一周期、同一活动主题**，只是补充了直达链接/入口、延期截止时间或补充细则（只要同机构同周期同主题，选 `merge_into` 并填对应 `D1..D4`；若兑换码不同、机构不同或月份不同则选 `create_new`）。
     3. `progress_update`：播报 `<active_deals>` 中某条活动 `D1..D4` 当前的累计进度（如「已累计消费12500元，还差7500元」「已完成4笔，再消费2笔达标」「已完成2次有效乘机，再飞1次获赠」）。凡是原文仍写「还差/再消费/再飞」尚未达标，必须选 `progress_update`，绝不选 `complete_and_reward`。
     4. `complete_and_reward`：明确宣布 `<active_deals>` 中某条活动 `D1..D4` 已全部达标/已完成/奖励已解锁并提醒领取或附带兑换码。注意：「您已成功报名某活动」只是报名回执，必须选 `reject`，绝不是 `complete_and_reward`。
-    5. `reject`：普通消费扣款/余额提醒、验证码、办卡/升级白金卡/提额/分期广告、单纯「报名成功」回执、已自动入账无需操作、保险理财广告、或无优惠群聊。
+    5. `reject`：非目标优惠或无需操作的消息。
+
+    【统一策略边界（PolicyCompiler 编译）】
+    \(PolicyCompiler.compileTriageClauses())
 
     【硬性约束】
     - 仅当 `action` 为 `merge_into` / `progress_update` / `complete_and_reward` 时填写 `targetAlias`（`D1`..`D4`）；`create_new` 和 `reject` 必须留空 `""`。
-    - 严禁跨机构引用（例如工商银行消息绝不能引用招商银行的 D1）。
+    - 严禁跨机构引用（例如工商银行消息绝不能引用招商银行的 D1，应直接选 `create_new`）。
     """
 
     static let mergeDeltaInstructions = """
@@ -222,6 +225,64 @@ public enum OfferStateMachine {
                 }
             }
 
+            // Edge 3B safety net: when the compact 5-way StateRouter rejects a message that carries
+            // a verified URL and a known target institution (and is not an enrollment receipt or pure txn),
+            // verify with Stage-2 single extraction (which achieves ~100% accuracy on holdout) to avoid
+            // cross-issuer/supplement false rejects.
+            let combinedRejectCheck = "\(input.text)\n\(facts.ocrWithQR)"
+            if activeMode == .appleOnDevice
+                && !facts.extractedURLs.isEmpty
+                && !OfferGuardPredicates.isPureEnrollmentReceipt(in: combinedRejectCheck)
+                && (facts.issuerHints.senderIssuer != nil || IssuerRegistry.findFirstKnownIssuer(in: combinedRejectCheck) != nil) {
+                let verified = try await backend.analyzeSingle(
+                    input: input,
+                    ocrText: ocrText,
+                    detectedQRCodes: detectedQRCodes,
+                    facts: facts,
+                    settings: settings,
+                    skipStage1Triage: true
+                )
+                if verified.isDeal {
+                    if let mergeTarget = findDeterministicSupplementMergeTarget(
+                        for: verified,
+                        sourceText: combinedRejectCheck,
+                        receivedAt: input.receivedAt,
+                        activeDeals: activeDeals
+                    ) {
+                        let delta = await extractMergeDelta(
+                            input: input,
+                            target: mergeTarget,
+                            facts: facts,
+                            fallbackOffer: verified,
+                            settings: settings,
+                            activeMode: activeMode,
+                            cloudBackend: cloudBackend
+                        )
+                        return OfferDecisionEnvelope(
+                            decision: .mergeInto(
+                                targetDealID: mergeTarget.dealID,
+                                targetAlias: mergeTarget.alias,
+                                delta: delta,
+                                fallbackOffer: verified
+                            ),
+                            routingTier: tier,
+                            executionTopology: .twoStageLocal,
+                            confidence: verified.confidence,
+                            providerName: verified.providerName,
+                            validationTrace: verified.validationTrace
+                        )
+                    }
+                    return OfferDecisionEnvelope(
+                        decision: .createNew(offer: verified),
+                        routingTier: tier,
+                        executionTopology: .twoStageLocal,
+                        confidence: verified.confidence,
+                        providerName: verified.providerName,
+                        validationTrace: verified.validationTrace
+                    )
+                }
+            }
+
             return OfferDecisionEnvelope(
                 decision: .reject(intent: routerVerdict.messageType, reason: routerVerdict.reason),
                 routingTier: tier,
@@ -245,6 +306,35 @@ public enum OfferStateMachine {
                     routingTier: tier,
                     executionTopology: .twoStageLocal,
                     confidence: analyzed.confidence,
+                    providerName: analyzed.providerName,
+                    validationTrace: analyzed.validationTrace
+                )
+            }
+            if let mergeTarget = findDeterministicSupplementMergeTarget(
+                for: analyzed,
+                sourceText: facts.combinedSource,
+                receivedAt: input.receivedAt,
+                activeDeals: activeDeals
+            ) {
+                let delta = await extractMergeDelta(
+                    input: input,
+                    target: mergeTarget,
+                    facts: facts,
+                    fallbackOffer: analyzed,
+                    settings: settings,
+                    activeMode: activeMode,
+                    cloudBackend: cloudBackend
+                )
+                return OfferDecisionEnvelope(
+                    decision: .mergeInto(
+                        targetDealID: mergeTarget.dealID,
+                        targetAlias: mergeTarget.alias,
+                        delta: delta,
+                        fallbackOffer: analyzed
+                    ),
+                    routingTier: tier,
+                    executionTopology: .twoStageLocal,
+                    confidence: max(routerVerdict.confidence, analyzed.confidence),
                     providerName: analyzed.providerName,
                     validationTrace: analyzed.validationTrace
                 )
@@ -308,6 +398,16 @@ public enum OfferStateMachine {
             )
 
         case .progressUpdate:
+            // Pure enrollment receipt (no progress numbers/actions) must never mutate a campaign ledger.
+            if OfferGuardPredicates.isPureEnrollmentReceipt(in: facts.combinedSource) {
+                return OfferDecisionEnvelope(
+                    decision: .reject(intent: "enrollment_receipt", reason: "单纯报名成功回执，不包含消费进度数值"),
+                    routingTier: tier,
+                    executionTopology: .twoStageLocal,
+                    confidence: max(routerVerdict.confidence, 0.92),
+                    providerName: providerLabel
+                )
+            }
             guard let targetCard = byAlias[normalizedAlias] else {
                 return OfferDecisionEnvelope(
                     decision: .progressUpdate(
@@ -321,6 +421,42 @@ public enum OfferStateMachine {
                     providerName: providerLabel
                 )
             }
+            // Cross-issuer or cross-period guard on `.progressUpdate`: if the incoming message belongs to
+            // a DIFFERENT canonical institution or announces a DIFFERENT billing period without a live progress
+            // broadcast cue, route it through Stage-2 extraction as a brand-new offer instead of corrupting
+            // (or falsely rejecting against) the wrong active deal.
+            let isCrossIssuerProgress = StateTransitionGuardStage.detectCrossIssuerConflict(
+                incomingIssuer: "",
+                facts: facts,
+                targetIssuer: targetCard.issuerName
+            ) != nil
+            let isCrossPeriodNewCampaign = targetCard.offerKind == .campaign
+                && StateTransitionGuardStage.detectPeriodConflict(
+                    sourceText: facts.combinedSource,
+                    receivedAt: input.receivedAt,
+                    targetPeriodKey: targetCard.periodKey
+                ) != nil
+                && !containsLiveProgressBroadcastCue(in: facts.combinedSource)
+            if isCrossIssuerProgress || isCrossPeriodNewCampaign {
+                let analyzed = try await backend.analyzeSingle(
+                    input: input,
+                    ocrText: ocrText,
+                    detectedQRCodes: detectedQRCodes,
+                    facts: facts,
+                    settings: settings,
+                    skipStage1Triage: true
+                )
+                if analyzed.isDeal {
+                    return OfferDecisionEnvelope(
+                        decision: .createNew(offer: analyzed),
+                        routingTier: tier,
+                        executionTopology: .twoStageLocal,
+                        confidence: analyzed.confidence,
+                        providerName: analyzed.providerName,
+                        validationTrace: analyzed.validationTrace
+                    )
+                }
+            }
             let snapshot = try await extractProgressSnapshot(
                 input: input,
                 target: targetCard,
@@ -329,6 +465,49 @@ public enum OfferStateMachine {
                 settings: settings,
                 backend: backend
             )
+            // Supplement/extension rescue: if a `.progressUpdate`-routed message has NO numeric progress
+            // value and NO live progress broadcast cue, yet explicitly supplements or extends `targetCard`
+            // (e.g. deadline extension or direct-link follow-up), promote cleanly to `.mergeInto`.
+            if snapshot.currentValue == nil
+                && !snapshot.isCompleted
+                && !containsLiveProgressBroadcastCue(in: facts.combinedSource)
+                && facts.combinedSource.range(
+                    of: #"(?:补充|直达(?:报名)?链接|直达入口|发出来了|延长至|延期至|温馨补充)"#,
+                    options: .regularExpression
+                ) != nil {
+                let fallbackOffer = try await backend.analyzeSingle(
+                    input: input,
+                    ocrText: ocrText,
+                    detectedQRCodes: detectedQRCodes,
+                    facts: facts,
+                    settings: settings,
+                    skipStage1Triage: true
+                )
+                if fallbackOffer.isDeal {
+                    let delta = await extractMergeDelta(
+                        input: input,
+                        target: targetCard,
+                        facts: facts,
+                        fallbackOffer: fallbackOffer,
+                        settings: settings,
+                        activeMode: activeMode,
+                        cloudBackend: cloudBackend
+                    )
+                    return OfferDecisionEnvelope(
+                        decision: .mergeInto(
+                            targetDealID: targetCard.dealID,
+                            targetAlias: targetCard.alias,
+                            delta: delta,
+                            fallbackOffer: fallbackOffer
+                        ),
+                        routingTier: tier,
+                        executionTopology: .twoStageLocal,
+                        confidence: max(routerVerdict.confidence, fallbackOffer.confidence),
+                        providerName: fallbackOffer.providerName,
+                        validationTrace: fallbackOffer.validationTrace
+                    )
+                }
+            }
             // Deterministic promotion: if a progress-routed message actually announces full completion
             // WITH a manual-claim reward/voucher code, promote cleanly to `.completeAndReward` so the
             // user never misses an expiring voucher code.
@@ -604,12 +783,18 @@ public enum OfferStateMachine {
         }
         let body = parts.isEmpty ? "请读取截图中的活动进度数值。" : parts.joined(separator: "\n\n")
 
-        let res = try await backend.analyzeProgress(
+        let rawRes = try await backend.analyzeProgress(
             instructions: instructions,
             promptBody: body,
             imageURLs: input.imageURLs,
             ocrText: ocrText,
             settings: settings
+        )
+        let resolvedTarget = rawRes.targetValue ?? (targetHint > 0 ? targetHint : nil)
+        let res = OfferIntelligenceEngine.reconcileProgressArithmetic(
+            parsed: rawRes,
+            sourceText: "\(input.text)\n\(ocrText)",
+            effectiveTarget: resolvedTarget
         )
         return OfferProgressSnapshot(
             kind: .checkpoint,
@@ -815,10 +1000,62 @@ public enum OfferStateMachine {
         }
     }
 
-    private static func containsExplicitCampaignProgressCue(in text: String) -> Bool {
+    internal static func containsExplicitCampaignProgressCue(in text: String) -> Bool {
         text.range(
             of: #"(?:累计消费|已累计|当前进度|已完成\s*\d+|已达标|距(?:离)?达标|还差\s*\d+|档位|挑战赛|月月刷|周周刷)"#,
             options: .regularExpression
         ) != nil
+    }
+
+    private static func containsLiveProgressBroadcastCue(in text: String) -> Bool {
+        text.range(
+            of: #"(?:已累计|当前进度|进度播报|进度提醒|进度更新|已完成\s*\d+|还差\s*\d+|再(?:消费|刷|飞|乘机)\s*\d+|距(?:离)?[^\n]{0,14}达标[^\n]{0,8}还差)"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    /// Identifies an unambiguous same-issuer, same-period supplement merge target when an incoming
+    /// message explicitly supplements an existing active deal (e.g. adding a direct link or extension).
+    private static func findDeterministicSupplementMergeTarget(
+        for verified: DealAnalysisResult,
+        sourceText: String,
+        receivedAt: Date,
+        activeDeals: [ActiveDealContextCard]
+    ) -> ActiveDealContextCard? {
+        let supplementCue = #"(?:补充|直达(?:报名)?链接|直达入口|发出来了|延长至|延期至|温馨补充)"#
+        guard sourceText.range(of: supplementCue, options: .regularExpression) != nil else { return nil }
+        let verifiedIssuer = IssuerRegistry.matchKnownIssuer(rawIssuer: verified.issuerName)?.canonicalName ?? verified.issuerName
+        guard !verifiedIssuer.isEmpty else { return nil }
+
+        let sameIssuerCandidates = activeDeals.filter { card in
+            let cardIssuer = IssuerRegistry.matchKnownIssuer(rawIssuer: card.issuerName)?.canonicalName ?? card.issuerName
+            guard cardIssuer == verifiedIssuer else { return false }
+            if card.offerKind == .campaign,
+               StateTransitionGuardStage.detectPeriodConflict(
+                   sourceText: sourceText,
+                   receivedAt: receivedAt,
+                   targetPeriodKey: card.periodKey
+               ) != nil {
+                return false
+            }
+            return true
+        }
+        guard !sameIssuerCandidates.isEmpty else { return nil }
+        if sameIssuerCandidates.count == 1 { return sameIssuerCandidates[0] }
+
+        // Disambiguate among multiple same-issuer active deals using offerKind + character bigram overlap.
+        func bigrams(_ s: String) -> Set<String> {
+            let chars = Array(s.lowercased().filter { !$0.isWhitespace })
+            guard chars.count >= 2 else { return [] }
+            return Set((0..<(chars.count - 1)).map { String([chars[$0], chars[$0 + 1]]) })
+        }
+        let probeBigrams = bigrams("\(verified.title)\(verified.benefitSummary)\(sourceText)")
+        return sameIssuerCandidates.max { lhs, rhs in
+            let lScore = Double(probeBigrams.intersection(bigrams("\(lhs.title)\(lhs.benefitSummary)")).count)
+                + (lhs.offerKind == verified.offerKind ? 3.0 : 0.0)
+            let rScore = Double(probeBigrams.intersection(bigrams("\(rhs.title)\(rhs.benefitSummary)")).count)
+                + (rhs.offerKind == verified.offerKind ? 3.0 : 0.0)
+            return lScore < rScore
+        }
     }
 }

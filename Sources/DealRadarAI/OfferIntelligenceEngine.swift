@@ -148,7 +148,11 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
             && settings.enableCascadeRouting
             && settings.aiEngineMode == .cloudAPI
             && checkAppleAIAvailability().isAvailable {
-            let cascade = CascadeRoutingBackend(tier1Pipeline: self, tier2Pipeline: self)
+            let cascade = CascadeRoutingBackend(
+                tier1Pipeline: self,
+                tier2Pipeline: self,
+                onDisagreement: executionConfig.onCascadeDisagreement
+            )
             return try await cascade.decide(
                 input: input,
                 activeDeals: activeDeals,
@@ -223,7 +227,11 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
             && settings.enableCascadeRouting
             && settings.aiEngineMode == .cloudAPI
             && checkAppleAIAvailability().isAvailable {
-            let cascade = CascadeRoutingBackend(tier1Pipeline: self, tier2Pipeline: self)
+            let cascade = CascadeRoutingBackend(
+                tier1Pipeline: self,
+                tier2Pipeline: self,
+                onDisagreement: executionConfig.onCascadeDisagreement
+            )
             return try await cascade.analyze(
                 input: input,
                 settings: settings,
@@ -832,7 +840,7 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         当前正在追踪的活动：\(campaign.issuerName) · \(campaign.title)
         活动单位：\(unit.displayName)，已知目标值：\(targetHint > 0 ? unit.format(targetHint) : "未注明")。
         请根据用户粘贴的文本或银行 App 进度页面截图（及 OCR 文字），准确提取：
-        1. currentValue：当前已经累计完成的金额或笔数（纯数字，如 12450 或 2；未明确出现填 -1）。
+        1. currentValue：当前已经累计完成的金额或笔数（纯数字，保留小数如 12450.5 或 2；未明确出现填 -1）。
         2. targetValue：页面上显示的达标目标数值（纯数字；未出现填 -1）。
         3. isCompleted：页面是否已明确显示“已达标”“已完成”“可领奖”或当前值 >= 目标值。
         4. summaryNote：一句简洁中文总结。
@@ -847,13 +855,75 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         }
         let promptBody = promptParts.isEmpty ? "请直接读取截图中的活动进度数值与达标状态。" : promptParts.joined(separator: "\n\n")
 
-        return try await backend(for: settings.aiEngineMode).analyzeProgress(
+        let rawResult = try await backend(for: settings.aiEngineMode).analyzeProgress(
             instructions: instructions,
             promptBody: promptBody,
             imageURLs: imageURLs,
             ocrText: ocrText,
             settings: settings
         )
+        let combinedSource = "\(text)\n\(ocrText)"
+        let resolvedTarget = rawResult.targetValue ?? (targetHint > 0 ? targetHint : nil)
+        return Self.reconcileProgressArithmetic(
+            parsed: rawResult,
+            sourceText: combinedSource,
+            effectiveTarget: resolvedTarget
+        )
+    }
+
+    /// Deterministic post-processor resolving percentage-only progress (e.g. `已完成 65%` against target `10000` -> `6500`)
+    /// and remaining-only gap progress (e.g. `还差 2400 元` against target `8000` -> `5600`) when small models
+    /// omit or copy raw percentage integers instead of performing arithmetic.
+    public static func reconcileProgressArithmetic(
+        parsed: ProgressUpdateResult,
+        sourceText: String,
+        effectiveTarget: Double?
+    ) -> ProgressUpdateResult {
+        guard let target = effectiveTarget, target > 0 else { return parsed }
+        var out = parsed
+        let nsRange = NSRange(sourceText.startIndex..<sourceText.endIndex, in: sourceText)
+
+        // 1. Explicit percentage completion (e.g. "已完成 65%", "进度 65%", "达成率 80%").
+        if let pctRegex = try? NSRegularExpression(pattern: #"(?:已完成|当前进度|进度|达成率|达标率)[^\d%\n]{0,8}(\d+(?:\.\d+)?)\s*%"#),
+           let match = pctRegex.firstMatch(in: sourceText, range: nsRange),
+           let pctRange = Range(match.range(at: 1), in: sourceText),
+           let pct = Double(sourceText[pctRange]),
+           pct > 0, pct <= 100 {
+            let looksLikeRawPercentCopied = out.currentValue.map { cur in
+                target >= 200 && abs(cur - pct) < 0.01
+            } ?? false
+            if out.currentValue == nil || looksLikeRawPercentCopied {
+                let computed = (target * pct / 100.0)
+                out.currentValue = abs(computed - computed.rounded()) < 0.01 ? computed.rounded() : computed
+                if pct >= 100 { out.isCompleted = true }
+                return out
+            }
+        }
+
+        // 2. Remaining-gap-only phrasing (e.g. "距离达标还差 2400 元", "再消费 2 笔即可达标") when no completed figure was extracted.
+        let explicitCompletedPattern = #"(?:已累计|当前累计|已消费|已完成|已刷|已飞|实飞|已累积)[^\d\n]{0,12}\d"#
+        let hasExplicitCompletedFigure = sourceText.range(of: explicitCompletedPattern, options: .regularExpression) != nil
+        if out.currentValue == nil && !hasExplicitCompletedFigure {
+            if let gapRegex = try? NSRegularExpression(
+                pattern: #"(?:还差|仅差|尚差|距离[^\n]{0,14}(?:还|仅|尚)?差|再(?:消费|刷|飞|乘机|完成)[^\d\n]{0,6})\s*(?:¥|￥|人民币|\$)?\s*(\d[\d,]*(?:\.\d+)?)\s*(万|千)?"#
+            ),
+               let match = gapRegex.firstMatch(in: sourceText, range: nsRange),
+               let numRange = Range(match.range(at: 1), in: sourceText),
+               var gap = Double(sourceText[numRange].replacingOccurrences(of: ",", with: "")) {
+                if let mulRange = Range(match.range(at: 2), in: sourceText) {
+                    switch sourceText[mulRange] {
+                    case "万": gap *= 10_000
+                    case "千": gap *= 1_000
+                    default: break
+                    }
+                }
+                if gap > 0 && gap <= target {
+                    let computed = target - gap
+                    out.currentValue = abs(computed - computed.rounded()) < 0.01 ? computed.rounded() : computed
+                }
+            }
+        }
+        return out
     }
 
     public func analyzeMileageSnapshot(

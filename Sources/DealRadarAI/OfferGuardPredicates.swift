@@ -221,7 +221,7 @@ public enum OfferGuardPredicates {
 
         // Must carry an explicit campaign-completion cue AND an explicit redemption code or manual claim/redeem prompt.
         guard hasExplicitCompletionNoticeCue(in: trimmed) else { return false }
-        let manualClaimOrCodePattern = #"(?:(?:兑换码|券码|激活码)[^\n]{0,6}[A-Za-z0-9\-]{5,}|请于[^\n]{0,24}(?:领取|兑换)|请登录[^\n]{0,24}(?:领取|兑换)|点击领取)"#
+        let manualClaimOrCodePattern = #"(?:(?:兑换码|券码|激活码)[^\n]{0,6}[A-Za-z0-9\-]{5,}|请(?:于|在)[^\n]{0,64}(?:领取|兑换)|请登录[^\n]{0,32}(?:领取|兑换)|点击[^\n]{0,64}领取)"#
         guard trimmed.range(of: manualClaimOrCodePattern, options: .regularExpression) != nil else {
             return false
         }
@@ -229,6 +229,19 @@ public enum OfferGuardPredicates {
         // Must be grounded to a known target institution (either via official SMS shortcode or text mention).
         return IssuerRegistry.matchSenderShortcode(sender) != nil
             || IssuerRegistry.findFirstKnownIssuer(in: trimmed) != nil
+    }
+
+    /// Detects pure campaign-enrollment confirmation receipts (e.g. `您已成功报名12月消费达标活动，请按规则参与`)
+    /// that contain zero progress numbers, zero redemption codes/links, and zero new reward terms.
+    public static func isPureEnrollmentReceipt(in sourceText: String) -> Bool {
+        let trimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let receiptCue = #"(?:已成功报名|报名成功|已成功登记|登记成功|无需重复报名|无需再次登记)"#
+        guard trimmed.range(of: receiptCue, options: .regularExpression) != nil else {
+            return false
+        }
+        let actionableOrProgressCue = #"(?:https?://|兑换码|券码|已累计|已完成\s*\d+|还差\s*\d+|当前进度|已达标|满\s*\d+|立减\s*\d+|返\s*\d+)"#
+        return trimmed.range(of: actionableOrProgressCue, options: [.regularExpression, .caseInsensitive]) == nil
     }
 
     /// Detects LLM-hallucinated institution names on pure-text messages that carry no official SMS shortcode
