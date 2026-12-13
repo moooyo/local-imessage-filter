@@ -925,6 +925,9 @@ public struct ScanLogEntry: Identifiable, Codable, Hashable, Sendable {
     public var errorMessage: String?
     public var providerName: String
     public var linkedDealID: UUID?
+    public var stateAction: OfferDecisionActionKind?
+    public var routingTier: RoutingTier?
+    public var validationTrace: [RuleAuditEvent]
 
     public var effectiveMessageDate: Date {
         messageDate ?? timestamp
@@ -977,7 +980,10 @@ public struct ScanLogEntry: Identifiable, Codable, Hashable, Sendable {
         aiReason: String = "",
         errorMessage: String? = nil,
         providerName: String = "",
-        linkedDealID: UUID? = nil
+        linkedDealID: UUID? = nil,
+        stateAction: OfferDecisionActionKind? = nil,
+        routingTier: RoutingTier? = nil,
+        validationTrace: [RuleAuditEvent] = []
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -994,6 +1000,9 @@ public struct ScanLogEntry: Identifiable, Codable, Hashable, Sendable {
         self.errorMessage = errorMessage
         self.providerName = providerName
         self.linkedDealID = linkedDealID
+        self.stateAction = stateAction
+        self.routingTier = routingTier
+        self.validationTrace = validationTrace
     }
 }
 

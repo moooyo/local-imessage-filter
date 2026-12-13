@@ -35,7 +35,8 @@ public struct AppleOnDeviceBackend: AIInferenceBackend {
 
     public func triageChunkDiagnostics(
         items: [(sender: String, text: String)],
-        settings: AppSettings
+        settings: AppSettings,
+        recallExamples: [UserFeedbackExample] = []
     ) async -> TriageChunkOutcome {
         guard !items.isEmpty else { return TriageChunkOutcome(results: []) }
 
@@ -53,15 +54,18 @@ public struct AppleOnDeviceBackend: AIInferenceBackend {
             return TriageChunkOutcome(results: finalResults.map { $0 ?? .failure(err) })
         }
 
+        let recallTail = OfferPromptBuilder.formatTriageRecallCorrectionsBlock(recallExamples)
         if llmItems.count == 1 {
-            let singleBody = OfferPromptBuilder.formatFencedBatchMessages(llmItems)
+            let baseSingle = OfferPromptBuilder.formatFencedBatchMessages(llmItems)
+            let singleBody = recallTail.isEmpty ? baseSingle : "\(baseSingle)\n\n\(recallTail)"
             finalResults[llmIndices[0]] = await singleTriage(text: singleBody, model: model, settings: settings)
             return TriageChunkOutcome(results: finalResults.map { $0 ?? .success(false) })
         }
 
         let triageInstructions = OfferPromptBuilder.buildTriageInstructions(settings: settings)
             + "\n逐条输出 `<msg id=\"1\">` 到 `<msg id=\"\(llmItems.count)\">` 每条短信的判定结果，不得遗漏任何编号。"
-        let prompt = OfferPromptBuilder.formatFencedBatchMessages(llmItems)
+        let baseBatch = OfferPromptBuilder.formatFencedBatchMessages(llmItems)
+        let prompt = recallTail.isEmpty ? baseBatch : "\(baseBatch)\n\n\(recallTail)"
 
         do {
             let session = LanguageModelSession(model: model, instructions: triageInstructions)
@@ -606,9 +610,10 @@ public struct ApplePCCBackend: AIInferenceBackend {
 
     public func triageChunkDiagnostics(
         items: [(sender: String, text: String)],
-        settings: AppSettings
+        settings: AppSettings,
+        recallExamples: [UserFeedbackExample] = []
     ) async -> TriageChunkOutcome {
-        await onDeviceFallback.triageChunkDiagnostics(items: items, settings: settings)
+        await onDeviceFallback.triageChunkDiagnostics(items: items, settings: settings, recallExamples: recallExamples)
     }
 
     public func analyzeSingle(

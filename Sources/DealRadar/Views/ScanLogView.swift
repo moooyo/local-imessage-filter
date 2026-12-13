@@ -283,11 +283,49 @@ private struct ScanLogRow: View {
                 Text("·")
                 Text(entry.effectiveMessageDate, format: .dateTime.month().day().hour().minute())
                     .monospacedDigit()
+                if let action = entry.stateAction {
+                    Text("·")
+                    Text(Self.stateActionShortLabel(action))
+                        .foregroundStyle(.secondary)
+                }
+                if let tier = entry.routingTier {
+                    Text(Self.routingTierShortLabel(tier))
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+                if !entry.validationTrace.isEmpty {
+                    Text("\(entry.validationTrace.count)规则")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.12), in: Capsule())
+                }
             }
             .font(.caption2)
             .foregroundStyle(.tertiary)
         }
         .padding(.vertical, 4)
+    }
+
+    static func stateActionShortLabel(_ action: OfferDecisionActionKind) -> String {
+        switch action {
+        case .reject: "拦截"
+        case .createNew: "新建"
+        case .mergeInto: "合并"
+        case .progressUpdate: "进度"
+        case .completeAndReward: "达标发奖"
+        }
+    }
+
+    static func routingTierShortLabel(_ tier: RoutingTier) -> String {
+        switch tier {
+        case .tier0Deterministic: "T0"
+        case .tier1Edge: "T1"
+        case .tier2Cloud: "T2"
+        }
     }
 
     private func outcomeBadge(_ outcome: ScanOutcome) -> some View {
@@ -328,6 +366,22 @@ struct ScanLogDetailView: View {
                             if !entry.providerName.isEmpty {
                                 Text(entry.providerName)
                                     .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.secondary.opacity(0.10), in: Capsule())
+                            }
+                            if let action = entry.stateAction {
+                                Text("动作：\(ScanLogRow.stateActionShortLabel(action))")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Color.accentColor)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.accentColor.opacity(0.10), in: Capsule())
+                            }
+                            if let tier = entry.routingTier {
+                                Text("路由：\(ScanLogRow.routingTierShortLabel(tier))")
+                                    .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
@@ -379,6 +433,45 @@ struct ScanLogDetailView: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                if !entry.validationTrace.isEmpty {
+                    DisclosureGroup("校验审计轨迹（\(entry.validationTrace.count) 条规则介入）") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(Array(entry.validationTrace.enumerated()), id: \.offset) { _, event in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(event.ruleID)
+                                            .font(.caption.monospaced().weight(.semibold))
+                                        Text(event.stage.rawValue)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.secondary.opacity(0.10), in: Capsule())
+                                        Spacer()
+                                        Text(event.action.rawValue)
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(event.action == .rejected ? .red : .orange)
+                                    }
+                                    if !event.before.isEmpty || !event.after.isEmpty {
+                                        Text("\(event.field): \(event.before) → \(event.after)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if !event.note.isEmpty {
+                                        Text(event.note)
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                                .padding(8)
+                                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(.subheadline.weight(.medium))
                 }
 
                 if !entry.imageFilePaths.isEmpty {

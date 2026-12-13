@@ -78,7 +78,7 @@ public enum OfferValidationStage: String, Codable, CaseIterable, Sendable {
 
 /// Structured audit entry emitted whenever a deterministic validation rule rejects an offer
 /// or overrides/backfills an LLM-predicted field.
-public struct RuleAuditEvent: Codable, Equatable, Sendable {
+public struct RuleAuditEvent: Codable, Equatable, Hashable, Sendable {
     public enum Action: String, Codable, Sendable {
         case rejected
         case overrodeField = "overrode_field"

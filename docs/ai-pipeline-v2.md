@@ -1,6 +1,6 @@
 # DealRadar AI Pipeline V2 — Zero-Compromise Architecture Specification
 
-**Status:** Approved & In Execution (Eval Bench/Compare Foundation Shipped in `9e156a5`)
+**Status:** Complete (M1–M4 Shipped on `main`)
 **Date:** 2026-12-14
 **Scope:** Complete decoupling of AI inference from UI and storage, native multimodal document IR with spatial OCR clustering, unified Active-Deal RAG state machine with RTT-adaptive execution topology, declarative policy compilation, and closed-loop feedback-to-recall optimization.
 

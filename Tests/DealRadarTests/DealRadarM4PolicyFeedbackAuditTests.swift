@@ -1,0 +1,185 @@
+import DealRadarAI
+import DealRadarCore
+import DealRadarDomain
+@testable import DealRadarEval
+import Foundation
+import Testing
+
+@Suite("M4 PolicyCompiler, Feedback-to-Recall Loop & ScanLog Audit Trace Tests")
+struct DealRadarM4PolicyFeedbackAuditTests {
+
+    private func makeTempRepo() throws -> (DealRepository, URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-m4-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let repo = try DealRepository(
+            databaseURL: dir.appendingPathComponent("deals.sqlite"),
+            attachmentsDirectoryURL: dir.appendingPathComponent("Attachments", isDirectory: true)
+        )
+        return (repo, dir)
+    }
+
+    // MARK: - 1. Declarative PolicyCompiler & Fixture Coverage Audit
+
+    @Test("PolicyCompiler compiles Triage, Router, and Extraction clauses from one registry and achieves 100% coverage across golden_v1 and holdout_v1")
+    func policyCompilerCompilationAndFixtureCoverage() throws {
+        #expect(PolicyCompiler.registry.count == 8)
+
+        let triageClauses = PolicyCompiler.compileTriageClauses()
+        let routerClauses = PolicyCompiler.compileRouterClauses(tier: .compact)
+        let extractionClauses = PolicyCompiler.compileExtractionClauses(tier: .full)
+
+        #expect(triageClauses.contains("actionable_deal"))
+        #expect(triageClauses.contains("enrollment_receipt"))
+        #expect(routerClauses.contains("policy.actionable_completion_manual_claim"))
+        #expect(extractionClauses.contains("auto_credited_notice"))
+
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        for fixtureName in ["golden_v1.jsonl", "holdout_v1.jsonl"] {
+            let url = root.appendingPathComponent("EvalFixtures/\(fixtureName)")
+            let cases = try EvalFixtureLoader.loadExtractionCases(from: url)
+            let summary = EvalFixtureLoader.validate(cases, fixtureDirectory: url.deletingLastPathComponent(), auditImages: false)
+            let observedIntents = Set(summary.messageTypeCounts.keys.compactMap { CanonicalMessageIntent.fromCloudMessageType($0) })
+            let audit = PolicyCompiler.auditCoverage(
+                observedIntents: observedIntents,
+                hasActionableReward: summary.offerKindCounts[.reward, default: 0] > 0,
+                hasActionableCampaign: summary.offerKindCounts[.campaign, default: 0] > 0,
+                hasCompletionManualClaim: summary.completionNoticeCount > 0
+            )
+            #expect(audit.isComplete, "\(fixtureName) uncovered rules: \(audit.uncoveredRuleIDs)")
+            #expect(audit.coveredRuleIDs.count == PolicyCompiler.registry.count)
+        }
+    }
+
+    // MARK: - 2. ai_feedback_records v2 + SemanticFeedbackStore + Stage-1 Triage Fast Recall Loop
+
+    @Test("Rescued False Negative persists with failedStage/offendingRuleID, surfaces via SemanticFeedbackStore into Stage-1 Triage tail, and aggregates rule hotspots")
+    func falseNegativeRescueToTriageRecallAndMediumLoopHotspots() async throws {
+        let (repo, dir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // User rescues two False Negatives killed by a validation rule & Stage-1 Triage
+        let fn1 = AIFeedbackRecord(
+            snippet: "【平安银行】持卡人专属加油满200立减25元电子券已开放领取",
+            isDeal: true,
+            issuerName: "平安银行",
+            domain: .bank,
+            offerKind: .reward,
+            correctionKind: .rescuedFalseNegative,
+            failedStage: .triage,
+            offendingRuleID: nil
+        )
+        let fn2 = AIFeedbackRecord(
+            snippet: "【招商银行】积分叠加刷卡金活动：消费满3000元赠50元立减金",
+            isDeal: true,
+            issuerName: "招商银行",
+            domain: .bank,
+            offerKind: .campaign,
+            correctionKind: .rescuedFalseNegative,
+            failedStage: .validationRule,
+            offendingRuleID: "routine_points_burn_reject"
+        )
+        let fn3 = AIFeedbackRecord(
+            snippet: "【招商银行】周末积分加码赠30元刷卡金",
+            isDeal: true,
+            issuerName: "招商银行",
+            domain: .bank,
+            offerKind: .reward,
+            correctionKind: .rescuedFalseNegative,
+            failedStage: .validationRule,
+            offendingRuleID: "routine_points_burn_reject"
+        )
+        let badMerge = AIFeedbackRecord(
+            snippet: "【中国银行】星巴克新券码 BOC-9921",
+            isDeal: true,
+            issuerName: "中国银行",
+            domain: .bank,
+            offerKind: .reward,
+            correctionKind: .revertedBadMerge,
+            failedStage: .router
+        )
+
+        try await repo.recordAIFeedback(fn1)
+        try await repo.recordAIFeedback(fn2)
+        try await repo.recordAIFeedback(fn3)
+        try await repo.recordAIFeedback(badMerge)
+
+        let loaded = try await repo.loadAIFeedbackRecords(limit: 20)
+        #expect(loaded.count == 4)
+        #expect(loaded.contains(where: { $0.correctionKind == .rescuedFalseNegative && $0.failedStage == .triage }))
+        #expect(loaded.contains(where: { $0.correctionKind == .revertedBadMerge && $0.failedStage == .router }))
+
+        // Fast loop: SemanticFeedbackStore retrieves rescued FN for Stage-1 Triage User Prompt tail
+        let store = SemanticFeedbackStore(repository: repo)
+        let triageExamples = try await store.retrieveTriageRecallExamples(
+            for: ["【平安银行】本周加油满200立减25元优惠券开放领取"],
+            limit: 2
+        )
+        #expect(!triageExamples.isEmpty)
+        #expect(triageExamples[0].issuerName == "平安银行")
+        #expect(triageExamples[0].isFalseNegativeRescue == true)
+
+        let tailBlock = OfferPromptBuilder.formatTriageRecallCorrectionsBlock(triageExamples)
+        #expect(tailBlock.contains("<recall_corrections>"))
+        #expect(tailBlock.contains("[漏召回纠正]"))
+        #expect(tailBlock.contains("平安银行"))
+
+        // Medium loop: offending rule hotspots aggregate counts descending for targeted ablate
+        let hotspots = try await store.loadOffendingRuleHotspots(minCount: 2)
+        #expect(hotspots.count == 1)
+        #expect(hotspots[0].ruleID == "routine_points_burn_reject")
+        #expect(hotspots[0].count == 2)
+    }
+
+    // MARK: - 3. ScanLogEntry Audit Observability Round-Trip (v11 Migration)
+
+    @Test("ScanLogEntry persists and hydrates stateAction, routingTier, and RuleAuditEvent trace in SQLite")
+    func scanLogAuditTraceRoundTripInSQLite() async throws {
+        let (repo, dir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let trace = [
+            RuleAuditEvent(
+                ruleID: "verbatim_action_backfill",
+                stage: .actionVerification,
+                action: .backfilled,
+                field: "links",
+                before: "[]",
+                after: "[\"https://cmbchina.com/dec\"]",
+                note: "Restored verbatim URL"
+            ),
+            RuleAuditEvent(
+                ruleID: "state_guard.cross_issuer_mismatch",
+                stage: .stateTransitionGuard,
+                action: .overrodeField,
+                field: "decision.action",
+                before: "merge_into(D1:招商银行)",
+                after: "create_new(中国工商银行)",
+                note: "Blocked cross-issuer merge"
+            )
+        ]
+
+        let entry = ScanLogEntry(
+            sourceKind: .messages,
+            sender: "95588",
+            sourceMessageID: "m4-audit-log-1",
+            contentHash: "hash-m4-1",
+            snippet: "【中国工商银行】12月满2万返88",
+            rawText: "【中国工商银行】12月满2万返88",
+            outcome: .archived,
+            aiReason: "已创建新活动",
+            providerName: "Tier-1 Edge",
+            stateAction: .createNew,
+            routingTier: .tier1Edge,
+            validationTrace: trace
+        )
+
+        try await repo.upsertScanLog(entry)
+        let loaded = try await repo.loadAllScanLogs(limit: 10)
+        let hydrated = try #require(loaded.first(where: { $0.id == entry.id }))
+
+        #expect(hydrated.stateAction == .createNew)
+        #expect(hydrated.routingTier == .tier1Edge)
+        #expect(hydrated.validationTrace == trace)
+    }
+}

@@ -2175,6 +2175,14 @@ public actor DealRepository {
         guard !entries.isEmpty else { return }
         try await dbPool.write { db in
             for entry in entries {
+                let traceJSON: String = {
+                    guard !entry.validationTrace.isEmpty,
+                          let data = try? JSONEncoder().encode(entry.validationTrace),
+                          let str = String(data: data, encoding: .utf8) else {
+                        return "[]"
+                    }
+                    return str
+                }()
                 let row = ScanLogRow(
                     id: entry.id,
                     timestamp: entry.timestamp,
@@ -2189,7 +2197,10 @@ public actor DealRepository {
                     aiReason: entry.aiReason,
                     errorMessage: entry.errorMessage,
                     providerName: entry.providerName,
-                    linkedDealID: entry.linkedDealID
+                    linkedDealID: entry.linkedDealID,
+                    stateAction: entry.stateAction?.rawValue,
+                    routingTier: entry.routingTier?.rawValue,
+                    auditTraceJSON: traceJSON
                 )
                 // Only link deal_id if the deal row exists so FK never fails.
                 var safeRow = row
@@ -2403,6 +2414,14 @@ public actor DealRepository {
         let byLog = Dictionary(grouping: attRows, by: \.scanLogID)
         return rows.map { row in
             let paths = (byLog[row.id] ?? []).map { attachments.fileURL(for: $0.attachmentSHA256).path }
+            let trace: [RuleAuditEvent] = {
+                guard row.auditTraceJSON != "[]",
+                      let data = row.auditTraceJSON.data(using: .utf8),
+                      let decoded = try? JSONDecoder().decode([RuleAuditEvent].self, from: data) else {
+                    return []
+                }
+                return decoded
+            }()
             return ScanLogEntry(
                 id: row.id,
                 timestamp: row.timestamp,
@@ -2418,7 +2437,10 @@ public actor DealRepository {
                 aiReason: row.aiReason,
                 errorMessage: row.errorMessage,
                 providerName: row.providerName,
-                linkedDealID: row.linkedDealID
+                linkedDealID: row.linkedDealID,
+                stateAction: row.stateAction.flatMap { OfferDecisionActionKind(rawValue: $0) },
+                routingTier: row.routingTier.flatMap { RoutingTier(rawValue: $0) },
+                validationTrace: trace
             )
         }
     }
@@ -2442,6 +2464,8 @@ public actor DealRepository {
                 domain: record.domain.rawValue,
                 offerKind: record.offerKind.rawValue,
                 correctionKind: record.correctionKind.rawValue,
+                failedStage: record.failedStage?.rawValue,
+                offendingRuleID: record.offendingRuleID,
                 createdAt: record.createdAt,
                 updatedAt: record.updatedAt
             )
@@ -2449,7 +2473,7 @@ public actor DealRepository {
         }
     }
 
-    /// Loads recent AI feedback records (newest first) for offline evaluation harvesting.
+    /// Loads recent AI feedback records (newest first) for offline evaluation harvesting & semantic recall.
     public func loadAIFeedbackRecords(limit: Int = 200) async throws -> [AIFeedbackRecord] {
         guard limit > 0 else { return [] }
         return try await dbPool.read { db in
@@ -2468,6 +2492,8 @@ public actor DealRepository {
                     domain: DealDomain(rawValue: row.domain) ?? .bank,
                     offerKind: OfferKind(rawValue: row.offerKind) ?? .reward,
                     correctionKind: AIFeedbackCorrectionKind(rawValue: row.correctionKind) ?? .editedMetadata,
+                    failedStage: row.failedStage.flatMap { AIFeedbackFailedStage(rawValue: $0) },
+                    offendingRuleID: row.offendingRuleID,
                     createdAt: row.createdAt,
                     updatedAt: row.updatedAt
                 )
@@ -2475,44 +2501,33 @@ public actor DealRepository {
         }
     }
 
-    public func retrieveFeedbackExamples(for probeText: String, limit: Int = 2) async throws -> [UserFeedbackExample] {
-        guard limit > 0 else { return [] }
-        let probeNorm = AIFeedbackRecord.normalize(probeText)
-        guard probeNorm.count >= 2 else { return [] }
-
-        let rows: [AIFeedbackRow] = try await dbPool.read { db in
-            try AIFeedbackRow
-                .order(AIFeedbackRow.CodingKeys.updatedAt.desc)
-                .limit(200)
-                .fetchAll(db)
-        }
-        guard !rows.isEmpty else { return [] }
-
-        let probeBigrams = Self.bigrams(of: probeNorm)
-        var scored: [(row: AIFeedbackRow, score: Double)] = []
-        for row in rows {
-            let candBigrams = Self.bigrams(of: row.normalizedText)
-            guard !candBigrams.isEmpty else { continue }
-            let inter = Double(probeBigrams.intersection(candBigrams).count)
-            let union = Double(probeBigrams.union(candBigrams).count)
-            let jaccard = union > 0 ? inter / union : 0
-            if jaccard >= 0.08 {
-                scored.append((row, jaccard))
+    /// Aggregates `offending_rule_id` counts across False-Negative rescue records (M4 Medium Loop).
+    public func loadOffendingRuleRescueCounts(minCount: Int = 1) async throws -> [(ruleID: String, count: Int)] {
+        try await dbPool.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT offending_rule_id, COUNT(*) AS rescue_count
+                FROM ai_feedback_records
+                WHERE offending_rule_id IS NOT NULL
+                  AND offending_rule_id != ''
+                  AND correction_kind IN ('rescued_false_negative', 'promoted_from_log')
+                GROUP BY offending_rule_id
+                HAVING COUNT(*) >= ?
+                ORDER BY rescue_count DESC, offending_rule_id ASC
+                """,
+                arguments: [max(1, minCount)]
+            )
+            return rows.compactMap { row -> (String, Int)? in
+                guard let id: String = row["offending_rule_id"],
+                      let cnt: Int = row["rescue_count"] else { return nil }
+                return (id, cnt)
             }
         }
-        scored.sort {
-            if $0.score != $1.score { return $0.score > $1.score }
-            return $0.row.updatedAt > $1.row.updatedAt
-        }
-        return scored.prefix(limit).map { item in
-            UserFeedbackExample(
-                snippet: item.row.snippet,
-                isDeal: item.row.isDeal,
-                issuerName: item.row.issuerName,
-                domain: DealDomain(rawValue: item.row.domain) ?? .bank,
-                offerKind: OfferKind(rawValue: item.row.offerKind) ?? .reward
-            )
-        }
+    }
+
+    public func retrieveFeedbackExamples(for probeText: String, limit: Int = 2) async throws -> [UserFeedbackExample] {
+        try await SemanticFeedbackStore(repository: self).retrieveExamples(for: probeText, limit: limit)
     }
 
     private static func bigrams(of s: String) -> Set<String> {

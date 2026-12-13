@@ -82,6 +82,13 @@ public enum AIFeedbackCorrectionKind: String, Codable, Hashable, Sendable {
     case reclassified = "reclassified"
     case editedMetadata = "edited_metadata"
     case promotedFromLog = "promoted_from_log"
+    case rescuedFalseNegative = "rescued_false_negative"
+    case revertedBadMerge = "reverted_bad_merge"
+    case correctedProgress = "corrected_progress"
+
+    public var isFalseNegativeRescue: Bool {
+        self == .rescuedFalseNegative || self == .promotedFromLog
+    }
 }
 
 public struct AIFeedbackRecord: Identifiable, Codable, Hashable, Sendable {
@@ -94,6 +101,8 @@ public struct AIFeedbackRecord: Identifiable, Codable, Hashable, Sendable {
     public let domain: DealDomain
     public let offerKind: OfferKind
     public let correctionKind: AIFeedbackCorrectionKind
+    public let failedStage: AIFeedbackFailedStage?
+    public let offendingRuleID: String?
     public let createdAt: Date
     public let updatedAt: Date
 
@@ -107,6 +116,8 @@ public struct AIFeedbackRecord: Identifiable, Codable, Hashable, Sendable {
         domain: DealDomain,
         offerKind: OfferKind,
         correctionKind: AIFeedbackCorrectionKind,
+        failedStage: AIFeedbackFailedStage? = nil,
+        offendingRuleID: String? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -126,6 +137,8 @@ public struct AIFeedbackRecord: Identifiable, Codable, Hashable, Sendable {
         self.domain = domain
         self.offerKind = offerKind
         self.correctionKind = correctionKind
+        self.failedStage = failedStage
+        self.offendingRuleID = offendingRuleID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true ? nil : offendingRuleID
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
