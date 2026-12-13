@@ -351,4 +351,37 @@ struct DealRadarM4PolicyFeedbackAuditTests {
         #expect(!draft.text.contains("13812345678"))
         #expect(!draft.text.contains("9876"))
     }
+
+    @Test("CloudHTTPTransport enforces greedy temperature=0 and OfferTemporalParser backfills single-month campaign end-of-month expiry")
+    func greedyTemperatureZeroAndSingleMonthEndOfMonthFallback() throws {
+        let body = CloudHTTPTransport.buildOpenAICompatibleBody(
+            model: "Qwen3.5-4B-8bit",
+            systemPrompt: "sys",
+            userPayload: "usr",
+            maxTokens: 1024,
+            isLocalOrLAN: true,
+            responseFormatMode: .plain,
+            schemaName: nil,
+            jsonSchema: nil,
+            includeQwenNoThinking: true,
+            thinkingOptions: .disabled
+        )
+        #expect(body["temperature"] as? Int == 0)
+
+        let anchor = ISO8601DateFormatter().date(from: "2026-10-03T10:00:00+08:00")!
+        let octEnd = OfferTemporalParser.extractExplicitDeadlineDate(
+            from: "【中国建设银行】10月消费达标礼：10月使用建行信用卡累计消费满12000元即赠50元美团外卖代金券，无需报名。",
+            anchorDate: anchor
+        )
+        let cal = Calendar(identifier: .gregorian)
+        let octComps = try #require(octEnd.map { cal.dateComponents([.year, .month, .day], from: $0) })
+        #expect(octComps.year == 2026 && octComps.month == 10 && octComps.day == 31)
+
+        // Undated completion reward without month phrasing remains nil
+        let undated = OfferTemporalParser.extractExplicitDeadlineDate(
+            from: "【厦门航空】恭喜您在“白鹭秋日飞行挑战”中已达标，1500白鹭积分奖励已解锁，请登录厦航App点击领取。",
+            anchorDate: anchor
+        )
+        #expect(undated == nil)
+    }
 }

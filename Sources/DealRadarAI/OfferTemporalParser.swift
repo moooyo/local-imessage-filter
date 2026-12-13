@@ -208,6 +208,62 @@ public enum OfferTemporalParser {
             return calendar.date(bySettingHour: 23, minute: 59, second: 0, of: anchorDate)
         }
 
+        // Deterministic end-of-month anchor for explicit single-month campaign/voucher windows
+        // (e.g. "本月底前", "10月消费达标礼：10月累计消费满12000元", "2027年2月活动") when no specific day is written.
+        if let anchorDate {
+            func endOfMonth(year: Int, month: Int) -> Date? {
+                var comps = DateComponents()
+                comps.calendar = calendar
+                comps.timeZone = TimeZone.current
+                comps.year = year
+                comps.month = month
+                comps.day = 1
+                guard let firstDay = calendar.date(from: comps),
+                      let dayRange = calendar.range(of: .day, in: .month, for: firstDay) else { return nil }
+                comps.day = dayRange.upperBound - 1
+                comps.hour = 23
+                comps.minute = 59
+                comps.second = 0
+                return calendar.date(from: comps)
+            }
+
+            if cleaned.range(of: #"(?:本月底前|本月底截止|当月底前|本月有效|当月有效)"#, options: .regularExpression) != nil {
+                let y = calendar.component(.year, from: anchorDate)
+                let m = calendar.component(.month, from: anchorDate)
+                return endOfMonth(year: y, month: m)
+            }
+
+            if let monthRegex = try? NSRegularExpression(
+                pattern: #"(?:(20\d{2})\s*年\s*)?(1[0-2]|0?[1-9])\s*月(?![\d日号])(?:消费|活动|刷卡|满|达标|月月刷|使用|累计|期间|专享|立减|返现)"#
+            ) {
+                let anchorYear = calendar.component(.year, from: anchorDate)
+                let anchorMonth = calendar.component(.month, from: anchorDate)
+                var uniqueMonths: Set<String> = []
+                var resolvedPair: (year: Int, month: Int)?
+                for match in monthRegex.matches(in: cleaned, range: nsRange) {
+                    guard let mr = Range(match.range(at: 2), in: cleaned),
+                          let month = Int(cleaned[mr]),
+                          (1...12).contains(month) else { continue }
+                    let year: Int
+                    if match.range(at: 1).location != NSNotFound,
+                       let yr = Range(match.range(at: 1), in: cleaned),
+                       let explicitYear = Int(cleaned[yr]) {
+                        year = explicitYear
+                    } else if month < anchorMonth - 1 {
+                        year = anchorYear + 1
+                    } else {
+                        year = anchorYear
+                    }
+                    let key = String(format: "%04d-%02d", year, month)
+                    uniqueMonths.insert(key)
+                    resolvedPair = (year, month)
+                }
+                if uniqueMonths.count == 1, let pair = resolvedPair {
+                    return endOfMonth(year: pair.year, month: pair.month)
+                }
+            }
+        }
+
         return nil
     }
 }
