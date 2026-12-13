@@ -313,4 +313,42 @@ struct DealRadarM4PolicyFeedbackAuditTests {
         try await repo.clearCascadeDisagreements()
         #expect(await repo.countCascadeDisagreements() == 0)
     }
+
+    @Test("EvalHarvester.harvestFromRepository automatically harvests, PII-sanitizes, and deduplicates cascade_disagreements")
+    func harvestIncludesCascadeDisagreementsWithSanitizationAndDedup() async throws {
+        let (repo, dir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try await repo.recordCascadeDisagreement(CascadeDisagreementRecord(
+            sourceSnippet: "【招商银行】尾号9876卡12月累计消费满20000元返88元刷卡金，详询13812345678",
+            tier1Action: .reject,
+            tier1Confidence: 0.55,
+            tier2Action: .createNew,
+            tier2Confidence: 0.96,
+            escalationReason: "tier1_gray_confidence:0.55"
+        ))
+        // Duplicate snippet should be deduplicated cleanly
+        try await repo.recordCascadeDisagreement(CascadeDisagreementRecord(
+            sourceSnippet: "【招商银行】尾号9876卡12月累计消费满20000元返88元刷卡金，详询13812345678",
+            tier1Action: .reject,
+            tier1Confidence: 0.50,
+            tier2Action: .createNew,
+            tier2Confidence: 0.95,
+            escalationReason: "tier1_gray_confidence:0.50"
+        ))
+
+        let harvested = try await EvalHarvester.harvestFromRepository(repo, limit: 50)
+        #expect(harvested.cascadeDisagreementsRead == 2)
+        #expect(harvested.cases.count == 1)
+        #expect(harvested.skippedDuplicateCount == 1)
+        let draft = try #require(harvested.cases.first)
+        #expect(draft.id.hasPrefix("cascade_"))
+        #expect(draft.tags.contains("cascade_disagreement"))
+        #expect(draft.tags.contains("t1_reject"))
+        #expect(draft.tags.contains("t2_create_new"))
+        #expect(draft.expected.isDeal == true)
+        #expect(draft.expected.canonicalIssuerName == "招商银行")
+        #expect(!draft.text.contains("13812345678"))
+        #expect(!draft.text.contains("9876"))
+    }
 }
