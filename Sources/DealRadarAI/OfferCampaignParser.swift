@@ -68,6 +68,10 @@ public enum OfferCampaignParser {
         return false
     }
 
+    private static let firstTierNumberRegex = try! NSRegularExpression(
+        pattern: #"(\d[\d,]*(?:\.\d+)?)\s*(万|千)?"#
+    )
+
     public static func parseTiers(from rawList: [String]) -> [CampaignTier] {
         var tiers: [CampaignTier] = []
         for raw in rawList {
@@ -75,14 +79,23 @@ public enum OfferCampaignParser {
             let parts = normalized.split(separator: ":", maxSplits: 1)
             guard parts.count == 2 else { continue }
             let targetPart = String(parts[0])
-            let numStr = targetPart.replacingOccurrences(of: ",", with: "")
-                .components(separatedBy: CharacterSet(charactersIn: "0123456789.").inverted)
-                .joined()
-            if var value = Double(numStr), value > 0 {
-                if targetPart.contains("万") {
-                    value *= 10_000
-                } else if targetPart.contains("千") {
-                    value *= 1_000
+            let targetRange = NSRange(targetPart.startIndex..<targetPart.endIndex, in: targetPart)
+            // Extract ONLY the first numeric threshold and its immediately adjacent `万/千` multiplier
+            // so compound phrases like "6笔每笔满20元" parse as 6 instead of concatenating digits into 620.
+            guard let match = firstTierNumberRegex.firstMatch(in: targetPart, range: targetRange),
+                  let numRange = Range(match.range(at: 1), in: targetPart) else {
+                continue
+            }
+            let numStr = String(targetPart[numRange]).replacingOccurrences(of: ",", with: "")
+            if var value = Double(numStr), value.isFinite, value > 0 {
+                if match.range(at: 2).location != NSNotFound,
+                   let multRange = Range(match.range(at: 2), in: targetPart) {
+                    let mult = String(targetPart[multRange])
+                    if mult == "万" {
+                        value *= 10_000
+                    } else if mult == "千" {
+                        value *= 1_000
+                    }
                 }
                 let reward = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !reward.isEmpty {

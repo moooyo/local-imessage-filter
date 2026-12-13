@@ -742,7 +742,7 @@ public enum EvalScorer {
                             : (predCampaign.tiers.map(\.targetValue).max() ?? 0)
                         let tol = max(1e-6, abs(expCampaign.targetValue) * (expCampaign.targetToleranceRatio ?? 0.0))
                         if predCampaign.progressUnit != expCampaign.progressUnit || abs(actualTarget - expCampaign.targetValue) > tol {
-                            pairReasons.append("offer#\(expIdx) campaign target mismatch")
+                            pairReasons.append("offer#\(expIdx) campaign target mismatch: expected (\(expCampaign.progressUnit.rawValue), \(expCampaign.targetValue)), got (\(predCampaign.progressUnit.rawValue), \(actualTarget))")
                         }
                     } else {
                         pairReasons.append("offer#\(expIdx) campaign details missing")
