@@ -901,23 +901,13 @@ public final class IOSDealStore {
 
         let settings = await repository.loadSettings()
         do {
-            let parsed = try await aiPipeline.analyzeProgressUpdate(
-                campaign: campaign,
+            _ = try await ingestionEngine.analyzeAndApplyProgressUpdate(
+                dealID: dealID,
                 text: "",
                 imageURLs: [stored.fileURL],
-                settings: settings
-            )
-            let target = parsed.targetValue ?? campaign.campaign?.effectiveTarget ?? 0
-            let value = parsed.currentValue ?? (parsed.isCompleted ? target : (campaign.campaign?.currentValue ?? 0))
-            _ = try? await repository.appendProgressCheckpoint(
-                dealID: dealID,
-                authoritativeValue: value,
-                asOf: Date(),
-                origin: .screenshotCheckpoint,
-                targetOverride: parsed.targetValue,
-                note: parsed.summaryNote,
+                settings: settings,
                 sourceLabel: "iPhone 截图识别",
-                forceCompleted: parsed.isCompleted
+                persistAttachments: false
             )
             showToast("活动进度已同步")
         } catch {
@@ -1018,29 +1008,19 @@ public final class IOSDealStore {
                 )
             case .updateCampaignProgress:
                 guard let targetID = task.targetCampaignID,
-                      let campaign = await repository.loadDeal(id: targetID) else {
+                      (await repository.loadDeal(id: targetID)) != nil else {
                     // Target campaign was deleted; retire the orphaned share task cleanly.
                     completedTask = true
                     break
                 }
                 do {
-                    let parsed = try await aiPipeline.analyzeProgressUpdate(
-                        campaign: campaign,
+                    _ = try await ingestionEngine.analyzeAndApplyProgressUpdate(
+                        dealID: targetID,
                         text: task.text,
                         imageURLs: persistedURLs,
-                        settings: settings
-                    )
-                    let target = parsed.targetValue ?? campaign.campaign?.effectiveTarget ?? 0
-                    let value = parsed.currentValue ?? (parsed.isCompleted ? target : (campaign.campaign?.currentValue ?? 0))
-                    _ = try await repository.appendProgressCheckpoint(
-                        dealID: targetID,
-                        authoritativeValue: value,
-                        asOf: Date(),
-                        origin: .screenshotCheckpoint,
-                        targetOverride: parsed.targetValue,
-                        note: parsed.summaryNote,
+                        settings: settings,
                         sourceLabel: "分享截图更新",
-                        forceCompleted: parsed.isCompleted
+                        persistAttachments: false
                     )
                     showToast("已通过分享截图更新活动进度")
                     completedTask = true
@@ -1056,6 +1036,10 @@ public final class IOSDealStore {
         }
     }
 
+    private var ingestionEngine: IngestionEngine {
+        IngestionEngine(repository: repository, aiPipeline: aiPipeline)
+    }
+
     @discardableResult
     private func ingestTextAndImages(
         text: String,
@@ -1066,7 +1050,7 @@ public final class IOSDealStore {
     ) async -> Bool {
         let settings = await repository.loadSettings()
         let kind: SourceKind = imageURLs.isEmpty ? .manualPaste : .manualImage
-        let engine = IngestionEngine(repository: repository, aiPipeline: aiPipeline)
+        let engine = ingestionEngine
         let envelope = RawIngestEnvelope(
             sender: sourceNote,
             text: text,

@@ -42,7 +42,9 @@ A native macOS desktop utility (**DealRadar**) that monitors user-authorized mac
 - Parses both `text` and legacy typedstream / `NSAttributedString` `attributedBody` blobs plus linked image attachments using **500-row batched `IN (...)` attachment queries** (zero N+1 SQLite overhead) and **off-main-thread async fetch APIs** (`fetchMessagesAsync`).
 - Monitors `~/Library/Messages` via `DispatchSourceFileSystemObject` + low-frequency WAL polling with **paginated catch-up** (draining >50 messages seamlessly after Mac sleep/iCloud sync); date-range rescans support up to **500,000 messages** per run (`24h`, `7d`, `30d`, `90d`, `1 Year`, `All Time`, `Custom`, plus `--scan-1y` and `--scan-all` launch flags).
 
-### AI Processing Pipeline (`AIAnalyzerService` + `IssuerRegistry` + `UserFeedbackMemory` + `VisionOCRService`)
+### AI Processing Pipeline (`OfferIntelligenceEngine` + `OfferStateMachine` + `PolicyCompiler` + `PosterVisionAnalyzer` + `IssuerRegistry` + `SemanticFeedbackStore`)
+
+> For the full V2 module topology, spatial OCR/QR perception, Active-Deal RAG State Machine, 6-stage audited validation pipeline, and self-improving feedback loop, see [AI Pipeline V2 Architecture](ai-pipeline-v2.md).
 
 Verified on **Apple M5 Pro · 48 GB RAM · macOS 27.3 · Xcode 27.2** (`SystemLanguageModel.default` = `AFM 3 Core Advanced`, 8,192-token context, `.vision = true`, `.guidedGeneration = true`, `Guardrails.permissiveContentTransformations`, `GenerationOptions(samplingMode: .greedy)`):
 

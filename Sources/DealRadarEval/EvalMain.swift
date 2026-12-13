@@ -585,11 +585,9 @@ public struct DealRadarEvalMain {
             printError(err)
             exit(1)
         }
-        CloudAPIKeyResolver.applyCLICloudAPIKeyPlan(keyPlan)
-
         let analyzer = OfferIntelligenceEngine(
             executionConfig: AIExecutionConfig(
-                apiKeyResolver: CloudAPIKeyResolver.makeKeychainAwareResolver(),
+                apiKeyResolver: CloudAPIKeyResolver.makeResolver(for: keyPlan),
                 thinkingConfigProvider: { thinkingConfig }
             )
         )

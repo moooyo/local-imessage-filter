@@ -87,13 +87,22 @@ public enum CloudAPIKeyResolver {
         )
     }
 
-    /// Applies a `CLICloudAPIKeyPlan` to the current process environment (must be called before spawning workers).
-    public static func applyCLICloudAPIKeyPlan(_ plan: CLICloudAPIKeyPlan) {
+    /// Builds an immutable, thread-safe `apiKeyResolver` closure from a `CLICloudAPIKeyPlan`
+    /// without mutating process-global environment variables via `setenv`.
+    public static func makeResolver(
+        for plan: CLICloudAPIKeyPlan,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> @Sendable (AppSettings) -> String {
+        var effectiveEnv = environment
         if plan.shouldSetSkipKeychainLAN {
-            setenv("DEALRADAR_SKIP_KEYCHAIN_LAN", "1", 1)
+            effectiveEnv["DEALRADAR_SKIP_KEYCHAIN_LAN"] = "1"
         }
         if let cachedKey = plan.resolvedAPIKeyToCache {
-            setenv("DEALRADAR_API_KEY", cachedKey, 1)
+            effectiveEnv["DEALRADAR_API_KEY"] = cachedKey
+        }
+        let frozenEnv = effectiveEnv
+        return { settings in
+            resolveCloudAPIKey(for: settings, environment: frozenEnv)
         }
     }
 

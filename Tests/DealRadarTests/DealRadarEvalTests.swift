@@ -812,6 +812,8 @@ struct DealRadarEvalTests {
         #expect(lanPlan.resolvedAPIKeyToCache == nil)
         #expect(lanPlan.errorMessage == nil)
         #expect(calls == 0)
+        let lanResolver = CloudAPIKeyResolver.makeResolver(for: lanPlan, environment: [:])
+        #expect(lanResolver(lanSettings) == "")
 
         // 2. Explicit --api-key bypasses Keychain for public cloud endpoints
         let cliPlan = DealRadarEvalMain.prepareCloudAPIKeyPlan(
@@ -824,6 +826,8 @@ struct DealRadarEvalTests {
         #expect(cliPlan.resolvedAPIKeyToCache == "sk-cli-123")
         #expect(cliPlan.errorMessage == nil)
         #expect(calls == 0)
+        let cliResolver = CloudAPIKeyResolver.makeResolver(for: cliPlan, environment: [:])
+        #expect(cliResolver(publicSettings) == "sk-cli-123")
 
         // 3. Explicit DEALRADAR_API_KEY env bypasses Keychain
         let envPlan = DealRadarEvalMain.prepareCloudAPIKeyPlan(

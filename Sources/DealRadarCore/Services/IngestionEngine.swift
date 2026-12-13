@@ -937,13 +937,20 @@ public final class IngestionEngine: Sendable {
         text: String,
         imageURLs: [URL],
         settings: AppSettings,
+        sourceLabel: String? = nil,
+        persistAttachments shouldPersistAttachments: Bool = true,
         now: Date = Date()
     ) async throws -> (parsed: ProgressUpdateResult, reachedTarget: Bool) {
         guard let deal = await repository.loadDeal(id: dealID) else {
             throw NSError(domain: "DealRadar", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该活动"])
         }
-        let persistedPaths = await persistAttachments(from: imageURLs)
-        let persistedURLs = persistedPaths.map { URL(fileURLWithPath: $0) }
+        let persistedURLs: [URL]
+        if shouldPersistAttachments && !imageURLs.isEmpty {
+            let persistedPaths = await persistAttachments(from: imageURLs)
+            persistedURLs = persistedPaths.map { URL(fileURLWithPath: $0) }
+        } else {
+            persistedURLs = imageURLs
+        }
         let parsed = try await aiPipeline.analyzeProgressUpdate(
             campaign: deal,
             text: text,
@@ -962,21 +969,19 @@ public final class IngestionEngine: Sendable {
             newValue = existingValue
         }
 
-        let sourceLabel = persistedURLs.isEmpty ? "粘贴文本解析" : "截图识别更新"
+        let resolvedSourceLabel = sourceLabel ?? (persistedURLs.isEmpty ? "粘贴文本解析" : "截图识别更新")
         let origin: ProgressEventOrigin = persistedURLs.isEmpty ? .manualCheckpoint : .screenshotCheckpoint
-        var reachedTarget = parsed.isCompleted
-        if let (_, derived, _) = try? await repository.appendProgressCheckpoint(
+        let (_, derived, _) = try await repository.appendProgressCheckpoint(
             dealID: dealID,
             authoritativeValue: newValue,
             asOf: now,
             origin: origin,
             targetOverride: parsed.targetValue,
             note: parsed.summaryNote,
-            sourceLabel: sourceLabel,
+            sourceLabel: resolvedSourceLabel,
             forceCompleted: parsed.isCompleted
-        ) {
-            reachedTarget = parsed.isCompleted || derived.reachedTarget
-        }
+        )
+        let reachedTarget = parsed.isCompleted || derived.reachedTarget
         return (parsed, reachedTarget)
     }
 
