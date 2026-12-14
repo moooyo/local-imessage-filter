@@ -198,6 +198,7 @@ public final class DealStore {
     public var appleAIStatus: AppleAIAvailabilityStatus = .unavailable(reason: "正在检测…")
     public var applePCCAvailable: Bool = false
     public var cloudKitSyncStatus: CloudKitSyncStatus = .idle
+    public var webDAVSyncStatus: CloudKitSyncStatus = .idle
 
     public var scanProgress: ScanProgress?
     public var globalErrorBanner: String?
@@ -221,6 +222,7 @@ public final class DealStore {
     public let aiPipeline: any OfferAIPipeline
     public let notifications: NotificationService
     public let syncCoordinator: CloudKitSyncCoordinator
+    public let webDAVSyncCoordinator: WebDAVSyncCoordinator
 
     var batchScanTask: Task<Void, Never>?
     var isMonitoringPollActive = false
@@ -268,10 +270,16 @@ public final class DealStore {
         self.aiPipeline = aiPipeline
         self.notifications = notifications
         self.syncCoordinator = CloudKitSyncCoordinator(repository: self.repository)
+        self.webDAVSyncCoordinator = WebDAVSyncCoordinator(repository: self.repository)
 
         self.syncCoordinator.onStatusChanged = { [weak self] newStatus in
             Task { @MainActor [weak self] in
                 self?.cloudKitSyncStatus = newStatus
+            }
+        }
+        self.webDAVSyncCoordinator.onStatusChanged = { [weak self] newStatus in
+            Task { @MainActor [weak self] in
+                self?.webDAVSyncStatus = newStatus
             }
         }
         self.syncCoordinator.onRemoteWeChatConfigApplied = { [weak self] syncedConfig in
@@ -325,6 +333,9 @@ public final class DealStore {
         }
         if settings.cloudKitSyncEnabled {
             startCloudKitSyncIfPossible(showErrorToast: false)
+        }
+        if settings.webDAVSyncEnabled {
+            startWebDAVSyncIfConfigured()
         }
         notifications.requestAuthorizationIfPossible()
 
@@ -513,7 +524,78 @@ public final class DealStore {
         }
     }
 
-    // MARK: - CloudKit Sync & Remote Offload
+    // MARK: - WebDAV E2EE Sync & CloudKit Sync (Optional Backup)
+
+    public func currentWebDAVConfig(password: String? = nil, passphrase: String? = nil) -> WebDAVSyncConfig {
+        WebDAVSyncConfig(
+            baseURL: settings.webDAVBaseURL,
+            username: settings.webDAVUsername,
+            password: password ?? KeychainService.loadWebDAVPassword(),
+            passphrase: passphrase ?? KeychainService.loadWebDAVPassphrase()
+        )
+    }
+
+    public func setWebDAVSyncEnabled(_ enabled: Bool) {
+        updateSettings { $0.webDAVSyncEnabled = enabled }
+        if enabled {
+            startWebDAVSyncIfConfigured()
+        } else {
+            webDAVSyncCoordinator.stop()
+            webDAVSyncStatus = .idle
+            showToast("已关闭 NAS WebDAV 同步")
+        }
+    }
+
+    public func saveWebDAVConfig(
+        baseURL: String,
+        username: String,
+        password: String,
+        passphrase: String
+    ) {
+        try? KeychainService.saveWebDAVPassword(password)
+        try? KeychainService.saveWebDAVPassphrase(passphrase)
+        updateSettings {
+            $0.webDAVBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            $0.webDAVUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let cfg = currentWebDAVConfig(password: password, passphrase: passphrase)
+        if settings.webDAVSyncEnabled {
+            webDAVSyncCoordinator.start(config: cfg)
+        } else {
+            webDAVSyncCoordinator.updateConfig(cfg)
+        }
+    }
+
+    public func testWebDAVConnection(
+        baseURL: String,
+        username: String,
+        password: String,
+        passphrase: String
+    ) async throws -> String {
+        let cfg = WebDAVSyncConfig(
+            baseURL: baseURL,
+            username: username,
+            password: password,
+            passphrase: passphrase
+        )
+        return try await webDAVSyncCoordinator.testConnection(config: cfg)
+    }
+
+    public func triggerWebDAVSyncNow() async {
+        guard settings.webDAVSyncEnabled else { return }
+        let cfg = currentWebDAVConfig()
+        webDAVSyncCoordinator.updateConfig(cfg)
+        await webDAVSyncCoordinator.syncNow(overrideConfig: cfg)
+    }
+
+    private func startWebDAVSyncIfConfigured() {
+        let cfg = currentWebDAVConfig()
+        guard cfg.normalizedBaseURL != nil else {
+            webDAVSyncStatus = .unavailable("请先填写有效的 WebDAV 目录地址")
+            return
+        }
+        webDAVSyncCoordinator.start(config: cfg)
+    }
 
     public func setCloudKitSyncEnabled(_ enabled: Bool) {
         updateSettings { $0.cloudKitSyncEnabled = enabled }

@@ -19,6 +19,7 @@ final class KeychainMemoryCache: Sendable {
         var apiKeys: [CloudAPIProvider: String] = [:]
         var airlineCredentials: [String: AirlineAuthSessionCredential?] = [:]
         var weChatConfig: KeychainService.WeChatKeychainLoadResult?
+        var webDAVSecrets: [String: String] = [:]
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: Storage())
@@ -94,6 +95,29 @@ final class KeychainMemoryCache: Sendable {
         lock.withLock { $0.weChatConfig = result }
     }
 
+    func loadWebDAVSecret(
+        account: String,
+        fetch: () -> FetchOutcome<String>
+    ) -> String {
+        if let cached = lock.withLock({ $0.webDAVSecrets[account] }) {
+            return cached
+        }
+        switch fetch() {
+        case .hit(let val):
+            lock.withLock { $0.webDAVSecrets[account] = val }
+            return val
+        case .notFound:
+            lock.withLock { $0.webDAVSecrets[account] = "" }
+            return ""
+        case .transientError:
+            return ""
+        }
+    }
+
+    func storeWebDAVSecret(_ value: String, account: String) {
+        lock.withLock { $0.webDAVSecrets[account] = value }
+    }
+
     func clearAll() {
         lock.withLock { $0 = Storage() }
     }
@@ -104,6 +128,9 @@ public enum KeychainService {
     private static let airlineCredentialServiceName = "com.dealradar.airline.credentials"
     private static let weChatConfigServiceName = "com.dealradar.wechat.config"
     private static let weChatConfigAccountKey = "singleton"
+    private static let webDAVServiceName = "com.dealradar.sync.webdav"
+    private static let webDAVPasswordAccount = "password"
+    private static let webDAVPassphraseAccount = "e2ee_passphrase"
     private static let cache = KeychainMemoryCache()
 
     /// Clears all in-process cached Keychain entries (useful if credentials are modified externally).
@@ -324,5 +351,71 @@ public enum KeychainService {
         ]
         SecItemDelete(query as CFDictionary)
         cache.storeAPIKey("", for: provider)
+    }
+
+    // MARK: - WebDAV Sync Credentials & E2EE Passphrase
+
+    public static func saveWebDAVPassword(_ password: String) throws {
+        try saveWebDAVSecret(password, account: webDAVPasswordAccount)
+    }
+
+    public static func loadWebDAVPassword() -> String {
+        loadWebDAVSecret(account: webDAVPasswordAccount)
+    }
+
+    public static func saveWebDAVPassphrase(_ passphrase: String) throws {
+        try saveWebDAVSecret(passphrase, account: webDAVPassphraseAccount)
+    }
+
+    public static func loadWebDAVPassphrase() -> String {
+        loadWebDAVSecret(account: webDAVPassphraseAccount)
+    }
+
+    private static func saveWebDAVSecret(_ value: String, account: String) throws {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: webDAVServiceName,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        if trimmed.isEmpty {
+            cache.storeWebDAVSecret("", account: account)
+            return
+        }
+        guard let data = trimmed.data(using: .utf8) else { return }
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "保存 WebDAV 凭据至钥匙串失败 (OSStatus \(status))"
+            ])
+        }
+        cache.storeWebDAVSecret(trimmed, account: account)
+    }
+
+    private static func loadWebDAVSecret(account: String) -> String {
+        cache.loadWebDAVSecret(account: account) {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: webDAVServiceName,
+                kSecAttrAccount as String: account,
+                kSecReturnData as String: true,
+                kSecMatchLimit as String: kSecMatchLimitOne
+            ]
+            var result: AnyObject?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            if status == errSecItemNotFound {
+                return .notFound
+            }
+            guard status == errSecSuccess,
+                  let data = result as? Data,
+                  let str = String(data: data, encoding: .utf8) else {
+                return .transientError
+            }
+            return .hit(str)
+        }
     }
 }

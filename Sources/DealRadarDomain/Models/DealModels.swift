@@ -1146,6 +1146,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var notifyNewDeals: Bool = true
     public var expiryReminderLeadTime: ExpiryReminderLeadTime = .twentyFourHours
     public var cloudKitSyncEnabled: Bool = false
+    /// Enables NAS / self-hosted WebDAV incremental sync (with optional local AES-256-GCM E2EE).
+    public var webDAVSyncEnabled: Bool = false
+    public var webDAVBaseURL: String = ""
+    public var webDAVUsername: String = ""
     public var hasCompletedOnboarding: Bool = false
     /// Periodically refreshes airline mileage accounts that have a saved local Keychain API credential.
     public var mileageAutoRefreshEnabled: Bool = true
@@ -1177,6 +1181,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         notifyNewDeals = try c.decodeIfPresent(Bool.self, forKey: .notifyNewDeals) ?? true
         expiryReminderLeadTime = try c.decodeIfPresent(ExpiryReminderLeadTime.self, forKey: .expiryReminderLeadTime) ?? .twentyFourHours
         cloudKitSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .cloudKitSyncEnabled) ?? false
+        webDAVSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .webDAVSyncEnabled) ?? false
+        webDAVBaseURL = try c.decodeIfPresent(String.self, forKey: .webDAVBaseURL) ?? ""
+        webDAVUsername = try c.decodeIfPresent(String.self, forKey: .webDAVUsername) ?? ""
         hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
         mileageAutoRefreshEnabled = try c.decodeIfPresent(Bool.self, forKey: .mileageAutoRefreshEnabled) ?? true
         mileageAutoRefreshIntervalHours = try c.decodeIfPresent(Int.self, forKey: .mileageAutoRefreshIntervalHours) ?? 6

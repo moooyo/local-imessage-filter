@@ -23,12 +23,7 @@ targets:
       - path: DealRadarIOS
     entitlements:
       path: DealRadarIOS/DealRadarIOS.entitlements
-      properties:
-        com.apple.developer.icloud-services:
-          - CloudKit
-        com.apple.developer.icloud-container-identifiers:
-          - iCloud.com.dealradar.sync
-        aps-environment: development
+      properties: {}
     info:
       path: DealRadarIOS/Info.plist
       properties:
@@ -38,8 +33,9 @@ targets:
             CFBundleURLSchemes:
               - dealradar
         UILaunchScreen: {}
-        UIBackgroundModes:
-          - remote-notification
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: "DealRadar 需要访问局域网以连接你的 NAS WebDAV 同步服务。"
         NSPhotoLibraryUsageDescription: "用于选取银行 App 活动进度截图或优惠海报进行识别。"
     dependencies:
       - package: DealRadarPackage
