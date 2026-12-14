@@ -344,5 +344,142 @@ struct DealRadarGroundedFactsAndSplitTests {
         )
         #expect(checklistResult.campaignDetails?.progressUnit == .checklist)
         #expect(checklistResult.campaignDetails?.targetValue == 0)
+
+        // 4. Checklist task where small model emits progressUnit="checklist" with reward amount 88 still clears to (checklist, 0)
+        let checklistUnitResult = OfferValidationPipeline.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "campaign",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "checklist",
+            targetValue: 88,
+            tiersSummary: [],
+            rewardDescription: "最高88元还款金",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.9,
+            reason: "test",
+            domainRaw: "bank",
+            issuerRaw: "中国民生银行",
+            title: "8月全民生活打卡礼",
+            benefitSummary: "抽取最高88元还款金",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "2026-08-31",
+            rawTimeText: "2026年8月31日",
+            codes: [],
+            links: [],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: checklistInput,
+            ocrText: "",
+            settings: settings,
+            providerName: "test"
+        )
+        #expect(checklistUnitResult.campaignDetails?.progressUnit == .checklist)
+        #expect(checklistUnitResult.campaignDetails?.targetValue == 0)
+
+        // 5. Truncated/hallucinated single-tier target (e.g. 8.0 instead of 800.0) and reward-amount confusion (20.0 vs 5000.0, 150 vs 3000 HKD)
+        let amexInput = DealAnalysisInput(
+            sender: "manual",
+            text: "American Express Travel Offer: Enroll and spend $800 USD on airlines or hotels by 2026-11-30 to receive a $40 USD statement credit.",
+            receivedAt: anchor,
+            sourceKind: .manualPaste
+        )
+        let amexResult = OfferValidationPipeline.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "campaign",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "usd",
+            targetValue: 8,
+            tiersSummary: [],
+            rewardDescription: "$40 USD statement credit",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.9,
+            reason: "test",
+            domainRaw: "cardNetwork",
+            issuerRaw: "美国运通",
+            title: "Amex Travel Offer",
+            benefitSummary: "Spend $800 earn $40",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "2026-11-30",
+            rawTimeText: "2026-11-30",
+            codes: [],
+            links: [],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: amexInput,
+            ocrText: "",
+            settings: settings,
+            providerName: "test"
+        )
+        #expect(amexResult.campaignDetails?.progressUnit == .usd)
+        #expect(amexResult.campaignDetails?.targetValue == 800)
+
+        let hkdTarget = OfferCampaignParser.extractDeterministicCampaignTarget(
+            from: "WeLab Bank 12月消费返现活动：2026年12月31日前用汇立卡累计消费满3000港币返150港币现金回赠。"
+        )
+        #expect(hkdTarget?.unit == .cny)
+        #expect(hkdTarget?.targetValue == 3000)
+
+        let welabInput = DealAnalysisInput(
+            sender: "港卡交流群",
+            text: "【微信群：港卡交流群】\nWeLab Bank 12月消费返现活动：2026年12月31日前用汇立卡累计消费满3000港币返150港币现金回赠。",
+            receivedAt: anchor,
+            sourceKind: .wechat
+        )
+        let welabResult = OfferValidationPipeline.finalizeResult(
+            isDeal: true,
+            offerKindRaw: "campaign",
+            recurrenceRaw: "one_time",
+            recurrenceNote: "",
+            progressUnitRaw: "cny",
+            targetValue: 150,
+            tiersSummary: [],
+            rewardDescription: "返150港币现金回赠",
+            payoutTiming: "",
+            isCompletionNotice: false,
+            completedCampaignHint: "",
+            confidence: 0.9,
+            reason: "test",
+            domainRaw: "bank",
+            issuerRaw: "汇立银行",
+            title: "WeLab Bank 12月消费返现",
+            benefitSummary: "满3000港币返150港币",
+            conditions: [],
+            startTimeRaw: "",
+            expireTimeRaw: "2026-12-31",
+            rawTimeText: "2026年12月31日",
+            codes: [],
+            links: [],
+            participationGuide: "",
+            detectedQRCodes: [],
+            input: welabInput,
+            ocrText: "",
+            settings: settings,
+            providerName: "test"
+        )
+        #expect(welabResult.campaignDetails?.progressUnit == .cny)
+        #expect(welabResult.campaignDetails?.targetValue == 3000)
+
+        // 6. Explicit deadline parsing covers "零点到期清零" and "即日起至月底"
+        let septAnchor = ISO8601DateFormatter().date(from: "2026-09-05T10:00:00+08:00")!
+        let zeroHourExpiry = OfferTemporalParser.extractExplicitDeadlineDate(
+            from: "【中国国航】里程到期提醒：您的凤凰知音账户有3200里程将于2026年9月30日零点到期清零，请及时登录中国国航App兑换。",
+            anchorDate: septAnchor
+        )
+        let monthEndExpiry = OfferTemporalParser.extractExplicitDeadlineDate(
+            from: "【中国农业银行】即日起至月底，农行信用卡持卡人点击链接即可领取6元无门槛立减券。",
+            anchorDate: septAnchor
+        )
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+        #expect(zeroHourExpiry.map { cal.dateComponents([.year, .month, .day, .hour, .minute], from: $0) } == DateComponents(year: 2026, month: 9, day: 30, hour: 23, minute: 59))
+        #expect(monthEndExpiry.map { cal.dateComponents([.year, .month, .day, .hour, .minute], from: $0) } == DateComponents(year: 2026, month: 9, day: 30, hour: 23, minute: 59))
     }
 }

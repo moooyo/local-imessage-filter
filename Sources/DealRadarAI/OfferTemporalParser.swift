@@ -144,8 +144,8 @@ public enum OfferTemporalParser {
             (#"(?:by|before|until|through|至)\s*(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})"#, 1, 2, 3, 2),
             (#"(?:至)\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]"#, 1, 2, 3, 2),
             // Standard priority (2, downgraded to 1 if immediately followed by 报名/登记): date-before-suffix cues
-            (#"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]\s*(?:前|之前|截止|有效|前有效|前可)"#, 1, 2, 3, 2),
-            (#"(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})\s*(?:前|之前|截止|有效)"#, 1, 2, 3, 2)
+            (#"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]\s*(?:(?:零点|0点|24点|23[:：]59)?\s*(?:前|之前|截止|有效|前有效|前可|到期|过期|失效|清零))"#, 1, 2, 3, 2),
+            (#"(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})\s*(?:(?:零点|0点|24点|23[:：]59)?\s*(?:前|之前|截止|有效|到期|过期|失效|清零))"#, 1, 2, 3, 2)
         ]
 
         let nsRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
@@ -227,7 +227,7 @@ public enum OfferTemporalParser {
                 return calendar.date(from: comps)
             }
 
-            if cleaned.range(of: #"(?:本月底前|本月底截止|当月底前|本月有效|当月有效)"#, options: .regularExpression) != nil {
+            if cleaned.range(of: #"(?<![次下])(?:本月底前|本月底截止|当月底前|本月有效|当月有效|至月底|截至月底|截止月底|至本月底|截至本月底)"#, options: .regularExpression) != nil {
                 let y = calendar.component(.year, from: anchorDate)
                 let m = calendar.component(.month, from: anchorDate)
                 return endOfMonth(year: y, month: m)

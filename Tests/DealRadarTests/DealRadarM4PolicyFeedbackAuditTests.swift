@@ -26,11 +26,15 @@ struct DealRadarM4PolicyFeedbackAuditTests {
         #expect(PolicyCompiler.registry.count == 8)
 
         let triageClauses = PolicyCompiler.compileTriageClauses()
+        let intentClauses = PolicyCompiler.compileIntentClassificationClauses(enabledLabels: "各大商业银行")
         let routerClauses = PolicyCompiler.compileRouterClauses(tier: .compact)
         let extractionClauses = PolicyCompiler.compileExtractionClauses(tier: .full)
 
-        #expect(triageClauses.contains("actionable_deal"))
-        #expect(triageClauses.contains("enrollment_receipt"))
+        #expect(triageClauses.contains("【判 true（保留）】"))
+        #expect(triageClauses.contains("已成功报名"))
+        #expect(!triageClauses.contains("→ actionable_deal"))
+        #expect(!triageClauses.contains("→ card_or_limit_ad"))
+        #expect(intentClauses.allSatisfy { !$0.contains("→ card_or_limit_ad") && !$0.contains("→ actionable_deal") })
         #expect(routerClauses.contains("policy.actionable_completion_manual_claim"))
         #expect(extractionClauses.contains("auto_credited_notice"))
 
