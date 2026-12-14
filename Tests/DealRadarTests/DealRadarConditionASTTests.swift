@@ -1,0 +1,432 @@
+import DealRadarDomain
+import Foundation
+import Testing
+
+@Suite("Structured Campaign Condition AST (OfferRuleSpec & OfferConditionCompiler)")
+struct DealRadarConditionASTTests {
+    private static let anchorDate = ISO8601DateFormatter().date(from: "2026-08-15T10:00:00+08:00")!
+
+    @Test("OfferRuleSpec round-trips cleanly through JSON Codable with nested ConditionNode AST")
+    func offerRuleSpecCodableRoundTrip() throws {
+        let spec = OfferRuleSpec(
+            schemaVersion: OfferRuleSpec.currentSchemaVersion,
+            offerKind: .campaign,
+            eligibility: .all([
+                .predicate(.cardKind(.credit)),
+                .predicate(.cardTier("白金卡")),
+                .any([
+                    .predicate(.paymentChannel([.wechatPay, .alipay])),
+                    .predicate(.paymentChannel([.unionPay, .offlineScan]))
+                ]),
+                .predicate(.merchant("星巴克")),
+                .predicate(.region("上海")),
+                .predicate(.timeWindow(TimeWindowConstraint(
+                    periodKey: "2026-08",
+                    mentionedPeriods: ["2026-08", "2026-09"],
+                    weekdays: [5, 6, 7]
+                ))),
+                .predicate(.requiresEnrollment(channel: "掌上生活")),
+                .predicate(.firstTransactionOrNewBind)
+            ]),
+            goals: [
+                GoalClause(
+                    metric: .spend,
+                    scope: .cumulative,
+                    threshold: 5_000,
+                    currency: .cny,
+                    minPerTx: 5,
+                    rewardSummary: "20元刷卡金"
+                ),
+                GoalClause(
+                    metric: .spend,
+                    scope: .cumulative,
+                    threshold: 20_000,
+                    currency: .cny,
+                    minPerTx: 5,
+                    rewardSummary: "88元刷卡金"
+                )
+            ],
+            voucherTiers: [
+                VoucherTierSpec(threshold: 50, discount: 10)
+            ],
+            caps: [
+                CapConstraint(limitCount: 1, maxRewardAmount: nil, periodLabel: "活动期间"),
+                CapConstraint(limitCount: nil, maxRewardAmount: 88, periodLabel: "每月")
+            ],
+            mentionedCurrencies: [.cny]
+        )
+
+        #expect(ConditionNode.empty.isEmpty)
+        #expect(ConditionNode.empty.flattenedPredicates.isEmpty)
+        #expect(spec.eligibility.flattenedPredicates.count == 9)
+        #expect(spec.primaryGoal?.threshold == 20_000)
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(spec)
+        let decoded = try JSONDecoder().decode(OfferRuleSpec.self, from: data)
+        #expect(decoded == spec)
+    }
+
+    @Test("OfferConditionCompiler extracts multi-condition campaign AST (enrollment, credit card, weekday, channel, minPerTx, goal, cap)")
+    func compilesMultiConditionCampaign() throws {
+        let text = """
+        【招商银行】8月白金卡周五特惠：请在掌上生活报名参与，每周五使用信用卡通过微信支付或支付宝在星巴克单笔满5元，\
+        累计消费满5000元赠30元刷卡金，活动期间每人限参与1次，每月最高返现100元。
+        """
+        let spec = OfferConditionCompiler.compile(
+            offerKind: .campaign,
+            issuerName: "招商银行",
+            title: "8月白金卡周五消费礼",
+            benefitSummary: "累计消费满5000元赠30元刷卡金",
+            regionScope: "",
+            conditions: ["需报名", "每周五有效"],
+            periodKey: nil,
+            expireDateISO: "2026-08-31",
+            fallbackTargetValue: nil,
+            fallbackProgressUnit: nil,
+            sourceText: text,
+            receivedAt: Self.anchorDate
+        )
+
+        let predicates = spec.eligibility.flattenedPredicates
+        #expect(spec.cardKind == .credit)
+        #expect(predicates.contains(.cardTier("白金卡")))
+        #expect(predicates.contains(.merchant("星巴克")))
+        #expect(predicates.contains(.requiresEnrollment(channel: "掌上生活")))
+
+        let channels = predicates.compactMap { pred -> Set<PaymentChannelKind>? in
+            if case .paymentChannel(let set) = pred { return set }
+            return nil
+        }.first
+        #expect(channels?.contains(.wechatPay) == true)
+        #expect(channels?.contains(.alipay) == true)
+
+        let timeWindow = predicates.compactMap { pred -> TimeWindowConstraint? in
+            if case .timeWindow(let tw) = pred { return tw }
+            return nil
+        }.first
+        #expect(timeWindow?.weekdays == [5])
+        #expect(timeWindow?.mentionedPeriods == ["2026-08"])
+
+        let goal = try #require(spec.primaryGoal)
+        #expect(goal.metric == .spend)
+        #expect(goal.scope == .cumulative)
+        #expect(goal.threshold == 5_000)
+        #expect(goal.currency == .cny)
+        #expect(goal.minPerTx == 5)
+
+        #expect(spec.caps.contains(where: { $0.limitCount == 1 }))
+        #expect(spec.caps.contains(where: { $0.maxRewardAmount == 100 }))
+    }
+
+    @Test("OfferConditionCompiler extracts multi-tier colloquial spend, English USD, HKD, flight segments, and mileage points")
+    func compilesDiverseDeterministicGoalTypes() throws {
+        // 1. Colloquial multi-tier without "元" after thresholds (plus WeChat forward header must not leak `.wechatPay`)
+        let colloquialSpec = OfferConditionCompiler.compile(
+            offerKind: .campaign,
+            issuerName: "招商银行",
+            title: "招行8月刷卡活动",
+            sourceText: "[微信海报转发] 招行8月消费达标活动别忘了报名！刷满5000给20元、刷满20000直接送88元刷卡金。",
+            receivedAt: Self.anchorDate
+        )
+        #expect(colloquialSpec.goals.map(\.threshold) == [5_000, 20_000])
+        #expect(colloquialSpec.primaryGoal?.threshold == 20_000)
+        #expect(colloquialSpec.primaryGoal?.currency == .cny)
+        let hasWeChatLeak = colloquialSpec.eligibility.flattenedPredicates.contains { pred in
+            if case .paymentChannel(let set) = pred { return set.contains(.wechatPay) }
+            return false
+        }
+        #expect(!hasWeChatLeak)
+
+        // 2. English USD spend
+        let englishUSDSpec = OfferConditionCompiler.compile(
+            offerKind: .campaign,
+            issuerName: "美国运通",
+            title: "Amex Travel Offer",
+            sourceText: "Enroll now and spend $800 USD on eligible travel purchases to earn $50 credit.",
+            receivedAt: Self.anchorDate
+        )
+        #expect(englishUSDSpec.primaryGoal?.metric == .spend)
+        #expect(englishUSDSpec.primaryGoal?.currency == .usd)
+        #expect(englishUSDSpec.primaryGoal?.threshold == 800)
+
+        // 3. HKD spend
+        let hkdSpec = OfferConditionCompiler.compile(
+            offerKind: .campaign,
+            issuerName: "汇丰银行",
+            title: "香港签账礼遇",
+            sourceText: "香港门店签账满HK$3000返150港元，每人限参与1次。",
+            receivedAt: Self.anchorDate
+        )
+        #expect(hkdSpec.primaryGoal?.metric == .spend)
+        #expect(hkdSpec.primaryGoal?.currency == .hkd)
+        #expect(hkdSpec.primaryGoal?.threshold == 3_000)
+        #expect(hkdSpec.regionScope == "香港")
+        #expect(hkdSpec.caps.contains(where: { $0.limitCount == 1 }))
+
+        // 4. Flight segment multi-tier challenge
+        let flightSpec = OfferConditionCompiler.compile(
+            offerKind: .campaign,
+            issuerName: "中国国航",
+            title: "暑期飞行挑战赛",
+            sourceText: "活动期间实飞满2航段赠2000里程，飞满6航段赠10000里程。",
+            receivedAt: Self.anchorDate
+        )
+        #expect(flightSpec.primaryGoal?.metric == .flightSegment)
+        #expect(flightSpec.goals.map(\.threshold) == [2, 6])
+
+        // 5. Mileage points accumulation with 万 multiplier
+        let milesSpec = OfferConditionCompiler.compile(
+            offerKind: .campaign,
+            issuerName: "中国东方航空",
+            title: "里程达标礼",
+            sourceText: "活动期间飞行累计满1万里程加赠3000积分。",
+            receivedAt: Self.anchorDate
+        )
+        #expect(milesSpec.primaryGoal?.metric == .mileagePoints)
+        #expect(milesSpec.primaryGoal?.threshold == 10_000)
+    }
+
+    @Test("firstConflict enforces debit-vs-credit card kind guard")
+    func cardKindConflictGuard() {
+        let debitCard = ActiveDealContextCard(
+            alias: "D1",
+            dealID: UUID(),
+            issuerName: "中国建设银行",
+            domain: .bank,
+            offerKind: .reward,
+            title: "建行储蓄卡微信绑卡首刷立减8元",
+            benefitSummary: "借记卡首次绑定微信支付满10减8元"
+        )
+        let targetSpec = OfferConditionCompiler.compile(from: debitCard, receivedAt: Self.anchorDate)
+        let creditIncoming = OfferConditionCompiler.compile(
+            offerKind: .reward,
+            issuerName: "中国建设银行",
+            title: "建行龙卡信用卡美团满50减15",
+            sourceText: "【中国建设银行】建行龙卡信用卡美团专享：在美团App绑卡支付满50元立减15元。",
+            receivedAt: Self.anchorDate
+        )
+
+        let conflict = targetSpec.firstConflict(with: creditIncoming)
+        #expect(conflict?.kind == .cardKindConflict)
+        #expect(conflict?.auditRuleID == "state_guard.card_kind_conflict")
+
+        // Unspecified card kind on incoming must NOT falsely trigger cardKind conflict
+        let neutralIncoming = OfferConditionCompiler.compile(
+            offerKind: .reward,
+            issuerName: "中国建设银行",
+            title: "微信绑卡满10减8",
+            sourceText: "微信绑卡首刷满10元立减8元",
+            receivedAt: Self.anchorDate
+        )
+        #expect(targetSpec.firstConflict(with: neutralIncoming) == nil)
+    }
+
+    @Test("firstConflict enforces cross-region conflict while allowing national and province-city overlap")
+    func regionConflictAndOverlapGuard() {
+        let shanghaiCard = ActiveDealContextCard(
+            alias: "D1",
+            dealID: UUID(),
+            issuerName: "中国农业银行",
+            domain: .bank,
+            offerKind: .reward,
+            title: "农行上海地区满100减30",
+            benefitSummary: "上海地区商超满100元立减30元",
+            regionScope: "上海"
+        )
+        let shanghaiSpec = OfferConditionCompiler.compile(from: shanghaiCard, receivedAt: Self.anchorDate)
+
+        let beijingSpec = OfferConditionCompiler.compile(
+            offerKind: .reward,
+            issuerName: "中国农业银行",
+            title: "农行北京地区满100减30",
+            regionScope: "北京",
+            sourceText: "北京地区餐饮满100元立减30元",
+            receivedAt: Self.anchorDate
+        )
+        let regionConflict = shanghaiSpec.firstConflict(with: beijingSpec)
+        #expect(regionConflict?.kind == .regionConflict)
+        #expect(regionConflict?.auditRuleID == "state_guard.cross_region_conflict")
+
+        let nationalSpec = OfferConditionCompiler.compile(
+            offerKind: .reward,
+            issuerName: "中国农业银行",
+            title: "农行全国通用满100减30",
+            regionScope: RegionExtractor.nationalScope,
+            sourceText: "全国通用商超满100元立减30元",
+            receivedAt: Self.anchorDate
+        )
+        #expect(shanghaiSpec.firstConflict(with: nationalSpec) == nil)
+        #expect(nationalSpec.firstConflict(with: shanghaiSpec) == nil)
+
+        let guangdongSpec = OfferConditionCompiler.compile(
+            offerKind: .reward,
+            issuerName: "中国农业银行",
+            title: "广东地区满100减30",
+            regionScope: "广东",
+            receivedAt: Self.anchorDate
+        )
+        let shenzhenSpec = OfferConditionCompiler.compile(
+            offerKind: .reward,
+            issuerName: "中国农业银行",
+            title: "深圳地区满100减30",
+            regionScope: "深圳",
+            receivedAt: Self.anchorDate
+        )
+        #expect(guangdongSpec.firstConflict(with: shenzhenSpec) == nil)
+    }
+
+    @Test("firstConflict enforces cross-month period conflict and allows multi-month range overlap (9-10月 matching 10月)")
+    func periodConflictAndMultiMonthRangeGuard() {
+        let augCard = ActiveDealContextCard(
+            alias: "D1",
+            dealID: UUID(),
+            issuerName: "招商银行",
+            domain: .bank,
+            offerKind: .campaign,
+            title: "8月消费达标礼",
+            benefitSummary: "8月累计消费满20000元赠88元刷卡金",
+            expireDateISO: "2026-08-31"
+        )
+        let augSpec = OfferConditionCompiler.compile(from: augCard, receivedAt: Self.anchorDate)
+        #expect(augSpec.normalizedPeriodKey == "2026-08")
+
+        let sepIncoming = OfferConditionCompiler.compile(
+            offerKind: .campaign,
+            issuerName: "招商银行",
+            title: "9月消费达标礼",
+            sourceText: "【招商银行】9月消费达标礼已开启！累计消费满20000元赠88元刷卡金。",
+            receivedAt: Self.anchorDate
+        )
+        let sepConflict = augSpec.firstConflict(with: sepIncoming)
+        #expect(sepConflict?.kind == .periodConflict)
+        #expect(sepConflict?.auditRuleID == "state_guard.cross_period_conflict")
+
+        // Multi-month shorthand range `9-10月` covers both 2026-09 and 2026-10
+        let octCard = ActiveDealContextCard(
+            alias: "D2",
+            dealID: UUID(),
+            issuerName: "招商银行",
+            domain: .bank,
+            offerKind: .campaign,
+            title: "10月消费达标礼",
+            benefitSummary: "累计消费满20000元赠88元刷卡金",
+            periodKey: "2026-10"
+        )
+        let octSpec = OfferConditionCompiler.compile(from: octCard, receivedAt: Self.anchorDate)
+        let sepOctRangeIncoming = OfferConditionCompiler.compile(
+            offerKind: .campaign,
+            issuerName: "招商银行",
+            title: "9-10月消费达标礼",
+            sourceText: "【招商银行】9-10月消费达标礼持续进行中，累计消费满20000元赠88元刷卡金。",
+            receivedAt: Self.anchorDate
+        )
+        #expect(sepOctRangeIncoming.effectiveMentionedPeriods == ["2026-09", "2026-10"])
+        #expect(octSpec.firstConflict(with: sepOctRangeIncoming) == nil)
+        #expect(augSpec.firstConflict(with: sepOctRangeIncoming)?.kind == .periodConflict)
+    }
+
+    @Test("firstConflict enforces campaign target tier conflict (5000 vs 20000) and USD vs CNY currency unit mismatch")
+    func campaignTargetAndCurrencyMismatchGuards() {
+        let tier5kCard = ActiveDealContextCard(
+            alias: "D1",
+            dealID: UUID(),
+            issuerName: "中国工商银行",
+            domain: .bank,
+            offerKind: .campaign,
+            title: "工行普惠消费满5000返30元",
+            benefitSummary: "累计消费满5000元返30元刷卡金"
+        )
+        let tier5kSpec = OfferConditionCompiler.compile(from: tier5kCard, receivedAt: Self.anchorDate)
+        let tier20kIncoming = OfferConditionCompiler.compile(
+            offerKind: .campaign,
+            issuerName: "中国工商银行",
+            title: "工行白金卡满20000返120元",
+            sourceText: "【中国工商银行】白金卡专享消费礼：累计消费满20000元返120元刷卡金。",
+            receivedAt: Self.anchorDate
+        )
+        let tierConflict = tier5kSpec.firstConflict(with: tier20kIncoming)
+        #expect(tierConflict?.kind == .campaignTargetConflict)
+        #expect(tierConflict?.auditRuleID == "state_guard.conflicting_campaign_target")
+
+        // Live progress broadcast cue suppresses campaign target/period/currency rescue conflicts
+        #expect(tier5kSpec.firstConflict(with: tier20kIncoming, incomingHasLiveProgressCue: true) == nil)
+
+        // USD campaign vs CNY instant offer -> currencyUnitMismatch
+        let usdCard = ActiveDealContextCard(
+            alias: "D2",
+            dealID: UUID(),
+            issuerName: "中国银行",
+            domain: .bank,
+            offerKind: .campaign,
+            title: "中行境外消费满1000美元返现50美元",
+            progressUnit: .usd,
+            targetValue: 1_000
+        )
+        let usdSpec = OfferConditionCompiler.compile(from: usdCard, receivedAt: Self.anchorDate)
+        let cnyIncoming = OfferConditionCompiler.compile(
+            offerKind: .reward,
+            issuerName: "中国银行",
+            title: "微信立减金20元",
+            sourceText: "【中国银行】微信支付随机立减20元活动来袭！",
+            receivedAt: Self.anchorDate
+        )
+        let currencyConflict = usdSpec.firstConflict(with: cnyIncoming)
+        #expect(currencyConflict?.kind == .currencyUnitMismatch)
+        #expect(currencyConflict?.auditRuleID == "state_guard.currency_unit_mismatch")
+
+        // USD incoming mentioning both USD and CNY rebate must NOT conflict
+        let usdSameIncoming = OfferConditionCompiler.compile(
+            offerKind: .campaign,
+            issuerName: "中国银行",
+            title: "境外消费达标活动",
+            sourceText: "【中国银行】境外消费满1000美元即返350元等值刷卡金。",
+            receivedAt: Self.anchorDate
+        )
+        #expect(usdSpec.firstConflict(with: usdSameIncoming) == nil)
+    }
+
+    @Test("firstConflict enforces reward instant-voucher tier conflict while allowing matching colloquial tiers")
+    func rewardVoucherTierGuard() {
+        let deal = DealItem(
+            offerKind: .reward,
+            issuerName: "中国银行",
+            domain: .bank,
+            title: "中行信用卡微信立减金满50减10",
+            benefitSummary: "微信支付满50元立减10元",
+            rawText: "【中国银行】中行信用卡微信立减金：满50元立减10元。"
+        )
+        let target50Spec = OfferConditionCompiler.compile(from: deal, receivedAt: Self.anchorDate)
+        #expect(target50Spec.voucherTiers == [VoucherTierSpec(threshold: 50, discount: 10)])
+
+        let incoming100Spec = OfferConditionCompiler.compile(
+            offerKind: .reward,
+            issuerName: "中国银行",
+            title: "中行信用卡微信立减金满100减30",
+            sourceText: "【中国银行】中秋大额微信立减金：单笔消费满100元立减30元。",
+            receivedAt: Self.anchorDate
+        )
+        let conflict = target50Spec.firstConflict(with: incoming100Spec)
+        #expect(conflict?.kind == .rewardVoucherTierConflict)
+        #expect(conflict?.auditRuleID == "state_guard.conflicting_reward_voucher_tier")
+
+        // Matching voucher (`满60减20` vs `满60直接减20块`) passes without conflict
+        let target60Spec = OfferConditionCompiler.compile(
+            offerKind: .reward,
+            issuerName: "中国银行",
+            title: "微信立减金满60减20",
+            benefitSummary: "满60元立减20元",
+            receivedAt: Self.anchorDate
+        )
+        let incoming60Colloquial = OfferConditionCompiler.compile(
+            offerKind: .reward,
+            issuerName: "中国银行",
+            title: "满60减20立减金",
+            sourceText: "【中国银行】微信支付满60直接减20块，数量有限！",
+            receivedAt: Self.anchorDate
+        )
+        #expect(incoming60Colloquial.voucherTiers == [VoucherTierSpec(threshold: 60, discount: 20)])
+        #expect(target60Spec.firstConflict(with: incoming60Colloquial) == nil)
+    }
+}

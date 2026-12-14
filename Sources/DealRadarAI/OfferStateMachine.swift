@@ -486,48 +486,24 @@ public enum OfferStateMachine {
                     providerName: providerLabel
                 )
             }
-            // Cross-issuer or cross-period guard on `.progressUpdate`: if the incoming message belongs to
-            // a DIFFERENT canonical institution or announces a DIFFERENT billing period without a live progress
-            // broadcast cue, route it through Stage-2 extraction as a brand-new offer instead of corrupting
+            // Cross-issuer or condition-AST conflict guard on `.progressUpdate`: if the incoming message
+            // belongs to a DIFFERENT canonical institution or conflicts with the target's compiled
+            // `OfferRuleSpec` (period, target tier, card kind, reward voucher tier, region, or currency),
+            // route it through Stage-2 extraction as a brand-new offer instead of corrupting
             // (or falsely rejecting against) the wrong active deal.
             let isCrossIssuerProgress = StateTransitionGuardStage.detectCrossIssuerConflict(
                 incomingIssuer: "",
                 facts: facts,
                 targetIssuer: targetCard.issuerName
             ) != nil
-            let isCrossPeriodNewCampaign = targetCard.offerKind == .campaign
-                && StateTransitionGuardStage.detectPeriodConflict(
-                    sourceText: facts.combinedSource,
-                    receivedAt: input.receivedAt,
-                    targetPeriodKey: targetCard.periodKey,
-                    targetHintText: "\(targetCard.title) \(targetCard.benefitSummary)",
-                    targetExpireDateISO: targetCard.expireDateISO
-                ) != nil
-                && !containsLiveProgressBroadcastCue(in: facts.combinedSource)
-            let isCrossTierNewCampaign = targetCard.offerKind == .campaign
-                && StateTransitionGuardStage.detectTargetTierConflict(
-                    target: targetCard,
-                    incomingOffer: nil,
-                    sourceText: facts.combinedSource
-                ) != nil
-                && !containsLiveProgressBroadcastCue(in: facts.combinedSource)
-            let isCardKindMismatchNewOffer = StateTransitionGuardStage.detectCardKindConflict(
-                targetText: "\(targetCard.title) \(targetCard.benefitSummary)",
-                incomingText: facts.combinedSource
+            let hasRuleConflict = StateTransitionGuardStage.detectRuleConflict(
+                target: targetCard,
+                incomingOffer: nil,
+                sourceText: facts.combinedSource,
+                receivedAt: input.receivedAt,
+                incomingHasLiveProgressCue: containsLiveProgressBroadcastCue(in: facts.combinedSource)
             ) != nil
-            let isRewardVoucherTierMismatch = targetCard.offerKind == .reward
-                && StateTransitionGuardStage.detectRewardVoucherTierConflict(
-                    targetText: "\(targetCard.title) \(targetCard.benefitSummary)",
-                    incomingText: facts.combinedSource
-                ) != nil
-            let isCurrencyUnitMismatchNewOffer: Bool = {
-                guard targetCard.progressUnit == .usd,
-                      !containsLiveProgressBroadcastCue(in: facts.combinedSource) else { return false }
-                let mentionsUSD = facts.combinedSource.range(of: #"(?:美元|美金|USD|\$)"#, options: [.regularExpression, .caseInsensitive]) != nil
-                let mentionsCNY = facts.combinedSource.range(of: #"\d+\s*元"#, options: .regularExpression) != nil
-                return mentionsCNY && !mentionsUSD
-            }()
-            if isCrossIssuerProgress || isCrossPeriodNewCampaign || isCrossTierNewCampaign || isCardKindMismatchNewOffer || isRewardVoucherTierMismatch || isCurrencyUnitMismatchNewOffer {
+            if isCrossIssuerProgress || hasRuleConflict {
                 let analyzed = try await backend.analyzeSingle(
                     input: input,
                     ocrText: ocrText,
@@ -1134,12 +1110,22 @@ public enum OfferStateMachine {
         let sameIssuerCandidates = activeDeals.filter { card in
             let cardIssuer = IssuerRegistry.matchKnownIssuer(rawIssuer: card.issuerName)?.canonicalName ?? card.issuerName
             guard cardIssuer == verifiedIssuer else { return false }
-            if card.offerKind == .campaign,
-               StateTransitionGuardStage.detectPeriodConflict(
-                   sourceText: sourceText,
-                   receivedAt: receivedAt,
-                   targetPeriodKey: card.periodKey
-               ) != nil {
+            let targetSpec = OfferConditionCompiler.compile(from: card, receivedAt: receivedAt)
+            let incomingSpec = OfferConditionCompiler.compile(
+                offerKind: verified.offerKind,
+                issuerName: verified.issuerName,
+                title: verified.title,
+                benefitSummary: verified.benefitSummary,
+                regionScope: verified.regionScope,
+                conditions: verified.conditions,
+                periodKey: nil,
+                expireDateISO: nil,
+                fallbackTargetValue: verified.campaignDetails?.effectiveTarget,
+                fallbackProgressUnit: verified.campaignDetails?.progressUnit,
+                sourceText: sourceText,
+                receivedAt: receivedAt
+            )
+            if targetSpec.firstConflict(with: incomingSpec) != nil {
                 return false
             }
             return true
