@@ -103,12 +103,52 @@ public enum StateTransitionGuardStage {
                 return result
             }
 
-            // Invariant 4: Cross-period or conflicting campaign spend-target guard
+            // Invariant 4a: Cross-region merge guard (e.g. 上海地区 vs 北京地区 must stay separate deals)
+            let incomingRegion = fallbackOffer.regionScope.isEmpty
+                ? RegionExtractor.extract(
+                    issuerName: fallbackOffer.issuerName,
+                    title: fallbackOffer.title,
+                    benefitSummary: fallbackOffer.benefitSummary,
+                    conditions: fallbackOffer.conditions,
+                    rawText: input.text,
+                    ocrText: facts.ocrWithQR
+                )
+                : fallbackOffer.regionScope
+            let targetRegion = target.regionScope.isEmpty
+                ? RegionExtractor.extract(
+                    issuerName: target.issuerName,
+                    title: target.title,
+                    benefitSummary: target.benefitSummary,
+                    conditions: [],
+                    rawText: "",
+                    ocrText: ""
+                )
+                : target.regionScope
+            if targetRegion != RegionExtractor.nationalScope
+                && incomingRegion != RegionExtractor.nationalScope
+                && !RegionExtractor.regionsOverlap(targetRegion, incomingRegion) {
+                result.downgradedFromAction = .mergeInto
+                result.decision = .createNew(offer: fallbackOffer)
+                result.validationTrace.append(RuleAuditEvent(
+                    ruleID: "state_guard.cross_region_conflict",
+                    stage: .stateTransitionGuard,
+                    action: .overrodeField,
+                    field: "decision.action",
+                    before: "merge_into(\(target.alias):\(targetRegion))",
+                    after: "create_new(\(incomingRegion))",
+                    note: "Incoming region \(incomingRegion) conflicts with target region \(targetRegion)"
+                ))
+                return result
+            }
+
+            // Invariant 4b: Cross-period or conflicting campaign spend-target guard
             if target.offerKind == .campaign {
                 if let periodConflict = detectPeriodConflict(
                     sourceText: facts.combinedSource,
                     receivedAt: input.receivedAt,
-                    targetPeriodKey: target.periodKey
+                    targetPeriodKey: target.periodKey,
+                    targetHintText: "\(target.title) \(target.benefitSummary)",
+                    targetExpireDateISO: target.expireDateISO
                 ) {
                     result.downgradedFromAction = .mergeInto
                     result.decision = .createNew(offer: fallbackOffer)
@@ -117,19 +157,38 @@ public enum StateTransitionGuardStage {
                         stage: .stateTransitionGuard,
                         action: .overrodeField,
                         field: "decision.action",
-                        before: "merge_into(\(target.alias):\(target.periodKey ?? ""))",
+                        before: "merge_into(\(target.alias):\(target.periodKey ?? target.expireDateISO ?? ""))",
                         after: "create_new",
                         note: periodConflict
                     ))
                     return result
                 }
 
-                if let targetVal = target.targetValue, targetVal > 0,
-                   let incomingCamp = fallbackOffer.campaignDetails,
-                   let targetUnit = target.progressUnit,
-                   targetUnit == incomingCamp.progressUnit,
-                   case let incomingVal = incomingCamp.effectiveTarget, incomingVal > 0 {
-                    let ratio = abs(incomingVal - targetVal) / max(targetVal, incomingVal)
+                let resolvedTargetSpec: (value: Double, unit: ProgressUnit)? = {
+                    if let targetVal = target.targetValue, targetVal > 0, let targetUnit = target.progressUnit {
+                        return (targetVal, targetUnit)
+                    }
+                    if let parsed = OfferCampaignParser.extractDeterministicCampaignTarget(from: "\(target.title) \(target.benefitSummary)"),
+                       parsed.targetValue > 0 {
+                        return (parsed.targetValue, parsed.unit)
+                    }
+                    return nil
+                }()
+                let resolvedIncomingSpec: (value: Double, unit: ProgressUnit)? = {
+                    if let camp = fallbackOffer.campaignDetails, camp.effectiveTarget > 0 {
+                        return (camp.effectiveTarget, camp.progressUnit)
+                    }
+                    if let parsed = OfferCampaignParser.extractDeterministicCampaignTarget(from: "\(fallbackOffer.title) \(fallbackOffer.benefitSummary) \(facts.combinedSource)"),
+                       parsed.targetValue > 0 {
+                        return (parsed.targetValue, parsed.unit)
+                    }
+                    return nil
+                }()
+
+                if let tSpec = resolvedTargetSpec,
+                   let iSpec = resolvedIncomingSpec,
+                   tSpec.unit == iSpec.unit {
+                    let ratio = abs(iSpec.value - tSpec.value) / max(tSpec.value, iSpec.value)
                     if ratio > 0.25 {
                         result.downgradedFromAction = .mergeInto
                         result.decision = .createNew(offer: fallbackOffer)
@@ -138,8 +197,8 @@ public enum StateTransitionGuardStage {
                             stage: .stateTransitionGuard,
                             action: .overrodeField,
                             field: "decision.action",
-                            before: "merge_into(\(target.alias):target=\(targetVal))",
-                            after: "create_new(target=\(incomingVal))",
+                            before: "merge_into(\(target.alias):target=\(tSpec.value))",
+                            after: "create_new(target=\(iSpec.value))",
                             note: "Campaign target differs by >25% from existing deal"
                         ))
                         return result
@@ -328,25 +387,61 @@ public enum StateTransitionGuardStage {
     internal static func detectPeriodConflict(
         sourceText: String,
         receivedAt: Date,
-        targetPeriodKey: String?
+        targetPeriodKey: String?,
+        targetHintText: String = "",
+        targetExpireDateISO: String? = nil
     ) -> String? {
-        guard let periodKey = targetPeriodKey,
-              periodKey.count == 7,
-              periodKey.contains("-") else {
+        let anchorYear = Calendar(identifier: .gregorian).component(.year, from: receivedAt)
+        let targetKeyNormalized: String? = {
+            if let periodKey = targetPeriodKey,
+               periodKey.count == 7,
+               periodKey.contains("-") {
+                let parts = periodKey.split(separator: "-")
+                if parts.count == 2,
+                   let targetYear = Int(parts[0]),
+                   let targetMonth = Int(parts[1]) {
+                    return String(format: "%04d-%02d", targetYear, targetMonth)
+                }
+            }
+            // Fallback for one-time monthly campaigns lacking `periodKey`: infer from explicit month in
+            // target title/summary (e.g. "8月消费达标礼") anchored to `expireDateISO` year when present.
+            if !targetHintText.isEmpty {
+                let targetYearAnchor: Int = {
+                    if let iso = targetExpireDateISO, iso.count >= 4, let y = Int(iso.prefix(4)) {
+                        return y
+                    }
+                    return anchorYear
+                }()
+                let nsHint = NSRange(targetHintText.startIndex..<targetHintText.endIndex, in: targetHintText)
+                let hintMatches = explicitMonthRegex.matches(in: targetHintText, range: nsHint)
+                var targetMonths: Set<String> = []
+                for m in hintMatches {
+                    let year: Int
+                    if m.range(at: 1).location != NSNotFound,
+                       let r1 = Range(m.range(at: 1), in: targetHintText),
+                       let parsedYear = Int(targetHintText[r1]) {
+                        year = parsedYear
+                    } else {
+                        year = targetYearAnchor
+                    }
+                    if let r2 = Range(m.range(at: 2), in: targetHintText),
+                       let parsedMonth = Int(targetHintText[r2]) {
+                        targetMonths.insert(String(format: "%04d-%02d", year, parsedMonth))
+                    }
+                }
+                if targetMonths.count == 1 {
+                    return targetMonths.first
+                }
+            }
             return nil
-        }
-        let parts = periodKey.split(separator: "-")
-        guard parts.count == 2,
-              let targetYear = Int(parts[0]),
-              let targetMonth = Int(parts[1]) else {
-            return nil
-        }
+        }()
+
+        guard let targetKeyNormalized else { return nil }
 
         let nsRange = NSRange(sourceText.startIndex..<sourceText.endIndex, in: sourceText)
         let matches = explicitMonthRegex.matches(in: sourceText, range: nsRange)
         guard !matches.isEmpty else { return nil }
 
-        let anchorYear = Calendar(identifier: .gregorian).component(.year, from: receivedAt)
         var mentionedMonths: Set<String> = []
         for m in matches {
             let year: Int
@@ -362,7 +457,6 @@ public enum StateTransitionGuardStage {
                 mentionedMonths.insert(String(format: "%04d-%02d", year, parsedMonth))
             }
         }
-        let targetKeyNormalized = String(format: "%04d-%02d", targetYear, targetMonth)
         if !mentionedMonths.isEmpty && !mentionedMonths.contains(targetKeyNormalized) {
             return "Incoming period \(mentionedMonths.sorted().joined(separator: ",")) != target period \(targetKeyNormalized)"
         }

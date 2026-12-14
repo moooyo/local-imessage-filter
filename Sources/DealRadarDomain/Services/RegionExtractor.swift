@@ -225,6 +225,17 @@ public enum RegionExtractor {
         return Array(set).sorted()
     }
 
+    /// Returns `true` when two canonical region scopes overlap (equal, either is `"全国"`, or one is
+    /// the parent province of the other city, e.g. `"广东"` and `"深圳"`).
+    public static func regionsOverlap(_ lhs: String, _ rhs: String) -> Bool {
+        let a = normalize(lhs)
+        let b = normalize(rhs)
+        if a == b || a == nationalScope || b == nationalScope {
+            return true
+        }
+        return parentProvince(for: a) == b || parentProvince(for: b) == a
+    }
+
     /// Resolves the final canonical `regionScope` combining an optional AI-provided label with
     /// deterministic extraction from the deal's title, conditions, benefit summary, and source text.
     public static func resolve(
