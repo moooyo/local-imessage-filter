@@ -1,10 +1,15 @@
 import DealRadarCore
+import DealRadarWebIngestion
 import Foundation
 
 extension DealStore {
 
     private var mileageService: MileageOperationsService {
-        MileageOperationsService(repository: repository, aiPipeline: aiPipeline)
+        MileageOperationsService(
+            repository: repository,
+            aiPipeline: aiPipeline,
+            directClient: LiveAirlineMileageDirectClient()
+        )
     }
 
     // MARK: - Computed Mileage Summaries

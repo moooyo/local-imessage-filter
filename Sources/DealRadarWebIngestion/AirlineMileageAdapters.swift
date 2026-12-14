@@ -1,3 +1,4 @@
+import DealRadarCore
 import Foundation
 
 /// Per-airline direct API adapter defining domain allowlists, known official portal endpoints,

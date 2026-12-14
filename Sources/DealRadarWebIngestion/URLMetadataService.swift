@@ -1,26 +1,24 @@
 import CoreGraphics
 import Darwin
+import DealRadarCore
 import Foundation
 import WebKit
 
-public struct FetchedURLMetadata: Sendable, Equatable {
-    public var originalURL: String
-    public var finalURL: String
-    public var title: String
-    public var description: String
-    public var bodySnippet: String
-    public var isOpaqueAppRedirect: Bool
+/// Live `URLMetadataFetcher` backed by SSRF-hardened OpenGraph + `WKWebView` extraction,
+/// injected by macOS/iOS composition roots into `IngestionEngine` so `DealRadarCore` stays WebKit-free.
+public struct LiveURLMetadataFetcher: URLMetadataFetcher {
+    public init() {}
 
-    public var combinedSummary: String {
-        var parts: [String] = []
-        if !title.isEmpty { parts.append("网页标题：\(title)") }
-        if !description.isEmpty && description != title { parts.append("网页摘要：\(description)") }
-        if !bodySnippet.isEmpty { parts.append("网页正文：\(bodySnippet)") }
-        return parts.joined(separator: "\n")
+    public func isMostlyBareURL(_ text: String) -> Bool {
+        URLMetadataService.isMostlyBareURL(text)
     }
 
-    public var hasUsefulContent: Bool {
-        !isOpaqueAppRedirect && (!title.isEmpty || !description.isEmpty || bodySnippet.count >= 24)
+    public func extractFirstURL(from text: String) -> URL? {
+        URLMetadataService.extractFirstURL(from: text)
+    }
+
+    public func fetchMetadata(for url: URL) async -> FetchedURLMetadata {
+        await URLMetadataService.fetchMetadata(for: url)
     }
 }
 

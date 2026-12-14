@@ -1,6 +1,7 @@
 @testable import DealRadarAI
 @testable import DealRadarCore
 import DealRadarSync
+@testable import DealRadarWebIngestion
 import Foundation
 import Testing
 

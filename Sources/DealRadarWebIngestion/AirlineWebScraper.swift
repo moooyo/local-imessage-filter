@@ -1,3 +1,4 @@
+import DealRadarCore
 import Foundation
 #if canImport(WebKit)
 import WebKit

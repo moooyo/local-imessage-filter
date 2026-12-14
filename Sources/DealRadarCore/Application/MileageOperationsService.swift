@@ -35,10 +35,16 @@ public struct MileageDirectRefreshResult: Sendable {
 public final class MileageOperationsService: Sendable {
     public let repository: DealRepository
     public let aiPipeline: any OfferAIPipeline
+    public let directClient: (any AirlineMileageDirectClient)?
 
-    public init(repository: DealRepository, aiPipeline: any OfferAIPipeline) {
+    public init(
+        repository: DealRepository,
+        aiPipeline: any OfferAIPipeline,
+        directClient: (any AirlineMileageDirectClient)? = nil
+    ) {
         self.repository = repository
         self.aiPipeline = aiPipeline
+        self.directClient = directClient
     }
 
     /// Queries Keychain off `@MainActor` to compute direct-API endpoint counts per canonical airline issuer.
@@ -49,11 +55,12 @@ public final class MileageOperationsService: Sendable {
             issuers.insert(canonical)
         }
         let issuerList = Array(issuers)
+        let client = self.directClient
         return await Task.detached(priority: .utility) {
             var counts: [String: Int] = [:]
             for issuer in issuerList {
                 if let cred = KeychainService.loadAirlineCredential(for: issuer) {
-                    let count = cred.effectiveDirectAPIEndpoints.count
+                    let count = client?.directAPIEndpointCount(for: cred) ?? cred.endpoints.count
                     if count > 0 {
                         counts[issuer] = count
                     }
@@ -214,7 +221,15 @@ public final class MileageOperationsService: Sendable {
         let previousSegments = account.qualifyingSegments
         let hadPriorVerification = (account.verifiedAsOf != nil)
 
-        let directOutcome = await AirlineMileageAPIClient.refreshDirectly(
+        guard let directClient else {
+            return MileageDirectRefreshResult(
+                accountID: accountID,
+                outcome: .needsWebLogin(reason: "当前运行环境未注入航司直连刷新模块"),
+                toastMessage: "当前运行环境未注入航司直连刷新模块"
+            )
+        }
+
+        let directOutcome = await directClient.refreshDirectly(
             for: account,
             credentialOverride: credentialOverride
         )
@@ -282,15 +297,19 @@ public final class MileageOperationsService: Sendable {
         let accounts = (try? await repository.loadMileageAccounts()) ?? []
         let now = Date()
 
+        guard let directClient else {
+            return MileageBatchRefreshSummary(skippedCount: accounts.count)
+        }
+
         // Filter due accounts off MainActor so Keychain reads never stall UI, and forward the
         // loaded credential into `refreshAccountDirectly` to avoid reading Keychain a second time.
         let dueDecision: [(account: MileageAccount, credential: AirlineAuthSessionCredential?)] = await Task.detached(priority: .utility) {
             accounts.map { acc in
                 guard let cred = KeychainService.loadAirlineCredential(for: acc.issuerName),
-                      cred.hasDirectAPIEndpoints else {
+                      directClient.directAPIEndpointCount(for: cred) > 0 else {
                     return (acc, nil)
                 }
-                if onlyDue && !AirlineMileageAPIClient.isDueForScheduledRefresh(credential: cred, intervalHours: intervalHours, now: now) {
+                if onlyDue && !directClient.isDueForScheduledRefresh(credential: cred, intervalHours: intervalHours, now: now) {
                     return (acc, nil)
                 }
                 return (acc, cred)

@@ -1,5 +1,6 @@
 import DealRadarCore
 import DealRadarSync
+import DealRadarWebIngestion
 import Foundation
 import Observation
 import UIKit
@@ -486,7 +487,11 @@ public final class IOSDealStore {
     }
 
     private var mileageService: MileageOperationsService {
-        MileageOperationsService(repository: repository, aiPipeline: aiPipeline)
+        MileageOperationsService(
+            repository: repository,
+            aiPipeline: aiPipeline,
+            directClient: LiveAirlineMileageDirectClient()
+        )
     }
 
     private var mutationCoordinator: DealMutationCoordinator {
@@ -969,7 +974,11 @@ public final class IOSDealStore {
     }
 
     private var ingestionEngine: IngestionEngine {
-        IngestionEngine(repository: repository, aiPipeline: aiPipeline)
+        IngestionEngine(
+            repository: repository,
+            aiPipeline: aiPipeline,
+            urlMetadataFetcher: LiveURLMetadataFetcher()
+        )
     }
 
     @discardableResult

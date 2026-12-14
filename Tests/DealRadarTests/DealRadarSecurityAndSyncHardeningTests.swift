@@ -1,6 +1,7 @@
 import DealRadarCore
 import DealRadarMacIngestion
 import DealRadarSync
+import DealRadarWebIngestion
 import Foundation
 import GRDB
 import SQLite3
