@@ -183,12 +183,13 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, Sync
         }
     }
 
-    /// Registers all locally dirty deals (including soft-delete tombstones) with `CKSyncEngine`.
+    /// Registers all locally unsynced immutable deal `DomainEventRecord`s with `CKSyncEngine`.
     public func enqueueLocalDirtyDeals() async {
         guard let engine = stateLock.withLock({ _syncEngine }) else { return }
-        guard let dirtyIDs = try? await repository.loadDirtyDealIDs(), !dirtyIDs.isEmpty else { return }
-        let changes: [CKSyncEngine.PendingRecordZoneChange] = dirtyIDs.map {
-            .saveRecord(DealRecordCodec.recordID(for: $0))
+        guard let unsyncedEventIDs = try? await repository.loadUnsyncedDealDomainEventIDs(channel: "cloudkit"),
+              !unsyncedEventIDs.isEmpty else { return }
+        let changes: [CKSyncEngine.PendingRecordZoneChange] = unsyncedEventIDs.map {
+            .saveRecord(DomainEventRecordCodec.recordID(for: $0))
         }
         engine.state.add(pendingRecordZoneChanges: changes)
     }
@@ -266,28 +267,16 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, Sync
             }
 
         case .fetchedRecordZoneChanges(let fetched):
-            var appliedDeals: [DealItem] = []
-            var pushBackDealIDs: [UUID] = []
+            var fetchedEvents: [DomainEventRecord] = []
             var pushBackMileageIDs: [UUID] = []
             for modification in fetched.modifications {
                 let record = modification.record
-                if record.recordType == DealRecordCodec.dealRecordType {
-                    do {
-                        let remoteDeal = try await DealRecordCodec.decode(
-                            record: record,
-                            attachmentStore: repository.attachments
-                        )
-                        let (merged, needsPushBack) = try await repository.applyRemoteDeal(
-                            remoteDeal,
-                            systemFields: DealRecordCodec.encodeSystemFields(of: record),
-                            syncedManifest: record["imageManifestJSON"] as? Data
-                        )
-                        appliedDeals.append(merged)
-                        if needsPushBack {
-                            pushBackDealIDs.append(merged.id)
-                        }
-                    } catch {
-                        continue
+                if record.recordType == DomainEventRecordCodec.recordType {
+                    if let event = try? await DomainEventRecordCodec.decode(
+                        record: record,
+                        attachmentStore: repository.attachments
+                    ) {
+                        fetchedEvents.append(event)
                     }
                 } else if record.recordType == MileageRecordCodec.recordType {
                     if let remoteAccount = try? MileageRecordCodec.decode(record: record),
@@ -316,13 +305,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, Sync
                 }
             }
             for deletion in fetched.deletions {
-                if let dealID = DealRecordCodec.dealID(from: deletion.recordID) {
-                    _ = try? await repository.softDeleteDeals(
-                        ids: [dealID],
-                        markSyncDirty: false,
-                        origin: .remoteSync
-                    )
-                } else if let accountID = MileageRecordCodec.accountID(from: deletion.recordID) {
+                if let accountID = MileageRecordCodec.accountID(from: deletion.recordID) {
                     try? await repository.softDeleteMileageAccount(
                         id: accountID,
                         markSyncDirty: false,
@@ -330,12 +313,15 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, Sync
                     )
                 }
             }
-            var pushBackChanges: [CKSyncEngine.PendingRecordZoneChange] = pushBackDealIDs.map {
-                .saveRecord(DealRecordCodec.recordID(for: $0))
-            }
-            pushBackChanges.append(contentsOf: pushBackMileageIDs.map {
+            let appliedDeals: [DealItem] = fetchedEvents.isEmpty
+                ? []
+                : ((try? await repository.appendAndMaterializeRemoteDomainEvents(
+                    fetchedEvents,
+                    markSyncedChannel: "cloudkit"
+                )) ?? [])
+            let pushBackChanges: [CKSyncEngine.PendingRecordZoneChange] = pushBackMileageIDs.map {
                 .saveRecord(MileageRecordCodec.recordID(for: $0))
-            })
+            }
             if !pushBackChanges.isEmpty {
                 syncEngine.state.add(pendingRecordZoneChanges: pushBackChanges)
             }
@@ -349,27 +335,28 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, Sync
             )
 
         case .sentRecordZoneChanges(let sent):
+            var syncedEventIDs: [UUID] = []
             var syncedDealHLCs: [UUID: String] = [:]
             var syncedMileageHLCs: [UUID: String] = [:]
             var retryChanges: [CKSyncEngine.PendingRecordZoneChange] = []
             for savedRecord in sent.savedRecords {
-                let uploadedHLC = (savedRecord["hlcTimestamp"] as? String) ?? ""
-                if let dealID = DealRecordCodec.dealID(from: savedRecord.recordID) {
-                    try? await repository.saveCloudKitSystemFields(
-                        DealRecordCodec.encodeSystemFields(of: savedRecord),
-                        for: dealID
-                    )
-                    if let manifest = savedRecord["imageManifestJSON"] as? Data {
-                        try? await repository.saveSyncedImageManifest(manifest, for: dealID)
-                    }
-                    if let existing = syncedDealHLCs[dealID] {
-                        if HybridLogicalClock.compare(uploadedHLC, existing) == .orderedDescending {
-                            syncedDealHLCs[dealID] = uploadedHLC
+                if let eventID = DomainEventRecordCodec.eventID(from: savedRecord.recordID) {
+                    syncedEventIDs.append(eventID)
+                    if let aggIDRaw = savedRecord["aggregateID"] as? String,
+                       let dealID = UUID(uuidString: aggIDRaw),
+                       let eventHLC = savedRecord["hlc"] as? String {
+                        if let existing = syncedDealHLCs[dealID] {
+                            if HybridLogicalClock.compare(eventHLC, existing) == .orderedDescending {
+                                syncedDealHLCs[dealID] = eventHLC
+                            }
+                        } else {
+                            syncedDealHLCs[dealID] = eventHLC
                         }
-                    } else {
-                        syncedDealHLCs[dealID] = uploadedHLC
                     }
-                } else if let accountID = MileageRecordCodec.accountID(from: savedRecord.recordID) {
+                    continue
+                }
+                let uploadedHLC = (savedRecord["hlcTimestamp"] as? String) ?? ""
+                if let accountID = MileageRecordCodec.accountID(from: savedRecord.recordID) {
                     try? await repository.saveMileageCloudKitSystemFields(
                         MileageRecordCodec.encodeSystemFields(of: savedRecord),
                         for: accountID
@@ -391,12 +378,11 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, Sync
                     }
                 }
             }
+            if !syncedEventIDs.isEmpty {
+                try? await repository.markDomainEventsSynced(ids: syncedEventIDs, channel: "cloudkit")
+            }
             if !syncedDealHLCs.isEmpty {
-                if let stillDirtyDeals = try? await repository.markDealsSynced(syncedHLCByID: syncedDealHLCs) {
-                    retryChanges.append(contentsOf: stillDirtyDeals.map {
-                        .saveRecord(DealRecordCodec.recordID(for: $0))
-                    })
-                }
+                _ = try? await repository.markDealsSynced(syncedHLCByID: syncedDealHLCs)
             }
             if !syncedMileageHLCs.isEmpty {
                 if let stillDirtyMileage = try? await repository.markMileageAccountsSynced(syncedHLCByID: syncedMileageHLCs) {
@@ -406,9 +392,15 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, Sync
                 }
             }
 
-            // Resolve concurrent `serverRecordChanged` conflicts deterministically via CRDT merge.
-            var resolvedDeals: [DealItem] = []
+            // Immutable DomainEventRecords never collide; if the same event_id already exists on server,
+            // acknowledge it as synced. Mileage and WeChatConfig still resolve concurrent updates via CRDT.
             for failed in sent.failedRecordSaves {
+                if failed.error.code == .serverRecordChanged,
+                   let serverRecord = failed.error.serverRecord,
+                   let eventID = DomainEventRecordCodec.eventID(from: serverRecord.recordID) {
+                    try? await repository.markDomainEventsSynced(ids: [eventID], channel: "cloudkit")
+                    continue
+                }
                 #if os(macOS)
                 if failed.error.code == .serverRecordChanged,
                    let serverRecord = failed.error.serverRecord,
@@ -435,40 +427,10 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, Sync
                         systemFields: MileageRecordCodec.encodeSystemFields(of: serverRecord)
                     )
                     retryChanges.append(.saveRecord(serverRecord.recordID))
-                    continue
-                }
-                guard failed.error.code == .serverRecordChanged,
-                      let serverRecord = failed.error.serverRecord,
-                      let dealID = DealRecordCodec.dealID(from: serverRecord.recordID),
-                      let localDeal = await repository.loadDeal(id: dealID) else {
-                    continue
-                }
-                if let remoteDeal = try? await DealRecordCodec.decode(
-                    record: serverRecord,
-                    attachmentStore: repository.attachments
-                ) {
-                    let merged = SyncMergeService.merge(local: localDeal, remote: remoteDeal)
-                    _ = try? await repository.upsertLocalDeal(
-                        merged,
-                        origin: .maintenance,
-                        preserveExistingLedger: false
-                    )
-                    try? await repository.saveCloudKitSystemFields(
-                        DealRecordCodec.encodeSystemFields(of: serverRecord),
-                        for: dealID
-                    )
-                    if let manifest = serverRecord["imageManifestJSON"] as? Data {
-                        try? await repository.saveSyncedImageManifest(manifest, for: dealID)
-                    }
-                    retryChanges.append(.saveRecord(serverRecord.recordID))
-                    resolvedDeals.append(merged)
                 }
             }
             if !retryChanges.isEmpty {
                 syncEngine.state.add(pendingRecordZoneChanges: retryChanges)
-            }
-            if !resolvedDeals.isEmpty {
-                onRemoteDealsApplied?(resolvedDeals)
             }
 
         case .fetchedDatabaseChanges, .sentDatabaseChanges, .willFetchChanges, .willFetchRecordZoneChanges,
@@ -510,17 +472,14 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, Sync
                 let sysFields = await self.repository.loadMileageCloudKitSystemFields(for: accountID)
                 return try? MileageRecordCodec.encode(account: account, existingSystemFields: sysFields)
             }
-            guard let dealID = DealRecordCodec.dealID(from: recordID),
-                  let deal = await self.repository.loadDeal(id: dealID) else {
+            guard let eventID = DomainEventRecordCodec.eventID(from: recordID),
+                  let event = try? await self.repository.loadDomainEvent(id: eventID) else {
                 syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
                 return nil
             }
-            let sysFields = await self.repository.loadCloudKitSystemFields(for: dealID)
-            let prevManifest = await self.repository.loadSyncedImageManifest(for: dealID)
-            return try? DealRecordCodec.encode(
-                deal: deal,
-                existingSystemFields: sysFields,
-                previousImageManifest: prevManifest
+            return try? DomainEventRecordCodec.encode(
+                event: event,
+                attachmentStore: self.repository.attachments
             )
         }
     }

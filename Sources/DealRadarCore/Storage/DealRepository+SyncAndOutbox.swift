@@ -97,10 +97,31 @@ extension DealRepository {
                     markSyncDirty: true,
                     in: db
                 )
+                let (portableWinner, winnerSHAs) = Self.portableSnapshotAndSHAs(from: directive.winner)
+                try Self.appendDealEvent(
+                    dealID: directive.winner.id,
+                    hlc: winHLC,
+                    authority: .systemMaintenance,
+                    payload: .ingested(deal: portableWinner, modelEpoch: 1),
+                    attachmentSHAs: winnerSHAs,
+                    createdAt: now,
+                    in: db
+                )
                 let loseHLC = directive.loserTombstone.hlcTimestamp ?? winHLC
                 let loserIDStr = directive.loserTombstone.id.uuidString
                 let deletedAtEpoch = (directive.loserTombstone.deletedAt ?? now).timeIntervalSince1970
                 let updatedAtEpoch = directive.loserTombstone.updatedAt.timeIntervalSince1970
+                try Self.appendDealEvent(
+                    dealID: directive.loserTombstone.id,
+                    hlc: loseHLC,
+                    authority: .systemMaintenance,
+                    payload: .softDeleted(
+                        deletedAt: directive.loserTombstone.deletedAt ?? now,
+                        mergedIntoID: directive.winner.id
+                    ),
+                    createdAt: directive.loserTombstone.deletedAt ?? now,
+                    in: db
+                )
                 // Update ONLY tombstone columns on the loser row and clean up any leftover un-reparented
                 // child rows still attached to `loserIDStr` (rows already reparented onto `winner.id` are untouched).
                 try db.execute(
