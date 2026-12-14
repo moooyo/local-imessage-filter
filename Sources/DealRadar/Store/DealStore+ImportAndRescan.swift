@@ -1,18 +1,12 @@
 import AppKit
 import DealRadarCore
-import DealRadarWebIngestion
 import Foundation
 
 extension DealStore {
 
-    /// Lightweight `Sendable` unified ingestion coordinator wrapping `repository`, `aiPipeline`,
-    /// and the WebKit-backed `LiveURLMetadataFetcher`.
+    /// Shared `Sendable` unified ingestion coordinator wired by `DealRadarAppCore`.
     public var ingestionEngine: IngestionEngine {
-        IngestionEngine(
-            repository: repository,
-            aiPipeline: aiPipeline,
-            urlMetadataFetcher: LiveURLMetadataFetcher()
-        )
+        appServices.ingestionEngine
     }
 
     // MARK: - Single Item & Snippet Rescan
