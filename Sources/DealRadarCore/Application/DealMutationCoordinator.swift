@@ -39,6 +39,19 @@ public final class DealMutationCoordinator: Sendable {
         return persisted
     }
 
+    /// Toggles the user-authoritative prerequisite enrollment status (`.requiresEnrollment` AST checklist)
+    /// and replicates it across devices via the append-only `domain_events` stream.
+    @discardableResult
+    public func setEnrollmentCompleted(dealID: UUID, isCompleted: Bool) async -> DealItem? {
+        guard let (persisted, _) = try? await repository.setEnrollmentCompleted(
+            dealID: dealID,
+            isCompleted: isCompleted
+        ) else {
+            return nil
+        }
+        return persisted
+    }
+
     /// Converts a deal between `.campaign` and `.reward` and records a `.reclassified` AI feedback calibration row.
     @discardableResult
     public func convertOfferKind(dealID: UUID, to kind: OfferKind) async -> DealItem? {

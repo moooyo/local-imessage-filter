@@ -142,6 +142,8 @@ public struct DealRow: DealRadarMutableGRDBRow {
     public var isDeleted: Bool
     public var deletedAt: Date?
     public var mergedIntoID: UUID?
+    public var ruleSpecJSON: String?
+    public var enrollmentCompleted: Bool
 
     public enum CodingKeys: String, CodingKey, ColumnExpression {
         case ftsRowID = "fts_rowid"
@@ -178,6 +180,8 @@ public struct DealRow: DealRadarMutableGRDBRow {
         case isDeleted = "is_deleted"
         case deletedAt = "deleted_at"
         case mergedIntoID = "merged_into_id"
+        case ruleSpecJSON = "rule_spec_json"
+        case enrollmentCompleted = "enrollment_completed"
     }
 
     public init(
@@ -214,7 +218,9 @@ public struct DealRow: DealRadarMutableGRDBRow {
         hlcTimestamp: String,
         isDeleted: Bool = false,
         deletedAt: Date? = nil,
-        mergedIntoID: UUID? = nil
+        mergedIntoID: UUID? = nil,
+        ruleSpecJSON: String? = nil,
+        enrollmentCompleted: Bool = false
     ) {
         self.ftsRowID = ftsRowID
         self.id = id
@@ -250,6 +256,8 @@ public struct DealRow: DealRadarMutableGRDBRow {
         self.isDeleted = isDeleted
         self.deletedAt = deletedAt
         self.mergedIntoID = mergedIntoID
+        self.ruleSpecJSON = ruleSpecJSON
+        self.enrollmentCompleted = enrollmentCompleted
     }
 
     public mutating func didInsert(_ inserted: InsertionSuccess) {

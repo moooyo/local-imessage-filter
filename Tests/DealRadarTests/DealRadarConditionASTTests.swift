@@ -1,4 +1,5 @@
 import DealRadarAI
+import DealRadarCore
 import DealRadarDomain
 import Foundation
 import Testing
@@ -470,5 +471,72 @@ struct DealRadarConditionASTTests {
             activeDeals: [targetCard]
         )
         #expect(guarded.decision.actionKind == .progressUpdate)
+    }
+
+    @Test("Phase B persistence: DealRepository persists ruleSpec & user-authoritative enrollmentCompleted across SQLite, modelEpoch replay, and remote event sync")
+    func phaseBRuleSpecPersistenceChecklistAndReplay() async throws {
+        let dirA = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-ast-phaseb-a-\(UUID().uuidString)", isDirectory: true)
+        let dirB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-ast-phaseb-b-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+
+        let repoA = try DealRepository(databaseURL: dirA.appendingPathComponent("a.sqlite"))
+        let repoB = try DealRepository(databaseURL: dirB.appendingPathComponent("b.sqlite"))
+
+        // 1. Ingesting a deal auto-compiles & persists `ruleSpec` into SQLite v14 + `domain_events`.
+        let deal = DealItem(
+            offerKind: .campaign,
+            campaign: CampaignDetails(
+                recurrence: .weekly,
+                progressUnit: .cny,
+                targetValue: 100,
+                rewardDescription: "5%刷卡金最高25元"
+            ),
+            issuerName: "交通银行",
+            domain: .bank,
+            title: "交行最红星期五每周五满100返5%",
+            benefitSummary: "信用卡每周五微信支付单笔满100元返5%刷卡金，每周封顶25元",
+            regionScope: "上海",
+            conditions: ["需在买单吧App提前报名", "仅限信用卡主卡"],
+            rawText: "【交通银行】上海地区信用卡每周五在微信支付单笔满100元返5%刷卡金，每周封顶25元，需在买单吧App报名。"
+        )
+        let (saved, _) = try await repoA.upsertLocalDeal(deal, origin: .localIngestion)
+        let persistedSpec = try #require(saved.ruleSpec)
+        #expect(persistedSpec.requiresEnrollment == true)
+        #expect(persistedSpec.enrollmentChannel == "买单吧")
+        #expect(saved.enrollmentCompleted == false)
+        let chips = persistedSpec.displayChips()
+        #expect(chips.contains(where: { $0.label.contains("信用卡") }))
+        #expect(chips.contains(where: { $0.label.contains("每周五") }))
+        #expect(chips.contains(where: { $0.label.contains("上海") }))
+
+        // 2. User checks off prerequisite enrollment via DealMutationCoordinator -> locked as userAuthoritative!
+        let coordinator = DealMutationCoordinator(repository: repoA)
+        let checked = try #require(await coordinator.setEnrollmentCompleted(dealID: saved.id, isCompleted: true))
+        #expect(checked.enrollmentCompleted == true)
+        #expect((try await repoA.verifyDealEventProjection(dealID: saved.id)).isExactMatch == true)
+
+        // 3. Re-ingesting with newer AI model (modelEpoch: 2) upgrades unlocked fields/ruleSpec
+        //    WITHOUT ever resetting user's `enrollmentCompleted = true`!
+        var upgraded = saved
+        upgraded.enrollmentCompleted = false
+        upgraded.benefitSummary = "升级摘要：信用卡每周五微信支付单笔满100元享5%返现（封顶25元）"
+        let (replayed, _) = try await repoA.reingestDealWithNewerModel(upgraded, modelEpoch: 2)
+        #expect(replayed.enrollmentCompleted == true)
+        #expect(replayed.benefitSummary.hasPrefix("升级摘要："))
+
+        // 4. Remote event stream replicates both compiled `ruleSpec` and `enrollmentCompleted = true` to Device B!
+        let events = try await repoA.loadDomainEvents(afterHLC: nil, limit: 100)
+        _ = try await repoB.appendAndMaterializeRemoteDomainEvents(events)
+        let onB = try #require(await repoB.loadDeal(id: saved.id))
+        #expect(onB.enrollmentCompleted == true)
+        #expect(onB.ruleSpec?.requiresEnrollment == true)
+        #expect(onB.ruleSpec?.enrollmentChannel == "买单吧")
     }
 }

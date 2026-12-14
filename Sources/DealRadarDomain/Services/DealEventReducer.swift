@@ -131,6 +131,8 @@ public enum DealEventReducer {
         if before.rawTimeText != after.rawTimeText { patch.rawTimeText = after.rawTimeText }
         if before.actionEntries != after.actionEntries { patch.actionEntries = after.actionEntries }
         if before.associatedSources != after.associatedSources { patch.associatedSources = after.associatedSources }
+        if before.ruleSpec != after.ruleSpec { patch.ruleSpec = after.ruleSpec }
+        if before.enrollmentCompleted != after.enrollmentCompleted { patch.enrollmentCompleted = after.enrollmentCompleted }
 
         if let afterCamp = after.campaign {
             let beforeCamp = before.campaign
@@ -249,6 +251,12 @@ public enum DealEventReducer {
                 if !lockedFields.contains("associatedSources") && !incoming.associatedSources.isEmpty {
                     existing.associatedSources = incoming.associatedSources
                 }
+                if !lockedFields.contains("ruleSpec"), let incomingRuleSpec = incoming.ruleSpec {
+                    existing.ruleSpec = incomingRuleSpec
+                }
+                if !lockedFields.contains("enrollmentCompleted") && incoming.enrollmentCompleted {
+                    existing.enrollmentCompleted = true
+                }
                 if let incomingCamp = incoming.campaign, var existingCamp = existing.campaign {
                     if !lockedFields.contains("campaign.targetValue") { existingCamp.targetValue = incomingCamp.targetValue }
                     if !lockedFields.contains("campaign.progressUnit") { existingCamp.progressUnit = incomingCamp.progressUnit }
@@ -297,6 +305,8 @@ public enum DealEventReducer {
             if let rawTime = patch.rawTimeText { existing.rawTimeText = rawTime }
             if let actions = patch.actionEntries { existing.actionEntries = actions }
             if let sources = patch.associatedSources { existing.associatedSources = sources }
+            if let ruleSpec = patch.ruleSpec { existing.ruleSpec = ruleSpec }
+            if let enrollmentCompleted = patch.enrollmentCompleted { existing.enrollmentCompleted = enrollmentCompleted }
 
             let hasCampaignPatch = patch.campaignTargetValue != nil
                 || patch.campaignProgressUnit != nil

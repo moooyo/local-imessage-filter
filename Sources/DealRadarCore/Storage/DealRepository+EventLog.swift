@@ -447,7 +447,11 @@ extension DealRepository {
             if let existing {
                 try Self.ensureDealGenesisEventIfMissing(existing: existing, in: db)
             }
-            let (portable, shas) = Self.portableSnapshotAndSHAs(from: reextractedDeal)
+            var reextracted = reextractedDeal
+            if reextracted.ruleSpec == nil {
+                reextracted.ruleSpec = OfferConditionCompiler.compile(from: reextracted, receivedAt: reextracted.discoveredAt)
+            }
+            let (portable, shas) = Self.portableSnapshotAndSHAs(from: reextracted)
             try Self.appendDealEvent(
                 dealID: reextractedDeal.id,
                 hlc: hlc.encodedString,
@@ -523,6 +527,24 @@ extension DealRepository {
             broadcast(.dealsUpserted(ids: rebuiltIDs, origin: .maintenance))
         }
         return rebuiltIDs.count
+    }
+
+    /// Deterministically recompiles structured `OfferRuleSpec` ASTs for all active deals via
+    /// `reingestDealWithNewerModel` (`modelEpoch`), upgrading unlocked rule specs without clobbering
+    /// user-edited fields or `enrollmentCompleted` checkmarks.
+    @discardableResult
+    public func recompileAllRuleSpecsFromEventLog(modelEpoch: Int = 2) async throws -> Int {
+        let deals = try await loadAllDeals(includeDeleted: false)
+        var updatedCount = 0
+        for var deal in deals {
+            let compiled = OfferConditionCompiler.compile(from: deal, receivedAt: deal.discoveredAt)
+            if deal.ruleSpec != compiled {
+                deal.ruleSpec = compiled
+                _ = try await reingestDealWithNewerModel(deal, modelEpoch: modelEpoch)
+                updatedCount += 1
+            }
+        }
+        return updatedCount
     }
 
     /// Idempotently ingests remote `DomainEventRecord`s (possibly out-of-order or duplicated),
@@ -813,6 +835,9 @@ extension DealRepository {
         if r.restoreEpoch != live.restoreEpoch { mismatches.append("restoreEpoch:\(r.restoreEpoch)!=\(live.restoreEpoch)") }
         if r.isRead != live.isRead { mismatches.append("isRead:\(r.isRead)!=\(live.isRead)") }
         if r.isDeleted != live.isDeleted { mismatches.append("isDeleted:\(r.isDeleted)!=\(live.isDeleted)") }
+        if r.enrollmentCompleted != live.enrollmentCompleted {
+            mismatches.append("enrollmentCompleted:\(r.enrollmentCompleted)!=\(live.enrollmentCompleted)")
+        }
         if r.conditions != live.conditions { mismatches.append("conditions") }
         if let rc = r.campaign, let lc = live.campaign {
             if abs(rc.currentValue - lc.currentValue) > 0.01 {

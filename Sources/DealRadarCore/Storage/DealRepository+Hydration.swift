@@ -243,6 +243,10 @@ internal enum DealRelationalMapper {
                 campaign = nil
             }
 
+            let ruleSpec: OfferRuleSpec? = row.ruleSpecJSON.flatMap {
+                try? jsonDecoder.decode(OfferRuleSpec.self, from: Data($0.utf8))
+            }
+
             return DealItem(
                 id: row.id,
                 offerKind: offerKind,
@@ -278,7 +282,9 @@ internal enum DealRelationalMapper {
                 deletedAt: row.deletedAt,
                 mergedIntoID: row.mergedIntoID,
                 userEdited: row.userEdited,
-                associatedSources: associatedSources
+                associatedSources: associatedSources,
+                ruleSpec: ruleSpec,
+                enrollmentCompleted: row.enrollmentCompleted
             )
         }
     }
@@ -295,6 +301,10 @@ internal enum DealRelationalMapper {
         let conditionsJSON: String = (try? jsonEncoder.encode(deal.conditions))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
         let conditionsPlain = deal.conditions.joined(separator: "\n")
+
+        let compiledRuleSpec = deal.ruleSpec ?? OfferConditionCompiler.compile(from: deal, receivedAt: deal.discoveredAt)
+        let ruleSpecJSON: String? = (try? jsonEncoder.encode(compiledRuleSpec))
+            .flatMap { String(data: $0, encoding: .utf8) }
 
         var dealRow = DealRow(
             ftsRowID: nil,
@@ -330,7 +340,9 @@ internal enum DealRelationalMapper {
             hlcTimestamp: hlc,
             isDeleted: deal.isDeleted,
             deletedAt: deal.deletedAt,
-            mergedIntoID: deal.mergedIntoID
+            mergedIntoID: deal.mergedIntoID,
+            ruleSpecJSON: ruleSpecJSON,
+            enrollmentCompleted: deal.enrollmentCompleted
         )
         // Strict safe upsert preserving fts_rowid and preventing ON DELETE CASCADE wipes.
         try dealRow.upsertPreservingRowID(in: db)

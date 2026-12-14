@@ -16,6 +16,7 @@ public enum SchemaMigrations {
     public static let v11MigrationID = "v11_feedback_v2_and_scanlog_audit"
     public static let v12MigrationID = "v12_cascade_disagreements"
     public static let v13MigrationID = "v13_domain_event_log"
+    public static let v14MigrationID = "v14_offer_rule_spec"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -112,6 +113,12 @@ public enum SchemaMigrations {
         }
         migrator.registerMigration(v13MigrationID) { db in
             try db.execute(sql: v13DomainEventLogSQL)
+        }
+        migrator.registerMigration(v14MigrationID) { db in
+            try db.execute(sql: """
+            ALTER TABLE deals ADD COLUMN rule_spec_json TEXT;
+            ALTER TABLE deals ADD COLUMN enrollment_completed INTEGER NOT NULL DEFAULT 0 CHECK (enrollment_completed IN (0, 1));
+            """)
         }
         return migrator
     }

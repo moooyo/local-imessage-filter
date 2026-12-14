@@ -68,6 +68,15 @@ extension DealStore {
         transitionDealLifecycle(dealID, to: target)
     }
 
+    public func setEnrollmentCompleted(_ dealID: UUID, isCompleted: Bool) {
+        let coordinator = mutationCoordinator
+        Task { [weak self] in
+            if await coordinator.setEnrollmentCompleted(dealID: dealID, isCompleted: isCompleted) != nil {
+                self?.showToast(isCompleted ? "已勾选完成活动报名" : "已取消报名勾选")
+            }
+        }
+    }
+
     public func markDealAsIgnored(_ dealID: UUID) {
         let kind = offerKind(for: dealID)
         let target: DealLifecycle = kind == .campaign ? .campaign(.ignored) : .reward(.ignored)

@@ -41,6 +41,8 @@ public struct DealFieldPatch: Codable, Equatable, Sendable {
     public var campaignTiers: [CampaignTier]?
     public var campaignLinkedRewardIDs: [UUID]?
     public var associatedSources: [AssociatedSource]?
+    public var ruleSpec: OfferRuleSpec?
+    public var enrollmentCompleted: Bool?
 
     public init(
         offerKind: OfferKind? = nil,
@@ -63,7 +65,9 @@ public struct DealFieldPatch: Codable, Equatable, Sendable {
         campaignPayoutTiming: String? = nil,
         campaignTiers: [CampaignTier]? = nil,
         campaignLinkedRewardIDs: [UUID]? = nil,
-        associatedSources: [AssociatedSource]? = nil
+        associatedSources: [AssociatedSource]? = nil,
+        ruleSpec: OfferRuleSpec? = nil,
+        enrollmentCompleted: Bool? = nil
     ) {
         self.offerKind = offerKind
         self.issuerName = issuerName
@@ -86,6 +90,8 @@ public struct DealFieldPatch: Codable, Equatable, Sendable {
         self.campaignTiers = campaignTiers
         self.campaignLinkedRewardIDs = campaignLinkedRewardIDs
         self.associatedSources = associatedSources
+        self.ruleSpec = ruleSpec
+        self.enrollmentCompleted = enrollmentCompleted
     }
 
     public var isEmpty: Bool {
@@ -114,6 +120,8 @@ public struct DealFieldPatch: Codable, Equatable, Sendable {
         if campaignTiers != nil { keys.insert("campaign.tiers") }
         if campaignLinkedRewardIDs != nil { keys.insert("campaign.linkedRewardDealIDs") }
         if associatedSources != nil { keys.insert("associatedSources") }
+        if ruleSpec != nil { keys.insert("ruleSpec") }
+        if enrollmentCompleted != nil { keys.insert("enrollmentCompleted") }
         return keys
     }
 }
