@@ -15,6 +15,7 @@ let package = Package(
         .library(name: "DealRadarAI", targets: ["DealRadarAI"]),
         .library(name: "DealRadarWebIngestion", targets: ["DealRadarWebIngestion"]),
         .library(name: "DealRadarSync", targets: ["DealRadarSync"]),
+        .library(name: "DealRadarAppCore", targets: ["DealRadarAppCore"]),
         .library(name: "DealRadarMacIngestion", targets: ["DealRadarMacIngestion"]),
         .executable(name: "DealRadar", targets: ["DealRadar"]),
         .executable(name: "DealRadarEval", targets: ["DealRadarEval"]),
@@ -81,6 +82,13 @@ let package = Package(
             dependencies: ["DealRadarExtensionKit", "DealRadarCore"],
             path: "Sources/DealRadarSync"
         ),
+        // Cross-platform (macOS + iOS) shared application controllers, service wiring,
+        // toast presenter, sync lifecycle store, and mileage workspace store (zero AppKit/UIKit).
+        .target(
+            name: "DealRadarAppCore",
+            dependencies: ["DealRadarCore", "DealRadarSync", "DealRadarWebIngestion"],
+            path: "Sources/DealRadarAppCore"
+        ),
         // macOS-only local ingestion library (iMessage chat.db + WeChat SQLCipher VFS/zstd/image decoder).
         .target(
             name: "DealRadarMacIngestion",
@@ -92,7 +100,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "DealRadar",
-            dependencies: ["DealRadarCore", "DealRadarAI", "DealRadarWebIngestion", "DealRadarSync", "DealRadarMacIngestion"],
+            dependencies: ["DealRadarCore", "DealRadarAI", "DealRadarWebIngestion", "DealRadarSync", "DealRadarAppCore", "DealRadarMacIngestion"],
             path: "Sources/DealRadar",
             linkerSettings: [
                 .linkedLibrary("sqlite3")
@@ -117,6 +125,7 @@ let package = Package(
                 "DealRadarAI",
                 "DealRadarWebIngestion",
                 "DealRadarSync",
+                "DealRadarAppCore",
                 "DealRadarMacIngestion",
                 "DealRadarEval"
             ],

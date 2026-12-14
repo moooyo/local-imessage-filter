@@ -4,7 +4,7 @@ import Foundation
 extension DealStore {
 
     private var mutationCoordinator: DealMutationCoordinator {
-        DealMutationCoordinator(repository: repository)
+        appServices.mutationCoordinator
     }
 
     // MARK: - Deal & Campaign Mutations (Delegated to Shared `DealMutationCoordinator`)
@@ -293,7 +293,7 @@ extension DealStore {
         failedScanLogs = []
         failedScanLogsCount = 0
         userCards = []
-        mileageAccounts = []
+        mileageStore.accounts = []
         selectedMileageAccountID = nil
         selectedDealID = nil
         selectedLogID = nil

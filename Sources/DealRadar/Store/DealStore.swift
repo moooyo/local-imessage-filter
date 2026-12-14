@@ -1,3 +1,4 @@
+import DealRadarAppCore
 import DealRadarCore
 import DealRadarSync
 import Foundation
@@ -38,14 +39,15 @@ public final class DealStore {
     public var pendingTransactionMatchProjections: [PendingTransactionMatchProjection] = []
     public var earningsSummary: CampaignEarningsSummary = .zero
     public var syncHealth: SyncHealthProjection = .empty
-    public var mileageAccounts: [MileageAccount] = []
-    public var activeAirlineCampaigns: [DealSummaryRow] = []
-    public var recentAPIMileageGainByAccountID: [UUID: Double] = [:]
-    public var recentAPISegmentGainByAccountID: [UUID: Double] = [:]
-    public var directAPIEndpointCountByIssuer: [String: Int] = [:]
     public var selectedMileageAccountID: UUID?
-    public var refreshingMileageAccountID: UUID?
-    public var isBatchRefreshingMileage: Bool = false
+
+    public var mileageAccounts: [MileageAccount] { mileageStore.accounts }
+    public var activeAirlineCampaigns: [DealSummaryRow] { mileageStore.activeAirlineCampaigns }
+    public var recentAPIMileageGainByAccountID: [UUID: Double] { mileageStore.recentAPIMileageGainByAccountID }
+    public var recentAPISegmentGainByAccountID: [UUID: Double] { mileageStore.recentAPISegmentGainByAccountID }
+    public var directAPIEndpointCountByIssuer: [String: Int] { mileageStore.directAPIEndpointCountByIssuer }
+    public var refreshingMileageAccountID: UUID? { mileageStore.refreshingAccountID }
+    public var isBatchRefreshingMileage: Bool { mileageStore.isBatchRefreshing }
 
     // MARK: - WeChat Local Monitoring & Target Picker State
 
@@ -197,8 +199,8 @@ public final class DealStore {
     public var permissionStatus: MessagesPermissionStatus = .denied
     public var appleAIStatus: AppleAIAvailabilityStatus = .unavailable(reason: "正在检测…")
     public var applePCCAvailable: Bool = false
-    public var cloudKitSyncStatus: SyncStatus = .idle
-    public var webDAVSyncStatus: SyncStatus = .idle
+    public var cloudKitSyncStatus: SyncStatus { syncStore.cloudKitStatus }
+    public var webDAVSyncStatus: SyncStatus { syncStore.webDAVStatus }
 
     public var scanProgress: ScanProgress?
     public var globalErrorBanner: String?
@@ -215,13 +217,16 @@ public final class DealStore {
     public var showRescanSheet: Bool = false
     public var showOnboardingSheet: Bool = false
 
-    public let repository: DealRepository
+    public let appServices: DealRadarAppServices
+    public let mileageStore: MileageWorkspaceStore
+    public let syncStore: AppSyncStore
+    public var repository: DealRepository { appServices.repository }
     public let transactionIngestion: TransactionIngestionService
     public let messagesReader: MessagesReaderService
     public let weChatReader: WeChatDatabaseReader = WeChatDatabaseReader()
-    public let aiPipeline: any OfferAIPipeline
-    public let notifications: NotificationService
-    public let syncCoordinator: UnifiedSyncCoordinator
+    public var aiPipeline: any OfferAIPipeline { appServices.aiPipeline }
+    public var notifications: NotificationService { appServices.notifications }
+    public var syncCoordinator: UnifiedSyncCoordinator { appServices.syncCoordinator }
 
     var batchScanTask: Task<Void, Never>?
     var isMonitoringPollActive = false
@@ -238,12 +243,7 @@ public final class DealStore {
     private var pendingMatchesObservationTask: Task<Void, Never>?
     private var earningsObservationTask: Task<Void, Never>?
     private var syncHealthObservationTask: Task<Void, Never>?
-    private var mileageObservationTask: Task<Void, Never>?
-    private var hasLoadedAirlineCredentialCache = false
-    private var lastObservedMileageIssuers: Set<String> = []
-    private var airlineCampaignsObservationTask: Task<Void, Never>?
     var mileageAutoRefreshTask: Task<Void, Never>?
-    private var cloudKitStartTask: Task<Void, Never>?
     var weChatWatcherTask: Task<Void, Never>?
     var weChatWatcherGeneration: UInt64 = 0
     var weChatAutoRetryCounts: [String: Int] = [:]
@@ -255,30 +255,40 @@ public final class DealStore {
         aiPipeline: any OfferAIPipeline,
         notifications: NotificationService = NotificationService()
     ) {
+        let resolvedRepo: DealRepository
         if let repository {
-            self.repository = repository
+            resolvedRepo = repository
         } else {
             do {
-                self.repository = try DealRepository()
+                resolvedRepo = try DealRepository()
             } catch {
                 fatalError("Failed to initialize DealRadar GRDB repository: \(error)")
             }
         }
-        self.transactionIngestion = TransactionIngestionService(repository: self.repository)
+        let services = DealRadarAppServices(
+            repository: resolvedRepo,
+            aiPipeline: aiPipeline,
+            notifications: notifications
+        )
+        self.appServices = services
+        self.transactionIngestion = TransactionIngestionService(repository: resolvedRepo)
         self.messagesReader = messagesReader
-        self.aiPipeline = aiPipeline
-        self.notifications = notifications
-        self.syncCoordinator = UnifiedSyncCoordinator(repository: self.repository)
 
-        self.syncCoordinator.onStatusChanged = { [weak self] kind, newStatus in
-            Task { @MainActor [weak self] in
-                switch kind {
-                case .cloudKit: self?.cloudKitSyncStatus = newStatus
-                case .webDAV: self?.webDAVSyncStatus = newStatus
-                }
-            }
+        var toastForwarder: (@MainActor (String, Double) -> Void)?
+        self.mileageStore = MileageWorkspaceStore(
+            services: services,
+            platformPrefix: "",
+            onToast: { msg in toastForwarder?(msg, 3.0) }
+        )
+        self.syncStore = AppSyncStore(
+            coordinator: services.syncCoordinator,
+            onToast: { msg, dur in toastForwarder?(msg, dur) }
+        )
+
+        toastForwarder = { [weak self] msg, dur in
+            self?.showToast(msg, duration: dur)
         }
-        self.syncCoordinator.onRemoteWeChatConfigApplied = { [weak self] syncedConfig in
+        services.syncCoordinator.onRemoteWeChatConfigApplied = { [weak self] syncedConfig in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.weChatConfig = syncedConfig
@@ -381,29 +391,14 @@ public final class DealStore {
             } catch {}
         }
 
-        mileageObservationTask?.cancel()
-        mileageObservationTask = Task { [weak self, repository] in
-            do {
-                for try await accounts in repository.observeMileageAccounts() {
-                    if Task.isCancelled { break }
-                    guard let self else { break }
-                    self.mileageAccounts = accounts
-                    let canonicalIssuers = Set(
-                        accounts.map { IssuerRegistry.matchKnownIssuer(rawIssuer: $0.issuerName)?.canonicalName ?? $0.issuerName }
-                    )
-                    if !self.hasLoadedAirlineCredentialCache || canonicalIssuers != self.lastObservedMileageIssuers {
-                        self.hasLoadedAirlineCredentialCache = true
-                        self.lastObservedMileageIssuers = canonicalIssuers
-                        self.refreshAirlineCredentialCache()
-                    }
-                    if let sel = self.selectedMileageAccountID,
-                       !accounts.contains(where: { $0.id == sel }) {
-                        self.selectedMileageAccountID = accounts.first?.id
-                    } else if self.selectedMileageAccountID == nil {
-                        self.selectedMileageAccountID = accounts.first?.id
-                    }
-                }
-            } catch {}
+        mileageStore.startObserving { [weak self] accounts in
+            guard let self else { return }
+            if let sel = self.selectedMileageAccountID,
+               !accounts.contains(where: { $0.id == sel }) {
+                self.selectedMileageAccountID = accounts.first?.id
+            } else if self.selectedMileageAccountID == nil {
+                self.selectedMileageAccountID = accounts.first?.id
+            }
         }
     }
 
@@ -439,17 +434,6 @@ public final class DealStore {
         }
 
         restartMenuBarHighlightsObservation()
-
-        airlineCampaignsObservationTask?.cancel()
-        airlineCampaignsObservationTask = Task { [weak self, repository] in
-            do {
-                for try await rows in repository.observeActiveAirlineCampaigns() {
-                    if Task.isCancelled { break }
-                    self?.activeAirlineCampaigns = rows
-                }
-            } catch {}
-        }
-
         restartDealSummariesObservation(debounced: false)
         restartSelectedDealDetailObservation()
     }
@@ -520,14 +504,14 @@ public final class DealStore {
         }
     }
 
-    // MARK: - WebDAV E2EE Sync & CloudKit Sync (Optional Backup)
+    // MARK: - WebDAV E2EE Sync & CloudKit Sync (Delegated to Shared `AppSyncStore`)
 
     public func currentWebDAVConfig(password: String? = nil, passphrase: String? = nil) -> WebDAVSyncConfig {
-        WebDAVSyncConfig(
+        syncStore.makeWebDAVConfig(
             baseURL: settings.webDAVBaseURL,
             username: settings.webDAVUsername,
-            password: password ?? KeychainService.loadWebDAVPassword(),
-            passphrase: passphrase ?? KeychainService.loadWebDAVPassphrase()
+            password: password,
+            passphrase: passphrase
         )
     }
 
@@ -536,9 +520,7 @@ public final class DealStore {
         if enabled {
             startWebDAVSyncIfConfigured()
         } else {
-            syncCoordinator.stopWebDAV()
-            webDAVSyncStatus = .idle
-            showToast("已关闭 NAS WebDAV 同步")
+            syncStore.stopWebDAV(showToastFeedback: true)
         }
     }
 
@@ -548,18 +530,13 @@ public final class DealStore {
         password: String,
         passphrase: String
     ) {
-        try? KeychainService.saveWebDAVPassword(password)
-        try? KeychainService.saveWebDAVPassphrase(passphrase)
+        syncStore.saveWebDAVCredentials(password: password, passphrase: passphrase)
         updateSettings {
             $0.webDAVBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             $0.webDAVUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let cfg = currentWebDAVConfig(password: password, passphrase: passphrase)
-        if settings.webDAVSyncEnabled {
-            syncCoordinator.startWebDAV(config: cfg)
-        } else {
-            syncCoordinator.updateWebDAVConfig(cfg)
-        }
+        syncStore.updateWebDAVConfig(cfg, isEnabled: settings.webDAVSyncEnabled)
     }
 
     public func testWebDAVConnection(
@@ -574,23 +551,16 @@ public final class DealStore {
             password: password,
             passphrase: passphrase
         )
-        return try await syncCoordinator.testWebDAVConnection(config: cfg)
+        return try await syncStore.testWebDAVConnection(config: cfg)
     }
 
     public func triggerWebDAVSyncNow() async {
         guard settings.webDAVSyncEnabled else { return }
-        let cfg = currentWebDAVConfig()
-        syncCoordinator.updateWebDAVConfig(cfg)
-        await syncCoordinator.syncWebDAVNow(overrideConfig: cfg)
+        await syncStore.triggerWebDAVSyncNow(config: currentWebDAVConfig())
     }
 
     private func startWebDAVSyncIfConfigured() {
-        let cfg = currentWebDAVConfig()
-        guard cfg.normalizedBaseURL != nil else {
-            webDAVSyncStatus = .unavailable("请先填写有效的 WebDAV 目录地址")
-            return
-        }
-        syncCoordinator.startWebDAV(config: cfg)
+        syncStore.startWebDAVIfConfigured(config: currentWebDAVConfig())
     }
 
     public func setCloudKitSyncEnabled(_ enabled: Bool) {
@@ -598,55 +568,27 @@ public final class DealStore {
         if enabled {
             startCloudKitSyncIfPossible(showErrorToast: true)
         } else {
-            cloudKitStartTask?.cancel()
-            cloudKitStartTask = nil
-            syncCoordinator.stopCloudKit()
-            cloudKitSyncStatus = .idle
-            showToast("已关闭 iCloud 私有同步")
+            syncStore.stopCloudKit(showToastFeedback: true)
         }
     }
 
     public func triggerCloudKitSyncNow() async {
         guard settings.cloudKitSyncEnabled else { return }
-        await syncCoordinator.syncCloudKitNow()
+        await syncStore.triggerCloudKitSyncNow()
     }
 
     public func runAttachmentGarbageCollection() {
-        Task { [weak self, repository] in
-            do {
-                let report = try await repository.attachments.runGarbageCollection(graceInterval: 60)
-                let cleaned = report.deletedFileCount + report.deletedOrphanFileCount
-                if cleaned > 0 || report.deletedRowCount > 0 {
-                    self?.showToast("已清理 \(cleaned) 个孤立附件文件（\(report.deletedRowCount) 条索引）")
-                } else {
-                    self?.showToast("附件缓存已很干净，无孤立文件")
-                }
-            } catch {
-                self?.showToast("清理附件失败：\(error.localizedDescription)")
-            }
+        Task { [weak self, appServices] in
+            let message = await appServices.runAttachmentGarbageCollection(graceInterval: 60)
+            self?.showToast(message)
         }
     }
 
-
     private func startCloudKitSyncIfPossible(showErrorToast: Bool) {
-        cloudKitStartTask?.cancel()
-        cloudKitStartTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await self.syncCoordinator.startCloudKit()
-                guard !Task.isCancelled, self.settings.cloudKitSyncEnabled else { return }
-                await self.syncCoordinator.syncCloudKitNow()
-                if showErrorToast && !Task.isCancelled && self.settings.cloudKitSyncEnabled {
-                    self.showToast("已开启 iCloud 私有同步")
-                }
-            } catch {
-                guard !Task.isCancelled, self.settings.cloudKitSyncEnabled else { return }
-                self.cloudKitSyncStatus = .unavailable(error.localizedDescription)
-                if showErrorToast {
-                    self.showToast(error.localizedDescription, duration: 5)
-                }
-            }
-        }
+        syncStore.startCloudKit(
+            isStillEnabled: { [weak self] in self?.settings.cloudKitSyncEnabled ?? false },
+            showErrorToast: showErrorToast
+        )
     }
 
     private func scheduleScanLogReload(debounced: Bool) {

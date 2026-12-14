@@ -17,6 +17,7 @@
 		762974D4B487A6C199FA6907 /* DealRadarExtensionKit in Frameworks */ = {isa = PBXBuildFile; productRef = B9B122741C55EBA74BEC5334 /* DealRadarExtensionKit */; };
 		D4A8846A0EEFE5F39F6ACCE2 /* DealDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C102B4B2352465D8C4E19A03 /* DealDetailSheet.swift */; };
 		E8BCFE909B329418335B86DA /* MileageDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13610B969C2FE572B710CA1B /* MileageDetailSheet.swift */; };
+		EFF4161E78080EE23FA499D4 /* DealRadarAppCore in Frameworks */ = {isa = PBXBuildFile; productRef = F6BA6B622498CA2FBC297489 /* DealRadarAppCore */; };
 		F398307E0FB46AD5BCBB1C21 /* DealRadarWebIngestion in Frameworks */ = {isa = PBXBuildFile; productRef = 0AF30A17C12646712DC218AA /* DealRadarWebIngestion */; };
 /* End PBXBuildFile section */
 
@@ -43,6 +44,7 @@
 				57CF853CDAEC7FDE418CE146 /* DealRadarAI in Frameworks */,
 				F398307E0FB46AD5BCBB1C21 /* DealRadarWebIngestion in Frameworks */,
 				08BDD47585712A11D35D4C6D /* DealRadarSync in Frameworks */,
+				EFF4161E78080EE23FA499D4 /* DealRadarAppCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -111,6 +113,7 @@
 				3F878EC56A18F51056A9C3FB /* DealRadarAI */,
 				0AF30A17C12646712DC218AA /* DealRadarWebIngestion */,
 				A57C117F2988E62D04203C15 /* DealRadarSync */,
+				F6BA6B622498CA2FBC297489 /* DealRadarAppCore */,
 			);
 			productName = DealRadarIOS;
 			productReference = 61020475A14F554917612007 /* DealRadarIOS.app */;
@@ -399,6 +402,10 @@
 		B9B122741C55EBA74BEC5334 /* DealRadarExtensionKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = DealRadarExtensionKit;
+		};
+		F6BA6B622498CA2FBC297489 /* DealRadarAppCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DealRadarAppCore;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

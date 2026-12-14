@@ -48,6 +48,8 @@ targets:
         product: DealRadarWebIngestion
       - package: DealRadarPackage
         product: DealRadarSync
+      - package: DealRadarPackage
+        product: DealRadarAppCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.rewardsfilter
