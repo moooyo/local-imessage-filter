@@ -197,8 +197,8 @@ public final class DealStore {
     public var permissionStatus: MessagesPermissionStatus = .denied
     public var appleAIStatus: AppleAIAvailabilityStatus = .unavailable(reason: "正在检测…")
     public var applePCCAvailable: Bool = false
-    public var cloudKitSyncStatus: CloudKitSyncStatus = .idle
-    public var webDAVSyncStatus: CloudKitSyncStatus = .idle
+    public var cloudKitSyncStatus: SyncStatus = .idle
+    public var webDAVSyncStatus: SyncStatus = .idle
 
     public var scanProgress: ScanProgress?
     public var globalErrorBanner: String?
@@ -221,8 +221,7 @@ public final class DealStore {
     public let weChatReader: WeChatDatabaseReader = WeChatDatabaseReader()
     public let aiPipeline: any OfferAIPipeline
     public let notifications: NotificationService
-    public let syncCoordinator: CloudKitSyncCoordinator
-    public let webDAVSyncCoordinator: WebDAVSyncCoordinator
+    public let syncCoordinator: UnifiedSyncCoordinator
 
     var batchScanTask: Task<Void, Never>?
     var isMonitoringPollActive = false
@@ -269,17 +268,14 @@ public final class DealStore {
         self.messagesReader = messagesReader
         self.aiPipeline = aiPipeline
         self.notifications = notifications
-        self.syncCoordinator = CloudKitSyncCoordinator(repository: self.repository)
-        self.webDAVSyncCoordinator = WebDAVSyncCoordinator(repository: self.repository)
+        self.syncCoordinator = UnifiedSyncCoordinator(repository: self.repository)
 
-        self.syncCoordinator.onStatusChanged = { [weak self] newStatus in
+        self.syncCoordinator.onStatusChanged = { [weak self] kind, newStatus in
             Task { @MainActor [weak self] in
-                self?.cloudKitSyncStatus = newStatus
-            }
-        }
-        self.webDAVSyncCoordinator.onStatusChanged = { [weak self] newStatus in
-            Task { @MainActor [weak self] in
-                self?.webDAVSyncStatus = newStatus
+                switch kind {
+                case .cloudKit: self?.cloudKitSyncStatus = newStatus
+                case .webDAV: self?.webDAVSyncStatus = newStatus
+                }
             }
         }
         self.syncCoordinator.onRemoteWeChatConfigApplied = { [weak self] syncedConfig in
@@ -540,7 +536,7 @@ public final class DealStore {
         if enabled {
             startWebDAVSyncIfConfigured()
         } else {
-            webDAVSyncCoordinator.stop()
+            syncCoordinator.stopWebDAV()
             webDAVSyncStatus = .idle
             showToast("已关闭 NAS WebDAV 同步")
         }
@@ -560,9 +556,9 @@ public final class DealStore {
         }
         let cfg = currentWebDAVConfig(password: password, passphrase: passphrase)
         if settings.webDAVSyncEnabled {
-            webDAVSyncCoordinator.start(config: cfg)
+            syncCoordinator.startWebDAV(config: cfg)
         } else {
-            webDAVSyncCoordinator.updateConfig(cfg)
+            syncCoordinator.updateWebDAVConfig(cfg)
         }
     }
 
@@ -578,14 +574,14 @@ public final class DealStore {
             password: password,
             passphrase: passphrase
         )
-        return try await webDAVSyncCoordinator.testConnection(config: cfg)
+        return try await syncCoordinator.testWebDAVConnection(config: cfg)
     }
 
     public func triggerWebDAVSyncNow() async {
         guard settings.webDAVSyncEnabled else { return }
         let cfg = currentWebDAVConfig()
-        webDAVSyncCoordinator.updateConfig(cfg)
-        await webDAVSyncCoordinator.syncNow(overrideConfig: cfg)
+        syncCoordinator.updateWebDAVConfig(cfg)
+        await syncCoordinator.syncWebDAVNow(overrideConfig: cfg)
     }
 
     private func startWebDAVSyncIfConfigured() {
@@ -594,7 +590,7 @@ public final class DealStore {
             webDAVSyncStatus = .unavailable("请先填写有效的 WebDAV 目录地址")
             return
         }
-        webDAVSyncCoordinator.start(config: cfg)
+        syncCoordinator.startWebDAV(config: cfg)
     }
 
     public func setCloudKitSyncEnabled(_ enabled: Bool) {
@@ -604,7 +600,7 @@ public final class DealStore {
         } else {
             cloudKitStartTask?.cancel()
             cloudKitStartTask = nil
-            syncCoordinator.stop()
+            syncCoordinator.stopCloudKit()
             cloudKitSyncStatus = .idle
             showToast("已关闭 iCloud 私有同步")
         }
@@ -612,7 +608,7 @@ public final class DealStore {
 
     public func triggerCloudKitSyncNow() async {
         guard settings.cloudKitSyncEnabled else { return }
-        await syncCoordinator.syncNow()
+        await syncCoordinator.syncCloudKitNow()
     }
 
     public func runAttachmentGarbageCollection() {
@@ -637,9 +633,9 @@ public final class DealStore {
         cloudKitStartTask = Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.syncCoordinator.start()
+                try await self.syncCoordinator.startCloudKit()
                 guard !Task.isCancelled, self.settings.cloudKitSyncEnabled else { return }
-                await self.syncCoordinator.syncNow()
+                await self.syncCoordinator.syncCloudKitNow()
                 if showErrorToast && !Task.isCancelled && self.settings.cloudKitSyncEnabled {
                     self.showToast("已开启 iCloud 私有同步")
                 }

@@ -5,30 +5,24 @@ import Foundation
 import Security
 #endif
 
-public enum CloudKitSyncStatus: Equatable, Sendable {
-    case idle
-    case syncing
-    case succeeded(Date)
-    case unavailable(String)
-    case failed(String)
-}
-
-/// Private-database CloudKit sync coordinator built directly on Apple's native `CKSyncEngine`.
+/// Private-database CloudKit sync backend built directly on Apple's native `CKSyncEngine`.
 /// Bridges `DealRepository` (GRDB normalized storage + CRDT `SyncMergeService`) across Mac and iPhone,
-/// subscribing automatically to `repository.changes()` so local edits are never missed.
-public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unchecked Sendable {
+/// subscribing automatically to `repository.changes()` (or driven by `UnifiedSyncCoordinator`).
+public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, SyncBackend, @unchecked Sendable {
     public static let defaultContainerIdentifier = "iCloud.com.dealradar.sync"
 
+    public let kind: SyncBackendKind = .cloudKit
     public let containerIdentifier: String
     public let repository: DealRepository
+    private let manageOwnRepositorySubscriber: Bool
 
     private let stateLock = NSLock()
     private var _syncEngine: CKSyncEngine?
-    private var _status: CloudKitSyncStatus = .idle
+    private var _status: SyncStatus = .idle
     private var _subscriberTask: Task<Void, Never>?
     private var _lifecycleGeneration: UInt64 = 0
     private var _onRemoteDealsApplied: (@Sendable ([DealItem]) -> Void)?
-    private var _onStatusChanged: (@Sendable (CloudKitSyncStatus) -> Void)?
+    private var _onStatusChanged: (@Sendable (SyncStatus) -> Void)?
     private var _onRemoteWeChatConfigApplied: (@Sendable (WeChatSyncConfig) -> Void)?
 
     /// Invoked whenever remote CloudKit changes are merged into local storage so UI stores can refresh.
@@ -37,7 +31,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         set { stateLock.withLock { _onRemoteDealsApplied = newValue } }
     }
     /// Invoked whenever sync status transitions.
-    public var onStatusChanged: (@Sendable (CloudKitSyncStatus) -> Void)? {
+    public var onStatusChanged: (@Sendable (SyncStatus) -> Void)? {
         get { stateLock.withLock { _onStatusChanged } }
         set { stateLock.withLock { _onStatusChanged = newValue } }
     }
@@ -48,16 +42,22 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         set { stateLock.withLock { _onRemoteWeChatConfigApplied = newValue } }
     }
 
-    public var status: CloudKitSyncStatus {
+    public var status: SyncStatus {
         stateLock.withLock { _status }
+    }
+
+    public var isActive: Bool {
+        stateLock.withLock { _syncEngine != nil }
     }
 
     public init(
         repository: DealRepository,
-        containerIdentifier: String = CloudKitSyncCoordinator.defaultContainerIdentifier
+        containerIdentifier: String = CloudKitSyncCoordinator.defaultContainerIdentifier,
+        manageOwnRepositorySubscriber: Bool = true
     ) {
         self.repository = repository
         self.containerIdentifier = containerIdentifier
+        self.manageOwnRepositorySubscriber = manageOwnRepositorySubscriber
         super.init()
     }
 
@@ -125,7 +125,9 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         }
         guard stillCurrent else { return }
 
-        attachRepositorySubscriber()
+        if manageOwnRepositorySubscriber {
+            attachRepositorySubscriber()
+        }
         await enqueueLocalDirtyDeals()
         await enqueueLocalDirtyMileageAccounts()
         await enqueueLocalDirtyWeChatConfig()
@@ -143,6 +145,27 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         updateStatus(.idle)
     }
 
+    public func handleLocalChange(_ change: RepositoryChange) async {
+        switch change {
+        case .dealsUpserted(_, let origin),
+             .dealsSoftDeleted(_, let origin),
+             .progressUpdated(_, _, let origin):
+            if origin != .remoteSync {
+                await enqueueLocalDirtyDeals()
+            }
+        case .mileageAccountsChanged(_, let origin):
+            if origin != .remoteSync {
+                await enqueueLocalDirtyMileageAccounts()
+            }
+        case .weChatConfigChanged(let origin):
+            if origin != .remoteSync {
+                await enqueueLocalDirtyWeChatConfig()
+            }
+        default:
+            break
+        }
+    }
+
     /// Attaches a post-commit subscriber to `repository.changes()` that treats local mutations
     /// as wake-up signals and drains `deal_sync_state WHERE sync_dirty = 1` (preventing missed
     /// dirty records even if the bounded stream buffer coalesces under bulk scans).
@@ -154,24 +177,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                 guard let self else { return }
                 for await change in stream {
                     if Task.isCancelled { break }
-                    switch change {
-                    case .dealsUpserted(_, let origin),
-                         .dealsSoftDeleted(_, let origin),
-                         .progressUpdated(_, _, let origin):
-                        if origin != .remoteSync {
-                            await self.enqueueLocalDirtyDeals()
-                        }
-                    case .mileageAccountsChanged(_, let origin):
-                        if origin != .remoteSync {
-                            await self.enqueueLocalDirtyMileageAccounts()
-                        }
-                    case .weChatConfigChanged(let origin):
-                        if origin != .remoteSync {
-                            await self.enqueueLocalDirtyWeChatConfig()
-                        }
-                    default:
-                        break
-                    }
+                    await self.handleLocalChange(change)
                 }
             }
         }
@@ -226,9 +232,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
             guard stateLock.withLock({ _lifecycleGeneration == snapshot.gen }) else { return }
             try await engine.sendChanges()
             guard stateLock.withLock({ _lifecycleGeneration == snapshot.gen }) else { return }
-            let thirtyDaysAgo = Date().addingTimeInterval(-30 * 86_400)
-            _ = try? await repository.purgeSyncedTombstones(olderThan: thirtyDaysAgo)
-            _ = try? await repository.attachments.runGarbageCollection()
+            await SyncMaintenance.runPostSyncMaintenance(repository: repository)
             if stateLock.withLock({ _lifecycleGeneration == snapshot.gen }) {
                 updateStatus(.succeeded(Date()))
             }
@@ -335,14 +339,14 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
             if !pushBackChanges.isEmpty {
                 syncEngine.state.add(pendingRecordZoneChanges: pushBackChanges)
             }
-            if !appliedDeals.isEmpty {
-                if let mergeDirectives = try? await repository.applyCrossDeviceDedup(), !mergeDirectives.isEmpty {
-                    await enqueueLocalDirtyDeals()
-                    appliedDeals.append(contentsOf: mergeDirectives.map(\.winner))
-                    appliedDeals.append(contentsOf: mergeDirectives.map(\.loserTombstone))
-                }
-                onRemoteDealsApplied?(appliedDeals)
-            }
+            await SyncMaintenance.reconcilePulledDeals(
+                repository: repository,
+                appliedDeals: appliedDeals,
+                onDedupProducedDirtyDeals: { [weak self] in
+                    await self?.enqueueLocalDirtyDeals()
+                },
+                onRemoteDealsApplied: onRemoteDealsApplied
+            )
 
         case .sentRecordZoneChanges(let sent):
             var syncedDealHLCs: [UUID: String] = [:]
@@ -521,7 +525,7 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         }
     }
 
-    private func updateStatus(_ newStatus: CloudKitSyncStatus) {
+    private func updateStatus(_ newStatus: SyncStatus) {
         stateLock.withLock {
             _status = newStatus
         }

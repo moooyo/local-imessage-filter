@@ -200,4 +200,69 @@ struct DealRadarWebDAVSyncTests {
             _ = try await iosSync.testConnection(config: emptyPassConfig)
         }
     }
+
+    @Test("UnifiedSyncCoordinator multiplexes status & remote deals cleanly and strips local attachment paths from WebDAV envelopes")
+    func unifiedSyncCoordinatorAndPortablePathStripping() async throws {
+        let dirA = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-unified-sync-a-\(UUID().uuidString)", isDirectory: true)
+        let dirB = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-unified-sync-b-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+
+        let repoA = try DealRepository(databaseURL: dirA.appendingPathComponent("a.sqlite"), attachmentsDirectoryURL: dirA.appendingPathComponent("Attachments", isDirectory: true))
+        let repoB = try DealRepository(databaseURL: dirB.appendingPathComponent("b.sqlite"), attachmentsDirectoryURL: dirB.appendingPathComponent("Attachments", isDirectory: true))
+        let nas = InMemoryWebDAVTransport()
+        let config = WebDAVSyncConfig(baseURL: "https://nas.local:5006/DealRadar", username: "u", password: "p", passphrase: "")
+
+        let imgData = try makeTestPNGData()
+        let stored = try await repoA.attachments.ingestImageData(imgData)
+        let deal = DealItem(
+            issuerName: "中国银行",
+            domain: .bank,
+            title: "中行周末满500返30",
+            benefitSummary: "满500返30元",
+            actionEntries: [ActionEntry(kind: .qrCode, label: "海报", value: "https://boc.cn/q", imagePath: stored.fileURL.path)],
+            imageFilePaths: [stored.fileURL.path]
+        )
+        _ = try await repoA.upsertLocalDeal(deal, origin: .localIngestion)
+
+        let syncA = UnifiedSyncCoordinator(repository: repoA, webDAVTransport: nas)
+        let syncB = UnifiedSyncCoordinator(repository: repoB, webDAVTransport: nas)
+
+        final class StatusRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var kinds: [SyncBackendKind] = []
+            var receivedDealCount = 0
+            func recordKind(_ k: SyncBackendKind) { lock.withLock { kinds.append(k) } }
+            func recordDeals(_ n: Int) { lock.withLock { receivedDealCount += n } }
+        }
+        let rec = StatusRecorder()
+        syncB.onStatusChanged = { kind, _ in rec.recordKind(kind) }
+        syncB.onRemoteDealsApplied = { _, deals in rec.recordDeals(deals.count) }
+
+        syncA.updateWebDAVConfig(config)
+        await syncA.syncWebDAVNow(overrideConfig: config)
+
+        // Verify plaintext WebDAV deal JSON contains ZERO machine-specific absolute paths from Mac A.
+        let rawWire = try #require(nas.allStoredFiles()["deals/\(deal.id.uuidString).json"])
+        let wireText = String(decoding: rawWire, as: UTF8.self)
+        #expect(!wireText.contains(dirA.path))
+
+        syncB.updateWebDAVConfig(config)
+        await syncB.syncWebDAVNow(overrideConfig: config)
+        #expect(rec.kinds.contains(.webDAV))
+        #expect(rec.receivedDealCount >= 1)
+
+        let syncedOnB = try #require(await repoB.loadDeal(id: deal.id))
+        #expect(syncedOnB.imageFilePaths.first?.hasPrefix(repoB.attachmentsDirectoryURL.path) == true)
+        #expect(syncedOnB.actionEntries.first?.imagePath?.hasPrefix(repoB.attachmentsDirectoryURL.path) == true)
+
+        syncA.stopAll()
+        syncB.stopAll()
+        #expect(syncA.status(for: .webDAV) == .idle)
+        #expect(syncB.status(for: .cloudKit) == .idle)
+    }
 }

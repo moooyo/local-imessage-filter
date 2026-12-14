@@ -5,7 +5,7 @@ import Foundation
 /// Bidirectional incremental NAS / WebDAV sync coordinator with optional local AES-256-GCM E2EE.
 /// Reuses `DealRepository`'s HLC + CRDT merge engine (`SyncMergeService` / `MileageSyncMergeService`)
 /// and content-addressed `AttachmentStore` (SHA-256 deduplicated images, uploaded at most once).
-public final class WebDAVSyncCoordinator: @unchecked Sendable {
+public final class WebDAVSyncCoordinator: SyncBackend, @unchecked Sendable {
     public struct SyncIndex: Codable, Equatable, Sendable {
         public var schemaVersion: Int
         public var updatedAt: Date
@@ -31,21 +31,24 @@ public final class WebDAVSyncCoordinator: @unchecked Sendable {
         let actionEntryImageSHAs: [String: String]
     }
 
+    public let kind: SyncBackendKind = .webDAV
     public let repository: DealRepository
     private let transport: any WebDAVTransport
+    private let manageOwnRepositorySubscriber: Bool
 
     private let stateLock = NSLock()
     private var _config: WebDAVSyncConfig?
-    private var _status: CloudKitSyncStatus = .idle
+    private var _status: SyncStatus = .idle
     private var _isRunning: Bool = false
     private var _isSyncing: Bool = false
     private var _needsFollowUpSync: Bool = false
     private var _subscriberTask: Task<Void, Never>?
     private var _debounceTask: Task<Void, Never>?
-    private var _onStatusChanged: (@Sendable (CloudKitSyncStatus) -> Void)?
+    private var _onStatusChanged: (@Sendable (SyncStatus) -> Void)?
     private var _onRemoteDealsApplied: (@Sendable ([DealItem]) -> Void)?
+    private var _onRemoteWeChatConfigApplied: (@Sendable (WeChatSyncConfig) -> Void)?
 
-    public var onStatusChanged: (@Sendable (CloudKitSyncStatus) -> Void)? {
+    public var onStatusChanged: (@Sendable (SyncStatus) -> Void)? {
         get { stateLock.withLock { _onStatusChanged } }
         set { stateLock.withLock { _onStatusChanged = newValue } }
     }
@@ -55,16 +58,27 @@ public final class WebDAVSyncCoordinator: @unchecked Sendable {
         set { stateLock.withLock { _onRemoteDealsApplied = newValue } }
     }
 
-    public var status: CloudKitSyncStatus {
+    public var onRemoteWeChatConfigApplied: (@Sendable (WeChatSyncConfig) -> Void)? {
+        get { stateLock.withLock { _onRemoteWeChatConfigApplied } }
+        set { stateLock.withLock { _onRemoteWeChatConfigApplied = newValue } }
+    }
+
+    public var status: SyncStatus {
         stateLock.withLock { _status }
+    }
+
+    public var isActive: Bool {
+        stateLock.withLock { _isRunning }
     }
 
     public init(
         repository: DealRepository,
-        transport: any WebDAVTransport = URLSessionWebDAVTransport()
+        transport: any WebDAVTransport = URLSessionWebDAVTransport(),
+        manageOwnRepositorySubscriber: Bool = true
     ) {
         self.repository = repository
         self.transport = transport
+        self.manageOwnRepositorySubscriber = manageOwnRepositorySubscriber
     }
 
     deinit {
@@ -74,29 +88,38 @@ public final class WebDAVSyncCoordinator: @unchecked Sendable {
         }
     }
 
+    public func handleLocalChange(_ change: RepositoryChange) async {
+        switch change {
+        case .dealsUpserted(_, let origin),
+             .dealsSoftDeleted(_, let origin),
+             .progressUpdated(_, _, let origin),
+             .mileageAccountsChanged(_, let origin):
+            if origin != .remoteSync {
+                scheduleDebouncedSync()
+            }
+        default:
+            break
+        }
+    }
+
     /// Starts automatic debounced background sync whenever local deals or mileage accounts change.
     public func start(config: WebDAVSyncConfig) {
-        let stream = repository.changes()
+        let shouldSubscribe = manageOwnRepositorySubscriber
+        let stream = shouldSubscribe ? repository.changes() : nil
         stateLock.withLock {
             _config = config
             _isRunning = true
             _subscriberTask?.cancel()
-            _subscriberTask = Task { [weak self] in
-                guard let self else { return }
-                for await change in stream {
-                    if Task.isCancelled { break }
-                    switch change {
-                    case .dealsUpserted(_, let origin),
-                         .dealsSoftDeleted(_, let origin),
-                         .progressUpdated(_, _, let origin),
-                         .mileageAccountsChanged(_, let origin):
-                        if origin != .remoteSync {
-                            self.scheduleDebouncedSync()
-                        }
-                    default:
-                        break
+            if let stream {
+                _subscriberTask = Task { [weak self] in
+                    guard let self else { return }
+                    for await change in stream {
+                        if Task.isCancelled { break }
+                        await self.handleLocalChange(change)
                     }
                 }
+            } else {
+                _subscriberTask = nil
             }
         }
         Task { [weak self] in
@@ -142,8 +165,12 @@ public final class WebDAVSyncCoordinator: @unchecked Sendable {
         return "WebDAV 连接成功 · \(modeNote)"
     }
 
+    public func syncNow() async {
+        await syncNow(overrideConfig: nil)
+    }
+
     /// Runs one complete bidirectional incremental sync cycle (Pull -> CRDT Merge -> Push -> Index Update).
-    public func syncNow(overrideConfig: WebDAVSyncConfig? = nil) async {
+    public func syncNow(overrideConfig: WebDAVSyncConfig?) async {
         let activeConfig: WebDAVSyncConfig? = stateLock.withLock {
             if _isSyncing {
                 _needsFollowUpSync = true
@@ -176,9 +203,7 @@ public final class WebDAVSyncCoordinator: @unchecked Sendable {
         updateStatus(.syncing)
         do {
             try await performSync(config: config)
-            let thirtyDaysAgo = Date().addingTimeInterval(-30 * 86_400)
-            _ = try? await repository.purgeSyncedTombstones(olderThan: thirtyDaysAgo)
-            _ = try? await repository.attachments.runGarbageCollection()
+            await SyncMaintenance.runPostSyncMaintenance(repository: repository)
             updateStatus(.succeeded(Date()))
         } catch {
             updateStatus(.failed(error.localizedDescription))
@@ -271,13 +296,11 @@ public final class WebDAVSyncCoordinator: @unchecked Sendable {
             }
         }
 
-        if !appliedDeals.isEmpty {
-            if let mergeDirectives = try? await repository.applyCrossDeviceDedup(), !mergeDirectives.isEmpty {
-                appliedDeals.append(contentsOf: mergeDirectives.map(\.winner))
-                appliedDeals.append(contentsOf: mergeDirectives.map(\.loserTombstone))
-            }
-            onRemoteDealsApplied?(appliedDeals)
-        }
+        await SyncMaintenance.reconcilePulledDeals(
+            repository: repository,
+            appliedDeals: appliedDeals,
+            onRemoteDealsApplied: onRemoteDealsApplied
+        )
 
         // 4. PUSH: upload dirty items + items missing from remote index or newer locally
         let dirtyDealIDs = Set(try await repository.loadDirtyDealIDs())
@@ -476,7 +499,7 @@ public final class WebDAVSyncCoordinator: @unchecked Sendable {
         }
 
         return DealSyncEnvelope(
-            deal: deal,
+            deal: SyncMaintenance.stripLocalPaths(from: deal),
             dealImageSHAs: dealSHAs,
             actionEntryImageSHAs: actionEntrySHAs
         )
@@ -558,7 +581,7 @@ public final class WebDAVSyncCoordinator: @unchecked Sendable {
         return dec
     }
 
-    private func updateStatus(_ newStatus: CloudKitSyncStatus) {
+    private func updateStatus(_ newStatus: SyncStatus) {
         stateLock.withLock {
             _status = newStatus
         }
