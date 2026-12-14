@@ -918,6 +918,20 @@ private struct NotificationsAndDataSettingsTab: View {
     @State private var showResetConfirm = false
     @State private var dbFileSizeBytes: Int64 = 0
 
+    @State private var webDAVURLInput: String = ""
+    @State private var webDAVUserInput: String = ""
+    @State private var webDAVPasswordInput: String = ""
+    @State private var webDAVPassphraseInput: String = ""
+    @State private var isTestingWebDAV: Bool = false
+    @State private var webDAVTestMessage: String?
+    @State private var webDAVTestSucceeded: Bool = false
+    @State private var showBackupCloudKitSection: Bool = false
+
+    private var isWebDAVSyncing: Bool {
+        if case .syncing = store.webDAVSyncStatus { return true }
+        return false
+    }
+
     private var isSyncing: Bool {
         if case .syncing = store.cloudKitSyncStatus { return true }
         return false
@@ -950,34 +964,66 @@ private struct NotificationsAndDataSettingsTab: View {
                 }
             }
 
-            Section("iCloud 私有同步（Mac ↔ iPhone）") {
-                Toggle("启用 CloudKit 私有库同步", isOn: Binding(
-                    get: { store.settings.cloudKitSyncEnabled },
-                    set: { enabled in store.setCloudKitSyncEnabled(enabled) }
+            Section("NAS WebDAV 加密同步（Mac ↔ iPhone）") {
+                Toggle("启用 NAS WebDAV 增量同步", isOn: Binding(
+                    get: { store.settings.webDAVSyncEnabled },
+                    set: { enabled in
+                        store.saveWebDAVConfig(
+                            baseURL: webDAVURLInput,
+                            username: webDAVUserInput,
+                            password: webDAVPasswordInput,
+                            passphrase: webDAVPassphraseInput
+                        )
+                        store.setWebDAVSyncEnabled(enabled)
+                    }
                 ))
 
-                LabeledContent("同步状态") {
-                    HStack(spacing: 8) {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(cloudKitStatusDotColor)
-                                .frame(width: 7, height: 7)
-                            Text(cloudKitStatusText)
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(cloudKitStatusColor)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.trailing)
-                        }
-                        if store.settings.cloudKitSyncEnabled {
-                            Button(isSyncing ? "同步中…" : "立即同步") {
-                                Task { await store.triggerCloudKitSyncNow() }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(isSyncing)
-                        }
+                TextField("WebDAV 目录地址（如 https://nas.local:5006/DealRadarSync）", text: $webDAVURLInput)
+                TextField("用户名", text: $webDAVUserInput)
+                SecureField("密码（存储于系统钥匙串）", text: $webDAVPasswordInput)
+                SecureField("端到端加密口令（推荐 · 两端填相同口令，NAS 仅存密文）", text: $webDAVPassphraseInput)
+
+                HStack(spacing: 8) {
+                    Button(isTestingWebDAV ? "测试中…" : "保存并测试连接") {
+                        saveAndTestWebDAV()
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isTestingWebDAV || webDAVURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if store.settings.webDAVSyncEnabled {
+                        Button(isWebDAVSyncing ? "同步中…" : "立即同步") {
+                            store.saveWebDAVConfig(
+                                baseURL: webDAVURLInput,
+                                username: webDAVUserInput,
+                                password: webDAVPasswordInput,
+                                passphrase: webDAVPassphraseInput
+                            )
+                            Task { await store.triggerWebDAVSyncNow() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isWebDAVSyncing)
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(webDAVStatusDotColor)
+                            .frame(width: 7, height: 7)
+                        Text(webDAVStatusText)
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(webDAVStatusColor)
+                            .lineLimit(1)
+                    }
+                }
+
+                if let testMsg = webDAVTestMessage {
+                    Label(testMsg, systemImage: webDAVTestSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(webDAVTestSucceeded ? .green : .orange)
                 }
 
                 LabeledContent("待同步本地变更") {
@@ -987,9 +1033,49 @@ private struct NotificationsAndDataSettingsTab: View {
                         .foregroundStyle(store.syncHealth.totalDirtyCount == 0 ? .secondary : Color.accentColor)
                 }
 
-                Text("数据仅同步至你本人 Apple ID 下的私有 iCloud 容器（\(CloudKitSyncCoordinator.defaultContainerIdentifier)），零自建服务器；在 iPhone 标为已使用后会自动取消 Mac 端提醒。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Label(
+                    "支持群晖/飞牛/威联通/Alist 等标准 WebDAV。填入加密口令后，所有优惠、券码、里程与图片均在离机前以 AES-256-GCM 加密；银行卡包、动账短信与 AI Key 永不上传。",
+                    systemImage: "lock.shield.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            Section {
+                DisclosureGroup("备用：iCloud 私有同步（当前默认关闭）", isExpanded: $showBackupCloudKitSection) {
+                    Toggle("启用 CloudKit 私有库同步", isOn: Binding(
+                        get: { store.settings.cloudKitSyncEnabled },
+                        set: { enabled in store.setCloudKitSyncEnabled(enabled) }
+                    ))
+
+                    LabeledContent("同步状态") {
+                        HStack(spacing: 8) {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(cloudKitStatusDotColor)
+                                    .frame(width: 7, height: 7)
+                                Text(cloudKitStatusText)
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(cloudKitStatusColor)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.trailing)
+                            }
+                            if store.settings.cloudKitSyncEnabled {
+                                Button(isSyncing ? "同步中…" : "立即同步") {
+                                    Task { await store.triggerCloudKitSyncNow() }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(isSyncing)
+                            }
+                        }
+                    }
+
+                    Text("需在 Apple Developer 后台注册 iCloud 容器（\(CloudKitSyncCoordinator.defaultContainerIdentifier)）并嵌入 Provisioning Profile 后启用；若已使用 NAS WebDAV 同步，保持关闭即可。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("本地数据管理") {
@@ -1040,6 +1126,11 @@ private struct NotificationsAndDataSettingsTab: View {
         .formStyle(.grouped)
         .onAppear {
             refreshDBSize()
+            webDAVURLInput = store.settings.webDAVBaseURL
+            webDAVUserInput = store.settings.webDAVUsername
+            webDAVPasswordInput = KeychainService.loadWebDAVPassword()
+            webDAVPassphraseInput = KeychainService.loadWebDAVPassphrase()
+            showBackupCloudKitSection = store.settings.cloudKitSyncEnabled
         }
         .onChange(of: store.syncHealth) { _, _ in
             refreshDBSize()
@@ -1075,6 +1166,67 @@ private struct NotificationsAndDataSettingsTab: View {
         Task {
             try? await Task.sleep(for: .milliseconds(350))
             refreshDBSize()
+        }
+    }
+
+    private func saveAndTestWebDAV() {
+        store.saveWebDAVConfig(
+            baseURL: webDAVURLInput,
+            username: webDAVUserInput,
+            password: webDAVPasswordInput,
+            passphrase: webDAVPassphraseInput
+        )
+        isTestingWebDAV = true
+        webDAVTestMessage = nil
+        let url = webDAVURLInput
+        let user = webDAVUserInput
+        let pwd = webDAVPasswordInput
+        let pass = webDAVPassphraseInput
+        Task {
+            defer { isTestingWebDAV = false }
+            do {
+                let message = try await store.testWebDAVConnection(
+                    baseURL: url,
+                    username: user,
+                    password: pwd,
+                    passphrase: pass
+                )
+                webDAVTestSucceeded = true
+                webDAVTestMessage = message
+            } catch {
+                webDAVTestSucceeded = false
+                webDAVTestMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private var webDAVStatusText: String {
+        guard store.settings.webDAVSyncEnabled else { return "未开启" }
+        switch store.webDAVSyncStatus {
+        case .idle: return "就绪"
+        case .syncing: return "同步中…"
+        case .succeeded(let date): return "已同步 · \(date.formatted(date: .omitted, time: .shortened))"
+        case .unavailable(let reason): return reason
+        case .failed(let reason): return "失败：\(reason)"
+        }
+    }
+
+    private var webDAVStatusColor: Color {
+        guard store.settings.webDAVSyncEnabled else { return .secondary }
+        switch store.webDAVSyncStatus {
+        case .succeeded: return .green
+        case .syncing, .idle: return .secondary
+        case .unavailable, .failed: return .orange
+        }
+    }
+
+    private var webDAVStatusDotColor: Color {
+        guard store.settings.webDAVSyncEnabled else { return .secondary }
+        switch store.webDAVSyncStatus {
+        case .succeeded: return .green
+        case .syncing: return .blue
+        case .idle: return .secondary
+        case .unavailable, .failed: return .orange
         }
     }
 

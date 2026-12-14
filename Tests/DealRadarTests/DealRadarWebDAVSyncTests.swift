@@ -1,0 +1,203 @@
+import DealRadarCore
+import DealRadarDomain
+import DealRadarSync
+import Foundation
+import ImageIO
+import Testing
+import UniformTypeIdentifiers
+
+/// Thread-safe in-memory WebDAV server mock for deterministic end-to-end two-device sync tests.
+private final class InMemoryWebDAVTransport: WebDAVTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var directories: Set<String> = []
+    private var files: [String: Data] = [:]
+    private var putCountByPath: [String: Int] = [:]
+
+    func allStoredFiles() -> [String: Data] {
+        lock.withLock { files }
+    }
+
+    func putCount(for path: String) -> Int {
+        lock.withLock { putCountByPath[path] ?? 0 }
+    }
+
+    func ensureDirectory(relativePath: String, config: WebDAVSyncConfig) async throws {
+        let cleaned = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        lock.withLock { _ = directories.insert(cleaned) }
+    }
+
+    func head(relativePath: String, config: WebDAVSyncConfig) async throws -> Bool {
+        let cleaned = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return lock.withLock { files[cleaned] != nil }
+    }
+
+    func get(relativePath: String, config: WebDAVSyncConfig) async throws -> Data? {
+        let cleaned = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return lock.withLock { files[cleaned] }
+    }
+
+    func put(relativePath: String, data: Data, contentType: String, config: WebDAVSyncConfig) async throws {
+        let cleaned = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        lock.withLock {
+            files[cleaned] = data
+            putCountByPath[cleaned, default: 0] += 1
+        }
+    }
+
+    func delete(relativePath: String, config: WebDAVSyncConfig) async throws {
+        let cleaned = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        lock.withLock { _ = files.removeValue(forKey: cleaned) }
+    }
+}
+
+@Suite("DealRadar NAS WebDAV E2EE Bidirectional Sync Tests")
+struct DealRadarWebDAVSyncTests {
+    private func makeTempRepo(prefix: String) throws -> (DealRepository, URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-webdav-\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let repo = try DealRepository(databaseURL: dir.appendingPathComponent("dealradar.sqlite"))
+        return (repo, dir)
+    }
+
+    private func makeTestPNGData() throws -> Data {
+        let qr = try #require(QRCodeRenderer.generateCGImage(from: "webdav-e2ee-test", dimension: 120))
+        let out = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, qr, nil)
+        #expect(CGImageDestinationFinalize(dest) == true)
+        return out as Data
+    }
+
+    @Test("SyncEnvelopeCrypto PBKDF2 + AES-256-GCM round-trips, rejects wrong passphrase, and detects tampering")
+    func testSyncEnvelopeCryptoSecurity() throws {
+        let (header, key) = try SyncEnvelopeCrypto.makeVaultHeader(passphrase: "my-strong-nas-passphrase", iterations: 10_000)
+        let unlocked = try SyncEnvelopeCrypto.unlockVault(header: header, passphrase: "my-strong-nas-passphrase")
+
+        let secret = Data("招商银行周三5折券码 SECRET-9988".utf8)
+        let ciphertext = try SyncEnvelopeCrypto.encrypt(secret, using: key)
+        #expect(ciphertext.range(of: Data("SECRET-9988".utf8)) == nil)
+
+        let decrypted = try SyncEnvelopeCrypto.decrypt(ciphertext, using: unlocked)
+        #expect(decrypted == secret)
+
+        // Wrong passphrase must fail cleanly with passphraseMismatch
+        #expect(throws: WebDAVSyncError.self) {
+            _ = try SyncEnvelopeCrypto.unlockVault(header: header, passphrase: "wrong-passphrase")
+        }
+
+        // Flipping a single byte in ciphertext must fail GCM authentication
+        var tampered = ciphertext
+        tampered[tampered.count - 1] ^= 0xFF
+        #expect(throws: Error.self) {
+            _ = try SyncEnvelopeCrypto.decrypt(tampered, using: unlocked)
+        }
+    }
+
+    @Test("Two-device Mac <-> iPhone E2EE WebDAV sync converges deals, redemptions, mileage, and deduplicated attachments with zero plaintext on NAS")
+    func testTwoDeviceEncryptedBidirectionalSync() async throws {
+        let (macRepo, macDir) = try makeTempRepo(prefix: "mac")
+        let (iosRepo, iosDir) = try makeTempRepo(prefix: "ios")
+        defer {
+            try? FileManager.default.removeItem(at: macDir)
+            try? FileManager.default.removeItem(at: iosDir)
+        }
+
+        let nas = InMemoryWebDAVTransport()
+        let macSync = WebDAVSyncCoordinator(repository: macRepo, transport: nas)
+        let iosSync = WebDAVSyncCoordinator(repository: iosRepo, transport: nas)
+
+        let sharedConfig = WebDAVSyncConfig(
+            baseURL: "https://nas.home.arpa:5006/DealRadarSync",
+            username: "syncuser",
+            password: "nas-password",
+            passphrase: "top-secret-e2ee-passphrase"
+        )
+
+        // 1. Mac creates a Deal with an attachment + a MileageAccount
+        let storedImg = try await macRepo.attachments.ingestImageData(try makeTestPNGData())
+        let deal = DealItem(
+            offerKind: .reward,
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "招行机密立减金 CMB-7788",
+            benefitSummary: "满 100 减 20",
+            expireTime: Date().addingTimeInterval(7 * 86_400),
+            lifecycle: .reward(.available),
+            imageFilePaths: [storedImg.fileURL.path]
+        )
+        _ = try await macRepo.upsertLocalDeal(deal, origin: .localIngestion)
+
+        let mileage = MileageAccount(
+            issuerName: "中国国航",
+            programName: "凤凰知音",
+            verifiedBalance: 38_500,
+            currentBalance: 38_500,
+            qualifyingSegments: 6
+        )
+        _ = try await macRepo.upsertMileageAccount(mileage)
+
+        // Mac pushes to NAS
+        await macSync.syncNow(overrideConfig: sharedConfig)
+        if case .succeeded = macSync.status {} else {
+            Issue.record("Expected Mac sync to succeed, got \(macSync.status)")
+        }
+
+        // Verify NAS holds ONLY encrypted payloads (zero plaintext leakage of title or coupon code)
+        let storedFiles = nas.allStoredFiles()
+        #expect(storedFiles["vault.json"] != nil)
+        #expect(storedFiles["index.json.enc"] != nil)
+        #expect(storedFiles["deals/\(deal.id.uuidString).enc"] != nil)
+        #expect(storedFiles["mileage/\(mileage.id.uuidString).enc"] != nil)
+        #expect(storedFiles["attachments/\(storedImg.sha256).enc"] != nil)
+        for (path, data) in storedFiles where path != "vault.json" {
+            #expect(data.range(of: Data("CMB-7788".utf8)) == nil)
+            #expect(data.range(of: Data("招商银行".utf8)) == nil)
+        }
+
+        // 2. iPhone with wrong passphrase fails cleanly and pulls nothing
+        var wrongConfig = sharedConfig
+        wrongConfig.passphrase = "wrong-passphrase"
+        await iosSync.syncNow(overrideConfig: wrongConfig)
+        if case .failed(let msg) = iosSync.status {
+            #expect(msg.contains("口令不匹配"))
+        } else {
+            Issue.record("Expected wrong passphrase to fail, got \(iosSync.status)")
+        }
+        #expect(try await iosRepo.loadAllDeals().isEmpty)
+
+        // 3. iPhone with correct passphrase pulls Deal + Image + Mileage
+        await iosSync.syncNow(overrideConfig: sharedConfig)
+        if case .succeeded = iosSync.status {} else {
+            Issue.record("Expected iOS sync to succeed, got \(iosSync.status)")
+        }
+
+        let iosDeal = try #require(await iosRepo.loadDeal(id: deal.id))
+        #expect(iosDeal.title == "招行机密立减金 CMB-7788")
+        #expect(iosDeal.imageFilePaths.count == 1)
+        #expect(FileManager.default.fileExists(atPath: iosDeal.imageFilePaths[0]))
+
+        let iosMileage = try #require(await iosRepo.loadMileageAccount(id: mileage.id))
+        #expect(abs(iosMileage.currentBalance - 38_500) < 0.001)
+
+        // 4. iPhone marks Deal as redeemed and pushes back — attachment must NOT be re-uploaded (HEAD deduplication)
+        _ = try await iosRepo.transitionLifecycle(dealID: deal.id, to: .reward(.redeemed))
+        let attPutBefore = nas.putCount(for: "attachments/\(storedImg.sha256).enc")
+        #expect(attPutBefore == 1)
+
+        await iosSync.syncNow(overrideConfig: sharedConfig)
+        #expect(nas.putCount(for: "attachments/\(storedImg.sha256).enc") == 1)
+
+        // 5. Mac syncs and observes the redemption from iPhone
+        await macSync.syncNow(overrideConfig: sharedConfig)
+        let macDealAfter = try #require(await macRepo.loadDeal(id: deal.id))
+        #expect(macDealAfter.lifecycle == .reward(.redeemed))
+
+        // 6. Plaintext client against encrypted NAS is cleanly rejected with helpful message
+        var emptyPassConfig = sharedConfig
+        emptyPassConfig.passphrase = ""
+        await #expect(throws: WebDAVSyncError.self) {
+            _ = try await iosSync.testConnection(config: emptyPassConfig)
+        }
+    }
+}

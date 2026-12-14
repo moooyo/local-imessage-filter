@@ -31,12 +31,15 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>DealRadar 需要访问局域网以连接你的 NAS WebDAV 同步服务。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>用于选取银行 App 活动进度截图或优惠海报进行识别。</string>
-	<key>UIBackgroundModes</key>
-	<array>
-		<string>remote-notification</string>
-	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 </dict>

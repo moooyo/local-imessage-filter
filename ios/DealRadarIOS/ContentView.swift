@@ -990,6 +990,13 @@ private struct SyncAndImportTab: View {
     @Bindable var store: IOSDealStore
     @Binding var selectedDealID: UUID?
     @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var webDAVURLInput: String = ""
+    @State private var webDAVUserInput: String = ""
+    @State private var webDAVPasswordInput: String = ""
+    @State private var webDAVPassphraseInput: String = ""
+    @State private var isTestingWebDAV: Bool = false
+    @State private var webDAVTestMessage: String?
+    @State private var webDAVTestSucceeded: Bool = false
 
     private var isSyncing: Bool {
         if case .syncing = store.syncStatus { return true }
@@ -1041,7 +1048,49 @@ private struct SyncAndImportTab: View {
                     .disabled(importing)
                 }
 
-                Section("iCloud 私有同步") {
+                Section {
+                    Toggle("启用 NAS WebDAV 增量同步", isOn: Binding(
+                        get: { store.webDAVSyncEnabled },
+                        set: { enabled in
+                            store.saveWebDAVConfig(
+                                enabled: enabled,
+                                baseURL: webDAVURLInput,
+                                username: webDAVUserInput,
+                                password: webDAVPasswordInput,
+                                passphrase: webDAVPassphraseInput
+                            )
+                        }
+                    ))
+
+                    TextField("WebDAV 地址（如 https://nas:5006/DealRadarSync）", text: $webDAVURLInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    TextField("用户名", text: $webDAVUserInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("密码（存储于钥匙串）", text: $webDAVPasswordInput)
+                    SecureField("端到端加密口令（推荐 · 与 Mac 填相同口令）", text: $webDAVPassphraseInput)
+
+                    Button {
+                        saveAndTestWebDAV()
+                    } label: {
+                        HStack {
+                            Label(isTestingWebDAV ? "正在测试连接…" : "保存并测试 WebDAV 连接", systemImage: "checkmark.shield")
+                            if isTestingWebDAV {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(isTestingWebDAV || webDAVURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if let msg = webDAVTestMessage {
+                        Label(msg, systemImage: webDAVTestSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(webDAVTestSucceeded ? .green : .orange)
+                    }
+
                     LabeledContent("同步状态") {
                         HStack(spacing: 6) {
                             Circle()
@@ -1068,21 +1117,32 @@ private struct SyncAndImportTab: View {
                             .foregroundStyle(.secondary)
                     }
                     Button {
-                        Task { await store.onAppActive() }
+                        store.saveWebDAVConfig(
+                            enabled: store.webDAVSyncEnabled,
+                            baseURL: webDAVURLInput,
+                            username: webDAVUserInput,
+                            password: webDAVPasswordInput,
+                            passphrase: webDAVPassphraseInput
+                        )
+                        Task { await store.triggerWebDAVSyncNow() }
                     } label: {
                         HStack {
-                            Text(isSyncing ? "正在与 Mac 同步…" : "立即与 Mac 同步")
+                            Text(isSyncing ? "正在与 NAS 同步…" : "立即同步")
                             if isSyncing {
                                 Spacer()
                                 ProgressView()
                             }
                         }
                     }
-                    .disabled(isSyncing)
+                    .disabled(isSyncing || !store.webDAVSyncEnabled)
 
                     Button("清理孤立附件缓存") {
                         store.runAttachmentGarbageCollection()
                     }
+                } header: {
+                    Text("NAS WebDAV 加密同步")
+                } footer: {
+                    Text("与 Mac 填入相同的 WebDAV 目录与加密口令即可双向增量同步，NAS 硬盘仅保存 AES-256-GCM 密文。")
                 }
 
                 Section {
@@ -1111,6 +1171,12 @@ private struct SyncAndImportTab: View {
                 }
             }
             .navigationTitle("同步与录入")
+            .onAppear {
+                webDAVURLInput = store.webDAVBaseURL
+                webDAVUserInput = store.webDAVUsername
+                webDAVPasswordInput = KeychainService.loadWebDAVPassword()
+                webDAVPassphraseInput = KeychainService.loadWebDAVPassphrase()
+            }
             .refreshable {
                 await store.onAppActive()
             }
@@ -1128,13 +1194,48 @@ private struct SyncAndImportTab: View {
         }
     }
 
+    private func saveAndTestWebDAV() {
+        store.saveWebDAVConfig(
+            enabled: store.webDAVSyncEnabled,
+            baseURL: webDAVURLInput,
+            username: webDAVUserInput,
+            password: webDAVPasswordInput,
+            passphrase: webDAVPassphraseInput
+        )
+        isTestingWebDAV = true
+        webDAVTestMessage = nil
+        let url = webDAVURLInput
+        let user = webDAVUserInput
+        let pwd = webDAVPasswordInput
+        let pass = webDAVPassphraseInput
+        Task {
+            defer { isTestingWebDAV = false }
+            do {
+                let message = try await store.testWebDAVConnection(
+                    baseURL: url,
+                    username: user,
+                    password: pwd,
+                    passphrase: pass
+                )
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                webDAVTestSucceeded = true
+                webDAVTestMessage = message
+            } catch {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                webDAVTestSucceeded = false
+                webDAVTestMessage = error.localizedDescription
+            }
+        }
+    }
+
     private var syncStatusLabel: String {
+        guard store.webDAVSyncEnabled else { return "未开启" }
         switch store.syncStatus {
-        case .idle: "就绪"
-        case .syncing: "同步中…"
-        case .succeeded(let date): "已同步 · \(date.formatted(date: .omitted, time: .shortened))"
-        case .unavailable(let msg): msg
-        case .failed(let msg): "失败：\(msg)"
+        case .idle: return "就绪"
+        case .syncing: return "同步中…"
+        case .succeeded(let date): return "已同步 · \(date.formatted(date: .omitted, time: .shortened))"
+        case .unavailable(let msg): return msg
+        case .failed(let msg): return "失败：\(msg)"
         }
     }
 }
