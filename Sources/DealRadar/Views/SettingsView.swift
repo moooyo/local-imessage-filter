@@ -524,6 +524,20 @@ private struct AIEngineSettingsTab: View {
                         }
                     }
                     .disabled(!store.appleAIStatus.isAvailable)
+
+                    if store.settings.cloudProvider == .openAICompatible && store.settings.isLocalOrLANEndpoint {
+                        Picker("本地分阶段思考", selection: Binding(
+                            get: { store.settings.localExtractionThinkingMode },
+                            set: { mode in store.updateSettings { $0.localExtractionThinkingMode = mode } }
+                        )) {
+                            ForEach(LocalExtractionThinkingMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        Text("开启「智能分阶段」后，Stage-1 批量初筛与状态路由始终锁定关闭思考 + 严格 JSON；仅 Stage-2 深度抽取启用轻思考（Qwen4 用 low，Qwen3.5 用 budget 1024），遇到 JSON 截断时自动回退关闭思考重抽。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 

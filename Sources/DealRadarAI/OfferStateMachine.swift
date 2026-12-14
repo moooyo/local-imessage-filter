@@ -674,7 +674,8 @@ public enum OfferStateMachine {
                     imageURLs: input.imageURLs,
                     maxTokens: 224,
                     schemaName: "state_router",
-                    jsonSchema: CloudJSONSchemaSpec.stateRouter()
+                    jsonSchema: CloudJSONSchemaSpec.stateRouter(),
+                    allowThinking: false
                 )
                 return try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudStateRouterPayload.self, from: raw)
             }
@@ -725,7 +726,8 @@ public enum OfferStateMachine {
                     imageURLs: [],
                     maxTokens: 256,
                     schemaName: "merge_delta",
-                    jsonSchema: CloudJSONSchemaSpec.mergeDelta()
+                    jsonSchema: CloudJSONSchemaSpec.mergeDelta(),
+                    allowThinking: false
                 ),
                    let payload = try? CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudMergeDeltaPayload.self, from: raw) {
                     if let s = payload.updatedBenefitSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
@@ -866,19 +868,17 @@ public enum OfferStateMachine {
         let activeBlock = formatActiveDealsContextBlock(activeDeals)
         let userPrompt = activeBlock.isEmpty ? baseUserBody : "\(baseUserBody)\n\n\(activeBlock)"
 
-        let payload: CloudSinglePassDecisionPayload = try await CloudJSONUtilities.withRetry(maxAttempts: 3) {
-            let raw = try await cloudBackend.transport.invoke(
-                settings: settings,
-                apiKey: apiKey,
-                systemPrompt: staticSystemPrompt,
-                userText: userPrompt,
-                imageURLs: input.imageURLs,
-                maxTokens: 1664,
-                schemaName: "single_pass_decision",
-                jsonSchema: CloudJSONSchemaSpec.singlePassDecision()
-            )
-            return try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudSinglePassDecisionPayload.self, from: raw)
-        }
+        let payload: CloudSinglePassDecisionPayload = try await cloudBackend.transport.invokeAndDecodeWithThinkingFallback(
+            CloudSinglePassDecisionPayload.self,
+            settings: settings,
+            apiKey: apiKey,
+            systemPrompt: staticSystemPrompt,
+            userText: userPrompt,
+            imageURLs: input.imageURLs,
+            maxTokens: 1664,
+            schemaName: "single_pass_decision",
+            jsonSchema: CloudJSONSchemaSpec.singlePassDecision()
+        )
 
         let providerLabel = "\(settings.cloudProvider.displayName) · \(settings.cloudModel)"
         let action = OfferDecisionActionKind.fromModelOutput(payload.action)

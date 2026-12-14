@@ -1128,6 +1128,26 @@ public enum CloudVisionStrategy: String, Codable, CaseIterable, Identifiable, Se
     }
 }
 
+/// Controls Stage-2 thinking behavior for local/LAN OpenAI-compatible models (e.g. oMLX).
+/// Stage-1 Triage and lightweight routing always stay locked at `off + strict json_schema` for throughput.
+public enum LocalExtractionThinkingMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    /// Always disable thinking across all stages (`off + strict json_schema`, fastest).
+    case off
+    /// Keep Stage-1 Triage at `off + strict json_schema`, and enable benchmark-optimal Stage-2 thinking
+    /// (`low` for Qwen4, `thinking_budget=1024` for Qwen3.5/Qwen3) with automatic fallback to `off + strict json_schema`
+    /// on any JSON parse/decode failure.
+    case auto
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: "关闭（最快 · 严格 JSON）"
+        case .auto: "智能分阶段（初筛关闭 · 抽取轻思考）"
+        }
+    }
+}
+
 public struct AppSettings: Codable, Equatable, Sendable {
     public var messagesMonitoringEnabled: Bool = true
     public var launchAtLogin: Bool = false
@@ -1160,6 +1180,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// When `aiEngineMode == .cloudAPI` and on-device Apple AI is available, runs Tier-1 Apple 3B first
     /// and escalates only gray-confidence (`0.35..<0.82`), `needsReview`, or multi-region posters to Tier 2.
     public var enableCascadeRouting: Bool = false
+    /// Stage-split thinking mode for local/LAN OpenAI-compatible models (Stage-1 always stays `off`).
+    public var localExtractionThinkingMode: LocalExtractionThinkingMode = .off
 
     public init() {}
 
@@ -1189,6 +1211,28 @@ public struct AppSettings: Codable, Equatable, Sendable {
         mileageAutoRefreshIntervalHours = try c.decodeIfPresent(Int.self, forKey: .mileageAutoRefreshIntervalHours) ?? 6
         transactionAutoProgressMode = try c.decodeIfPresent(AutoProgressMode.self, forKey: .transactionAutoProgressMode) ?? .pendingConfirm
         enableCascadeRouting = try c.decodeIfPresent(Bool.self, forKey: .enableCascadeRouting) ?? false
+        localExtractionThinkingMode = try c.decodeIfPresent(LocalExtractionThinkingMode.self, forKey: .localExtractionThinkingMode) ?? .off
+    }
+
+    /// Resolves the effective Stage-2 thinking configuration for local/LAN OpenAI-compatible inference.
+    /// Explicit CLI/test overrides win when enabled; otherwise `.auto` maps Qwen4 -> `low` and Qwen3/3.5 -> `budget 1024`.
+    public func resolvedStage2ThinkingConfig(override: AIThinkingConfig = .disabled) -> AIThinkingConfig {
+        if override.isThinkingEnabled {
+            return override
+        }
+        guard localExtractionThinkingMode == .auto,
+              cloudProvider == .openAICompatible,
+              isLocalOrLANEndpoint else {
+            return .disabled
+        }
+        let lower = cloudModel.lowercased()
+        if lower.contains("qwen4") {
+            return AIThinkingConfig(reasoningEffort: "low")
+        }
+        if lower.contains("qwen3") {
+            return AIThinkingConfig(thinkingBudget: 1024)
+        }
+        return .disabled
     }
 
     public var clampedMileageAutoRefreshIntervalHours: Int {

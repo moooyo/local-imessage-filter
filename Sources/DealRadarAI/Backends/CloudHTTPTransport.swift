@@ -46,11 +46,15 @@ public final class CloudHTTPTransport: Sendable {
         imageURLs: [URL],
         maxTokens: Int,
         schemaName: String? = nil,
-        jsonSchema: [String: Any]? = nil
+        jsonSchema: [String: Any]? = nil,
+        allowThinking: Bool = true
     ) async throws -> String {
         let effectiveImageURLs: [URL] = (settings.cloudVisionStrategy == .ocrTextOnlyToCloud) ? [] : imageURLs
         switch settings.cloudProvider {
         case .openAICompatible:
+            let effectiveThinking: AIThinkingConfig = allowThinking
+                ? settings.resolvedStage2ThinkingConfig(override: executionConfig.thinkingConfigProvider())
+                : .disabled
             return try await callOpenAICompatible(
                 baseURL: settings.cloudBaseURL,
                 model: settings.cloudModel,
@@ -61,7 +65,8 @@ public final class CloudHTTPTransport: Sendable {
                 isLocalOrLAN: settings.isLocalOrLANEndpoint,
                 maxTokens: maxTokens,
                 schemaName: schemaName,
-                jsonSchema: jsonSchema
+                jsonSchema: jsonSchema,
+                thinkingOptions: effectiveThinking
             )
         case .anthropic:
             return try await callAnthropic(
@@ -85,6 +90,75 @@ public final class CloudHTTPTransport: Sendable {
                 maxTokens: maxTokens,
                 jsonSchema: jsonSchema
             )
+        }
+    }
+
+    /// Invokes a Stage-2 extraction request with optional local thinking enabled, automatically falling back
+    /// to `allowThinking: false` (`off + strict json_schema`) if thinking-mode plain JSON decoding fails.
+    public func invokeAndDecodeWithThinkingFallback<T: Decodable>(
+        _ type: T.Type,
+        settings: AppSettings,
+        apiKey: String,
+        systemPrompt: String,
+        userText: String,
+        imageURLs: [URL],
+        maxTokens: Int,
+        schemaName: String? = nil,
+        jsonSchema: [String: Any]? = nil,
+        maxAttempts: Int = 3
+    ) async throws -> T {
+        let stage2Thinking = settings.resolvedStage2ThinkingConfig(override: executionConfig.thinkingConfigProvider())
+        let thinkingActive = settings.cloudProvider == .openAICompatible
+            && settings.isLocalOrLANEndpoint
+            && stage2Thinking.isThinkingEnabled
+
+        guard thinkingActive else {
+            return try await CloudJSONUtilities.withRetry(maxAttempts: maxAttempts) {
+                let raw = try await invoke(
+                    settings: settings,
+                    apiKey: apiKey,
+                    systemPrompt: systemPrompt,
+                    userText: userText,
+                    imageURLs: imageURLs,
+                    maxTokens: maxTokens,
+                    schemaName: schemaName,
+                    jsonSchema: jsonSchema,
+                    allowThinking: false
+                )
+                return try CloudJSONUtilities.decodeJSONWithQuoteRepair(type, from: raw)
+            }
+        }
+
+        do {
+            let raw = try await invoke(
+                settings: settings,
+                apiKey: apiKey,
+                systemPrompt: systemPrompt,
+                userText: userText,
+                imageURLs: imageURLs,
+                maxTokens: maxTokens,
+                schemaName: schemaName,
+                jsonSchema: jsonSchema,
+                allowThinking: true
+            )
+            return try CloudJSONUtilities.decodeJSONWithQuoteRepair(type, from: raw)
+        } catch {
+            // If thinking mode hit token truncation or emitted malformed plain JSON, fall back immediately
+            // to `off + strict json_schema` so extraction succeeds with zero parse failures.
+            return try await CloudJSONUtilities.withRetry(maxAttempts: max(1, maxAttempts - 1)) {
+                let fallbackRaw = try await invoke(
+                    settings: settings,
+                    apiKey: apiKey,
+                    systemPrompt: systemPrompt,
+                    userText: userText,
+                    imageURLs: imageURLs,
+                    maxTokens: maxTokens,
+                    schemaName: schemaName,
+                    jsonSchema: jsonSchema,
+                    allowThinking: false
+                )
+                return try CloudJSONUtilities.decodeJSONWithQuoteRepair(type, from: fallbackRaw)
+            }
         }
     }
 
@@ -179,7 +253,8 @@ public final class CloudHTTPTransport: Sendable {
         isLocalOrLAN: Bool,
         maxTokens: Int = 1536,
         schemaName: String? = nil,
-        jsonSchema: [String: Any]? = nil
+        jsonSchema: [String: Any]? = nil,
+        thinkingOptions: AIThinkingConfig = .disabled
     ) async throws -> String {
         let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(base)/chat/completions") else {
@@ -190,7 +265,6 @@ public final class CloudHTTPTransport: Sendable {
             Self.encodeImageForCloudVision(at: $0)
         }
 
-        let thinkingOptions = executionConfig.thinkingConfigProvider()
         let thinkingActive = isLocalOrLAN && thinkingOptions.isThinkingEnabled
 
         func sendRequest(
