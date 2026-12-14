@@ -38,7 +38,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key>
     <string>DealRadar</string>
     <key>CFBundleIdentifier</key>
-    <string>com.dealradar.macos</string>
+    <string>dev.moooyo.rewardsfilter</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
