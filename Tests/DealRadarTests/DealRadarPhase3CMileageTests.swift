@@ -494,14 +494,18 @@ struct DealRadarPhase3CMileageTests {
         let ccbSpendSMS = "【建设银行】您尾号9043的龙卡信用卡12月11日16:35在财付通-尹山湖景...消费2600.00元，当前可用额度70685.04元。"
         #expect(OfferGuardPredicates.isPureTransactionNotification(sender: "106980095533", text: ccbSpendSMS) == true)
 
-        // Short-circuit inside `OfferIntelligenceEngine.analyze` returns `isDeal = false` without touching any LLM.
+        // Short-circuit inside `OfferIntelligenceEngine.decide` returns `.reject` without touching any LLM.
         let analyzer = OfferIntelligenceEngine()
-        let result = try await analyzer.analyze(
+        let envelope = try await analyzer.decide(
             input: DealAnalysisInput(sender: "106980095533", text: ccbSpendSMS, receivedAt: Date()),
+            activeDeals: [],
+            scope: .automatic,
             settings: AppSettings()
         )
+        let result = envelope.asDealAnalysisResult
         #expect(result.isDeal == false)
-        #expect(result.providerName == "Deterministic Transaction Guard")
+        #expect(envelope.routingTier == .tier0Deterministic)
+        #expect(result.providerName == "Tier-0 Deterministic Guard")
 
         // Hybrid spend + promo SMS and instant discount receipts MUST NOT be blocked.
         let hybridSMS = "【建设银行】您尾号9043的龙卡信用卡12月11日消费500元，可用额度70000元。【活动】本月累计消费满3000元返100元立减金。"

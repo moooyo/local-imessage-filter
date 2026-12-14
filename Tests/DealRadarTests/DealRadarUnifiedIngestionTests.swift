@@ -306,8 +306,7 @@ struct DealRadarUnifiedIngestionTests {
             sourceKind: .manualImage,
             sourceMessageID: "manual:multi-1"
         )
-        var initialOptions = IngestOptions.remoteInbox
-        initialOptions.enableGrayZoneJudge = false // Keep test deterministic without network/LLM.
+        let initialOptions = IngestOptions.remoteInbox
         let firstOutcome = await engine.persistAnalyzedResults(
             [offerA, offerB],
             envelope: multiEnvelope,
@@ -336,8 +335,7 @@ struct DealRadarUnifiedIngestionTests {
             sourceKind: .manualPaste,
             sourceMessageID: "remote:dup-1"
         )
-        var mergeOptions = IngestOptions.remoteInbox
-        mergeOptions.enableGrayZoneJudge = false
+        let mergeOptions = IngestOptions.remoteInbox
         let mergeOutcome = await engine.persistAnalyzedResults(
             [offerA],
             envelope: remoteDupEnvelope,
@@ -358,8 +356,7 @@ struct DealRadarUnifiedIngestionTests {
             sourceKind: .manualPaste,
             sourceMessageID: "manual:dup-2"
         )
-        var reportOptions = IngestOptions.manualQuickImport
-        reportOptions.enableGrayZoneJudge = false
+        let reportOptions = IngestOptions.manualQuickImport
         let reportOutcome = await engine.persistAnalyzedResults(
             [offerB],
             envelope: reportDupEnvelope,
@@ -395,8 +392,7 @@ struct DealRadarUnifiedIngestionTests {
             sourceKind: .messages,
             sourceMessageID: "messages:otp-1"
         )
-        var liveOpts = IngestOptions.liveMessages
-        liveOpts.enableGrayZoneJudge = false
+        let liveOpts = IngestOptions.liveMessages
         let noiseOutcome = await engine.persistAnalyzedResults(
             [rejectedResult],
             envelope: noiseEnvelope,

@@ -170,17 +170,17 @@ public extension IngestionEngine {
             return Task.isCancelled
         }
 
-        func commitExtraction(
-            _ result: Result<DealAnalysisResult, Error>,
+        let retriever = ActiveDealContextRetriever(repository: repository)
+
+        func commitDecision(
+            _ result: Result<OfferDecisionEnvelope, Error>,
             for envelope: RawIngestEnvelope
         ) async -> (found: Bool, errorText: String?, logs: [ScanLogEntry]) {
             switch result {
-            case .success(let analyzed):
+            case .success(let decisionEnvelope):
                 let opts = IngestOptions(
                     enableURLMetadataEnrichment: false,
                     enableMultiOfferSplit: false,
-                    enableStateMachine: false,
-                    enableGrayZoneJudge: true,
                     enableFeedbackMemory: false,
                     duplicatePolicy: .mergeIntoExisting,
                     persistAttachments: true,
@@ -190,10 +190,10 @@ public extension IngestionEngine {
                     notifyUser: false,
                     fallbackProviderName: fallbackProviderName
                 )
-                let outcome = await persistAnalyzedResults(
-                    [analyzed],
+                let outcome = await commitDecisions(
+                    [decisionEnvelope],
                     envelope: envelope,
-                    persistedImagePaths: envelope.imageURLs.map(\.path),
+                    persistedImagePaths: [],
                     settings: settings,
                     options: opts
                 )
@@ -217,7 +217,7 @@ public extension IngestionEngine {
                     hits: [RawIngestEnvelope],
                     failures: [(RawIngestEnvelope, Error)]
                 )
-                case extractionCompleted(RawIngestEnvelope, Result<DealAnalysisResult, Error>)
+                case extractionCompleted(RawIngestEnvelope, Result<OfferDecisionEnvelope, Error>)
             }
 
             let isCloudMode = (settings.aiEngineMode == .cloudAPI)
@@ -247,6 +247,14 @@ public extension IngestionEngine {
                 func enqueueExtraction(_ env: RawIngestEnvelope, into group: inout TaskGroup<BatchPoolEvent>) {
                     activeTasks += 1
                     group.addTask {
+                        let ocrHint = env.precomputedOCR?.ocrText ?? env.document?.combinedOCRText ?? ""
+                        let activeDeals = await retriever.retrieveTopCandidates(
+                            sender: env.resolvedSender,
+                            text: env.text,
+                            ocrText: ocrHint,
+                            receivedAt: env.receivedAt,
+                            limit: 4
+                        )
                         let input = DealAnalysisInput(
                             sender: env.resolvedSender,
                             text: env.text,
@@ -256,16 +264,19 @@ public extension IngestionEngine {
                             channelProfile: env.channelProfile,
                             sourceMessageID: env.sourceMessageID,
                             userHint: env.userHint,
-                            document: env.document
+                            document: env.document,
+                            activeDealContexts: activeDeals
                         )
                         do {
-                            let res = try await pipeline.analyze(
+                            let envResult = try await pipeline.decide(
                                 input: input,
+                                activeDeals: activeDeals,
+                                scope: .automatic,
                                 settings: settings,
-                                skipStage1Triage: true,
+                                overrideMode: nil,
                                 precomputedOCR: env.precomputedOCR
                             )
-                            return .extractionCompleted(env, .success(res))
+                            return .extractionCompleted(env, .success(envResult))
                         } catch {
                             return .extractionCompleted(env, .failure(error))
                         }
@@ -387,7 +398,7 @@ public extension IngestionEngine {
                             failedCount += 1
                             consecutiveFailures += 1
                         }
-                        let committed = await commitExtraction(result, for: env)
+                        let committed = await commitDecision(result, for: env)
                         if committed.found {
                             foundCount += 1
                             foundNewDeal = true
@@ -421,25 +432,42 @@ public extension IngestionEngine {
             }
         } else {
             // Apple PCC direct Stage-2 sliding pool.
-            await withTaskGroup(of: (RawIngestEnvelope, Result<DealAnalysisResult, Error>).self) { group in
+            await withTaskGroup(of: (RawIngestEnvelope, Result<OfferDecisionEnvelope, Error>).self) { group in
                 var nextIndex = 0
-                func enqueueNext(into group: inout TaskGroup<(RawIngestEnvelope, Result<DealAnalysisResult, Error>)>) {
+                func enqueueNext(into group: inout TaskGroup<(RawIngestEnvelope, Result<OfferDecisionEnvelope, Error>)>) {
                     guard nextIndex < toAnalyze.count else { return }
                     let env = toAnalyze[nextIndex]
                     nextIndex += 1
                     group.addTask {
+                        let ocrHint = env.precomputedOCR?.ocrText ?? env.document?.combinedOCRText ?? ""
+                        let activeDeals = await retriever.retrieveTopCandidates(
+                            sender: env.resolvedSender,
+                            text: env.text,
+                            ocrText: ocrHint,
+                            receivedAt: env.receivedAt,
+                            limit: 4
+                        )
                         let input = DealAnalysisInput(
                             sender: env.resolvedSender,
                             text: env.text,
                             imageURLs: env.imageURLs,
                             receivedAt: env.receivedAt,
                             sourceKind: env.sourceKind,
+                            channelProfile: env.channelProfile,
                             sourceMessageID: env.sourceMessageID,
                             userHint: env.userHint,
-                            document: env.document
+                            document: env.document,
+                            activeDealContexts: activeDeals
                         )
                         do {
-                            let res = try await pipeline.analyze(input: input, settings: settings, precomputedOCR: env.precomputedOCR)
+                            let res = try await pipeline.decide(
+                                input: input,
+                                activeDeals: activeDeals,
+                                scope: .automatic,
+                                settings: settings,
+                                overrideMode: nil,
+                                precomputedOCR: env.precomputedOCR
+                            )
                             return (env, .success(res))
                         } catch {
                             return (env, .failure(error))
@@ -459,7 +487,7 @@ public extension IngestionEngine {
                         failedCount += 1
                         consecutiveFailures += 1
                     }
-                    let committed = await commitExtraction(result, for: env)
+                    let committed = await commitDecision(result, for: env)
                     if committed.found { foundCount += 1 }
 
                     let now = Date()
@@ -508,6 +536,7 @@ public extension IngestionEngine {
         }
 
         let pipeline = self.aiPipeline
+        let retriever = ActiveDealContextRetriever(repository: repository)
         let maxConcurrency: Int = switch settings.aiEngineMode {
         case .appleOnDevice: 2
         case .applePCC: 3
@@ -519,23 +548,37 @@ public extension IngestionEngine {
         var stillFailedCount = 0
         var completedCount = 0
 
-        await withTaskGroup(of: (ScanLogEntry, Result<DealAnalysisResult, Error>).self) { group in
+        await withTaskGroup(of: (ScanLogEntry, Result<OfferDecisionEnvelope, Error>).self) { group in
             var nextIdx = 0
-            func enqueueNext(into group: inout TaskGroup<(ScanLogEntry, Result<DealAnalysisResult, Error>)>) {
+            func enqueueNext(into group: inout TaskGroup<(ScanLogEntry, Result<OfferDecisionEnvelope, Error>)>) {
                 guard nextIdx < targets.count else { return }
                 let entry = targets[nextIdx]
                 nextIdx += 1
-                let input = DealAnalysisInput(
-                    sender: entry.sender,
-                    text: entry.rawText,
-                    imageURLs: entry.imageFilePaths.map { URL(fileURLWithPath: $0) },
-                    receivedAt: entry.effectiveMessageDate,
-                    sourceKind: entry.sourceKind,
-                    sourceMessageID: entry.sourceMessageID
-                )
                 group.addTask {
+                    let activeDeals = await retriever.retrieveTopCandidates(
+                        sender: entry.sender,
+                        text: entry.rawText,
+                        receivedAt: entry.effectiveMessageDate,
+                        limit: 4
+                    )
+                    let input = DealAnalysisInput(
+                        sender: entry.sender,
+                        text: entry.rawText,
+                        imageURLs: entry.imageFilePaths.map { URL(fileURLWithPath: $0) },
+                        receivedAt: entry.effectiveMessageDate,
+                        sourceKind: entry.sourceKind,
+                        sourceMessageID: entry.sourceMessageID,
+                        activeDealContexts: activeDeals
+                    )
                     do {
-                        let res = try await pipeline.analyze(input: input, settings: settings, skipStage1Triage: true)
+                        let res = try await pipeline.decide(
+                            input: input,
+                            activeDeals: activeDeals,
+                            scope: .automatic,
+                            settings: settings,
+                            overrideMode: nil,
+                            precomputedOCR: nil
+                        )
                         return (entry, .success(res))
                     } catch {
                         return (entry, .failure(error))
@@ -551,13 +594,18 @@ public extension IngestionEngine {
                 completedCount += 1
                 var updated = entry
                 switch outcome {
-                case .success(let result):
+                case .success(let decisionEnvelope):
                     resolvedCount += 1
-                    updated.aiReason = result.reason
                     updated.errorMessage = nil
-                    updated.providerName = result.providerName
-                    updated.validationTrace = result.validationTrace
-                    if result.isDeal {
+                    updated.providerName = decisionEnvelope.providerName
+                    updated.routingTier = decisionEnvelope.routingTier
+                    updated.validationTrace = decisionEnvelope.validationTrace
+                    updated.stateAction = decisionEnvelope.decision.actionKind
+
+                    if case .reject(_, let reason) = decisionEnvelope.decision {
+                        updated.aiReason = reason
+                        updated.outcome = .notDeal
+                    } else {
                         let envelope = RawIngestEnvelope(
                             sender: entry.sender,
                             text: entry.rawText,
@@ -569,8 +617,6 @@ public extension IngestionEngine {
                         let retryOptions = IngestOptions(
                             enableURLMetadataEnrichment: false,
                             enableMultiOfferSplit: false,
-                            enableStateMachine: false,
-                            enableGrayZoneJudge: true,
                             enableFeedbackMemory: false,
                             duplicatePolicy: .mergeIntoExisting,
                             persistAttachments: true,
@@ -578,26 +624,22 @@ public extension IngestionEngine {
                             skipStage1Triage: true,
                             mutationOrigin: .localIngestion,
                             notifyUser: false,
-                            fallbackProviderName: result.providerName
+                            fallbackProviderName: decisionEnvelope.providerName
                         )
-                        let ingested = await persistAnalyzedResults(
-                            [result],
+                        let ingested = await commitDecisions(
+                            [decisionEnvelope],
                             envelope: envelope,
                             persistedImagePaths: entry.imageFilePaths,
                             settings: settings,
                             options: retryOptions
                         )
                         newlyFoundCount += ingested.insertedDeals.count
-                        updated.aiReason = ingested.logReason.isEmpty ? result.reason : ingested.logReason
+                        updated.aiReason = ingested.logReason.isEmpty ? decisionEnvelope.asDealAnalysisResult.reason : ingested.logReason
                         updated.linkedDealID = ingested.primaryLinkedDealID
-                        updated.stateAction = ingested.insertedDeals.isEmpty ? .mergeInto : .createNew
                         if !ingested.persistedImagePaths.isEmpty {
                             updated.imageFilePaths = ingested.persistedImagePaths
                         }
                         updated.outcome = .archived
-                    } else {
-                        updated.stateAction = .reject
-                        updated.outcome = .notDeal
                     }
                     try? await repository.upsertScanLog(updated)
 

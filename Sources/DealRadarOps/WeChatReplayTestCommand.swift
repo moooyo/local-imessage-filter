@@ -338,9 +338,10 @@ extension DealRadarOpsMain {
                     )
                     do {
                         let useMulti = !paths.isEmpty || bundle.messages.count > 1 || bundle.formattedForAI.count >= 120
-                        let res = useMulti
-                            ? try await analyzer.analyzeMultiple(input: input, settings: settingsSnap)
-                            : [try await analyzer.analyze(input: input, settings: settingsSnap, skipStage1Triage: true)]
+                        let decisions = useMulti
+                            ? try await analyzer.decideMultiple(input: input, activeDealsProvider: { _, _ in [] }, settings: settingsSnap)
+                            : [try await analyzer.decide(input: input, activeDeals: [], scope: .automatic, settings: settingsSnap)]
+                        let res = decisions.map(\.asDealAnalysisResult)
                         return .extractionCompleted(bundle: bundle, results: res, error: nil)
                     } catch {
                         return .extractionCompleted(bundle: bundle, results: [], error: error.localizedDescription)
@@ -778,7 +779,7 @@ extension DealRadarOpsMain {
                     active += 1
                     s2Group.addTask {
                         do {
-                            let res = try await analyzer.analyze(input: item.input, settings: settingsSnap, skipStage1Triage: true)
+                            let res = try await analyzer.decide(input: item.input, activeDeals: [], scope: .automatic, settings: settingsSnap).asDealAnalysisResult
                             return (item.tag, item.sender, item.input, .success(res))
                         } catch {
                             return (item.tag, item.sender, item.input, .failure(error))
@@ -831,7 +832,7 @@ extension DealRadarOpsMain {
             print("    Stage-1 Triage: \(String(describing: triage))")
             let input = DealAnalysisInput(sender: m.talkerDisplayName, text: txt, receivedAt: m.createTime, sourceKind: .wechat, sourceMessageID: m.sourceMessageID)
             do {
-                let res = try await analyzer.analyze(input: input, settings: settings, skipStage1Triage: true)
+                let res = try await analyzer.decide(input: input, activeDeals: [], scope: .automatic, settings: settings).asDealAnalysisResult
                 print("    Stage-2 Result: isDeal=\(res.isDeal) | issuer=\(res.issuerName) | title=\(res.title) | conf=\(res.confidence) | reason=\(res.reason)")
             } catch {
                 print("    Stage-2 ERROR: \(error.localizedDescription)")
@@ -1054,7 +1055,7 @@ extension DealRadarOpsMain {
                 sourceMessageID: entry.sourceMessageID
             )
             do {
-                let results = try await ai.analyzeMultiple(input: input, settings: settings)
+                let results = try await ai.decideMultiple(input: input, activeDealsProvider: { _, _ in [] }, settings: settings).map(\.asDealAnalysisResult)
                 let positives = results.filter(\.isDeal)
                 if positives.isEmpty {
                     rejectedCount += 1
@@ -1202,7 +1203,7 @@ extension DealRadarOpsMain {
                 sourceMessageID: deal.sourceMessageID
             )
             do {
-                let res = try await ai.analyze(input: input, settings: settings, skipStage1Triage: true)
+                let res = try await ai.decide(input: input, activeDeals: [], scope: .automatic, settings: settings).asDealAnalysisResult
                 if !res.isDeal {
                     print("  [REJECT] \(deal.domain.rawValue)/\(deal.issuerName)「\(deal.title)」 ==> NOT DEAL (\(res.reason))")
                     if apply {

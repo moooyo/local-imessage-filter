@@ -80,7 +80,6 @@ extension DealStore {
         let options = IngestOptions(
             enableURLMetadataEnrichment: false,
             enableMultiOfferSplit: false,
-            enableGrayZoneJudge: true,
             enableFeedbackMemory: true,
             duplicatePolicy: .mergeIntoExisting,
             persistAttachments: true,

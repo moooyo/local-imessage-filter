@@ -51,6 +51,7 @@ public enum OfferStateMachine {
     public static func decide(
         input: DealAnalysisInput,
         activeDeals: [ActiveDealContextCard],
+        scope: OfferDecisionScope = .automatic,
         ocrText: String,
         detectedQRCodes: [DetectedQRCode],
         facts: GroundedMessageFacts,
@@ -62,17 +63,98 @@ public enum OfferStateMachine {
     ) async throws -> OfferDecisionEnvelope {
         let topology = StateExecutionTopology.recommended(for: settings, mode: activeMode)
         let tier: RoutingTier = (activeMode == .appleOnDevice) ? .tier1Edge : .tier2Cloud
+        let activeBackend: any AIInferenceBackend = switch activeMode {
+        case .appleOnDevice: appleOnDeviceBackend
+        case .applePCC: applePCCBackend
+        case .cloudAPI: cloudBackend
+        }
+        let providerLabel: String = switch activeMode {
+        case .appleOnDevice: "本机 Apple AI · StateMachine"
+        case .applePCC: "Apple 私有云计算 · StateMachine"
+        case .cloudAPI:
+            settings.isLocalOrLANEndpoint
+                ? "局域网 AI · \(settings.cloudModel)"
+                : "\(settings.cloudProvider.displayName) · \(settings.cloudModel)"
+        }
+
+        // Targeted progress extraction: user explicitly opened a tracked campaign and pasted text/screenshot.
+        // Skip the 5-way StateRouter and run Stage-B progress extraction directly against `targetCard`.
+        if case .targetedProgress(let targetCard) = scope {
+            let snapshot = try await extractProgressSnapshot(
+                input: input,
+                target: targetCard,
+                ocrText: ocrText,
+                routerConfidence: 1.0,
+                settings: settings,
+                backend: activeBackend
+            )
+            let rawEnvelope = OfferDecisionEnvelope(
+                decision: .progressUpdate(
+                    targetDealID: targetCard.dealID,
+                    targetAlias: targetCard.alias,
+                    snapshot: snapshot
+                ),
+                routingTier: tier,
+                executionTopology: topology,
+                confidence: snapshot.confidence,
+                providerName: providerLabel
+            )
+            return StateTransitionGuardStage.apply(
+                to: rawEnvelope,
+                input: input,
+                facts: facts,
+                activeDeals: activeDeals.isEmpty ? [targetCard] : activeDeals
+            )
+        }
 
         // Tier 0 (<1ms, 0 tokens): pure transaction/balance alerts without progress cues reject immediately.
-        if input.imageURLs.isEmpty
+        if input.channelProfile.enablesPureTransactionShortCircuit
+            && input.imageURLs.isEmpty
             && facts.isPureTransaction
             && !containsExplicitCampaignProgressCue(in: input.text) {
+            OfferIntelligenceEngine.currentRecorder?.record(.pureTransactionShortCircuit(input: input))
             return OfferDecisionEnvelope(
                 decision: .reject(intent: "other_noise", reason: "普通消费/交易变动提醒，无优惠或活动信息"),
                 routingTier: .tier0Deterministic,
                 executionTopology: topology,
                 confidence: 0.99,
                 providerName: "Tier-0 Deterministic Guard"
+            )
+        }
+
+        // Universal fast path: when there are NO active deals retrieved, skip StateRouter / single-pass router
+        // bloat and run focused single-offer extraction directly across both local and public cloud backends.
+        if activeDeals.isEmpty {
+            let analyzed = try await activeBackend.analyzeSingle(
+                input: input,
+                ocrText: ocrText,
+                detectedQRCodes: detectedQRCodes,
+                facts: facts,
+                settings: settings,
+                skipStage1Triage: true
+            )
+            let rawEnvelope: OfferDecisionEnvelope = analyzed.isDeal
+                ? OfferDecisionEnvelope(
+                    decision: .createNew(offer: analyzed),
+                    routingTier: tier,
+                    executionTopology: topology,
+                    confidence: analyzed.confidence,
+                    providerName: analyzed.providerName,
+                    validationTrace: analyzed.validationTrace
+                )
+                : OfferDecisionEnvelope(
+                    decision: .reject(intent: "other_noise", reason: analyzed.reason),
+                    routingTier: tier,
+                    executionTopology: topology,
+                    confidence: analyzed.confidence,
+                    providerName: analyzed.providerName,
+                    validationTrace: analyzed.validationTrace
+                )
+            return StateTransitionGuardStage.apply(
+                to: rawEnvelope,
+                input: input,
+                facts: facts,
+                activeDeals: activeDeals
             )
         }
 
@@ -139,36 +221,6 @@ public enum OfferStateMachine {
             settings.isLocalOrLANEndpoint
                 ? "局域网 AI · \(settings.cloudModel)"
                 : "\(settings.cloudProvider.displayName) · \(settings.cloudModel)"
-        }
-
-        // Fast path: when there are NO active deals retrieved, skip StateRouter and run single extraction directly!
-        if activeDeals.isEmpty {
-            let analyzed = try await backend.analyzeSingle(
-                input: input,
-                ocrText: ocrText,
-                detectedQRCodes: detectedQRCodes,
-                facts: facts,
-                settings: settings,
-                skipStage1Triage: true
-            )
-            if !analyzed.isDeal {
-                return OfferDecisionEnvelope(
-                    decision: .reject(intent: "other_noise", reason: analyzed.reason),
-                    routingTier: tier,
-                    executionTopology: .twoStageLocal,
-                    confidence: analyzed.confidence,
-                    providerName: analyzed.providerName,
-                    validationTrace: analyzed.validationTrace
-                )
-            }
-            return OfferDecisionEnvelope(
-                decision: .createNew(offer: analyzed),
-                routingTier: tier,
-                executionTopology: .twoStageLocal,
-                confidence: analyzed.confidence,
-                providerName: analyzed.providerName,
-                validationTrace: analyzed.validationTrace
-            )
         }
 
         // Stage A: Compact ~60-token StateRouter
@@ -978,21 +1030,34 @@ public enum OfferStateMachine {
             )
 
         case .progressUpdate:
-            let targetID = byAlias[alias]?.dealID ?? UUID()
+            let targetCard = byAlias[alias]
+            let targetID = targetCard?.dealID ?? UUID()
             let hasDelta = payload.progressDelta != nil && payload.progressCurrentValue == nil
-            let snapshot = OfferProgressSnapshot(
-                kind: hasDelta ? .delta : .checkpoint,
+            let rawProgress = ProgressUpdateResult(
                 currentValue: payload.progressCurrentValue.flatMap { $0 >= 0 ? $0 : nil },
-                signedDelta: payload.progressDelta,
                 targetValue: payload.progressTargetValue.flatMap { $0 > 0 ? $0 : nil },
                 isCompleted: payload.progressIsCompleted ?? false,
-                summaryNote: payload.progressNote ?? payload.reason ?? "",
+                summaryNote: payload.progressNote ?? payload.reason ?? ""
+            )
+            let resolvedTarget = rawProgress.targetValue ?? targetCard?.targetValue
+            let reconciled = hasDelta ? rawProgress : OfferIntelligenceEngine.reconcileProgressArithmetic(
+                parsed: rawProgress,
+                sourceText: "\(input.text)\n\(ocrText)",
+                effectiveTarget: resolvedTarget
+            )
+            let snapshot = OfferProgressSnapshot(
+                kind: hasDelta ? .delta : .checkpoint,
+                currentValue: reconciled.currentValue,
+                signedDelta: payload.progressDelta,
+                targetValue: reconciled.targetValue,
+                isCompleted: reconciled.isCompleted,
+                summaryNote: reconciled.summaryNote,
                 confidence: conf
             )
             return OfferDecisionEnvelope(
                 decision: .progressUpdate(
                     targetDealID: targetID,
-                    targetAlias: byAlias[alias]?.alias ?? alias,
+                    targetAlias: targetCard?.alias ?? alias,
                     snapshot: snapshot
                 ),
                 routingTier: .tier2Cloud,

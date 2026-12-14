@@ -27,20 +27,9 @@ private final class StubStatePipeline: OfferAIPipeline {
     func triageChunk(items: [(sender: String, text: String)], settings: AppSettings, overrideMode: AIEngineMode?, recallExamples: [UserFeedbackExample]) async -> TriageChunkOutcome {
         TriageChunkOutcome(results: items.map { _ in .success(true) })
     }
-    func analyze(input: DealAnalysisInput, settings: AppSettings, overrideMode: AIEngineMode?, skipStage1Triage: Bool, precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?) async throws -> DealAnalysisResult {
-        await counter.increment()
-        return DealAnalysisResult(isDeal: true, offerKind: .reward, confidence: stubbedEnvelope.confidence, reason: "stub", issuerName: "招商银行", domain: .bank, title: "Stub", benefitSummary: "Stub")
-    }
-    func analyzeMultiple(input: DealAnalysisInput, settings: AppSettings, overrideMode: AIEngineMode?, precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?) async throws -> [DealAnalysisResult] {
-        [try await analyze(input: input, settings: settings, overrideMode: overrideMode, skipStage1Triage: true, precomputedOCR: precomputedOCR)]
-    }
-    func decide(input: DealAnalysisInput, activeDeals: [ActiveDealContextCard], settings: AppSettings, overrideMode: AIEngineMode?, precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?) async throws -> OfferDecisionEnvelope {
+    func decide(input: DealAnalysisInput, activeDeals: [ActiveDealContextCard], scope: OfferDecisionScope, settings: AppSettings, overrideMode: AIEngineMode?, precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?) async throws -> OfferDecisionEnvelope {
         await counter.increment()
         return stubbedEnvelope
-    }
-    func judgeSameOffer(candidate: DealItem, existing: DealItem, settings: AppSettings) async -> Bool { false }
-    func analyzeProgressUpdate(campaign: DealItem, text: String, imageURLs: [URL], settings: AppSettings) async throws -> ProgressUpdateResult {
-        ProgressUpdateResult()
     }
     func analyzeMileageSnapshot(account: MileageAccount, text: String, interceptedJSONBlobs: [String], imageURLs: [URL], settings: AppSettings) async -> ParsedMileageSnapshot {
         ParsedMileageSnapshot()
@@ -464,5 +453,156 @@ struct DealRadarM3StateMachineTests {
 
         let selfCheck = EvalScorer.runStateMachineSelfCheck(cases: cases)
         #expect(selfCheck.passed, "Self-check issues: \(selfCheck.issues)")
+    }
+
+    @Test("Unified single-track ingest routes manualQuickImport .mergeInto to duplicatePairs and commits heterogeneous multi-card decisions")
+    func unifiedSingleTrackQuickImportDuplicateAndMultiCardDecisions() async throws {
+        let (repo, dir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let now = Date()
+        let existingCampaign = DealItem(
+            offerKind: .campaign,
+            campaign: CampaignDetails(
+                recurrence: .monthly,
+                progressUnit: .cny,
+                currentValue: 4000,
+                targetValue: 20_000,
+                rewardDescription: "100元刷卡金"
+            ),
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "招行12月消费满2万返100元",
+            benefitSummary: "满2万返100元刷卡金",
+            sourceKind: .messages,
+            sender: "95555",
+            rawText: "【招商银行】12月消费满2万元返100元刷卡金",
+            discoveredAt: now.addingTimeInterval(-86_400)
+        )
+        _ = try await repo.upsertLocalDeal(existingCampaign, origin: .localIngestion)
+
+        // 1. manualQuickImport (`.reportDuplicate`) converts state-machine `.mergeInto` into duplicatePairs without mutating DB.
+        let mergeFallback = DealAnalysisResult(
+            isDeal: true,
+            offerKind: .campaign,
+            confidence: 0.94,
+            reason: "与已有活动相同",
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "招行12月刷2万送100",
+            benefitSummary: "满2万返100元",
+            providerName: "Stub"
+        )
+        let mergeStub = StubStatePipeline(stubbedEnvelope: OfferDecisionEnvelope(
+            decision: .mergeInto(
+                targetDealID: existingCampaign.id,
+                targetAlias: "D1",
+                delta: OfferMergeDelta(note: "微信群复述同一活动"),
+                fallbackOffer: mergeFallback
+            ),
+            routingTier: .tier1Edge,
+            executionTopology: .twoStageLocal,
+            confidence: 0.94,
+            providerName: "Stub"
+        ))
+        let quickEngine = IngestionEngine(repository: repo, aiPipeline: mergeStub)
+        let quickOutcome = try await quickEngine.ingest(
+            RawIngestEnvelope(
+                sender: "手动录入",
+                text: "招行12月刷2万送100刷卡金",
+                receivedAt: now,
+                sourceKind: .manualPaste
+            ),
+            settings: AppSettings(),
+            options: .manualQuickImport,
+            now: now
+        )
+        #expect(quickOutcome.insertedDeals.isEmpty)
+        #expect(quickOutcome.mergedDeals.isEmpty)
+        #expect(quickOutcome.duplicateMatches.count == 1)
+        #expect(quickOutcome.duplicatePairs.count == 1)
+        #expect(quickOutcome.duplicatePairs.first?.existing.id == existingCampaign.id)
+
+        // 2. Heterogeneous multi-card commit: Card 1 creates a new ICBC reward while Card 2 updates CMB campaign progress.
+        final class MultiCardStubPipeline: OfferAIPipeline {
+            let targetCampaignID: UUID
+            init(targetCampaignID: UUID) { self.targetCampaignID = targetCampaignID }
+            func checkAppleAIAvailability() -> AppleAIAvailabilityStatus { .unavailable(reason: "stub") }
+            func isApplePCCAvailable() -> Bool { false }
+            func testCloudConnection(settings: AppSettings, apiKey: String) async throws -> String { "OK" }
+            func extractOCRAndQRCodes(from imageURLs: [URL]) async -> (ocrText: String, qrCodes: [DetectedQRCode]) { ("", []) }
+            func triageChunk(items: [(sender: String, text: String)], settings: AppSettings, overrideMode: AIEngineMode?, recallExamples: [UserFeedbackExample]) async -> TriageChunkOutcome {
+                TriageChunkOutcome(results: items.map { _ in .success(true) })
+            }
+            func decide(input: DealAnalysisInput, activeDeals: [ActiveDealContextCard], scope: OfferDecisionScope, settings: AppSettings, overrideMode: AIEngineMode?, precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?) async throws -> OfferDecisionEnvelope {
+                OfferDecisionEnvelope(decision: .reject(intent: "other_noise", reason: "unused"), routingTier: .tier1Edge, executionTopology: .twoStageLocal, confidence: 0.5, providerName: "Stub")
+            }
+            func decideMultiple(input: DealAnalysisInput, activeDealsProvider: @escaping @Sendable (DealAnalysisInput, String) async -> [ActiveDealContextCard], settings: AppSettings, overrideMode: AIEngineMode?, precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?) async throws -> [OfferDecisionEnvelope] {
+                let card2Input = DealAnalysisInput(
+                    sender: input.sender,
+                    text: "招商银行12月消费满2万已累计15000元",
+                    receivedAt: input.receivedAt,
+                    sourceKind: input.sourceKind
+                )
+                let retrieved = await activeDealsProvider(card2Input, "")
+                let expectedID = self.targetCampaignID
+                #expect(retrieved.contains(where: { $0.dealID == expectedID }))
+                let icbcOffer = DealAnalysisResult(
+                    isDeal: true,
+                    offerKind: .reward,
+                    confidence: 0.95,
+                    reason: "工行新立减金",
+                    issuerName: "中国工商银行",
+                    domain: .bank,
+                    title: "工行微信立减金20元",
+                    benefitSummary: "满100立减20元",
+                    providerName: "MultiStub"
+                )
+                return [
+                    OfferDecisionEnvelope(
+                        decision: .createNew(offer: icbcOffer),
+                        routingTier: .tier2Cloud,
+                        executionTopology: .twoStageLocal,
+                        confidence: 0.95,
+                        providerName: "MultiStub"
+                    ),
+                    OfferDecisionEnvelope(
+                        decision: .progressUpdate(
+                            targetDealID: targetCampaignID,
+                            targetAlias: "D1",
+                            snapshot: OfferProgressSnapshot(kind: .checkpoint, currentValue: 15_000, targetValue: 20_000, isCompleted: false, summaryNote: "已累计消费15000元", confidence: 0.93)
+                        ),
+                        routingTier: .tier2Cloud,
+                        executionTopology: .twoStageLocal,
+                        confidence: 0.93,
+                        providerName: "MultiStub"
+                    )
+                ]
+            }
+            func analyzeMileageSnapshot(account: MileageAccount, text: String, interceptedJSONBlobs: [String], imageURLs: [URL], settings: AppSettings) async -> ParsedMileageSnapshot { ParsedMileageSnapshot() }
+            func replayFinalize(snapshot: RawExtractionSnapshot, settings: AppSettings, policy: PostValidationPolicy) -> DealAnalysisResult {
+                DealAnalysisResult(isDeal: false, offerKind: .reward, confidence: 0, reason: "", issuerName: "", domain: .bank, title: "", benefitSummary: "")
+            }
+        }
+
+        let multiEngine = IngestionEngine(repository: repo, aiPipeline: MultiCardStubPipeline(targetCampaignID: existingCampaign.id))
+        let multiOutcome = try await multiEngine.ingest(
+            RawIngestEnvelope(
+                sender: "羊毛群",
+                text: "1. 工行满100立减20元\n2. 招商银行12月消费满2万已累计15000元",
+                receivedAt: now,
+                sourceKind: .wechat,
+                sourceMessageID: "wx:multi-hetero-1"
+            ),
+            settings: AppSettings(),
+            options: .wechatBundle,
+            now: now
+        )
+        #expect(multiOutcome.insertedDeals.count == 1)
+        #expect(multiOutcome.insertedDeals.first?.issuerName == "中国工商银行")
+        #expect(multiOutcome.mergedDeals.count == 1)
+        #expect(multiOutcome.mergedDeals.first?.id == existingCampaign.id)
+        #expect(multiOutcome.mergedDeals.first?.campaign?.currentValue == 15_000)
+        #expect(multiOutcome.scanLogEntry?.outcome == ScanOutcome.archived)
     }
 }

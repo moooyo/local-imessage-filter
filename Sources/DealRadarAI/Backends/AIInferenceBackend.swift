@@ -29,12 +29,6 @@ public protocol AIInferenceBackend: Sendable {
         settings: AppSettings
     ) async throws -> (cards: [(issuer: String, title: String, details: String)], fallbackSegments: [String])
 
-    func judgeSameOffer(
-        instructions: String,
-        prompt: String,
-        settings: AppSettings
-    ) async throws -> Bool
-
     func analyzeProgress(
         instructions: String,
         promptBody: String,

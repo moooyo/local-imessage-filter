@@ -9,34 +9,29 @@ import Testing
 /// Deterministic in-memory mock proving `IngestionEngine` and `MileageOperationsService`
 /// run completely decoupled from `DealRadarAI`, Vision, FoundationModels, Keychain, and HTTP.
 private actor MockPipelineRecorder {
-    var analyzeCalls: Int = 0
-    var analyzeMultipleCalls: Int = 0
-    var grayZoneJudgeCalls: Int = 0
-    var progressCalls: Int = 0
+    var decideCalls: Int = 0
+    var decideMultipleCalls: Int = 0
+    var targetedProgressCalls: Int = 0
     var mileageCalls: Int = 0
 
-    func recordAnalyze() { analyzeCalls += 1 }
-    func recordAnalyzeMultiple() { analyzeMultipleCalls += 1 }
-    func recordGrayZoneJudge() { grayZoneJudgeCalls += 1 }
-    func recordProgress() { progressCalls += 1 }
+    func recordDecide() { decideCalls += 1 }
+    func recordDecideMultiple() { decideMultipleCalls += 1 }
+    func recordTargetedProgress() { targetedProgressCalls += 1 }
     func recordMileage() { mileageCalls += 1 }
 }
 
 private final class MockOfferAIPipeline: OfferAIPipeline {
     let recorder = MockPipelineRecorder()
     let stubbedResult: DealAnalysisResult
-    let stubbedGrayZoneVerdict: Bool
     let stubbedProgress: ProgressUpdateResult
     let stubbedMileage: ParsedMileageSnapshot
 
     init(
         stubbedResult: DealAnalysisResult,
-        stubbedGrayZoneVerdict: Bool = false,
         stubbedProgress: ProgressUpdateResult = ProgressUpdateResult(currentValue: 12_000, targetValue: 20_000, isCompleted: false, summaryNote: "已刷 12,000 元"),
         stubbedMileage: ParsedMileageSnapshot = ParsedMileageSnapshot(tierName: "金卡", availableBalance: 66_800, qualifyingSegments: 14, summaryNote: "Mock 里程快照")
     ) {
         self.stubbedResult = stubbedResult
-        self.stubbedGrayZoneVerdict = stubbedGrayZoneVerdict
         self.stubbedProgress = stubbedProgress
         self.stubbedMileage = stubbedMileage
     }
@@ -64,44 +59,57 @@ private final class MockOfferAIPipeline: OfferAIPipeline {
         TriageChunkOutcome(results: items.map { _ in .success(true) })
     }
 
-    func analyze(
+    func decide(
         input: DealAnalysisInput,
-        settings: AppSettings,
-        overrideMode: AIEngineMode?,
-        skipStage1Triage: Bool,
-        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
-    ) async throws -> DealAnalysisResult {
-        await recorder.recordAnalyze()
-        return stubbedResult
-    }
-
-    func analyzeMultiple(
-        input: DealAnalysisInput,
+        activeDeals: [ActiveDealContextCard],
+        scope: OfferDecisionScope,
         settings: AppSettings,
         overrideMode: AIEngineMode?,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
-    ) async throws -> [DealAnalysisResult] {
-        await recorder.recordAnalyzeMultiple()
-        return [stubbedResult]
+    ) async throws -> OfferDecisionEnvelope {
+        if case .targetedProgress(let target) = scope {
+            await recorder.recordTargetedProgress()
+            return OfferDecisionEnvelope(
+                decision: .progressUpdate(
+                    targetDealID: target.dealID,
+                    targetAlias: target.alias,
+                    snapshot: OfferProgressSnapshot(
+                        kind: .checkpoint,
+                        currentValue: stubbedProgress.currentValue,
+                        targetValue: stubbedProgress.targetValue,
+                        isCompleted: stubbedProgress.isCompleted,
+                        summaryNote: stubbedProgress.summaryNote,
+                        confidence: 0.96
+                    )
+                ),
+                routingTier: .tier1Edge,
+                executionTopology: .twoStageLocal,
+                confidence: 0.96,
+                providerName: "MockPipeline"
+            )
+        }
+        await recorder.recordDecide()
+        return OfferDecisionEnvelope(
+            decision: stubbedResult.isDeal
+                ? .createNew(offer: stubbedResult)
+                : .reject(intent: "other_noise", reason: stubbedResult.reason),
+            routingTier: .tier1Edge,
+            executionTopology: .twoStageLocal,
+            confidence: stubbedResult.confidence,
+            providerName: stubbedResult.providerName
+        )
     }
 
-    func judgeSameOffer(
-        candidate: DealItem,
-        existing: DealItem,
-        settings: AppSettings
-    ) async -> Bool {
-        await recorder.recordGrayZoneJudge()
-        return stubbedGrayZoneVerdict
-    }
-
-    func analyzeProgressUpdate(
-        campaign: DealItem,
-        text: String,
-        imageURLs: [URL],
-        settings: AppSettings
-    ) async throws -> ProgressUpdateResult {
-        await recorder.recordProgress()
-        return stubbedProgress
+    func decideMultiple(
+        input: DealAnalysisInput,
+        activeDealsProvider: @escaping @Sendable (DealAnalysisInput, String) async -> [ActiveDealContextCard],
+        settings: AppSettings,
+        overrideMode: AIEngineMode?,
+        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
+    ) async throws -> [OfferDecisionEnvelope] {
+        await recorder.recordDecideMultiple()
+        let active = await activeDealsProvider(input, precomputedOCR?.ocrText ?? "")
+        return [try await decide(input: input, activeDeals: active, scope: .automatic, settings: settings, overrideMode: overrideMode, precomputedOCR: precomputedOCR)]
     }
 
     func analyzeMileageSnapshot(
@@ -176,9 +184,9 @@ struct DealRadarM1DecouplingTests {
         let outcome = try await engine.ingest(envelope, settings: settings, options: .liveMessages)
         #expect(outcome.insertedDeals.count == 1)
         let inserted = try #require(outcome.insertedDeals.first)
-        #expect(await mockPipeline.recorder.analyzeCalls == 1)
+        #expect(await mockPipeline.recorder.decideCalls == 1)
 
-        // 2. Append progress via MockOfferAIPipeline
+        // 2. Append progress via MockOfferAIPipeline (targetedProgress scope inside decide)
         let (parsedProgress, reachedTarget) = try await engine.analyzeAndApplyProgressUpdate(
             dealID: inserted.id,
             text: "已累计消费 12000 元",
@@ -187,7 +195,7 @@ struct DealRadarM1DecouplingTests {
         )
         #expect(parsedProgress.currentValue == 12_000)
         #expect(reachedTarget == false)
-        #expect(await mockPipeline.recorder.progressCalls == 1)
+        #expect(await mockPipeline.recorder.targetedProgressCalls == 1)
 
         // 3. Re-analyze preserves event-sourced progress ledger
         let (reanalyzed, _) = try await engine.reanalyzeDeal(
@@ -195,7 +203,7 @@ struct DealRadarM1DecouplingTests {
             settings: settings
         )
         #expect(reanalyzed.campaign?.currentValue == 12_000)
-        #expect(await mockPipeline.recorder.analyzeCalls == 2)
+        #expect(await mockPipeline.recorder.decideCalls == 2)
     }
 
     @Test("MileageOperationsService runs snapshot analysis purely through MockOfferAIPipeline")
@@ -463,17 +471,18 @@ struct DealRadarM1DecouplingTests {
                 })
             }
 
-            func analyze(
+            func decide(
                 input: DealAnalysisInput,
+                activeDeals: [ActiveDealContextCard],
+                scope: OfferDecisionScope,
                 settings: AppSettings,
                 overrideMode: AIEngineMode?,
-                skipStage1Triage: Bool,
                 precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
-            ) async throws -> DealAnalysisResult {
+            ) async throws -> OfferDecisionEnvelope {
                 if input.text.contains("满5000返50"), await state.consumeFailFirst() {
                     throw NSError(domain: "BatchMock", code: 503, userInfo: [NSLocalizedDescriptionKey: "Temporary 503"])
                 }
-                return DealAnalysisResult(
+                let offer = DealAnalysisResult(
                     isDeal: true,
                     offerKind: .reward,
                     confidence: 0.95,
@@ -484,18 +493,15 @@ struct DealRadarM1DecouplingTests {
                     benefitSummary: input.text.contains("平安") ? "满200立减25元" : "满5000返50元",
                     providerName: "BatchMock"
                 )
+                return OfferDecisionEnvelope(
+                    decision: .createNew(offer: offer),
+                    routingTier: .tier2Cloud,
+                    executionTopology: .twoStageLocal,
+                    confidence: offer.confidence,
+                    providerName: offer.providerName
+                )
             }
 
-            func analyzeMultiple(
-                input: DealAnalysisInput,
-                settings: AppSettings,
-                overrideMode: AIEngineMode?,
-                precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
-            ) async throws -> [DealAnalysisResult] { [] }
-            func judgeSameOffer(candidate: DealItem, existing: DealItem, settings: AppSettings) async -> Bool { false }
-            func analyzeProgressUpdate(campaign: DealItem, text: String, imageURLs: [URL], settings: AppSettings) async throws -> ProgressUpdateResult {
-                ProgressUpdateResult(currentValue: nil, targetValue: nil, isCompleted: false, summaryNote: "")
-            }
             func analyzeMileageSnapshot(account: MileageAccount, text: String, interceptedJSONBlobs: [String], imageURLs: [URL], settings: AppSettings) async -> ParsedMileageSnapshot {
                 ParsedMileageSnapshot()
             }
@@ -605,18 +611,19 @@ struct DealRadarM1DecouplingTests {
                 })
             }
 
-            func analyze(
+            func decide(
                 input: DealAnalysisInput,
+                activeDeals: [ActiveDealContextCard],
+                scope: OfferDecisionScope,
                 settings: AppSettings,
                 overrideMode: AIEngineMode?,
-                skipStage1Triage: Bool,
                 precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
-            ) async throws -> DealAnalysisResult {
+            ) async throws -> OfferDecisionEnvelope {
                 if input.text.contains("触发失败") {
                     throw NSError(domain: "WXMock", code: 502, userInfo: [NSLocalizedDescriptionKey: "Gateway 502"])
                 }
                 let isBocom = input.text.contains("交通银行")
-                return DealAnalysisResult(
+                let offer = DealAnalysisResult(
                     isDeal: true,
                     offerKind: .reward,
                     confidence: 0.94,
@@ -627,21 +634,15 @@ struct DealRadarM1DecouplingTests {
                     benefitSummary: isBocom ? "满100立减20元" : "满500返30元",
                     providerName: "WXMock"
                 )
+                return OfferDecisionEnvelope(
+                    decision: .createNew(offer: offer),
+                    routingTier: .tier2Cloud,
+                    executionTopology: .twoStageLocal,
+                    confidence: offer.confidence,
+                    providerName: offer.providerName
+                )
             }
 
-            func analyzeMultiple(
-                input: DealAnalysisInput,
-                settings: AppSettings,
-                overrideMode: AIEngineMode?,
-                precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
-            ) async throws -> [DealAnalysisResult] {
-                [try await analyze(input: input, settings: settings, overrideMode: overrideMode, skipStage1Triage: true, precomputedOCR: precomputedOCR)]
-            }
-
-            func judgeSameOffer(candidate: DealItem, existing: DealItem, settings: AppSettings) async -> Bool { false }
-            func analyzeProgressUpdate(campaign: DealItem, text: String, imageURLs: [URL], settings: AppSettings) async throws -> ProgressUpdateResult {
-                ProgressUpdateResult(currentValue: nil, targetValue: nil, isCompleted: false, summaryNote: "")
-            }
             func analyzeMileageSnapshot(account: MileageAccount, text: String, interceptedJSONBlobs: [String], imageURLs: [URL], settings: AppSettings) async -> ParsedMileageSnapshot {
                 ParsedMileageSnapshot()
             }

@@ -53,6 +53,44 @@ public struct ActiveDealContextCard: Codable, Equatable, Hashable, Sendable {
         self.verifiedLinks = verifiedLinks
     }
 
+    /// Builds a compact `ActiveDealContextCard` from a persisted `DealItem`.
+    public init(alias: String, from deal: DealItem) {
+        let dateFmt = DateFormatter()
+        dateFmt.calendar = Calendar(identifier: .gregorian)
+        dateFmt.locale = Locale(identifier: "en_US_POSIX")
+        dateFmt.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        dateFmt.dateFormat = "yyyy-MM-dd"
+
+        let verifiedCodes = deal.actionEntries
+            .filter { ($0.kind == .couponCode || $0.kind == .passphrase) && $0.verifiedInSource && !$0.value.isEmpty }
+            .map(\.value)
+        let verifiedLinks = deal.actionEntries
+            .filter { ($0.kind == .link || $0.kind == .qrCode) && $0.verifiedInSource && !$0.value.isEmpty }
+            .map(\.value)
+        let lifecycleLabel: String = switch deal.lifecycle {
+        case .reward(let r): r.displayName
+        case .campaign(let c): c.displayName
+        }
+
+        self.init(
+            alias: alias,
+            dealID: deal.id,
+            issuerName: deal.issuerName,
+            domain: deal.domain,
+            offerKind: deal.offerKind,
+            title: deal.title,
+            benefitSummary: deal.benefitSummary,
+            lifecycleSummary: lifecycleLabel,
+            periodKey: deal.campaign?.periodKey,
+            progressUnit: deal.campaign?.progressUnit,
+            currentValue: deal.campaign?.currentValue,
+            targetValue: deal.campaign?.effectiveTarget,
+            expireDateISO: deal.expireTime.map { dateFmt.string(from: $0) },
+            verifiedCodes: verifiedCodes,
+            verifiedLinks: verifiedLinks
+        )
+    }
+
     /// Ultra-compact single-line prompt serialization (`<= 55` tokens per card, keeping 4 cards `<= 220` tokens).
     public var promptLine: String {
         let kindLabel = offerKind == .campaign ? "活动" : "权益"
@@ -133,6 +171,25 @@ public struct OfferProgressSnapshot: Codable, Equatable, Sendable {
         self.confidence = confidence
         self.requiresConfirmation = requiresConfirmation
     }
+
+    /// Converts this state-machine progress snapshot into the lightweight UI `ProgressUpdateResult`.
+    public var asProgressUpdateResult: ProgressUpdateResult {
+        ProgressUpdateResult(
+            currentValue: currentValue,
+            targetValue: targetValue,
+            isCompleted: isCompleted,
+            summaryNote: summaryNote
+        )
+    }
+}
+
+/// Controls how `OfferStateMachine.decide(...)` scopes its decision for an incoming input.
+public enum OfferDecisionScope: Equatable, Sendable {
+    /// Standard 5-way state machine routing over `activeDeals` (`D1..D4`).
+    case automatic
+    /// User explicitly invoked progress extraction on a specific tracked campaign (`D1`),
+    /// routing straight into Stage-B progress extraction without wasting a 5-way router call.
+    case targetedProgress(ActiveDealContextCard)
 }
 
 /// Canonical 5-way action kind for the unified Active-Deal RAG State Machine.
@@ -260,6 +317,59 @@ public struct OfferDecisionEnvelope: Sendable {
         self.providerName = providerName
         self.validationTrace = validationTrace
         self.downgradedFromAction = downgradedFromAction
+    }
+
+    /// Extracts the underlying `DealAnalysisResult` payload when present, or synthesizes a
+    /// non-deal rejection result for single-card callers (`reanalyzeDeal`, eval harnesses).
+    public var asDealAnalysisResult: DealAnalysisResult {
+        switch decision {
+        case .createNew(let offer):
+            return offer
+        case .mergeInto(_, _, _, let fallbackOffer):
+            return fallbackOffer
+        case .completeAndReward(_, _, let note, let newReward):
+            if let newReward {
+                return newReward
+            }
+            return DealAnalysisResult(
+                isDeal: false,
+                offerKind: .reward,
+                confidence: confidence,
+                reason: note,
+                issuerName: "",
+                domain: .bank,
+                title: "",
+                benefitSummary: "",
+                providerName: providerName,
+                validationTrace: validationTrace
+            )
+        case .progressUpdate(_, _, let snapshot):
+            return DealAnalysisResult(
+                isDeal: false,
+                offerKind: .campaign,
+                confidence: confidence,
+                reason: snapshot.summaryNote,
+                issuerName: "",
+                domain: .bank,
+                title: "",
+                benefitSummary: "",
+                providerName: providerName,
+                validationTrace: validationTrace
+            )
+        case .reject(_, let reason):
+            return DealAnalysisResult(
+                isDeal: false,
+                offerKind: .reward,
+                confidence: confidence,
+                reason: reason,
+                issuerName: "",
+                domain: .bank,
+                title: "",
+                benefitSummary: "",
+                providerName: providerName,
+                validationTrace: validationTrace
+            )
+        }
     }
 }
 

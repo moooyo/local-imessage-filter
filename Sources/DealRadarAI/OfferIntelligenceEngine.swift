@@ -156,11 +156,12 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         )
     }
 
-    // MARK: - Unified Active-Deal RAG State Machine (M3)
+    // MARK: - Unified Active-Deal RAG State Machine (Single-Card & Multi-Card)
 
     public func decide(
         input: DealAnalysisInput,
         activeDeals: [ActiveDealContextCard] = [],
+        scope: OfferDecisionScope = .automatic,
         settings: AppSettings,
         overrideMode: AIEngineMode? = nil,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
@@ -177,6 +178,7 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
             return try await cascade.decide(
                 input: input,
                 activeDeals: activeDeals,
+                scope: scope,
                 settings: settings,
                 overrideMode: nil,
                 precomputedOCR: precomputedOCR
@@ -201,6 +203,7 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         return try await OfferStateMachine.decide(
             input: input,
             activeDeals: effectiveActiveDeals,
+            scope: scope,
             ocrText: ocrText,
             detectedQRCodes: detectedQRCodes,
             facts: facts,
@@ -212,40 +215,13 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         )
     }
 
-    // MARK: - Single-Offer Analysis
-
-    public func analyze(
+    public func decideMultiple(
         input: DealAnalysisInput,
+        activeDealsProvider: @escaping @Sendable (DealAnalysisInput, String) async -> [ActiveDealContextCard],
         settings: AppSettings,
         overrideMode: AIEngineMode? = nil,
-        skipStage1Triage: Bool = true,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
-    ) async throws -> DealAnalysisResult {
-        // Zero-cost deterministic short-circuit for pure transaction/balance/credit-limit SMS.
-        if input.channelProfile.enablesPureTransactionShortCircuit
-            && input.imageURLs.isEmpty
-            && OfferGuardPredicates.isPureTransactionNotification(sender: input.sender, text: input.text) {
-            Self.currentRecorder?.record(.pureTransactionShortCircuit(input: input))
-            return DealAnalysisResult(
-                isDeal: false,
-                offerKind: .reward,
-                confidence: 0.99,
-                reason: "普通消费/交易变动提醒，无优惠或活动信息",
-                issuerName: "",
-                domain: .bank,
-                title: "",
-                benefitSummary: "",
-                conditions: [],
-                startTime: nil,
-                expireTime: nil,
-                rawTimeText: "",
-                actionEntries: [],
-                needsReview: false,
-                ocrText: "",
-                providerName: "Deterministic Transaction Guard"
-            )
-        }
-
+    ) async throws -> [OfferDecisionEnvelope] {
         if overrideMode == nil
             && settings.enableCascadeRouting
             && settings.aiEngineMode == .cloudAPI
@@ -255,58 +231,9 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
                 tier2Pipeline: self,
                 onDisagreement: executionConfig.onCascadeDisagreement
             )
-            return try await cascade.analyze(
+            return try await cascade.decideMultiple(
                 input: input,
-                settings: settings,
-                overrideMode: nil,
-                skipStage1Triage: skipStage1Triage,
-                precomputedOCR: precomputedOCR
-            )
-        }
-
-        let activeMode = resolveActiveMode(settings: settings, overrideMode: overrideMode, hasImages: !input.imageURLs.isEmpty)
-        let (ocrText, detectedQRCodes): (String, [DetectedQRCode])
-        if let precomputedOCR {
-            (ocrText, detectedQRCodes) = precomputedOCR
-        } else {
-            (ocrText, detectedQRCodes) = await extractOCRAndQRCodes(from: input.imageURLs)
-        }
-        let facts = GroundedMessageFacts.extract(
-            input: input,
-            ocrText: ocrText,
-            detectedQRCodes: detectedQRCodes,
-            precomputedIsPureTransaction: false
-        )
-
-        return try await backend(for: activeMode).analyzeSingle(
-            input: input,
-            ocrText: ocrText,
-            detectedQRCodes: detectedQRCodes,
-            facts: facts,
-            settings: settings,
-            skipStage1Triage: skipStage1Triage
-        )
-    }
-
-    // MARK: - Multi-Offer Analysis
-
-    public func analyzeMultiple(
-        input: DealAnalysisInput,
-        settings: AppSettings,
-        overrideMode: AIEngineMode? = nil,
-        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
-    ) async throws -> [DealAnalysisResult] {
-        if overrideMode == nil
-            && settings.enableCascadeRouting
-            && settings.aiEngineMode == .cloudAPI
-            && checkAppleAIAvailability().isAvailable {
-            let cascade = CascadeRoutingBackend(
-                tier1Pipeline: self,
-                tier2Pipeline: self,
-                onDisagreement: executionConfig.onCascadeDisagreement
-            )
-            return try await cascade.analyzeMultiple(
-                input: input,
+                activeDealsProvider: activeDealsProvider,
                 settings: settings,
                 overrideMode: nil,
                 precomputedOCR: precomputedOCR
@@ -347,7 +274,6 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
 
         let document = DocumentPreprocessor.buildDocument(from: input, analyzedImages: analyzedImages)
         let deterministicSegments = DocumentPreprocessor.deterministicSplitSegments(for: document)
-
         let parentFacts = GroundedMessageFacts.extract(
             input: input,
             ocrText: ocrText,
@@ -357,15 +283,16 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         // Zero-LLM deterministic split path: structured WeChat cards (>=2) or geometrically independent
         // spatial poster regions with 1-to-1 QR binding skip the 5-6s LLM `offer_split` round-trip entirely.
         if deterministicSegments.count >= 2 {
-            let deterministicResults = await extractDeterministicSegments(
+            let deterministicDecisions = await decideDeterministicSegments(
                 deterministicSegments,
                 parentInput: input,
                 parentOCRText: ocrText,
+                activeDealsProvider: activeDealsProvider,
                 settings: settings,
                 activeMode: activeMode
             )
-            if !deterministicResults.isEmpty {
-                return deterministicResults
+            if !deterministicDecisions.isEmpty {
+                return deterministicDecisions
             }
         }
 
@@ -377,15 +304,16 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
             activeMode: activeMode
         )
 
-        // Single offer (or split not needed): run the full multimodal single-item pipeline directly.
+        // Single offer (or split not needed): run the full multimodal state machine directly.
         if rawSegments.count <= 1 {
-            let single = try await backend(for: activeMode).analyzeSingle(
+            let activeDeals = await activeDealsProvider(input, ocrText)
+            let single = try await decide(
                 input: input,
-                ocrText: ocrText,
-                detectedQRCodes: detectedQRCodes,
-                facts: parentFacts,
+                activeDeals: activeDeals,
+                scope: .automatic,
                 settings: settings,
-                skipStage1Triage: true
+                overrideMode: activeMode,
+                precomputedOCR: (ocrText: ocrText, qrCodes: detectedQRCodes)
             )
             return [single]
         }
@@ -431,209 +359,232 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
             }
         }()
 
-        var orderedResults = Array<DealAnalysisResult?>(repeating: nil, count: segments.count)
+        func enrichDecision(
+            _ envelope: OfferDecisionEnvelope
+        ) -> OfferDecisionEnvelope {
+            Self.mutatingOfferPayload(in: envelope) { offer in
+                Self.backfillSingleParentURLIfNeeded(
+                    into: &offer.actionEntries,
+                    parentURLs: parentURLs,
+                    parentDistinctPrimaryIssuerCount: parentDistinctPrimaryIssuerCount,
+                    anySegmentContainedParentURL: anySegmentContainedParentURL
+                )
+                if offer.ocrText.isEmpty && !ocrText.isEmpty {
+                    offer.ocrText = ocrText
+                }
+            }
+        }
+
+        func decideSegment(_ segment: String) async -> OfferDecisionEnvelope? {
+            let segInput = DealAnalysisInput(
+                sender: input.sender,
+                text: segment,
+                imageURLs: [],
+                receivedAt: input.receivedAt,
+                sourceKind: input.sourceKind,
+                channelProfile: input.channelProfile,
+                sourceMessageID: input.sourceMessageID,
+                userHint: input.userHint,
+                feedbackExamples: input.feedbackExamples
+            )
+            do {
+                let activeDeals = await activeDealsProvider(segInput, "")
+                let env = try await self.decide(
+                    input: segInput,
+                    activeDeals: activeDeals,
+                    scope: .automatic,
+                    settings: settings,
+                    overrideMode: activeMode,
+                    precomputedOCR: (ocrText: "", qrCodes: [])
+                )
+                if case .reject = env.decision { return nil }
+                return enrichDecision(env)
+            } catch {
+                return nil
+            }
+        }
+
+        var orderedDecisions = Array<OfferDecisionEnvelope?>(repeating: nil, count: segments.count)
         let segmentConcurrency = (activeMode == .cloudAPI)
             ? max(1, min(segments.count, settings.clampedCloudConcurrency))
             : 1
 
         if segmentConcurrency > 1 {
-            let settingsSnapshot = settings
-            let modeSnapshot = activeMode
-            await withTaskGroup(of: (Int, DealAnalysisResult?).self) { group in
+            await withTaskGroup(of: (Int, OfferDecisionEnvelope?).self) { group in
                 var nextIdx = 0
                 func enqueue() {
                     guard nextIdx < segments.count else { return }
                     let idx = nextIdx
                     let segment = segments[idx]
                     nextIdx += 1
-                    group.addTask {
-                        let segInput = DealAnalysisInput(
-                            sender: input.sender,
-                            text: segment,
-                            imageURLs: [],
-                            receivedAt: input.receivedAt,
-                            sourceKind: input.sourceKind,
-                            sourceMessageID: input.sourceMessageID,
-                            userHint: input.userHint,
-                            feedbackExamples: input.feedbackExamples
-                        )
-                        do {
-                            var res = try await self.analyze(
-                                input: segInput,
-                                settings: settingsSnapshot,
-                                overrideMode: modeSnapshot,
-                                skipStage1Triage: true
-                            )
-                            guard res.isDeal else { return (idx, nil) }
-                            Self.backfillSingleParentURLIfNeeded(
-                                into: &res.actionEntries,
-                                parentURLs: parentURLs,
-                                parentDistinctPrimaryIssuerCount: parentDistinctPrimaryIssuerCount,
-                                anySegmentContainedParentURL: anySegmentContainedParentURL
-                            )
-                            if res.ocrText.isEmpty && !ocrText.isEmpty {
-                                res.ocrText = ocrText
-                            }
-                            return (idx, res)
-                        } catch {
-                            return (idx, nil)
-                        }
-                    }
+                    group.addTask { (idx, await decideSegment(segment)) }
                 }
                 for _ in 0..<segmentConcurrency { enqueue() }
-                for await (idx, res) in group {
-                    orderedResults[idx] = res
+                for await (idx, env) in group {
+                    orderedDecisions[idx] = env
                     enqueue()
                 }
             }
         } else {
             for (idx, segment) in segments.enumerated() {
-                let segInput = DealAnalysisInput(
-                    sender: input.sender,
-                    text: segment,
-                    imageURLs: [],
-                    receivedAt: input.receivedAt,
-                    sourceKind: input.sourceKind,
-                    sourceMessageID: input.sourceMessageID,
-                    userHint: input.userHint,
-                    feedbackExamples: input.feedbackExamples
-                )
-                do {
-                    var res = try await analyze(
-                        input: segInput,
-                        settings: settings,
-                        overrideMode: activeMode,
-                        skipStage1Triage: true
-                    )
-                    if res.isDeal {
-                        Self.backfillSingleParentURLIfNeeded(
-                            into: &res.actionEntries,
-                            parentURLs: parentURLs,
-                            parentDistinctPrimaryIssuerCount: parentDistinctPrimaryIssuerCount,
-                            anySegmentContainedParentURL: anySegmentContainedParentURL
-                        )
-                        if res.ocrText.isEmpty && !ocrText.isEmpty {
-                            res.ocrText = ocrText
-                        }
-                        orderedResults[idx] = res
-                    }
-                } catch {
-                    continue
-                }
+                orderedDecisions[idx] = await decideSegment(segment)
             }
         }
-        var results = orderedResults.compactMap { $0 }
+        var decisions = orderedDecisions.compactMap { $0 }
 
         // Attach poster/QR entries selectively so a QR URL belonging exclusively to offer A never leaks onto offer B.
-        if !qrAndPosterEntries.isEmpty && !results.isEmpty {
-            let allClaimedNormalizedLinks: [Set<String>] = results.map { res in
-                Set(res.actionEntries
+        if !qrAndPosterEntries.isEmpty && !decisions.isEmpty {
+            let allClaimedNormalizedLinks: [Set<String>] = decisions.map { env in
+                Set(Self.offerActionEntries(in: env)
                     .filter { $0.kind == .link && !$0.value.isEmpty }
                     .map { GroundedMessageFacts.normalizeURL($0.value) })
             }
             let unionClaimedLinks = allClaimedNormalizedLinks.reduce(into: Set<String>()) { $0.formUnion($1) }
 
-            for idx in results.indices {
+            for idx in decisions.indices {
                 let myLinks = allClaimedNormalizedLinks[idx]
-                for entry in qrAndPosterEntries {
-                    if !entry.value.isEmpty {
-                        let normQR = GroundedMessageFacts.normalizeURL(entry.value)
-                        if unionClaimedLinks.contains(normQR) && !myLinks.contains(normQR) {
-                            continue
+                decisions[idx] = Self.mutatingOfferPayload(in: decisions[idx]) { offer in
+                    for entry in qrAndPosterEntries {
+                        if !entry.value.isEmpty {
+                            let normQR = GroundedMessageFacts.normalizeURL(entry.value)
+                            if unionClaimedLinks.contains(normQR) && !myLinks.contains(normQR) {
+                                continue
+                            }
                         }
+                        offer.actionEntries.append(entry)
                     }
-                    results[idx].actionEntries.append(entry)
                 }
             }
         }
 
-        if results.isEmpty {
-            let fallback = try await analyze(
+        if decisions.isEmpty {
+            let activeDeals = await activeDealsProvider(input, ocrText)
+            let fallback = try await decide(
                 input: input,
+                activeDeals: activeDeals,
+                scope: .automatic,
                 settings: settings,
                 overrideMode: activeMode,
-                skipStage1Triage: true,
                 precomputedOCR: (ocrText: ocrText, qrCodes: detectedQRCodes)
             )
             return [fallback]
         }
-        return results
+        return decisions
     }
 
-    /// Runs Stage-2 extraction concurrently across zero-LLM deterministic segments while preserving
-    /// exact 1-to-1 geometric QR/poster bindings (zero cross-offer QR bleed).
-    private func extractDeterministicSegments(
+    private static func offerActionEntries(in envelope: OfferDecisionEnvelope) -> [ActionEntry] {
+        switch envelope.decision {
+        case .createNew(let offer): return offer.actionEntries
+        case .mergeInto(_, _, let delta, let fallback): return delta.newActionEntries + fallback.actionEntries
+        case .completeAndReward(_, _, _, let reward): return reward?.actionEntries ?? []
+        case .progressUpdate, .reject: return []
+        }
+    }
+
+    private static func mutatingOfferPayload(
+        in envelope: OfferDecisionEnvelope,
+        _ transform: (inout DealAnalysisResult) -> Void
+    ) -> OfferDecisionEnvelope {
+        var out = envelope
+        switch out.decision {
+        case .createNew(var offer):
+            transform(&offer)
+            out.decision = .createNew(offer: offer)
+        case .mergeInto(let id, let alias, var delta, var fallback):
+            transform(&fallback)
+            delta.newActionEntries = fallback.actionEntries
+            out.decision = .mergeInto(targetDealID: id, targetAlias: alias, delta: delta, fallbackOffer: fallback)
+        case .completeAndReward(let id, let alias, let note, var reward):
+            if var r = reward {
+                transform(&r)
+                reward = r
+            }
+            out.decision = .completeAndReward(targetDealID: id, targetAlias: alias, completionNote: note, newReward: reward)
+        case .progressUpdate, .reject:
+            break
+        }
+        return out
+    }
+
+    /// Runs unified state-machine decisions concurrently across zero-LLM deterministic segments while
+    /// preserving exact 1-to-1 geometric QR/poster bindings (zero cross-offer QR bleed).
+    private func decideDeterministicSegments(
         _ segments: [DeterministicOfferSegment],
         parentInput: DealAnalysisInput,
         parentOCRText: String,
+        activeDealsProvider: @escaping @Sendable (DealAnalysisInput, String) async -> [ActiveDealContextCard],
         settings: AppSettings,
         activeMode: AIEngineMode
-    ) async -> [DealAnalysisResult] {
-        var ordered = Array<DealAnalysisResult?>(repeating: nil, count: segments.count)
+    ) async -> [OfferDecisionEnvelope] {
+        var ordered = Array<OfferDecisionEnvelope?>(repeating: nil, count: segments.count)
         let concurrency = (activeMode == .cloudAPI)
             ? max(1, min(segments.count, settings.clampedCloudConcurrency))
             : 1
 
-        func processSegment(_ seg: DeterministicOfferSegment) async -> DealAnalysisResult? {
+        func processSegment(_ seg: DeterministicOfferSegment) async -> OfferDecisionEnvelope? {
             let segInput = DealAnalysisInput(
                 sender: parentInput.sender,
                 text: seg.text,
                 imageURLs: [],
                 receivedAt: parentInput.receivedAt,
                 sourceKind: parentInput.sourceKind,
+                channelProfile: parentInput.channelProfile,
                 sourceMessageID: parentInput.sourceMessageID,
                 userHint: parentInput.userHint,
                 feedbackExamples: parentInput.feedbackExamples
             )
             do {
-                var res = try await self.analyze(
+                let activeDeals = await activeDealsProvider(segInput, "")
+                let env = try await self.decide(
                     input: segInput,
+                    activeDeals: activeDeals,
+                    scope: .automatic,
                     settings: settings,
                     overrideMode: activeMode,
-                    skipStage1Triage: true,
                     precomputedOCR: (ocrText: "", qrCodes: seg.boundQRCodes)
                 )
-                guard res.isDeal else { return nil }
-                if res.ocrText.isEmpty && !parentOCRText.isEmpty {
-                    res.ocrText = parentOCRText
-                }
-                var coveredPaths = Set(res.actionEntries.compactMap(\.imagePath))
-                for qr in seg.boundQRCodes {
-                    let normQR = GroundedMessageFacts.normalizeURL(qr.payload)
-                    let alreadyPresent = res.actionEntries.contains {
-                        $0.kind == .qrCode && GroundedMessageFacts.normalizeURL($0.value) == normQR
+                if case .reject = env.decision { return nil }
+                return Self.mutatingOfferPayload(in: env) { res in
+                    if res.ocrText.isEmpty && !parentOCRText.isEmpty {
+                        res.ocrText = parentOCRText
                     }
-                    if !alreadyPresent {
+                    var coveredPaths = Set(res.actionEntries.compactMap(\.imagePath))
+                    for qr in seg.boundQRCodes {
+                        let normQR = GroundedMessageFacts.normalizeURL(qr.payload)
+                        let alreadyPresent = res.actionEntries.contains {
+                            $0.kind == .qrCode && GroundedMessageFacts.normalizeURL($0.value) == normQR
+                        }
+                        if !alreadyPresent {
+                            res.actionEntries.append(ActionEntry(
+                                kind: .qrCode,
+                                label: "海报二维码",
+                                value: qr.payload,
+                                isShortURL: DeduplicationService.isShortURL(qr.payload),
+                                verifiedInSource: true,
+                                imagePath: qr.imagePath
+                            ))
+                        }
+                        coveredPaths.insert(qr.imagePath)
+                    }
+                    for path in seg.sourceImagePaths where !coveredPaths.contains(path) {
                         res.actionEntries.append(ActionEntry(
                             kind: .qrCode,
-                            label: "海报二维码",
-                            value: qr.payload,
-                            isShortURL: DeduplicationService.isShortURL(qr.payload),
+                            label: "活动海报 / 扫码图",
+                            value: "",
+                            isShortURL: false,
                             verifiedInSource: true,
-                            imagePath: qr.imagePath
+                            imagePath: path
                         ))
+                        coveredPaths.insert(path)
                     }
-                    coveredPaths.insert(qr.imagePath)
                 }
-                for path in seg.sourceImagePaths where !coveredPaths.contains(path) {
-                    res.actionEntries.append(ActionEntry(
-                        kind: .qrCode,
-                        label: "活动海报 / 扫码图",
-                        value: "",
-                        isShortURL: false,
-                        verifiedInSource: true,
-                        imagePath: path
-                    ))
-                    coveredPaths.insert(path)
-                }
-                return res
             } catch {
                 return nil
             }
         }
 
         if concurrency > 1 {
-            await withTaskGroup(of: (Int, DealAnalysisResult?).self) { group in
+            await withTaskGroup(of: (Int, OfferDecisionEnvelope?).self) { group in
                 var nextIdx = 0
                 func enqueue() {
                     guard nextIdx < segments.count else { return }
@@ -645,8 +596,8 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
                     }
                 }
                 for _ in 0..<concurrency { enqueue() }
-                for await (idx, res) in group {
-                    ordered[idx] = res
+                for await (idx, env) in group {
+                    ordered[idx] = env
                     enqueue()
                 }
             }
@@ -825,91 +776,7 @@ public final class OfferIntelligenceEngine: OfferAIPipeline {
         }
     }
 
-    // MARK: - Duplicate Judge, Progress Extraction & Mileage Snapshot
-
-    public func judgeSameOffer(
-        candidate: DealItem,
-        existing: DealItem,
-        settings: AppSettings
-    ) async -> Bool {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let expA = existing.expireTime.map { formatter.string(from: $0) } ?? "未注明"
-        let expB = candidate.expireTime.map { formatter.string(from: $0) } ?? "未注明"
-
-        let instructions = OfferPolicySpec.duplicateJudgeInstructions
-        let prompt = """
-        记录 A（已有）：
-        - 机构：\(existing.issuerName)
-        - 标题：\(existing.title)
-        - 力度：\(existing.benefitSummary)
-        - 截止：\(expA)
-        - 摘要：\(String(existing.rawText.prefix(160)))
-
-        记录 B（新发现）：
-        - 机构：\(candidate.issuerName)
-        - 标题：\(candidate.title)
-        - 力度：\(candidate.benefitSummary)
-        - 截止：\(expB)
-        - 摘要：\(String(candidate.rawText.prefix(160)))
-        """
-
-        do {
-            return try await backend(for: settings.aiEngineMode).judgeSameOffer(
-                instructions: instructions,
-                prompt: prompt,
-                settings: settings
-            )
-        } catch {
-            return false
-        }
-    }
-
-    public func analyzeProgressUpdate(
-        campaign: DealItem,
-        text: String,
-        imageURLs: [URL],
-        settings: AppSettings
-    ) async throws -> ProgressUpdateResult {
-        let ocrText = await VisionOCRService.recognizeText(from: imageURLs)
-        let unit = campaign.campaign?.progressUnit ?? .cny
-        let targetHint = campaign.campaign?.effectiveTarget ?? 0
-
-        let instructions = """
-        你是一个信用卡/银行/航司活动进度解析助手。
-        当前正在追踪的活动：\(campaign.issuerName) · \(campaign.title)
-        活动单位：\(unit.displayName)，已知目标值：\(targetHint > 0 ? unit.format(targetHint) : "未注明")。
-        请根据用户粘贴的文本或银行 App 进度页面截图（及 OCR 文字），准确提取：
-        1. currentValue：当前已经累计完成的金额或笔数（纯数字，保留小数如 12450.5 或 2；未明确出现填 -1）。
-        2. targetValue：页面上显示的达标目标数值（纯数字；未出现填 -1）。
-        3. isCompleted：页面是否已明确显示“已达标”“已完成”“可领奖”或当前值 >= 目标值。
-        4. summaryNote：一句简洁中文总结。
-        """
-
-        var promptParts: [String] = []
-        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            promptParts.append("粘贴文本：\n\(text)")
-        }
-        if !ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            promptParts.append("截图 OCR 识别文字：\n\(ocrText)")
-        }
-        let promptBody = promptParts.isEmpty ? "请直接读取截图中的活动进度数值与达标状态。" : promptParts.joined(separator: "\n\n")
-
-        let rawResult = try await backend(for: settings.aiEngineMode).analyzeProgress(
-            instructions: instructions,
-            promptBody: promptBody,
-            imageURLs: imageURLs,
-            ocrText: ocrText,
-            settings: settings
-        )
-        let combinedSource = "\(text)\n\(ocrText)"
-        let resolvedTarget = rawResult.targetValue ?? (targetHint > 0 ? targetHint : nil)
-        return Self.reconcileProgressArithmetic(
-            parsed: rawResult,
-            sourceText: combinedSource,
-            effectiveTarget: resolvedTarget
-        )
-    }
+    // MARK: - Progress Arithmetic & Mileage Snapshot
 
     /// Deterministic post-processor resolving percentage-only progress (e.g. `已完成 65%` against target `10000` -> `6500`)
     /// and remaining-only gap progress (e.g. `还差 2400 元` against target `8000` -> `5600`) when small models

@@ -755,12 +755,13 @@ public struct DealRadarEvalMain {
                     let start = clock.now
                     do {
                         let result = try await OfferIntelligenceEngine.$currentRecorder.withValue(recorder) {
-                            try await analyzer.analyze(
+                            try await analyzer.decide(
                                 input: input,
+                                activeDeals: [],
+                                scope: .automatic,
                                 settings: settingsSnapshot,
-                                overrideMode: engineMode,
-                                skipStage1Triage: true
-                            )
+                                overrideMode: engineMode
+                            ).asDealAnalysisResult
                         }
                         let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
                         predictions.append(EvalPrediction(caseID: evalCase.id, result: result, latencyMs: latencyMs))
@@ -812,12 +813,13 @@ public struct DealRadarEvalMain {
                             let start = clock.now
                             do {
                                 let result = try await OfferIntelligenceEngine.$currentRecorder.withValue(recorder) {
-                                    try await analyzer.analyze(
+                                    try await analyzer.decide(
                                         input: input,
+                                        activeDeals: [],
+                                        scope: .automatic,
                                         settings: settingsSnapshot,
-                                        overrideMode: engineMode,
-                                        skipStage1Triage: true
-                                    )
+                                        overrideMode: engineMode
+                                    ).asDealAnalysisResult
                                 }
                                 let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
                                 let pred = EvalPrediction(caseID: evalCase.id, result: result, latencyMs: latencyMs)
@@ -1060,11 +1062,13 @@ public struct DealRadarEvalMain {
                     )
                     let start = clock.now
                     do {
-                        let results = try await analyzer.analyzeMultiple(
+                        let decisions = try await analyzer.decideMultiple(
                             input: input,
+                            activeDealsProvider: { _, _ in [] },
                             settings: settingsSnapshot,
                             overrideMode: engineMode
                         )
+                        let results = decisions.map(\.asDealAnalysisResult)
                         let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
                         return (idx, MultiOfferEvalPrediction(caseID: evalCase.id, results: results, latencyMs: latencyMs))
                     } catch {
@@ -1159,12 +1163,40 @@ public struct DealRadarEvalMain {
                 group.addTask {
                     let existingItem = evalCase.existing.toDealItem()
                     let candidateItem = evalCase.candidate.toDealItem()
-                    let start = clock.now
-                    let isSame = await analyzer.judgeSameOffer(
-                        candidate: candidateItem,
-                        existing: existingItem,
-                        settings: frozenSettings
+                    let existingCard = ActiveDealContextCard(alias: "D1", from: existingItem)
+                    let candidateText: String = {
+                        let raw = candidateItem.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !raw.isEmpty { return raw }
+                        return "【\(candidateItem.issuerName)】\(candidateItem.title) \(candidateItem.benefitSummary)"
+                    }()
+                    let candidateInput = DealAnalysisInput(
+                        sender: candidateItem.sender.isEmpty ? candidateItem.issuerName : candidateItem.sender,
+                        text: candidateText,
+                        receivedAt: candidateItem.discoveredAt,
+                        sourceKind: candidateItem.sourceKind,
+                        channelProfile: .manual,
+                        activeDealContexts: [existingCard]
                     )
+                    let start = clock.now
+                    let isSame: Bool
+                    if let envelope = try? await analyzer.decide(
+                        input: candidateInput,
+                        activeDeals: [existingCard],
+                        scope: .automatic,
+                        settings: frozenSettings,
+                        overrideMode: engineMode
+                    ) {
+                        switch envelope.decision {
+                        case .mergeInto(let id, _, _, _),
+                             .progressUpdate(let id, _, _),
+                             .completeAndReward(let id, _, _, _):
+                            isSame = (id == existingItem.id)
+                        case .createNew, .reject:
+                            isSame = false
+                        }
+                    } else {
+                        isSame = false
+                    }
                     let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
                     return (idx, GrayZoneEvalPrediction(caseID: evalCase.id, predictedSameOffer: isSame, latencyMs: latencyMs))
                 }
@@ -1369,14 +1401,36 @@ public struct DealRadarEvalMain {
                     let imageURLs = evalCase.imageRelativePaths.map {
                         EvalFixtureLoader.resolveImageURL(relativePath: $0, fixtureDirectory: fixtureDir)
                     }
+                    let targetCard = ActiveDealContextCard(alias: "D1", from: campaignDeal)
+                    let progressInput = DealAnalysisInput(
+                        sender: campaignDeal.sender,
+                        text: evalCase.text,
+                        imageURLs: imageURLs,
+                        receivedAt: Date(),
+                        sourceKind: imageURLs.isEmpty ? .manualPaste : .manualImage,
+                        channelProfile: .manual,
+                        activeDealContexts: [targetCard]
+                    )
                     let start = clock.now
                     do {
-                        let result = try await analyzer.analyzeProgressUpdate(
-                            campaign: campaignDeal,
-                            text: evalCase.text,
-                            imageURLs: imageURLs,
-                            settings: frozenSettings
+                        let envelope = try await analyzer.decide(
+                            input: progressInput,
+                            activeDeals: [targetCard],
+                            scope: .targetedProgress(targetCard),
+                            settings: frozenSettings,
+                            overrideMode: engineMode
                         )
+                        let result: ProgressUpdateResult
+                        if case .progressUpdate(_, _, let snapshot) = envelope.decision {
+                            result = snapshot.asProgressUpdateResult
+                        } else {
+                            result = ProgressUpdateResult(
+                                currentValue: nil,
+                                targetValue: nil,
+                                isCompleted: false,
+                                summaryNote: envelope.asDealAnalysisResult.reason
+                            )
+                        }
                         let latencyMs = durationToMilliseconds(start.duration(to: clock.now))
                         return (idx, ProgressEvalPrediction(caseID: evalCase.id, result: result, latencyMs: latencyMs))
                     } catch {

@@ -75,8 +75,7 @@ private struct PrecomputedWeChatOCRResult: Sendable {
 private enum WeChatPreparedExtraction: Sendable {
     case skipped
     case stage1Rejected(input: DealAnalysisInput, contentHash: String, persistedPaths: [String])
-    case analyzed(input: DealAnalysisInput, contentHash: String, persistedPaths: [String], results: [DealAnalysisResult])
-    case stateMachineCommitted(WeChatBundleOutcome)
+    case decided(input: DealAnalysisInput, contentHash: String, persistedPaths: [String], decisions: [OfferDecisionEnvelope])
     case failed(input: DealAnalysisInput, contentHash: String, persistedPaths: [String], errorDescription: String)
 }
 
@@ -168,9 +167,6 @@ public extension IngestionEngine {
             weChatConfig: weChatConfig,
             rescanMode: rescanMode,
             skipStage1AlreadyPassed: skipStage1AlreadyPassed,
-            enableStateMachine: IngestOptions.wechatBundle.enableStateMachine,
-            notifyUser: notifyUser,
-            fallbackProviderName: fallbackProviderName,
             settings: settings,
             reader: reader
         )
@@ -617,9 +613,6 @@ public extension IngestionEngine {
                         preIngestedImagePaths: prePaths,
                         precomputedOCR: preOCR,
                         precomputedAnalyzedImages: preAnalyzedImages,
-                        enableStateMachine: false,
-                        notifyUser: false,
-                        fallbackProviderName: fallbackProviderName,
                         settings: settings,
                         reader: reader
                     )
@@ -808,9 +801,6 @@ public extension IngestionEngine {
         preIngestedImagePaths: [String]? = nil,
         precomputedOCR precomputedOCRInput: (ocrText: String, qrCodes: [DetectedQRCode])? = nil,
         precomputedAnalyzedImages precomputedAnalyzedInput: [AnalyzedPosterImage] = [],
-        enableStateMachine: Bool = false,
-        notifyUser: Bool = false,
-        fallbackProviderName: String = "",
         settings: AppSettings,
         reader: WeChatDatabaseReader
     ) async -> WeChatPreparedExtraction {
@@ -1017,68 +1007,51 @@ public extension IngestionEngine {
                 }
             }
 
-            // Route live single-card WeChat bundles directly through the M3 Active-Deal RAG State Machine
-            // (`create_new`, `merge_into`, `progress_update`, `complete_and_reward`, `reject`).
-            let totalPosterRegions = analyzedPosterImages.reduce(0) { $0 + $1.regions.count }
-            let isSingleCardShape = persistedImagePaths.count <= 1
-                && normalizedDoc.structuredCardCount < 2
-                && IssuerRegistry.extractOrderedURLs(from: aiText).count < 2
-                && totalPosterRegions < 2
-            if enableStateMachine && isSingleCardShape {
-                let companionSources: [AssociatedSource] = bundle.messages.dropFirst().map { companion in
-                    AssociatedSource(
-                        sourceKind: .wechat,
-                        sender: bundle.talkerDisplayName,
-                        sourceMessageID: companion.sourceMessageID,
-                        rawText: companion.formattedForAI,
-                        receivedAt: companion.createTime
-                    )
-                }
-                let envelope = RawIngestEnvelope(
-                    sender: bundle.talkerDisplayName,
-                    text: aiText,
-                    imageURLs: persistedImagePaths.map { URL(fileURLWithPath: $0) },
-                    receivedAt: bundle.createTime,
-                    sourceKind: .wechat,
-                    channelProfile: bundle.channelProfile,
-                    sourceMessageID: bundle.primaryMessageID,
-                    precomputedOCR: precomputedOCR,
-                    companionSources: companionSources,
-                    contentHashOverride: contentHash,
-                    allSourceMessageIDsForLog: bundle.allSourceMessageIDs,
-                    document: normalizedDoc
-                )
-                var smOptions = IngestOptions.wechatBundle
-                smOptions.notifyUser = notifyUser
-                smOptions.persistAttachments = false
-                smOptions.fallbackProviderName = fallbackProviderName
-                let (_, smOutcome) = try await ingestWithStateMachine(
-                    envelope,
-                    settings: settings,
-                    options: smOptions
-                )
-                return .stateMachineCommitted(
-                    smOutcome.insertedDeals.isEmpty ? .analyzedNoDeal : .foundDeal(smOutcome.insertedDeals)
-                )
-            }
-
-            let useMultiOffer = !persistedImagePaths.isEmpty || bundle.messages.count > 1 || aiText.count >= 120
-            let results: [DealAnalysisResult]
+            // Unified Active-Deal RAG State Machine across all live & historical WeChat bundles
+            // (both single-card and pre-split multi-card shapes).
+            let retriever = ActiveDealContextRetriever(repository: repository)
+            let useMultiOffer = !persistedImagePaths.isEmpty
+                || bundle.messages.count > 1
+                || normalizedDoc.structuredCardCount >= 2
+                || aiText.count >= 120
+            let decisions: [OfferDecisionEnvelope]
             if useMultiOffer {
-                results = try await aiPipeline.analyzeMultiple(
+                decisions = try await aiPipeline.decideMultiple(
                     input: input,
+                    activeDealsProvider: { segInput, segOCR in
+                        await retriever.retrieveTopCandidates(
+                            sender: segInput.sender,
+                            text: segInput.text,
+                            ocrText: segOCR,
+                            receivedAt: segInput.receivedAt,
+                            limit: 4
+                        )
+                    },
                     settings: settings,
+                    overrideMode: nil,
                     precomputedOCR: precomputedOCR
                 )
             } else {
-                results = [try await aiPipeline.analyze(
-                    input: input,
+                let ocrHint = precomputedOCR?.ocrText ?? normalizedDoc.combinedOCRText
+                let activeDeals = await retriever.retrieveTopCandidates(
+                    sender: bundle.talkerDisplayName,
+                    text: aiText,
+                    ocrText: ocrHint,
+                    receivedAt: bundle.createTime,
+                    limit: 4
+                )
+                var singleInput = input
+                singleInput.activeDealContexts = activeDeals
+                decisions = [try await aiPipeline.decide(
+                    input: singleInput,
+                    activeDeals: activeDeals,
+                    scope: .automatic,
                     settings: settings,
-                    skipStage1Triage: true,
+                    overrideMode: nil,
                     precomputedOCR: precomputedOCR
                 )]
             }
-            return .analyzed(input: input, contentHash: contentHash, persistedPaths: persistedImagePaths, results: results)
+            return .decided(input: input, contentHash: contentHash, persistedPaths: persistedImagePaths, decisions: decisions)
         } catch {
             return .failed(
                 input: input,
@@ -1100,9 +1073,6 @@ public extension IngestionEngine {
         switch extraction {
         case .skipped:
             return .skipped
-
-        case .stateMachineCommitted(let outcome):
-            return outcome
 
         case .stage1Rejected(let input, let contentHash, let persistedImagePaths):
             await persistWeChatBundleScanLogs(
@@ -1136,7 +1106,7 @@ public extension IngestionEngine {
             )
             return .failed
 
-        case .analyzed(let input, let contentHash, let persistedImagePaths, let results):
+        case .decided(let input, let contentHash, let persistedImagePaths, let decisions):
             let companionSources: [AssociatedSource] = bundle.messages.dropFirst().map { companion in
                 AssociatedSource(
                     sourceKind: .wechat,
@@ -1152,6 +1122,7 @@ public extension IngestionEngine {
                 imageURLs: persistedImagePaths.map { URL(fileURLWithPath: $0) },
                 receivedAt: bundle.createTime,
                 sourceKind: .wechat,
+                channelProfile: bundle.channelProfile,
                 sourceMessageID: bundle.primaryMessageID,
                 companionSources: companionSources,
                 contentHashOverride: contentHash,
@@ -1162,8 +1133,8 @@ public extension IngestionEngine {
             options.persistAttachments = false
             options.fallbackProviderName = fallbackProviderName
 
-            let outcome = await persistAnalyzedResults(
-                results,
+            let outcome = await commitDecisions(
+                decisions,
                 envelope: envelope,
                 persistedImagePaths: persistedImagePaths,
                 settings: settings,

@@ -3,7 +3,7 @@ import Foundation
 
 // MARK: - Gray-Zone Deduplication Suite Models
 
-/// Serializable snapshot of an offer used as input to `OfferIntelligenceEngine.judgeSameOffer(candidate:existing:settings:)`.
+/// Serializable snapshot of an offer used as input to unified state-machine duplicate evaluation (`OfferIntelligenceEngine.decide`).
 public struct GrayZoneOfferSnapshot: Codable, Equatable, Sendable {
     public let issuerName: String
     public let domain: DealDomain
@@ -47,7 +47,7 @@ public struct GrayZoneOfferSnapshot: Codable, Equatable, Sendable {
     }
 }
 
-/// Fixture case for evaluating `OfferIntelligenceEngine.judgeSameOffer`.
+/// Fixture case for evaluating gray-zone semantic deduplication via `OfferIntelligenceEngine.decide`.
 public struct GrayZoneEvalCase: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let schemaVersion: Int
@@ -256,7 +256,7 @@ public struct GrayZoneFixtureValidationSummary: Equatable, Sendable {
 
 // MARK: - Progress Update Suite Models
 
-/// Tracked campaign metadata passed to `OfferIntelligenceEngine.analyzeProgressUpdate`.
+/// Tracked campaign metadata passed to `OfferIntelligenceEngine.decide(..., scope: .targetedProgress(...))`.
 public struct ProgressCampaignContext: Codable, Equatable, Sendable {
     public let issuerName: String
     public let domain: DealDomain
@@ -313,7 +313,7 @@ public struct ExpectedProgressUpdate: Codable, Equatable, Sendable {
     }
 }
 
-/// Fixture case for evaluating `OfferIntelligenceEngine.analyzeProgressUpdate`.
+/// Fixture case for evaluating targeted progress extraction via `OfferIntelligenceEngine.decide`.
 public struct ProgressEvalCase: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let schemaVersion: Int

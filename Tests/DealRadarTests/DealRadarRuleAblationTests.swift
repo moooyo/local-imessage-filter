@@ -28,7 +28,13 @@ struct DealRadarRuleAblationTests {
                     let text = "【招商银行】您尾号8848信用卡05月10日消费人民币\(idx * 100).00元，可用额度42000元。"
                     let input = DealAnalysisInput(sender: "95555", text: text, receivedAt: now)
                     let res = try! await OfferIntelligenceEngine.$currentRecorder.withValue(recorder) {
-                        try await analyzer.analyze(input: input, settings: AppSettings(), overrideMode: .appleOnDevice)
+                        try await analyzer.decide(
+                            input: input,
+                            activeDeals: [],
+                            scope: .automatic,
+                            settings: AppSettings(),
+                            overrideMode: .appleOnDevice
+                        ).asDealAnalysisResult
                     }
                     return ("case_\(idx)", recorder.snapshot, res)
                 }

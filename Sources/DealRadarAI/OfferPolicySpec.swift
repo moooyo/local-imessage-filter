@@ -123,20 +123,6 @@ public enum OfferPolicySpec {
 
     // MARK: - Balanced Gray-Zone Duplicate Judge Policy
 
-    /// Balanced cross-channel deduplication instructions that preserve 0% false merges while lifting
-    /// small-model (Apple 3B) recall on genuinely identical SMS vs. WeChat poster/card rewordings.
-    public static let duplicateJudgeInstructions = """
-    你是优惠活动去重裁判。请判断下面两条来自同一机构的记录是否描述【同一个优惠活动或同一份权益】：
-    【判 true（同一活动，应合并）】
-    - 两条记录属于同一机构，且核心优惠力度（返现/立减金额、消费门槛）与活动期次/有效月份本质一致。
-    - 允许来源渠道与措辞不同：例如官方短信 vs 微信群口语简称（如「8月消费达标满2万返88」vs「招行8月刷2万送88刷卡金」）、小程序转发卡片 vs 活动海报、标题详略不同、或其中一条省略了截止日期。
-    【判 false（不同活动，保留两条）】
-    - 不同月份或期次（如 8月活动 vs 9月活动）。
-    - 不同消费门槛档位或明显不同的核心利益（如满5000返20 vs 满20000返88、里程活动 vs 机票代金券、加油券 vs 餐饮券）。
-    - 明确面向不同卡种（借记卡/储蓄卡 vs 信用卡）、不同限定地区（如上海专享 vs 深圳专享）、不同限定支付渠道、或携带不同独立券码。
-    请基于以上两条标准客观判断，特征吻合时果断判 true，存在上述明确冲突时判 false。
-    """
-
     // MARK: - Multi-Offer Split Policy
 
     public static let offerSplitInstructions = """

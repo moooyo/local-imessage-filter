@@ -86,90 +86,10 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
         )
     }
 
-    public func analyze(
-        input: DealAnalysisInput,
-        settings: AppSettings,
-        overrideMode: AIEngineMode?,
-        skipStage1Triage: Bool,
-        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
-    ) async throws -> DealAnalysisResult {
-        if let overrideMode {
-            let target = (overrideMode == .appleOnDevice) ? tier1Pipeline : tier2Pipeline
-            return try await target.analyze(
-                input: input,
-                settings: settings,
-                overrideMode: overrideMode,
-                skipStage1Triage: skipStage1Triage,
-                precomputedOCR: precomputedOCR
-            )
-        }
-
-        // Tier 0 deterministic pure-transaction short-circuit (<1ms, 0 tokens).
-        if input.channelProfile.enablesPureTransactionShortCircuit
-            && input.imageURLs.isEmpty
-            && OfferGuardPredicates.isPureTransactionNotification(sender: input.sender, text: input.text) {
-            return DealAnalysisResult(
-                isDeal: false,
-                offerKind: .reward,
-                confidence: 0.99,
-                reason: "普通消费/交易变动提醒，无优惠或活动信息",
-                issuerName: "",
-                domain: .bank,
-                title: "",
-                benefitSummary: "",
-                providerName: "Tier-0 Deterministic Guard"
-            )
-        }
-
-        // Complex multi-region posters escalate directly to Tier 2.
-        if directTier2EscalationReason(input: input) != nil {
-            let t2Settings = tier2SettingsOverride ?? settings
-            return try await tier2Pipeline.analyze(
-                input: input,
-                settings: t2Settings,
-                overrideMode: .cloudAPI,
-                skipStage1Triage: true,
-                precomputedOCR: precomputedOCR
-            )
-        }
-
-        // Tier 1 (Apple On-Device 3B)
-        let tier1Result = try await tier1Pipeline.analyze(
-            input: input,
-            settings: settings,
-            overrideMode: .appleOnDevice,
-            skipStage1Triage: skipStage1Triage,
-            precomputedOCR: precomputedOCR
-        )
-
-        if let reason = postTier1EscalationReason(confidence: tier1Result.confidence, needsReview: tier1Result.needsReview) {
-            let t2Settings = tier2SettingsOverride ?? settings
-            if let tier2Result = try? await tier2Pipeline.analyze(
-                input: input,
-                settings: t2Settings,
-                overrideMode: .cloudAPI,
-                skipStage1Triage: true,
-                precomputedOCR: precomputedOCR
-            ) {
-                if tier1Result.isDeal != tier2Result.isDeal || tier1Result.offerKind != tier2Result.offerKind {
-                    onDisagreement?(CascadeDisagreementRecord(
-                        sourceSnippet: String(input.text.prefix(160)),
-                        tier1Action: tier1Result.isDeal ? .createNew : .reject,
-                        tier1Confidence: tier1Result.confidence,
-                        tier2Action: tier2Result.isDeal ? .createNew : .reject,
-                        tier2Confidence: tier2Result.confidence,
-                        escalationReason: reason
-                    ))
-                }
-                return tier2Result
-            }
-        }
-        return tier1Result
-    }
-
     public func decide(
         input: DealAnalysisInput,
         activeDeals: [ActiveDealContextCard],
+        scope: OfferDecisionScope = .automatic,
         settings: AppSettings,
         overrideMode: AIEngineMode?,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
@@ -179,10 +99,45 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
             return try await target.decide(
                 input: input,
                 activeDeals: activeDeals,
+                scope: scope,
                 settings: settings,
                 overrideMode: overrideMode,
                 precomputedOCR: precomputedOCR
             )
+        }
+
+        // Targeted progress extraction: run Tier 1 first, escalate to Tier 2 only on complex images or missing value.
+        if case .targetedProgress = scope {
+            var tier1Env = try await tier1Pipeline.decide(
+                input: input,
+                activeDeals: activeDeals,
+                scope: scope,
+                settings: settings,
+                overrideMode: .appleOnDevice,
+                precomputedOCR: precomputedOCR
+            )
+            tier1Env.routingTier = .tier1Edge
+            let missingProgressValue: Bool = {
+                if case .progressUpdate(_, _, let snap) = tier1Env.decision {
+                    return snap.currentValue == nil && !snap.isCompleted
+                }
+                return true
+            }()
+            if missingProgressValue || directTier2EscalationReason(input: input) != nil {
+                let t2Settings = tier2SettingsOverride ?? settings
+                if var tier2Env = try? await tier2Pipeline.decide(
+                    input: input,
+                    activeDeals: activeDeals,
+                    scope: scope,
+                    settings: t2Settings,
+                    overrideMode: .cloudAPI,
+                    precomputedOCR: precomputedOCR
+                ) {
+                    tier2Env.routingTier = .tier2Cloud
+                    return tier2Env
+                }
+            }
+            return tier1Env
         }
 
         // Tier 0 deterministic pure-transaction short-circuit (<1ms, 0 tokens), preserving explicit progress cues.
@@ -204,6 +159,7 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
             var t2Env = try await tier2Pipeline.decide(
                 input: input,
                 activeDeals: activeDeals,
+                scope: scope,
                 settings: t2Settings,
                 overrideMode: .cloudAPI,
                 precomputedOCR: precomputedOCR
@@ -215,6 +171,7 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
         var tier1Env = try await tier1Pipeline.decide(
             input: input,
             activeDeals: activeDeals,
+            scope: scope,
             settings: settings,
             overrideMode: .appleOnDevice,
             precomputedOCR: precomputedOCR
@@ -249,6 +206,7 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
             if var tier2Env = try? await tier2Pipeline.decide(
                 input: input,
                 activeDeals: activeDeals,
+                scope: scope,
                 settings: t2Settings,
                 overrideMode: .cloudAPI,
                 precomputedOCR: precomputedOCR
@@ -271,16 +229,18 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
         return tier1Env
     }
 
-    public func analyzeMultiple(
+    public func decideMultiple(
         input: DealAnalysisInput,
+        activeDealsProvider: @escaping @Sendable (DealAnalysisInput, String) async -> [ActiveDealContextCard],
         settings: AppSettings,
         overrideMode: AIEngineMode?,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
-    ) async throws -> [DealAnalysisResult] {
+    ) async throws -> [OfferDecisionEnvelope] {
         if let overrideMode {
             let target = (overrideMode == .appleOnDevice) ? tier1Pipeline : tier2Pipeline
-            return try await target.analyzeMultiple(
+            return try await target.decideMultiple(
                 input: input,
+                activeDealsProvider: activeDealsProvider,
                 settings: settings,
                 overrideMode: overrideMode,
                 precomputedOCR: precomputedOCR
@@ -292,48 +252,46 @@ public final class CascadeRoutingBackend: OfferAIPipeline {
             || (input.document?.structuredCardCount ?? 0) >= 2
         if isMultiCardOrComplex {
             let t2Settings = tier2SettingsOverride ?? settings
-            return try await tier2Pipeline.analyzeMultiple(
+            return try await tier2Pipeline.decideMultiple(
                 input: input,
+                activeDealsProvider: activeDealsProvider,
                 settings: t2Settings,
                 overrideMode: .cloudAPI,
                 precomputedOCR: precomputedOCR
             )
         }
 
-        let tier1Results = try await tier1Pipeline.analyzeMultiple(
+        let tier1Decisions = try await tier1Pipeline.decideMultiple(
             input: input,
+            activeDealsProvider: activeDealsProvider,
             settings: settings,
             overrideMode: .appleOnDevice,
             precomputedOCR: precomputedOCR
         )
-        let shouldEscalate = tier1Results.contains { res in
-            postTier1EscalationReason(confidence: res.confidence, needsReview: res.needsReview) != nil
+        let shouldEscalate = tier1Decisions.contains { env in
+            let needsReview: Bool = switch env.decision {
+            case .createNew(let o): o.needsReview
+            case .mergeInto(_, _, _, let f): f.needsReview
+            case .progressUpdate(_, _, let s): s.requiresConfirmation
+            case .completeAndReward(_, _, _, let r): r?.needsReview ?? false
+            case .reject: false
+            }
+            return postTier1EscalationReason(confidence: env.confidence, needsReview: needsReview) != nil
+                || env.downgradedFromAction != nil
         }
         if shouldEscalate {
             let t2Settings = tier2SettingsOverride ?? settings
-            if let tier2Results = try? await tier2Pipeline.analyzeMultiple(
+            if let tier2Decisions = try? await tier2Pipeline.decideMultiple(
                 input: input,
+                activeDealsProvider: activeDealsProvider,
                 settings: t2Settings,
                 overrideMode: .cloudAPI,
                 precomputedOCR: precomputedOCR
             ) {
-                return tier2Results
+                return tier2Decisions
             }
         }
-        return tier1Results
-    }
-
-    public func judgeSameOffer(candidate: DealItem, existing: DealItem, settings: AppSettings) async -> Bool {
-        await tier1Pipeline.judgeSameOffer(candidate: candidate, existing: existing, settings: settings)
-    }
-
-    public func analyzeProgressUpdate(
-        campaign: DealItem,
-        text: String,
-        imageURLs: [URL],
-        settings: AppSettings
-    ) async throws -> ProgressUpdateResult {
-        try await tier1Pipeline.analyzeProgressUpdate(campaign: campaign, text: text, imageURLs: imageURLs, settings: settings)
+        return tier1Decisions
     }
 
     public func analyzeMileageSnapshot(
