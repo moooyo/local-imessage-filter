@@ -1,5 +1,6 @@
 import AppKit
 import DealRadarCore
+import DealRadarWebIngestion
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit

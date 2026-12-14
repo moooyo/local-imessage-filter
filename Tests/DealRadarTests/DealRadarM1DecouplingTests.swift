@@ -745,4 +745,101 @@ struct DealRadarM1DecouplingTests {
         #expect(noiseLog?.outcome == .notDeal)
         #expect(noiseLog?.stateAction == .reject)
     }
+
+    @Test("DealRadarCore stays completely WebKit-free and injects URLMetadataFetcher / AirlineMileageDirectClient via protocols")
+    func coreIsWebKitFreeAndInjectsWebIngestionProtocols() async throws {
+        // 1. Static source-tree boundary invariant: zero WebKit / AirlineWebScraper / URLMetadataService in DealRadarCore.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let coreDir = repoRoot.appendingPathComponent("Sources/DealRadarCore", isDirectory: true)
+        let enumerator = try #require(FileManager.default.enumerator(at: coreDir, includingPropertiesForKeys: nil))
+        var coreSwiftCount = 0
+        while let url = enumerator.nextObject() as? URL {
+            guard url.pathExtension == "swift" else { continue }
+            coreSwiftCount += 1
+            let src = try String(contentsOf: url, encoding: .utf8)
+            #expect(!src.contains("import WebKit"), "Unexpected `import WebKit` in \(url.lastPathComponent)")
+            #expect(!src.contains("AirlineWebScraper"), "Unexpected `AirlineWebScraper` in \(url.lastPathComponent)")
+            #expect(!src.contains("URLMetadataService"), "Unexpected `URLMetadataService` in \(url.lastPathComponent)")
+        }
+        #expect(coreSwiftCount >= 25)
+
+        // 2. Protocol-injected URLMetadataFetcher & AirlineMileageDirectClient run cleanly without WebKit.
+        struct StubURLFetcher: URLMetadataFetcher {
+            func isMostlyBareURL(_ text: String) -> Bool { text.hasPrefix("https://") }
+            func extractFirstURL(from text: String) -> URL? { URL(string: text) }
+            func fetchMetadata(for url: URL) async -> FetchedURLMetadata {
+                FetchedURLMetadata(
+                    originalURL: url.absoluteString,
+                    finalURL: url.absoluteString,
+                    title: "招行十元风暴",
+                    description: "满1万领50元刷卡金",
+                    bodySnippet: "招商银行信用卡12月消费达标活动，累计满1万元即可领取50元刷卡金。",
+                    isOpaqueAppRedirect: false
+                )
+            }
+        }
+
+        struct StubDirectClient: AirlineMileageDirectClient {
+            func directAPIEndpointCount(for credential: AirlineAuthSessionCredential) -> Int { 2 }
+            func isDueForScheduledRefresh(credential: AirlineAuthSessionCredential, intervalHours: Int, now: Date) -> Bool { true }
+            func refreshDirectly(for account: MileageAccount, credentialOverride: AirlineAuthSessionCredential?) async -> AirlineDirectAPIRefreshOutcome {
+                .success(
+                    snapshot: ParsedMileageSnapshot(
+                        availableBalance: 88_800,
+                        qualifyingSegments: 22,
+                        summaryNote: "Stub Direct API"
+                    ),
+                    endpointCount: 2,
+                    elapsedMs: 42
+                )
+            }
+        }
+
+        let (repo, dir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let stubDeal = DealAnalysisResult(
+            isDeal: true,
+            offerKind: .reward,
+            confidence: 0.95,
+            reason: "Enriched bare URL",
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "招行十元风暴",
+            benefitSummary: "满1万领50元刷卡金",
+            providerName: "Mock"
+        )
+        let mockPipeline = MockOfferAIPipeline(stubbedResult: stubDeal)
+        let engine = IngestionEngine(
+            repository: repo,
+            aiPipeline: mockPipeline,
+            urlMetadataFetcher: StubURLFetcher()
+        )
+        let ingestOutcome = try await engine.ingest(
+            RawIngestEnvelope(sender: "手动录入", text: "https://cmbchina.com/offer/10", sourceKind: .manualPaste),
+            settings: AppSettings(),
+            options: .manualQuickImport
+        )
+        #expect(ingestOutcome.didEnrichBareURL == true)
+        #expect(ingestOutcome.insertedDeals.count == 1)
+
+        let account = MileageAccount(
+            issuerName: "中国国航",
+            programName: "凤凰知音",
+            verifiedBalance: 50_000,
+            verifiedAsOf: Date().addingTimeInterval(-3600)
+        )
+        let saved = try await repo.upsertMileageAccount(account)
+        let mileageService = MileageOperationsService(
+            repository: repo,
+            aiPipeline: mockPipeline,
+            directClient: StubDirectClient()
+        )
+        let refreshResult = await mileageService.refreshAccountDirectly(accountID: saved.id)
+        #expect(refreshResult.updatedAccount?.verifiedBalance == 88_800)
+        #expect(refreshResult.mileageGain == 38_800)
+    }
 }

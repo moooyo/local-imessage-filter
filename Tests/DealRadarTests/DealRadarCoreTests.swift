@@ -4,6 +4,7 @@ import Testing
 @testable import DealRadarAI
 @testable import DealRadarCore
 @testable import DealRadarMacIngestion
+@testable import DealRadarWebIngestion
 
 @Suite("DealRadar Core Tests")
 struct DealRadarCoreTests {

@@ -238,23 +238,25 @@ public struct IngestOutcome: Sendable {
 
 // MARK: - Unified Cross-Channel Ingestion Engine
 
-/// Single cross-platform ingestion chokepoint unifying attachment persistence, bare-URL metadata
-/// enrichment, user-feedback memory injection, AI extraction, 3-level deduplication (including
-/// Level-3 gray-zone LLM adjudication), historical-time campaign auto-completion, persistence,
-/// and SQLite scan-log recording across iMessage, WeChat, Quick Import, Remote Inbox, and iOS Share.
+/// Single cross-platform ingestion chokepoint unifying attachment persistence, optional bare-URL
+/// metadata enrichment, user-feedback memory injection, unified Active-Deal state machine execution,
+/// deterministic deduplication, persistence, and SQLite scan-log recording across all channels.
 public final class IngestionEngine: Sendable {
     public let repository: DealRepository
     public let aiPipeline: any OfferAIPipeline
     public let attachmentStore: AttachmentStore
+    public let urlMetadataFetcher: (any URLMetadataFetcher)?
 
     public init(
         repository: DealRepository,
         aiPipeline: any OfferAIPipeline,
-        attachmentStore: AttachmentStore? = nil
+        attachmentStore: AttachmentStore? = nil,
+        urlMetadataFetcher: (any URLMetadataFetcher)? = nil
     ) {
         self.repository = repository
         self.aiPipeline = aiPipeline
         self.attachmentStore = attachmentStore ?? repository.attachments
+        self.urlMetadataFetcher = urlMetadataFetcher
     }
 
     // MARK: - Direct SQLite Skip Check (Never Touches UI-Capped Scan Logs)
@@ -372,14 +374,15 @@ public final class IngestionEngine: Sendable {
         }
         let persistedURLs = persistedImagePaths.map { URL(fileURLWithPath: $0) }
 
-        // 2. Bare-URL metadata enrichment when enabled and no image is attached.
+        // 2. Bare-URL metadata enrichment when enabled, a WebKit fetcher is injected, and no image is attached.
         var enrichedText = envelope.text
         var didEnrichBareURL = false
         if options.enableURLMetadataEnrichment,
            persistedImagePaths.isEmpty,
-           URLMetadataService.isMostlyBareURL(envelope.text),
-           let url = URLMetadataService.extractFirstURL(from: envelope.text) {
-            let meta = await URLMetadataService.fetchMetadata(for: url)
+           let fetcher = urlMetadataFetcher,
+           fetcher.isMostlyBareURL(envelope.text),
+           let url = fetcher.extractFirstURL(from: envelope.text) {
+            let meta = await fetcher.fetchMetadata(for: url)
             if meta.hasUsefulContent {
                 enrichedText = "\(envelope.text)\n\n\(meta.combinedSummary)"
                 didEnrichBareURL = true

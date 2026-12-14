@@ -13,6 +13,7 @@ let package = Package(
         .library(name: "DealRadarDomain", targets: ["DealRadarDomain"]),
         .library(name: "DealRadarCore", targets: ["DealRadarCore"]),
         .library(name: "DealRadarAI", targets: ["DealRadarAI"]),
+        .library(name: "DealRadarWebIngestion", targets: ["DealRadarWebIngestion"]),
         .library(name: "DealRadarSync", targets: ["DealRadarSync"]),
         .library(name: "DealRadarMacIngestion", targets: ["DealRadarMacIngestion"]),
         .executable(name: "DealRadar", targets: ["DealRadar"]),
@@ -48,8 +49,8 @@ let package = Package(
                 .define("ZSTD_DISABLE_ASM", to: "1")
             ]
         ),
-        // Storage (GRDB), Keychain, IngestionEngine (protocol-based OfferAIPipeline), Mileage, and Transactions
-        // (zero Vision, zero FoundationModels, zero LLM HTTP).
+        // Storage (GRDB), Keychain, IngestionEngine, MileageOperationsService, and Transactions
+        // (zero Vision, zero FoundationModels, zero LLM HTTP, zero WebKit, zero airline scrapers).
         .target(
             name: "DealRadarCore",
             dependencies: [
@@ -60,6 +61,13 @@ let package = Package(
             linkerSettings: [
                 .linkedLibrary("sqlite3")
             ]
+        ),
+        // Cross-platform (macOS + iOS) WebKit & airline portal ingestion module:
+        // AirlineWebScraper, AirlineMileageAPIClient, per-airline JSON adapters, and SSRF-hardened URLMetadataService.
+        .target(
+            name: "DealRadarWebIngestion",
+            dependencies: ["DealRadarCore"],
+            path: "Sources/DealRadarWebIngestion"
         ),
         // Sibling AI module: Vision OCR/QR, Apple FoundationModels, Cloud/LAN HTTP backends, and 5-stage validation
         // (depends ONLY on DealRadarDomain — zero GRDB, zero Keychain, zero ProcessInfo.environment, zero UI).
@@ -84,7 +92,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "DealRadar",
-            dependencies: ["DealRadarCore", "DealRadarAI", "DealRadarSync", "DealRadarMacIngestion"],
+            dependencies: ["DealRadarCore", "DealRadarAI", "DealRadarWebIngestion", "DealRadarSync", "DealRadarMacIngestion"],
             path: "Sources/DealRadar",
             linkerSettings: [
                 .linkedLibrary("sqlite3")
@@ -107,6 +115,7 @@ let package = Package(
                 "DealRadarDomain",
                 "DealRadarCore",
                 "DealRadarAI",
+                "DealRadarWebIngestion",
                 "DealRadarSync",
                 "DealRadarMacIngestion",
                 "DealRadarEval"

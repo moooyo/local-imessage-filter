@@ -1,4 +1,5 @@
 import DealRadarCore
+import DealRadarWebIngestion
 import PhotosUI
 import SwiftUI
 import UIKit
