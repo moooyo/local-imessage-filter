@@ -857,24 +857,37 @@ struct DealRadarM3StateMachineTests {
         ]
         for (sender, text, issuer) in receipts {
             let input = DealAnalysisInput(sender: sender, text: text, receivedAt: now)
-            let raw = RawOfferExtraction(
+            let result = OfferValidationPipeline.finalizeResult(
                 isDeal: true,
-                offerKind: .campaign,
+                offerKindRaw: "campaign",
+                recurrenceRaw: "monthly",
+                recurrenceNote: "",
+                progressUnitRaw: "cny",
+                targetValue: 0,
+                tiersSummary: [],
+                rewardDescription: "",
+                payoutTiming: "",
+                isCompletionNotice: false,
+                completedCampaignHint: "",
                 confidence: 0.92,
                 reason: "报名回执",
-                issuerName: issuer,
-                domain: .bank,
+                domainRaw: "bank",
+                issuerRaw: issuer,
                 title: "消费达标礼",
                 benefitSummary: "已成功报名",
-                providerName: "TestModel"
-            )
-            let result = OfferValidationPipeline.finalize(
-                raw: raw,
+                conditions: [],
+                startTimeRaw: "",
+                expireTimeRaw: "",
+                rawTimeText: "",
+                codes: [],
+                links: [],
+                participationGuide: "",
+                detectedQRCodes: [],
                 input: input,
                 ocrText: "",
-                detectedQRCodes: [],
                 settings: AppSettings(),
-                policy: .recommended
+                providerName: "TestModel",
+                policy: .bareMinimum
             )
             #expect(result.isDeal == false)
             #expect(result.validationTrace.contains(where: { $0.ruleID == "safety.pure_enrollment_receipt" }))
