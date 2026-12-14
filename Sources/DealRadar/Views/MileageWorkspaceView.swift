@@ -1506,12 +1506,12 @@ private struct EditMileageAccountSheet: View {
             Divider()
 
             Form {
-                TextField("计划名称（如 凤凰知音 / 东方万里行）", text: $programName)
-                TextField("单位（如 里程 / 积分 / 公里）", text: $unitLabel)
-                TextField("会员等级（如 普卡 / 银卡 / 金卡）", text: $tierName)
-                TextField("脱敏卡号（如 ****8848）", text: $memberNumberMasked)
-                TextField("定级航段（如 8 或 12.5）", text: $qualifyingSegmentsText)
-                TextField("定级里程 / 升级积分（可选）", text: $qualifyingMilesText)
+                TextField("计划名称", text: $programName, prompt: Text("如 凤凰知音 / 东方万里行"))
+                TextField("单位", text: $unitLabel, prompt: Text("如 里程 / 积分 / 公里"))
+                TextField("会员等级", text: $tierName, prompt: Text("如 普卡 / 银卡 / 金卡"))
+                TextField("脱敏卡号", text: $memberNumberMasked, prompt: Text("如 ****8848"))
+                TextField("定级航段", text: $qualifyingSegmentsText, prompt: Text("如 8 或 12.5"))
+                TextField("定级里程", text: $qualifyingMilesText, prompt: Text("可选，如 25000"))
 
                 Picker("过期规则", selection: $expiryPolicy) {
                     ForEach(MileageExpiryPolicy.allCases) { p in

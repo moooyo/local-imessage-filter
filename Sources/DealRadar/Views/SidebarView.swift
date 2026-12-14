@@ -8,7 +8,7 @@ struct SidebarView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 SidebarFooterView(store: store)
             }
-            .navigationTitle("DealRadar")
+            .navigationTitle("Rewards Filter")
     }
 }
 

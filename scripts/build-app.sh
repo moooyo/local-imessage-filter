@@ -2,21 +2,22 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="DealRadar"
+EXECUTABLE_NAME="DealRadar"
+DISPLAY_NAME="Rewards Filter"
 BUILD_CONFIG="${1:-release}"
 DIST_DIR="$ROOT_DIR/dist"
-APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
+APP_BUNDLE="$DIST_DIR/$DISPLAY_NAME.app"
 
 export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
 
-echo "Building $APP_NAME ($BUILD_CONFIG)..."
+echo "Building $DISPLAY_NAME ($BUILD_CONFIG)..."
 swift build -c "$BUILD_CONFIG" --package-path "$ROOT_DIR"
 
-BIN_PATH="$ROOT_DIR/.build/$BUILD_CONFIG/$APP_NAME"
-rm -rf "$APP_BUNDLE"
+BIN_PATH="$ROOT_DIR/.build/$BUILD_CONFIG/$EXECUTABLE_NAME"
+rm -rf "$APP_BUNDLE" "$DIST_DIR/DealRadar.app"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
-cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME"
 
 if [[ -f "$ROOT_DIR/assets/AppIcon.icns" ]]; then
     cp "$ROOT_DIR/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
@@ -38,7 +39,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>DealRadar</string>
+    <string>Rewards Filter</string>
     <key>CFBundleExecutable</key>
     <string>DealRadar</string>
     <key>CFBundleIconFile</key>
@@ -48,7 +49,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>DealRadar</string>
+    <string>Rewards Filter</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -67,7 +68,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
         <true/>
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>DealRadar 需要访问局域网以连接你配置的本机或局域网 AI 接口。</string>
+    <string>Rewards Filter 需要访问局域网以连接你配置的本机 AI 或 NAS WebDAV 同步服务。</string>
 </dict>
 </plist>
 PLIST

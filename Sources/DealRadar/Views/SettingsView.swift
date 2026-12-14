@@ -74,7 +74,7 @@ private struct SourcesSettingsTab: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .help("打开「隐私与安全性」后，请向下点进「完全磁盘访问权限」勾选 DealRadar")
+                        .help("打开「隐私与安全性」后，请向下点进「完全磁盘访问权限」勾选 Rewards Filter")
                         Button("重新检测") {
                             store.refreshSystemStatus()
                         }
@@ -432,8 +432,9 @@ private struct AIEngineSettingsTab: View {
 
                     HStack(spacing: 8) {
                         SecureField(
-                            store.settings.isLocalOrLANEndpoint ? "API Key（局域网接口可留空）" : "API Key（安全存储于 macOS 钥匙串）",
-                            text: $apiKeyInput
+                            "API Key",
+                            text: $apiKeyInput,
+                            prompt: Text(store.settings.isLocalOrLANEndpoint ? "本机 / 局域网接口可留空" : "安全存储于 macOS 钥匙串")
                         )
                         .onSubmit {
                             persistAPIKey(showFeedback: true)
@@ -886,7 +887,11 @@ private struct PreferencesSettingsTab: View {
             }
 
             Section("不想看的关键字（逗号分隔）") {
-                TextField("例如：贷款, 备用金, 医美, 刷单", text: $excludedInput)
+                TextField(
+                    "屏蔽关键词",
+                    text: $excludedInput,
+                    prompt: Text("例如：贷款, 备用金, 医美, 刷单")
+                )
                     .onChange(of: excludedInput) { _, newValue in
                         let tokens = newValue
                             .replacingOccurrences(of: "，", with: ",")
@@ -979,10 +984,40 @@ private struct NotificationsAndDataSettingsTab: View {
                     }
                 ))
 
-                TextField("WebDAV 目录地址（如 https://nas.local:5006/DealRadarSync）", text: $webDAVURLInput)
-                TextField("用户名", text: $webDAVUserInput)
-                SecureField("密码（存储于系统钥匙串）", text: $webDAVPasswordInput)
-                SecureField("端到端加密口令（推荐 · 两端填相同口令，NAS 仅存密文）", text: $webDAVPassphraseInput)
+                TextField(
+                    "目录地址",
+                    text: $webDAVURLInput,
+                    prompt: Text("https://nas.local:5006/RewardsFilterSync")
+                )
+                TextField(
+                    "用户名",
+                    text: $webDAVUserInput,
+                    prompt: Text("NAS WebDAV 账号")
+                )
+                SecureField(
+                    "密码",
+                    text: $webDAVPasswordInput,
+                    prompt: Text("安全存储于系统钥匙串")
+                )
+                SecureField(
+                    "加密口令",
+                    text: $webDAVPassphraseInput,
+                    prompt: Text("推荐 · 两端填相同口令，NAS 仅存密文")
+                )
+
+                LabeledContent("同步状态") {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(webDAVStatusDotColor)
+                            .frame(width: 7, height: 7)
+                        Text(webDAVStatusText)
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(webDAVStatusColor)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
 
                 HStack(spacing: 8) {
                     Button(isTestingWebDAV ? "测试中…" : "保存并测试连接") {
@@ -1008,17 +1043,6 @@ private struct NotificationsAndDataSettingsTab: View {
                     }
 
                     Spacer()
-
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(webDAVStatusDotColor)
-                            .frame(width: 7, height: 7)
-                        Text(webDAVStatusText)
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(webDAVStatusColor)
-                            .lineLimit(1)
-                    }
                 }
 
                 if let testMsg = webDAVTestMessage {
@@ -1268,7 +1292,7 @@ private struct NotificationsAndDataSettingsTab: View {
 
     private func exportData(asJSON: Bool) {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = asJSON ? "DealRadar-Export.json" : "DealRadar-Export.md"
+        panel.nameFieldStringValue = asJSON ? "RewardsFilter-Export.json" : "RewardsFilter-Export.md"
         panel.allowedContentTypes = [asJSON ? .json : .plainText]
         guard panel.runModal() == .OK, let url = panel.url else { return }
 

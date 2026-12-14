@@ -921,7 +921,7 @@ private struct ActiveCampaignsTab: View {
                             "暂无进行中活动",
                             systemImage: "flag.2.crossed",
                             description: Text(
-                                "在银行 App 截屏并点「分享 → 存入 DealRadar」，或点右上角「+」导入海报。\(earningsNote)"
+                                "点击右上角「+」粘贴剪贴板或从相册导入活动海报。\(earningsNote)"
                             )
                         )
                     }
@@ -1062,15 +1062,27 @@ private struct SyncAndImportTab: View {
                         }
                     ))
 
-                    TextField("WebDAV 地址（如 https://nas:5006/DealRadarSync）", text: $webDAVURLInput)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                    TextField("用户名", text: $webDAVUserInput)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("密码（存储于钥匙串）", text: $webDAVPasswordInput)
-                    SecureField("端到端加密口令（推荐 · 与 Mac 填相同口令）", text: $webDAVPassphraseInput)
+                    LabeledContent("目录地址") {
+                        TextField("https://nas:5006/RewardsFilterSync", text: $webDAVURLInput)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                    }
+                    LabeledContent("用户名") {
+                        TextField("NAS 账号", text: $webDAVUserInput)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    LabeledContent("密码") {
+                        SecureField("存储于钥匙串", text: $webDAVPasswordInput)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    LabeledContent("加密口令") {
+                        SecureField("推荐 · 与 Mac 相同口令", text: $webDAVPassphraseInput)
+                            .multilineTextAlignment(.trailing)
+                    }
 
                     Button {
                         saveAndTestWebDAV()

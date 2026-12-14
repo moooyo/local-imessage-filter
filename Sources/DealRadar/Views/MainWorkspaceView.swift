@@ -137,7 +137,7 @@ struct WorkspaceBannerStack: View {
                 if store.permissionStatus != .authorized && !store.isFDABannerDismissed {
                     SystemStatusBanner(
                         tone: .warning,
-                        message: "未获得「完全磁盘访问权限」，信息自动监控已暂停（打开「隐私与安全性」后请手动点进「完全磁盘访问权限」勾选 DealRadar）。",
+                        message: "未获得「完全磁盘访问权限」，信息自动监控已暂停（打开「隐私与安全性」后请手动点进「完全磁盘访问权限」勾选 Rewards Filter）。",
                         primaryActionTitle: "打开隐私与安全性",
                         primaryAction: { MessagesReaderService.openFullDiskAccessSettings() },
                         secondaryActionTitle: "重新检测",

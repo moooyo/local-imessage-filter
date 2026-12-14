@@ -133,7 +133,7 @@ struct OnboardingView: View {
                     .font(.system(size: 44))
                     .foregroundStyle(Color.accentColor)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("欢迎使用 DealRadar")
+                    Text("欢迎使用 Rewards Filter")
                         .font(.title2.weight(.bold))
                     Text("专注筛查银行、卡组织、各类支付平台及航司优惠活动，按机构自动归类。")
                         .font(.callout)
@@ -174,7 +174,7 @@ struct OnboardingView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 stepBadge(number: 1, text: "点击下方「打开隐私与安全性」，在新版 macOS 中请向下滚动手动点进「完全磁盘访问权限」。")
-                stepBadge(number: 2, text: "在列表中打开 DealRadar 旁的开关（若未出现，点击左下角「+」添加 DealRadar.app）。")
+                stepBadge(number: 2, text: "在列表中打开 Rewards Filter 旁的开关（若未出现，点击左下角「+」添加 Rewards Filter.app）。")
                 stepBadge(number: 3, text: "返回本窗口点击「重新检测」确认授权状态。")
             }
             .padding(14)
