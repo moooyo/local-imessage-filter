@@ -31,7 +31,7 @@ struct DealRadarApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("DealRadar", id: "main-workspace") {
+        WindowGroup("Rewards Filter", id: "main-workspace") {
             MainWorkspaceView(store: store)
                 .frame(minWidth: 980, minHeight: 640)
                 .task {
@@ -163,7 +163,7 @@ private struct MenuBarIconView: View {
 
     var body: some View {
         Image(systemName: symbolName)
-            .accessibilityLabel("DealRadar")
+            .accessibilityLabel("Rewards Filter")
     }
 
     private var symbolName: String {

@@ -323,7 +323,11 @@ struct DealEditSheet: View {
                 TextField("标题", text: $draft.title)
                 TextField("优惠力度摘要", text: $draft.benefitSummary)
                 VStack(alignment: .leading, spacing: 6) {
-                    TextField("适用地区（留空默认全国，如 安徽 / 苏州 / 香港 / 境外）", text: $draft.regionScope)
+                    TextField(
+                        "适用地区",
+                        text: $draft.regionScope,
+                        prompt: Text("留空默认全国，如 安徽 / 苏州 / 香港 / 境外")
+                    )
                     FlowLayout(spacing: 5, lineSpacing: 4) {
                         ForEach(["全国", "北京", "上海", "广东", "深圳", "广州", "江苏", "苏州", "浙江", "香港", "境外"], id: \.self) { preset in
                             let isSelected = RegionExtractor.normalize(draft.regionScope) == preset
