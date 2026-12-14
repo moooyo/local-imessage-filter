@@ -1,42 +1,40 @@
 {
-  "avgLatencyMs" : 327.7203985058821,
+  "avgLatencyMs" : 314.65476224705844,
   "backend" : "appleOnDevice",
-  "batchCount" : 15,
+  "batchCount" : 16,
   "batchFallbackCount" : 0,
   "batchFallbackRate" : 0,
   "evaluatedCases" : 85,
   "fallbackItemCount" : 0,
   "fallbackItemRate" : 0,
-  "falseNegatives" : 4,
+  "falseNegatives" : 2,
   "falsePositiveIDs" : [
     "neg_points_burn_19",
+    "neg_retail_mall_ad_20",
     "neg_nontarget_hotel_55",
     "neg_retail_meituan_waimai_57",
     "neg_points_burn_unseen_goods_59",
-    "neg_retail_douyin_mall_60",
     "wx_neg_unbranded_aum_ranking_75",
     "wx_neg_group_name_no_bank_81",
     "wx_neg_pos_acquirer_lakala_83"
   ],
   "falsePositives" : 8,
-  "generatedAt" : "2026-12-13T11:04:18Z",
+  "generatedAt" : "2026-12-14T07:39:20Z",
   "hardNegativeRejectionRate" : 0.7575757575757576,
   "infraErrorCount" : 0,
   "infraErrorIDs" : [
 
   ],
   "missedPositiveIDs" : [
-    "bank_regional_sz_cib_26",
     "bank_zero_interest_cashback_38",
-    "wx_crossyear_q4_to_q1_68",
-    "wx_url_only_pingan_78"
+    "wx_alias_welab_bank_79"
   ],
-  "p95LatencyMs" : 378.6277778333333,
+  "p95LatencyMs" : 388.5415415,
   "reportType" : "triage",
   "totalCases" : 85,
-  "triageF1" : 0.888888888888889,
-  "triagePrecision" : 0.8571428571428571,
-  "triageRecall" : 0.9230769230769231,
+  "triageF1" : 0.9090909090909091,
+  "triagePrecision" : 0.8620689655172413,
+  "triageRecall" : 0.9615384615384616,
   "trueNegatives" : 25,
-  "truePositives" : 48
+  "truePositives" : 50
 }
