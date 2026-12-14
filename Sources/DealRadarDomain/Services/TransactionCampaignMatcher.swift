@@ -187,6 +187,30 @@ public enum TransactionCampaignMatcher {
                 }
             }
 
+            // Structured Condition AST (Phase C) filter: automatically enforces weekday, cardKind,
+            // paymentChannel, minPerTx, and unchecked enrollment guards when not explicitly overridden
+            // by manual `CampaignAutoMatchRules`.
+            var astNote: String?
+            let astEval = deal.effectiveRuleSpec.evaluateTransaction(
+                transaction,
+                effectiveCardKind: effectiveCardKind,
+                enrollmentCompleted: deal.enrollmentCompleted,
+                skipWeekdayCheck: !rules.allowedWeekdays.isEmpty,
+                skipCardKindCheck: !rules.allowedCardKinds.isEmpty,
+                skipChannelCheck: !rules.allowedChannels.isEmpty,
+                skipMinAmountCheck: rules.minSingleAmount != nil,
+                calendar: calendar
+            )
+            switch astEval {
+            case .rejected:
+                continue
+            case .matched(let needsManualConfirm, let note):
+                if needsManualConfirm {
+                    forcePendingDueToAmbiguity = true
+                }
+                astNote = note
+            }
+
             // Idempotency check against existing matches: (transactionID, dealID, periodKey), dedupHash,
             // and 120s sliding-window same-delta guard (prevents cross-minute-boundary double counting
             // when a bank SMS at 14:01:59 and payment SMS at 14:02:01 straddle a fixed bucket).
@@ -266,6 +290,13 @@ public enum TransactionCampaignMatcher {
                 return .applied
             }()
 
+            let fullReason: String = {
+                if let astNote, !astNote.isEmpty {
+                    return "\(alignmentReason)（\(astNote)）"
+                }
+                return alignmentReason
+            }()
+
             proposals.append(
                 TransactionMatchProposal(
                     transaction: transaction,
@@ -275,7 +306,7 @@ public enum TransactionCampaignMatcher {
                     unit: campaign.progressUnit,
                     recommendedStatus: recommendedStatus,
                     resolvedCard: resolvedCard,
-                    reason: alignmentReason
+                    reason: fullReason
                 )
             )
         }

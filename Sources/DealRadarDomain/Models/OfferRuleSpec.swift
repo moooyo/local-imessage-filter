@@ -547,4 +547,108 @@ public struct OfferRuleSpec: Codable, Equatable, Hashable, Sendable {
             .replacingOccurrences(of: #"0+$"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\.$"#, with: "", options: .regularExpression)
     }
+
+    // MARK: - Phase C: Transaction Eligibility Evaluation
+
+    /// Outcome of evaluating a `TransactionEvent` against a compiled `OfferRuleSpec` AST.
+    public enum TransactionRuleEvaluation: Equatable, Sendable {
+        case matched(requiresManualConfirm: Bool, note: String?)
+        case rejected(reason: String)
+    }
+
+    /// Evaluates whether `transaction` satisfies the compiled eligibility AST and single-tx goals.
+    /// Explicit per-campaign `CampaignAutoMatchRules` overrides take precedence when supplied via
+    /// the `skip*` flags so user-configured rules are never overridden by AST defaults.
+    public func evaluateTransaction(
+        _ transaction: TransactionEvent,
+        effectiveCardKind: CardKind,
+        enrollmentCompleted: Bool,
+        skipWeekdayCheck: Bool = false,
+        skipCardKindCheck: Bool = false,
+        skipChannelCheck: Bool = false,
+        skipMinAmountCheck: Bool = false,
+        calendar: Calendar = .current
+    ) -> TransactionRuleEvaluation {
+        var requiresManualConfirm = false
+        var notes: [String] = []
+
+        for pred in eligibility.flattenedPredicates {
+            switch pred {
+            case .timeWindow(let window):
+                if !skipWeekdayCheck && !window.weekdays.isEmpty {
+                    let foundationWeekday = calendar.component(.weekday, from: transaction.transactionTime)
+                    let isoWeekday = foundationWeekday == 1 ? 7 : (foundationWeekday - 1)
+                    if !window.weekdays.contains(isoWeekday) {
+                        return .rejected(reason: "交易日不在活动指定周期（\(Self.formatWeekdays(window.weekdays) ?? "")）")
+                    }
+                }
+
+            case .cardKind(let requiredKind):
+                if !skipCardKindCheck {
+                    switch (requiredKind, effectiveCardKind) {
+                    case (.credit, .debit):
+                        return .rejected(reason: "借记卡交易不符合仅限信用卡活动")
+                    case (.debit, .credit):
+                        return .rejected(reason: "信用卡交易不符合仅限借记卡活动")
+                    case (_, .unknown):
+                        requiresManualConfirm = true
+                        notes.append("卡种未明确")
+                    default:
+                        break
+                    }
+                }
+
+            case .paymentChannel(let allowedKinds):
+                if !skipChannelCheck && !allowedKinds.isEmpty {
+                    let concreteRetailAllowed = Set(allowedKinds.compactMap(Self.mappedPaymentChannel))
+                    if !concreteRetailAllowed.isEmpty {
+                        if transaction.channel == .unknown {
+                            requiresManualConfirm = true
+                            notes.append("支付渠道未明确")
+                        } else if transaction.channel != .online && !concreteRetailAllowed.contains(transaction.channel) {
+                            return .rejected(reason: "支付渠道（\(transaction.channel.displayName)）不符合活动限定渠道")
+                        }
+                    }
+                }
+
+            case .requiresEnrollment:
+                if !enrollmentCompleted {
+                    requiresManualConfirm = true
+                    notes.append("活动要求先报名，请确认已报名")
+                }
+
+            case .cardTier, .merchant, .region, .firstTransactionOrNewBind:
+                break
+            }
+        }
+
+        let effectiveMinPerTx = goals.compactMap { goal -> Double? in
+            if let m = goal.minPerTx, m > 0 { return m }
+            if goal.metric == .spend && goal.scope == .singleTx && goal.threshold > 0 {
+                return goal.threshold
+            }
+            return nil
+        }.min()
+        if !skipMinAmountCheck,
+           let minPerTx = effectiveMinPerTx,
+           transaction.amount + 0.0001 < minPerTx {
+            return .rejected(reason: "单笔金额 \(transaction.amount) 低于活动门槛 \(Self.formatCompactNumber(minPerTx)) 元")
+        }
+
+        let note = notes.isEmpty ? nil : notes.joined(separator: "；")
+        return .matched(requiresManualConfirm: requiresManualConfirm, note: note)
+    }
+
+    private static func mappedPaymentChannel(_ kind: PaymentChannelKind) -> PaymentChannel? {
+        switch kind {
+        case .wechatPay: .wechatPay
+        case .alipay: .alipay
+        case .unionPay: .unionPay
+        case .applePay: .applePay
+        case .jdPay: .jdPay
+        case .meituanPay: .meituanPay
+        case .pos: .pos
+        case .crossBorder, .offlineScan: nil
+        }
+    }
 }

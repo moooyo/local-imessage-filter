@@ -26,7 +26,7 @@ public enum DealRepositorySubscribers {
                         if deal.isDeleted || !deal.isActionable || deal.isEffectivelyExpired() {
                             notifications.cancelReminders(for: id)
                         } else {
-                            notifications.scheduleExpiryReminder(for: deal, leadHours: leadHours)
+                            notifications.reconcileDealReminders(for: deal, leadHours: leadHours)
                         }
                     }
 
@@ -46,7 +46,7 @@ public enum DealRepositorySubscribers {
                     if let all = try? await repository.loadAllDeals() {
                         for deal in all {
                             if deal.isActionable && !deal.isEffectivelyExpired() {
-                                notifications.scheduleExpiryReminder(for: deal, leadHours: leadHours)
+                                notifications.reconcileDealReminders(for: deal, leadHours: leadHours)
                             } else {
                                 notifications.cancelReminders(for: deal.id)
                             }
