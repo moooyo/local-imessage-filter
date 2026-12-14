@@ -254,6 +254,155 @@ struct DealRadarM1DecouplingTests {
         #expect(cgQR?.width ?? 0 >= 150)
     }
 
+    @Test("Stage-split local thinking keeps Stage-1 Triage locked to off+strict-schema and falls back to off+strict-schema when Stage-2 thinking JSON fails to decode")
+    func stageSplitThinkingResolutionAndFallback() async throws {
+        // 1. Model-family Stage-2 thinking resolution
+        var qwen4Settings = AppSettings()
+        qwen4Settings.cloudProvider = .openAICompatible
+        qwen4Settings.cloudBaseURL = "http://127.0.0.1:8000/v1"
+        qwen4Settings.cloudModel = "Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP"
+        #expect(qwen4Settings.resolvedStage2ThinkingConfig() == .disabled)
+        qwen4Settings.localExtractionThinkingMode = .auto
+        #expect(qwen4Settings.resolvedStage2ThinkingConfig() == AIThinkingConfig(reasoningEffort: "low"))
+
+        var qwen35Settings = qwen4Settings
+        qwen35Settings.cloudModel = "Qwen3.5-4B-8bit"
+        #expect(qwen35Settings.resolvedStage2ThinkingConfig() == AIThinkingConfig(thinkingBudget: 1024))
+
+        var publicSettings = qwen35Settings
+        publicSettings.cloudBaseURL = "https://api.openai.com/v1"
+        #expect(publicSettings.resolvedStage2ThinkingConfig() == .disabled)
+
+        // Legacy JSON without localExtractionThinkingMode defaults cleanly to .off
+        let decodedLegacy = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"aiEngineMode":"cloudAPI"}"#.utf8))
+        #expect(decodedLegacy.localExtractionThinkingMode == .off)
+
+        // 2. End-to-end URLProtocol verification of Stage-1 lock and Stage-2 decode-failure fallback
+        final class MockThinkingURLProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var capturedBodies: [[String: Any]] = []
+            nonisolated(unsafe) static var nextResponses: [String] = []
+            static let lock = NSLock()
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                var bodyData = request.httpBody
+                if bodyData == nil, let stream = request.httpBodyStream {
+                    stream.open()
+                    var collected = Data()
+                    var buffer = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let read = stream.read(&buffer, maxLength: buffer.count)
+                        if read > 0 { collected.append(buffer, count: read) } else { break }
+                    }
+                    stream.close()
+                    bodyData = collected
+                }
+                let parsedBody = bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+
+                Self.lock.lock()
+                Self.capturedBodies.append(parsedBody)
+                let content = Self.nextResponses.isEmpty ? "{}" : Self.nextResponses.removeFirst()
+                Self.lock.unlock()
+
+                let payload: [String: Any] = [
+                    "choices": [["message": ["content": content]]]
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        MockThinkingURLProtocol.lock.withLock {
+            MockThinkingURLProtocol.capturedBodies = []
+            MockThinkingURLProtocol.nextResponses = [
+                #"{"isDeal": true}"#,
+                "<think>long reasoning...</think> {\"isDeal\": true, \"title\": \"truncated",
+                #"{"isDeal": true, "title": "fallback-ok"}"#
+            ]
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockThinkingURLProtocol.self]
+        let session = URLSession(configuration: cfg)
+        let transport = CloudHTTPTransport(
+            executionConfig: AIExecutionConfig(thinkingConfigProvider: { AIThinkingConfig(thinkingBudget: 1024) }),
+            urlSession: session
+        )
+
+        let triageSchema: [String: Any] = [
+            "type": "object",
+            "properties": ["isDeal": ["type": "boolean"]],
+            "required": ["isDeal"],
+            "additionalProperties": false
+        ]
+        let extractSchema: [String: Any] = [
+            "type": "object",
+            "properties": [
+                "isDeal": ["type": "boolean"],
+                "title": ["type": "string"]
+            ],
+            "required": ["isDeal", "title"],
+            "additionalProperties": false
+        ]
+
+        // Stage-1 call (allowThinking: false) MUST disable thinking and enforce strict json_schema
+        _ = try await transport.invoke(
+            settings: qwen35Settings,
+            apiKey: "",
+            systemPrompt: "triage",
+            userText: "msg",
+            imageURLs: [],
+            maxTokens: 64,
+            schemaName: "single_triage",
+            jsonSchema: triageSchema,
+            allowThinking: false
+        )
+
+        // Stage-2 call with thinking enabled returns truncated JSON first -> falls back to off + strict json_schema
+        struct MiniExtract: Decodable { let isDeal: Bool; let title: String }
+        let extracted = try await transport.invokeAndDecodeWithThinkingFallback(
+            MiniExtract.self,
+            settings: qwen35Settings,
+            apiKey: "",
+            systemPrompt: "extract",
+            userText: "msg",
+            imageURLs: [],
+            maxTokens: 512,
+            schemaName: "deal_extraction",
+            jsonSchema: extractSchema
+        )
+        #expect(extracted.isDeal == true)
+        #expect(extracted.title == "fallback-ok")
+
+        let bodies = MockThinkingURLProtocol.lock.withLock { MockThinkingURLProtocol.capturedBodies }
+
+        #expect(bodies.count == 3)
+        // Call 0: Stage-1 triage -> enable_thinking=false, response_format=json_schema
+        #expect((bodies[0]["chat_template_kwargs"] as? [String: Any])?["enable_thinking"] as? Bool == false)
+        #expect((bodies[0]["response_format"] as? [String: Any])?["type"] as? String == "json_schema")
+        #expect(bodies[0]["thinking_budget"] == nil)
+        // Call 1: Stage-2 thinking attempt -> enable_thinking=true, thinking_budget=1024, plain (no response_format)
+        #expect((bodies[1]["chat_template_kwargs"] as? [String: Any])?["enable_thinking"] as? Bool == true)
+        #expect(bodies[1]["thinking_budget"] as? Int == 1024)
+        #expect(bodies[1]["response_format"] == nil)
+        // Call 2: Stage-2 fallback after decode failure -> enable_thinking=false, response_format=json_schema
+        #expect((bodies[2]["chat_template_kwargs"] as? [String: Any])?["enable_thinking"] as? Bool == false)
+        #expect((bodies[2]["response_format"] as? [String: Any])?["type"] as? String == "json_schema")
+        #expect(bodies[2]["thinking_budget"] == nil)
+    }
+
     @Test("IngestionEngine.ingestBatch skips already-processed messages, runs Stage-1 triage with recall injection + Stage-2 extraction, and retries failed ScanLogEntries")
     func ingestionEngineBatchPoolAndFailedLogRetry() async throws {
         let (repo, dir) = try makeTempRepo()

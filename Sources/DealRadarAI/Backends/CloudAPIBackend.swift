@@ -93,7 +93,8 @@ public struct CloudAPIBackend: AIInferenceBackend {
                 imageURLs: [],
                 maxTokens: max(128, llmItems.count * 10),
                 schemaName: "batch_triage",
-                jsonSchema: CloudJSONSchemaSpec.batchTriage()
+                jsonSchema: CloudJSONSchemaSpec.batchTriage(),
+                allowThinking: false
             )
             let payload = try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudBatchTriagePayload.self, from: raw)
             if let hits = payload.hits {
@@ -158,7 +159,8 @@ public struct CloudAPIBackend: AIInferenceBackend {
                     imageURLs: [],
                     maxTokens: 64,
                     schemaName: "single_triage",
-                    jsonSchema: CloudJSONSchemaSpec.singleTriage()
+                    jsonSchema: CloudJSONSchemaSpec.singleTriage(),
+                    allowThinking: false
                 )
                 return try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudSingleTriagePayload.self, from: raw)
             }
@@ -217,19 +219,17 @@ public struct CloudAPIBackend: AIInferenceBackend {
             facts: facts
         )
 
-        var payload: CloudExtractionPayload = try await CloudJSONUtilities.withRetry(maxAttempts: 3) {
-            let rawJSONString = try await transport.invoke(
-                settings: settings,
-                apiKey: apiKey,
-                systemPrompt: staticSystemPrompt,
-                userText: userPrompt,
-                imageURLs: input.imageURLs,
-                maxTokens: 1536,
-                schemaName: "deal_extraction",
-                jsonSchema: extractionSchema
-            )
-            return try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: rawJSONString)
-        }
+        var payload: CloudExtractionPayload = try await transport.invokeAndDecodeWithThinkingFallback(
+            CloudExtractionPayload.self,
+            settings: settings,
+            apiKey: apiKey,
+            systemPrompt: staticSystemPrompt,
+            userText: userPrompt,
+            imageURLs: input.imageURLs,
+            maxTokens: 1536,
+            schemaName: "deal_extraction",
+            jsonSchema: extractionSchema
+        )
         var payloadType = payload.messageType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         var effectiveIsDeal = Self.isActionableCloudVerdict(isDeal: payload.isDeal, messageType: payload.messageType)
 
@@ -244,7 +244,8 @@ public struct CloudAPIBackend: AIInferenceBackend {
             请重新核对：原文包含活动达标后发来的兑换码/券码或限时主动领取/兑换提示，且未声明自动入账无需操作。此类达标领奖通知不属于 auto_credited_notice；若确需用户主动领取或凭码兑换，请判为 actionable_deal（isDeal=true、offerKind=reward、isCompletionNotice=true）并完整提取优惠码、原活动简称与截止时间。
             </verification_note>
             """
-            if let retriedRaw = try? await transport.invoke(
+            if let retriedPayload = try? await transport.invokeAndDecodeWithThinkingFallback(
+                CloudExtractionPayload.self,
                 settings: settings,
                 apiKey: apiKey,
                 systemPrompt: staticSystemPrompt,
@@ -252,9 +253,9 @@ public struct CloudAPIBackend: AIInferenceBackend {
                 imageURLs: input.imageURLs,
                 maxTokens: 1536,
                 schemaName: "deal_extraction",
-                jsonSchema: extractionSchema
-            ),
-               let retriedPayload = try? CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudExtractionPayload.self, from: retriedRaw) {
+                jsonSchema: extractionSchema,
+                maxAttempts: 2
+            ) {
                 payload = retriedPayload
                 payloadType = payload.messageType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
                 effectiveIsDeal = Self.isActionableCloudVerdict(isDeal: payload.isDeal, messageType: payload.messageType)
@@ -324,7 +325,8 @@ public struct CloudAPIBackend: AIInferenceBackend {
         严格只返回合法 JSON 对象，字符串值内不要出现英文双引号 "：
         {"cards": [{"issuerName": "中国农业银行", "title": "活动1完整标题", "details": "该卡片的全部门槛、名额、时间，以及逐字保留的原始网址 https://...、兑换码或口令"}]}
         """
-        let raw = try await transport.invoke(
+        let payload = try await transport.invokeAndDecodeWithThinkingFallback(
+            CloudOfferSplitPayload.self,
             settings: settings,
             apiKey: apiKey,
             systemPrompt: jsonPrompt,
@@ -332,9 +334,9 @@ public struct CloudAPIBackend: AIInferenceBackend {
             imageURLs: imageURLs,
             maxTokens: 1024,
             schemaName: "offer_split",
-            jsonSchema: CloudJSONSchemaSpec.offerSplit()
+            jsonSchema: CloudJSONSchemaSpec.offerSplit(),
+            maxAttempts: 2
         )
-        let payload = try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudOfferSplitPayload.self, from: raw)
         if let cards = payload.cards, !cards.isEmpty {
             return (cards.map { ($0.issuerName ?? "", $0.title ?? "", $0.details ?? "") }, [])
         }
@@ -362,7 +364,8 @@ public struct CloudAPIBackend: AIInferenceBackend {
             imageURLs: [],
             maxTokens: 64,
             schemaName: "duplicate_verdict",
-            jsonSchema: CloudJSONSchemaSpec.duplicateVerdict()
+            jsonSchema: CloudJSONSchemaSpec.duplicateVerdict(),
+            allowThinking: false
         )
         return try CloudJSONUtilities.decodeJSONWithQuoteRepair(VerdictJSON.self, from: raw).isSameOffer
     }
@@ -382,7 +385,8 @@ public struct CloudAPIBackend: AIInferenceBackend {
         \(instructions)
         严格只返回合法 JSON：{"currentValue": 数字或null, "targetValue": 数字或null, "isCompleted": true/false, "summaryNote": "简短总结"}
         """
-        let raw = try await transport.invoke(
+        let payload = try await transport.invokeAndDecodeWithThinkingFallback(
+            CloudProgressPayload.self,
             settings: settings,
             apiKey: apiKey,
             systemPrompt: jsonPrompt,
@@ -390,9 +394,9 @@ public struct CloudAPIBackend: AIInferenceBackend {
             imageURLs: imageURLs,
             maxTokens: 384,
             schemaName: "progress_extraction",
-            jsonSchema: CloudJSONSchemaSpec.progress()
+            jsonSchema: CloudJSONSchemaSpec.progress(),
+            maxAttempts: 2
         )
-        let payload = try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudProgressPayload.self, from: raw)
         return ProgressUpdateResult(
             currentValue: payload.currentValue.flatMap { $0 >= 0 ? $0 : nil },
             targetValue: payload.targetValue.flatMap { $0 > 0 ? $0 : nil },
@@ -424,7 +428,8 @@ public struct CloudAPIBackend: AIInferenceBackend {
         \(bodyText)
         """
         do {
-            let raw = try await transport.invoke(
+            let payload = try await transport.invokeAndDecodeWithThinkingFallback(
+                CloudMileageSnapshotPayload.self,
                 settings: settings,
                 apiKey: apiKey,
                 systemPrompt: systemPrompt,
@@ -432,9 +437,9 @@ public struct CloudAPIBackend: AIInferenceBackend {
                 imageURLs: imageURLs,
                 maxTokens: 384,
                 schemaName: "mileage_snapshot",
-                jsonSchema: CloudJSONSchemaSpec.mileageSnapshot()
+                jsonSchema: CloudJSONSchemaSpec.mileageSnapshot(),
+                maxAttempts: 2
             )
-            let payload = try CloudJSONUtilities.decodeJSONWithQuoteRepair(CloudMileageSnapshotPayload.self, from: raw)
             return MileageSnapshotAI.mergeMileageSnapshot(
                 deterministic: deterministic,
                 availableBalance: payload.availableBalance,
