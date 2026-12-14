@@ -539,4 +539,150 @@ struct DealRadarConditionASTTests {
         #expect(onB.ruleSpec?.requiresEnrollment == true)
         #expect(onB.ruleSpec?.enrollmentChannel == "买单吧")
     }
+
+    @Test("Phase C transaction matching: Condition AST filters weekday, cardKind, channel, minPerTx, and holds unchecked enrollment as pendingConfirm without manual autoMatchRules")
+    func phaseCASTPoweredTransactionMatching() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        // 2026-08-14 is Friday; 2026-08-13 is Thursday
+        let friday = ISO8601DateFormatter().date(from: "2026-08-14T12:00:00+08:00")!
+        let thursday = ISO8601DateFormatter().date(from: "2026-08-13T12:00:00+08:00")!
+        let periodKey = CampaignCalendar.periodKey(for: .weekly, date: friday, timeZoneID: "Asia/Shanghai")
+
+        // Campaign has NO manual `autoMatchRules` — all constraints come purely from compiled `OfferRuleSpec` AST!
+        var deal = DealItem(
+            offerKind: .campaign,
+            campaign: CampaignDetails(
+                recurrence: .weekly,
+                timezoneID: "Asia/Shanghai",
+                progressUnit: .cny,
+                targetValue: 500,
+                rewardDescription: "25元刷卡金",
+                periodKey: periodKey
+            ),
+            issuerName: "交通银行",
+            domain: .bank,
+            title: "交行最红星期五每周五微信满100返5%",
+            benefitSummary: "信用卡每周五微信支付单笔满100元返5%",
+            expireTime: friday.addingTimeInterval(30 * 86_400),
+            rawText: "【交通银行】每周五使用交行信用卡微信支付单笔满100元返5%刷卡金，需在买单吧报名。",
+            discoveredAt: thursday
+        )
+
+        func makeTxn(time: Date, amount: Double, cardKind: CardKind, channel: PaymentChannel, msgID: String) -> TransactionEvent {
+            TransactionEvent(
+                issuerName: "交通银行",
+                cardLast4: "3456",
+                cardKind: cardKind,
+                transactionTime: time,
+                amount: amount,
+                currency: "CNY",
+                direction: .debit,
+                channel: channel,
+                merchantName: "沃尔玛",
+                sourceMessageID: msgID,
+                dedupHash: msgID,
+                sanitizedSnippet: "交行消费",
+                confidence: 0.96
+            )
+        }
+
+        // 1. Thursday transaction -> rejected by AST Friday weekday predicate
+        let thuMatches = TransactionCampaignMatcher.match(
+            transaction: makeTxn(time: thursday, amount: 150, cardKind: .credit, channel: .wechatPay, msgID: "t-thu"),
+            against: [deal],
+            mode: .autoApply
+        )
+        #expect(thuMatches.isEmpty)
+
+        // 2. Friday debit-card transaction -> rejected by AST credit-only predicate
+        let debitMatches = TransactionCampaignMatcher.match(
+            transaction: makeTxn(time: friday, amount: 150, cardKind: .debit, channel: .wechatPay, msgID: "t-debit"),
+            against: [deal],
+            mode: .autoApply
+        )
+        #expect(debitMatches.isEmpty)
+
+        // 3. Friday Alipay transaction -> rejected by AST WeChat-Pay-only predicate
+        let alipayMatches = TransactionCampaignMatcher.match(
+            transaction: makeTxn(time: friday, amount: 150, cardKind: .credit, channel: .alipay, msgID: "t-alipay"),
+            against: [deal],
+            mode: .autoApply
+        )
+        #expect(alipayMatches.isEmpty)
+
+        // 4. Friday 50 CNY transaction -> rejected by AST minPerTx (100 CNY) predicate
+        let belowMinMatches = TransactionCampaignMatcher.match(
+            transaction: makeTxn(time: friday, amount: 50, cardKind: .credit, channel: .wechatPay, msgID: "t-min"),
+            against: [deal],
+            mode: .autoApply
+        )
+        #expect(belowMinMatches.isEmpty)
+
+        // 5. Qualifying Friday credit WeChat 150 CNY transaction while enrollment unchecked -> matched as .pendingConfirm
+        let uncheckedMatches = TransactionCampaignMatcher.match(
+            transaction: makeTxn(time: friday, amount: 150, cardKind: .credit, channel: .wechatPay, msgID: "t-ok-1"),
+            against: [deal],
+            mode: .autoApply
+        )
+        #expect(uncheckedMatches.count == 1)
+        #expect(uncheckedMatches[0].recommendedStatus == .pendingConfirm)
+        #expect(uncheckedMatches[0].reason.contains("报名"))
+
+        // 6. Once user checks off `enrollmentCompleted = true`, identical transaction auto-applies cleanly!
+        deal.enrollmentCompleted = true
+        let enrolledMatches = TransactionCampaignMatcher.match(
+            transaction: makeTxn(time: friday, amount: 150, cardKind: .credit, channel: .wechatPay, msgID: "t-ok-2"),
+            against: [deal],
+            mode: .autoApply
+        )
+        #expect(enrolledMatches.count == 1)
+        #expect(enrolledMatches[0].recommendedStatus == .applied)
+    }
+
+    @Test("Phase C reminder planner: schedules expiry, repeating weekday-window, and enrollment reminders, cancelling enrollment reminder once checked")
+    func phaseCReminderPlannerSchedulesAndCancelsEnrollment() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let now = ISO8601DateFormatter().date(from: "2026-08-13T14:00:00+08:00")!
+        let expire = now.addingTimeInterval(10 * 86_400)
+
+        var deal = DealItem(
+            offerKind: .campaign,
+            campaign: CampaignDetails(recurrence: .weekly, progressUnit: .cny, targetValue: 100, rewardDescription: "返25元"),
+            issuerName: "交通银行",
+            domain: .bank,
+            title: "最红星期五每周五满100返5%",
+            benefitSummary: "每周五满100返5%封顶25元",
+            expireTime: expire,
+            rawText: "【交通银行】每周五单笔满100元返5%，需在买单吧报名。",
+            discoveredAt: now
+        )
+
+        let plannedBefore = OfferReminderPlanner.planReminders(
+            for: deal,
+            expiryLeadHours: 24,
+            now: now,
+            calendar: calendar
+        )
+        #expect(plannedBefore.contains(where: { $0.kind == .expiry }))
+        #expect(plannedBefore.contains(where: {
+            $0.kind == .weekdayWindow && $0.trigger == .weekly(foundationWeekday: 6, hour: 9, minute: 0)
+        }))
+        #expect(plannedBefore.contains(where: {
+            $0.kind == .enrollmentPrerequisite && $0.body.contains("买单吧")
+        }))
+
+        // Checking off enrollment drops ONLY the prerequisite enrollment reminder!
+        deal.enrollmentCompleted = true
+        let plannedAfter = OfferReminderPlanner.planReminders(
+            for: deal,
+            expiryLeadHours: 24,
+            now: now,
+            calendar: calendar
+        )
+        #expect(plannedAfter.contains(where: { $0.kind == .expiry }))
+        #expect(plannedAfter.contains(where: { $0.kind == .weekdayWindow }))
+        #expect(!plannedAfter.contains(where: { $0.kind == .enrollmentPrerequisite }))
+    }
 }

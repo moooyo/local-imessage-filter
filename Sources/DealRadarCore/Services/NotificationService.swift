@@ -29,25 +29,49 @@ public final class NotificationService: Sendable {
     }
 
     public func scheduleExpiryReminder(for deal: DealItem, leadHours: Int) {
-        guard isBundledApp, deal.isActionable, !deal.isEffectivelyExpired(), leadHours > 0, let expireTime = deal.expireTime else { return }
-        let triggerDate = expireTime.addingTimeInterval(-Double(leadHours) * 3600)
-        guard triggerDate > Date() else { return }
-
-        let content = UNMutableNotificationContent()
-        content.title = "优惠即将过期 · \(deal.issuerName)"
-        content.body = "\(deal.title) 将在 \(leadHours) 小时后截止"
-        content.sound = .default
-
-        let components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: triggerDate)
-        let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
-        let request = UNNotificationRequest(identifier: "deal-expiry-\(deal.id.uuidString)", content: content, trigger: trigger)
-        UNUserNotificationCenter.current().add(request)
+        reconcileDealReminders(for: deal, leadHours: leadHours)
     }
 
-    /// Cancels pending and delivered notifications once a deal is marked used or ignored.
+    /// Reconciles all AST-derived local reminders for `deal` (expiry, restricted-weekday 09:00 AM,
+    /// and unchecked prerequisite enrollment 10:00 AM), cancelling any stale notifications first.
+    public func reconcileDealReminders(for deal: DealItem, leadHours: Int, now: Date = Date()) {
+        guard isBundledApp else { return }
+        cancelReminders(for: deal.id)
+        let planned = OfferReminderPlanner.planReminders(
+            for: deal,
+            expiryLeadHours: leadHours,
+            now: now
+        )
+        guard !planned.isEmpty else { return }
+        let center = UNUserNotificationCenter.current()
+        let calendar = Calendar.current
+        for item in planned {
+            let content = UNMutableNotificationContent()
+            content.title = item.title
+            content.body = item.body
+            content.sound = .default
+
+            let trigger: UNNotificationTrigger
+            switch item.trigger {
+            case .oneShot(let date):
+                let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+                trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
+            case .weekly(let foundationWeekday, let hour, let minute):
+                var comps = DateComponents()
+                comps.weekday = foundationWeekday
+                comps.hour = hour
+                comps.minute = minute
+                trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
+            }
+            center.add(UNNotificationRequest(identifier: item.identifier, content: content, trigger: trigger))
+        }
+    }
+
+    /// Cancels pending and delivered notifications (expiry, weekday window, enrollment) once a deal is
+    /// marked used, ignored, or deleted.
     public func cancelReminders(for dealID: UUID) {
         guard isBundledApp else { return }
-        let ids = ["deal-new-\(dealID.uuidString)", "deal-expiry-\(dealID.uuidString)"]
+        let ids = OfferReminderPlanner.allReminderIdentifiers(for: dealID)
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: ids)
         center.removeDeliveredNotifications(withIdentifiers: ids)
