@@ -173,8 +173,8 @@ struct OnboardingView: View {
                 .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 10) {
-                stepBadge(number: 1, text: "点击下方「打开系统设置」跳转至「隐私与安全性 → 完全磁盘访问权限」。")
-                stepBadge(number: 2, text: "点击列表下方的「+」或打开 DealRadar 旁的开关。")
+                stepBadge(number: 1, text: "点击下方「打开隐私与安全性」，在新版 macOS 中请向下滚动手动点进「完全磁盘访问权限」。")
+                stepBadge(number: 2, text: "在列表中打开 DealRadar 旁的开关（若未出现，点击左下角「+」添加 DealRadar.app）。")
                 stepBadge(number: 3, text: "返回本窗口点击「重新检测」确认授权状态。")
             }
             .padding(14)
@@ -182,7 +182,7 @@ struct OnboardingView: View {
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             HStack(spacing: 10) {
-                Button("打开系统设置") {
+                Button("打开隐私与安全性") {
                     MessagesReaderService.openFullDiskAccessSettings()
                 }
                 .buttonStyle(.borderedProminent)

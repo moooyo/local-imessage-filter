@@ -69,11 +69,12 @@ private struct SourcesSettingsTab: View {
                     HStack(spacing: 8) {
                         Text(permissionLabel)
                             .foregroundStyle(store.permissionStatus == .authorized ? .green : .orange)
-                        Button("打开系统设置") {
+                        Button("打开隐私与安全性") {
                             MessagesReaderService.openFullDiskAccessSettings()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .help("打开「隐私与安全性」后，请向下点进「完全磁盘访问权限」勾选 DealRadar")
                         Button("重新检测") {
                             store.refreshSystemStatus()
                         }
