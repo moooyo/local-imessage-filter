@@ -66,8 +66,6 @@ public struct RawIngestEnvelope: Sendable {
 public struct IngestOptions: Sendable {
     public var enableURLMetadataEnrichment: Bool
     public var enableMultiOfferSplit: Bool
-    public var enableStateMachine: Bool
-    public var enableGrayZoneJudge: Bool
     public var enableFeedbackMemory: Bool
     public var duplicatePolicy: DealIngestionPipeline.DuplicatePolicy
     public var persistAttachments: Bool
@@ -82,8 +80,6 @@ public struct IngestOptions: Sendable {
     public init(
         enableURLMetadataEnrichment: Bool = false,
         enableMultiOfferSplit: Bool = false,
-        enableStateMachine: Bool = false,
-        enableGrayZoneJudge: Bool = true,
         enableFeedbackMemory: Bool = true,
         duplicatePolicy: DealIngestionPipeline.DuplicatePolicy = .mergeIntoExisting,
         persistAttachments: Bool = true,
@@ -97,8 +93,6 @@ public struct IngestOptions: Sendable {
     ) {
         self.enableURLMetadataEnrichment = enableURLMetadataEnrichment
         self.enableMultiOfferSplit = enableMultiOfferSplit
-        self.enableStateMachine = enableStateMachine
-        self.enableGrayZoneJudge = enableGrayZoneJudge
         self.enableFeedbackMemory = enableFeedbackMemory
         self.duplicatePolicy = duplicatePolicy
         self.persistAttachments = persistAttachments
@@ -116,8 +110,6 @@ public struct IngestOptions: Sendable {
     public static let liveMessages = IngestOptions(
         enableURLMetadataEnrichment: false,
         enableMultiOfferSplit: false,
-        enableStateMachine: true,
-        enableGrayZoneJudge: true,
         enableFeedbackMemory: true,
         duplicatePolicy: .mergeIntoExisting,
         persistAttachments: true,
@@ -129,8 +121,6 @@ public struct IngestOptions: Sendable {
     public static let manualQuickImport = IngestOptions(
         enableURLMetadataEnrichment: true,
         enableMultiOfferSplit: true,
-        enableStateMachine: false,
-        enableGrayZoneJudge: true,
         enableFeedbackMemory: true,
         duplicatePolicy: .reportDuplicate,
         persistAttachments: true,
@@ -142,8 +132,6 @@ public struct IngestOptions: Sendable {
     public static let remoteInbox = IngestOptions(
         enableURLMetadataEnrichment: true,
         enableMultiOfferSplit: true,
-        enableStateMachine: true,
-        enableGrayZoneJudge: true,
         enableFeedbackMemory: true,
         duplicatePolicy: .mergeIntoExisting,
         persistAttachments: true,
@@ -155,8 +143,6 @@ public struct IngestOptions: Sendable {
     public static let wechatBundle = IngestOptions(
         enableURLMetadataEnrichment: false,
         enableMultiOfferSplit: true,
-        enableStateMachine: true,
-        enableGrayZoneJudge: true,
         enableFeedbackMemory: true,
         duplicatePolicy: .mergeIntoExisting,
         persistAttachments: true,
@@ -168,8 +154,6 @@ public struct IngestOptions: Sendable {
     public static let iosShare = IngestOptions(
         enableURLMetadataEnrichment: true,
         enableMultiOfferSplit: true,
-        enableStateMachine: true,
-        enableGrayZoneJudge: true,
         enableFeedbackMemory: true,
         duplicatePolicy: .mergeIntoExisting,
         persistAttachments: true,
@@ -181,7 +165,6 @@ public struct IngestOptions: Sendable {
     public static let snippetRescan = IngestOptions(
         enableURLMetadataEnrichment: false,
         enableMultiOfferSplit: false,
-        enableGrayZoneJudge: true,
         enableFeedbackMemory: true,
         duplicatePolicy: .mergeIntoExisting,
         persistAttachments: false,
@@ -420,33 +403,7 @@ public final class IngestionEngine: Sendable {
             }
         }
 
-        // 3. Active-Deal RAG State Machine path for live single-offer channels (iMessage, iOS Share, Remote Inbox, single-card WeChat).
-        let shouldRouteViaStateMachine: Bool = {
-            guard options.enableStateMachine else { return false }
-            if !options.enableMultiOfferSplit { return true }
-            if persistedURLs.count >= 2 { return false }
-            if (envelope.document?.structuredCardCount ?? 0) >= 2 { return false }
-            if IssuerRegistry.extractOrderedURLs(from: enrichedText).count >= 2 { return false }
-            return true
-        }()
-        if shouldRouteViaStateMachine {
-            var enrichedEnvelope = envelope
-            enrichedEnvelope.text = enrichedText
-            enrichedEnvelope.sender = resolvedSender
-            enrichedEnvelope.imageURLs = persistedURLs
-            var smOptions = options
-            smOptions.persistAttachments = false
-            var (_, smOutcome) = try await ingestWithStateMachine(
-                enrichedEnvelope,
-                settings: settings,
-                options: smOptions,
-                now: now
-            )
-            smOutcome.didEnrichBareURL = didEnrichBareURL
-            return smOutcome
-        }
-
-        // 4. Feedback memory injection (top-2 user corrections).
+        // 3. Feedback memory injection (top-2 user corrections).
         let feedback: [UserFeedbackExample]
         if options.enableFeedbackMemory {
             feedback = (try? await repository.retrieveFeedbackExamples(for: enrichedText, limit: 2)) ?? []
@@ -454,7 +411,7 @@ public final class IngestionEngine: Sendable {
             feedback = []
         }
 
-        // 4. AI Extraction (reusing `precomputedOCR` when supplied so Vision OCR never runs twice).
+        // 4. Unified Active-Deal RAG State Machine (single-card or pre-split multi-card).
         let input = DealAnalysisInput(
             sender: resolvedSender,
             text: enrichedText,
@@ -468,20 +425,41 @@ public final class IngestionEngine: Sendable {
             document: envelope.document
         )
 
-        let results: [DealAnalysisResult]
+        let retriever = ActiveDealContextRetriever(repository: repository)
+        let decisions: [OfferDecisionEnvelope]
         if options.enableMultiOfferSplit {
-            results = try await aiPipeline.analyzeMultiple(
+            decisions = try await aiPipeline.decideMultiple(
                 input: input,
+                activeDealsProvider: { segInput, segOCR in
+                    await retriever.retrieveTopCandidates(
+                        sender: segInput.sender,
+                        text: segInput.text,
+                        ocrText: segOCR,
+                        receivedAt: segInput.receivedAt,
+                        limit: 4
+                    )
+                },
                 settings: settings,
                 overrideMode: options.overrideMode,
                 precomputedOCR: envelope.precomputedOCR
             )
         } else {
-            results = [try await aiPipeline.analyze(
-                input: input,
+            let ocrTextHint = envelope.precomputedOCR?.ocrText ?? envelope.document?.combinedOCRText ?? ""
+            let activeDeals = await retriever.retrieveTopCandidates(
+                sender: resolvedSender,
+                text: enrichedText,
+                ocrText: ocrTextHint,
+                receivedAt: envelope.receivedAt,
+                limit: 4
+            )
+            var singleInput = input
+            singleInput.activeDealContexts = activeDeals
+            decisions = [try await aiPipeline.decide(
+                input: singleInput,
+                activeDeals: activeDeals,
+                scope: .automatic,
                 settings: settings,
                 overrideMode: options.overrideMode,
-                skipStage1Triage: options.skipStage1Triage,
                 precomputedOCR: envelope.precomputedOCR
             )]
         }
@@ -489,12 +467,13 @@ public final class IngestionEngine: Sendable {
         var enrichedEnvelope = envelope
         enrichedEnvelope.text = enrichedText
         enrichedEnvelope.sender = resolvedSender
+        enrichedEnvelope.imageURLs = persistedURLs
 
         var postOptions = options
         postOptions.persistAttachments = false // Already persisted above.
 
-        return await persistAnalyzedResults(
-            results,
+        return await commitDecisions(
+            decisions,
             envelope: enrichedEnvelope,
             persistedImagePaths: persistedImagePaths,
             settings: settings,
@@ -504,10 +483,10 @@ public final class IngestionEngine: Sendable {
         )
     }
 
-    // MARK: - Post-AI Unified Dedup, Gray-Zone Judge, Auto-Complete & Persistence Chokepoint
+    // MARK: - Post-AI Unified Dedup, Auto-Complete & Persistence Chokepoint
 
-    /// Shared post-AI persistence chokepoint used both by `ingest(...)` and by high-throughput
-    /// batch TaskGroup pools (iMessage rescan & WeChat historical replay).
+    /// Shared post-AI deterministic persistence chokepoint (Level-1 exact + Level-2 similarity dedup
+    /// and campaign auto-completion; semantic dedup/merge is handled upstream by `OfferStateMachine`).
     public func persistAnalyzedResults(
         _ results: [DealAnalysisResult],
         envelope: RawIngestEnvelope,
@@ -515,6 +494,7 @@ public final class IngestionEngine: Sendable {
         settings: AppSettings,
         options: IngestOptions,
         didEnrichBareURL: Bool = false,
+        routingTier: RoutingTier? = nil,
         now: Date = Date()
     ) async -> IngestOutcome {
         let resolvedSender = envelope.resolvedSender
@@ -655,93 +635,6 @@ public final class IngestionEngine: Sendable {
                 userHint: envelope.userHint
             )
 
-            // Level-3 Gray-Zone LLM Adjudication (only when Level-1/2 returns `.unique`).
-            if options.enableGrayZoneJudge {
-                let preview = DealIngestionPipeline.buildDealItem(
-                    from: analyzed,
-                    input: itemInput,
-                    persistedImagePaths: resolvedImagePaths,
-                    contentHashOverride: itemHash,
-                    companionSources: envelope.companionSources,
-                    now: now
-                )
-                if case .unique = DeduplicationService.findDuplicate(
-                    for: preview,
-                    in: activeDeals,
-                    now: envelope.receivedAt
-                ) {
-                    let grayZone = DeduplicationService.findGrayZoneCandidates(
-                        for: preview,
-                        in: activeDeals,
-                        now: envelope.receivedAt
-                    )
-                    var handledByGrayZone = false
-                    for cand in grayZone {
-                        let isSame = await aiPipeline.judgeSameOffer(
-                            candidate: preview,
-                            existing: cand.existing,
-                            settings: settings
-                        )
-                        if isSame {
-                            if options.duplicatePolicy == .reportDuplicate {
-                                duplicateMatches.append(cand.existing)
-                                duplicatePairs.append(IngestDuplicatePair(existing: cand.existing, candidate: preview))
-                                primaryLinkedDealID = primaryLinkedDealID ?? cand.existing.id
-                                logReasons.append("灰区语义判重命中已有活动：\(cand.existing.title)")
-                            } else {
-                                let merged = DeduplicationService.merge(incoming: preview, into: cand.existing)
-                                let persistedMerged: DealItem
-                                if let (hydrated, _) = try? await repository.upsertLocalDeal(
-                                    merged,
-                                    origin: options.mutationOrigin,
-                                    preserveExistingLedger: true
-                                ) {
-                                    persistedMerged = hydrated
-                                } else {
-                                    persistedMerged = merged
-                                }
-                                if let existingIdx = activeDeals.firstIndex(where: { $0.id == cand.existing.id }) {
-                                    activeDeals[existingIdx] = persistedMerged
-                                }
-                                mergedDeals.append(persistedMerged)
-                                primaryLinkedDealID = primaryLinkedDealID ?? persistedMerged.id
-                                logReasons.append("灰区语义判重已合并到：\(cand.existing.title)")
-
-                                // Ensure gray-zone merges of completion notices never bypass campaign auto-completion.
-                                var completionProbe = preview
-                                completionProbe.id = persistedMerged.id
-                                if let completed = DealIngestionPipeline.autoCompleteMatchingCampaign(
-                                    for: completionProbe,
-                                    completionHint: analyzed.completedCampaignHint,
-                                    isCompletionNotice: analyzed.isCompletionNotice,
-                                    deals: &activeDeals,
-                                    eventTime: envelope.receivedAt,
-                                    now: now
-                                ) {
-                                    let persistedCompleted: DealItem
-                                    if let (hydrated, _) = try? await repository.upsertLocalDeal(
-                                        completed,
-                                        origin: options.mutationOrigin,
-                                        preserveExistingLedger: false
-                                    ) {
-                                        persistedCompleted = hydrated
-                                    } else {
-                                        persistedCompleted = completed
-                                    }
-                                    if let cIdx = activeDeals.firstIndex(where: { $0.id == persistedCompleted.id }) {
-                                        activeDeals[cIdx] = persistedCompleted
-                                    }
-                                    autoCompletedCampaigns.append(persistedCompleted)
-                                }
-                            }
-                            handledByGrayZone = true
-                            break
-                        }
-                    }
-                    if handledByGrayZone { continue }
-                }
-            }
-
             // Deterministic Level-1 / Level-2 dedup + merge + campaign auto-completion.
             let ingested = DealIngestionPipeline.ingest(
                 result: analyzed,
@@ -834,6 +727,7 @@ public final class IngestionEngine: Sendable {
                 providerName: providerName,
                 linkedDealID: primaryLinkedDealID,
                 stateAction: inferredAction,
+                routingTier: routingTier,
                 validationTrace: positiveResults.flatMap(\.validationTrace),
                 deduplicateFailed: false,
                 now: now
@@ -881,11 +775,15 @@ public final class IngestionEngine: Sendable {
             userHint: userHint,
             feedbackExamples: feedback
         )
-        let result = try await aiPipeline.analyze(
+        let decisionEnvelope = try await aiPipeline.decide(
             input: input,
+            activeDeals: [],
+            scope: .automatic,
             settings: settings,
-            overrideMode: overrideMode
+            overrideMode: overrideMode,
+            precomputedOCR: nil
         )
+        let result = decisionEnvelope.asDealAnalysisResult
         var updated = deal
         updated.offerKind = result.offerKind
         if result.offerKind == .campaign {
@@ -957,12 +855,35 @@ public final class IngestionEngine: Sendable {
         } else {
             persistedURLs = imageURLs
         }
-        let parsed = try await aiPipeline.analyzeProgressUpdate(
-            campaign: deal,
+        let targetCard = ActiveDealContextCard(alias: "D1", from: deal)
+        let progressInput = DealAnalysisInput(
+            sender: deal.sender,
             text: text,
             imageURLs: persistedURLs,
-            settings: settings
+            receivedAt: now,
+            sourceKind: persistedURLs.isEmpty ? .manualPaste : .manualImage,
+            channelProfile: .manual,
+            activeDealContexts: [targetCard]
         )
+        let decisionEnvelope = try await aiPipeline.decide(
+            input: progressInput,
+            activeDeals: [targetCard],
+            scope: .targetedProgress(targetCard),
+            settings: settings,
+            overrideMode: nil,
+            precomputedOCR: nil
+        )
+        let parsed: ProgressUpdateResult
+        if case .progressUpdate(_, _, let snapshot) = decisionEnvelope.decision {
+            parsed = snapshot.asProgressUpdateResult
+        } else {
+            parsed = ProgressUpdateResult(
+                currentValue: nil,
+                targetValue: nil,
+                isCompleted: false,
+                summaryNote: decisionEnvelope.asDealAnalysisResult.reason
+            )
+        }
 
         let existingValue = deal.campaign?.currentValue ?? 0
         let effectiveTarget = parsed.targetValue ?? deal.campaign?.effectiveTarget ?? 0
@@ -1037,6 +958,7 @@ public final class IngestionEngine: Sendable {
             imageURLs: persistedURLs,
             receivedAt: envelope.receivedAt,
             sourceKind: envelope.sourceKind,
+            channelProfile: envelope.channelProfile,
             sourceMessageID: envelope.sourceMessageID,
             userHint: envelope.userHint,
             feedbackExamples: feedback,
@@ -1047,6 +969,7 @@ public final class IngestionEngine: Sendable {
         let decisionEnvelope = try await aiPipeline.decide(
             input: input,
             activeDeals: activeDeals,
+            scope: .automatic,
             settings: settings,
             overrideMode: options.overrideMode,
             precomputedOCR: envelope.precomputedOCR
@@ -1054,12 +977,227 @@ public final class IngestionEngine: Sendable {
 
         var postOptions = options
         postOptions.persistAttachments = false
+        let outcome = await commitDecisions(
+            [decisionEnvelope],
+            envelope: envelope,
+            persistedImagePaths: persistedImagePaths,
+            settings: settings,
+            options: postOptions,
+            now: now
+        )
+        return (decisionEnvelope, outcome)
+    }
+
+    /// Unified atomic state-machine commit chokepoint shared by single-card `ingest`, multi-card
+    /// `decideMultiple`, `ingestBatch`, `retryFailedScanLogs`, and WeChat pools.
+    public func commitDecisions(
+        _ decisions: [OfferDecisionEnvelope],
+        envelope: RawIngestEnvelope,
+        persistedImagePaths: [String],
+        settings: AppSettings,
+        options: IngestOptions,
+        didEnrichBareURL: Bool = false,
+        now: Date = Date()
+    ) async -> IngestOutcome {
+        let resolvedSender = envelope.resolvedSender
+        let resolvedImagePaths: [String]
+        if !persistedImagePaths.isEmpty {
+            resolvedImagePaths = persistedImagePaths
+        } else if options.persistAttachments && !envelope.imageURLs.isEmpty {
+            resolvedImagePaths = await persistAttachments(from: envelope.imageURLs)
+        } else {
+            resolvedImagePaths = envelope.imageURLs.map(\.path)
+        }
         let baseHash = envelope.contentHashOverride
-            ?? DeduplicationService.contentHash(text: envelope.text, imagePaths: persistedImagePaths)
+            ?? DeduplicationService.contentHash(text: envelope.text, imagePaths: resolvedImagePaths)
+
+        guard !decisions.isEmpty else {
+            return IngestOutcome(
+                rejectedReason: "不属于当前关注的银行、卡组织、支付平台或航司优惠活动",
+                persistedImagePaths: resolvedImagePaths,
+                didEnrichBareURL: didEnrichBareURL
+            )
+        }
+
+        if decisions.count == 1, let single = decisions.first {
+            var outcome = await commitSingleDecision(
+                single,
+                envelope: envelope,
+                persistedImagePaths: resolvedImagePaths,
+                baseHash: baseHash,
+                settings: settings,
+                options: options,
+                didEnrichBareURL: didEnrichBareURL,
+                now: now
+            )
+            outcome.didEnrichBareURL = didEnrichBareURL
+            return outcome
+        }
+
+        // Multi-card batch commit: process each split decision sequentially without per-card scan logs,
+        // then write a single consolidated scan log for the parent message.
+        var insertedDeals: [DealItem] = []
+        var mergedDeals: [DealItem] = []
+        var duplicateMatches: [DealItem] = []
+        var duplicatePairs: [IngestDuplicatePair] = []
+        var autoCompletedCampaigns: [DealItem] = []
+        var analysisResults: [DealAnalysisResult] = []
+        var logReasons: [String] = []
+        var combinedTrace: [RuleAuditEvent] = []
+        var primaryLinkedDealID: UUID?
+
+        var subOptions = options
+        subOptions.persistAttachments = false
+        subOptions.recordScanLog = false
+
+        for (idx, decisionEnv) in decisions.enumerated() {
+            var subEnvelope = envelope
+            subEnvelope.sourceMessageID = envelope.sourceMessageID.map { "\($0)#\(idx + 1)" }
+            subEnvelope.contentHashOverride = nil
+            let subOutcome = await commitSingleDecision(
+                decisionEnv,
+                envelope: subEnvelope,
+                persistedImagePaths: resolvedImagePaths,
+                baseHash: baseHash,
+                settings: settings,
+                options: subOptions,
+                didEnrichBareURL: didEnrichBareURL,
+                now: now
+            )
+            insertedDeals.append(contentsOf: subOutcome.insertedDeals)
+            mergedDeals.append(contentsOf: subOutcome.mergedDeals)
+            duplicateMatches.append(contentsOf: subOutcome.duplicateMatches)
+            duplicatePairs.append(contentsOf: subOutcome.duplicatePairs)
+            autoCompletedCampaigns.append(contentsOf: subOutcome.autoCompletedCampaigns)
+            analysisResults.append(contentsOf: subOutcome.analysisResults)
+            if !subOutcome.logReason.isEmpty {
+                logReasons.append(subOutcome.logReason)
+            }
+            combinedTrace.append(contentsOf: decisionEnv.validationTrace)
+            primaryLinkedDealID = primaryLinkedDealID ?? subOutcome.primaryLinkedDealID
+        }
+
+        let hasPositiveOutcome = !insertedDeals.isEmpty
+            || !mergedDeals.isEmpty
+            || !duplicateMatches.isEmpty
+            || !autoCompletedCampaigns.isEmpty
+        let providerName = decisions.first(where: { !$0.providerName.isEmpty })?.providerName ?? options.fallbackProviderName
+        let routingTier = decisions.first?.routingTier
+
+        if !hasPositiveOutcome {
+            let reason = logReasons.first ?? "不属于当前关注的银行、卡组织、支付平台或航司优惠活动"
+            let fallbackCandidate = DealItem(
+                issuerName: "未注明机构",
+                title: String(envelope.text.prefix(32)),
+                sourceKind: envelope.sourceKind,
+                sender: resolvedSender,
+                sourceMessageID: envelope.sourceMessageID,
+                contentHash: baseHash,
+                rawText: envelope.text,
+                imageFilePaths: resolvedImagePaths,
+                discoveredAt: envelope.receivedAt
+            )
+            let logged = options.recordScanLog
+                ? await persistScanLogs(
+                    for: envelope,
+                    resolvedSender: resolvedSender,
+                    persistedImagePaths: resolvedImagePaths,
+                    contentHash: baseHash,
+                    outcome: .notDeal,
+                    reason: reason,
+                    errorMessage: nil,
+                    providerName: providerName,
+                    linkedDealID: nil,
+                    stateAction: .reject,
+                    routingTier: routingTier,
+                    validationTrace: combinedTrace,
+                    deduplicateFailed: false,
+                    now: now
+                )
+                : []
+            return IngestOutcome(
+                rejectedReason: reason,
+                rejectedCandidate: fallbackCandidate,
+                scanLogEntry: logged.first,
+                scanLogEntries: logged,
+                persistedImagePaths: resolvedImagePaths,
+                didEnrichBareURL: didEnrichBareURL,
+                analysisResults: analysisResults,
+                logReason: reason
+            )
+        }
+
+        let combinedReason = logReasons.joined(separator: "；")
+        let summaryAction: OfferDecisionActionKind = !autoCompletedCampaigns.isEmpty
+            ? .completeAndReward
+            : (!insertedDeals.isEmpty ? .createNew : .mergeInto)
+        let logged: [ScanLogEntry]
+        if options.recordScanLog && (!insertedDeals.isEmpty || !mergedDeals.isEmpty || !autoCompletedCampaigns.isEmpty) {
+            logged = await persistScanLogs(
+                for: envelope,
+                resolvedSender: resolvedSender,
+                persistedImagePaths: resolvedImagePaths,
+                contentHash: baseHash,
+                outcome: .archived,
+                reason: combinedReason,
+                errorMessage: nil,
+                providerName: providerName,
+                linkedDealID: primaryLinkedDealID,
+                stateAction: summaryAction,
+                routingTier: routingTier,
+                validationTrace: combinedTrace,
+                deduplicateFailed: false,
+                now: now
+            )
+        } else {
+            logged = []
+        }
+
+        return IngestOutcome(
+            insertedDeals: insertedDeals,
+            mergedDeals: mergedDeals,
+            duplicateMatches: duplicateMatches,
+            duplicatePairs: duplicatePairs,
+            autoCompletedCampaigns: autoCompletedCampaigns,
+            scanLogEntry: logged.first,
+            scanLogEntries: logged,
+            persistedImagePaths: resolvedImagePaths,
+            didEnrichBareURL: didEnrichBareURL,
+            analysisResults: analysisResults,
+            logReason: combinedReason,
+            primaryLinkedDealID: primaryLinkedDealID
+        )
+    }
+
+    private func commitSingleDecision(
+        _ decisionEnvelope: OfferDecisionEnvelope,
+        envelope: RawIngestEnvelope,
+        persistedImagePaths: [String],
+        baseHash: String,
+        settings: AppSettings,
+        options: IngestOptions,
+        didEnrichBareURL: Bool,
+        now: Date
+    ) async -> IngestOutcome {
+        let resolvedSender = envelope.resolvedSender
+        var postOptions = options
+        postOptions.persistAttachments = false
 
         switch decisionEnvelope.decision {
         case .reject(_, let reason):
             let logReason = reason.isEmpty ? "状态机判定为非目标优惠" : reason
+            let rejectedResult = decisionEnvelope.asDealAnalysisResult
+            let fallbackCandidate = DealItem(
+                issuerName: "未注明机构",
+                title: String(envelope.text.prefix(32)),
+                sourceKind: envelope.sourceKind,
+                sender: resolvedSender,
+                sourceMessageID: envelope.sourceMessageID,
+                contentHash: baseHash,
+                rawText: envelope.text,
+                imageFilePaths: persistedImagePaths,
+                discoveredAt: envelope.receivedAt
+            )
             let logged = options.recordScanLog
                 ? await persistScanLogs(
                     for: envelope,
@@ -1069,7 +1207,7 @@ public final class IngestionEngine: Sendable {
                     outcome: .notDeal,
                     reason: logReason,
                     errorMessage: nil,
-                    providerName: decisionEnvelope.providerName,
+                    providerName: decisionEnvelope.providerName.isEmpty ? options.fallbackProviderName : decisionEnvelope.providerName,
                     linkedDealID: nil,
                     stateAction: .reject,
                     routingTier: decisionEnvelope.routingTier,
@@ -1078,40 +1216,74 @@ public final class IngestionEngine: Sendable {
                     now: now
                 )
                 : []
-            return (
-                decisionEnvelope,
-                IngestOutcome(
-                    rejectedReason: logReason,
-                    scanLogEntry: logged.first,
-                    scanLogEntries: logged,
-                    persistedImagePaths: persistedImagePaths,
-                    logReason: logReason
-                )
+            return IngestOutcome(
+                rejectedReason: logReason,
+                rejectedCandidate: fallbackCandidate,
+                scanLogEntry: logged.first,
+                scanLogEntries: logged,
+                persistedImagePaths: persistedImagePaths,
+                didEnrichBareURL: didEnrichBareURL,
+                analysisResults: [rejectedResult],
+                logReason: logReason
             )
 
         case .createNew(let offer):
-            let outcome = await persistAnalyzedResults(
+            return await persistAnalyzedResults(
                 [offer],
                 envelope: envelope,
                 persistedImagePaths: persistedImagePaths,
                 settings: settings,
                 options: postOptions,
+                didEnrichBareURL: didEnrichBareURL,
+                routingTier: decisionEnvelope.routingTier,
                 now: now
             )
-            return (decisionEnvelope, outcome)
 
         case .mergeInto(let targetDealID, _, let delta, let fallbackOffer):
             guard var existing = await repository.loadDeal(id: targetDealID) else {
-                let outcome = await persistAnalyzedResults(
+                return await persistAnalyzedResults(
                     [fallbackOffer],
                     envelope: envelope,
                     persistedImagePaths: persistedImagePaths,
                     settings: settings,
                     options: postOptions,
+                    didEnrichBareURL: didEnrichBareURL,
+                    routingTier: decisionEnvelope.routingTier,
                     now: now
                 )
-                return (decisionEnvelope, outcome)
             }
+
+            if options.duplicatePolicy == .reportDuplicate {
+                let candidateInput = DealAnalysisInput(
+                    sender: resolvedSender,
+                    text: envelope.text,
+                    imageURLs: persistedImagePaths.map { URL(fileURLWithPath: $0) },
+                    receivedAt: envelope.receivedAt,
+                    sourceKind: envelope.sourceKind,
+                    channelProfile: envelope.channelProfile,
+                    sourceMessageID: envelope.sourceMessageID,
+                    userHint: envelope.userHint
+                )
+                let candidatePreview = DealIngestionPipeline.buildDealItem(
+                    from: fallbackOffer,
+                    input: candidateInput,
+                    persistedImagePaths: persistedImagePaths,
+                    contentHashOverride: baseHash,
+                    companionSources: envelope.companionSources,
+                    now: now
+                )
+                let dupReason = delta.note.isEmpty ? "状态机判定与已有活动重复：\(existing.title)" : delta.note
+                return IngestOutcome(
+                    duplicateMatches: [existing],
+                    duplicatePairs: [IngestDuplicatePair(existing: existing, candidate: candidatePreview)],
+                    persistedImagePaths: persistedImagePaths,
+                    didEnrichBareURL: didEnrichBareURL,
+                    analysisResults: [fallbackOffer],
+                    logReason: dupReason,
+                    primaryLinkedDealID: existing.id
+                )
+            }
+
             if let summary = delta.updatedBenefitSummary, !summary.isEmpty, summary.count > existing.benefitSummary.count {
                 existing.benefitSummary = summary
             }
@@ -1165,21 +1337,20 @@ public final class IngestionEngine: Sendable {
                     now: now
                 )
                 : []
-            return (
-                decisionEnvelope,
-                IngestOutcome(
-                    mergedDeals: [mergedDeal],
-                    scanLogEntry: logged.first,
-                    scanLogEntries: logged,
-                    persistedImagePaths: persistedImagePaths,
-                    logReason: reason,
-                    primaryLinkedDealID: mergedDeal.id
-                )
+            return IngestOutcome(
+                mergedDeals: [mergedDeal],
+                scanLogEntry: logged.first,
+                scanLogEntries: logged,
+                persistedImagePaths: persistedImagePaths,
+                didEnrichBareURL: didEnrichBareURL,
+                analysisResults: [fallbackOffer],
+                logReason: reason,
+                primaryLinkedDealID: mergedDeal.id
             )
 
         case .progressUpdate(let targetDealID, _, let snapshot):
             guard let existing = await repository.loadDeal(id: targetDealID) else {
-                return (decisionEnvelope, IngestOutcome(rejectedReason: "未找到目标追踪活动", persistedImagePaths: persistedImagePaths))
+                return IngestOutcome(rejectedReason: "未找到目标追踪活动", persistedImagePaths: persistedImagePaths)
             }
             var updatedDeal = existing
             if !snapshot.requiresConfirmation {
@@ -1233,21 +1404,33 @@ public final class IngestionEngine: Sendable {
                     now: now
                 )
                 : []
-            return (
-                decisionEnvelope,
-                IngestOutcome(
-                    mergedDeals: [updatedDeal],
-                    scanLogEntry: logged.first,
-                    scanLogEntries: logged,
-                    persistedImagePaths: persistedImagePaths,
-                    logReason: reason,
-                    primaryLinkedDealID: updatedDeal.id
-                )
+            let progressResult = DealAnalysisResult(
+                isDeal: true,
+                offerKind: .campaign,
+                confidence: snapshot.confidence,
+                reason: reason,
+                issuerName: updatedDeal.issuerName,
+                domain: updatedDeal.domain,
+                title: updatedDeal.title,
+                benefitSummary: snapshot.summaryNote.isEmpty ? updatedDeal.benefitSummary : snapshot.summaryNote,
+                providerName: decisionEnvelope.providerName,
+                validationTrace: decisionEnvelope.validationTrace
+            )
+            return IngestOutcome(
+                mergedDeals: [updatedDeal],
+                scanLogEntry: logged.first,
+                scanLogEntries: logged,
+                persistedImagePaths: persistedImagePaths,
+                didEnrichBareURL: didEnrichBareURL,
+                analysisResults: [progressResult],
+                logReason: reason,
+                primaryLinkedDealID: updatedDeal.id
             )
 
         case .completeAndReward(let targetDealID, _, let completionNote, let newReward):
             var insertedRewards: [DealItem] = []
             var autoCompleted: [DealItem] = []
+            var positiveResults: [DealAnalysisResult] = []
 
             if let newReward, newReward.isDeal {
                 var rewardOptions = postOptions
@@ -1258,9 +1441,12 @@ public final class IngestionEngine: Sendable {
                     persistedImagePaths: persistedImagePaths,
                     settings: settings,
                     options: rewardOptions,
+                    didEnrichBareURL: didEnrichBareURL,
+                    routingTier: decisionEnvelope.routingTier,
                     now: now
                 )
                 insertedRewards = rewardOutcome.insertedDeals + rewardOutcome.mergedDeals
+                positiveResults.append(newReward)
             }
 
             if var campaign = await repository.loadDeal(id: targetDealID), campaign.offerKind == .campaign {
@@ -1293,6 +1479,20 @@ public final class IngestionEngine: Sendable {
                     }
                 }
                 autoCompleted.append(campaign)
+                if positiveResults.isEmpty {
+                    positiveResults.append(DealAnalysisResult(
+                        isDeal: true,
+                        offerKind: .campaign,
+                        confidence: decisionEnvelope.confidence,
+                        reason: completionNote,
+                        issuerName: campaign.issuerName,
+                        domain: campaign.domain,
+                        title: campaign.title,
+                        benefitSummary: campaign.benefitSummary,
+                        providerName: decisionEnvelope.providerName,
+                        validationTrace: decisionEnvelope.validationTrace
+                    ))
+                }
             }
 
             let primaryID = insertedRewards.first?.id ?? autoCompleted.first?.id
@@ -1315,17 +1515,16 @@ public final class IngestionEngine: Sendable {
                     now: now
                 )
                 : []
-            return (
-                decisionEnvelope,
-                IngestOutcome(
-                    insertedDeals: insertedRewards,
-                    autoCompletedCampaigns: autoCompleted,
-                    scanLogEntry: logged.first,
-                    scanLogEntries: logged,
-                    persistedImagePaths: persistedImagePaths,
-                    logReason: reason,
-                    primaryLinkedDealID: primaryID
-                )
+            return IngestOutcome(
+                insertedDeals: insertedRewards,
+                autoCompletedCampaigns: autoCompleted,
+                scanLogEntry: logged.first,
+                scanLogEntries: logged,
+                persistedImagePaths: persistedImagePaths,
+                didEnrichBareURL: didEnrichBareURL,
+                analysisResults: positiveResults,
+                logReason: reason,
+                primaryLinkedDealID: primaryID
             )
         }
     }

@@ -380,25 +380,6 @@ public struct AppleOnDeviceBackend: AIInferenceBackend {
         return (cards, [])
     }
 
-    public func judgeSameOffer(
-        instructions: String,
-        prompt: String,
-        settings: AppSettings
-    ) async throws -> Bool {
-        let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
-        guard model.isAvailable else { return false }
-        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 24)
-        let verdict: AFMDuplicateVerdict = try await respondWithGuardrailFallback(
-            model: model,
-            instructions: instructions,
-            promptBody: prompt,
-            imageURLs: [],
-            generating: AFMDuplicateVerdict.self,
-            options: options
-        )
-        return verdict.isSameOffer
-    }
-
     public func analyzeProgress(
         instructions: String,
         promptBody: String,
@@ -728,14 +709,6 @@ public struct ApplePCCBackend: AIInferenceBackend {
             cards = resp.content.cards
         }
         return (cards.map { ($0.issuerName, $0.title, $0.details) }, [])
-    }
-
-    public func judgeSameOffer(
-        instructions: String,
-        prompt: String,
-        settings: AppSettings
-    ) async throws -> Bool {
-        try await onDeviceFallback.judgeSameOffer(instructions: instructions, prompt: prompt, settings: settings)
     }
 
     public func analyzeProgress(

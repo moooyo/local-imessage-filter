@@ -121,41 +121,8 @@ public final class ActiveDealContextRetriever: Sendable {
             return lhs.deal.discoveredAt > rhs.deal.discoveredAt
         }
 
-        let dateFmt = DateFormatter()
-        dateFmt.calendar = Calendar(identifier: .gregorian)
-        dateFmt.locale = Locale(identifier: "en_US_POSIX")
-        dateFmt.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-        dateFmt.dateFormat = "yyyy-MM-dd"
-
         return scored.prefix(clampedLimit).enumerated().map { idx, entry in
-            let deal = entry.deal
-            let verifiedCodes = deal.actionEntries
-                .filter { ($0.kind == .couponCode || $0.kind == .passphrase) && $0.verifiedInSource && !$0.value.isEmpty }
-                .map(\.value)
-            let verifiedLinks = deal.actionEntries
-                .filter { ($0.kind == .link || $0.kind == .qrCode) && $0.verifiedInSource && !$0.value.isEmpty }
-                .map(\.value)
-            let lifecycleLabel: String = switch deal.lifecycle {
-            case .reward(let r): r.displayName
-            case .campaign(let c): c.displayName
-            }
-            return ActiveDealContextCard(
-                alias: "D\(idx + 1)",
-                dealID: deal.id,
-                issuerName: deal.issuerName,
-                domain: deal.domain,
-                offerKind: deal.offerKind,
-                title: deal.title,
-                benefitSummary: deal.benefitSummary,
-                lifecycleSummary: lifecycleLabel,
-                periodKey: deal.campaign?.periodKey,
-                progressUnit: deal.campaign?.progressUnit,
-                currentValue: deal.campaign?.currentValue,
-                targetValue: deal.campaign?.effectiveTarget,
-                expireDateISO: deal.expireTime.map { dateFmt.string(from: $0) },
-                verifiedCodes: verifiedCodes,
-                verifiedLinks: verifiedLinks
-            )
+            ActiveDealContextCard(alias: "D\(idx + 1)", from: entry.deal)
         }
     }
 

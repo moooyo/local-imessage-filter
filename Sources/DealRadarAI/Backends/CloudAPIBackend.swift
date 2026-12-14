@@ -346,30 +346,6 @@ public struct CloudAPIBackend: AIInferenceBackend {
         return ([], segs.count >= 2 ? segs : [])
     }
 
-    public func judgeSameOffer(
-        instructions: String,
-        prompt: String,
-        settings: AppSettings
-    ) async throws -> Bool {
-        let apiKey = transport.resolveAPIKey(for: settings)
-        if apiKey.isEmpty && !(settings.cloudProvider == .openAICompatible && settings.isLocalOrLANEndpoint) {
-            return false
-        }
-        struct VerdictJSON: Decodable { let isSameOffer: Bool }
-        let raw = try await transport.invoke(
-            settings: settings,
-            apiKey: apiKey,
-            systemPrompt: "\(instructions)\n严格只返回合法 JSON：{\"isSameOffer\": true} 或 {\"isSameOffer\": false}",
-            userText: prompt,
-            imageURLs: [],
-            maxTokens: 64,
-            schemaName: "duplicate_verdict",
-            jsonSchema: CloudJSONSchemaSpec.duplicateVerdict(),
-            allowThinking: false
-        )
-        return try CloudJSONUtilities.decodeJSONWithQuoteRepair(VerdictJSON.self, from: raw).isSameOffer
-    }
-
     public func analyzeProgress(
         instructions: String,
         promptBody: String,

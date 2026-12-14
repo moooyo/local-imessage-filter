@@ -322,12 +322,12 @@ public struct RawExtractionSnapshot: Codable, Equatable, Sendable {
             sourceMessageID: input.sourceMessageID,
             userHint: input.userHint,
             ocrText: "",
-            providerName: "Deterministic Transaction Guard"
+            providerName: "Tier-0 Deterministic Guard"
         )
     }
 }
 
-/// Task-isolated recorder capturing the raw pre-validation snapshot during a single `OfferIntelligenceEngine.analyze` call.
+/// Task-isolated recorder capturing the raw pre-validation snapshot during a single `OfferIntelligenceEngine.decide` call.
 public final class RawExtractionRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var _snapshot: RawExtractionSnapshot?

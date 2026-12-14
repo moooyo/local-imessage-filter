@@ -249,41 +249,22 @@ public protocol OfferAIPipeline: Sendable {
         channelProfile: ChannelProfile
     ) async -> TriageChunkOutcome
 
-    func analyze(
-        input: DealAnalysisInput,
-        settings: AppSettings,
-        overrideMode: AIEngineMode?,
-        skipStage1Triage: Bool,
-        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
-    ) async throws -> DealAnalysisResult
-
-    func analyzeMultiple(
-        input: DealAnalysisInput,
-        settings: AppSettings,
-        overrideMode: AIEngineMode?,
-        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
-    ) async throws -> [DealAnalysisResult]
-
     func decide(
         input: DealAnalysisInput,
         activeDeals: [ActiveDealContextCard],
+        scope: OfferDecisionScope,
         settings: AppSettings,
         overrideMode: AIEngineMode?,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
     ) async throws -> OfferDecisionEnvelope
 
-    func judgeSameOffer(
-        candidate: DealItem,
-        existing: DealItem,
-        settings: AppSettings
-    ) async -> Bool
-
-    func analyzeProgressUpdate(
-        campaign: DealItem,
-        text: String,
-        imageURLs: [URL],
-        settings: AppSettings
-    ) async throws -> ProgressUpdateResult
+    func decideMultiple(
+        input: DealAnalysisInput,
+        activeDealsProvider: @escaping @Sendable (DealAnalysisInput, String) async -> [ActiveDealContextCard],
+        settings: AppSettings,
+        overrideMode: AIEngineMode?,
+        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])?
+    ) async throws -> [OfferDecisionEnvelope]
 
     func analyzeMileageSnapshot(
         account: MileageAccount,
@@ -360,34 +341,42 @@ public extension OfferAIPipeline {
         )
     }
 
-    func analyze(
+    func decide(
         input: DealAnalysisInput,
+        activeDeals: [ActiveDealContextCard] = [],
+        scope: OfferDecisionScope = .automatic,
         settings: AppSettings,
         overrideMode: AIEngineMode? = nil,
-        skipStage1Triage: Bool = true,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
-    ) async throws -> DealAnalysisResult {
-        try await analyze(
+    ) async throws -> OfferDecisionEnvelope {
+        try await decide(
             input: input,
+            activeDeals: activeDeals,
+            scope: scope,
             settings: settings,
             overrideMode: overrideMode,
-            skipStage1Triage: skipStage1Triage,
             precomputedOCR: precomputedOCR
         )
     }
 
-    func analyzeMultiple(
+    func decideMultiple(
         input: DealAnalysisInput,
+        activeDealsProvider: @escaping @Sendable (DealAnalysisInput, String) async -> [ActiveDealContextCard],
         settings: AppSettings,
         overrideMode: AIEngineMode? = nil,
         precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
-    ) async throws -> [DealAnalysisResult] {
-        try await analyzeMultiple(
+    ) async throws -> [OfferDecisionEnvelope] {
+        let ocrHint = precomputedOCR?.ocrText ?? input.document?.combinedOCRText ?? ""
+        let activeDeals = await activeDealsProvider(input, ocrHint)
+        let single = try await decide(
             input: input,
+            activeDeals: activeDeals,
+            scope: .automatic,
             settings: settings,
             overrideMode: overrideMode,
             precomputedOCR: precomputedOCR
         )
+        return [single]
     }
 
     func analyzeMileageSnapshot(
@@ -403,43 +392,6 @@ public extension OfferAIPipeline {
             interceptedJSONBlobs: interceptedJSONBlobs,
             imageURLs: imageURLs,
             settings: settings
-        )
-    }
-
-    func decide(
-        input: DealAnalysisInput,
-        activeDeals: [ActiveDealContextCard] = [],
-        settings: AppSettings,
-        overrideMode: AIEngineMode? = nil,
-        precomputedOCR: (ocrText: String, qrCodes: [DetectedQRCode])? = nil
-    ) async throws -> OfferDecisionEnvelope {
-        let res = try await analyze(
-            input: input,
-            settings: settings,
-            overrideMode: overrideMode,
-            skipStage1Triage: true,
-            precomputedOCR: precomputedOCR
-        )
-        let mode = overrideMode ?? settings.aiEngineMode
-        let topology = StateExecutionTopology.recommended(for: settings, mode: mode)
-        let tier: RoutingTier = (mode == .appleOnDevice) ? .tier1Edge : .tier2Cloud
-        if !res.isDeal {
-            return OfferDecisionEnvelope(
-                decision: .reject(intent: "other_noise", reason: res.reason),
-                routingTier: tier,
-                executionTopology: topology,
-                confidence: res.confidence,
-                providerName: res.providerName,
-                validationTrace: res.validationTrace
-            )
-        }
-        return OfferDecisionEnvelope(
-            decision: .createNew(offer: res),
-            routingTier: tier,
-            executionTopology: topology,
-            confidence: res.confidence,
-            providerName: res.providerName,
-            validationTrace: res.validationTrace
         )
     }
 

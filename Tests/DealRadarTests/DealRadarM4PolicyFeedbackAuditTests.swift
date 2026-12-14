@@ -200,11 +200,12 @@ struct DealRadarM4PolicyFeedbackAuditTests {
         let roundTripped = try JSONDecoder().decode(AppSettings.self, from: encoded)
         #expect(roundTripped.enableCascadeRouting == true)
 
-        #expect(IngestOptions.liveMessages.enableStateMachine == true)
-        #expect(IngestOptions.remoteInbox.enableStateMachine == true)
-        #expect(IngestOptions.wechatBundle.enableStateMachine == true)
-        #expect(IngestOptions.iosShare.enableStateMachine == true)
-        #expect(IngestOptions.manualQuickImport.enableStateMachine == false)
+        #expect(IngestOptions.liveMessages.enableMultiOfferSplit == false)
+        #expect(IngestOptions.remoteInbox.enableMultiOfferSplit == true)
+        #expect(IngestOptions.wechatBundle.enableMultiOfferSplit == true)
+        #expect(IngestOptions.iosShare.enableMultiOfferSplit == true)
+        #expect(IngestOptions.manualQuickImport.enableMultiOfferSplit == true)
+        #expect(IngestOptions.manualQuickImport.duplicatePolicy == .reportDuplicate)
     }
 
     @Test("Progress arithmetic reconciliation, PolicyCompiler live prompt wiring, and StateTransitionGuardStage enrollment-receipt protection")

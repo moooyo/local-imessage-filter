@@ -58,12 +58,6 @@ struct AFMDenseBatchTriage {
 }
 
 @Generable
-struct AFMDuplicateVerdict {
-    @Guide(description: "两条记录是否描述同一机构的同一个优惠活动（核心返现/立减力度、门槛与有效月份一致时即使短信与微信群/海报措辞不同也为 true；不同月份、不同门槛档位、不同卡种/地区或不同券码为 false）")
-    var isSameOffer: Bool
-}
-
-@Generable
 enum AFMMessageIntent: String, Sendable {
     case actionableDeal
     case cardLimitOrPaidInstallment

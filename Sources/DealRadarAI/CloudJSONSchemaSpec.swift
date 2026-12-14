@@ -137,20 +137,6 @@ public enum CloudJSONSchemaSpec {
         ]
     }
 
-    static func duplicateVerdict() -> [String: Any] {
-        [
-            "type": "object",
-            "additionalProperties": false,
-            "properties": [
-                "isSameOffer": [
-                    "type": "boolean",
-                    "description": "两条记录是否描述同一个优惠活动或同一份权益（拿不准时填 false）"
-                ]
-            ],
-            "required": ["isSameOffer"]
-        ]
-    }
-
     static func progress() -> [String: Any] {
         [
             "type": "object",
