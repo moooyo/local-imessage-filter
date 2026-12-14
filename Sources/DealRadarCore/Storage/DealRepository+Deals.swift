@@ -16,6 +16,7 @@ extension DealRepository {
         let nodeID = self.nodeID
         let attachments = self.attachments
         let result: (DealItem, HybridLogicalClock) = try await dbPool.write { db in
+            let existingBefore = try DealRelationalMapper.hydrateDeal(id: deal.id, in: db, attachments: attachments)
             let now = Date()
             let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
             var updated = deal
@@ -29,6 +30,14 @@ extension DealRepository {
                 in: db
             )
             let hydrated = try DealRelationalMapper.hydrateDeal(id: updated.id, in: db, attachments: attachments) ?? updated
+            try Self.recordDealUpsertDualWrite(
+                existing: existingBefore,
+                updated: hydrated,
+                origin: origin,
+                hlc: hlc.encodedString,
+                now: now,
+                in: db
+            )
             return (hydrated, hlc)
         }
         broadcast(.dealsUpserted(ids: [result.0.id], origin: origin))
@@ -48,6 +57,7 @@ extension DealRepository {
             let now = Date()
             var out: [DealItem] = []
             for deal in deals {
+                let existingBefore = try DealRelationalMapper.hydrateDeal(id: deal.id, in: db, attachments: attachments)
                 let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
                 var updated = deal
                 updated.updatedAt = max(updated.updatedAt, now)
@@ -60,6 +70,14 @@ extension DealRepository {
                     in: db
                 )
                 if let hydrated = try DealRelationalMapper.hydrateDeal(id: updated.id, in: db, attachments: attachments) {
+                    try Self.recordDealUpsertDualWrite(
+                        existing: existingBefore,
+                        updated: hydrated,
+                        origin: origin,
+                        hlc: hlc.encodedString,
+                        now: now,
+                        in: db
+                    )
                     out.append(hydrated)
                 }
             }
@@ -91,14 +109,17 @@ extension DealRepository {
             }
             // Derived expiration checks `expire_time < now` for actionable lifecycles; clear a past
             // `expireTime` on explicit restore (preserving `rawTimeText`) so the deal exits Expired.
+            var clearedExpiredDate = false
             if explicitRestore && lifecycle.isActionable, let expire = deal.expireTime, expire < now {
                 deal.expireTime = nil
+                clearedExpiredDate = true
             }
             deal.isRead = true
             deal.userEdited = true
             deal.updatedAt = now
             deal.hlcTimestamp = hlc.encodedString
 
+            var autoCheckpointEvent: CampaignProgressEvent?
             // When manually moving a campaign to awaitingPayout/completed below target, record a checkpoint.
             if case .campaign(let cStage) = lifecycle,
                (cStage == .awaitingPayout || cStage == .completed),
@@ -116,6 +137,7 @@ extension DealRepository {
                     createdAt: now,
                     hlcTimestamp: hlc.encodedString
                 )
+                autoCheckpointEvent = cp
                 details.progressEvents.insert(cp, at: 0)
                 details.recomputeDerivedProgress()
                 deal.campaign = details
@@ -135,6 +157,21 @@ extension DealRepository {
                     in: db
                 )
             }
+
+            try Self.appendDealEvent(
+                dealID: dealID,
+                hlc: hlc.encodedString,
+                authority: .userAuthoritative,
+                payload: .lifecycleTransitioned(
+                    lifecycle: lifecycle,
+                    explicitRestore: explicitRestore,
+                    changedAt: now,
+                    clearedExpiredDate: clearedExpiredDate,
+                    autoCheckpointEvent: autoCheckpointEvent
+                ),
+                createdAt: now,
+                in: db
+            )
 
             let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
             return (hydrated, hlc)
@@ -180,6 +217,14 @@ extension DealRepository {
                     markSyncDirty: true,
                     in: db
                 )
+                try Self.appendDealEvent(
+                    dealID: dealID,
+                    hlc: hlc.encodedString,
+                    authority: .userAuthoritative,
+                    payload: .offerKindConverted(to: kind, lifecycle: deal.lifecycle, changedAt: now),
+                    createdAt: now,
+                    in: db
+                )
             }
             let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
             return (hydrated, hlc)
@@ -189,12 +234,26 @@ extension DealRepository {
     }
 
     public func markRead(dealID: UUID) async throws {
+        let nodeID = self.nodeID
         let changed = try await dbPool.write { db -> Bool in
             try db.execute(
                 sql: "UPDATE deals SET is_read = 1 WHERE id = ? AND is_read = 0",
                 arguments: [dealID.uuidString]
             )
-            return db.changesCount > 0
+            let didChange = db.changesCount > 0
+            if didChange {
+                let now = Date()
+                let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+                try Self.appendDealEvent(
+                    dealID: dealID,
+                    hlc: hlc.encodedString,
+                    authority: .userAuthoritative,
+                    payload: .markedRead(isRead: true),
+                    createdAt: now,
+                    in: db
+                )
+            }
+            return didChange
         }
         if changed {
             broadcast(.dealsUpserted(ids: [dealID], origin: .localUser))
@@ -205,7 +264,9 @@ extension DealRepository {
     @discardableResult
     public func markAllRead(ids: [UUID]) async throws -> Int {
         guard !ids.isEmpty else { return 0 }
+        let nodeID = self.nodeID
         let updatedIDs = try await dbPool.write { db -> [UUID] in
+            let now = Date()
             var changed: [UUID] = []
             for id in ids {
                 try db.execute(
@@ -213,6 +274,15 @@ extension DealRepository {
                     arguments: [id.uuidString]
                 )
                 if db.changesCount > 0 {
+                    let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+                    try Self.appendDealEvent(
+                        dealID: id,
+                        hlc: hlc.encodedString,
+                        authority: .userAuthoritative,
+                        payload: .markedRead(isRead: true),
+                        createdAt: now,
+                        in: db
+                    )
                     changed.append(id)
                 }
             }
@@ -249,6 +319,14 @@ extension DealRepository {
                     ON CONFLICT(deal_id) DO UPDATE SET sync_dirty = ?
                     """,
                     arguments: [id.uuidString, markSyncDirty ? 1 : 0, markSyncDirty ? 1 : 0]
+                )
+                try Self.appendDealEvent(
+                    dealID: id,
+                    hlc: next.encodedString,
+                    authority: Self.eventAuthority(for: origin),
+                    payload: .softDeleted(deletedAt: deletedAt, mergedIntoID: nil),
+                    createdAt: deletedAt,
+                    in: db
                 )
             }
             return next

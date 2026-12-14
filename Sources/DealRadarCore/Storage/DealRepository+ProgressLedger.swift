@@ -142,6 +142,18 @@ extension DealRepository {
             markSyncDirty: true,
             in: db
         )
+        try Self.appendDealEvent(
+            dealID: dealID,
+            hlc: hlc.encodedString,
+            authority: Self.eventAuthority(for: changeOrigin, progressOrigin: origin),
+            payload: .progressEventAppended(
+                event: event,
+                targetOverride: nil,
+                resultingLifecycle: deal.lifecycle
+            ),
+            createdAt: now,
+            in: db
+        )
         let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
         return (hydrated, derived, event, hlc)
     }
@@ -244,6 +256,18 @@ extension DealRepository {
                 markSyncDirty: true,
                 in: db
             )
+            try Self.appendDealEvent(
+                dealID: dealID,
+                hlc: hlc.encodedString,
+                authority: Self.eventAuthority(for: changeOrigin),
+                payload: .progressEventAppended(
+                    event: checkpoint,
+                    targetOverride: targetOverride,
+                    resultingLifecycle: deal.lifecycle
+                ),
+                createdAt: now,
+                in: db
+            )
             let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
             return (hydrated, derived, hlc)
         }
@@ -315,6 +339,18 @@ extension DealRepository {
                 preserveExistingLedger: false,
                 hlc: hlc.encodedString,
                 markSyncDirty: true,
+                in: db
+            )
+            try Self.appendDealEvent(
+                dealID: dealID,
+                hlc: hlc.encodedString,
+                authority: .userAuthoritative,
+                payload: .progressEventExclusionSet(
+                    eventID: eventID,
+                    isExcluded: isExcluded,
+                    resultingLifecycle: deal.lifecycle
+                ),
+                createdAt: now,
                 in: db
             )
             let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
