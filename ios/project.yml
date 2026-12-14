@@ -1,6 +1,6 @@
 name: DealRadarIOS
 options:
-  bundleIdPrefix: com.dealradar
+  bundleIdPrefix: dev.moooyo
   deploymentTarget:
     iOS: "26.0"
   xcodeVersion: "27.2"
@@ -29,7 +29,7 @@ targets:
       properties:
         CFBundleDisplayName: DealRadar
         CFBundleURLTypes:
-          - CFBundleURLName: com.dealradar.ios.deeplink
+          - CFBundleURLName: dev.moooyo.rewardsfilter.deeplink
             CFBundleURLSchemes:
               - dealradar
         UILaunchScreen: {}
@@ -48,6 +48,6 @@ targets:
         product: DealRadarSync
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.dealradar.ios
+        PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.rewardsfilter
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
