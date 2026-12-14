@@ -249,9 +249,9 @@ public enum OfferCampaignParser {
             }
         }
 
-        // 2. Explicit spend-amount thresholds (e.g., "满5000元赠20元...满20000元赠88元", "满3000港币返150港币", "满HK$3000", "spend $500 USD").
+        // 2. Explicit spend-amount thresholds (e.g., "满5000元赠20元...满20000元赠88元", "刷满20000直接送88元", "满3000港币返150港币", "满HK$3000", "spend $500 USD").
         if let spendRegex = try? NSRegularExpression(
-            pattern: #"(?:累计|单笔|單筆|累計)?(?:消费|消費|刷卡|支付|签账|簽賬)?\s*(?:满|滿|达|達)\s*(?:(?:(HK\$|HKD\s*)(\d[\d,]*(?:\.\d+)?)\s*(万|萬)?)|(\d[\d,]*(?:\.\d+)?)\s*(万|萬)?\s*(元|人民币|RMB|CNY|港币|港元|港幣|HKD|美元|USD))"#,
+            pattern: #"(?:累计|单笔|單筆|累計)?(?:消费|消費|刷卡|刷|支付|签账|簽賬)?\s*(?:满|滿|达|達)\s*(?:(?:(HK\$|HKD\s*)(\d[\d,]*(?:\.\d+)?)\s*(万|萬)?)|(\d[\d,]*(?:\.\d+)?)\s*(万|萬)?\s*(元|人民币|RMB|CNY|港币|港元|港幣|HKD|美元|USD)|(\d{3,}[\d,]*(?:\.\d+)?)\s*(万|萬)?(?=\s*(?:给|送|赠|返|立减|直接送|直接返|即送|即返)))"#,
             options: [.caseInsensitive]
         ) {
             var cnyValues: [Double] = []
@@ -271,6 +271,11 @@ public enum OfferCampaignParser {
                     rawNum = String(cleanedText[numRange]).replacingOccurrences(of: ",", with: "")
                     hasWan = match.range(at: 5).location != NSNotFound
                     unitStr = String(cleanedText[unitRange]).lowercased()
+                } else if match.range(at: 7).location != NSNotFound,
+                          let numRange = Range(match.range(at: 7), in: cleanedText) {
+                    rawNum = String(cleanedText[numRange]).replacingOccurrences(of: ",", with: "")
+                    hasWan = match.range(at: 8).location != NSNotFound
+                    unitStr = "cny"
                 } else {
                     continue
                 }

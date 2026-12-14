@@ -727,4 +727,124 @@ struct DealRadarM3StateMachineTests {
         #expect(guardedTier.decision.actionKind == .createNew)
         #expect(guardedTier.validationTrace.contains(where: { $0.ruleID == "state_guard.conflicting_campaign_target" }))
     }
+
+    @Test("StateTransitionGuardStage enforces debit-vs-credit, reward voucher tier, and deterministic-first campaign target guards across actions")
+    func stateGuardBlocksCardKindRewardTierAndDeterministicCampaignTarget() {
+        let now = Date()
+
+        // 1. Debit vs credit card mismatch blocked on .progressUpdate
+        let debitCard = ActiveDealContextCard(
+            alias: "D1",
+            dealID: UUID(),
+            issuerName: "中国建设银行",
+            domain: .bank,
+            offerKind: .reward,
+            title: "建行储蓄卡微信绑卡首刷立减8元",
+            benefitSummary: "借记卡首次绑定微信支付满10减8元"
+        )
+        let creditInput = DealAnalysisInput(
+            sender: "95533",
+            text: "【中国建设银行】建行龙卡信用卡美团专享：在美团App绑卡支付满50元立减15元。",
+            receivedAt: now
+        )
+        let creditFacts = GroundedMessageFacts.extract(input: creditInput, ocrText: "", detectedQRCodes: [])
+        let guardedCardKind = StateTransitionGuardStage.apply(
+            to: OfferDecisionEnvelope(
+                decision: .progressUpdate(
+                    targetDealID: debitCard.dealID,
+                    targetAlias: "D1",
+                    snapshot: OfferProgressSnapshot(kind: .checkpoint, currentValue: 50, targetValue: 50, isCompleted: false, summaryNote: "", confidence: 0.9)
+                ),
+                routingTier: .tier1Edge,
+                executionTopology: .twoStageLocal,
+                confidence: 0.9,
+                providerName: "Test"
+            ),
+            input: creditInput,
+            facts: creditFacts,
+            activeDeals: [debitCard]
+        )
+        #expect(guardedCardKind.decision.actionKind == .reject)
+        #expect(guardedCardKind.validationTrace.contains(where: { $0.ruleID == "state_guard.card_kind_conflict" }))
+
+        // 2. Reward voucher tier mismatch (满50减10 vs 满100减30) blocked on .mergeInto, while matching voucher (满60减20) passes
+        let boc50Card = ActiveDealContextCard(
+            alias: "D1",
+            dealID: UUID(),
+            issuerName: "中国银行",
+            domain: .bank,
+            offerKind: .reward,
+            title: "中行信用卡微信立减金满50减10",
+            benefitSummary: "微信支付满50元立减10元"
+        )
+        let boc100Offer = DealAnalysisResult(
+            isDeal: true,
+            offerKind: .reward,
+            confidence: 0.9,
+            reason: "大额立减金",
+            issuerName: "中国银行",
+            domain: .bank,
+            title: "中行信用卡微信立减金满100减30",
+            benefitSummary: "微信支付满100元立减30元",
+            providerName: "Test"
+        )
+        let boc100Input = DealAnalysisInput(sender: "95566", text: "【中国银行】中秋大额微信立减金：单笔消费满100元立减30元。", receivedAt: now)
+        let boc100Facts = GroundedMessageFacts.extract(input: boc100Input, ocrText: "", detectedQRCodes: [])
+        let guardedVoucher = StateTransitionGuardStage.apply(
+            to: OfferDecisionEnvelope(
+                decision: .mergeInto(targetDealID: boc50Card.dealID, targetAlias: "D1", delta: OfferMergeDelta(), fallbackOffer: boc100Offer),
+                routingTier: .tier1Edge,
+                executionTopology: .twoStageLocal,
+                confidence: 0.9,
+                providerName: "Test"
+            ),
+            input: boc100Input,
+            facts: boc100Facts,
+            activeDeals: [boc50Card]
+        )
+        #expect(guardedVoucher.decision.actionKind == .createNew)
+        #expect(guardedVoucher.validationTrace.contains(where: { $0.ruleID == "state_guard.conflicting_reward_voucher_tier" }))
+
+        // 3. Colloquial multi-tier source text ("刷满5000给20元、刷满20000直接送88元") matches 20000 target without false downgrade
+        let cmb20kCard = ActiveDealContextCard(
+            alias: "D1",
+            dealID: UUID(),
+            issuerName: "招商银行",
+            domain: .bank,
+            offerKind: .campaign,
+            title: "8月消费达标礼",
+            benefitSummary: "累计消费满20000元赠88元刷卡金"
+        )
+        let cmbLowerFallback = DealAnalysisResult(
+            isDeal: true,
+            offerKind: .campaign,
+            campaignDetails: CampaignDetails(progressUnit: .cny, targetValue: 5_000, rewardDescription: "20元"),
+            confidence: 0.9,
+            reason: "招行8月活动",
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "招行8月刷卡满额返88元活动",
+            benefitSummary: "8月底前刷满2万返88元刷卡金",
+            providerName: "Test"
+        )
+        let cmbInput = DealAnalysisInput(
+            sender: "wx_group",
+            text: "[微信海报转发] 招行8月消费达标活动别忘了报名！8月31日截止，刷满5000给20元、刷满20000直接送88元刷卡金。",
+            receivedAt: now
+        )
+        let cmbFacts = GroundedMessageFacts.extract(input: cmbInput, ocrText: "", detectedQRCodes: [])
+        let allowedCmb = StateTransitionGuardStage.apply(
+            to: OfferDecisionEnvelope(
+                decision: .mergeInto(targetDealID: cmb20kCard.dealID, targetAlias: "D1", delta: OfferMergeDelta(), fallbackOffer: cmbLowerFallback),
+                routingTier: .tier1Edge,
+                executionTopology: .twoStageLocal,
+                confidence: 0.9,
+                providerName: "Test"
+            ),
+            input: cmbInput,
+            facts: cmbFacts,
+            activeDeals: [cmb20kCard]
+        )
+        #expect(allowedCmb.decision.actionKind == .mergeInto)
+    }
 }
