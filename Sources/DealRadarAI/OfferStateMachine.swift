@@ -1088,10 +1088,7 @@ public enum OfferStateMachine {
     }
 
     private static func containsLiveProgressBroadcastCue(in text: String) -> Bool {
-        text.range(
-            of: #"(?:已累计|当前进度|进度播报|进度提醒|进度更新|已完成\s*\d+|还差\s*\d+|再(?:消费|刷|飞|乘机)\s*\d+|距(?:离)?[^\n]{0,14}达标[^\n]{0,8}还差)"#,
-            options: .regularExpression
-        ) != nil
+        StateTransitionGuardStage.containsLiveProgressBroadcastCue(in: text)
     }
 
     /// Identifies an unambiguous same-issuer, same-period supplement merge target when an incoming

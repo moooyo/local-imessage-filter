@@ -1,3 +1,4 @@
+import DealRadarAI
 import DealRadarDomain
 import Foundation
 import Testing
@@ -428,5 +429,46 @@ struct DealRadarConditionASTTests {
         )
         #expect(incoming60Colloquial.voucherTiers == [VoucherTierSpec(threshold: 60, discount: 20)])
         #expect(target60Spec.firstConflict(with: incoming60Colloquial) == nil)
+    }
+
+    @Test("StateTransitionGuardStage allows live progress updates mentioning remaining flight segments without false campaign-target rejection")
+    func stateGuardAllowsLiveProgressBroadcastRemainingCount() {
+        let targetCard = ActiveDealContextCard(
+            alias: "D1",
+            dealID: UUID(),
+            issuerName: "中国国航",
+            domain: .airline,
+            offerKind: .campaign,
+            title: "凤凰知音12月飞行挑战赛乘机满3次赠3000里程",
+            benefitSummary: "飞满3次赠3000里程",
+            periodKey: "2026-12",
+            progressUnit: .count,
+            currentValue: 1,
+            targetValue: 3,
+            expireDateISO: "2026-12-31"
+        )
+        let input = DealAnalysisInput(
+            sender: "95583",
+            text: "【中国国航】凤凰知音12月飞行挑战赛进度更新：您当前已完成2次有效乘机，再飞1次即可获得3000额外里程奖励。",
+            receivedAt: Self.anchorDate
+        )
+        let facts = GroundedMessageFacts.extract(input: input, ocrText: "", detectedQRCodes: [])
+        let guarded = StateTransitionGuardStage.apply(
+            to: OfferDecisionEnvelope(
+                decision: .progressUpdate(
+                    targetDealID: targetCard.dealID,
+                    targetAlias: "D1",
+                    snapshot: OfferProgressSnapshot(kind: .checkpoint, currentValue: 2, targetValue: 3, isCompleted: false, summaryNote: "已完成2次", confidence: 0.95)
+                ),
+                routingTier: .tier1Edge,
+                executionTopology: .twoStageLocal,
+                confidence: 0.95,
+                providerName: "Test"
+            ),
+            input: input,
+            facts: facts,
+            activeDeals: [targetCard]
+        )
+        #expect(guarded.decision.actionKind == .progressUpdate)
     }
 }
