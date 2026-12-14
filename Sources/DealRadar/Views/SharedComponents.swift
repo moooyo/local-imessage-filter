@@ -151,11 +151,15 @@ struct SystemStatusBanner: View {
                 Image(systemName: tone.icon)
                     .foregroundStyle(tone.tint)
                     .padding(.top, 1)
+                // Avoid `.fixedSize(horizontal: false, vertical: true)` here: inside a non-scrollable
+                // NavigationSplitView column header, AppKit's min-size pass proposes width=0, wrapping
+                // long banner text to ~1 char/line and inflating NSSplitView height past the window frame.
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(nil)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if let onDismiss {
                     Button {
                         onDismiss()
