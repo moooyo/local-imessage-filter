@@ -16,6 +16,7 @@ public struct ActiveDealContextCard: Codable, Equatable, Hashable, Sendable {
     public let currentValue: Double?
     public let targetValue: Double?
     public let expireDateISO: String?
+    public let regionScope: String
     public let verifiedCodes: [String]
     public let verifiedLinks: [String]
 
@@ -33,6 +34,7 @@ public struct ActiveDealContextCard: Codable, Equatable, Hashable, Sendable {
         currentValue: Double? = nil,
         targetValue: Double? = nil,
         expireDateISO: String? = nil,
+        regionScope: String = RegionExtractor.nationalScope,
         verifiedCodes: [String] = [],
         verifiedLinks: [String] = []
     ) {
@@ -49,8 +51,29 @@ public struct ActiveDealContextCard: Codable, Equatable, Hashable, Sendable {
         self.currentValue = currentValue
         self.targetValue = targetValue
         self.expireDateISO = expireDateISO
+        self.regionScope = regionScope
         self.verifiedCodes = verifiedCodes
         self.verifiedLinks = verifiedLinks
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.alias = try c.decode(String.self, forKey: .alias)
+        self.dealID = try c.decode(UUID.self, forKey: .dealID)
+        self.issuerName = try c.decode(String.self, forKey: .issuerName)
+        self.domain = try c.decode(DealDomain.self, forKey: .domain)
+        self.offerKind = try c.decode(OfferKind.self, forKey: .offerKind)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.benefitSummary = try c.decodeIfPresent(String.self, forKey: .benefitSummary) ?? ""
+        self.lifecycleSummary = try c.decodeIfPresent(String.self, forKey: .lifecycleSummary) ?? ""
+        self.periodKey = try c.decodeIfPresent(String.self, forKey: .periodKey)
+        self.progressUnit = try c.decodeIfPresent(ProgressUnit.self, forKey: .progressUnit)
+        self.currentValue = try c.decodeIfPresent(Double.self, forKey: .currentValue)
+        self.targetValue = try c.decodeIfPresent(Double.self, forKey: .targetValue)
+        self.expireDateISO = try c.decodeIfPresent(String.self, forKey: .expireDateISO)
+        self.regionScope = try c.decodeIfPresent(String.self, forKey: .regionScope) ?? RegionExtractor.nationalScope
+        self.verifiedCodes = try c.decodeIfPresent([String].self, forKey: .verifiedCodes) ?? []
+        self.verifiedLinks = try c.decodeIfPresent([String].self, forKey: .verifiedLinks) ?? []
     }
 
     /// Builds a compact `ActiveDealContextCard` from a persisted `DealItem`.
@@ -86,6 +109,7 @@ public struct ActiveDealContextCard: Codable, Equatable, Hashable, Sendable {
             currentValue: deal.campaign?.currentValue,
             targetValue: deal.campaign?.effectiveTarget,
             expireDateISO: deal.expireTime.map { dateFmt.string(from: $0) },
+            regionScope: deal.regionScope,
             verifiedCodes: verifiedCodes,
             verifiedLinks: verifiedLinks
         )
@@ -101,6 +125,9 @@ public struct ActiveDealContextCard: Codable, Equatable, Hashable, Sendable {
             parts.append("进度\(unit.format(cur))/\(unit.format(target))")
         } else if !benefitSummary.isEmpty {
             parts.append(String(benefitSummary.prefix(24)))
+        }
+        if regionScope != RegionExtractor.nationalScope && !regionScope.isEmpty {
+            parts.append("地区\(regionScope)")
         }
         if let periodKey, !periodKey.isEmpty, periodKey != "once" {
             parts.append("周期\(periodKey)")

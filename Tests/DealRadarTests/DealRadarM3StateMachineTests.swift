@@ -605,4 +605,126 @@ struct DealRadarM3StateMachineTests {
         #expect(multiOutcome.mergedDeals.first?.campaign?.currentValue == 15_000)
         #expect(multiOutcome.scanLogEntry?.outcome == ScanOutcome.archived)
     }
+
+    @Test("StateTransitionGuardStage downgrades cross-region, title-inferred cross-month, and title-inferred cross-tier merges to .createNew")
+    func stateGuardBlocksCrossRegionCrossMonthAndCrossTierMerges() {
+        let now = Date()
+
+        // 1. Cross-region guard: 上海 vs 北京
+        let shanghaiCard = ActiveDealContextCard(
+            alias: "D1",
+            dealID: UUID(),
+            issuerName: "中国农业银行",
+            domain: .bank,
+            offerKind: .reward,
+            title: "农行上海地区商超满100减30",
+            benefitSummary: "上海地区指定商超满100元立减30元",
+            regionScope: "上海"
+        )
+        let beijingOffer = DealAnalysisResult(
+            isDeal: true,
+            offerKind: .reward,
+            confidence: 0.92,
+            reason: "北京地区立减",
+            issuerName: "中国农业银行",
+            domain: .bank,
+            title: "农行北京地区餐饮满100减30",
+            benefitSummary: "北京地区指定餐饮满100元立减30元",
+            regionScope: "北京",
+            providerName: "Test"
+        )
+        let beijingInput = DealAnalysisInput(sender: "95599", text: "【中国农业银行】北京分行专属优惠：北京地区餐饮满100元立减30元", receivedAt: now)
+        let beijingFacts = GroundedMessageFacts.extract(input: beijingInput, ocrText: "", detectedQRCodes: [])
+        let guardedRegion = StateTransitionGuardStage.apply(
+            to: OfferDecisionEnvelope(
+                decision: .mergeInto(targetDealID: shanghaiCard.dealID, targetAlias: "D1", delta: OfferMergeDelta(), fallbackOffer: beijingOffer),
+                routingTier: .tier1Edge,
+                executionTopology: .twoStageLocal,
+                confidence: 0.9,
+                providerName: "Test"
+            ),
+            input: beijingInput,
+            facts: beijingFacts,
+            activeDeals: [shanghaiCard]
+        )
+        #expect(guardedRegion.decision.actionKind == .createNew)
+        #expect(guardedRegion.validationTrace.contains(where: { $0.ruleID == "state_guard.cross_region_conflict" }))
+
+        // 2. Title-inferred cross-month guard even when periodKey is nil
+        let augCard = ActiveDealContextCard(
+            alias: "D1",
+            dealID: UUID(),
+            issuerName: "招商银行",
+            domain: .bank,
+            offerKind: .campaign,
+            title: "8月消费达标礼",
+            benefitSummary: "8月累计消费满20000元赠88元刷卡金",
+            expireDateISO: "2026-08-31"
+        )
+        let sepOffer = DealAnalysisResult(
+            isDeal: true,
+            offerKind: .campaign,
+            confidence: 0.92,
+            reason: "9月消费达标礼",
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "9月消费达标礼",
+            benefitSummary: "9月累计消费满20000元赠88元刷卡金",
+            providerName: "Test"
+        )
+        let sepInput = DealAnalysisInput(sender: "95555", text: "【招商银行】9月消费达标礼已开启！2026年9月1日至9月30日累计消费满20000元赠88元刷卡金。", receivedAt: now)
+        let sepFacts = GroundedMessageFacts.extract(input: sepInput, ocrText: "", detectedQRCodes: [])
+        let guardedMonth = StateTransitionGuardStage.apply(
+            to: OfferDecisionEnvelope(
+                decision: .mergeInto(targetDealID: augCard.dealID, targetAlias: "D1", delta: OfferMergeDelta(), fallbackOffer: sepOffer),
+                routingTier: .tier1Edge,
+                executionTopology: .twoStageLocal,
+                confidence: 0.9,
+                providerName: "Test"
+            ),
+            input: sepInput,
+            facts: sepFacts,
+            activeDeals: [augCard]
+        )
+        #expect(guardedMonth.decision.actionKind == .createNew)
+        #expect(guardedMonth.validationTrace.contains(where: { $0.ruleID == "state_guard.cross_period_conflict" }))
+
+        // 3. Title-inferred cross-tier guard even when targetValue is nil
+        let tier5kCard = ActiveDealContextCard(
+            alias: "D1",
+            dealID: UUID(),
+            issuerName: "中国工商银行",
+            domain: .bank,
+            offerKind: .campaign,
+            title: "工行普惠消费满5000返30元",
+            benefitSummary: "累计消费满5000元返30元刷卡金"
+        )
+        let tier20kOffer = DealAnalysisResult(
+            isDeal: true,
+            offerKind: .campaign,
+            confidence: 0.92,
+            reason: "白金卡2万档",
+            issuerName: "中国工商银行",
+            domain: .bank,
+            title: "工行白金卡尊享满20000返120元",
+            benefitSummary: "白金卡累计消费满20000元返120元刷卡金",
+            providerName: "Test"
+        )
+        let tier20kInput = DealAnalysisInput(sender: "95588", text: "【中国工商银行】9月白金卡专享消费礼：累计消费满20000元返120元刷卡金。", receivedAt: now)
+        let tier20kFacts = GroundedMessageFacts.extract(input: tier20kInput, ocrText: "", detectedQRCodes: [])
+        let guardedTier = StateTransitionGuardStage.apply(
+            to: OfferDecisionEnvelope(
+                decision: .mergeInto(targetDealID: tier5kCard.dealID, targetAlias: "D1", delta: OfferMergeDelta(), fallbackOffer: tier20kOffer),
+                routingTier: .tier1Edge,
+                executionTopology: .twoStageLocal,
+                confidence: 0.9,
+                providerName: "Test"
+            ),
+            input: tier20kInput,
+            facts: tier20kFacts,
+            activeDeals: [tier5kCard]
+        )
+        #expect(guardedTier.decision.actionKind == .createNew)
+        #expect(guardedTier.validationTrace.contains(where: { $0.ruleID == "state_guard.conflicting_campaign_target" }))
+    }
 }

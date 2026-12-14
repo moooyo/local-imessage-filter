@@ -35,12 +35,21 @@ public struct GrayZoneOfferSnapshot: Codable, Equatable, Sendable {
         let expireDate = expireTimeISO.flatMap {
             EvalScorer.parseExpectedDate($0, role: .expire, timeZone: timeZone)
         }
+        let region = RegionExtractor.extract(
+            issuerName: issuerName,
+            title: title,
+            benefitSummary: benefitSummary,
+            conditions: [],
+            rawText: rawText,
+            ocrText: ""
+        )
         return DealItem(
             offerKind: offerKind,
             issuerName: issuerName,
             domain: domain,
             title: title,
             benefitSummary: benefitSummary,
+            regionScope: region,
             expireTime: expireDate,
             rawText: rawText
         )
