@@ -847,4 +847,37 @@ struct DealRadarM3StateMachineTests {
         )
         #expect(allowedCmb.decision.actionKind == .mergeInto)
     }
+
+    @Test("OfferValidationPipeline rejects pure enrollment confirmation receipts during Stage-2 single-message extraction")
+    func validationPipelineRejectsPureEnrollmentReceipts() {
+        let now = Date()
+        let receipts = [
+            ("95555", "【招商银行】您已成功报名“8月消费达标礼”活动，无需重复报名，祝您用卡愉快！", "招商银行"),
+            ("95516", "【中国银联】尊敬的持卡人，您尾号0000银联卡已成功登记参加境外返现活动，活动期间符合条件的交易将自动累计，无需再次登记。", "中国银联")
+        ]
+        for (sender, text, issuer) in receipts {
+            let input = DealAnalysisInput(sender: sender, text: text, receivedAt: now)
+            let raw = RawOfferExtraction(
+                isDeal: true,
+                offerKind: .campaign,
+                confidence: 0.92,
+                reason: "报名回执",
+                issuerName: issuer,
+                domain: .bank,
+                title: "消费达标礼",
+                benefitSummary: "已成功报名",
+                providerName: "TestModel"
+            )
+            let result = OfferValidationPipeline.finalize(
+                raw: raw,
+                input: input,
+                ocrText: "",
+                detectedQRCodes: [],
+                settings: AppSettings(),
+                policy: .recommended
+            )
+            #expect(result.isDeal == false)
+            #expect(result.validationTrace.contains(where: { $0.ruleID == "safety.pure_enrollment_receipt" }))
+        }
+    }
 }
