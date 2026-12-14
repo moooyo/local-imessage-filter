@@ -11,6 +11,7 @@
 		1578122782A58C63E2FA7F02 /* DealRadarCore in Frameworks */ = {isa = PBXBuildFile; productRef = 5F331CE1FC1E346DDA7C6946 /* DealRadarCore */; };
 		26A62937B9BCE72EC53B7159 /* DealRadarIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E20E67BEF48153D2635AFB6 /* DealRadarIOSApp.swift */; };
 		57CF853CDAEC7FDE418CE146 /* DealRadarAI in Frameworks */ = {isa = PBXBuildFile; productRef = 3F878EC56A18F51056A9C3FB /* DealRadarAI */; };
+		5D66CE1656CBC8FAE640788B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1FD599C3E6F015C6AD34FC73 /* Assets.xcassets */; };
 		719DCD4684D8CE1019E536A2 /* IOSDealStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 141C2310C2FD8CFF2CF0FD25 /* IOSDealStore.swift */; };
 		762974D4B487A6C199FA6907 /* DealRadarExtensionKit in Frameworks */ = {isa = PBXBuildFile; productRef = B9B122741C55EBA74BEC5334 /* DealRadarExtensionKit */; };
 		D4A8846A0EEFE5F39F6ACCE2 /* DealDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C102B4B2352465D8C4E19A03 /* DealDetailSheet.swift */; };
@@ -22,6 +23,7 @@
 		0CD5DD2AED58F69A206E5419 /* local-imessage-filter */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "local-imessage-filter"; path = ..; sourceTree = SOURCE_ROOT; };
 		13610B969C2FE572B710CA1B /* MileageDetailSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MileageDetailSheet.swift; sourceTree = "<group>"; };
 		141C2310C2FD8CFF2CF0FD25 /* IOSDealStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSDealStore.swift; sourceTree = "<group>"; };
+		1FD599C3E6F015C6AD34FC73 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		61020475A14F554917612007 /* DealRadarIOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = DealRadarIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		8E20E67BEF48153D2635AFB6 /* DealRadarIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DealRadarIOSApp.swift; sourceTree = "<group>"; };
 		C102B4B2352465D8C4E19A03 /* DealDetailSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DealDetailSheet.swift; sourceTree = "<group>"; };
@@ -57,6 +59,7 @@
 		A512F1CDA575448A6EFEEFC3 /* DealRadarIOS */ = {
 			isa = PBXGroup;
 			children = (
+				1FD599C3E6F015C6AD34FC73 /* Assets.xcassets */,
 				EF1CE4ABF06E185D3B5297A2 /* ContentView.swift */,
 				C102B4B2352465D8C4E19A03 /* DealDetailSheet.swift */,
 				CA1FFF365384A2CC4A3F0C72 /* DealRadarIOS.entitlements */,
@@ -92,6 +95,7 @@
 			buildConfigurationList = D9FE71AEC1C437272F18C214 /* Build configuration list for PBXNativeTarget "DealRadarIOS" */;
 			buildPhases = (
 				6FF1CA545FC49286FFE1FF1B /* Sources */,
+				16F9B36283B20037C602B0F9 /* Resources */,
 				434B296B460E373AF0A96BF9 /* Frameworks */,
 			);
 			buildRules = (
@@ -145,6 +149,17 @@
 			);
 		};
 /* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		16F9B36283B20037C602B0F9 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5D66CE1656CBC8FAE640788B /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		6FF1CA545FC49286FFE1FF1B /* Sources */ = {

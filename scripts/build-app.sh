@@ -18,6 +18,10 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
+if [[ -f "$ROOT_DIR/assets/AppIcon.icns" ]]; then
+    cp "$ROOT_DIR/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
+
 # Copy SwiftPM resource bundles (e.g., DealRadar_DealRadarCore.bundle) into Contents/Resources/,
 # which is Bundle.main.resourceURL checked first by SwiftPM's generated Bundle.module accessor.
 for RESOURCE_BUNDLE in "$ROOT_DIR/.build/$BUILD_CONFIG"/*.bundle; do
@@ -37,6 +41,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <string>DealRadar</string>
     <key>CFBundleExecutable</key>
     <string>DealRadar</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>dev.moooyo.rewardsfilter</string>
     <key>CFBundleInfoDictionaryVersion</key>
