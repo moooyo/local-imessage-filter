@@ -75,7 +75,7 @@ public final class IOSDealStore {
 
     public static let mileageAutoRefreshIntervalOptions: [Int] = [3, 6, 12, 24]
 
-    public var syncStatus: CloudKitSyncStatus = .idle
+    public var syncStatus: SyncStatus = .idle
     public var webDAVSyncEnabled: Bool = false
     public var webDAVBaseURL: String = ""
     public var webDAVUsername: String = ""
@@ -99,9 +99,7 @@ public final class IOSDealStore {
     public let repository: DealRepository
     public let aiPipeline: any OfferAIPipeline
     public let notifications: NotificationService
-    /// Retained for optional future CloudKit sync; inactive by default while NAS WebDAV sync is primary.
-    public let syncCoordinator: CloudKitSyncCoordinator
-    public let webDAVSyncCoordinator: WebDAVSyncCoordinator
+    public let syncCoordinator: UnifiedSyncCoordinator
 
     private var isSyncingSettings: Bool = false
     private var settingsSaveTask: Task<Void, Never>?
@@ -136,10 +134,10 @@ public final class IOSDealStore {
         }
         self.aiPipeline = aiPipeline
         self.notifications = NotificationService()
-        self.syncCoordinator = CloudKitSyncCoordinator(repository: self.repository)
-        self.webDAVSyncCoordinator = WebDAVSyncCoordinator(repository: self.repository)
+        self.syncCoordinator = UnifiedSyncCoordinator(repository: self.repository)
 
-        self.webDAVSyncCoordinator.onStatusChanged = { [weak self] status in
+        self.syncCoordinator.onStatusChanged = { [weak self] kind, status in
+            guard kind == .webDAV else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.syncStatus = status
@@ -237,12 +235,12 @@ public final class IOSDealStore {
         let cfg = currentWebDAVConfig(password: password, passphrase: passphrase)
         if enabled {
             if cfg.normalizedBaseURL != nil {
-                webDAVSyncCoordinator.start(config: cfg)
+                syncCoordinator.startWebDAV(config: cfg)
             } else {
                 syncStatus = .unavailable("请先填写有效的 WebDAV 目录地址")
             }
         } else {
-            webDAVSyncCoordinator.stop()
+            syncCoordinator.stopWebDAV()
             syncStatus = .idle
         }
     }
@@ -259,14 +257,14 @@ public final class IOSDealStore {
             password: password,
             passphrase: passphrase
         )
-        return try await webDAVSyncCoordinator.testConnection(config: cfg)
+        return try await syncCoordinator.testWebDAVConnection(config: cfg)
     }
 
     public func triggerWebDAVSyncNow() async {
         guard webDAVSyncEnabled else { return }
         let cfg = currentWebDAVConfig()
-        webDAVSyncCoordinator.updateConfig(cfg)
-        await webDAVSyncCoordinator.syncNow(overrideConfig: cfg)
+        syncCoordinator.updateWebDAVConfig(cfg)
+        await syncCoordinator.syncWebDAVNow(overrideConfig: cfg)
     }
 
     private func startWebDAVSyncIfConfigured() {
@@ -275,7 +273,7 @@ public final class IOSDealStore {
             syncStatus = .unavailable("请先填写有效的 WebDAV 目录地址")
             return
         }
-        webDAVSyncCoordinator.start(config: cfg)
+        syncCoordinator.startWebDAV(config: cfg)
     }
 
     private func persistMileageAutoRefreshSettings() {
@@ -763,7 +761,7 @@ public final class IOSDealStore {
     public func handleRemoteNotification() async -> Bool {
         await startupTask?.value
         let beforeHLC = try? await repository.currentHLC()
-        await syncCoordinator.syncNow()
+        await syncCoordinator.syncAllActiveNow()
         let afterHLC = try? await repository.currentHLC()
         return beforeHLC != afterHLC
     }
