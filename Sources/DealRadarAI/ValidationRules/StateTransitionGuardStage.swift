@@ -141,6 +141,25 @@ public enum StateTransitionGuardStage {
                 return result
             }
 
+            // Invariant 4a2: Debit vs Credit card-kind conflict guard
+            if let cardKindConflict = detectCardKindConflict(
+                targetText: "\(target.title) \(target.benefitSummary)",
+                incomingText: "\(fallbackOffer.title) \(fallbackOffer.benefitSummary) \(facts.combinedSource)"
+            ) {
+                result.downgradedFromAction = .mergeInto
+                result.decision = .createNew(offer: fallbackOffer)
+                result.validationTrace.append(RuleAuditEvent(
+                    ruleID: "state_guard.card_kind_conflict",
+                    stage: .stateTransitionGuard,
+                    action: .overrodeField,
+                    field: "decision.action",
+                    before: "merge_into(\(target.alias))",
+                    after: "create_new",
+                    note: cardKindConflict
+                ))
+                return result
+            }
+
             // Invariant 4b: Cross-period or conflicting campaign spend-target guard
             if target.offerKind == .campaign {
                 if let periodConflict = detectPeriodConflict(
@@ -164,45 +183,23 @@ public enum StateTransitionGuardStage {
                     return result
                 }
 
-                let resolvedTargetSpec: (value: Double, unit: ProgressUnit)? = {
-                    if let targetVal = target.targetValue, targetVal > 0, let targetUnit = target.progressUnit {
-                        return (targetVal, targetUnit)
-                    }
-                    if let parsed = OfferCampaignParser.extractDeterministicCampaignTarget(from: "\(target.title) \(target.benefitSummary)"),
-                       parsed.targetValue > 0 {
-                        return (parsed.targetValue, parsed.unit)
-                    }
-                    return nil
-                }()
-                let resolvedIncomingSpec: (value: Double, unit: ProgressUnit)? = {
-                    if let camp = fallbackOffer.campaignDetails, camp.effectiveTarget > 0 {
-                        return (camp.effectiveTarget, camp.progressUnit)
-                    }
-                    if let parsed = OfferCampaignParser.extractDeterministicCampaignTarget(from: "\(fallbackOffer.title) \(fallbackOffer.benefitSummary) \(facts.combinedSource)"),
-                       parsed.targetValue > 0 {
-                        return (parsed.targetValue, parsed.unit)
-                    }
-                    return nil
-                }()
-
-                if let tSpec = resolvedTargetSpec,
-                   let iSpec = resolvedIncomingSpec,
-                   tSpec.unit == iSpec.unit {
-                    let ratio = abs(iSpec.value - tSpec.value) / max(tSpec.value, iSpec.value)
-                    if ratio > 0.25 {
-                        result.downgradedFromAction = .mergeInto
-                        result.decision = .createNew(offer: fallbackOffer)
-                        result.validationTrace.append(RuleAuditEvent(
-                            ruleID: "state_guard.conflicting_campaign_target",
-                            stage: .stateTransitionGuard,
-                            action: .overrodeField,
-                            field: "decision.action",
-                            before: "merge_into(\(target.alias):target=\(tSpec.value))",
-                            after: "create_new(target=\(iSpec.value))",
-                            note: "Campaign target differs by >25% from existing deal"
-                        ))
-                        return result
-                    }
+                if let tierConflict = detectTargetTierConflict(
+                    target: target,
+                    incomingOffer: fallbackOffer,
+                    sourceText: facts.combinedSource
+                ) {
+                    result.downgradedFromAction = .mergeInto
+                    result.decision = .createNew(offer: fallbackOffer)
+                    result.validationTrace.append(RuleAuditEvent(
+                        ruleID: "state_guard.conflicting_campaign_target",
+                        stage: .stateTransitionGuard,
+                        action: .overrodeField,
+                        field: "decision.action",
+                        before: "merge_into(\(target.alias))",
+                        after: "create_new",
+                        note: tierConflict
+                    ))
+                    return result
                 }
 
                 // Incompatible currency unit (e.g., USD campaign vs CNY instant voucher)
@@ -224,6 +221,23 @@ public enum StateTransitionGuardStage {
                         return result
                     }
                 }
+            } else if target.offerKind == .reward,
+                      let voucherConflict = detectRewardVoucherTierConflict(
+                          targetText: "\(target.title) \(target.benefitSummary)",
+                          incomingText: "\(fallbackOffer.title) \(fallbackOffer.benefitSummary) \(facts.combinedSource)"
+                      ) {
+                result.downgradedFromAction = .mergeInto
+                result.decision = .createNew(offer: fallbackOffer)
+                result.validationTrace.append(RuleAuditEvent(
+                    ruleID: "state_guard.conflicting_reward_voucher_tier",
+                    stage: .stateTransitionGuard,
+                    action: .overrodeField,
+                    field: "decision.action",
+                    before: "merge_into(\(target.alias))",
+                    after: "create_new",
+                    note: voucherConflict
+                ))
+                return result
             }
 
             return result
@@ -261,6 +275,83 @@ public enum StateTransitionGuardStage {
                     before: "\(target.alias):\(target.issuerName)",
                     after: "reject",
                     note: conflictReason
+                ))
+                return result
+            }
+
+            // Invariant 2b: Cross-card-kind, cross-period, or cross-tier conflict on progress updates
+            if let cardConflict = detectCardKindConflict(
+                targetText: "\(target.title) \(target.benefitSummary)",
+                incomingText: facts.combinedSource
+            ) {
+                result.downgradedFromAction = .progressUpdate
+                result.decision = .reject(intent: "other_noise", reason: "卡种不一致，已阻止误更新（\(cardConflict)）")
+                result.validationTrace.append(RuleAuditEvent(
+                    ruleID: "state_guard.card_kind_conflict",
+                    stage: .stateTransitionGuard,
+                    action: .rejected,
+                    field: "decision.targetAlias",
+                    before: "\(target.alias)",
+                    after: "reject",
+                    note: cardConflict
+                ))
+                return result
+            }
+            if target.offerKind == .campaign,
+               let periodConflict = detectPeriodConflict(
+                   sourceText: facts.combinedSource,
+                   receivedAt: input.receivedAt,
+                   targetPeriodKey: target.periodKey,
+                   targetHintText: "\(target.title) \(target.benefitSummary)",
+                   targetExpireDateISO: target.expireDateISO
+               ) {
+                result.downgradedFromAction = .progressUpdate
+                result.decision = .reject(intent: "other_noise", reason: "活动周期不一致（\(periodConflict)）")
+                result.validationTrace.append(RuleAuditEvent(
+                    ruleID: "state_guard.cross_period_conflict",
+                    stage: .stateTransitionGuard,
+                    action: .rejected,
+                    field: "decision.targetAlias",
+                    before: "\(target.alias)",
+                    after: "reject",
+                    note: periodConflict
+                ))
+                return result
+            }
+            if target.offerKind == .campaign,
+               let tierConflict = detectTargetTierConflict(
+                   target: target,
+                   incomingOffer: nil,
+                   sourceText: facts.combinedSource
+               ) {
+                result.downgradedFromAction = .progressUpdate
+                result.decision = .reject(intent: "other_noise", reason: "消费门槛档位不一致（\(tierConflict)）")
+                result.validationTrace.append(RuleAuditEvent(
+                    ruleID: "state_guard.conflicting_campaign_target",
+                    stage: .stateTransitionGuard,
+                    action: .rejected,
+                    field: "decision.targetAlias",
+                    before: "\(target.alias)",
+                    after: "reject",
+                    note: tierConflict
+                ))
+                return result
+            }
+            if target.offerKind == .reward,
+               let voucherConflict = detectRewardVoucherTierConflict(
+                   targetText: "\(target.title) \(target.benefitSummary)",
+                   incomingText: facts.combinedSource
+               ) {
+                result.downgradedFromAction = .progressUpdate
+                result.decision = .reject(intent: "other_noise", reason: "立减券档位不一致（\(voucherConflict)）")
+                result.validationTrace.append(RuleAuditEvent(
+                    ruleID: "state_guard.conflicting_reward_voucher_tier",
+                    stage: .stateTransitionGuard,
+                    action: .rejected,
+                    field: "decision.targetAlias",
+                    before: "\(target.alias)",
+                    after: "reject",
+                    note: voucherConflict
                 ))
                 return result
             }
@@ -344,11 +435,187 @@ public enum StateTransitionGuardStage {
                 return result
             }
 
+            if let cardConflict = detectCardKindConflict(
+                targetText: "\(target.title) \(target.benefitSummary)",
+                incomingText: "\(newReward?.title ?? "") \(newReward?.benefitSummary ?? "") \(facts.combinedSource)"
+            ) {
+                result.downgradedFromAction = .completeAndReward
+                result.decision = (newReward?.isDeal == true) ? .createNew(offer: newReward!) : .reject(intent: "other_noise", reason: cardConflict)
+                result.validationTrace.append(RuleAuditEvent(
+                    ruleID: "state_guard.card_kind_conflict",
+                    stage: .stateTransitionGuard,
+                    action: .overrodeField,
+                    field: "decision.action",
+                    before: "complete_and_reward(\(target.alias))",
+                    after: result.decision.actionKind.rawValue,
+                    note: cardConflict
+                ))
+                return result
+            }
+
+            if target.offerKind == .campaign,
+               let periodConflict = detectPeriodConflict(
+                   sourceText: facts.combinedSource,
+                   receivedAt: input.receivedAt,
+                   targetPeriodKey: target.periodKey,
+                   targetHintText: "\(target.title) \(target.benefitSummary)",
+                   targetExpireDateISO: target.expireDateISO
+               ) {
+                result.downgradedFromAction = .completeAndReward
+                result.decision = (newReward?.isDeal == true) ? .createNew(offer: newReward!) : .reject(intent: "other_noise", reason: periodConflict)
+                result.validationTrace.append(RuleAuditEvent(
+                    ruleID: "state_guard.cross_period_conflict",
+                    stage: .stateTransitionGuard,
+                    action: .overrodeField,
+                    field: "decision.action",
+                    before: "complete_and_reward(\(target.alias))",
+                    after: result.decision.actionKind.rawValue,
+                    note: periodConflict
+                ))
+                return result
+            }
+
+            if target.offerKind == .campaign,
+               let tierConflict = detectTargetTierConflict(
+                   target: target,
+                   incomingOffer: newReward,
+                   sourceText: facts.combinedSource
+               ) {
+                result.downgradedFromAction = .completeAndReward
+                result.decision = (newReward?.isDeal == true) ? .createNew(offer: newReward!) : .reject(intent: "other_noise", reason: tierConflict)
+                result.validationTrace.append(RuleAuditEvent(
+                    ruleID: "state_guard.conflicting_campaign_target",
+                    stage: .stateTransitionGuard,
+                    action: .overrodeField,
+                    field: "decision.action",
+                    before: "complete_and_reward(\(target.alias))",
+                    after: result.decision.actionKind.rawValue,
+                    note: tierConflict
+                ))
+                return result
+            }
+            if target.offerKind == .reward,
+               let voucherConflict = detectRewardVoucherTierConflict(
+                   targetText: "\(target.title) \(target.benefitSummary)",
+                   incomingText: "\(newReward?.title ?? "") \(newReward?.benefitSummary ?? "") \(facts.combinedSource)"
+               ) {
+                result.downgradedFromAction = .completeAndReward
+                result.decision = (newReward?.isDeal == true) ? .createNew(offer: newReward!) : .reject(intent: "other_noise", reason: voucherConflict)
+                result.validationTrace.append(RuleAuditEvent(
+                    ruleID: "state_guard.conflicting_reward_voucher_tier",
+                    stage: .stateTransitionGuard,
+                    action: .overrodeField,
+                    field: "decision.action",
+                    before: "complete_and_reward(\(target.alias))",
+                    after: result.decision.actionKind.rawValue,
+                    note: voucherConflict
+                ))
+                return result
+            }
+
             return result
         }
     }
 
     // MARK: - Helpers
+
+    /// Detects explicit debit-card vs credit-card mismatch between target deal and incoming offer.
+    internal static func detectCardKindConflict(targetText: String, incomingText: String) -> String? {
+        func classify(_ text: String) -> String? {
+            let hasDebit = text.contains("借记卡") || text.contains("储蓄卡")
+            let hasCredit = text.contains("信用卡") || text.contains("贷记卡")
+            if hasDebit && !hasCredit { return "debit" }
+            if hasCredit && !hasDebit { return "credit" }
+            return nil
+        }
+        guard let tKind = classify(targetText),
+              let iKind = classify(incomingText),
+              tKind != iKind else {
+            return nil
+        }
+        return "Card kind mismatch: target=\(tKind) vs incoming=\(iKind)"
+    }
+
+    private static let voucherTierRegex = try! NSRegularExpression(
+        pattern: #"满\s*(\d[\d,]*(?:\.\d+)?)\s*元?\s*(?:可用|可|即可|直接)?\s*(?:立减|直减|即减|减)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:元|块)?"#
+    )
+
+    /// Detects distinct instant-voucher spend/discount tiers (e.g. `满50减10` vs `满100减30`) on `.reward` deals.
+    internal static func detectRewardVoucherTierConflict(targetText: String, incomingText: String) -> String? {
+        func extractPairs(_ text: String) -> [(threshold: Double, discount: Double)] {
+            let ns = NSRange(text.startIndex..<text.endIndex, in: text)
+            var out: [(Double, Double)] = []
+            for m in voucherTierRegex.matches(in: text, range: ns) {
+                guard let r1 = Range(m.range(at: 1), in: text),
+                      let r2 = Range(m.range(at: 2), in: text),
+                      let th = Double(text[r1].replacingOccurrences(of: ",", with: "")),
+                      let disc = Double(text[r2].replacingOccurrences(of: ",", with: "")),
+                      th > 0, disc > 0 else { continue }
+                out.append((th, disc))
+            }
+            return out
+        }
+        let targetPairs = extractPairs(targetText)
+        let incomingPairs = extractPairs(incomingText)
+        guard !targetPairs.isEmpty, !incomingPairs.isEmpty else { return nil }
+        for tp in targetPairs {
+            for ip in incomingPairs {
+                let thRatio = abs(tp.threshold - ip.threshold) / max(tp.threshold, ip.threshold)
+                let discRatio = abs(tp.discount - ip.discount) / max(tp.discount, ip.discount)
+                if thRatio <= 0.25 && discRatio <= 0.25 {
+                    return nil
+                }
+            }
+        }
+        let t0 = targetPairs[0]
+        let i0 = incomingPairs[0]
+        return "Reward voucher tier mismatch: target=满\(t0.threshold)减\(t0.discount) vs incoming=满\(i0.threshold)减\(i0.discount)"
+    }
+
+    /// Detects >25% spend/count target tier mismatch between an existing campaign card and incoming text/offer.
+    /// Prefers deterministic source-text parsing over small-model extracted `campaignDetails` so dropped `万`
+    /// multipliers or mis-tagged units never cause false negatives or false positives.
+    internal static func detectTargetTierConflict(
+        target: ActiveDealContextCard,
+        incomingOffer: DealAnalysisResult?,
+        sourceText: String
+    ) -> String? {
+        let resolvedTargetSpec: (value: Double, unit: ProgressUnit)? = {
+            if let parsed = OfferCampaignParser.extractDeterministicCampaignTarget(from: "\(target.title) \(target.benefitSummary)"),
+               parsed.targetValue > 0 {
+                return (parsed.targetValue, parsed.unit)
+            }
+            if let targetVal = target.targetValue, targetVal > 0, let targetUnit = target.progressUnit {
+                return (targetVal, targetUnit)
+            }
+            return nil
+        }()
+        let resolvedIncomingSpec: (value: Double, unit: ProgressUnit)? = {
+            if let parsed = OfferCampaignParser.extractDeterministicCampaignTarget(from: sourceText),
+               parsed.targetValue > 0 {
+                return (parsed.targetValue, parsed.unit)
+            }
+            let probe = [incomingOffer?.title ?? "", incomingOffer?.benefitSummary ?? ""].joined(separator: " ")
+            if let parsed = OfferCampaignParser.extractDeterministicCampaignTarget(from: probe),
+               parsed.targetValue > 0 {
+                return (parsed.targetValue, parsed.unit)
+            }
+            if let camp = incomingOffer?.campaignDetails, camp.effectiveTarget > 0 {
+                return (camp.effectiveTarget, camp.progressUnit)
+            }
+            return nil
+        }()
+        guard let tSpec = resolvedTargetSpec,
+              let iSpec = resolvedIncomingSpec,
+              tSpec.unit == iSpec.unit else {
+            return nil
+        }
+        let ratio = abs(iSpec.value - tSpec.value) / max(tSpec.value, iSpec.value)
+        if ratio > 0.25 {
+            return "Campaign target differs by >25% (target=\(tSpec.value) vs incoming=\(iSpec.value))"
+        }
+        return nil
+    }
 
     internal static func detectCrossIssuerConflict(
         incomingIssuer: String,

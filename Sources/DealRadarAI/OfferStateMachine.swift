@@ -499,9 +499,27 @@ public enum OfferStateMachine {
                 && StateTransitionGuardStage.detectPeriodConflict(
                     sourceText: facts.combinedSource,
                     receivedAt: input.receivedAt,
-                    targetPeriodKey: targetCard.periodKey
+                    targetPeriodKey: targetCard.periodKey,
+                    targetHintText: "\(targetCard.title) \(targetCard.benefitSummary)",
+                    targetExpireDateISO: targetCard.expireDateISO
                 ) != nil
                 && !containsLiveProgressBroadcastCue(in: facts.combinedSource)
+            let isCrossTierNewCampaign = targetCard.offerKind == .campaign
+                && StateTransitionGuardStage.detectTargetTierConflict(
+                    target: targetCard,
+                    incomingOffer: nil,
+                    sourceText: facts.combinedSource
+                ) != nil
+                && !containsLiveProgressBroadcastCue(in: facts.combinedSource)
+            let isCardKindMismatchNewOffer = StateTransitionGuardStage.detectCardKindConflict(
+                targetText: "\(targetCard.title) \(targetCard.benefitSummary)",
+                incomingText: facts.combinedSource
+            ) != nil
+            let isRewardVoucherTierMismatch = targetCard.offerKind == .reward
+                && StateTransitionGuardStage.detectRewardVoucherTierConflict(
+                    targetText: "\(targetCard.title) \(targetCard.benefitSummary)",
+                    incomingText: facts.combinedSource
+                ) != nil
             let isCurrencyUnitMismatchNewOffer: Bool = {
                 guard targetCard.progressUnit == .usd,
                       !containsLiveProgressBroadcastCue(in: facts.combinedSource) else { return false }
@@ -509,7 +527,7 @@ public enum OfferStateMachine {
                 let mentionsCNY = facts.combinedSource.range(of: #"\d+\s*元"#, options: .regularExpression) != nil
                 return mentionsCNY && !mentionsUSD
             }()
-            if isCrossIssuerProgress || isCrossPeriodNewCampaign || isCurrencyUnitMismatchNewOffer {
+            if isCrossIssuerProgress || isCrossPeriodNewCampaign || isCrossTierNewCampaign || isCardKindMismatchNewOffer || isRewardVoucherTierMismatch || isCurrencyUnitMismatchNewOffer {
                 let analyzed = try await backend.analyzeSingle(
                     input: input,
                     ocrText: ocrText,
