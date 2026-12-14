@@ -69,6 +69,16 @@ struct SafetyAndSemanticGateStageRule: OfferValidationRule {
             return
         }
 
+        // 5. Hard invariant: reject pure enrollment confirmation receipts (no links/codes/progress/reward terms).
+        if OfferGuardPredicates.isPureEnrollmentReceipt(in: combinedSourceForGuard) {
+            context.reject(
+                ruleID: "safety.pure_enrollment_receipt",
+                stage: stage,
+                reason: "单纯报名/登记成功回执，不含新优惠条款、链接、券码或进度数值"
+            )
+            return
+        }
+
         // 7. Policy-gated semantic patch (edge-3B-only in recommended tier): routine points-burn promos.
         if context.policy.isEnabled(.routinePointsBurnReject)
             && OfferGuardPredicates.isRoutinePointsBurnPromo(sourceText: combinedSourceForGuard) {
