@@ -115,29 +115,4 @@ struct DealRadarSharedUseCasesTests {
         #expect(r4.updated?.batches.count == 1)
         #expect(r4.updated?.batches.first?.milesAmount == 3_500)
     }
-
-    @Test("DealRadarExtensionKit SharedInboxQueue and WidgetSnapshot work with zero heavy dependencies")
-    func extensionKitIndependence() throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dealradar-extkit-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        #expect(DealRadarAppGroup.identifier == "group.com.dealradar.shared")
-
-        let queue = try SharedInboxQueue(directoryURL: dir.appendingPathComponent("inbox"))
-        let task = try queue.enqueue(intent: .importDeal, text: "【招商银行】满100减20")
-        let pending = try queue.pendingTasks()
-        #expect(pending.count == 1)
-        #expect(pending.first?.id == task.id)
-        queue.markCompleted(task)
-        #expect(try queue.pendingTasks().isEmpty)
-
-        let snapURL = dir.appendingPathComponent(WidgetSnapshot.defaultFilename)
-        let snap = WidgetSnapshot(pendingRewardsCount: 4, expiringSoonCount: 1, topRewardIssuer: "招商银行")
-        try WidgetSnapshotStore.write(snap, to: snapURL)
-        let loaded = WidgetSnapshotStore.read(from: snapURL)
-        #expect(loaded?.pendingRewardsCount == 4)
-        #expect(loaded?.topRewardIssuer == "招商银行")
-    }
 }

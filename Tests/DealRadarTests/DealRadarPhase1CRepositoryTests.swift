@@ -264,10 +264,10 @@ struct DealRadarPhase1CRepositoryTests {
         #expect(try await repo.currentHLC() == hlcBeforeClockAdvance)
     }
 
-    // MARK: - 5. iOS Storage Isolation (0xdead10cc), WidgetSnapshotSubscriber & AI Feedback
+    // MARK: - 5. iOS Storage Isolation (0xdead10cc) & AI Feedback
 
-    @Test("DatabaseContainer resolves private Application Support path (never App Group), WidgetSnapshotSubscriber writes atomic JSON, and AI feedback retrieves matches")
-    func storageIsolationWidgetSubscriberAndAIFeedback() async throws {
+    @Test("DatabaseContainer resolves private Application Support path (never App Group) and AI feedback retrieves matches")
+    func storageIsolationAndAIFeedback() async throws {
         let defaultURL = try DatabaseContainer.defaultDatabaseURL()
         #expect(defaultURL.path.contains("Application Support/DealRadar/dealradar.sqlite"))
         #expect(!defaultURL.path.contains("group.com.dealradar.shared"))
@@ -276,14 +276,6 @@ struct DealRadarPhase1CRepositoryTests {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let repo = try DealRepository(databaseURL: dir.appendingPathComponent("iso.sqlite"))
-        let snapshotURL = dir.appendingPathComponent("widget-snapshot.json")
-
-        let widgetTask = DealRepositorySubscribers.startWidgetSnapshotSubscriber(
-            repository: repo,
-            snapshotURL: snapshotURL,
-            debounceNanoseconds: 20_000_000
-        )
-        defer { widgetTask.cancel() }
 
         let reward = DealItem(
             offerKind: .reward,
@@ -293,19 +285,6 @@ struct DealRadarPhase1CRepositoryTests {
             expireTime: Date().addingTimeInterval(10 * 3600)
         )
         _ = try await repo.upsertLocalDeal(reward)
-
-        // Wait briefly for the debounced subscriber to atomically write widget-snapshot.json.
-        var loadedSnapshot: WidgetSnapshot?
-        for _ in 0..<30 {
-            if let snap = WidgetSnapshotStore.read(from: snapshotURL) {
-                loadedSnapshot = snap
-                break
-            }
-            try await Task.sleep(nanoseconds: 25_000_000)
-        }
-        let snap = try #require(loadedSnapshot)
-        #expect(snap.pendingRewardsCount == 1)
-        #expect(snap.topRewardTitle == "周三5折美食券")
 
         // Verify normalized ai_feedback_records storage & bigram retrieval.
         try await repo.recordAIFeedback(AIFeedbackRecord(

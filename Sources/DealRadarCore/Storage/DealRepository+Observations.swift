@@ -630,25 +630,6 @@ extension DealRepository {
             sql: "SELECT COUNT(*) FROM mileage_sync_state WHERE sync_dirty = 1"
         ) ?? 0
 
-        let outboxRows = try OutboxTaskRow.order(OutboxTaskRow.CodingKeys.createdAt.asc).fetchAll(db)
-        let outboxAttRows = try OutboxTaskAttachmentRow.order(OutboxTaskAttachmentRow.CodingKeys.sortOrder.asc).fetchAll(db)
-        let attsByTask = Dictionary(grouping: outboxAttRows, by: \.taskID)
-        let outboxTasks = outboxRows.map { row in
-            OutboxTaskRecord(
-                id: row.id,
-                intent: row.intent,
-                targetCampaignID: row.targetCampaignID,
-                rawText: row.rawText,
-                sourceNote: row.sourceNote,
-                state: OutboxTaskState(rawValue: row.state) ?? .queued,
-                retryCount: row.retryCount,
-                lastError: row.lastError,
-                attachmentSHAs: (attsByTask[row.id] ?? []).map(\.attachmentSHA256),
-                createdAt: row.createdAt,
-                updatedAt: row.updatedAt
-            )
-        }
-
         let attRow = try Row.fetchOne(
             db,
             sql: "SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes FROM attachments"
@@ -659,7 +640,6 @@ extension DealRepository {
         return SyncHealthProjection(
             dirtyDealsCount: dirtyCount,
             dirtyMileageCount: dirtyMileageCount,
-            outboxTasks: outboxTasks,
             attachmentCount: attachmentCount,
             attachmentBytes: attachmentBytes
         )

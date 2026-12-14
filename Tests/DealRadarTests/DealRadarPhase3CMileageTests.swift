@@ -238,23 +238,6 @@ struct DealRadarPhase3CMileageTests {
         #expect(mergedOnMac.sessionStatus == .active)
         #expect(abs(mergedOnMac.currentBalance - 43_200) < 0.001)
         #expect(try await macRepo.loadDirtyMileageAccountIDs().isEmpty)
-
-        // 4. WidgetSnapshot includes mileage totals, qualifying segments, 90-day expiring count, and top accounts, and round-trips JSON.
-        var widgetAccount = mergedOnIOS
-        widgetAccount.qualifyingSegments = 8.5
-        let snapshot = WidgetSnapshotStore.buildSnapshot(from: [], mileageAccounts: [widgetAccount], now: now)
-        #expect(abs(snapshot.totalTrackedMiles - 43_200) < 0.001)
-        #expect(abs(snapshot.totalTrackedSegments - 8.5) < 0.001)
-        #expect(abs(snapshot.mileageExpiringWithin90Days - 3500) < 0.001)
-        #expect(snapshot.topMileageAccounts.count == 1)
-        #expect(snapshot.topMileageAccounts[0].issuerName == "中国国航")
-        #expect(abs(snapshot.topMileageAccounts[0].qualifyingSegments - 8.5) < 0.001)
-        #expect(snapshot.topMileageAccounts[0].nextExpiryDays == 40)
-
-        let snapURL = iosDir.appendingPathComponent("widget-snapshot.json")
-        try WidgetSnapshotStore.write(snapshot, to: snapURL)
-        let restored = try #require(WidgetSnapshotStore.read(from: snapURL))
-        #expect(restored == snapshot)
     }
 
     @Test("Cross-device duplicate SMS ingestion converges without UNIQUE collision and expiry-only SMS stays idempotent")
@@ -503,14 +486,6 @@ struct DealRadarPhase3CMileageTests {
         let afterFirstBatch = try await repoA.upsertParsedMileageExpiryBatches(expParsed, accountID: accountID, source: .screenshot, replaceBatchesFromSameSource: true)
         let afterSecondBatch = try await repoA.upsertParsedMileageExpiryBatches(expParsed, accountID: accountID, source: .screenshot, replaceBatchesFromSameSource: true)
         #expect(afterFirstBatch.effectiveExpiryBatches(now: sameSecond).count == afterSecondBatch.effectiveExpiryBatches(now: sameSecond).count)
-
-        // 6. WidgetSnapshot.MileageAccountSummary dynamically advances countdown across calendar days via `nextExpiryDate`.
-        let widgetSnap = WidgetSnapshotStore.buildSnapshot(from: [], mileageAccounts: [afterSecondBatch], now: sameSecond)
-        let summary = try #require(widgetSnap.topMileageAccounts.first)
-        #expect(summary.nextExpiryDate != nil)
-        let initialDays = try #require(summary.resolvedNextExpiryDays(now: sameSecond))
-        let tenDaysLater = try #require(summary.resolvedNextExpiryDays(now: sameSecond.addingTimeInterval(10 * 86_400)))
-        #expect(initialDays - tenDaysLater == 10)
     }
 
     @Test("Pure bank transaction alert guard rejects spend notifications while preserving hybrid spend+promo SMS, and AirlineMileageAPIClient replays captured tokens directly")

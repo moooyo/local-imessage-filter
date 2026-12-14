@@ -18,61 +18,10 @@ public enum RepositoryChange: Sendable {
     case progressUpdated(dealID: UUID, derived: DerivedCampaignProgress, origin: ChangeOrigin)
     case mileageAccountsChanged(ids: [UUID], origin: ChangeOrigin)
     case weChatConfigChanged(origin: ChangeOrigin)
-    case outboxEnqueued(taskID: UUID)
-    case outboxUpdated(taskID: UUID, state: OutboxTaskState)
     case transactionsChanged
     case walletChanged
     case scanLogsChanged
     case settingsChanged(AppSettings)
-}
-
-// MARK: - Durable Outbox Models
-
-public enum OutboxTaskState: String, Codable, Hashable, Sendable {
-    case queued
-    case uploading
-    case uploaded
-    case failed
-}
-
-public struct OutboxTaskRecord: Identifiable, Codable, Hashable, Sendable {
-    public let id: UUID
-    public let intent: String
-    public let targetCampaignID: UUID?
-    public let rawText: String
-    public let sourceNote: String
-    public var state: OutboxTaskState
-    public var retryCount: Int
-    public var lastError: String?
-    public let attachmentSHAs: [String]
-    public let createdAt: Date
-    public var updatedAt: Date
-
-    public init(
-        id: UUID = UUID(),
-        intent: String,
-        targetCampaignID: UUID? = nil,
-        rawText: String = "",
-        sourceNote: String = "",
-        state: OutboxTaskState = .queued,
-        retryCount: Int = 0,
-        lastError: String? = nil,
-        attachmentSHAs: [String] = [],
-        createdAt: Date = Date(),
-        updatedAt: Date = Date()
-    ) {
-        self.id = id
-        self.intent = intent
-        self.targetCampaignID = targetCampaignID
-        self.rawText = rawText
-        self.sourceNote = sourceNote
-        self.state = state
-        self.retryCount = retryCount
-        self.lastError = lastError
-        self.attachmentSHAs = attachmentSHAs
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
-    }
 }
 
 // MARK: - AI Calibration Feedback Models
@@ -348,27 +297,18 @@ public struct CampaignEarningsSummary: Equatable, Hashable, Sendable {
     }
 }
 
-/// Real-time observability snapshot for CloudKit sync queue, durable outbox tasks, and local attachment storage.
+/// Real-time observability snapshot for CloudKit sync queue and local attachment storage.
 public struct SyncHealthProjection: Equatable, Hashable, Sendable {
     public let dirtyDealsCount: Int
     public let dirtyMileageCount: Int
-    public let outboxTasks: [OutboxTaskRecord]
     public let attachmentCount: Int
     public let attachmentBytes: Int64
 
     public var totalDirtyCount: Int { dirtyDealsCount + dirtyMileageCount }
-    public var activeOutboxCount: Int { outboxTasks.count }
-    public var pendingOutboxCount: Int {
-        outboxTasks.filter { $0.state == .queued || $0.state == .uploading }.count
-    }
-    public var failedOutboxCount: Int {
-        outboxTasks.filter { $0.state == .failed }.count
-    }
 
     public static let empty = SyncHealthProjection(
         dirtyDealsCount: 0,
         dirtyMileageCount: 0,
-        outboxTasks: [],
         attachmentCount: 0,
         attachmentBytes: 0
     )
@@ -376,13 +316,11 @@ public struct SyncHealthProjection: Equatable, Hashable, Sendable {
     public init(
         dirtyDealsCount: Int,
         dirtyMileageCount: Int = 0,
-        outboxTasks: [OutboxTaskRecord],
         attachmentCount: Int,
         attachmentBytes: Int64
     ) {
         self.dirtyDealsCount = dirtyDealsCount
         self.dirtyMileageCount = dirtyMileageCount
-        self.outboxTasks = outboxTasks
         self.attachmentCount = attachmentCount
         self.attachmentBytes = attachmentBytes
     }

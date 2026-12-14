@@ -987,15 +987,6 @@ private struct NotificationsAndDataSettingsTab: View {
                         .foregroundStyle(store.syncHealth.totalDirtyCount == 0 ? .secondary : Color.accentColor)
                 }
 
-                if store.syncHealth.activeOutboxCount > 0 {
-                    LabeledContent("跨端队列") {
-                        Text("\(store.syncHealth.pendingOutboxCount) 条待上传 · \(store.syncHealth.failedOutboxCount) 条失败")
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(store.syncHealth.failedOutboxCount > 0 ? .orange : .secondary)
-                    }
-                }
-
                 Text("数据仅同步至你本人 Apple ID 下的私有 iCloud 容器（\(CloudKitSyncCoordinator.defaultContainerIdentifier)），零自建服务器；在 iPhone 标为已使用后会自动取消 Mac 端提醒。")
                     .font(.caption)
                     .foregroundStyle(.secondary)

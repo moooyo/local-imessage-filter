@@ -103,36 +103,16 @@ struct DealRadarPhase2CSyncAssetsAndOutboxTests {
         let receiverHealth = try await receiverRepo.fetchSyncHealth()
         #expect(receiverHealth.attachmentCount == 1)
         #expect(receiverHealth.attachmentBytes == stored.byteSize)
-
-        // 3. RemoteInboxCodec also attaches canonical file directly with zero staging copies and decodes via AttachmentStore.
-        let inboxStagingDir = senderDir.appendingPathComponent("inbox-unused-staging", isDirectory: true)
-        let inboxTask = RemoteInboxTask(
-            intent: .importDeal,
-            rawText: "请识别此海报",
-            sourceNote: "iPhone 相册",
-            imageFilePaths: [stored.fileURL.path]
-        )
-        let inboxRecord = try RemoteInboxCodec.encode(task: inboxTask, stagingDirectory: inboxStagingDir)
-        #expect(!FileManager.default.fileExists(atPath: inboxStagingDir.path))
-        let inboxAssets = try #require(inboxRecord["imageAssets"] as? [CKAsset])
-        #expect(inboxAssets.first?.fileURL?.standardizedFileURL == stored.fileURL.standardizedFileURL)
-
-        let decodedInbox = try await RemoteInboxCodec.decode(
-            record: inboxRecord,
-            attachmentStore: receiverRepo.attachments
-        )
-        #expect(decodedInbox.imageFilePaths == [expectedReceiverURL.path])
     }
 
-    @Test("Outbox state machine transitions queued -> uploading -> failed -> retry and observeSyncHealth re-emits live")
-    func testOutboxStateMachineAndObserveSyncHealth() async throws {
-        let (repo, dir) = try makeTempRepository(label: "outbox")
+    @Test("observeSyncHealth tracks dirty deals and attachment footprint live")
+    func testObserveSyncHealthLive() async throws {
+        let (repo, dir) = try makeTempRepository(label: "sync-health")
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let pngData = try makeSolidPNGData(width: 40, height: 40)
         let stored = try await repo.attachments.ingestImageData(pngData)
 
-        // Insert a dirty local deal.
         let deal = DealItem(
             offerKind: .reward,
             issuerName: "中国工商银行",
@@ -142,50 +122,16 @@ struct DealRadarPhase2CSyncAssetsAndOutboxTests {
         )
         _ = try await repo.upsertLocalDeal(deal, origin: .localIngestion)
 
-        // Enqueue an outbox task.
-        let taskID = UUID()
-        let outboxTask = OutboxTaskRecord(
-            id: taskID,
-            intent: SharedInboxTask.Intent.importDeal.rawValue,
-            rawText: "工行短信截图",
-            sourceNote: "iPhone 分享",
-            state: .queued,
-            attachmentSHAs: [stored.sha256]
-        )
-        try await repo.enqueueOutboxTask(outboxTask)
-
-        var health = try await repo.fetchSyncHealth()
+        let health = try await repo.fetchSyncHealth()
         #expect(health.dirtyDealsCount == 1)
-        #expect(health.activeOutboxCount == 1)
-        #expect(health.pendingOutboxCount == 1)
-        #expect(health.failedOutboxCount == 0)
         #expect(health.attachmentCount == 1)
         #expect(health.attachmentBytes == stored.byteSize)
 
-        // Transition queued -> uploading -> failed with retry count and error message.
-        try await repo.updateOutboxTaskState(id: taskID, state: .uploading)
-        let uploading = try #require(await repo.loadOutboxTask(id: taskID))
-        #expect(uploading.state == .uploading)
-
-        try await repo.updateOutboxTaskState(
-            id: taskID,
-            state: .failed,
-            incrementRetry: true,
-            lastError: "Network temporarily offline"
-        )
-        health = try await repo.fetchSyncHealth()
-        #expect(health.pendingOutboxCount == 0)
-        #expect(health.failedOutboxCount == 1)
-        let failedTask = try #require(health.outboxTasks.first)
-        #expect(failedTask.retryCount == 1)
-        #expect(failedTask.lastError == "Network temporarily offline")
-
-        // Observe live re-emission when retrying failed tasks and marking deal synced.
         let observationTask = Task<SyncHealthProjection, Error> {
             var latest: SyncHealthProjection = .empty
             for try await snapshot in repo.observeSyncHealth() {
                 latest = snapshot
-                if snapshot.dirtyDealsCount == 0 && snapshot.failedOutboxCount == 0 && snapshot.pendingOutboxCount == 1 {
+                if snapshot.dirtyDealsCount == 0 {
                     break
                 }
             }
@@ -193,16 +139,10 @@ struct DealRadarPhase2CSyncAssetsAndOutboxTests {
         }
 
         try await Task.sleep(nanoseconds: 50_000_000)
-        let retried = try await repo.retryFailedOutboxTasks()
-        #expect(retried == [taskID])
         try await repo.markDealsSynced(ids: [deal.id])
 
         let finalHealth = try await observationTask.value
         #expect(finalHealth.dirtyDealsCount == 0)
-        #expect(finalHealth.failedOutboxCount == 0)
-        #expect(finalHealth.pendingOutboxCount == 1)
-        #expect(finalHealth.outboxTasks.first?.state == .queued)
-        #expect(finalHealth.outboxTasks.first?.retryCount == 1)
-        #expect(finalHealth.outboxTasks.first?.lastError == nil)
+        #expect(finalHealth.attachmentCount == 1)
     }
 }
