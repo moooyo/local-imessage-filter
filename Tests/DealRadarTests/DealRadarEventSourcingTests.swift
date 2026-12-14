@@ -179,4 +179,89 @@ struct DealRadarEventSourcingTests {
         let parityAfterDelete = try await repo.verifyDealEventProjection(dealID: created.id)
         #expect(parityAfterDelete.isExactMatch == true)
     }
+
+    @Test("Stage 2 single-source-of-truth: model-epoch replay preserves user overrides, projection rebuild recovers corrupted SQLite rows, and out-of-order remote events converge")
+    func stage2ModelReplayProjectionRebuildAndRemoteEventConvergence() async throws {
+        let (repo, dir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let baseDate = Date(timeIntervalSince1970: 1_765_000_000)
+        let userCustomExpire = baseDate.addingTimeInterval(60 * 86_400)
+        let v1Deal = DealItem(
+            offerKind: .campaign,
+            campaign: CampaignDetails(
+                recurrence: .monthly,
+                progressUnit: .cny,
+                targetValue: 20_000,
+                rewardDescription: "旧版88元"
+            ),
+            issuerName: "招商银行",
+            domain: .bank,
+            title: "旧模型抽取标题",
+            benefitSummary: "旧摘要",
+            expireTime: baseDate.addingTimeInterval(15 * 86_400),
+            sourceKind: .messages,
+            sender: "95555",
+            rawText: "【招商银行】消费满2万返88元刷卡金",
+            discoveredAt: baseDate
+        )
+
+        // 1. Initial AI ingestion + user override on title & expireTime + user completion
+        let (saved, _) = try await repo.upsertLocalDeal(v1Deal, origin: .localIngestion)
+        var userEdited = saved
+        userEdited.title = "我的自定义标题 · 招行2万返88"
+        userEdited.expireTime = userCustomExpire
+        _ = try await repo.upsertLocalDeal(userEdited, origin: .localUser)
+        _ = try await repo.transitionLifecycle(dealID: saved.id, to: .campaign(.completed))
+
+        // 2. Newer AI model (epoch 2) re-ingests with improved benefitSummary & conditions,
+        //    plus conflicting title & expireTime -> SQLite materialized row upgrades unlocked fields
+        //    while keeping user's title, expireTime, and .completed lifecycle untouched!
+        var v2Extraction = saved
+        v2Extraction.title = "模型v2覆写标题"
+        v2Extraction.benefitSummary = "模型v2升级摘要：月消费满2万元返88元刷卡金"
+        v2Extraction.conditions = ["需掌上生活报名", "微信支付宝均计入"]
+        v2Extraction.expireTime = baseDate.addingTimeInterval(5 * 86_400)
+        v2Extraction.lifecycle = .campaign(.inProgress)
+
+        let (replayed, _) = try await repo.reingestDealWithNewerModel(v2Extraction, modelEpoch: 2)
+        #expect(replayed.title == "我的自定义标题 · 招行2万返88")
+        #expect(replayed.expireTime == userCustomExpire)
+        #expect(replayed.lifecycle == .campaign(.completed))
+        #expect(replayed.benefitSummary == "模型v2升级摘要：月消费满2万元返88元刷卡金")
+        #expect(replayed.conditions == ["需掌上生活报名", "微信支付宝均计入"])
+
+        // 3. Projection rebuild test: directly corrupt materialized `deals` table via raw SQL,
+        //    then rebuild purely from `domain_events` + `domain_event_snapshots`!
+        _ = try await repo.compactDealEventSnapshot(dealID: saved.id, retainTailCount: 1)
+        try await repo.dbPool.write { db in
+            try db.execute(
+                sql: "UPDATE deals SET title = 'CORRUPTED', benefit_summary = 'CORRUPTED', lifecycle_state = 'ignored' WHERE id = ?",
+                arguments: [saved.id.uuidString]
+            )
+        }
+        let corrupted = try #require(await repo.loadDeal(id: saved.id))
+        #expect(corrupted.title == "CORRUPTED")
+
+        let rebuiltCount = try await repo.rebuildAllDealProjectionsFromEventLog()
+        #expect(rebuiltCount == 1)
+        let restored = try #require(await repo.loadDeal(id: saved.id))
+        #expect(restored.title == "我的自定义标题 · 招行2万返88")
+        #expect(restored.benefitSummary == "模型v2升级摘要：月消费满2万元返88元刷卡金")
+        #expect(restored.lifecycle == .campaign(.completed))
+
+        // 4. Out-of-order + duplicated remote event stream materializes identically onto a fresh device repo
+        let (repoB, dirB) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dirB) }
+
+        let exportedEvents = try await repo.loadDomainEvents(afterHLC: nil, limit: 100)
+        #expect(exportedEvents.count >= 4)
+        let reversedAndDuped = Array(exportedEvents.reversed()) + exportedEvents
+        let syncedDeals = try await repoB.appendAndMaterializeRemoteDomainEvents(reversedAndDuped)
+        #expect(syncedDeals.count == 1)
+        let onDeviceB = try #require(await repoB.loadDeal(id: saved.id))
+        #expect(onDeviceB.title == "我的自定义标题 · 招行2万返88")
+        #expect(onDeviceB.benefitSummary == "模型v2升级摘要：月消费满2万元返88元刷卡金")
+        #expect(onDeviceB.lifecycle == .campaign(.completed))
+    }
 }

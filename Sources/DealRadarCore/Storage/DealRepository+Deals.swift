@@ -22,6 +22,34 @@ extension DealRepository {
             var updated = deal
             updated.updatedAt = max(updated.updatedAt, now)
             updated.hlcTimestamp = hlc.encodedString
+            let didEmitEvent = try Self.recordDealUpsertDualWrite(
+                existing: existingBefore,
+                updated: updated,
+                origin: origin,
+                hlc: hlc.encodedString,
+                now: now,
+                in: db
+            )
+            // Event-First Stage 2: when an event was recorded and no non-event struct-only fields
+            // (like completedCycles / lifecycle overrides on a pre-existing deal) diverge, materialize
+            // straight from `DealEventReducer`; otherwise keep normalized write synchronized.
+            let needsDirectMaterialize = existingBefore != nil && (
+                !didEmitEvent
+                || existingBefore?.lifecycle != updated.lifecycle
+                || existingBefore?.campaign?.completedCycles != updated.campaign?.completedCycles
+                || !preserveExistingLedger
+            )
+            if didEmitEvent && !needsDirectMaterialize,
+               let materialized = try Self.materializeDealFromEventsInTransaction(
+                dealID: updated.id,
+                preserveLocalPathsFrom: updated,
+                preserveExistingLedger: preserveExistingLedger,
+                markSyncDirty: true,
+                in: db,
+                attachments: attachments
+               ) {
+                return (materialized, hlc)
+            }
             try DealRelationalMapper.writeDealNormalized(
                 updated,
                 preserveExistingLedger: preserveExistingLedger,
@@ -30,14 +58,6 @@ extension DealRepository {
                 in: db
             )
             let hydrated = try DealRelationalMapper.hydrateDeal(id: updated.id, in: db, attachments: attachments) ?? updated
-            try Self.recordDealUpsertDualWrite(
-                existing: existingBefore,
-                updated: hydrated,
-                origin: origin,
-                hlc: hlc.encodedString,
-                now: now,
-                in: db
-            )
             return (hydrated, hlc)
         }
         broadcast(.dealsUpserted(ids: [result.0.id], origin: origin))
@@ -70,7 +90,7 @@ extension DealRepository {
                     in: db
                 )
                 if let hydrated = try DealRelationalMapper.hydrateDeal(id: updated.id, in: db, attachments: attachments) {
-                    try Self.recordDealUpsertDualWrite(
+                    _ = try Self.recordDealUpsertDualWrite(
                         existing: existingBefore,
                         updated: hydrated,
                         origin: origin,
@@ -96,37 +116,26 @@ extension DealRepository {
         let nodeID = self.nodeID
         let attachments = self.attachments
         let result: (DealItem, HybridLogicalClock) = try await dbPool.write { db in
-            guard var deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) else {
+            guard let deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) else {
                 throw DealRepositoryError.dealNotFound(dealID)
             }
+            try Self.ensureDealGenesisEventIfMissing(existing: deal, in: db)
             let now = Date()
             let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
-            let wasDone = deal.isDone
-            deal.lifecycle = lifecycle
-            deal.lifecycleChangedAt = now
-            if explicitRestore || (wasDone && !lifecycle.isTerminalDone) {
-                deal.restoreEpoch += 1
-            }
-            // Derived expiration checks `expire_time < now` for actionable lifecycles; clear a past
-            // `expireTime` on explicit restore (preserving `rawTimeText`) so the deal exits Expired.
-            var clearedExpiredDate = false
-            if explicitRestore && lifecycle.isActionable, let expire = deal.expireTime, expire < now {
-                deal.expireTime = nil
-                clearedExpiredDate = true
-            }
-            deal.isRead = true
-            deal.userEdited = true
-            deal.updatedAt = now
-            deal.hlcTimestamp = hlc.encodedString
+            let clearedExpiredDate: Bool = {
+                if explicitRestore && lifecycle.isActionable, let expire = deal.expireTime, expire < now {
+                    return true
+                }
+                return false
+            }()
 
             var autoCheckpointEvent: CampaignProgressEvent?
-            // When manually moving a campaign to awaitingPayout/completed below target, record a checkpoint.
             if case .campaign(let cStage) = lifecycle,
                (cStage == .awaitingPayout || cStage == .completed),
-               var details = deal.campaign,
+               let details = deal.campaign,
                details.effectiveTarget > 0,
                details.currentValue < details.effectiveTarget {
-                let cp = CampaignProgressEvent.checkpoint(
+                autoCheckpointEvent = CampaignProgressEvent.checkpoint(
                     dealID: dealID,
                     periodKey: details.periodKey,
                     authoritativeValue: details.effectiveTarget,
@@ -136,25 +145,6 @@ extension DealRepository {
                     sourceLabel: "阶段切换",
                     createdAt: now,
                     hlcTimestamp: hlc.encodedString
-                )
-                autoCheckpointEvent = cp
-                details.progressEvents.insert(cp, at: 0)
-                details.recomputeDerivedProgress()
-                deal.campaign = details
-                try DealRelationalMapper.writeDealNormalized(
-                    deal,
-                    preserveExistingLedger: false,
-                    hlc: hlc.encodedString,
-                    markSyncDirty: true,
-                    in: db
-                )
-            } else {
-                try DealRelationalMapper.writeDealNormalized(
-                    deal,
-                    preserveExistingLedger: true,
-                    hlc: hlc.encodedString,
-                    markSyncDirty: true,
-                    in: db
                 )
             }
 
@@ -173,8 +163,15 @@ extension DealRepository {
                 in: db
             )
 
-            let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
-            return (hydrated, hlc)
+            let materialized = try Self.materializeDealFromEventsInTransaction(
+                dealID: dealID,
+                preserveLocalPathsFrom: deal,
+                preserveExistingLedger: autoCheckpointEvent == nil,
+                markSyncDirty: true,
+                in: db,
+                attachments: attachments
+            ) ?? deal
+            return (materialized, hlc)
         }
         broadcast(.dealsUpserted(ids: [dealID], origin: .localUser))
         return result
@@ -188,46 +185,37 @@ extension DealRepository {
         let nodeID = self.nodeID
         let attachments = self.attachments
         let result: (DealItem, HybridLogicalClock) = try await dbPool.write { db in
-            guard var deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) else {
+            guard let deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) else {
                 throw DealRepositoryError.dealNotFound(dealID)
             }
             let now = Date()
             let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
             if deal.offerKind != kind {
+                try Self.ensureDealGenesisEventIfMissing(existing: deal, in: db)
                 let wasDone = deal.isDone
                 let wasIgnored = deal.isIgnored
-                deal.offerKind = kind
-                deal.userEdited = true
-                if kind == .campaign {
-                    if deal.campaign == nil {
-                        deal.campaign = CampaignDetails(rewardDescription: deal.benefitSummary)
-                    }
-                    deal.lifecycle = .campaign(wasDone ? .completed : (wasIgnored ? .ignored : .inProgress))
-                } else {
-                    deal.campaign = nil
-                    deal.lifecycle = .reward(wasDone ? .redeemed : (wasIgnored ? .ignored : .available))
-                }
-                deal.lifecycleChangedAt = now
-                deal.updatedAt = now
-                deal.hlcTimestamp = hlc.encodedString
-                try DealRelationalMapper.writeDealNormalized(
-                    deal,
-                    preserveExistingLedger: true,
-                    hlc: hlc.encodedString,
-                    markSyncDirty: true,
-                    in: db
-                )
+                let nextLifecycle: DealLifecycle = (kind == .campaign)
+                    ? .campaign(wasDone ? .completed : (wasIgnored ? .ignored : .inProgress))
+                    : .reward(wasDone ? .redeemed : (wasIgnored ? .ignored : .available))
                 try Self.appendDealEvent(
                     dealID: dealID,
                     hlc: hlc.encodedString,
                     authority: .userAuthoritative,
-                    payload: .offerKindConverted(to: kind, lifecycle: deal.lifecycle, changedAt: now),
+                    payload: .offerKindConverted(to: kind, lifecycle: nextLifecycle, changedAt: now),
                     createdAt: now,
                     in: db
                 )
+                let materialized = try Self.materializeDealFromEventsInTransaction(
+                    dealID: dealID,
+                    preserveLocalPathsFrom: deal,
+                    preserveExistingLedger: true,
+                    markSyncDirty: true,
+                    in: db,
+                    attachments: attachments
+                ) ?? deal
+                return (materialized, hlc)
             }
-            let hydrated = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) ?? deal
-            return (hydrated, hlc)
+            return (deal, hlc)
         }
         broadcast(.dealsUpserted(ids: [dealID], origin: .localUser))
         return result

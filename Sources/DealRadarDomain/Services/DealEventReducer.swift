@@ -92,7 +92,7 @@ public enum DealEventReducer {
 
         guard var finalDeal = currentDeal else { return nil }
         finalDeal.hlcTimestamp = lastHLC
-        if var camp = finalDeal.campaign {
+        if var camp = finalDeal.campaign, !camp.progressEvents.isEmpty {
             camp.recomputeDerivedProgress()
             finalDeal.campaign = camp
         }
