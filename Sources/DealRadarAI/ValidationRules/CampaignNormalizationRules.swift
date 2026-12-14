@@ -30,7 +30,7 @@ struct OfferKindAndCampaignStageRule: OfferValidationRule {
         var resolvedOfferKind = OfferKind.fromModelOutput(context.offerKindRaw)
         let modelTiers = OfferCampaignParser.parseTiers(from: context.tiersSummary)
         let deterministicTiers = context.facts.deterministicTiers
-        let parsedTiers: [CampaignTier] = {
+        var parsedTiers: [CampaignTier] = {
             guard context.policy.isEnabled(.campaignFieldBackfill), deterministicTiers.count >= 2 else { return modelTiers }
             let modelTargets = modelTiers.compactMap { OfferCampaignParser.safeTargetKey($0.targetValue) }
             let detTargets = deterministicTiers.compactMap { OfferCampaignParser.safeTargetKey($0.targetValue) }
@@ -188,8 +188,24 @@ struct OfferKindAndCampaignStageRule: OfferValidationRule {
                             effectiveTarget = fallback.targetValue
                         }
                     }
-                    if fallback.unit == unit && fallback.targetValue > effectiveTarget && fallback.isMultiTierMax {
-                        effectiveTarget = fallback.targetValue
+                    if fallback.unit == unit && fallback.targetValue > effectiveTarget {
+                        if fallback.isMultiTierMax {
+                            effectiveTarget = fallback.targetValue
+                        } else if fallback.unit == .cny || fallback.unit == .usd {
+                            let intTarget = Int(effectiveTarget)
+                            let rewardConfusionPattern = "(?:返现|返|立减|减|赠送|赠|送|奖励|奖|回赠|最高|credit|cashback|bonus|receive\\s+(?:a\\s+)?)\\s*(?:\\$|USD\\s*|US\\$\\s*|HK\\$|HKD\\s*|¥|￥)?\\s*\(intTarget)(?:\\b|\\s*(?:元|港币|港元|港幣|人民币|CNY|RMB|HKD|USD|美元))"
+                            let targetAppearsStandalone = combinedSource.range(
+                                of: "(?<![\\d.,])\(intTarget)(?![\\d.,])",
+                                options: .regularExpression
+                            ) != nil
+                            let isConfusedWithReward = combinedSource.range(
+                                of: rewardConfusionPattern,
+                                options: [.regularExpression, .caseInsensitive]
+                            ) != nil
+                            if isConfusedWithReward || !targetAppearsStandalone {
+                                effectiveTarget = fallback.targetValue
+                            }
+                        }
                     }
                 }
             }
@@ -198,8 +214,11 @@ struct OfferKindAndCampaignStageRule: OfferValidationRule {
                 options: .regularExpression
             ) != nil
             let hasMoneySpendTarget = combinedSource.range(
-                of: #"(累计|消费|单笔|实付)?\s*(满|达)\s*\d[\d,\.]*\s*(万|千)?\s*(元|美元|USD)"#,
-                options: .regularExpression
+                of: #"(累计|消费|单笔|实付|签账|簽賬)?\s*(满|滿|达|達)\s*(?:HK\$|HKD\s*)?\d[\d,\.]*\s*(万|萬|千)?\s*(元|港币|港元|港幣|HKD|美元|USD)?"#,
+                options: [.regularExpression, .caseInsensitive]
+            ) != nil && combinedSource.range(
+                of: #"(?:满|滿|达|達)\s*(?:(?:HK\$|HKD\s*)\d|\d[\d,\.]*\s*(?:万|萬|千)?\s*(?:元|港币|港元|港幣|HKD|美元|USD))"#,
+                options: [.regularExpression, .caseInsensitive]
             ) != nil
             if effectiveTarget > 0 && isMilesOrPointsTarget && !hasMoneySpendTarget {
                 unit = .points
@@ -221,13 +240,15 @@ struct OfferKindAndCampaignStageRule: OfferValidationRule {
             if unit == .cny && effectiveTarget > 0 && effectiveTarget <= 5 && hasActionCountCue && !hasSmallMoneyCue {
                 unit = .count
             }
+            let hasOnlySingleMatchingTier = parsedTiers.count == 1
+                && abs(parsedTiers[0].targetValue - effectiveTarget) < 1e-6
             if context.facts.deterministicTarget == nil
-                && parsedTiers.isEmpty
-                && unit == .cny
+                && (parsedTiers.isEmpty || hasOnlySingleMatchingTier)
+                && (unit == .cny || unit == .checklist)
                 && effectiveTarget > 0
                 && !hasMoneySpendTarget {
                 let intTarget = Int(effectiveTarget)
-                let rewardAmountPattern = "(?:最高|抽取|抽|立减|减|返现|返|赠送|赠|送|领取|领|获得|赢取|赢|享)\\s*\(intTarget)\\s*(?:元|人民币|CNY|RMB)"
+                let rewardAmountPattern = "(?:最高|抽取|抽|立减|减|返现|返|赠送|赠|送|领取|领|获得|赢取|赢|享)\\s*\(intTarget)\\s*(?:元|人民币|CNY|RMB|港币|港元|HKD)"
                 let hasAnySpendCue = combinedSource.range(
                     of: #"(?:消费|刷卡|支付|交易|单笔|累计|实付)\s*(?:满|达|≥|>=|不少于|不低于|超过)"#,
                     options: .regularExpression
@@ -235,6 +256,9 @@ struct OfferKindAndCampaignStageRule: OfferValidationRule {
                 if !hasAnySpendCue && combinedSource.range(of: rewardAmountPattern, options: [.regularExpression, .caseInsensitive]) != nil {
                     unit = .checklist
                     effectiveTarget = 0
+                    if hasOnlySingleMatchingTier {
+                        parsedTiers = []
+                    }
                 }
             }
 
