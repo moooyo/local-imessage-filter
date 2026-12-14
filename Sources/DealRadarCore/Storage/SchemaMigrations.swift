@@ -15,6 +15,7 @@ public enum SchemaMigrations {
     public static let v10MigrationID = "v10_transaction_channels_and_window_index"
     public static let v11MigrationID = "v11_feedback_v2_and_scanlog_audit"
     public static let v12MigrationID = "v12_cascade_disagreements"
+    public static let v13MigrationID = "v13_domain_event_log"
 
     public static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -108,6 +109,9 @@ public enum SchemaMigrations {
         }
         migrator.registerMigration(v12MigrationID) { db in
             try db.execute(sql: v12CascadeDisagreementsSQL)
+        }
+        migrator.registerMigration(v13MigrationID) { db in
+            try db.execute(sql: v13DomainEventLogSQL)
         }
         return migrator
     }
@@ -1002,5 +1006,41 @@ public enum SchemaMigrations {
     );
 
     CREATE INDEX idx_cascade_disagreements_ts ON cascade_disagreements(timestamp DESC);
+    """
+
+    private static let v13DomainEventLogSQL = """
+    -- ========================================================================
+    -- 24. Append-Only Domain Event Log & Materialized Snapshot Checkpoints (ES Stage 1)
+    -- ========================================================================
+    CREATE TABLE domain_events (
+        event_id            TEXT PRIMARY KEY,
+        aggregate_type      TEXT NOT NULL CHECK (aggregate_type IN ('deal', 'mileage_account', 'wechat_config')),
+        aggregate_id        TEXT NOT NULL,
+        hlc                 TEXT NOT NULL,
+        authority           TEXT NOT NULL CHECK (authority IN (
+                                'ai_inference',
+                                'user_authoritative',
+                                'auto_transaction',
+                                'system_maintenance'
+                            )),
+        schema_version      INTEGER NOT NULL DEFAULT 1,
+        event_type          TEXT NOT NULL,
+        payload_json        BLOB NOT NULL,
+        attachment_shas     TEXT NOT NULL DEFAULT '[]',
+        created_at          REAL NOT NULL
+    );
+
+    CREATE INDEX idx_domain_events_aggregate ON domain_events(aggregate_type, aggregate_id, hlc, event_id);
+    CREATE INDEX idx_domain_events_hlc ON domain_events(hlc, event_id);
+
+    CREATE TABLE domain_event_snapshots (
+        aggregate_type      TEXT NOT NULL,
+        aggregate_id        TEXT NOT NULL,
+        snapshot_hlc        TEXT NOT NULL,
+        locked_fields_json  TEXT NOT NULL DEFAULT '[]',
+        payload_json        BLOB NOT NULL,
+        compacted_at        REAL NOT NULL,
+        PRIMARY KEY (aggregate_type, aggregate_id)
+    );
     """
 }
