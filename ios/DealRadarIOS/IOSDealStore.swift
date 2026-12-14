@@ -440,6 +440,15 @@ public final class IOSDealStore {
         appServices.mutationCoordinator
     }
 
+    public func setEnrollmentCompleted(_ dealID: UUID, isCompleted: Bool) {
+        let coordinator = mutationCoordinator
+        Task { [weak self] in
+            if await coordinator.setEnrollmentCompleted(dealID: dealID, isCompleted: isCompleted) != nil {
+                self?.showToast(isCompleted ? "已勾选完成活动报名" : "已取消报名勾选")
+            }
+        }
+    }
+
     public func refreshAirlineCredentialCache() {
         mileageStore.refreshCredentialCache()
     }

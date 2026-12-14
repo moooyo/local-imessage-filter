@@ -68,7 +68,7 @@ struct DealDetailView: View {
 
                 redemptionSection
 
-                if !deal.conditions.isEmpty {
+                if !deal.conditions.isEmpty || deal.effectiveRuleSpec.hasStructuredSummary {
                     conditionsSection
                 }
 

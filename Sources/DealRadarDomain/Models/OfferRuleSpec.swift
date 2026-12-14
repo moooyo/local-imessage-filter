@@ -422,4 +422,129 @@ public struct OfferRuleSpec: Codable, Equatable, Hashable, Sendable {
         // `ProgressUnit` stores HKD campaigns as `.cny`, so `.cny` and `.hkd` remain comparable.
         return true
     }
+
+    // MARK: - UI Presentation Projection (Shared macOS & iOS)
+
+    /// Compact structured rule badge projected from `OfferRuleSpec` for cross-platform detail UIs.
+    public struct DisplayChip: Identifiable, Hashable, Sendable {
+        public let id: String
+        public let label: String
+        public let symbolName: String
+
+        public init(id: String, label: String, symbolName: String) {
+            self.id = id
+            self.label = label
+            self.symbolName = symbolName
+        }
+    }
+
+    /// True when the compiled eligibility AST contains an explicit `.requiresEnrollment` predicate.
+    public var requiresEnrollment: Bool {
+        eligibility.flattenedPredicates.contains {
+            if case .requiresEnrollment = $0 { return true }
+            return false
+        }
+    }
+
+    /// Optional enrollment channel extracted from `.requiresEnrollment(channel:)` (e.g. `"掌上生活"`).
+    public var enrollmentChannel: String? {
+        for pred in eligibility.flattenedPredicates {
+            if case .requiresEnrollment(let channel) = pred {
+                let trimmed = channel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return trimmed.isEmpty ? nil : trimmed
+            }
+        }
+        return nil
+    }
+
+    /// True when the AST carries any structured chips, enrollment prerequisite, or caps worth rendering.
+    public var hasStructuredSummary: Bool {
+        requiresEnrollment || !displayChips().isEmpty
+    }
+
+    /// Projects non-enrollment eligibility predicates, single-tx minimums, and caps into compact UI chips.
+    public func displayChips() -> [DisplayChip] {
+        var chips: [DisplayChip] = []
+        var seen = Set<String>()
+        func add(_ id: String, _ label: String, _ symbol: String) {
+            guard !label.isEmpty, seen.insert(id).inserted else { return }
+            chips.append(DisplayChip(id: id, label: label, symbolName: symbol))
+        }
+
+        for pred in eligibility.flattenedPredicates {
+            switch pred {
+            case .cardKind(let kind):
+                add("cardKind.\(kind.rawValue)", kind == .credit ? "仅信用卡" : "仅借记卡/储蓄卡", "creditcard")
+            case .cardTier(let tier):
+                add("cardTier.\(tier)", tier, "crown")
+            case .paymentChannel(let channels):
+                for ch in channels.sorted(by: { $0.rawValue < $1.rawValue }) {
+                    add("channel.\(ch.rawValue)", Self.displayName(for: ch), "wallet.pass")
+                }
+            case .merchant(let merchant):
+                add("merchant.\(merchant)", merchant, "storefront")
+            case .region(let region):
+                if region != RegionExtractor.nationalScope {
+                    add("region.\(region)", "限\(region)", "mappin.and.ellipse")
+                }
+            case .timeWindow(let window):
+                if let weekdayLabel = Self.formatWeekdays(window.weekdays) {
+                    add("weekdays.\(weekdayLabel)", weekdayLabel, "calendar.badge.clock")
+                }
+            case .requiresEnrollment:
+                break // Rendered separately as an interactive prerequisite checklist row.
+            case .firstTransactionOrNewBind:
+                add("firstTx", "限首绑/首刷", "sparkles")
+            }
+        }
+
+        if let minPerTx = goals.compactMap(\.minPerTx).filter({ $0 > 0 }).min() {
+            add("minPerTx", "单笔满 \(Self.formatCompactNumber(minPerTx)) 元", "yensign.circle")
+        }
+
+        for cap in caps {
+            if let limit = cap.limitCount, limit > 0 {
+                let prefix = cap.periodLabel.map { "\($0)限" } ?? "限"
+                add("cap.count.\(limit)", "\(prefix) \(limit) 次", "number.circle")
+            }
+            if let maxAmt = cap.maxRewardAmount, maxAmt > 0 {
+                let prefix = cap.periodLabel.map { "\($0)封顶" } ?? "封顶"
+                add("cap.amt.\(Int(maxAmt.rounded()))", "\(prefix) \(Self.formatCompactNumber(maxAmt)) 元", "chart.bar.xaxis")
+            }
+        }
+
+        return chips
+    }
+
+    private static func displayName(for channel: PaymentChannelKind) -> String {
+        switch channel {
+        case .wechatPay: "微信支付"
+        case .alipay: "支付宝"
+        case .unionPay: "云闪付"
+        case .applePay: "Apple Pay"
+        case .jdPay: "京东支付"
+        case .meituanPay: "美团支付"
+        case .crossBorder: "境外/跨境"
+        case .offlineScan: "线下扫码"
+        case .pos: "刷卡/POS"
+        }
+    }
+
+    private static func formatWeekdays(_ days: Set<Int>) -> String? {
+        guard !days.isEmpty else { return nil }
+        if days == [6, 7] { return "每周末" }
+        let names = [1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "日"]
+        let sorted = days.sorted().compactMap { names[$0] }
+        guard !sorted.isEmpty else { return nil }
+        return "每周\(sorted.joined(separator: "、"))"
+    }
+
+    private static func formatCompactNumber(_ value: Double) -> String {
+        if abs(value.rounded() - value) < 0.005 {
+            return String(Int(value.rounded()))
+        }
+        return String(format: "%.2f", value)
+            .replacingOccurrences(of: #"0+$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\.$"#, with: "", options: .regularExpression)
+    }
 }

@@ -357,19 +357,87 @@ extension DealDetailView {
     // MARK: - Conditions & Raw Source
 
     var conditionsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let spec = deal.effectiveRuleSpec
+        let chips = spec.displayChips()
+        return VStack(alignment: .leading, spacing: 10) {
             Text("参与条件与限制")
                 .font(.headline)
 
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(deal.conditions, id: \.self) { condition in
-                    HStack(alignment: .top, spacing: 8) {
-                        Text("•")
-                            .foregroundStyle(.secondary)
-                        Text(condition)
-                            .font(.callout)
-                            .foregroundStyle(.primary)
-                            .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 10) {
+                if spec.requiresEnrollment {
+                    Button {
+                        store.setEnrollmentCompleted(deal.id, isCompleted: !deal.enrollmentCompleted)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: deal.enrollmentCompleted ? "checkmark.circle.fill" : "circle")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(deal.enrollmentCompleted ? Color.green : Color.orange)
+                                .contentTransition(.symbolEffect(.replace))
+                            VStack(alignment: .leading, spacing: 2) {
+                                let channelHint = spec.enrollmentChannel.map { "在「\($0)」" } ?? ""
+                                Text(deal.enrollmentCompleted ? "已完成活动报名" : "前置任务：需先\(channelHint)报名")
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(deal.enrollmentCompleted ? .secondary : .primary)
+                                    .strikethrough(deal.enrollmentCompleted, color: .secondary)
+                                if !deal.enrollmentCompleted {
+                                    Text("点击勾选后将跨设备同步，避免遗漏报名要求")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Text(deal.enrollmentCompleted ? "已报名" : "待报名")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    (deal.enrollmentCompleted ? Color.green : Color.orange).opacity(0.14),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(deal.enrollmentCompleted ? Color.green : Color.orange)
+                        }
+                        .padding(10)
+                        .background(
+                            (deal.enrollmentCompleted ? Color.green : Color.orange).opacity(0.06),
+                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if !chips.isEmpty {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 112), spacing: 6, alignment: .leading)],
+                        alignment: .leading,
+                        spacing: 6
+                    ) {
+                        ForEach(chips) { chip in
+                            Label(chip.label, systemImage: chip.symbolName)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                        }
+                    }
+                }
+
+                if !deal.conditions.isEmpty {
+                    if spec.requiresEnrollment || !chips.isEmpty {
+                        Divider()
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(deal.conditions, id: \.self) { condition in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text("•")
+                                    .foregroundStyle(.secondary)
+                                Text(condition)
+                                    .font(.callout)
+                                    .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                            }
+                        }
                     }
                 }
             }

@@ -20,6 +20,9 @@ extension DealRepository {
             let now = Date()
             let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
             var updated = deal
+            if updated.ruleSpec == nil {
+                updated.ruleSpec = OfferConditionCompiler.compile(from: updated, receivedAt: updated.discoveredAt)
+            }
             updated.updatedAt = max(updated.updatedAt, now)
             updated.hlcTimestamp = hlc.encodedString
             let didEmitEvent = try Self.recordDealUpsertDualWrite(
@@ -105,6 +108,44 @@ extension DealRepository {
         }
         broadcast(.dealsUpserted(ids: persisted.map(\.id), origin: origin))
         return persisted
+    }
+
+    /// Toggles the user-authoritative prerequisite enrollment checklist status via the event log
+    /// so it is never overwritten by future AI model replays and replicates cleanly across devices.
+    @discardableResult
+    public func setEnrollmentCompleted(
+        dealID: UUID,
+        isCompleted: Bool
+    ) async throws -> (DealItem, HybridLogicalClock) {
+        let nodeID = self.nodeID
+        let attachments = self.attachments
+        let result: (DealItem, HybridLogicalClock) = try await dbPool.write { db in
+            guard let deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) else {
+                throw DealRepositoryError.dealNotFound(dealID)
+            }
+            try Self.ensureDealGenesisEventIfMissing(existing: deal, in: db)
+            let now = Date()
+            let hlc = try Self.tickHLC(in: db, nodeID: nodeID, now: now)
+            try Self.appendDealEvent(
+                dealID: dealID,
+                hlc: hlc.encodedString,
+                authority: .userAuthoritative,
+                payload: .fieldOverridden(patch: DealFieldPatch(enrollmentCompleted: isCompleted)),
+                createdAt: now,
+                in: db
+            )
+            let materialized = try Self.materializeDealFromEventsInTransaction(
+                dealID: dealID,
+                preserveLocalPathsFrom: deal,
+                preserveExistingLedger: true,
+                markSyncDirty: true,
+                in: db,
+                attachments: attachments
+            ) ?? deal
+            return (materialized, hlc)
+        }
+        broadcast(.dealsUpserted(ids: [dealID], origin: .localUser))
+        return result
     }
 
     @discardableResult

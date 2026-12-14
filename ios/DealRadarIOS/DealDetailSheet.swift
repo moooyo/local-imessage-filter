@@ -122,8 +122,60 @@ private struct DealDetailContentView: View {
                         syncedImagesSection(for: deal)
                     }
 
-                    if !deal.conditions.isEmpty {
-                        Section("使用条件") {
+                    let ruleSpec = deal.effectiveRuleSpec
+                    let ruleChips = ruleSpec.displayChips()
+                    if !deal.conditions.isEmpty || ruleSpec.hasStructuredSummary {
+                        Section("使用条件与清单") {
+                            if ruleSpec.requiresEnrollment {
+                                Button {
+                                    store.setEnrollmentCompleted(deal.id, isCompleted: !deal.enrollmentCompleted)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: deal.enrollmentCompleted ? "checkmark.circle.fill" : "circle")
+                                            .font(.title3)
+                                            .foregroundStyle(deal.enrollmentCompleted ? Color.green : Color.orange)
+                                            .contentTransition(.symbolEffect(.replace))
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            let channelHint = ruleSpec.enrollmentChannel.map { "在「\($0)」" } ?? ""
+                                            Text(deal.enrollmentCompleted ? "已完成活动报名" : "前置任务：需先\(channelHint)报名")
+                                                .font(.callout.weight(.medium))
+                                                .foregroundStyle(deal.enrollmentCompleted ? .secondary : .primary)
+                                                .strikethrough(deal.enrollmentCompleted, color: .secondary)
+                                            Text(deal.enrollmentCompleted ? "点击可取消勾选" : "点击勾选已报名，自动跨设备同步")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Text(deal.enrollmentCompleted ? "已报名" : "待报名")
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(
+                                                (deal.enrollmentCompleted ? Color.green : Color.orange).opacity(0.14),
+                                                in: Capsule()
+                                            )
+                                            .foregroundStyle(deal.enrollmentCompleted ? Color.green : Color.orange)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            if !ruleChips.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(ruleChips) { chip in
+                                            Label(chip.label, systemImage: chip.symbolName)
+                                                .font(.caption.weight(.medium))
+                                                .padding(.horizontal, 9)
+                                                .padding(.vertical, 5)
+                                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+
                             ForEach(deal.conditions, id: \.self) { cond in
                                 Text(cond)
                                     .font(.callout)

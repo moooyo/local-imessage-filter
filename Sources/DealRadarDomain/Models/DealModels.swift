@@ -630,6 +630,8 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
     public var mergedIntoID: UUID?
     public var userEdited: Bool
     public var associatedSources: [AssociatedSource]
+    public var ruleSpec: OfferRuleSpec?
+    public var enrollmentCompleted: Bool
 
     public init(
         id: UUID = UUID(),
@@ -666,7 +668,9 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         deletedAt: Date? = nil,
         mergedIntoID: UUID? = nil,
         userEdited: Bool = false,
-        associatedSources: [AssociatedSource] = []
+        associatedSources: [AssociatedSource] = [],
+        ruleSpec: OfferRuleSpec? = nil,
+        enrollmentCompleted: Bool = false
     ) {
         self.id = id
         self.offerKind = offerKind
@@ -722,6 +726,13 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         self.mergedIntoID = mergedIntoID
         self.userEdited = userEdited
         self.associatedSources = associatedSources
+        self.ruleSpec = ruleSpec
+        self.enrollmentCompleted = enrollmentCompleted
+    }
+
+    /// Returns the persisted structured `OfferRuleSpec` AST when present, or compiles it deterministically on demand.
+    public var effectiveRuleSpec: OfferRuleSpec {
+        ruleSpec ?? OfferConditionCompiler.compile(from: self, receivedAt: discoveredAt)
     }
 
     public static let staleUndatedAgeDays: TimeInterval = 30
@@ -799,6 +810,8 @@ public struct DealItem: Identifiable, Codable, Hashable, Sendable {
         mergedIntoID = try c.decodeIfPresent(UUID.self, forKey: .mergedIntoID)
         userEdited = try c.decode(Bool.self, forKey: .userEdited)
         associatedSources = try c.decode([AssociatedSource].self, forKey: .associatedSources)
+        ruleSpec = try c.decodeIfPresent(OfferRuleSpec.self, forKey: .ruleSpec)
+        enrollmentCompleted = try c.decodeIfPresent(Bool.self, forKey: .enrollmentCompleted) ?? false
     }
 
     /// Pure derived expiration predicate matching SQLite `WHERE` queries identically.
