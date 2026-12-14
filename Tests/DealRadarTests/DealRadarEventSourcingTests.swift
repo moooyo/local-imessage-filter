@@ -1,7 +1,10 @@
 import DealRadarCore
 import DealRadarDomain
+import DealRadarSync
 import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 
 @Suite("Event Sourcing Stage 1: Append-Only Event Log, Pure Reducer & Dual-Write Parity")
 struct DealRadarEventSourcingTests {
@@ -263,5 +266,59 @@ struct DealRadarEventSourcingTests {
         #expect(onDeviceB.title == "我的自定义标题 · 招行2万返88")
         #expect(onDeviceB.benefitSummary == "模型v2升级摘要：月消费满2万元返88元刷卡金")
         #expect(onDeviceB.lifecycle == .campaign(.completed))
+    }
+
+    @Test("Stage 3 CloudKit DomainEventRecordCodec round-trips E2EE event + CKAsset and tracks per-channel unsynced event watermarks")
+    func stage3DomainEventRecordCodecAndChannelWatermarks() async throws {
+        let (repoA, dirA) = try makeTempRepo()
+        let (repoB, dirB) = try makeTempRepo()
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+
+        let qr = try #require(QRCodeRenderer.generateCGImage(from: "ck-event-asset-test", dimension: 120))
+        let out = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, qr, nil)
+        #expect(CGImageDestinationFinalize(dest) == true)
+        let storedImg = try await repoA.attachments.ingestImageData(out as Data)
+
+        let deal = DealItem(
+            offerKind: .reward,
+            issuerName: "中国银行",
+            domain: .bank,
+            title: "中行CloudKit事件流立减金",
+            benefitSummary: "满100减20",
+            imageFilePaths: [storedImg.fileURL.path]
+        )
+        let (saved, _) = try await repoA.upsertLocalDeal(deal, origin: .localIngestion)
+
+        // 1. Unsynced queue reports the new event; after markDomainEventsSynced, queue drains cleanly
+        let unsynced = try await repoA.loadUnsyncedDealDomainEventIDs(channel: "cloudkit")
+        #expect(unsynced.count == 1)
+        let event = try #require(try await repoA.loadDomainEvent(id: unsynced[0]))
+
+        // 2. Encode to E2EE CloudKit record (zero plaintext payloadJSON) and decode onto Device B
+        let ckRecord = try DomainEventRecordCodec.encode(event: event, attachmentStore: repoA.attachments)
+        #expect(ckRecord.recordType == DomainEventRecordCodec.recordType)
+        #expect(ckRecord["payloadJSON"] == nil)
+        #expect(ckRecord.encryptedValues["encryptedPayloadJSON"] != nil)
+
+        let decodedOnB = try await DomainEventRecordCodec.decode(record: ckRecord, attachmentStore: repoB.attachments)
+        #expect(decodedOnB == event)
+
+        let materializedOnB = try await repoB.appendAndMaterializeRemoteDomainEvents([decodedOnB], markSyncedChannel: "cloudkit")
+        #expect(materializedOnB.count == 1)
+        let loadedOnB = try #require(await repoB.loadDeal(id: saved.id))
+        #expect(loadedOnB.title == "中行CloudKit事件流立减金")
+        #expect(loadedOnB.imageFilePaths.count == 1)
+        #expect(FileManager.default.fileExists(atPath: loadedOnB.imageFilePaths[0]))
+
+        // Device B already marked the pulled event synced on "cloudkit" -> zero ping-pong bounce!
+        #expect(try await repoB.loadUnsyncedDealDomainEventIDs(channel: "cloudkit").isEmpty)
+
+        try await repoA.markDomainEventsSynced(ids: unsynced, channel: "cloudkit")
+        #expect(try await repoA.loadUnsyncedDealDomainEventIDs(channel: "cloudkit").isEmpty)
     }
 }

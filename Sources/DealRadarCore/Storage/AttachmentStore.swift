@@ -102,18 +102,14 @@ public actor AttachmentStore {
         )
     }
 
-    /// Stores an already-normalized file (e.g., downloaded CloudKit `CKAsset`), optionally
+    /// Stores already-normalized image bytes (e.g., downloaded E2EE WebDAV attachment), optionally
     /// verifying its SHA-256 digest without re-encoding.
-    public func ingestNormalizedFile(
-        at sourceURL: URL,
+    public func ingestNormalizedData(
+        _ data: Data,
         expectedSHA256: String? = nil,
         fileExt: String = "jpg",
         now: Date = Date()
     ) async throws -> StoredAttachment {
-        guard FileManager.default.fileExists(atPath: sourceURL.path) else {
-            throw AttachmentStoreError.missingSourceFile(sourceURL)
-        }
-        let data = try Data(contentsOf: sourceURL)
         guard !data.isEmpty else {
             throw AttachmentStoreError.invalidImageData
         }
@@ -130,6 +126,26 @@ public actor AttachmentStore {
             fileExt: fileExt,
             pixelWidth: dims?.width,
             pixelHeight: dims?.height,
+            now: now
+        )
+    }
+
+    /// Stores an already-normalized file (e.g., downloaded CloudKit `CKAsset`), optionally
+    /// verifying its SHA-256 digest without re-encoding.
+    public func ingestNormalizedFile(
+        at sourceURL: URL,
+        expectedSHA256: String? = nil,
+        fileExt: String = "jpg",
+        now: Date = Date()
+    ) async throws -> StoredAttachment {
+        guard FileManager.default.fileExists(atPath: sourceURL.path) else {
+            throw AttachmentStoreError.missingSourceFile(sourceURL)
+        }
+        let data = try Data(contentsOf: sourceURL)
+        return try await ingestNormalizedData(
+            data,
+            expectedSHA256: expectedSHA256,
+            fileExt: fileExt,
             now: now
         )
     }

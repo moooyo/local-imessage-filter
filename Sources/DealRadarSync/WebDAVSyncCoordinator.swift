@@ -3,32 +3,27 @@ import DealRadarCore
 import Foundation
 
 /// Bidirectional incremental NAS / WebDAV sync coordinator with optional local AES-256-GCM E2EE.
-/// Reuses `DealRepository`'s HLC + CRDT merge engine (`SyncMergeService` / `MileageSyncMergeService`)
-/// and content-addressed `AttachmentStore` (SHA-256 deduplicated images, uploaded at most once).
+/// Syncs Deal aggregates as immutable append-only `DomainEventRecord`s (`events/<event_id>.<ext>`)
+/// folded deterministically via `DealEventReducer`, while keeping content-addressed `AttachmentStore`
+/// JPEGs deduplicated via `HEAD` checks and syncing airline mileage accounts alongside.
 public final class WebDAVSyncCoordinator: SyncBackend, @unchecked Sendable {
     public struct SyncIndex: Codable, Equatable, Sendable {
         public var schemaVersion: Int
         public var updatedAt: Date
-        public var deals: [String: String]
+        public var events: [String: String]
         public var mileage: [String: String]
 
         public init(
-            schemaVersion: Int = 1,
+            schemaVersion: Int = 2,
             updatedAt: Date = Date(),
-            deals: [String: String] = [:],
+            events: [String: String] = [:],
             mileage: [String: String] = [:]
         ) {
             self.schemaVersion = schemaVersion
             self.updatedAt = updatedAt
-            self.deals = deals
+            self.events = events
             self.mileage = mileage
         }
-    }
-
-    private struct DealSyncEnvelope: Codable, Sendable {
-        let deal: DealItem
-        let dealImageSHAs: [String]
-        let actionEntryImageSHAs: [String: String]
     }
 
     public let kind: SyncBackendKind = .webDAV
@@ -240,38 +235,45 @@ public final class WebDAVSyncCoordinator: SyncBackend, @unchecked Sendable {
             remoteIndex = SyncIndex()
         }
 
-        // 2. Snapshot local HLCs
-        let localDeals = try await repository.loadAllDeals()
-        let localDealHLCByID = Dictionary(uniqueKeysWithValues: localDeals.map { ($0.id.uuidString, $0.hlcTimestamp ?? "") })
+        // 2. Snapshot local domain event IDs & mileage HLCs
+        let localEventsByID = try await repository.loadAllDealDomainEventIDsAndHLCs()
         let localMileage = try await repository.loadMileageAccounts()
         let localMileageHLCByID = Dictionary(uniqueKeysWithValues: localMileage.map { ($0.id.uuidString, $0.hlcTimestamp ?? "") })
 
-        // 3. PULL: download only deals & mileage whose remote HLC > local HLC (or missing locally)
-        var appliedDeals: [DealItem] = []
-        var pushBackDealIDs = Set<UUID>()
-        for (idStr, remoteHLC) in remoteIndex.deals {
-            guard UUID(uuidString: idStr) != nil else { continue }
-            let localHLC = localDealHLCByID[idStr]
-            let shouldFetch: Bool
-            if let localHLC {
-                shouldFetch = HybridLogicalClock.compare(remoteHLC, localHLC) == .orderedDescending
-            } else {
-                shouldFetch = true
+        // 3. PULL: download only immutable deal domain events missing locally, hydrate attachments,
+        //    and materialize all affected deals in one atomic transaction.
+        let missingRemoteEventIDs: [String] = remoteIndex.events
+            .filter { idStr, _ in
+                guard let id = UUID(uuidString: idStr) else { return false }
+                return localEventsByID[id] == nil
             }
-            guard shouldFetch else { continue }
+            .sorted { lhs, rhs in
+                let cmp = HybridLogicalClock.compare(lhs.value, rhs.value)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.key < rhs.key
+            }
+            .map(\.key)
 
-            guard let raw = try await transport.get(relativePath: "deals/\(idStr).\(ext)", config: config) else {
+        var pulledEvents: [DomainEventRecord] = []
+        var downloadedSHAs = Set<String>()
+        for idStr in missingRemoteEventIDs {
+            guard let raw = try await transport.get(relativePath: "events/\(idStr).\(ext)", config: config) else {
                 continue
             }
             let plain = try decodePayload(raw, key: key)
-            let envelope = try decoder.decode(DealSyncEnvelope.self, from: plain)
-            let hydratedDeal = try await hydrateAttachmentsForIncomingDeal(envelope, config: config, key: key)
-            let (merged, needsPushBack) = try await repository.applyRemoteDeal(hydratedDeal)
-            appliedDeals.append(merged)
-            if needsPushBack {
-                pushBackDealIDs.insert(merged.id)
-            }
+            let event = try decoder.decode(DomainEventRecord.self, from: plain)
+            try await hydrateAttachmentsForIncomingEvent(
+                event,
+                config: config,
+                key: key,
+                alreadyCheckedSHAs: &downloadedSHAs
+            )
+            pulledEvents.append(event)
         }
+
+        let appliedDeals: [DealItem] = pulledEvents.isEmpty
+            ? []
+            : try await repository.appendAndMaterializeRemoteDomainEvents(pulledEvents)
 
         var pushBackMileageIDs = Set<UUID>()
         for (idStr, remoteHLC) in remoteIndex.mileage {
@@ -302,40 +304,32 @@ public final class WebDAVSyncCoordinator: SyncBackend, @unchecked Sendable {
             onRemoteDealsApplied: onRemoteDealsApplied
         )
 
-        // 4. PUSH: upload dirty items + items missing from remote index or newer locally
-        let dirtyDealIDs = Set(try await repository.loadDirtyDealIDs())
-        let latestLocalDeals = try await repository.loadAllDeals()
-        let dealsToPush = latestLocalDeals.filter { deal in
-            if dirtyDealIDs.contains(deal.id) || pushBackDealIDs.contains(deal.id) {
-                return true
-            }
-            let idStr = deal.id.uuidString
-            guard let remoteHLC = remoteIndex.deals[idStr] else { return true }
-            return HybridLogicalClock.compare(deal.hlcTimestamp ?? "", remoteHLC) == .orderedDescending
-        }
+        // 4. PUSH: upload any local immutable deal domain events absent from `remoteIndex.events`
+        let latestLocalEventsByID = try await repository.loadAllDealDomainEventIDsAndHLCs()
+        let eventIDsToPush: [UUID] = latestLocalEventsByID.keys.filter { remoteIndex.events[$0.uuidString] == nil }
+        let eventsToPush = try await repository.loadDomainEvents(ids: eventIDsToPush)
 
-        var syncedDealHLCs: [UUID: String] = [:]
         var uploadedSHAs = Set<String>()
         var updatedIndex = remoteIndex
-        for deal in dealsToPush {
-            let envelope = try await buildDealEnvelopeAndUploadAttachments(
-                deal,
+        var pushedDealHLCs: [UUID: String] = [:]
+        for event in eventsToPush {
+            try await uploadAttachmentsIfNeeded(
+                shas: event.attachmentSHAs,
                 config: config,
                 key: key,
                 alreadyCheckedSHAs: &uploadedSHAs
             )
-            let plain = try encoder.encode(envelope)
+            let plain = try encoder.encode(event)
             let wire = try encodePayload(plain, key: key)
-            let idStr = deal.id.uuidString
+            let idStr = event.id.uuidString
             try await transport.put(
-                relativePath: "deals/\(idStr).\(ext)",
+                relativePath: "events/\(idStr).\(ext)",
                 data: wire,
                 contentType: key == nil ? "application/json" : "application/octet-stream",
                 config: config
             )
-            let hlc = deal.hlcTimestamp ?? ""
-            syncedDealHLCs[deal.id] = hlc
-            updatedIndex.deals[idStr] = Self.maxHLC(updatedIndex.deals[idStr], hlc)
+            updatedIndex.events[idStr] = event.hlc
+            pushedDealHLCs[event.aggregateID] = Self.maxHLC(pushedDealHLCs[event.aggregateID], event.hlc)
         }
 
         let dirtyMileageIDs = Set(try await repository.loadDirtyMileageAccountIDs())
@@ -368,13 +362,13 @@ public final class WebDAVSyncCoordinator: SyncBackend, @unchecked Sendable {
             updatedIndex.mileage[idStr] = Self.maxHLC(updatedIndex.mileage[idStr], hlc)
         }
 
-        // 5. Commit updated index only if we pushed anything (re-read latest remote index to merge concurrent writers)
-        if !dealsToPush.isEmpty || !mileageToPush.isEmpty {
+        // 5. Commit updated index only if we pushed anything (re-read latest remote index for set-union merge)
+        if !eventsToPush.isEmpty || !mileageToPush.isEmpty {
             if let freshRaw = try await transport.get(relativePath: indexPath, config: config),
                let freshPlain = try? decodePayload(freshRaw, key: key),
                let freshIndex = try? decoder.decode(SyncIndex.self, from: freshPlain) {
-                for (k, v) in freshIndex.deals {
-                    updatedIndex.deals[k] = Self.maxHLC(updatedIndex.deals[k], v)
+                for (k, v) in freshIndex.events {
+                    updatedIndex.events[k] = Self.maxHLC(updatedIndex.events[k], v)
                 }
                 for (k, v) in freshIndex.mileage {
                     updatedIndex.mileage[k] = Self.maxHLC(updatedIndex.mileage[k], v)
@@ -391,8 +385,8 @@ public final class WebDAVSyncCoordinator: SyncBackend, @unchecked Sendable {
             )
         }
 
-        if !syncedDealHLCs.isEmpty {
-            _ = try? await repository.markDealsSynced(syncedHLCByID: syncedDealHLCs)
+        if !pushedDealHLCs.isEmpty {
+            _ = try? await repository.markDealsSynced(syncedHLCByID: pushedDealHLCs)
         }
         if !syncedMileageHLCs.isEmpty {
             _ = try? await repository.markMileageAccountsSynced(syncedHLCByID: syncedMileageHLCs)
@@ -401,7 +395,7 @@ public final class WebDAVSyncCoordinator: SyncBackend, @unchecked Sendable {
 
     private func ensureRemoteLayout(config: WebDAVSyncConfig) async throws {
         try await transport.ensureDirectory(relativePath: "", config: config)
-        try await transport.ensureDirectory(relativePath: "deals", config: config)
+        try await transport.ensureDirectory(relativePath: "events", config: config)
         try await transport.ensureDirectory(relativePath: "mileage", config: config)
         try await transport.ensureDirectory(relativePath: "attachments", config: config)
     }
@@ -445,42 +439,14 @@ public final class WebDAVSyncCoordinator: SyncBackend, @unchecked Sendable {
         return key
     }
 
-    private func buildDealEnvelopeAndUploadAttachments(
-        _ deal: DealItem,
+    private func uploadAttachmentsIfNeeded(
+        shas: [String],
         config: WebDAVSyncConfig,
         key: SymmetricKey?,
         alreadyCheckedSHAs: inout Set<String>
-    ) async throws -> DealSyncEnvelope {
-        var dealSHAs: [String] = []
-        var actionEntrySHAs: [String: String] = [:]
-
-        func resolveSHA(for path: String) async throws -> String? {
-            let url = URL(fileURLWithPath: path)
-            if let existing = Self.extractSHA256(from: path) {
-                return existing
-            }
-            guard FileManager.default.fileExists(atPath: url.path),
-                  let data = try? Data(contentsOf: url) else {
-                return nil
-            }
-            let stored = try await repository.attachments.ingestImageData(data)
-            return stored.sha256
-        }
-
-        for path in deal.imageFilePaths {
-            if let sha = try await resolveSHA(for: path) {
-                dealSHAs.append(sha)
-            }
-        }
-        for entry in deal.actionEntries {
-            if let imgPath = entry.imagePath, let sha = try await resolveSHA(for: imgPath) {
-                actionEntrySHAs[entry.id.uuidString] = sha
-            }
-        }
-
-        let allSHAs = Set(dealSHAs).union(actionEntrySHAs.values)
+    ) async throws {
         let attExt = key == nil ? "jpg" : "enc"
-        for sha in allSHAs where !alreadyCheckedSHAs.contains(sha) {
+        for sha in shas where !alreadyCheckedSHAs.contains(sha) {
             let remotePath = "attachments/\(sha).\(attExt)"
             let existsRemotely = try await transport.head(relativePath: remotePath, config: config)
             if !existsRemotely {
@@ -497,51 +463,25 @@ public final class WebDAVSyncCoordinator: SyncBackend, @unchecked Sendable {
             }
             alreadyCheckedSHAs.insert(sha)
         }
-
-        return DealSyncEnvelope(
-            deal: SyncMaintenance.stripLocalPaths(from: deal),
-            dealImageSHAs: dealSHAs,
-            actionEntryImageSHAs: actionEntrySHAs
-        )
     }
 
-    private func hydrateAttachmentsForIncomingDeal(
-        _ envelope: DealSyncEnvelope,
+    private func hydrateAttachmentsForIncomingEvent(
+        _ event: DomainEventRecord,
         config: WebDAVSyncConfig,
-        key: SymmetricKey?
-    ) async throws -> DealItem {
+        key: SymmetricKey?,
+        alreadyCheckedSHAs: inout Set<String>
+    ) async throws {
+        guard !event.attachmentSHAs.isEmpty else { return }
         let attExt = key == nil ? "jpg" : "enc"
-        var resolvedPathBySHA: [String: String] = [:]
-        let neededSHAs = Set(envelope.dealImageSHAs).union(envelope.actionEntryImageSHAs.values)
-
-        for sha in neededSHAs {
+        for sha in event.attachmentSHAs where !alreadyCheckedSHAs.contains(sha) {
             let localURL = repository.attachments.fileURL(for: sha)
-            if FileManager.default.fileExists(atPath: localURL.path) {
-                resolvedPathBySHA[sha] = localURL.path
-                continue
-            }
-            if let raw = try await transport.get(relativePath: "attachments/\(sha).\(attExt)", config: config) {
+            if !FileManager.default.fileExists(atPath: localURL.path),
+               let raw = try await transport.get(relativePath: "attachments/\(sha).\(attExt)", config: config) {
                 let plain = try decodePayload(raw, key: key)
-                let stored = try await repository.attachments.ingestImageData(plain)
-                resolvedPathBySHA[sha] = stored.fileURL.path
+                _ = try await repository.attachments.ingestNormalizedData(plain, expectedSHA256: sha)
             }
+            alreadyCheckedSHAs.insert(sha)
         }
-
-        var deal = envelope.deal
-        if !envelope.dealImageSHAs.isEmpty {
-            deal.imageFilePaths = envelope.dealImageSHAs.compactMap { resolvedPathBySHA[$0] }
-        }
-        if !envelope.actionEntryImageSHAs.isEmpty {
-            deal.actionEntries = deal.actionEntries.map { entry in
-                var updated = entry
-                if let sha = envelope.actionEntryImageSHAs[entry.id.uuidString],
-                   let localPath = resolvedPathBySHA[sha] {
-                    updated.imagePath = localPath
-                }
-                return updated
-            }
-        }
-        return deal
     }
 
     private func encodePayload(_ plaintext: Data, key: SymmetricKey?) throws -> Data {

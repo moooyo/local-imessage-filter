@@ -143,11 +143,12 @@ struct DealRadarWebDAVSyncTests {
             Issue.record("Expected Mac sync to succeed, got \(macSync.status)")
         }
 
-        // Verify NAS holds ONLY encrypted payloads (zero plaintext leakage of title or coupon code)
+        // Verify NAS holds ONLY encrypted immutable event & attachment payloads (zero plaintext leakage)
         let storedFiles = nas.allStoredFiles()
         #expect(storedFiles["vault.json"] != nil)
         #expect(storedFiles["index.json.enc"] != nil)
-        #expect(storedFiles["deals/\(deal.id.uuidString).enc"] != nil)
+        let eventFiles = storedFiles.keys.filter { $0.hasPrefix("events/") && $0.hasSuffix(".enc") }
+        #expect(!eventFiles.isEmpty)
         #expect(storedFiles["mileage/\(mileage.id.uuidString).enc"] != nil)
         #expect(storedFiles["attachments/\(storedImg.sha256).enc"] != nil)
         for (path, data) in storedFiles where path != "vault.json" {
@@ -246,10 +247,14 @@ struct DealRadarWebDAVSyncTests {
         syncA.updateWebDAVConfig(config)
         await syncA.syncWebDAVNow(overrideConfig: config)
 
-        // Verify plaintext WebDAV deal JSON contains ZERO machine-specific absolute paths from Mac A.
-        let rawWire = try #require(nas.allStoredFiles()["deals/\(deal.id.uuidString).json"])
-        let wireText = String(decoding: rawWire, as: UTF8.self)
-        #expect(!wireText.contains(dirA.path))
+        // Verify plaintext WebDAV immutable event JSON contains ZERO machine-specific absolute paths from Mac A.
+        let eventKeys = nas.allStoredFiles().keys.filter { $0.hasPrefix("events/") && $0.hasSuffix(".json") }
+        #expect(!eventKeys.isEmpty)
+        for eventKey in eventKeys {
+            let rawWire = try #require(nas.allStoredFiles()[eventKey])
+            let wireText = String(decoding: rawWire, as: UTF8.self)
+            #expect(!wireText.contains(dirA.path))
+        }
 
         syncB.updateWebDAVConfig(config)
         await syncB.syncWebDAVNow(overrideConfig: config)
@@ -264,5 +269,87 @@ struct DealRadarWebDAVSyncTests {
         syncB.stopAll()
         #expect(syncA.status(for: .webDAV) == .idle)
         #expect(syncB.status(for: .cloudKit) == .idle)
+    }
+
+    @Test("Stage 3 event-stream WebDAV sync converges concurrent offline Mac modelEpoch replay and iPhone user override without conflict or overwrites")
+    func testStage3ConcurrentOfflineEventStreamConvergence() async throws {
+        let (macRepo, macDir) = try makeTempRepo(prefix: "es3-mac")
+        let (iosRepo, iosDir) = try makeTempRepo(prefix: "es3-ios")
+        defer {
+            try? FileManager.default.removeItem(at: macDir)
+            try? FileManager.default.removeItem(at: iosDir)
+        }
+
+        let nas = InMemoryWebDAVTransport()
+        let macSync = WebDAVSyncCoordinator(repository: macRepo, transport: nas)
+        let iosSync = WebDAVSyncCoordinator(repository: iosRepo, transport: nas)
+        let cfg = WebDAVSyncConfig(
+            baseURL: "https://nas.home.arpa:5006/DealRadarES3",
+            username: "u",
+            password: "p",
+            passphrase: "stage3-event-sync-passphrase"
+        )
+
+        // 1. Mac ingests initial v1 deal and syncs to iPhone
+        let v1Deal = DealItem(
+            offerKind: .campaign,
+            campaign: CampaignDetails(
+                recurrence: .monthly,
+                progressUnit: .cny,
+                targetValue: 10_000,
+                rewardDescription: "旧50元"
+            ),
+            issuerName: "中国工商银行",
+            domain: .bank,
+            title: "工行旧版标题",
+            benefitSummary: "旧摘要",
+            sourceKind: .messages,
+            sender: "95588",
+            rawText: "【中国工商银行】消费满10000返50元"
+        )
+        let (created, _) = try await macRepo.upsertLocalDeal(v1Deal, origin: .localIngestion)
+        await macSync.syncNow(overrideConfig: cfg)
+        await iosSync.syncNow(overrideConfig: cfg)
+
+        // 2. Concurrent OFFLINE edits on both devices:
+        //    - iPhone user edits title & logs 4000 progress checkpoint
+        //    - Mac re-ingests with newer AI modelEpoch: 2 (better benefitSummary & conditions, conflicting title)
+        var iosEdited = try #require(await iosRepo.loadDeal(id: created.id))
+        iosEdited.title = "iPhone用户精修标题"
+        _ = try await iosRepo.upsertLocalDeal(iosEdited, origin: .localUser)
+        _ = try await iosRepo.appendProgressCheckpoint(
+            dealID: created.id,
+            authoritativeValue: 4000,
+            note: "工银e生活对账"
+        )
+
+        var macV2 = try #require(await macRepo.loadDeal(id: created.id))
+        macV2.title = "AI模型v2覆写标题"
+        macV2.benefitSummary = "AI模型v2升级摘要：月消费满1万返50元刷卡金"
+        macV2.conditions = ["需在工银e生活报名"]
+        _ = try await macRepo.reingestDealWithNewerModel(macV2, modelEpoch: 2)
+
+        // 3. Both devices sync via immutable events — ZERO event file overwritten (each putCount == 1)!
+        await macSync.syncNow(overrideConfig: cfg)
+        await iosSync.syncNow(overrideConfig: cfg)
+        await macSync.syncNow(overrideConfig: cfg)
+
+        for path in nas.allStoredFiles().keys where path.hasPrefix("events/") {
+            #expect(nas.putCount(for: path) == 1)
+        }
+
+        // 4. Both Mac and iPhone converge to the EXACT same materialized state:
+        //    - iPhone user's locked title + 4000 progress checkpoint preserved
+        //    - Mac AI modelEpoch 2's unlocked benefitSummary & conditions upgraded!
+        let macFinal = try #require(await macRepo.loadDeal(id: created.id))
+        let iosFinal = try #require(await iosRepo.loadDeal(id: created.id))
+        #expect(macFinal.title == "iPhone用户精修标题")
+        #expect(iosFinal.title == "iPhone用户精修标题")
+        #expect(macFinal.benefitSummary == "AI模型v2升级摘要：月消费满1万返50元刷卡金")
+        #expect(iosFinal.benefitSummary == "AI模型v2升级摘要：月消费满1万返50元刷卡金")
+        #expect(macFinal.conditions == ["需在工银e生活报名"])
+        #expect(iosFinal.conditions == ["需在工银e生活报名"])
+        #expect(macFinal.campaign?.currentValue == 4000)
+        #expect(iosFinal.campaign?.currentValue == 4000)
     }
 }

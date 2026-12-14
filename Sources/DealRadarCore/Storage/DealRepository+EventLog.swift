@@ -106,33 +106,42 @@ extension DealRepository {
         }
     }
 
-    /// Strips machine-specific paths from a `DealItem` and extracts SHA-256 attachment hashes
+    internal static func extractCanonicalSHA256(from pathOrKey: String) -> String? {
+        let stem = URL(fileURLWithPath: pathOrKey).deletingPathExtension().lastPathComponent
+        guard stem.count == 64,
+              stem.unicodeScalars.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else {
+            return nil
+        }
+        return stem
+    }
+
+    /// Strips machine-specific directory paths from a `DealItem`, replacing canonical `AttachmentStore`
+    /// paths with portable `"<sha256>.jpg"` keys and returning deduplicated SHA-256 attachment hashes
     /// so every persisted `DomainEventRecord` is 100% portable across devices.
     internal static func portableSnapshotAndSHAs(from deal: DealItem) -> (portable: DealItem, shas: [String]) {
-        func extractSHA(_ path: String) -> String? {
-            let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-            guard stem.count == 64,
-                  stem.unicodeScalars.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else {
-                return nil
-            }
-            return stem
-        }
-
         var shas: [String] = []
         var seen = Set<String>()
+        var portableImageKeys: [String] = []
         for path in deal.imageFilePaths {
-            if let sha = extractSHA(path), seen.insert(sha).inserted {
-                shas.append(sha)
+            if let sha = extractCanonicalSHA256(from: path) {
+                if seen.insert(sha).inserted {
+                    shas.append(sha)
+                }
+                portableImageKeys.append("\(sha).jpg")
             }
         }
         var portable = deal
-        portable.imageFilePaths = []
+        portable.imageFilePaths = portableImageKeys
         portable.actionEntries = deal.actionEntries.map { entry in
             var copy = entry
-            if let imgPath = entry.imagePath, let sha = extractSHA(imgPath), seen.insert(sha).inserted {
-                shas.append(sha)
+            if let imgPath = entry.imagePath, let sha = extractCanonicalSHA256(from: imgPath) {
+                if seen.insert(sha).inserted {
+                    shas.append(sha)
+                }
+                copy.imagePath = "\(sha).jpg"
+            } else {
+                copy.imagePath = nil
             }
-            copy.imagePath = nil
             return copy
         }
         return (portable, shas)
@@ -278,7 +287,25 @@ extension DealRepository {
         }
         var materialized = folded.state.deal
 
-        // Restore local attachment paths from caller/existing deal or content-addressed AttachmentStore.
+        // Resolve portable canonical `"<sha256>.jpg"` keys to local AttachmentStore paths,
+        // and preserve any non-canonical caller-supplied local paths when present.
+        func resolvePortablePath(_ raw: String) -> String? {
+            if let sha = extractCanonicalSHA256(from: raw) {
+                let url = attachments.fileURL(for: sha)
+                return FileManager.default.fileExists(atPath: url.path) ? url.path : nil
+            }
+            return FileManager.default.fileExists(atPath: raw) ? raw : nil
+        }
+
+        materialized.imageFilePaths = materialized.imageFilePaths.compactMap(resolvePortablePath)
+        materialized.actionEntries = materialized.actionEntries.map { entry in
+            var copy = entry
+            if let rawPath = copy.imagePath {
+                copy.imagePath = resolvePortablePath(rawPath)
+            }
+            return copy
+        }
+
         if let pathSource {
             if materialized.imageFilePaths.isEmpty && !pathSource.imageFilePaths.isEmpty {
                 materialized.imageFilePaths = pathSource.imageFilePaths
@@ -298,12 +325,6 @@ extension DealRepository {
                     }
                     return copy
                 }
-            }
-        }
-        if pathSource == nil && materialized.imageFilePaths.isEmpty && !folded.latestSHAs.isEmpty {
-            materialized.imageFilePaths = folded.latestSHAs.compactMap { sha in
-                let url = attachments.fileURL(for: sha)
-                return FileManager.default.fileExists(atPath: url.path) ? url.path : nil
             }
         }
 
@@ -504,18 +525,25 @@ extension DealRepository {
         return rebuiltIDs.count
     }
 
-    /// Idempotently ingests remote `DomainEventRecord`s (possibly out-of-order or duplicated) and
-    /// re-materializes every affected `deal` aggregate inside a single atomic SQLite transaction.
+    /// Idempotently ingests remote `DomainEventRecord`s (possibly out-of-order or duplicated),
+    /// advances the local HLC to preserve causality, optionally marks those event IDs synced on
+    /// `markSyncedChannel`, and re-materializes every affected `deal` aggregate inside a single
+    /// atomic SQLite transaction.
     @discardableResult
     public func appendAndMaterializeRemoteDomainEvents(
-        _ events: [DomainEventRecord]
+        _ events: [DomainEventRecord],
+        markSyncedChannel: String? = nil
     ) async throws -> [DealItem] {
         guard !events.isEmpty else { return [] }
+        let nodeID = self.nodeID
         let attachments = self.attachments
         let materialized: [DealItem] = try await dbPool.write { db in
             var affectedDealIDs: [UUID] = []
             var seen = Set<UUID>()
             for ev in events {
+                if let remoteHLC = HybridLogicalClock.parse(ev.hlc) {
+                    _ = try Self.tickHLC(in: db, nodeID: nodeID, remoteHint: remoteHLC)
+                }
                 try Self.appendDomainEvent(ev, in: db)
                 if ev.aggregateType == .deal && seen.insert(ev.aggregateID).inserted {
                     affectedDealIDs.append(ev.aggregateID)
@@ -532,15 +560,129 @@ extension DealRepository {
                     in: db,
                     attachments: attachments
                 ) {
+                    try db.execute(
+                        sql: "UPDATE deal_sync_state SET sync_dirty = 0 WHERE deal_id = ?",
+                        arguments: [id.uuidString]
+                    )
                     out.append(rebuilt)
                 }
             }
             return out
         }
-        if !materialized.isEmpty {
-            broadcast(.dealsUpserted(ids: materialized.map(\.id), origin: .remoteSync))
+        if let channel = markSyncedChannel {
+            try await markDomainEventsSynced(ids: events.map(\.id), channel: channel)
+        }
+        let activeIDs = materialized.filter { !$0.isDeleted }.map(\.id)
+        let deletedIDs = materialized.filter { $0.isDeleted }.map(\.id)
+        if !activeIDs.isEmpty {
+            broadcast(.dealsUpserted(ids: activeIDs, origin: .remoteSync))
+        }
+        if !deletedIDs.isEmpty {
+            broadcast(.dealsSoftDeleted(ids: deletedIDs, origin: .remoteSync))
         }
         return materialized
+    }
+
+    // MARK: - Stage-3 Event-Stream Sync Queries & Channel Watermarks
+
+    private static func syncedEventsKVKey(for channel: String) -> String {
+        "domain_events_synced_ids.\(channel)"
+    }
+
+    /// Returns a lightweight `[eventID: hlc]` map for all locally stored deal domain events
+    /// (ensuring any pre-existing deal rows without a genesis event are backfilled first).
+    public func loadAllDealDomainEventIDsAndHLCs() async throws -> [UUID: String] {
+        let attachments = self.attachments
+        return try await dbPool.write { db in
+            // Backfill genesis events for any legacy/pre-v13 deals that do not yet have a domain event.
+            let missingIDs = try String.fetchAll(
+                db,
+                sql: """
+                SELECT d.id FROM deals d
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM domain_events e
+                    WHERE e.aggregate_type = 'deal' AND e.aggregate_id = d.id
+                )
+                """
+            )
+            for rawID in missingIDs {
+                if let dealID = UUID(uuidString: rawID),
+                   let deal = try DealRelationalMapper.hydrateDeal(id: dealID, in: db, attachments: attachments) {
+                    try Self.ensureDealGenesisEventIfMissing(existing: deal, in: db)
+                }
+            }
+
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT event_id, hlc FROM domain_events WHERE aggregate_type = 'deal'"
+            )
+            var out: [UUID: String] = [:]
+            out.reserveCapacity(rows.count)
+            for row in rows {
+                if let rawID: String = row["event_id"],
+                   let id = UUID(uuidString: rawID),
+                   let hlc: String = row["hlc"] {
+                    out[id] = hlc
+                }
+            }
+            return out
+        }
+    }
+
+    /// Loads a single `DomainEventRecord` by its immutable event ID.
+    public func loadDomainEvent(id: UUID) async throws -> DomainEventRecord? {
+        try await dbPool.read { db in
+            try DomainEventRow
+                .filter(DomainEventRow.CodingKeys.eventID == id.uuidString)
+                .fetchOne(db)?
+                .toDomainRecord()
+        }
+    }
+
+    /// Loads a specific batch of `DomainEventRecord`s by ID, ordered strictly by `(hlc, event_id)`.
+    public func loadDomainEvents(ids: [UUID]) async throws -> [DomainEventRecord] {
+        guard !ids.isEmpty else { return [] }
+        let idStrings = ids.map(\.uuidString)
+        return try await dbPool.read { db in
+            let rows = try DomainEventRow
+                .filter(idStrings.contains(DomainEventRow.CodingKeys.eventID))
+                .order(DomainEventRow.CodingKeys.hlc.asc, DomainEventRow.CodingKeys.eventID.asc)
+                .fetchAll(db)
+            return rows.compactMap { $0.toDomainRecord() }
+        }
+    }
+
+    /// Returns all deal `DomainEventRecord` IDs that have not yet been acknowledged as uploaded on `channel`.
+    public func loadUnsyncedDealDomainEventIDs(channel: String) async throws -> [UUID] {
+        let allMap = try await loadAllDealDomainEventIDsAndHLCs()
+        let syncedSet = await loadSyncedDomainEventIDSet(channel: channel)
+        let unsynced = allMap.filter { !syncedSet.contains($0.key.uuidString) }
+        return unsynced
+            .sorted { lhs, rhs in
+                let cmp = HybridLogicalClock.compare(lhs.value, rhs.value)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.key.uuidString < rhs.key.uuidString
+            }
+            .map(\.key)
+    }
+
+    /// Records the given `DomainEventRecord` IDs as durably uploaded on `channel` (e.g. `"cloudkit"`).
+    public func markDomainEventsSynced(ids: [UUID], channel: String) async throws {
+        guard !ids.isEmpty else { return }
+        var synced = await loadSyncedDomainEventIDSet(channel: channel)
+        for id in ids {
+            synced.insert(id.uuidString)
+        }
+        let encoded = try JSONEncoder().encode(Array(synced).sorted())
+        try await saveKV(key: Self.syncedEventsKVKey(for: channel), value: encoded)
+    }
+
+    private func loadSyncedDomainEventIDSet(channel: String) async -> Set<String> {
+        guard let data = await loadKV(key: Self.syncedEventsKVKey(for: channel)),
+              let arr = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return Set(arr)
     }
 
     // MARK: - Public Event Log Queries, Compaction & Parity Verification
