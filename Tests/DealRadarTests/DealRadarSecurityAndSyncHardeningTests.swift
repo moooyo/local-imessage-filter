@@ -163,11 +163,9 @@ struct DealRadarSecurityAndSyncHardeningTests {
                 group.addTask {
                     coordinator.onStatusChanged = { _ in _ = i }
                     coordinator.onRemoteDealsApplied = { _ in _ = i }
-                    coordinator.onRemoteInboxTasksFetched = { _ in _ = i }
                     coordinator.onRemoteWeChatConfigApplied = { _ in _ = i }
                     _ = coordinator.onStatusChanged
                     _ = coordinator.onRemoteDealsApplied
-                    _ = coordinator.onRemoteInboxTasksFetched
                     _ = coordinator.onRemoteWeChatConfigApplied
                 }
             }

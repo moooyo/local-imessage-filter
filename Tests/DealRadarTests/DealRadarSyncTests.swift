@@ -95,129 +95,6 @@ struct DealRadarSyncTests {
         #expect(restoredBase.recordID == record.recordID)
     }
 
-    @Test("SharedInboxQueue enqueues share extension tasks, compresses images, and cleans up on completion")
-    func sharedInboxQueueLifecycle() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dealradar-inbox-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let queue = try SharedInboxQueue(directoryURL: tempDir)
-        let campaignID = UUID()
-
-        let qrCGImage = try #require(QRCodeRenderer.generateCGImage(from: "progress-test", dimension: 240))
-        let mutableData = NSMutableData()
-        let dest = try #require(CGImageDestinationCreateWithData(mutableData, UTType.png.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(dest, qrCGImage, nil)
-        #expect(CGImageDestinationFinalize(dest) == true)
-
-        let task1 = try queue.enqueue(
-            intent: .importDeal,
-            text: "https://cmbchina.com/promo",
-            sourceNote: "微信分享",
-            imageDataList: [mutableData as Data]
-        )
-        let task2 = try queue.enqueue(
-            intent: .updateCampaignProgress,
-            targetCampaignID: campaignID,
-            text: "当前累计消费 12450 / 20000",
-            sourceNote: "银行 App 截屏",
-            imageDataList: [mutableData as Data]
-        )
-
-        let pending = try queue.pendingTasks()
-        #expect(pending.count == 2)
-        #expect(pending[0].id == task1.id)
-        #expect(pending[1].intent == .updateCampaignProgress)
-        #expect(pending[1].targetCampaignID == campaignID)
-        #expect(queue.imageURLs(for: pending[0]).count == 1)
-
-        queue.markCompleted(task1)
-        queue.markCompleted(task2)
-        #expect(try queue.pendingTasks().isEmpty)
-        let remainingFiles = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
-        #expect(remainingFiles.isEmpty)
-    }
-
-    @Test("RemoteInboxCodec round-trips iPhone offload task and compressed screenshot to Mac")
-    func remoteInboxCodecRoundTrip() throws {
-        let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dealradar-remote-inbox-\(UUID().uuidString)", isDirectory: true)
-        let phoneDir = tempRoot.appendingPathComponent("Phone", isDirectory: true)
-        let macDir = tempRoot.appendingPathComponent("Mac", isDirectory: true)
-        let stagingDir = tempRoot.appendingPathComponent("Staging", isDirectory: true)
-        try FileManager.default.createDirectory(at: phoneDir, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: macDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
-
-        let qrCGImage = try #require(QRCodeRenderer.generateCGImage(from: "offload-test", dimension: 240))
-        let imgURL = phoneDir.appendingPathComponent("bank-progress.png")
-        let dest = try #require(CGImageDestinationCreateWithURL(imgURL as CFURL, UTType.png.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(dest, qrCGImage, nil)
-        #expect(CGImageDestinationFinalize(dest) == true)
-
-        let targetCampaignID = UUID()
-        let task = RemoteInboxTask(
-            intent: .updateCampaignProgress,
-            targetCampaignID: targetCampaignID,
-            rawText: "当前累计消费 18500 / 20000",
-            sourceNote: "iOS 系统分享",
-            imageFilePaths: [imgURL.path]
-        )
-
-        let record = try RemoteInboxCodec.encode(task: task, stagingDirectory: stagingDir)
-        #expect(record.recordType == RemoteInboxCodec.recordType)
-        #expect(RemoteInboxCodec.taskID(from: record.recordID) == task.id)
-        // Verify sensitive text/metadata reside in CloudKit encryptedValues (never plaintext fields).
-        #expect((record["schemaVersion"] as? Int64) == 2)
-        #expect(record["rawText"] == nil)
-        #expect(record["sourceNote"] == nil)
-        #expect(record["targetCampaignID"] == nil)
-        #expect((record.encryptedValues["encryptedTaskJSON"] as? Data) != nil)
-
-        let decodedOnMac = try RemoteInboxCodec.decode(record: record, attachmentsDirectory: macDir)
-        #expect(decodedOnMac.id == task.id)
-        #expect(decodedOnMac.intent == .updateCampaignProgress)
-        #expect(decodedOnMac.targetCampaignID == targetCampaignID)
-        #expect(decodedOnMac.rawText == task.rawText)
-        #expect(decodedOnMac.imageFilePaths.count == 1)
-        #expect(decodedOnMac.imageFilePaths[0].hasPrefix(macDir.path))
-        #expect(FileManager.default.fileExists(atPath: decodedOnMac.imageFilePaths[0]))
-    }
-
-    @Test("CloudKitSyncCoordinator persists outbound RemoteInboxTasks in GRDB across restarts")
-    func durableRemoteInboxOutboxSurvivesRestart() async throws {
-        let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dealradar-outbox-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
-
-        let dbURL = tempRoot.appendingPathComponent("outbox.sqlite")
-        let task = RemoteInboxTask(
-            intent: .importDeal,
-            rawText: "招商银行周三满100减50",
-            sourceNote: "iPhone 离线分享"
-        )
-
-        // First coordinator instance enqueues while offline / before engine start.
-        do {
-            let repo1 = try DealRepository(databaseURL: dbURL)
-            let coord1 = CloudKitSyncCoordinator(repository: repo1)
-            await coord1.enqueueRemoteInboxTask(task)
-            #expect(await coord1.pendingOutboundInboxTasks().count == 1)
-        }
-
-        // Simulated app relaunch: fresh DealRepository + CloudKitSyncCoordinator still see the task.
-        let repo2 = try DealRepository(databaseURL: dbURL)
-        let coord2 = CloudKitSyncCoordinator(repository: repo2)
-        let restored = await coord2.pendingOutboundInboxTasks()
-        #expect(restored.count == 1)
-        #expect(restored.first?.id == task.id)
-        #expect(restored.first?.rawText == task.rawText)
-
-        await coord2.deleteRemoteInboxTask(id: task.id)
-        #expect(await coord2.pendingOutboundInboxTasks().isEmpty)
-    }
-
     @Test("DealRecordCodec skips CKAsset re-upload when persisted image manifest is unchanged")
     func dealRecordCodecSkipsUnchangedImageAssets() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
@@ -288,54 +165,7 @@ struct DealRadarSyncTests {
         #expect(try await repo.loadDirtyDeals().isEmpty)
     }
 
-    @Test("WidgetSnapshotStore builds and atomically round-trips lightweight JSON snapshot")
-    func widgetSnapshotRoundTrip() throws {
-        let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dealradar-widget-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
-
-        let now = Date()
-        let reward = DealItem(
-            offerKind: .reward,
-            issuerName: "招商银行",
-            domain: .bank,
-            title: "周三5折美食券",
-            expireTime: now.addingTimeInterval(12 * 3600)
-        )
-        let campaign = DealItem(
-            offerKind: .campaign,
-            campaign: CampaignDetails(
-                progressUnit: .cny,
-                currentValue: 12_000,
-                targetValue: 20_000
-            ),
-            issuerName: "兴业银行",
-            domain: .bank,
-            title: "月月刷消费礼"
-        )
-
-        let snapshot = WidgetSnapshotStore.buildSnapshot(from: [reward, campaign], now: now)
-        #expect(snapshot.pendingRewardsCount == 1)
-        #expect(snapshot.expiringSoonCount == 1)
-        #expect(snapshot.topRewardIssuer == "招商银行")
-        #expect(snapshot.topCampaignID == campaign.id)
-        #expect(snapshot.topCampaignTitle == "月月刷消费礼")
-        #expect(snapshot.topCampaignFraction == 0.6)
-        #expect(snapshot.activeCampaignSummaries.count == 1)
-        #expect(snapshot.activeCampaignSummaries.first?.id == campaign.id)
-
-        let url = tempRoot.appendingPathComponent(WidgetSnapshot.defaultFilename)
-        try WidgetSnapshotStore.write(snapshot, to: url)
-        let loaded = try #require(WidgetSnapshotStore.read(from: url))
-        #expect(loaded.pendingRewardsCount == snapshot.pendingRewardsCount)
-        #expect(loaded.topRewardTitle == snapshot.topRewardTitle)
-        #expect(loaded.topCampaignID == campaign.id)
-        #expect(loaded.topCampaignProgressText == snapshot.topCampaignProgressText)
-        #expect(loaded.activeCampaignSummaries == snapshot.activeCampaignSummaries)
-    }
-
-    @Test("AttachmentStore GC removes unreferenced files while keeping active deal and outbox images")
+    @Test("AttachmentStore GC removes unreferenced files while keeping active deal images")
     func purgeOrphanedAttachmentsSafety() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("dealradar-gc-\(UUID().uuidString)", isDirectory: true)
@@ -346,7 +176,6 @@ struct DealRadarSyncTests {
         let t0 = Date(timeIntervalSince1970: 1_760_000_000)
 
         let qr1 = try #require(QRCodeRenderer.generateCGImage(from: "active-img", dimension: 120))
-        let qr2 = try #require(QRCodeRenderer.generateCGImage(from: "outbox-img", dimension: 120))
         func toPNG(_ img: CGImage) throws -> Data {
             let m = NSMutableData()
             let d = try #require(CGImageDestinationCreateWithData(m, UTType.png.identifier as CFString, 1, nil))
@@ -356,7 +185,6 @@ struct DealRadarSyncTests {
         }
 
         let activeAtt = try await repo.attachments.ingestImageData(try toPNG(qr1), now: t0)
-        let outboxAtt = try await repo.attachments.ingestImageData(try toPNG(qr2), now: t0)
         let orphanURL = repo.attachmentsDirectoryURL.appendingPathComponent("orphan.jpg")
         try Data("c".utf8).write(to: orphanURL)
         try FileManager.default.setAttributes([.modificationDate: t0], ofItemAtPath: orphanURL.path)
@@ -368,12 +196,10 @@ struct DealRadarSyncTests {
             imageFilePaths: [activeAtt.fileURL.path]
         )
         _ = try await repo.upsertLocalDeal(deal)
-        try await repo.enqueueOutboxTask(OutboxTaskRecord(intent: SharedInboxTask.Intent.importDeal.rawValue, rawText: "outbox", attachmentSHAs: [outboxAtt.sha256]))
 
         let report = try await repo.attachments.runGarbageCollection(now: t0.addingTimeInterval(25 * 3600))
         #expect(report.deletedOrphanFileCount == 1)
         #expect(FileManager.default.fileExists(atPath: activeAtt.fileURL.path))
-        #expect(FileManager.default.fileExists(atPath: outboxAtt.fileURL.path))
         #expect(!FileManager.default.fileExists(atPath: orphanURL.path))
     }
 }

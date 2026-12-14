@@ -121,7 +121,6 @@ struct ContentView: View {
                 SyncAndImportTab(store: store, selectedDealID: $selectedDealID)
                     .iosFloatingToast(rootToastMessage)
             }
-            .badge(store.pendingMacOffloadCount)
         }
         .tabBarMinimizeBehavior(.onScrollDown)
         .sheet(item: activeSheetBinding) { sheet in
@@ -1042,13 +1041,7 @@ private struct SyncAndImportTab: View {
                     .disabled(importing)
                 }
 
-                Section("iCloud 私有同步与算力") {
-                    Toggle("卸载 AI 识别给 Mac 后台代算", isOn: $store.offloadAnalysisToMac)
-                    LabeledContent("当前识别模式") {
-                        Text(store.offloadAnalysisToMac ? "Mac 后台代算（支持 oMLX / 35B）" : "本机 Apple AI 离线识别")
-                            .font(.caption)
-                            .foregroundStyle(store.offloadAnalysisToMac ? Color.accentColor : .green)
-                    }
+                Section("iCloud 私有同步") {
                     LabeledContent("同步状态") {
                         HStack(spacing: 6) {
                             Circle()
@@ -1061,11 +1054,6 @@ private struct SyncAndImportTab: View {
                     }
                     LabeledContent("待同步本地变更") {
                         Text(store.syncHealth.totalDirtyCount == 0 ? "全部已同步" : "\(store.syncHealth.totalDirtyCount) 条")
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-                    LabeledContent("等待 Mac 后台识别") {
-                        Text("\(store.pendingMacOffloadCount) 条")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
@@ -1112,97 +1100,6 @@ private struct SyncAndImportTab: View {
                     Text("开启后，回到前台时会自动对已保存直连 Token 且超过间隔的航司账户进行静默刷新。")
                 }
 
-                if !store.syncHealth.outboxTasks.isEmpty {
-                    Section("Mac 后台识别队列（\(store.syncHealth.activeOutboxCount)）") {
-                        if store.syncHealth.failedOutboxCount > 0 {
-                            Button {
-                                Task { await store.retryFailedOutboxTasks() }
-                            } label: {
-                                Label("重试全部失败任务（\(store.syncHealth.failedOutboxCount)）", systemImage: "arrow.clockwise")
-                            }
-                            .tint(.orange)
-                        }
-
-                        ForEach(store.syncHealth.outboxTasks) { task in
-                            let preview = task.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(task.sourceNote.isEmpty ? "iPhone 卸载任务" : task.sourceNote)
-                                        .font(.subheadline.weight(.medium))
-                                    Spacer()
-                                    Text(outboxStateLabel(task.state))
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(outboxStateColor(task.state))
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(outboxStateColor(task.state).opacity(0.14), in: Capsule())
-                                }
-
-                                HStack(spacing: 6) {
-                                    if !preview.isEmpty {
-                                        Text(preview)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    } else if !task.attachmentSHAs.isEmpty {
-                                        Text("包含 \(task.attachmentSHAs.count) 张图片")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .monospacedDigit()
-                                    }
-                                    Spacer()
-                                    if task.retryCount > 0 {
-                                        Text("已重试 \(task.retryCount) 次")
-                                            .font(.caption2)
-                                            .foregroundStyle(.tertiary)
-                                            .monospacedDigit()
-                                    }
-                                }
-
-                                if let err = task.lastError, !err.isEmpty {
-                                    Text(err)
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                        .lineLimit(2)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                            .contextMenu {
-                                if task.state == .failed {
-                                    Button("立即重试", systemImage: "arrow.clockwise") {
-                                        Task { await store.retryOutboxTask(id: task.id) }
-                                    }
-                                }
-                                if !preview.isEmpty {
-                                    Button("复制内容", systemImage: "doc.on.doc") {
-                                        UIPasteboard.general.string = preview
-                                        store.showToast("已复制队列文本")
-                                    }
-                                }
-                                if task.state == .failed || !preview.isEmpty {
-                                    Divider()
-                                }
-                                Button("取消该任务", systemImage: "trash", role: .destructive) {
-                                    store.cancelOutboxTask(id: task.id)
-                                }
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button("取消", role: .destructive) {
-                                    store.cancelOutboxTask(id: task.id)
-                                }
-                            }
-                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                if task.state == .failed {
-                                    Button("重试") {
-                                        Task { await store.retryOutboxTask(id: task.id) }
-                                    }
-                                    .tint(.blue)
-                                }
-                            }
-                        }
-                    }
-                }
-
                 if !store.archivedSummaries.isEmpty {
                     Section("已完成 / 已归档（\(store.archivedSummaries.count)）") {
                         NavigationLink {
@@ -1238,24 +1135,6 @@ private struct SyncAndImportTab: View {
         case .succeeded(let date): "已同步 · \(date.formatted(date: .omitted, time: .shortened))"
         case .unavailable(let msg): msg
         case .failed(let msg): "失败：\(msg)"
-        }
-    }
-
-    private func outboxStateLabel(_ state: OutboxTaskState) -> String {
-        switch state {
-        case .queued: "排队中"
-        case .uploading: "上传中…"
-        case .failed: "上传失败"
-        case .uploaded: "已上传"
-        }
-    }
-
-    private func outboxStateColor(_ state: OutboxTaskState) -> Color {
-        switch state {
-        case .queued: .secondary
-        case .uploading: .accentColor
-        case .failed: .orange
-        case .uploaded: .green
         }
     }
 }

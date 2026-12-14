@@ -3,13 +3,10 @@ import DealRadarSync
 import Foundation
 import Observation
 import UIKit
-import WidgetKit
 
 @Observable
 @MainActor
 public final class IOSDealStore {
-    public static let appGroupIdentifier = DealRadarAppGroup.identifier
-    private static let offloadSettingKey = "com.dealradar.ios.offloadAnalysisToMac"
     private static let regionFilterPrefix = "com.dealradar.ios.regionFilter"
     private static let sortOrderKey = "com.dealradar.ios.sortOrder"
 
@@ -63,9 +60,6 @@ public final class IOSDealStore {
                 SortOrderStore.save(sortOrder, key: Self.sortOrderKey)
                 restartRewardsObservation(debounced: false)
                 restartCampaignsObservation(debounced: false)
-                Task { [weak self] in
-                    await self?.refreshWidgetSnapshot()
-                }
             }
         }
     }
@@ -81,14 +75,7 @@ public final class IOSDealStore {
     public static let mileageAutoRefreshIntervalOptions: [Int] = [3, 6, 12, 24]
 
     public var syncStatus: CloudKitSyncStatus = .idle
-    public var isProcessingInbox: Bool = false
     public var isImporting: Bool = false
-    public var pendingMacOffloadCount: Int { syncHealth.activeOutboxCount }
-    public var offloadAnalysisToMac: Bool = false {
-        didSet {
-            UserDefaults.standard.set(offloadAnalysisToMac, forKey: Self.offloadSettingKey)
-        }
-    }
     public var mileageAutoRefreshEnabled: Bool = true {
         didSet {
             if !isSyncingSettings, oldValue != mileageAutoRefreshEnabled {
@@ -109,13 +96,11 @@ public final class IOSDealStore {
     public let aiPipeline: any OfferAIPipeline
     public let notifications: NotificationService
     public let syncCoordinator: CloudKitSyncCoordinator
-    public let inboxQueue: SharedInboxQueue?
 
     private var isSyncingSettings: Bool = false
     private var settingsSaveTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var notificationSubscriberTask: Task<Void, Never>?
-    private var widgetSubscriberTask: Task<Void, Never>?
     private var rewardsObservationTask: Task<Void, Never>?
     private var campaignsObservationTask: Task<Void, Never>?
     private var airlineCampaignsObservationTask: Task<Void, Never>?
@@ -136,8 +121,7 @@ public final class IOSDealStore {
             self.repository = repository
         } else {
             do {
-                // Private app container (`Library/Application Support/DealRadar/dealradar.sqlite`) —
-                // NEVER inside `group.com.dealradar.shared`, eliminating iOS `0xdead10cc` terminations.
+                // Private app container (`Library/Application Support/DealRadar/dealradar.sqlite`).
                 let privateDBURL = try DatabaseContainer.defaultDatabaseURL()
                 self.repository = try DealRepository(databaseURL: privateDBURL)
             } catch {
@@ -147,7 +131,6 @@ public final class IOSDealStore {
         self.aiPipeline = aiPipeline
         self.notifications = NotificationService()
         self.syncCoordinator = CloudKitSyncCoordinator(repository: self.repository)
-        self.inboxQueue = try? SharedInboxQueue(appGroupIdentifier: Self.appGroupIdentifier)
 
         self.syncCoordinator.onStatusChanged = { [weak self] status in
             Task { @MainActor [weak self] in
@@ -156,24 +139,11 @@ public final class IOSDealStore {
             }
         }
 
-        // Attach automatic post-commit subscribers so expiry notifications & WidgetKit snapshots stay in sync.
+        // Attach automatic post-commit subscriber so expiry notifications stay in sync.
         self.notificationSubscriberTask = DealRepositorySubscribers.startNotificationSubscriber(
             repository: self.repository,
             notifications: self.notifications
         )
-        if let snapshotURL = WidgetSnapshotStore.snapshotURL(appGroupIdentifier: Self.appGroupIdentifier) {
-            let sortOrderKey = Self.sortOrderKey
-            self.widgetSubscriberTask = DealRepositorySubscribers.startWidgetSnapshotSubscriber(
-                repository: self.repository,
-                snapshotURL: snapshotURL,
-                sortOrderProvider: {
-                    SortOrderStore.load(key: sortOrderKey)
-                },
-                onSnapshotWritten: {
-                    WidgetCenter.shared.reloadAllTimelines()
-                }
-            )
-        }
 
         self.dayChangedObserver = NotificationCenter.default.addObserver(
             forName: .NSCalendarDayChanged,
@@ -184,15 +154,7 @@ public final class IOSDealStore {
                 guard let self else { return }
                 _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
                 self.startTimeSensitiveObservations()
-                await self.refreshWidgetSnapshot()
             }
-        }
-
-        // Restore persisted offload preference, or default to Mac offloading when on-device Apple AI is unavailable.
-        if UserDefaults.standard.object(forKey: Self.offloadSettingKey) != nil {
-            self.offloadAnalysisToMac = UserDefaults.standard.bool(forKey: Self.offloadSettingKey)
-        } else {
-            self.offloadAnalysisToMac = !aiPipeline.checkAppleAIAvailability().isAvailable
         }
 
         let initialSettings = self.repository.loadSettingsSync()
@@ -206,7 +168,6 @@ public final class IOSDealStore {
         self.startupTask = Task { [weak self] in
             guard let self else { return }
             _ = try? await self.repository.rolloverRecurringCampaignsIfNeeded()
-            await self.refreshWidgetSnapshot()
             try? await self.syncCoordinator.start()
         }
     }
@@ -238,17 +199,6 @@ public final class IOSDealStore {
             settings.mileageAutoRefreshIntervalHours = interval
             try? await repository.saveSettings(settings)
         }
-    }
-
-    private func refreshWidgetSnapshot() async {
-        guard let snapshotURL = WidgetSnapshotStore.snapshotURL(appGroupIdentifier: Self.appGroupIdentifier),
-              let deals = try? await repository.loadAllDeals() else {
-            return
-        }
-        let mileage = (try? await repository.loadMileageAccounts()) ?? []
-        let snapshot = WidgetSnapshotStore.buildSnapshot(from: deals, mileageAccounts: mileage, sortOrder: sortOrder)
-        try? WidgetSnapshotStore.write(snapshot, to: snapshotURL)
-        WidgetCenter.shared.reloadAllTimelines()
     }
 
     // MARK: - GRDB ValueObservation Streams
@@ -684,23 +634,6 @@ public final class IOSDealStore {
         showToast(result.toastMessage)
     }
 
-    public func retryFailedOutboxTasks() async {
-        await syncCoordinator.retryFailedOutboxTasks()
-        showToast("已重新排队失败任务")
-    }
-
-    public func retryOutboxTask(id: UUID) async {
-        await syncCoordinator.retryOutboxTask(id: id)
-        showToast("已重新排队此任务")
-    }
-
-    public func cancelOutboxTask(id: UUID) {
-        Task { [syncCoordinator] in
-            await syncCoordinator.deleteRemoteInboxTask(id: id)
-        }
-        showToast("已取消该卸载任务")
-    }
-
     public func runAttachmentGarbageCollection() {
         Task { [weak self, repository] in
             do {
@@ -722,7 +655,6 @@ public final class IOSDealStore {
         await settingsSaveTask?.value
         refreshAirlineCredentialCache()
         _ = try? await repository.rolloverRecurringCampaignsIfNeeded()
-        await processPendingInboxTasks()
         await syncCoordinator.syncNow()
         let settings = await repository.loadSettings()
         applyLoadedSettings(settings)
@@ -731,7 +663,7 @@ public final class IOSDealStore {
         }
     }
 
-    /// Handles silent CloudKit APNs pushes in the background so redemptions and Mac-offloaded results sync immediately.
+    /// Handles silent CloudKit APNs pushes in the background so redemptions and new Mac deals sync immediately.
     public func handleRemoteNotification() async -> Bool {
         await startupTask?.value
         let beforeHLC = try? await repository.currentHLC()
@@ -888,26 +820,11 @@ public final class IOSDealStore {
         showToast("已删除该期归档记录")
     }
 
-    /// Parses a bank App progress screenshot from Photos on-device or offloads to Mac when enabled.
+    /// Parses a bank App progress screenshot from Photos on-device.
     public func updateCampaignProgressFromImageData(_ dealID: UUID, imageData: Data) async {
-        guard let campaign = await repository.loadDeal(id: dealID) else { return }
+        guard (await repository.loadDeal(id: dealID)) != nil else { return }
         guard let stored = try? await repository.attachments.ingestImageData(imageData) else {
             showToast("保存截图失败")
-            return
-        }
-
-        if offloadAnalysisToMac {
-            let remoteTask = RemoteInboxTask(
-                intent: .updateCampaignProgress,
-                targetCampaignID: dealID,
-                rawText: "",
-                sourceNote: "iPhone 进度截图",
-                imageFilePaths: [stored.fileURL.path],
-                state: .pending
-            )
-            await syncCoordinator.enqueueRemoteInboxTask(remoteTask)
-            showToast("进度截图已交给 Mac 识别，完成后自动回传")
-            await syncCoordinator.syncNow()
             return
         }
 
@@ -927,7 +844,7 @@ public final class IOSDealStore {
         }
     }
 
-    // MARK: - Imports (Clipboard, Photos & Share Extension)
+    // MARK: - Imports (Clipboard & Photos)
 
     public func importFromClipboard() async {
         guard !isImporting else { return }
@@ -945,7 +862,7 @@ public final class IOSDealStore {
             showToast("剪贴板为空")
             return
         }
-        await routeImport(text: text, imageURLs: imageURLs, sourceNote: "iPhone 剪贴板")
+        await ingestTextAndImages(text: text, imageURLs: imageURLs, sourceNote: "iPhone 剪贴板")
     }
 
     public func importFromPhotoData(_ imageData: Data) async {
@@ -957,95 +874,7 @@ public final class IOSDealStore {
             showToast("读取图片失败")
             return
         }
-        await routeImport(text: "", imageURLs: [stored.fileURL], sourceNote: "iPhone 相册导入")
-    }
-
-    private func routeImport(text: String, imageURLs: [URL], sourceNote: String) async {
-        if offloadAnalysisToMac {
-            let remoteTask = RemoteInboxTask(
-                intent: .importDeal,
-                rawText: text,
-                sourceNote: sourceNote,
-                imageFilePaths: imageURLs.map(\.path),
-                state: .pending
-            )
-            await syncCoordinator.enqueueRemoteInboxTask(remoteTask)
-            showToast("已交由 Mac 后台识别，完成后自动回传")
-            await syncCoordinator.syncNow()
-            return
-        }
-        await ingestTextAndImages(text: text, imageURLs: imageURLs, sourceNote: sourceNote)
-    }
-
-    // MARK: - Share Extension Inbox Consumer
-
-    public func processPendingInboxTasks() async {
-        guard let inboxQueue, !isProcessingInbox else { return }
-        guard let tasks = try? inboxQueue.pendingTasks(), !tasks.isEmpty else { return }
-        isProcessingInbox = true
-        defer { isProcessingInbox = false }
-
-        let settings = await repository.loadSettings()
-        for task in tasks {
-            let stagedImages = inboxQueue.imageURLs(for: task)
-            let persistedPaths = await persistToAttachments(stagedImages)
-            let persistedURLs = persistedPaths.map { URL(fileURLWithPath: $0) }
-
-            if offloadAnalysisToMac {
-                let remoteTask = RemoteInboxTask(
-                    id: task.id,
-                    createdAt: task.createdAt,
-                    intent: task.intent,
-                    targetCampaignID: task.targetCampaignID,
-                    rawText: task.text,
-                    sourceNote: task.sourceNote,
-                    imageFilePaths: persistedPaths,
-                    state: .pending
-                )
-                await syncCoordinator.enqueueRemoteInboxTask(remoteTask)
-                inboxQueue.markCompleted(task)
-                showToast("已交由 Mac 后台识别，完成后自动回传")
-                continue
-            }
-
-            var completedTask = false
-            switch task.intent {
-            case .importDeal:
-                completedTask = await ingestTextAndImages(
-                    text: task.text,
-                    imageURLs: persistedURLs,
-                    sourceNote: task.sourceNote,
-                    receivedAt: task.createdAt,
-                    sourceMessageID: "ios-share:\(task.id.uuidString)"
-                )
-            case .updateCampaignProgress:
-                guard let targetID = task.targetCampaignID,
-                      (await repository.loadDeal(id: targetID)) != nil else {
-                    // Target campaign was deleted; retire the orphaned share task cleanly.
-                    completedTask = true
-                    break
-                }
-                do {
-                    _ = try await ingestionEngine.analyzeAndApplyProgressUpdate(
-                        dealID: targetID,
-                        text: task.text,
-                        imageURLs: persistedURLs,
-                        settings: settings,
-                        sourceLabel: "分享截图更新",
-                        persistAttachments: false
-                    )
-                    showToast("已通过分享截图更新活动进度")
-                    completedTask = true
-                } catch {
-                    // Keep the task queued on AI/storage error so the user's progress screenshot is never silently lost.
-                    showToast("进度截图识别失败，将在下次打开重试：\(error.localizedDescription)")
-                    completedTask = false
-                }
-            }
-            if completedTask {
-                inboxQueue.markCompleted(task)
-            }
-        }
+        await ingestTextAndImages(text: "", imageURLs: [stored.fileURL], sourceNote: "iPhone 相册导入")
     }
 
     private var ingestionEngine: IngestionEngine {
@@ -1086,17 +915,6 @@ public final class IOSDealStore {
             showToast("识别失败：\(error.localizedDescription)")
             return false
         }
-    }
-
-    private func persistToAttachments(_ urls: [URL]) async -> [String] {
-        var paths: [String] = []
-        for url in urls {
-            if let data = try? Data(contentsOf: url),
-               let stored = try? await repository.attachments.ingestImageData(data) {
-                paths.append(stored.fileURL.path)
-            }
-        }
-        return paths
     }
 
     public func showToast(_ message: String) {

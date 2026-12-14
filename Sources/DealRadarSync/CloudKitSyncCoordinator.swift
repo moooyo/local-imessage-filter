@@ -28,7 +28,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
     private var _subscriberTask: Task<Void, Never>?
     private var _lifecycleGeneration: UInt64 = 0
     private var _onRemoteDealsApplied: (@Sendable ([DealItem]) -> Void)?
-    private var _onRemoteInboxTasksFetched: (@Sendable ([RemoteInboxTask]) -> Void)?
     private var _onStatusChanged: (@Sendable (CloudKitSyncStatus) -> Void)?
     private var _onRemoteWeChatConfigApplied: (@Sendable (WeChatSyncConfig) -> Void)?
 
@@ -36,11 +35,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
     public var onRemoteDealsApplied: (@Sendable ([DealItem]) -> Void)? {
         get { stateLock.withLock { _onRemoteDealsApplied } }
         set { stateLock.withLock { _onRemoteDealsApplied = newValue } }
-    }
-    /// Invoked on Mac when iPhone offloads raw text/screenshots for Mac-side AI analysis.
-    public var onRemoteInboxTasksFetched: (@Sendable ([RemoteInboxTask]) -> Void)? {
-        get { stateLock.withLock { _onRemoteInboxTasksFetched } }
-        set { stateLock.withLock { _onRemoteInboxTasksFetched = newValue } }
     }
     /// Invoked whenever sync status transitions.
     public var onStatusChanged: (@Sendable (CloudKitSyncStatus) -> Void)? {
@@ -135,7 +129,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         await enqueueLocalDirtyDeals()
         await enqueueLocalDirtyMileageAccounts()
         await enqueueLocalDirtyWeChatConfig()
-        await enqueuePendingOutboundInboxTasks()
     }
 
     /// Detaches the repository change subscriber and tears down the active `CKSyncEngine`
@@ -176,8 +169,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                         if origin != .remoteSync {
                             await self.enqueueLocalDirtyWeChatConfig()
                         }
-                    case .outboxEnqueued:
-                        await self.enqueuePendingOutboundInboxTasks()
                     default:
                         break
                     }
@@ -217,86 +208,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         #endif
     }
 
-    /// Registers all queued/uploading persisted outbound `RemoteInboxTask`s from GRDB `outbox_tasks` with `CKSyncEngine`.
-    /// Tasks in `.failed` state remain visible in `SyncHealthProjection` until the user explicitly retries them.
-    public func enqueuePendingOutboundInboxTasks() async {
-        guard let engine = stateLock.withLock({ _syncEngine }) else { return }
-        guard let records = try? await repository.loadOutboxTasks() else { return }
-        let eligible = records.filter { $0.state != .failed && $0.state != .uploaded }
-        guard !eligible.isEmpty else { return }
-        let changes: [CKSyncEngine.PendingRecordZoneChange] = eligible.map {
-            .saveRecord(RemoteInboxCodec.recordID(for: $0.id))
-        }
-        engine.state.add(pendingRecordZoneChanges: changes)
-    }
-
-    /// Resets all failed outbox tasks back to `queued`, re-registers them with `CKSyncEngine`, and triggers sync.
-    public func retryFailedOutboxTasks() async {
-        _ = try? await repository.retryFailedOutboxTasks()
-        await enqueuePendingOutboundInboxTasks()
-        if stateLock.withLock({ _syncEngine }) != nil {
-            await syncNow()
-        }
-    }
-
-    /// Resets a single failed outbox task back to `queued`, re-registers it with `CKSyncEngine`, and triggers sync.
-    public func retryOutboxTask(id: UUID) async {
-        _ = try? await repository.retryOutboxTask(id: id)
-        await enqueuePendingOutboundInboxTasks()
-        if stateLock.withLock({ _syncEngine }) != nil {
-            await syncNow()
-        }
-    }
-
-    /// Persists and enqueues a raw capture task from iPhone to be uploaded to CloudKit and processed by Mac.
-    /// Durable in GRDB (`outbox_tasks` + `outbox_task_attachments`) so offline periods or restarts never drop tasks.
-    public func enqueueRemoteInboxTask(_ task: RemoteInboxTask) async {
-        var attachmentSHAs: [String] = []
-        for path in task.imageFilePaths {
-            let url = URL(fileURLWithPath: path)
-            if let existingSHA = Self.extractSHA256(from: path) {
-                attachmentSHAs.append(existingSHA)
-            } else if FileManager.default.fileExists(atPath: url.path),
-                      let data = try? Data(contentsOf: url),
-                      let stored = try? await repository.attachments.ingestImageData(data) {
-                attachmentSHAs.append(stored.sha256)
-            }
-        }
-
-        let record = OutboxTaskRecord(
-            id: task.id,
-            intent: task.intent.rawValue,
-            targetCampaignID: task.targetCampaignID,
-            rawText: task.rawText,
-            sourceNote: task.sourceNote,
-            state: .queued,
-            attachmentSHAs: attachmentSHAs,
-            createdAt: task.createdAt,
-            updatedAt: Date()
-        )
-        try? await repository.enqueueOutboxTask(record)
-
-        guard let engine = stateLock.withLock({ _syncEngine }) else { return }
-        engine.state.add(pendingRecordZoneChanges: [
-            .saveRecord(RemoteInboxCodec.recordID(for: task.id))
-        ])
-    }
-
-    /// Deletes a completed `RemoteInboxTask` from local outbox and CloudKit after Mac finishes analyzing it.
-    public func deleteRemoteInboxTask(id: UUID) async {
-        try? await repository.deleteOutboxTask(id: id)
-        guard let engine = stateLock.withLock({ _syncEngine }) else { return }
-        engine.state.add(pendingRecordZoneChanges: [
-            .deleteRecord(RemoteInboxCodec.recordID(for: id))
-        ])
-    }
-
-    /// Returns all currently persisted outbound inbox tasks waiting for CloudKit upload.
-    public func pendingOutboundInboxTasks() async -> [RemoteInboxTask] {
-        guard let records = try? await repository.loadOutboxTasks() else { return [] }
-        return records.map(remoteInboxTask(from:))
-    }
-
     /// Triggers an immediate fetch + send cycle plus tombstone and attachment GC maintenance.
     public func syncNow() async {
         let snapshot: (engine: CKSyncEngine?, gen: UInt64) = stateLock.withLock {
@@ -310,7 +221,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         await enqueueLocalDirtyDeals()
         await enqueueLocalDirtyMileageAccounts()
         await enqueueLocalDirtyWeChatConfig()
-        await enqueuePendingOutboundInboxTasks()
         do {
             try await engine.fetchChanges()
             guard stateLock.withLock({ _lifecycleGeneration == snapshot.gen }) else { return }
@@ -345,7 +255,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                 await enqueueLocalDirtyDeals()
                 await enqueueLocalDirtyMileageAccounts()
                 await enqueueLocalDirtyWeChatConfig()
-                await enqueuePendingOutboundInboxTasks()
             case .signOut, .switchAccounts:
                 updateStatus(.unavailable("iCloud 账号已切换或退出登录"))
             @unknown default:
@@ -356,7 +265,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
             var appliedDeals: [DealItem] = []
             var pushBackDealIDs: [UUID] = []
             var pushBackMileageIDs: [UUID] = []
-            var fetchedInboxTasks: [RemoteInboxTask] = []
             for modification in fetched.modifications {
                 let record = modification.record
                 if record.recordType == DealRecordCodec.dealRecordType {
@@ -401,13 +309,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                         }
                     }
                     #endif
-                } else if record.recordType == RemoteInboxCodec.recordType {
-                    if let task = try? await RemoteInboxCodec.decode(
-                        record: record,
-                        attachmentStore: repository.attachments
-                    ), task.state == .pending {
-                        fetchedInboxTasks.append(task)
-                    }
                 }
             }
             for deletion in fetched.deletions {
@@ -441,9 +342,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                     appliedDeals.append(contentsOf: mergeDirectives.map(\.loserTombstone))
                 }
                 onRemoteDealsApplied?(appliedDeals)
-            }
-            if !fetchedInboxTasks.isEmpty {
-                onRemoteInboxTasksFetched?(fetchedInboxTasks)
             }
 
         case .sentRecordZoneChanges(let sent):
@@ -487,8 +385,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                     if !cleared {
                         retryChanges.append(.saveRecord(WeChatConfigRecordCodec.singletonRecordID))
                     }
-                } else if let inboxTaskID = RemoteInboxCodec.taskID(from: savedRecord.recordID) {
-                    try? await repository.deleteOutboxTask(id: inboxTaskID)
                 }
             }
             if !syncedDealHLCs.isEmpty {
@@ -506,19 +402,9 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                 }
             }
 
-            // Resolve concurrent `serverRecordChanged` conflicts deterministically via CRDT merge,
-            // and persist failure details on durable `outbox_tasks` so iPhone offload errors are visible & retryable.
+            // Resolve concurrent `serverRecordChanged` conflicts deterministically via CRDT merge.
             var resolvedDeals: [DealItem] = []
             for failed in sent.failedRecordSaves {
-                if let inboxTaskID = RemoteInboxCodec.taskID(from: failed.record.recordID) {
-                    try? await repository.updateOutboxTaskState(
-                        id: inboxTaskID,
-                        state: .failed,
-                        incrementRetry: true,
-                        lastError: failed.error.localizedDescription
-                    )
-                    continue
-                }
                 #if os(macOS)
                 if failed.error.code == .serverRecordChanged,
                    let serverRecord = failed.error.serverRecord,
@@ -600,28 +486,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
         guard !pending.isEmpty else { return nil }
 
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending) { recordID in
-            if let inboxTaskID = RemoteInboxCodec.taskID(from: recordID) {
-                guard let record = await self.repository.loadOutboxTask(id: inboxTaskID),
-                      record.state != .failed else {
-                    syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
-                    return nil
-                }
-                let task = self.remoteInboxTask(from: record)
-                do {
-                    let ckRecord = try RemoteInboxCodec.encode(task: task)
-                    try? await self.repository.updateOutboxTaskState(id: inboxTaskID, state: .uploading)
-                    return ckRecord
-                } catch {
-                    try? await self.repository.updateOutboxTaskState(
-                        id: inboxTaskID,
-                        state: .failed,
-                        incrementRetry: true,
-                        lastError: error.localizedDescription
-                    )
-                    syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
-                    return nil
-                }
-            }
             if WeChatConfigRecordCodec.isWeChatConfigRecordID(recordID) {
                 #if os(macOS)
                 guard let config = await self.repository.loadWeChatConfigForSyncUpload() else {
@@ -655,30 +519,6 @@ public final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unc
                 previousImageManifest: prevManifest
             )
         }
-    }
-
-    private func remoteInboxTask(from record: OutboxTaskRecord) -> RemoteInboxTask {
-        let intent = SharedInboxTask.Intent(rawValue: record.intent) ?? .importDeal
-        let paths = record.attachmentSHAs.map { repository.attachments.fileURL(for: $0).path }
-        return RemoteInboxTask(
-            id: record.id,
-            createdAt: record.createdAt,
-            intent: intent,
-            targetCampaignID: record.targetCampaignID,
-            rawText: record.rawText,
-            sourceNote: record.sourceNote,
-            imageFilePaths: paths,
-            state: .pending
-        )
-    }
-
-    private static func extractSHA256(from path: String) -> String? {
-        let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-        guard stem.count == 64,
-              stem.unicodeScalars.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else {
-            return nil
-        }
-        return stem
     }
 
     private func updateStatus(_ newStatus: CloudKitSyncStatus) {

@@ -24,8 +24,6 @@ targets:
     entitlements:
       path: DealRadarIOS/DealRadarIOS.entitlements
       properties:
-        com.apple.security.application-groups:
-          - group.com.dealradar.shared
         com.apple.developer.icloud-services:
           - CloudKit
         com.apple.developer.icloud-container-identifiers:
@@ -52,64 +50,8 @@ targets:
         product: DealRadarAI
       - package: DealRadarPackage
         product: DealRadarSync
-      - target: DealRadarShareExtension
-      - target: DealRadarWidgets
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.dealradar.ios
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
-
-  DealRadarShareExtension:
-    type: app-extension
-    platform: iOS
-    sources:
-      - path: DealRadarShareExtension
-    entitlements:
-      path: DealRadarShareExtension/DealRadarShareExtension.entitlements
-      properties:
-        com.apple.security.application-groups:
-          - group.com.dealradar.shared
-    info:
-      path: DealRadarShareExtension/Info.plist
-      properties:
-        CFBundleDisplayName: "存入 DealRadar"
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.share-services
-          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"
-          NSExtensionAttributes:
-            NSExtensionActivationRule:
-              NSExtensionActivationSupportsImageWithMaxCount: 3
-              NSExtensionActivationSupportsWebURLWithMaxCount: 1
-              NSExtensionActivationSupportsText: true
-    dependencies:
-      - package: DealRadarPackage
-        product: DealRadarExtensionKit
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.dealradar.ios.share
-        APPLICATION_EXTENSION_API_ONLY: YES
-
-  DealRadarWidgets:
-    type: app-extension
-    platform: iOS
-    sources:
-      - path: DealRadarWidgets
-    entitlements:
-      path: DealRadarWidgets/DealRadarWidgets.entitlements
-      properties:
-        com.apple.security.application-groups:
-          - group.com.dealradar.shared
-    info:
-      path: DealRadarWidgets/Info.plist
-      properties:
-        CFBundleDisplayName: "DealRadar 小组件"
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.widgetkit-extension
-    dependencies:
-      - package: DealRadarPackage
-        product: DealRadarExtensionKit
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.dealradar.ios.widgets
-        APPLICATION_EXTENSION_API_ONLY: YES

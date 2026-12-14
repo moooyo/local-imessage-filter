@@ -400,13 +400,11 @@ struct DealRadarPhase1AStorageTests {
         let softDeletedDealTombstoneAtt = try await store.ingestImageData(try makePNGData(width: 100, height: 100, r: 20, g: 20, b: 20), now: t0)
         let removedFromDealAtt = try await store.ingestImageData(try makePNGData(width: 100, height: 100, r: 30, g: 30, b: 30), now: t0)
         let actionEntryAtt = try await store.ingestImageData(try makePNGData(width: 100, height: 100, r: 40, g: 40, b: 40), now: t0)
-        let outboxAtt = try await store.ingestImageData(try makePNGData(width: 100, height: 100, r: 50, g: 50, b: 50), now: t0)
         let scanLogAtt = try await store.ingestImageData(try makePNGData(width: 100, height: 100, r: 60, g: 60, b: 60), now: t0)
         let unreferencedAtt = try await store.ingestImageData(try makePNGData(width: 100, height: 100, r: 70, g: 70, b: 70), now: t0)
 
         let liveDealID = UUID()
         let tombstoneDealID = UUID()
-        let outboxID = UUID()
         let scanLogID = UUID()
 
         try await container.dbPool.write { db in
@@ -442,9 +440,6 @@ struct DealRadarPhase1AStorageTests {
             try DealAttachmentRow(dealID: liveDealID, attachmentSHA256: removedFromDealAtt.sha256, isDeleted: true, hlcTimestamp: "0000000003-0000-mac").insert(db)
             // Active action_entry QR attachment
             try ActionEntryRow(dealID: liveDealID, kind: "qrCode", label: "二维码", value: "https://example.com", attachmentSHA256: actionEntryAtt.sha256, hlcTimestamp: "0000000004-0000-mac").insert(db)
-            // Queued outbox task attachment
-            try OutboxTaskRow(id: outboxID, intent: "import_deal", rawText: "离线截图", state: "queued").insert(db)
-            try OutboxTaskAttachmentRow(taskID: outboxID, attachmentSHA256: outboxAtt.sha256).insert(db)
             // Retained failed scan log attachment
             try ScanLogRow(id: scanLogID, sourceKind: "manualImage", outcome: "failed").insert(db)
             try ScanLogAttachmentRow(scanLogID: scanLogID, attachmentSHA256: scanLogAtt.sha256).insert(db)
@@ -474,7 +469,6 @@ struct DealRadarPhase1AStorageTests {
         #expect(FileManager.default.fileExists(atPath: liveDealAtt.fileURL.path))
         #expect(FileManager.default.fileExists(atPath: softDeletedDealTombstoneAtt.fileURL.path))
         #expect(FileManager.default.fileExists(atPath: actionEntryAtt.fileURL.path))
-        #expect(FileManager.default.fileExists(atPath: outboxAtt.fileURL.path))
         #expect(FileManager.default.fileExists(atPath: scanLogAtt.fileURL.path))
 
         #expect(!FileManager.default.fileExists(atPath: first.fileURL.path))
@@ -482,12 +476,7 @@ struct DealRadarPhase1AStorageTests {
         #expect(!FileManager.default.fileExists(atPath: unreferencedAtt.fileURL.path))
         #expect(!FileManager.default.fileExists(atPath: orphanURL.path))
 
-        // Verify ON DELETE RESTRICT protects attachments still referenced by outbox_task_attachments / scan_log_attachments / action_entries.
-        await #expect(throws: DatabaseError.self) {
-            try await container.dbPool.write { db in
-                try db.execute(sql: "DELETE FROM attachments WHERE sha256 = ?", arguments: [outboxAtt.sha256])
-            }
-        }
+        // Verify ON DELETE RESTRICT protects attachments still referenced by scan_log_attachments / action_entries.
         await #expect(throws: DatabaseError.self) {
             try await container.dbPool.write { db in
                 try db.execute(sql: "DELETE FROM attachments WHERE sha256 = ?", arguments: [scanLogAtt.sha256])

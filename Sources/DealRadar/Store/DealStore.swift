@@ -274,11 +274,6 @@ public final class DealStore {
                 self?.cloudKitSyncStatus = newStatus
             }
         }
-        self.syncCoordinator.onRemoteInboxTasksFetched = { [weak self] tasks in
-            Task { @MainActor [weak self] in
-                await self?.processRemoteInboxTasksFromPhone(tasks)
-            }
-        }
         self.syncCoordinator.onRemoteWeChatConfigApplied = { [weak self] syncedConfig in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -554,60 +549,6 @@ public final class DealStore {
         }
     }
 
-    private func processRemoteInboxTasksFromPhone(_ tasks: [RemoteInboxTask]) async {
-        for task in tasks where task.state == .pending {
-            let imageURLs = task.imageFilePaths.map { URL(fileURLWithPath: $0) }
-            let shouldDeleteRemoteTask: Bool
-            switch task.intent {
-            case .importDeal:
-                shouldDeleteRemoteTask = await ingestRemoteInboxTaskSilently(task, imageURLs: imageURLs)
-            case .updateCampaignProgress:
-                if let rawTargetID = task.targetCampaignID {
-                    let canonicalTargetID = await repository.resolveCanonicalDealID(for: rawTargetID)
-                    let result = await updateCampaignProgressFromInput(canonicalTargetID, text: task.rawText, imageURLs: imageURLs)
-                    if case .success = result {
-                        shouldDeleteRemoteTask = true
-                    } else {
-                        shouldDeleteRemoteTask = false
-                    }
-                } else {
-                    shouldDeleteRemoteTask = await ingestRemoteInboxTaskSilently(task, imageURLs: imageURLs)
-                }
-            }
-            if shouldDeleteRemoteTask {
-                await syncCoordinator.deleteRemoteInboxTask(id: task.id)
-            }
-        }
-    }
-
-    /// Processes a phone-offloaded deal via the unified `IngestionEngine` using `.remoteInbox`
-    /// (`.mergeIntoExisting`, zero duplicate drop, zero desktop navigation hijack).
-    private func ingestRemoteInboxTaskSilently(_ task: RemoteInboxTask, imageURLs: [URL]) async -> Bool {
-        let sourceKind: SourceKind = imageURLs.isEmpty ? .manualPaste : .manualImage
-        let envelope = RawIngestEnvelope(
-            sender: task.sourceNote.isEmpty ? "iPhone 分享" : task.sourceNote,
-            text: task.rawText,
-            imageURLs: imageURLs,
-            receivedAt: task.createdAt,
-            sourceKind: sourceKind,
-            sourceMessageID: "remote-inbox:\(task.id.uuidString)",
-            sourceNote: task.sourceNote
-        )
-        do {
-            let outcome = try await ingestionEngine.ingest(
-                envelope,
-                settings: settings,
-                options: .remoteInbox
-            )
-            let savedTotal = outcome.insertedDeals.count + outcome.mergedDeals.count
-            if savedTotal > 0 {
-                showToast("已接收并处理 iPhone 分享的 \(savedTotal) 条优惠")
-            }
-            return true
-        } catch {
-            return false
-        }
-    }
 
     private func startCloudKitSyncIfPossible(showErrorToast: Bool) {
         cloudKitStartTask?.cancel()

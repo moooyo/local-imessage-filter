@@ -68,46 +68,4 @@ public enum DealRepositorySubscribers {
             }
         }
     }
-
-    /// Writes `widget-snapshot.json` atomically into the target URL (e.g., iOS shared App Group container)
-    /// whenever deals or campaign progress change, debounced so bulk syncs coalesce cleanly.
-    public static func startWidgetSnapshotSubscriber(
-        repository: DealRepository,
-        snapshotURL: URL,
-        debounceNanoseconds: UInt64 = 250_000_000,
-        sortOrderProvider: @escaping @Sendable () -> DealSortOrder = { .newest },
-        onSnapshotWritten: (@Sendable () -> Void)? = nil
-    ) -> Task<Void, Never> {
-        // Register continuation synchronously BEFORE spawning the consumer Task (zero startup race).
-        let stream = repository.changes()
-        return Task {
-            var pendingTask: Task<Void, Never>?
-            for await change in stream {
-                if Task.isCancelled { break }
-                switch change {
-                case .dealsUpserted, .dealsSoftDeleted, .progressUpdated, .mileageAccountsChanged:
-                    pendingTask?.cancel()
-                    pendingTask = Task {
-                        if debounceNanoseconds > 0 {
-                            try? await Task.sleep(nanoseconds: debounceNanoseconds)
-                        }
-                        guard !Task.isCancelled else { return }
-                        if let deals = try? await repository.loadAllDeals() {
-                            let mileage = (try? await repository.loadMileageAccounts()) ?? []
-                            let snapshot = WidgetSnapshotStore.buildSnapshot(
-                                from: deals,
-                                mileageAccounts: mileage,
-                                sortOrder: sortOrderProvider()
-                            )
-                            try? WidgetSnapshotStore.write(snapshot, to: snapshotURL)
-                            onSnapshotWritten?()
-                        }
-                    }
-                default:
-                    break
-                }
-            }
-            pendingTask?.cancel()
-        }
-    }
 }
