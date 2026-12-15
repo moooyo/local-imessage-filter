@@ -1,6 +1,6 @@
 # Lean Resolver V1.2 — from observations to business intents
 
-**Historical design · Lean Resolver V1.2 with AI V4 · 2026-12-15.** Use the [recognition handoff](../ARCHITECTURE.md#recognition-handoff) instead of a central resolver. The probes remain useful business examples. · [Analysis](AIAnalysis.md) · [Business writer](State.md#command-contract) · [Acceptance](../product/Acceptance.md)
+**Historical design · Lean Resolver V1.2 with AI V4 · 2026-12-15.** Use the [recognition handoff](../ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh) instead of a central resolver. The probes remain useful business examples. · [Analysis](AIAnalysis.md) · [Business writer](State.md#command-contract) · [Acceptance](../product/Acceptance.md)
 
 The resolver answers **what can this observation support, and for which target?** It proposes an operation; it cannot declare a write successful. One message can justify several independent operations and leave other questions open.
 

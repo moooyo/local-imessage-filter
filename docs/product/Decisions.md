@@ -12,7 +12,7 @@ Baseline 1.0 contains **62 primary decisions and four binding conflict rulings**
 | A2 | Bank-level absence, product-level uncertainty | [Personal fit](Discovery.md#personal-profile-and-eligibility) | [S02](Acceptance.md#s02): Initialization changes the meaning of absence; two cards cannot jointly satisfy a single-card condition. |
 | A3 | Track confirmed personal enrollment | [Enrollment](Participation.md#enrollment-and-personal-evidence) | [S04](Acceptance.md#s04): Start once from a clear receipt, not from an invitation or an ambiguous forward. Respect explicit stops. |
 | A4 | Update relevant information as it arrives; interpret group shares per sender | [Community intelligence](Discovery.md#conversations-and-community-intelligence) | [S03](Acceptance.md#s03): Combine one sender's parts, never different participants' fragments. Update an unopened, unfollowed guide from an attributable correction without a promotional alert. |
-| A5 | Direct edits, text corrections and scoped memory | [Corrections](Records.md#correction-and-review) | [S14](Acceptance.md#s14): Preview a Mac interpretation before changing protected fields. |
+| A5 | Direct edits and previewed text corrections | [Corrections](Records.md#correction-and-review) | [S14](Acceptance.md#s14): Preview a Mac interpretation before changing protected fields. |
 | A6 | Local text search, filters and optional AI questions | [Search](Experience.md#search-and-questions) | [S19](Acceptance.md#s19): Offline lookup works; an explicit answer links to evidence and changes nothing. |
 | A7 | Lightweight iPhone creation | [Manual creation](Experience.md#import-and-manual-creation) | [S16](Acceptance.md#s16): A new record with an attachment survives offline restart. |
 | A8 | Mac-only AI material import | [Import](Experience.md#import-and-manual-creation) | [S16](Acceptance.md#s16): Phone attachments neither run inference nor enqueue extraction on Mac. |
@@ -76,7 +76,7 @@ Baseline 1.0 contains **62 primary decisions and four binding conflict rulings**
 | ID | Decision | Governing section | Acceptance check |
 |---|---|---|---|
 | F1 | 7 daily + 4 weekly snapshots, manual copies and pre-restore safety copy | [Backup](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Retained snapshots restore cleanly; full replace always takes a safety snapshot first. |
-| F2 | Single-library SQLite + hard-linked attachment snapshots | [Layers](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Consistent whole-library backup excluding runtime credentials and regenerable caches. |
+| F2 | Single-library SQLite + hard-linked attachment snapshots | [Backup scope](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Consistent whole-library backup excluding runtime credentials and regenerable caches. |
 | F3 | Local snapshots with optional external mirror | [Destinations](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): External folder/NAS unavailability never blocks local backups. |
 | F4 | Read-only preview, merge or full replace restore | [Restore](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Preview counts, merge without resurrecting purged items, or replace safely with relaunch. |
 | F5 | No export expansion | [Export](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Existing JSON and Markdown remain separate from restorable backups. |

@@ -2,7 +2,7 @@
 
 [Architecture](../ARCHITECTURE.md) · [PRD decision register](../product/Decisions.md) · [Acceptance catalog](../product/Acceptance.md)
 
-> **Earlier sequencing study.** Use the [application delivery checks](../ARCHITECTURE.md#delivery-and-operating-checks) and [AI delivery sequence](../AI_ARCHITECTURE.md#verification-and-delivery) for new work. References to V4 and Resolver below describe the previous proposal.
+> **Earlier sequencing study.** Use the [build plan verification](../ARCHITECTURE.md#7-ui-binding--implementation-plan) and [AI verification baseline](../AI_ARCHITECTURE.md#8-verification--empirical-4b-baseline) for new work. References to V4 and Resolver below describe the previous proposal.
 
 ## Starting point
 
