@@ -49,7 +49,7 @@ Package.swift (swift-tools-version: 6.2 · macOS 26 / iOS 26 · GRDB 7)
 │   │   └── AttachmentStore.swift     # Content-addressed attachments/<sha256>.<ext> (atomic temp+rename)
 │   ├── Sync/
 │   │   ├── SyncTransport.swift       # 3-method protocol: upload / list / download
-│   │   ├── SyncEngine.swift          # Per-origin append-only ops/mac_<seq>.json & ops/iphone_<seq>.json pull/push
+│   │   ├── SyncEngine.swift          # Per-origin append-only ops/<role>_<deviceId>_<seq>.json pull/push
 │   │   └── CloudKitTransport.swift / WebDAVTransport.swift  # Single active backend (or Off)
 │   ├── Notifications/
 │   │   └── NotificationReconciler.swift # Stable-ID UNUserNotificationCenter diff (enforces Q1 & Q2)
@@ -108,26 +108,28 @@ public struct CivilDate: Codable, Hashable, Comparable, Sendable {
 ### 3.2 DDL for the 8 Tables + FTS5
 
 ```sql
--- 1. Authorized inputs, host-assigned B1/QR1 anchors, and durable processing status
+-- 1. Authorized inputs, host-assigned B1/QR1 anchors, and dual-lane processing status
 CREATE TABLE sources (
-    id                TEXT PRIMARY KEY,
-    kind              TEXT NOT NULL,     -- messages | wx_group | wx_official | manual | poster
-    stream_key        TEXT NOT NULL,     -- account/group/chat namespace for cursor & revocation
-    upstream_id       TEXT,              -- upstream message/article ID for capture dedup
-    sender_id         TEXT,              -- stable sender ID (hard isolation key for wx_group)
-    received_at       TEXT NOT NULL,     -- ISO-8601 UTC instant
-    source_timezone   TEXT NOT NULL,     -- IANA zone e.g. Asia/Shanghai
-    status            TEXT NOT NULL,     -- pending | done | failed
-    failure_reason    TEXT,
-    raw_text          TEXT NOT NULL DEFAULT '',
-    blocks_json       TEXT NOT NULL DEFAULT '[]', -- [{"id":"B1","author":"...","quoted":false,"text":"..."}]
-    vision_qrs_json   TEXT NOT NULL DEFAULT '[]', -- [{"id":"QR1","payload":"...","bbox":[x,y,w,h]}]
-    asset_hashes_json TEXT NOT NULL DEFAULT '[]', -- ["<sha256>.png"]
-    created_at        TEXT NOT NULL,
-    updated_at        TEXT NOT NULL,
+    id                 TEXT PRIMARY KEY,
+    kind               TEXT NOT NULL,     -- messages | wx_group | wx_official | manual | poster
+    stream_key         TEXT NOT NULL,     -- account/group/chat namespace for cursor & revocation
+    upstream_id        TEXT,              -- upstream message/article ID for capture dedup
+    sender_id          TEXT,              -- stable sender ID (hard isolation key for wx_group)
+    received_at        TEXT NOT NULL,     -- ISO-8601 UTC instant
+    source_timezone    TEXT NOT NULL,     -- IANA zone e.g. Asia/Shanghai
+    discover_status    TEXT NOT NULL DEFAULT 'pending', -- pending | done | failed | skipped
+    fact_status        TEXT NOT NULL DEFAULT 'pending', -- pending | done | failed | skipped
+    failure_reason     TEXT,
+    raw_text           TEXT NOT NULL DEFAULT '',
+    blocks_json        TEXT NOT NULL DEFAULT '[]', -- [{"id":"B1","author":"...","quoted":false,"text":"..."}]
+    vision_qrs_json    TEXT NOT NULL DEFAULT '[]', -- [{"id":"QR1","payload":"...","bbox":[x,y,w,h]}]
+    asset_hashes_json  TEXT NOT NULL DEFAULT '[]', -- ["<sha256>.png"]
+    pending_facts_json TEXT NOT NULL DEFAULT '[]', -- Unresolved/ambiguous personal receipts awaiting disambiguation
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
     UNIQUE(stream_key, upstream_id)
 );
-CREATE INDEX idx_sources_status ON sources(status, received_at DESC);
+CREATE INDEX idx_sources_pending ON sources(discover_status, fact_status, received_at DESC);
 
 -- 2. UI-first discoverable offers (5 categories) + structured rules + on-demand Wiki
 CREATE TABLE offers (
@@ -144,6 +146,7 @@ CREATE TABLE offers (
     -- Pass 2 & host-managed structured fields
     entries_json          TEXT NOT NULL DEFAULT '[]', -- Deduplicated [OfferEntry]: url/passphrase/qr, primary sorted first
     rules_json            TEXT NOT NULL DEFAULT '{}', -- OfferRules: enrollmentMode, tiers, validWeekdays, periodQuota, fitPredicate
+    evidence_json         TEXT NOT NULL DEFAULT '[]', -- Block/QR provenance & attributed community tips [{"sourceId","block","kind","note"}]
     wiki_markdown         TEXT,
     wiki_stale            INTEGER NOT NULL DEFAULT 0,
     -- Identity, user protections, attention & 30-day trash
@@ -155,16 +158,19 @@ CREATE TABLE offers (
     is_favorite           INTEGER NOT NULL DEFAULT 0,
     published_at          TEXT NOT NULL,
     deleted_at            TEXT,          -- non-null => 30-day trash
+    purged_at             TEXT,          -- non-null => permanently purged stub (content cleared; blocks stale replay resurrection)
     created_at            TEXT NOT NULL,
     updated_at            TEXT NOT NULL
 );
-CREATE INDEX idx_offers_feed ON offers(deleted_at, follow_state, category, published_at DESC);
-CREATE INDEX idx_offers_issuer ON offers(deleted_at, issuer);
+CREATE INDEX idx_offers_feed ON offers(deleted_at, purged_at, follow_state, category, published_at DESC);
+CREATE INDEX idx_offers_issuer ON offers(deleted_at, purged_at, issuer);
 
--- Derived local full-text search index (rebuildable from offers at any time)
+-- Derived local full-text search index (trigram tokenizer for CJK substring search;
+-- 1-2 char queries fall back to LIKE on issuer/title; rebuildable from offers at any time)
 CREATE VIRTUAL TABLE offers_fts USING fts5(
     offer_id UNINDEXED,
-    issuer, title, benefit, path, wiki_markdown
+    issuer, title, benefit, path, wiki_markdown,
+    tokenize = 'trigram'
 );
 
 -- 3. Personal catalog (cards, accounts, memberships, regions, interest rules)
@@ -193,18 +199,21 @@ CREATE TABLE participations (
     enrollment_state   TEXT NOT NULL DEFAULT 'not_enrolled', -- not_enrolled | enrolled | skipped | stopped
     tracking_enabled   INTEGER NOT NULL DEFAULT 0,
     reminder_level     TEXT NOT NULL DEFAULT 'normal',       -- off | normal | priority | must_grab
-    quota_used_count   INTEGER NOT NULL DEFAULT 0,           -- drives dot counters e.g. BoC Pay 1/2
+    quota_use_ids_json TEXT NOT NULL DEFAULT '[]',           -- Set of unique use op_ids (len = count, e.g. BoC Pay 1/2; safe under offline merge)
     source_ids_json    TEXT NOT NULL DEFAULT '[]',
-    updated_at         TEXT NOT NULL,
-    UNIQUE(offer_id, period_key, subject_holding_id)
+    updated_at         TEXT NOT NULL
 );
+-- COALESCE prevents SQLite NULL != NULL from allowing duplicate customer-level participations
+CREATE UNIQUE INDEX idx_participations_scope
+    ON participations(offer_id, period_key, COALESCE(subject_holding_id, ''));
 
 -- 5. Exact integer progress ledger (cutoff-ordered; never overwritten by older official notices)
 CREATE TABLE progress_logs (
     id               TEXT PRIMARY KEY,
     participation_id TEXT NOT NULL REFERENCES participations(id) ON DELETE CASCADE,
+    goal_key         TEXT NOT NULL DEFAULT 'default', -- distinguishes multi-tier / multi-goal targets
     kind             TEXT NOT NULL, -- total | delta | remaining_gap | achieved
-    minor_units      INTEGER NOT NULL,
+    minor_units      INTEGER,       -- nullable so kind='achieved' never fabricates a numeric spend
     scale            INTEGER NOT NULL DEFAULT 0,
     unit             TEXT NOT NULL, -- cny | usd | hkd | count | points | miles | percent
     cutoff_at        TEXT NOT NULL, -- data-as-of instant (ISO-8601 UTC)
@@ -214,7 +223,7 @@ CREATE TABLE progress_logs (
     superseded_by_id TEXT,
     created_at       TEXT NOT NULL
 );
-CREATE INDEX idx_progress_part ON progress_logs(participation_id, cutoff_at DESC);
+CREATE INDEX idx_progress_part ON progress_logs(participation_id, goal_key, cutoff_at DESC);
 
 -- 6. Benefits wallet (6 families; independent of Discovery)
 CREATE TABLE entitlements (
@@ -229,14 +238,16 @@ CREATE TABLE entitlements (
     linked_offer_id         TEXT REFERENCES offers(id) ON DELETE SET NULL,
     expires_at              TEXT,          -- nullable civil date or ISO instant
     reset_rule_json         TEXT,          -- nullable e.g. {"period":"yearly","month":1,"day":1,"carryoverMax":1}
-    state                   TEXT NOT NULL DEFAULT 'available', -- available | used | expired | claimable | disputed
+    buckets_json            TEXT NOT NULL DEFAULT '[]', -- optional expiry/carryover/miles batches [{"label","minorUnits","scale","unit","expiresAt"}]
+    state                   TEXT NOT NULL DEFAULT 'available', -- promised | claimable | available | used | expired | disputed
     muted                   INTEGER NOT NULL DEFAULT 0,        -- independent mute (Q1)
     source_ids_json         TEXT NOT NULL DEFAULT '[]',
     deleted_at              TEXT,
+    purged_at               TEXT,          -- non-null => permanently purged stub (blocks stale replay resurrection)
     created_at              TEXT NOT NULL,
     updated_at              TEXT NOT NULL
 );
-CREATE INDEX idx_entitlements_active ON entitlements(deleted_at, state, expires_at);
+CREATE INDEX idx_entitlements_active ON entitlements(deleted_at, purged_at, state, expires_at);
 
 -- 7. Entitlement balance / usage ledger (corroboration + Q4 conflict tracking)
 CREATE TABLE entitlement_logs (
@@ -282,12 +293,19 @@ public struct OfferEntry: Codable, Hashable, Sendable {
     public let qrAssetHash: String?      // optional cropped visual image for non-URL mini-program codes
 }
 
+public struct DropSchedule: Codable, Hashable, Sendable {
+    public let cadence: DropCadence      // .daily | .weekly | .monthly | .oneTime
+    public let hour: Int                 // 0...23 in governing timezone
+    public let minute: Int               // 0...59
+    public let timezone: String          // IANA zone e.g. "Asia/Shanghai"
+}
+
 public struct OfferRules: Codable, Hashable, Sendable {
     public var enrollmentMode: EnrollmentMode?     // .manual | .auto | .none | .unknown
     public var paymentChannel: String?             // e.g. "BoC Pay 扫码支付"
     public var validWeekdays: [Int]?               // 1=Mon ... 7=Sun, e.g. [5, 6, 7]
     public var periodQuota: PeriodQuota?           // {count: 2, period: .monthly, resetDay: 1}
-    public var dropSchedule: String?               // e.g. "daily 10:00"
+    public var dropSchedule: DropSchedule?         // structured hour/minute/timezone (avoids freeform string parsing)
     public var tiers: [SpendTier]?                 // [{threshold: ScaledQuantity, reward: String, highestOnly: Bool}]
     public var fitPredicate: FitPredicate?         // AND/OR/NOT over bank, cardType, tier, network, region, invited
 }
@@ -305,19 +323,19 @@ public struct OfferRules: Codable, Hashable, Sendable {
 ### 4.1 Single Serialized `LibraryWriter` Actor
 Every local mutation (UI button, AI proposal, notification action, sync import, selective undo) calls one typed method on `LibraryWriter`:
 
-- **Sources & Offers:** `captureSource`, `markSourceStatus`, `commitDiscoveredOffers`, `linkOffers` (reversible merge), `splitOffer` (records protected split), `updateOfferFields` (sets `protected_fields_json`), `markWikiStale`, `commitWiki`, `setFollowState`, `softDeleteOffer` / `restoreOffer`.
-- **Participation & Progress:** `confirmEnrollment`, `setReminderLevel`, `incrementPeriodQuota`, `recordProgressObservation`.
-- **Benefits Wallet:** `grantEntitlements` (creates N distinct instances for quantity N), `recordEntitlementUse` (with optional corroboration), `recordBalanceCheckpoint`, `resolveQuotaConflict`.
+- **Sources & Offers:** `captureSource`, `markSourceLaneStatus` (updates `discover_status` or `fact_status` independently), `commitDiscoveredOffers`, `linkOffers` (reversible merge), `splitOffer` (records protected split), `updateOfferFields` (sets `protected_fields_json`), `markWikiStale`, `commitWiki`, `setFollowState`, `softDeleteOffer` / `restoreOffer` / `purgeExpiredTrash` (clears content and sets `purged_at`).
+- **Participation & Progress:** `confirmEnrollment`, `setReminderLevel`, `recordPeriodQuotaUse` (appends unique `op_id` to `quota_use_ids_json`), `recordProgressObservation`.
+- **Benefits Wallet:** `grantEntitlements` (creates N distinct instances for quantity N, or `.promised` / `.claimable` pending entries), `recordEntitlementUse` (with optional corroboration), `recordBalanceCheckpoint`, `resolveQuotaConflict`.
 - **Control:** `applyRemoteSyncOp` (idempotent by `op_id`), `undoOperation(opID)` (compensates only fields whose current value still matches what `opID` wrote).
 
-**Transaction rule:** Never hold a GRDB write transaction during HTTP calls, Vision analysis or file I/O. Every write commits business tables + `offers_fts` update + `sync_ops` row atomically.
+**Transaction rule:** Never hold a GRDB write transaction during HTTP calls, Vision analysis or file I/O. Every business write commits domain tables + `offers_fts` update + `sync_ops` row atomically; local-only source capture/lane status updates do not emit `sync_ops`.
 
 ### 4.2 Pure Swift `EvidenceGuard` (~150 Lines)
 Every AI-originated mutation passes through `EvidenceGuard.validate(proposal, source, existingState)` before calling `LibraryWriter`:
 
-1. **Source authority:** If `source.kind == .wxGroup`, reject any personal `confirmed` mutation (`enrollment`, `achievement`, `progress`, `award_delivered`, `claim_unlocked`, `usage`, `balance_checkpoint`). Permit only `community_report` (`attributed_other`) or public `Discover` offers from a single sender.
+1. **Source authority:** If `source.kind == .wxGroup`, reject any personal `confirmed` mutation (`enrollment`, `achievement`, `progress`, `award_delivered`, `claim_unlocked`, `usage`, `balance_checkpoint`). Permit only `community_report` (`attributed_other`, appended to `offers.evidence_json`) or public `Discover` offers from a single sender.
 2. **Negation / failure safety:** If `polarity == .negatedOrFailed`, forbid confirming enrollment, marking goal achieved, issuing vouchers or cancelling reminders.
-3. **Future vs actual payout:** `award_promised` (`expected_future`) and `claim_unlocked` can never call `grantEntitlements` as delivered/available vouchers; `claim_unlocked` creates a `recurring_claim_right` / `claimable` item only.
+3. **Future vs actual payout:** `award_promised` (`expected_future`) and `claim_unlocked` can never grant delivered/available vouchers; `award_promised` records a `state = 'promised'` entry and `claim_unlocked` records a `recurring_claim_right` / `state = 'claimable'` item only.
 4. **Non-economic notices:** Ordinary spend alerts, refunds, bills, OTPs and service reservations (`预约确认` / `邀请评价`) never write `progress_logs` or debit `entitlement_logs`.
 5. **Anchor & scope check:** Require a valid host-assigned `B1`/`QR1` reference belonging to `source`, non-empty subject, and valid numeric scale/unit; forbid promoting `follow` / `support` / `referral` / `reference` / ambiguous (`ownerOffer == "NONE"`) QRs into `entries_json`.
 6. **User protection & split guard:** Never overwrite any field listed in `protected_fields_json`, never auto-merge IDs listed in `split_from_ids_json`, and never resurrect an explicitly stopped participation from a public promo.
@@ -337,7 +355,7 @@ Every AI-originated mutation passes through `EvidenceGuard.validate(proposal, so
 Full prompt contracts, JSON schemas and benchmark scores live in [AI_ARCHITECTURE.md](AI_ARCHITECTURE.md). Runtime orchestration follows this exact sequence:
 
 1. **Acquisition (`SourceAdapter`):**
-   - `MessagesAdapter` pages full authorized `chat.db` (unknown senders & filtered folders included), persisting raw records to `sources(status = 'pending')` and advancing the cursor in the same transaction.
+   - `MessagesAdapter` pages full authorized `chat.db` (unknown senders & filtered folders included), persisting raw records to `sources` (`discover_status = 'pending'`, `fact_status = 'pending'`) and advancing the cursor in the same transaction.
    - `WxDBAdapter` pulls only explicitly selected groups and official accounts, tagging each request with `selectionGeneration`; revoking a stream cancels queued work immediately.
 2. **Material Preparation:**
    - `SenderWindowBuilder` groups `wx_group` messages strictly by `(account, group, stable_sender_id)` in Swift **before** inference (coalescing short bursts with bounded idle/span limits; never mixing interleaved senders or quoted speakers).
@@ -368,18 +386,19 @@ public protocol SyncTransport: Sendable {
 ```
 
 - **Remote namespace layout:**
-  - `ops/mac_000001.json`, `ops/mac_000002.json`, ... (written **only** by Mac)
-  - `ops/iphone_000001.json`, `ops/iphone_000002.json`, ... (written **only** by iPhone)
+  - `ops/mac_<deviceId>_000001.json`, `ops/mac_<deviceId>_000002.json`, ... (written **only** by this Mac install; short random `deviceId` prevents filename collisions after reinstall or device replacement)
+  - `ops/iphone_<deviceId>_000001.json`, `ops/iphone_<deviceId>_000002.json`, ... (written **only** by this iPhone install)
   - `assets/<sha256>.<ext>` (immutable content-addressed attachments; Mac uploads active credentials/entries first, iPhone fetches historical posters on demand)
+- **Business-only sync scope:** Only business-table mutations (`offers`, `holdings`, `participations`, `progress_logs`, `entitlements`, `entitlement_logs`) and referenced source excerpts/assets enter `sync_ops`; bulk raw/noise `sources` rows stay local on Mac.
 - **Push & pull loop:** On local commit, foreground or periodic timer:
-  1. Upload local `sync_ops` batches with `seq > last_uploaded_seq` as an immutable file `ops/<device>_<next_seq>.json`.
-  2. List peer prefix `ops/<peer>_`, download files with `seq > peer_last_seq`, and pass each operation to `LibraryWriter.applyRemoteSyncOp` (idempotent via `op_id` PK).
+  1. Upload local `sync_ops` batches with `seq > last_uploaded_seq` as an immutable file `ops/<role>_<deviceId>_<next_seq>.json`.
+  2. List peer prefix `ops/<peer_role>_`, download any filename **not yet in the local `applied_peer_files` set** (avoiding skipped files if remote listing is eventually consistent), and pass each operation to `LibraryWriter.applyRemoteSyncOp` (idempotent via `op_id` PK).
 - **Deterministic conflict resolution:**
-  - Different fields or distinct ops: both apply.
+  - Different fields, distinct quota uses (`quota_use_ids_json` set union) or distinct ops: both apply.
   - Protected user edit vs AI update: protected field wins.
   - Concurrent progress totals: newer `cutoff_at` wins.
   - Concurrent voucher/pool uses: both retained; corroborated official receipt links via `corroborates_log_id`; competing last-visit offline uses set `conflict_flag = 1` (Q4).
-  - Deletion vs older edit: `deleted_at` wins unless explicitly restored.
+  - Deletion / purge vs older edit: `deleted_at` and `purged_at` stubs win unless explicitly restored.
 - **Switching backend:** Take a local backup, change transport settings, upload a fresh Mac baseline snapshot and re-pair iPhone (replaying any unsent local `sync_ops`).
 
 ### 6.2 Snapshot Backups (`SnapshotBackupManager`, Mac)

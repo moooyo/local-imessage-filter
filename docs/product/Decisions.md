@@ -30,7 +30,7 @@ Baseline 1.0 contains **62 primary decisions and four binding conflict rulings**
 | B4 | Preserve business originals on Mac | [Retention](Records.md#retention-and-deletion) | [S08](Acceptance.md#s08): A shared poster survives deletion of one reference and restores at original quality. |
 | B5 | Sync structured records and prioritize active assets on iPhone | [Retention](Records.md#retention-and-deletion) | [S08](Acceptance.md#s08): Active codes work offline where supported; cache eviction does not remove master copies. |
 | B6 | Provide 30-day trash | [Deletion](Records.md#retention-and-deletion) | [S09](Acceptance.md#s09): Restore before purge, propagate deletion and restoration, and preserve independent rights. |
-| B7 | Separate routine logs, developer capture and evaluation | [Retention](Records.md#retention-and-deletion) | [S10](Acceptance.md#s10): Routine details expire after 30 days without erasing scan receipts or unresolved work. |
+| B7 | Lightweight local diagnostics and separate eval fixtures | [Retention](Records.md#retention-and-deletion) | [S10](Acceptance.md#s10): Keep per-source status and optional debug toggle locally; keep evaluation fixtures outside the live DB. |
 
 ## C — Notifications
 
@@ -51,12 +51,12 @@ Baseline 1.0 contains **62 primary decisions and four binding conflict rulings**
 
 | ID | Decision | Governing section | Acceptance check |
 |---|---|---|---|
-| D1 | Protect corrections by intent and field | [Field authority](Records.md#correction-and-review) | [S14](Acceptance.md#s14): Future public terms do not overwrite a personal agreement or fixed note. |
-| D2 | Maintain seven scopes of correction memory | [Memory](Records.md#correction-and-review) | [S14](Acceptance.md#s14): Explicit distinctions survive provider changes; advisory mistakes are not universal rules. |
-| D3 | Validate in isolation before applying changes by impact | [Reanalysis](Records.md#correction-and-review) | [S15](Acceptance.md#s15): Shadow work produces no live effects, stale preview cannot erase a newer use. |
+| D1 | Protect edited fields against AI overwrite | [Field authority](Records.md#correction-and-review) | [S14](Acceptance.md#s14): Later public terms do not overwrite user-edited fields or fixed notes. |
+| D2 | Persist user constraints directly on records | [Memory](Records.md#correction-and-review) | [S14](Acceptance.md#s14): Protected fields and explicit splits survive prompt/model changes without a separate memory subsystem. |
+| D3 | On-demand reanalysis honoring protections | [Reanalysis](Records.md#correction-and-review) | [S15](Acceptance.md#s15): Rerun selected records while preserving protected fields and confirming rule overwrites. |
 | D4 | Merge confirmed matches, separate distinct records, group uncertainty | [Identity](Discovery.md#identity-and-consolidation) | [S14](Acceptance.md#s14): A user split survives reanalysis without duplicating progress or grants. |
-| D5 | Prioritize review by real impact | [Review](Records.md#correction-and-review) | [S14](Acceptance.md#s14): Actionable ambiguity can escalate and resolve; harmless gaps stay out of pending tasks. |
-| D6 | Object and global history with selective undo | [History](Records.md#correction-and-review) | [S15](Acceptance.md#s15): Undo a field, action or batch while retaining subsequent independent facts. |
+| D5 | Prioritize review by real impact | [Review](Records.md#correction-and-review) | [S14](Acceptance.md#s14): Actionable ambiguity escalates; harmless gaps stay out of pending tasks. |
+| D6 | Selective undo for recent actions | [History](Records.md#correction-and-review) | [S15](Acceptance.md#s15): Compensate untouched fields from recent operations while preserving later independent facts. |
 
 ## E — Device collaboration
 
@@ -66,19 +66,19 @@ Baseline 1.0 contains **62 primary decisions and four binding conflict rulings**
 | E2 | Mac knowledge, shared personal actions, local presentation | [Authority](Records.md#device-authority-and-conflicts) | [S16](Acceptance.md#s16): Phone edits persist without Mac approval; workspace layout remains local. |
 | E3 | Merge by business meaning | [Conflicts](Records.md#device-authority-and-conflicts) | [S06](Acceptance.md#s06): Repeated increments count once; a delayed older total cannot displace a newer one. |
 | E4 | Change-driven transfer plus periodic reconciliation | [Transfer](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Reconnect and recover missed work; urgent entries precede historical files. |
-| E5 | One Mac and at most one paired iPhone | [Device roles](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): A second phone requires explicit replacement. Mac alone remains usable. |
-| E6 | CloudKit discovery or temporary WebDAV QR | [Pairing](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Confirm the intended library, reject an expired QR and permit manual setup. |
-| E7 | Verified Mac-led backend migration | [Migration](Records.md#sync-and-device-lifecycle) | [S17](Acceptance.md#s17): An interrupted transfer preserves old authority until verified cutover. |
-| E8 | Distinct pause, unpair, replacement and outage behavior | [Device lifecycle](Records.md#sync-and-device-lifecycle) | [S17](Acceptance.md#s17): Pausing retains writes; unpairing stops reminders; an outage never deletes data. |
+| E5 | One Mac and at most one paired iPhone | [Device roles](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Mac alone remains usable; replacing a phone uses a fresh local device ID. |
+| E6 | CloudKit same-account sync or direct WebDAV setup | [Pairing](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Pair via private CloudKit or direct WebDAV credentials (optional QR convenience). |
+| E7 | Backup-then-switch backend migration | [Migration](Records.md#sync-and-device-lifecycle) | [S17](Acceptance.md#s17): Take a local snapshot, switch transport, upload fresh Mac baseline and re-pair phone. |
+| E8 | Safe pause, unpair and outage behavior | [Device lifecycle](Records.md#sync-and-device-lifecycle) | [S17](Acceptance.md#s17): Pausing retains writes; unpairing stops sync reminders; outages never delete data. |
 
 ## F — Backup and restore
 
 | ID | Decision | Governing section | Acceptance check |
 |---|---|---|---|
-| F1 | Incremental rotation, manual full copies and recovery points | [Backup](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Retained copies restore after rotation; a failed recovery point blocks destructive changes. |
-| F2 | Three independently restorable layers | [Layers](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Resolve cross-layer dependencies; exclude credentials and obsolete device authority from ordinary restores. |
-| F3 | Local and independent external destinations | [Destinations](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): External outages leave local backups running with a visible transfer backlog. |
-| F4 | Isolated preview, selective merge or explicit replacement | [Restore](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Show losses, protect pending work and verify before resuming sync. |
+| F1 | 7 daily + 4 weekly snapshots, manual copies and pre-restore safety copy | [Backup](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Retained snapshots restore cleanly; full replace always takes a safety snapshot first. |
+| F2 | Single-library SQLite + hard-linked attachment snapshots | [Layers](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Consistent whole-library backup excluding runtime credentials and regenerable caches. |
+| F3 | Local snapshots with optional external mirror | [Destinations](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): External folder/NAS unavailability never blocks local backups. |
+| F4 | Read-only preview, merge or full replace restore | [Restore](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Preview counts, merge without resurrecting purged items, or replace safely with relaunch. |
 | F5 | No export expansion | [Export](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Existing JSON and Markdown remain separate from restorable backups. |
 
 ## G — Native experience
