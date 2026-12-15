@@ -69,7 +69,8 @@ Package.swift (swift-tools-version: 6.2 · macOS 26 / iOS 26 · GRDB 7)
 │   │   ├── SourceAdapter.swift       # Unified incremental + backfill paging contract + selectionGeneration guard
 │   │   ├── MessagesAdapter.swift     # Full inbound chat.db reader (unknown senders & filtered folders included)
 │   │   ├── WxDBAdapter.swift         # Future wx-db API port (fixture-backed until upstream contract exists)
-│   │   └── PublicDocAdapter.swift    # Safe informational webpage/PDF fetcher (blocks action URLs)
+│   │   ├── PublicDocAdapter.swift    # Safe informational webpage/PDF fetcher (blocks action URLs)
+│   │   └── AirlineMileage/           # Mac-only airline balance refresh (WebKit login + URLSession API replay, Keychain creds)
 │   ├── Processing/
 │   │   ├── SenderWindowBuilder.swift # Hard per-(account, group, sender) window isolation BEFORE inference
 │   │   ├── HardCandidateFilter.swift # Deterministic issuer/debit-credit/region/period prefilter before Match
@@ -325,7 +326,7 @@ Every local mutation (UI button, AI proposal, notification action, sync import, 
 
 - **Sources & Offers:** `captureSource`, `markSourceLaneStatus` (updates `discover_status` or `fact_status` independently), `commitDiscoveredOffers`, `linkOffers` (reversible merge), `splitOffer` (records protected split), `updateOfferFields` (sets `protected_fields_json`), `markWikiStale`, `commitWiki`, `setFollowState`, `softDeleteOffer` / `restoreOffer` / `purgeExpiredTrash` (clears content and sets `purged_at`).
 - **Participation & Progress:** `confirmEnrollment`, `setReminderLevel`, `recordPeriodQuotaUse` (appends unique `op_id` to `quota_use_ids_json`), `recordProgressObservation`.
-- **Benefits Wallet:** `grantEntitlements` (creates N distinct instances for quantity N, or `.promised` / `.claimable` pending entries), `recordEntitlementUse` (with optional corroboration), `recordBalanceCheckpoint`, `resolveQuotaConflict`.
+- **Benefits Wallet:** `grantEntitlements` (creates N distinct instances for quantity N, or `.promised` / `.claimable` pending entries), `recordEntitlementUse` (with optional corroboration), `recordBalanceCheckpoint` (also updates optional expiry `buckets_json` for airline miles/carryover), `resolveQuotaConflict`.
 - **Control:** `applyRemoteSyncOp` (idempotent by `op_id`), `undoOperation(opID)` (compensates only fields whose current value still matches what `opID` wrote).
 
 **Transaction rule:** Never hold a GRDB write transaction during HTTP calls, Vision analysis or file I/O. Every business write commits domain tables + `offers_fts` update + `sync_ops` row atomically; local-only source capture/lane status updates do not emit `sync_ops`.
@@ -354,9 +355,10 @@ Every AI-originated mutation passes through `EvidenceGuard.validate(proposal, so
 
 Full prompt contracts, JSON schemas and benchmark scores live in [AI_ARCHITECTURE.md](AI_ARCHITECTURE.md). Runtime orchestration follows this exact sequence:
 
-1. **Acquisition (`SourceAdapter`):**
+1. **Acquisition (`SourceAdapter` & Standalone Account Refresh):**
    - `MessagesAdapter` pages full authorized `chat.db` (unknown senders & filtered folders included), persisting raw records to `sources` (`discover_status = 'pending'`, `fact_status = 'pending'`) and advancing the cursor in the same transaction.
    - `WxDBAdapter` pulls only explicitly selected groups and official accounts, tagging each request with `selectionGeneration`; revoking a stream cancels queued work immediately.
+   - `AirlineMileage` (Mac-only, outside the AI offer pipeline) reuses interactive `WKWebView` login capture + direct `URLSession` replay to refresh `entitlements(family = 'points_miles_account')` via `LibraryWriter.recordBalanceCheckpoint` (updating balances and expiry `buckets_json`). Airline session cookies/tokens stay strictly in Mac Keychain and are never written to SQLite, sync or backups; iPhone reads synced balances/expiry batches and supports offline manual calibration.
 2. **Material Preparation:**
    - `SenderWindowBuilder` groups `wx_group` messages strictly by `(account, group, stable_sender_id)` in Swift **before** inference (coalescing short bursts with bounded idle/span limits; never mixing interleaved senders or quoted speakers).
    - `VisionPosterAnalyzer` decodes literal QR payloads and normalized boxes (`QR1`, `QR2`, ...) natively; oversized official articles split by natural section with opening/closing general rules passed as separate context.
@@ -419,6 +421,6 @@ The SwiftUI layer (Mac 3-column workspace + optional trailing Evidence Inspector
 | Step | Scope | Exit Verification |
 |---|---|---|
 | **Step 1 · `DealRadarCore` Kernel** | 8-table GRDB schema + FTS5, `ScaledQuantity`/`CivilDate`, `LibraryWriter`, `EvidenceGuard`, `EntryNormalizer`, `FitEvaluator`, `LedgerCalculator`, `CalendarPlanner`, `AttachmentStore` | Pure Swift unit tests pass: Dec enrollment + older-cutoff progress protection + Jan dual-voucher grant/use + 3-card shared pool + Q4 offline conflict + BoC Pay Fri–Sun 2/month quota + all `EvidenceGuard` blocks + URL dedup |
-| **Step 2 · `DealRadarAI` & `DealRadarMacEngine`** | oMLX `Qwen3.5-4B-8bit` client, `VisionPosterAnalyzer`, 4-capability codecs, `MessagesAdapter`, fixture `WxDBAdapter`, `SenderWindowBuilder`, `HardCandidateFilter`, `MacInferenceScheduler` | Passes `EvalFixtures/ai_pipeline/` (35 P0 Discover/Fact, 36 Match reorder trials, 8 Vision-verified posters) with 0 safety violations, 0 wrong primary QR actions, and verified live-slot priority under backfill |
+| **Step 2 · `DealRadarAI` & `DealRadarMacEngine`** | oMLX `Qwen3.5-4B-8bit` client, `VisionPosterAnalyzer`, 4-capability codecs, `MessagesAdapter`, fixture `WxDBAdapter`, `AirlineMileage` (Mac-only), `SenderWindowBuilder`, `HardCandidateFilter`, `MacInferenceScheduler` | Passes `EvalFixtures/ai_pipeline/` (35 P0 Discover/Fact, 36 Match reorder trials, 8 Vision-verified posters) with 0 safety violations, 0 wrong primary QR actions, and verified live-slot priority under backfill |
 | **Step 3 · Sync, Notifications & Backups** | `SyncEngine` + in-memory convergence tests + 1 primary `SyncTransport` (CloudKit or WebDAV) + `NotificationReconciler` (Q1/Q2) + `SnapshotBackupManager` | Two-replica reorder/duplicate/offline-conflict tests converge deterministically; snapshot backup & merge/replace restore verified into empty root |
-| **Step 4 · Native macOS & iOS UI** | Wire designer's final macOS & iPhone SwiftUI specs to `DealRadarCore` stores; remove `DealRadarAI` from `ios/project.yml` | Both `DealRadar` (macOS) and `DealRadarIOS` (iPhone) build cleanly (`DealRadarIOS` has zero AI/ingestion dependencies) and pass end-to-end manual & live scan checks |
+| **Step 4 · Native macOS & iOS UI** | Wire designer's final macOS & iPhone SwiftUI specs to `DealRadarCore` stores; remove `DealRadarAI` and `DealRadarWebIngestion` from `ios/project.yml` | Both `DealRadar` (macOS) and `DealRadarIOS` (iPhone) build cleanly (`DealRadarIOS` has zero AI/ingestion/WebKit-scraper dependencies) and pass end-to-end manual & live scan checks |
