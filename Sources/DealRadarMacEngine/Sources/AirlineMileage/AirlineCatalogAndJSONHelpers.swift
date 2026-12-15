@@ -1,0 +1,404 @@
+import DealRadarCore
+import Foundation
+
+public enum MileageExpiryPolicy: String, Codable, CaseIterable, Identifiable, Sendable {
+    case fixedPerBatch = "fixed_per_batch"
+    case rollingActivity = "rolling_activity"
+    case neverExpires = "never_expires"
+
+    public var id: String { rawValue }
+}
+
+public struct AirlineMileageProgramPreset: Identifiable, Hashable, Sendable {
+    public var id: String { issuerName }
+    public let issuerName: String
+    public let programName: String
+    public let unitLabel: String
+    public let expiryPolicy: MileageExpiryPolicy
+    public let expiryMonths: Int
+    public let portalURLString: String
+    public let mileagePageURLString: String
+    public let keepAliveTip: String
+    public let apiMatchHints: [String]
+
+    public var portalURL: URL? { URL(string: portalURLString) }
+    public var mileagePageURL: URL? { URL(string: mileagePageURLString) }
+
+    public init(
+        issuerName: String,
+        programName: String,
+        unitLabel: String = "里程",
+        expiryPolicy: MileageExpiryPolicy,
+        expiryMonths: Int,
+        portalURLString: String,
+        mileagePageURLString: String,
+        keepAliveTip: String,
+        apiMatchHints: [String] = []
+    ) {
+        self.issuerName = issuerName
+        self.programName = programName
+        self.unitLabel = unitLabel
+        self.expiryPolicy = expiryPolicy
+        self.expiryMonths = expiryMonths
+        self.portalURLString = portalURLString
+        self.mileagePageURLString = mileagePageURLString
+        self.keepAliveTip = keepAliveTip
+        self.apiMatchHints = apiMatchHints
+    }
+}
+
+public enum AirlineMileageCatalog {
+    public static let presets: [AirlineMileageProgramPreset] = [
+        AirlineMileageProgramPreset(
+            issuerName: "中国国航", programName: "凤凰知音", unitLabel: "公里",
+            expiryPolicy: .fixedPerBatch, expiryMonths: 36,
+            portalURLString: "https://ffp.airchina.com.cn/",
+            mileagePageURLString: "https://ffp.airchina.com.cn/app/index/member/",
+            keepAliveTip: "自入账当月起满 36 个自然月月底清零；白金卡期间免过期。",
+            apiMatchHints: ["logininfo", "memberinfo", "querymileageprefailure", "apigateway", "mileage", "phoenix", "ffp", "expire"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "中国东方航空", programName: "东方万里行", unitLabel: "积分",
+            expiryPolicy: .rollingActivity, expiryMonths: 36,
+            portalURLString: "https://www.ceair.com/easternmiles/zh/index.html",
+            mileagePageURLString: "https://www.ceair.com/easternmiles/zh/integralDetails.html",
+            keepAliveTip: "36 个月滚动有效：任意一次乘机、转分或小额兑换即可全额续期 36 个月。",
+            apiMatchHints: ["mumember", "retrievecalcualteupgradapoint", "calculateretain", "calculateupgrade", "retrieveaccountsummary", "searchuser", "easternmiles", "point", "expire"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "中国南方航空", programName: "明珠俱乐部", unitLabel: "公里",
+            expiryPolicy: .fixedPerBatch, expiryMonths: 36,
+            portalURLString: "https://skypearl.csair.com/skypearl/home.html?lang=zh",
+            mileagePageURLString: "https://skypearl.csair.com/skypearl/mileage.html?lang=zh",
+            keepAliveTip: "自入账当月起满 36 个月月底失效；明珠金/铂金卡期间免过期。",
+            apiMatchHints: ["common/top", "mileage/manage/query", "skypearl", "mileage", "expire", "csair"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "吉祥航空", programName: "吉祥航空会员", unitLabel: "积分",
+            expiryPolicy: .fixedPerBatch, expiryMonths: 36,
+            portalURLString: "https://www.juneyaoair.com/personalCenter/accountView",
+            mileagePageURLString: "https://www.juneyaoair.com/personalCenter/integral/integralDetail",
+            keepAliveTip: "积分自入账当月起第 36 个自然月月底失效，1 积分可抵 1 元机票款。",
+            apiMatchHints: ["toquerymemberremainscore", "tocatchexpiringscore", "toquerysegmentdetail", "accountleveldetail", "accountbasicinfo", "accountasset", "accountbff", "juneyao", "expire"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "海南航空", programName: "金鹏俱乐部", unitLabel: "积分",
+            expiryPolicy: .rollingActivity, expiryMonths: 24,
+            portalURLString: "https://ffp.hnair.com/FFPClub/cn/home/index.html",
+            mileagePageURLString: "https://ffp.hnair.com/FFPClub/cn/home/index.html",
+            keepAliveTip: "24 个月滚动有效：任意一次消费积分变动即可全额顺延 24 个月。",
+            apiMatchHints: ["loaduserlogin", "ffpclub", "bizpromptstate", "point", "mile", "expire"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "厦门航空", programName: "白鹭俱乐部", unitLabel: "积分",
+            expiryPolicy: .fixedPerBatch, expiryMonths: 36,
+            portalURLString: "https://ffp.xiamenair.com/",
+            mileagePageURLString: "https://ffp.xiamenair.com/scoreDetail",
+            keepAliveTip: "积分自入账之日起第 36 个自然月月底失效。",
+            apiMatchHints: ["queryannualcumulative", "querypointvaliddatelist", "egretclub/my/egret/info", "ffpclub/getoutline", "user/mem/info", "egret", "point", "expire"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "国泰航空", programName: "亚洲万里通", unitLabel: "里数",
+            expiryPolicy: .rollingActivity, expiryMonths: 18,
+            portalURLString: "https://www.cathaypacific.com/cx/sc_CN/membership/my-account.html",
+            mileagePageURLString: "https://www.cathaypacific.com/cx/sc_CN/membership/my-account/account-overview.html",
+            keepAliveTip: "18 个月滚动有效：每 18 个月有任意一次里数赚取或兑换即可全额续期 18 个月。",
+            apiMatchHints: ["milesdetails", "asiamiles", "memberprofile", "cathay", "miles", "balance", "expiry"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "全日空", programName: "ANA Mileage Club", unitLabel: "里程",
+            expiryPolicy: .fixedPerBatch, expiryMonths: 36,
+            portalURLString: "https://www.ana.co.jp/zh/cn/amc/",
+            mileagePageURLString: "https://www.ana.co.jp/zh/cn/amc/",
+            keepAliveTip: "固定 36 个月（入账后第 36 个月月底）失效。",
+            apiMatchHints: ["amcmember/api/v1/member", "amcmember", "amcprofile", "amc", "mileage", "expire", "balance"]
+        ),
+    ]
+
+    public static func preset(for issuerName: String) -> AirlineMileageProgramPreset? {
+        let canonical = IssuerRegistry.canonicalName(for: issuerName)
+        return presets.first { $0.issuerName == canonical }
+    }
+}
+
+/// Deterministic JSONP unwrapping, expiry-date parsing, and generic JSON-blob fallback helpers
+/// used exclusively by Mac official airline API replay adapters (never SMS).
+public enum AirlineJSONParser {
+    public static func isoCalendar() -> Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)!
+        return cal
+    }
+
+    public static func unwrapJSONP(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") { return trimmed }
+        guard let openIdx = trimmed.firstIndex(of: "("),
+              let closeIdx = trimmed.lastIndex(of: ")"),
+              openIdx < closeIdx else {
+            return trimmed
+        }
+        let prefix = trimmed[..<openIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prefix.isEmpty,
+              prefix.range(of: #"^[A-Za-z_$][A-Za-z0-9_$.]*$"#, options: .regularExpression) != nil else {
+            return trimmed
+        }
+        let inner = trimmed[trimmed.index(after: openIdx)..<closeIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+        return (inner.hasPrefix("{") || inner.hasPrefix("[")) ? inner : trimmed
+    }
+
+    public static func parseJSONBlobs(
+        _ blobs: [String],
+        defaultIssuer: String? = nil,
+        referenceDate: Date = Date()
+    ) -> ParsedMileageSnapshot {
+        var balance: Double?
+        var balancePriority = 0
+        var qSeg: Double?
+        var qMiles: Double?
+        var batches: [ParsedMileageExpiryBatch] = []
+        var tier: String?
+        var memberMasked: String?
+
+        for blob in blobs {
+            let unwrapped = unwrapJSONP(blob)
+            guard let data = unwrapped.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) else {
+                continue
+            }
+            extractFromJSONObject(
+                obj,
+                balance: &balance,
+                balancePriority: &balancePriority,
+                qualifyingSegments: &qSeg,
+                qualifyingMiles: &qMiles,
+                batches: &batches,
+                tierName: &tier,
+                memberMasked: &memberMasked,
+                referenceDate: referenceDate
+            )
+        }
+
+        let preset = defaultIssuer.flatMap { AirlineMileageCatalog.preset(for: $0) }
+        return ParsedMileageSnapshot(
+            issuerName: defaultIssuer,
+            programName: preset?.programName,
+            tierName: tier,
+            memberNumberMasked: memberMasked,
+            availableBalance: balance,
+            qualifyingSegments: qSeg,
+            qualifyingMiles: qMiles,
+            expiringBatches: batches,
+            summaryNote: "Official Airline API"
+        )
+    }
+
+    public static func parseExpiryDate(fromValue value: Any?, referenceDate: Date = Date()) -> Date? {
+        guard let value else { return nil }
+        if let s = value as? String { return parseExpiryDate(s, referenceDate: referenceDate) }
+        if let n = numberValue(from: value) { return parseEpochExpiryDate(n) }
+        return nil
+    }
+
+    public static func parseExpiryDate(_ raw: String, referenceDate: Date = Date()) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let cal = isoCalendar()
+
+        if trimmed.allSatisfy(\.isNumber), (trimmed.count == 10 || trimmed.count == 13),
+           let num = Double(trimmed), let dt = parseEpochExpiryDate(num) {
+            return dt
+        }
+        if trimmed.count == 8, trimmed.allSatisfy(\.isNumber),
+           let y = Int(trimmed.prefix(4)),
+           let mo = Int(trimmed.dropFirst(4).prefix(2)),
+           let d = Int(trimmed.suffix(2)),
+           (2020...2045).contains(y), (1...12).contains(mo), (1...31).contains(d),
+           let dt = validatedEndOfDay(year: y, month: mo, day: d, calendar: cal) {
+            return dt
+        }
+        if trimmed.count == 6, trimmed.allSatisfy(\.isNumber),
+           let y = Int(trimmed.prefix(4)), let mo = Int(trimmed.suffix(2)),
+           (2020...2045).contains(y), (1...12).contains(mo),
+           let first = cal.date(from: DateComponents(year: y, month: mo, day: 1)),
+           let interval = cal.dateInterval(of: .month, for: first) {
+            return interval.end.addingTimeInterval(-1)
+        }
+        for p in [
+            #"^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})(?:[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"#,
+            #"^(\d{4})年(\d{1,2})月(\d{1,2})[日号]?(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?$"#,
+        ] {
+            if let regex = try? NSRegularExpression(pattern: p),
+               let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+               let yR = Range(m.range(at: 1), in: trimmed),
+               let mR = Range(m.range(at: 2), in: trimmed),
+               let dR = Range(m.range(at: 3), in: trimmed),
+               let y = Int(trimmed[yR]), let mo = Int(trimmed[mR]), let d = Int(trimmed[dR]),
+               (2020...2045).contains(y), (1...12).contains(mo), (1...31).contains(d),
+               let dt = validatedEndOfDay(year: y, month: mo, day: d, calendar: cal) {
+                return dt
+            }
+        }
+        for p in [#"^(\d{4})[-/\.](\d{1,2})$"#, #"^(\d{4})年(\d{1,2})月$"#] {
+            if let regex = try? NSRegularExpression(pattern: p),
+               let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+               let yR = Range(m.range(at: 1), in: trimmed),
+               let mR = Range(m.range(at: 2), in: trimmed),
+               let y = Int(trimmed[yR]), let mo = Int(trimmed[mR]),
+               (2020...2045).contains(y), (1...12).contains(mo),
+               let first = cal.date(from: DateComponents(year: y, month: mo, day: 1)),
+               let interval = cal.dateInterval(of: .month, for: first) {
+                return interval.end.addingTimeInterval(-1)
+            }
+        }
+        return nil
+    }
+
+    private static func parseEpochExpiryDate(_ rawEpoch: Double) -> Date? {
+        guard rawEpoch.isFinite else { return nil }
+        let seconds: Double
+        if rawEpoch >= 1_577_836_800_000 && rawEpoch <= 2_398_291_200_000 {
+            seconds = rawEpoch / 1000.0
+        } else if rawEpoch >= 1_577_836_800 && rawEpoch <= 2_398_291_200 {
+            seconds = rawEpoch
+        } else {
+            return nil
+        }
+        let date = Date(timeIntervalSince1970: seconds)
+        let cal = isoCalendar()
+        let comps = cal.dateComponents([.year, .month, .day], from: date)
+        guard let y = comps.year, let m = comps.month, let d = comps.day, (2020...2045).contains(y) else { return nil }
+        return cal.date(from: DateComponents(year: y, month: m, day: d, hour: 23, minute: 59, second: 59))
+    }
+
+    private static func validatedEndOfDay(year: Int, month: Int, day: Int, calendar: Calendar) -> Date? {
+        guard let date = calendar.date(from: DateComponents(year: year, month: month, day: day, hour: 23, minute: 59, second: 59)) else {
+            return nil
+        }
+        let check = calendar.dateComponents([.year, .month, .day], from: date)
+        return (check.year == year && check.month == month && check.day == day) ? date : nil
+    }
+
+    private static func numberValue(from value: Any) -> Double? {
+        if let n = value as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            return n.doubleValue
+        }
+        if let d = value as? Double { return d }
+        if let i = value as? Int { return Double(i) }
+        if let s = value as? String {
+            return Double(s.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    private static func extractFromJSONObject(
+        _ obj: Any,
+        balance: inout Double?,
+        balancePriority: inout Int,
+        qualifyingSegments: inout Double?,
+        qualifyingMiles: inout Double?,
+        batches: inout [ParsedMileageExpiryBatch],
+        tierName: inout String?,
+        memberMasked: inout String?,
+        referenceDate: Date
+    ) {
+        if let dict = obj as? [String: Any] {
+            var rowDate: Date?
+            var rowMiles: Double?
+            var isSummaryBalanceObject = false
+            for (k, v) in dict {
+                let lk = k.lowercased()
+                let isMileageKey = lk.contains("mile") || lk.contains("point") || lk.contains("score")
+                    || lk.contains("integral") || lk.contains("amount") || lk.contains("balance") || lk.contains("blance")
+                let isExplicitExpiryDateKey = (
+                    ((lk.contains("expire") || lk.contains("expiry") || lk.contains("invalid") || lk.contains("overdue") || lk.contains("failure"))
+                        && !isMileageKey)
+                    || lk == "periodenddate" || lk == "pointexpirydate" || lk == "duedate"
+                ) && !lk.contains("tier") && !lk.contains("level") && !lk.contains("card")
+                if isExplicitExpiryDateKey {
+                    rowDate = rowDate ?? parseExpiryDate(fromValue: v, referenceDate: referenceDate)
+                }
+            }
+            let hasExplicitExpiryDate = (rowDate != nil)
+            for (k, v) in dict {
+                let lk = k.lowercased()
+                let isMileageKey = lk.contains("mile") || lk.contains("point") || lk.contains("score")
+                    || lk.contains("integral") || lk.contains("amount") || lk.contains("balance") || lk.contains("blance")
+                let isExplicitExpiryMilesKey = lk.contains("expire") || lk.contains("expiring")
+                    || lk.contains("invalid") || lk.contains("overdue") || lk.contains("failure")
+                let isNonSpendable = lk.contains("freeze") || lk.contains("frozen") || lk.contains("cumul")
+                    || lk.contains("history") || lk.contains("lifetime") || lk.contains("accrued")
+                    || lk.contains("qualif") || lk.contains("elite") || lk.contains("upgrade")
+                    || lk.contains("tier") || lk.contains("level") || lk.contains("eqm") || lk.contains("eqp")
+                    || lk.contains("eqs") || lk.contains("eqr") || (lk.contains("consume") && !lk.contains("remain"))
+                    || (lk.contains("conumse") && !lk.contains("remain")) || lk.contains("redeem")
+                    || lk.contains("getpoint") || lk.contains("perpetual")
+                    || lk.hasPrefix("um") || lk.hasPrefix("uc") || lk.hasPrefix("up")
+
+                if isMileageKey, let n = numberValue(from: v), n >= 0, n <= 100_000_000 {
+                    let prio: Int
+                    if isExplicitExpiryMilesKey || isNonSpendable { prio = 0 }
+                    else if lk.contains("avail") || lk.contains("usable") || lk.contains("useful") || lk.contains("remain") || lk == "mileageblance" || lk == "mileagebalance" || lk == "currentbalance" { prio = 3 }
+                    else if (lk.contains("valid") && !lk.contains("invalid")) || lk.contains("balance") || lk.contains("blance") { prio = 2 }
+                    else if !hasExplicitExpiryDate && (lk == "mileage" || lk == "points" || lk == "score" || lk.contains("total")) { prio = 1 }
+                    else { prio = 0 }
+                    if prio > 0 {
+                        if prio >= 2 { isSummaryBalanceObject = true }
+                        if prio > balancePriority || (prio == balancePriority && (balance == nil || n > (balance ?? 0))) {
+                            balance = n
+                            balancePriority = prio
+                        }
+                    }
+                    if n > 0 && (prio < 2 || isExplicitExpiryMilesKey) && !isNonSpendable {
+                        if rowMiles == nil || isExplicitExpiryMilesKey { rowMiles = n }
+                    }
+                    if qualifyingMiles == nil && !isExplicitExpiryMilesKey
+                        && (lk.contains("qualif") || lk.contains("upgrade") || lk == "uppoint" || lk == "clubpoints" || lk == "statuspoints" || lk.contains("premiumpoint") || lk.contains("ratingpoint"))
+                        && !lk.contains("segment") && !lk.contains("sector") && !lk.contains("percent") && !lk.contains("next") && !lk.contains("need") {
+                        qualifyingMiles = n
+                    }
+                } else if qualifyingSegments == nil
+                    && (lk.contains("segment") || lk.contains("sector") || lk == "ucpoint" || lk == "flightcount" || lk == "boardingcount")
+                    && !lk.contains("next") && !lk.contains("need") && !lk.contains("target") && !lk.contains("levelup") && !lk.contains("prosegment") && !lk.contains("percent") {
+                    if let n = numberValue(from: v), n >= 0, n <= 5000 { qualifyingSegments = n }
+                } else if (lk.contains("tier") || lk.contains("level") || lk.contains("grade") || lk.contains("cardtype")) && tierName == nil {
+                    if let s = v as? String, !s.isEmpty, s.count <= 16,
+                       s.range(of: #"(卡|金|银|白金|普|vip|gold|silver|platinum)"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                        tierName = s
+                    }
+                } else if (lk.contains("cardno") || lk.contains("memberno") || lk.contains("membernumber") || lk.contains("ffpno") || lk.contains("ffpcardno")) && memberMasked == nil {
+                    if let s = v as? String {
+                        let digits = s.filter(\.isNumber)
+                        if digits.count >= 4 { memberMasked = "****\(digits.suffix(4))" }
+                    }
+                }
+            }
+            if let d = rowDate, let m = rowMiles, m > 0, !isSummaryBalanceObject {
+                batches = mergeBatches(batches, [ParsedMileageExpiryBatch(expireDate: d, milesAmount: m, note: "官网接口抓取")])
+            }
+            for (_, v) in dict {
+                extractFromJSONObject(v, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberMasked: &memberMasked, referenceDate: referenceDate)
+            }
+        } else if let arr = obj as? [Any] {
+            for item in arr {
+                extractFromJSONObject(item, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberMasked: &memberMasked, referenceDate: referenceDate)
+            }
+        }
+    }
+
+    private static func mergeBatches(_ lhs: [ParsedMileageExpiryBatch], _ rhs: [ParsedMileageExpiryBatch]) -> [ParsedMileageExpiryBatch] {
+        let cal = isoCalendar()
+        var byDay: [String: ParsedMileageExpiryBatch] = [:]
+        for b in lhs + rhs {
+            let c = cal.dateComponents([.year, .month, .day], from: b.expireDate)
+            let k = String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+            if let cur = byDay[k] {
+                if b.milesAmount > cur.milesAmount { byDay[k] = b }
+            } else {
+                byDay[k] = b
+            }
+        }
+        return byDay.values.sorted { $0.expireDate < $1.expireDate }
+    }
+}
