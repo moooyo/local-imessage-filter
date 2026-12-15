@@ -1,0 +1,148 @@
+import CoreGraphics
+import DealRadarCore
+import Foundation
+import ImageIO
+import Vision
+
+public struct PosterVisualAttributionResult: Equatable, Sendable {
+    public let offers: [String]
+    public let qrEntries: [PosterCodeAttribution]
+
+    public init(offers: [String], qrEntries: [PosterCodeAttribution]) {
+        self.offers = offers
+        self.qrEntries = qrEntries
+    }
+}
+
+/// Native macOS Apple Vision square QR code detector (`VNDetectBarcodesRequest`)
+/// paired with VLM visual code attribution (withholding decoded semantic URL payloads).
+public enum VisionPosterAnalyzer {
+    public static let systemPrompt = """
+    你负责阅读活动海报图片，并独立判断宿主通过 Vision 检测到的每一个二维码（QR#）的「归属活动」「用途」和「是否可作为主行动入口」。
+    仅返回 JSON 对象 {"offers": [...], "qrEntries": [...]}：
+    1. "offers": 字符串数组，使用中文提取海报中所有明确正收益的独立优惠。同一次消费的多档位阶梯合并为 1 条；两项及以上独立活动分别列出；绝不把活动细则/免责声明当成优惠。
+    2. "qrEntries": 必须覆盖输入中列出的每一个码编号（按 qrId 与宿主给出的 QR# 一一对应），每项包含：
+       - "qrId": 宿主提供的码编号（如 "QR1"）
+       - "purpose": 仅限 ["enrollment", "claim", "redemption", "lookup", "support", "follow", "referral", "reference", "unknown"] 之一
+       - "ownerOffer": 若有文字明确指向某个具体活动，写简短活动名；若为关注/客服/推荐/下载App，或放在两个活动中间无明确归属，必须填 "NONE"。
+       - "isPrimaryAction": 只有当 purpose 为 "enrollment"、"claim" 或 "redemption" 且 ownerOffer != "NONE" 时才可为 true；关注码/客服码/推荐码/下载App码/无明确归属码必须为 false。
+    重要：严禁按数组顺序硬配对码与活动，必须看清每个码正下方的标注文字！
+    """
+
+    public static let schemaJSON: Data = Data("""
+    {
+      "type": "object",
+      "properties": {
+        "offers": {"type": "array", "items": {"type": "string"}},
+        "qrEntries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "qrId":            {"type": "string"},
+              "purpose":         {"type": "string", "enum": ["enrollment", "claim", "redemption", "lookup", "support", "follow", "referral", "reference", "unknown"]},
+              "ownerOffer":      {"type": "string"},
+              "isPrimaryAction": {"type": "boolean"}
+            },
+            "required": ["qrId", "purpose", "ownerOffer", "isPrimaryAction"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["offers", "qrEntries"],
+      "additionalProperties": false
+    }
+    """.utf8)
+
+    /// Detects and decodes all square QR codes in `imageData` via `VNDetectBarcodesRequest`,
+    /// returning deterministic top-to-bottom, left-to-right `QR1`..`QRn` anchors with top-left `[x, y, w, h]` bboxes.
+    public static func detectSquareQRCodes(in imageData: Data, assetHash: String? = nil) throws -> [VisionCodeRegion] {
+        guard let cgSource = CGImageSourceCreateWithData(imageData as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, nil) else {
+            return []
+        }
+
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        try handler.perform([request])
+
+        let observations = (request.results ?? []).compactMap { obs -> (payload: String, bbox: [Double])? in
+            guard let payload = obs.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !payload.isEmpty else {
+                return nil
+            }
+            // Convert Vision bottom-left normalized bbox to top-left [x, y, w, h].
+            let r = obs.boundingBox
+            let topLeftY = max(0.0, min(1.0, 1.0 - r.origin.y - r.size.height))
+            return (payload, [Double(r.origin.x), Double(topLeftY), Double(r.size.width), Double(r.size.height)])
+        }
+
+        let sorted = observations.sorted { lhs, rhs in
+            if abs(lhs.bbox[1] - rhs.bbox[1]) > 0.05 { return lhs.bbox[1] < rhs.bbox[1] }
+            return lhs.bbox[0] < rhs.bbox[0]
+        }
+
+        return sorted.enumerated().map { idx, item in
+            VisionCodeRegion(
+                id: "QR\(idx + 1)",
+                kind: "qr",
+                payload: item.payload,
+                bbox: item.bbox,
+                assetHash: assetHash
+            )
+        }
+    }
+
+    /// Calls VLM to attribute Vision-detected `QR#` regions using visual layout & captions only
+    /// (literal decoded URL strings are deliberately withheld from the VLM).
+    public static func attributePosterCodes(
+        imagePNGData: Data,
+        visionCodes: [VisionCodeRegion],
+        transport: any AIInferenceTransport
+    ) async throws -> PosterVisualAttributionResult {
+        guard !visionCodes.isEmpty else {
+            return PosterVisualAttributionResult(offers: [], qrEntries: [])
+        }
+        let lines = visionCodes.map { qr in
+            "- \(qr.id)（方形二维码）: 位于\(describePosition(qr.bbox))"
+        }
+        let text = """
+        宿主 Vision 在本海报中检测到以下码区域：
+        \(lines.joined(separator: "\n"))
+
+        请提取海报优惠，并逐一判断每个码（按编号 QR#）的 purpose、ownerOffer 和 isPrimaryAction。
+        """
+        let req = AIChatRequest(
+            systemPrompt: systemPrompt,
+            userContent: .multimodalImageAndText(
+                imageBase64PNG: imagePNGData.base64EncodedString(),
+                text: text
+            ),
+            jsonSchema: schemaJSON,
+            schemaName: "poster_qr_attribution",
+            thinkingBudget: nil,
+            maxTokens: 512
+        )
+        let resp = try await transport.send(req)
+        guard resp.finishReason == "stop" else {
+            throw OMLXClientError.truncatedResponse(finishReason: resp.finishReason)
+        }
+        let data = try OMLXClient.extractJSONData(from: resp.content)
+        struct RawResp: Decodable {
+            let offers: [String]
+            let qrEntries: [PosterCodeAttribution]
+        }
+        let decoded = try JSONDecoder().decode(RawResp.self, from: data)
+        return PosterVisualAttributionResult(offers: decoded.offers, qrEntries: decoded.qrEntries)
+    }
+
+    public static func describePosition(_ bbox: [Double]) -> String {
+        guard bbox.count == 4 else { return "海报区域" }
+        let cx = bbox[0] + bbox[2] / 2.0
+        let cy = bbox[1] + bbox[3] / 2.0
+        let horiz = cx < 0.38 ? "左侧" : (cx > 0.62 ? "右侧" : "居中")
+        let vert = cy < 0.35 ? "上方" : (cy > 0.55 ? "下方" : "中部")
+        return String(format: "海报%@%@ (x=%.2f..%.2f, y=%.2f..%.2f)", vert, horiz, bbox[0], bbox[0] + bbox[2], bbox[1], bbox[1] + bbox[3])
+    }
+}

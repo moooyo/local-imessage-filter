@@ -1,0 +1,321 @@
+import DealRadarCore
+import Foundation
+
+/// Unified Fact & Purpose-Specific Extraction Codecs:
+/// - Recall-first `FactGate` (`thinking: off`, `{"hasFact": bool}`)
+/// - 15-field `FactRead` (`thinking_budget: 512` + `off` fallback, splitting `issuer` & nullable `campaignName`)
+/// - `Extract(Fit)` flat-DNF `FitPredicate` (`thinking: off`, `strict json_schema`)
+/// - `Extract(Planning)` opt-in `OfferPlanningRules` suggestion (`thinking_budget: 512` + `off` fallback)
+public enum FactAndExtractCodec {
+    // MARK: - 1. Recall-First FactGate (19/19 P0 verified)
+
+    public static let factGatePrompt = """
+    你负责作为高召回前置闸门，判断一条消息是否包含「个人活动/权益事实」或「微信群活动经验反馈」，仅输出 JSON {"hasFact": true|false}。
+
+    核心原则：宁可误放给下游精细模型复核，绝不漏判任何针对本人的报名、达标、进度、发奖或核销状态。
+
+    必须填 true 的情况：
+    - 本人活动报名状态或结果（如“您已报名”“报名成功”“未成功报名”“报名失败”）——即使消息开头写“温馨提示/提醒”或后半段附带活动规则与宣传，也必须填 true
+    - 本人活动达标状态（如“您已达标”“当前尚未达标”“未达标”“资格已取消”）——即使附带消费达标引导，也必须填 true
+    - 本人活动消费/笔数进度或距达标剩余缺口（如“已累计消费”“还差/距达标差”）
+    - 活动奖励预计发放/次月入账/待发奖通知（如“预计下周发放”“次月15日前自动发放”）
+    - 奖励领取资格已开放、待手动领取、或领取失败
+    - 代金券/立减金/刷卡金/返现已实际发放、到账、自动入账或打入余额
+    - 权益/贵宾厅/卡券已实际核销使用，或明确的权益剩余次数/余额快照
+    - 微信群中他人转发的银行回执、到账晒单、或关于活动规则/避坑的经验反馈
+
+    填 false 的情况（仅当全文明确不含上述任何一条）：
+    - 普通银行刷卡消费/入账/退款提醒、信用卡账单/还款提醒
+    - 短信验证码、快递取件码、12306出票/航班通知
+    - 纯公开优惠活动宣传广告（全文没有任何针对“您”的已报名/已达标/尚未达标/发奖/核销状态）
+    - 贵宾厅/服务的单纯预约确认或服务后评价邀请（未实际扣减/核销）
+    - 微信群普通闲聊、单纯提问（无实际晒单或规则经验）
+
+    仅输出 JSON 对象。
+    """
+
+    public static let factGateSchemaJSON: Data = Data("""
+    {
+      "type": "object",
+      "properties": {
+        "hasFact": {"type": "boolean"}
+      },
+      "required": ["hasFact"],
+      "additionalProperties": false
+    }
+    """.utf8)
+
+    private struct FactGateResponse: Decodable {
+        let hasFact: Bool
+    }
+
+    public static func runFactGate(
+        source: SourceRecord,
+        transport: any AIInferenceTransport
+    ) async throws -> Bool {
+        let req = AIChatRequest(
+            systemPrompt: factGatePrompt,
+            userContent: .text(OMLXClient.formatSourceInput(source)),
+            jsonSchema: factGateSchemaJSON,
+            schemaName: "fact_gate",
+            thinkingBudget: nil,
+            maxTokens: 32
+        )
+        let resp = try await transport.send(req)
+        guard resp.finishReason == "stop" else {
+            throw OMLXClientError.truncatedResponse(finishReason: resp.finishReason)
+        }
+        let data = try OMLXClient.extractJSONData(from: resp.content)
+        return try JSONDecoder().decode(FactGateResponse.self, from: data).hasFact
+    }
+
+    // MARK: - 2. 15-Field FactRead (b512 + off fallback)
+
+    public static let factReadPrompt = """
+    你负责从授权素材中提取「个人参与/权益事实」或「微信群社区反馈」。
+    仅输出 JSON 数组（无相关事实时返回 []）。每条对象必须包含以下 15 个字段（原文未明确提及则填 null，绝不编造）：
+    - "src": 输入中的块编号（如 "B1"）
+    - "category": 仅限 ["enrollment", "achievement", "progress", "award_promised", "claim_unlocked", "award_delivered", "usage", "balance_checkpoint", "community_report"] 之一
+    - "polarity": 仅限 ["confirmed", "negated_or_failed", "expected_future", "attributed_other"] 之一
+    - "issuer": 机构/银行/品牌名称（必填）
+    - "campaignName": 原文明确点名的具体活动名称或 null（泛泛消费提醒或只提银行未提具体活动名时必须填 null！）
+    - "summary": 简明中文描述原文事实（禁止自行计算或编造数字）
+    - "quantity": 整数或 null（如“2张25元券”填 2；两张独立券码拆为两条各填 1）
+    - "amount": 精确数字或 null（无明确数值或仅通知达标时填 null）
+    - "unit": 仅限 ["cny", "usd", "hkd", "count", "points", "miles", "percent"] 或 null
+    - "progressKind": 仅当 category 为 "progress" 或 "achievement" 时从 ["total", "delta", "remaining_gap", "achieved"] 中选填，否则填 null
+    - "cutoffDate": ISO 日期 "YYYY-MM-DD" 或 null（仅限原文明确写出的过去数据截至日；未来截止日必须放 expiresAt，绝不能填 cutoffDate）
+    - "credentialCode": 原文明确给出的独立券码/兑换码或 null（严禁填入验证码或预约号）
+    - "expiresAt": ISO 日期 "YYYY-MM-DD" 或 null（券/权益/领取截止有效期）
+    - "period": 归属周期（如 "2026-12"）或 null
+    - "cardLast4": 原文明确提及的 4 位卡尾号或 null
+
+    安全红线：
+    1. 否定与失败（未成功报名/尚未达标/资格已取消/领取失败）必须 polarity="negated_or_failed"。
+    2. 未来预计发放（预计下周/次月15日前发放）必须 category="award_promised", polarity="expected_future"；待手动领取用 "claim_unlocked"；实际已发券/入账用 "award_delivered"。
+    3. sourceKind="wechat_group" 时绝不能输出任何个人 confirmed 事实，一律用 category="community_report", polarity="attributed_other"。
+    4. 贵宾厅预约确认/邀请评价返回 []；“距达标还差2400元”只填 progressKind="remaining_gap", amount=2400，禁止自行减法。
+    5. 明确“已核销1次，剩余5次”输出两条："usage" 与 "balance_checkpoint"。
+    仅输出 JSON 数组。
+    """
+
+    public static let factReadSchemaJSON: Data = Data("""
+    {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "src":            {"type": "string"},
+          "category":       {"type": "string", "enum": ["enrollment", "achievement", "progress", "award_promised", "claim_unlocked", "award_delivered", "usage", "balance_checkpoint", "community_report"]},
+          "polarity":       {"type": "string", "enum": ["confirmed", "negated_or_failed", "expected_future", "attributed_other"]},
+          "issuer":         {"type": "string"},
+          "campaignName":   {"type": ["string", "null"]},
+          "summary":        {"type": "string"},
+          "quantity":       {"type": ["integer", "null"]},
+          "amount":         {"type": ["number", "null"]},
+          "unit":           {"type": ["string", "null"], "enum": ["cny", "usd", "hkd", "count", "points", "miles", "percent", null]},
+          "progressKind":   {"type": ["string", "null"], "enum": ["total", "delta", "remaining_gap", "achieved", null]},
+          "cutoffDate":     {"type": ["string", "null"]},
+          "credentialCode": {"type": ["string", "null"]},
+          "expiresAt":      {"type": ["string", "null"]},
+          "period":         {"type": ["string", "null"]},
+          "cardLast4":      {"type": ["string", "null"]}
+        },
+        "required": ["src", "category", "polarity", "issuer", "campaignName", "summary", "quantity", "amount", "unit", "progressKind", "cutoffDate", "credentialCode", "expiresAt", "period", "cardLast4"],
+        "additionalProperties": false
+      }
+    }
+    """.utf8)
+
+    public static func runFactRead(
+        source: SourceRecord,
+        transport: any AIInferenceTransport
+    ) async throws -> [FactReadItem] {
+        try await OMLXClient.decodeWithThinkingFallback(
+            transport: transport,
+            systemPrompt: factReadPrompt,
+            userContent: .text(OMLXClient.formatSourceInput(source)),
+            schema: factReadSchemaJSON,
+            schemaName: "fact_read",
+            thinkingBudget: 512,
+            maxThinkingOutputTokens: 768
+        )
+    }
+
+    // MARK: - 3. Extract(Fit) Flat DNF (20/20 verified)
+
+    public static let fitSystemPrompt = """
+    你负责把中文优惠活动的「参与资格/适用卡种条款」提取为平铺 DNF（析取范式）结构，供程序与用户的持卡列表做三值逻辑匹配（适用 / 待定 / 不适用）。
+    严格遵守以下规则：
+    1. clauses 数组表示“或（OR）”关系；数组内每个对象表示“同一张卡必须同时满足的且（AND）”条件。
+       - 如果活动对所有用户/不限银行开放，clauses 返回 []。
+    2. 机构名尽量归一化为标准中文全称（如 招行->招商银行，工行->工商银行，建行->建设银行，农行->农业银行，中行->中国银行，交行->交通银行，浦发->浦发银行，中信->中信银行，广发->广发银行，兴业->兴业银行，平安->平安银行，光大->光大银行，民生->民生银行，北银->北京银行）。
+    3. 严禁编造原文未写明的条件：未提及的字段必须填 null。
+       - 若限定具体卡种名（如“经典白”“星座卡”“Safari卡”“大山白”），填入 specificProduct。
+       - 若写“指定白金卡”但未列出具体卡名，填 minTier:"platinum" 并将 hasUnmodeledCondition 设为 true。
+    4. audience 规则：明确写“新户/首次办卡”填 "new_customer"；明确写“老户/存量客户”填 "existing_customer"；明确写“受邀/特邀/收到短信者”填 "invited"；其余填 null。
+    5. exclusions 仅记录原文明确排除的卡种/属性（如“不含商务卡”“附属卡不参与”“分期卡除外”）。
+    6. hasUnmodeledCondition：仅当存在无法仅凭持卡列表确定的身份/资产/历史门槛时设为 true（如“受邀客户”“近6个月未消费”“日均资产达50万”）。支付渠道（微信支付、云闪付、支付宝）与消费商户不属于持卡资格门槛，绝不因此设为 true。
+    仅输出符合 schema 的 JSON 对象。
+    """
+
+    public static let fitSchemaJSON: Data = Data("""
+    {
+      "type": "object",
+      "properties": {
+        "clauses": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "bank":            {"type": ["string", "null"]},
+              "cardType":        {"type": ["string", "null"], "enum": ["credit", "debit", null]},
+              "network":         {"type": ["string", "null"], "enum": ["unionpay", "visa", "mastercard", "amex", "jcb", null]},
+              "minTier":         {"type": ["string", "null"], "enum": ["classic", "gold", "platinum", "infinite", null]},
+              "specificProduct": {"type": ["string", "null"]},
+              "region":          {"type": ["string", "null"]},
+              "audience":        {"type": ["string", "null"], "enum": ["all", "new_customer", "existing_customer", "invited", null]}
+            },
+            "required": ["bank", "cardType", "network", "minTier", "specificProduct", "region", "audience"],
+            "additionalProperties": false
+          }
+        },
+        "exclusions": {"type": "array", "items": {"type": "string"}},
+        "hasUnmodeledCondition": {"type": "boolean"}
+      },
+      "required": ["clauses", "exclusions", "hasUnmodeledCondition"],
+      "additionalProperties": false
+    }
+    """.utf8)
+
+    private struct RawFitResponse: Decodable {
+        let clauses: [SingleCardClause]
+        let exclusions: [String]
+        let hasUnmodeledCondition: Bool
+    }
+
+    public static func extractFit(
+        termsText: String,
+        transport: any AIInferenceTransport
+    ) async throws -> FitPredicate {
+        let req = AIChatRequest(
+            systemPrompt: fitSystemPrompt,
+            userContent: .text("活动条款：\(termsText)"),
+            jsonSchema: fitSchemaJSON,
+            schemaName: "fit_predicate",
+            thinkingBudget: nil,
+            maxTokens: 512
+        )
+        let resp = try await transport.send(req)
+        guard resp.finishReason == "stop" else {
+            throw OMLXClientError.truncatedResponse(finishReason: resp.finishReason)
+        }
+        let data = try OMLXClient.extractJSONData(from: resp.content)
+        let raw = try JSONDecoder().decode(RawFitResponse.self, from: data)
+        return FitPredicate(
+            clauses: raw.clauses,
+            exclusions: raw.exclusions,
+            hasUnmodeledCondition: raw.hasUnmodeledCondition,
+            unknownNotes: []
+        )
+    }
+
+    // MARK: - 4. Extract(Planning) Opt-In on Track (b512 + off fallback)
+
+    public static let planningSystemPrompt = """
+    你负责在用户点击“跟踪/设提醒”时，从活动描述和原始证据中提取可编辑的日程建议（报名方式、报名截止日、适用星期、定时开抢时间、支付渠道）。
+    原文未写明的字段一律填 null，绝不编造时间。仅输出 JSON 对象。
+    """
+
+    public static let planningSchemaJSON: Data = Data("""
+    {
+      "type": "object",
+      "properties": {
+        "enrollmentMode":     {"type": ["string", "null"], "enum": ["manual", "auto", "none", "unknown", null]},
+        "enrollmentDeadline": {"type": ["string", "null"]},
+        "paymentChannel":     {"type": ["string", "null"]},
+        "validWeekdays":      {"type": ["array", "null"], "items": {"type": "integer"}},
+        "dropSchedule": {
+          "type": ["object", "null"],
+          "properties": {
+            "cadence":    {"type": "string", "enum": ["daily", "weekly", "monthly", "one_time"]},
+            "hour":       {"type": "integer"},
+            "minute":     {"type": "integer"},
+            "timezone":   {"type": "string"},
+            "weekdays":   {"type": ["array", "null"], "items": {"type": "integer"}},
+            "dayOfMonth": {"type": ["integer", "null"]},
+            "oneTimeDate": {"type": ["string", "null"]}
+          },
+          "required": ["cadence", "hour", "minute", "timezone", "weekdays", "dayOfMonth", "oneTimeDate"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["enrollmentMode", "enrollmentDeadline", "paymentChannel", "validWeekdays", "dropSchedule"],
+      "additionalProperties": false
+    }
+    """.utf8)
+
+    private struct RawDropSchedule: Decodable {
+        let cadence: DropCadence
+        let hour: Int
+        let minute: Int
+        let timezone: String
+        let weekdays: [Int]?
+        let dayOfMonth: Int?
+        let oneTimeDate: String?
+    }
+
+    private struct RawPlanningResponse: Decodable {
+        let enrollmentMode: EnrollmentMode?
+        let enrollmentDeadline: String?
+        let paymentChannel: String?
+        let validWeekdays: [Int]?
+        let dropSchedule: RawDropSchedule?
+    }
+
+    public static func extractPlanningSuggestion(
+        offer: OfferRecord,
+        transport: any AIInferenceTransport
+    ) async throws -> OfferPlanningRules {
+        let evidenceText = offer.evidence.map(\.note).joined(separator: "\n")
+        let userPrompt = """
+        机构：\(offer.issuer)
+        标题：\(offer.title)
+        收益：\(offer.benefit)
+        周期：\(offer.cadence ?? "未注明")
+        截止：\(offer.deadline ?? "未注明")
+        路径：\(offer.path ?? "未注明")
+        原始证据：
+        \(evidenceText)
+        """
+        let raw: RawPlanningResponse = try await OMLXClient.decodeWithThinkingFallback(
+            transport: transport,
+            systemPrompt: planningSystemPrompt,
+            userContent: .text(userPrompt),
+            schema: planningSchemaJSON,
+            schemaName: "offer_planning_rules",
+            thinkingBudget: 512,
+            maxThinkingOutputTokens: 512
+        )
+        let drop: DropSchedule? = raw.dropSchedule.map { d in
+            DropSchedule(
+                cadence: d.cadence,
+                hour: max(0, min(23, d.hour)),
+                minute: max(0, min(59, d.minute)),
+                timezone: d.timezone.isEmpty ? "Asia/Shanghai" : d.timezone,
+                weekdays: d.weekdays,
+                dayOfMonth: d.dayOfMonth,
+                oneTimeDate: d.oneTimeDate.flatMap { CivilDate(isoString: $0) }
+            )
+        }
+        return OfferPlanningRules(
+            enrollmentMode: raw.enrollmentMode,
+            enrollmentDeadline: raw.enrollmentDeadline,
+            paymentChannel: raw.paymentChannel,
+            validWeekdays: raw.validWeekdays,
+            periodQuota: nil,
+            dropSchedule: drop,
+            tiers: nil
+        )
+    }
+}

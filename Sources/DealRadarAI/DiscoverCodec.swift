@@ -1,0 +1,86 @@
+import DealRadarCore
+import Foundation
+
+/// Pass 1 pure single-task UI-first 8-field Discover codec (`thinking: off`, `strict json_schema`).
+public enum DiscoverCodec {
+    public static let systemPrompt = """
+    你负责从授权素材中发现所有明确的、具有正向收益的新优惠机会（通过报名、申卡、消费、领取或使用获得额外返现、立减、券、积分/里程或赠品）。
+    严格遵守以下规则：
+    1. 不按行业、个人兴趣或持卡资格过滤；通读全文，包括标题、正文、注释和文末总则。
+    2. 必须使用中文输出，保留原文关键主体、门槛、金额/比例、限定词（如“最高”“有机会抽”“首月免费”“第二杯半价”“仅限白金卡”）和区分性时间窗口；不要翻译成英文，不要编造事实。
+    3. 拆分与合并粒度：
+       - 两个可独立参与的任务（如“加油返5%”和“外卖返2%”），即使共享同一个上限，也必须拆成数组中的两条，并在各自描述中保留“共享60元上限”（绝不写成两个独立上限）。
+       - 同一次消费/任务的多档位阶梯（如满200返30或满500返100）、同一规则的每周/每月循环、参与步骤、适用列表，合并为一条。
+       - 同一通知中两期需分别独立报名的活动，拆成两条并保留各自日期窗口。
+       - 绝对不要把文章总标题、或文末统一适用的报名/上限总则单独输出成数组元素；应将适用的公共前提/上限融入对应活动的描述中。
+    4. 明确正收益边界：
+       - 办卡首刷送明确立减金/赠品的活动（区分新户/老户/不限）属于有效优惠。
+       - 未写明具体金额或是否免费的模糊“年费优惠”升级邀请、以及仍需支付息费的账单/现金分期手续费打折，不属于优惠（返回 []）。
+    5. 回执与噪声隔离：
+       - 个人报名成功回执、达标通知、已发券/入账通知、验证码、普通消费/账单提醒、提问与闲聊，本身绝不是新优惠。
+       - 如果同一条消息里“前半段是回执/消费/验证码，后半段另附一个新活动”，只输出后半段的新活动，绝对不要把前半段的回执也写成一条优惠。
+    6. 群聊多发言人隔离：
+       - 若输入包含不同 author 的群聊消息或他人 [QUOTED] 引用，绝对禁止把不同发言人的片段拼凑成一条优惠。
+    每个优惠输出为一个包含 8 个字段的 JSON 对象（无有效新优惠时返回 []）：
+    - issuer: 机构或品牌名
+    - title: 简短中文标题（6-16字）
+    - benefit: 核心正向收益与门槛（保留“最高/抽/首月免费/第二杯半价/共享上限”等限定词）
+    - category: task_campaign(达标挑战) | timed_drop(定时开抢/限量领券) | direct_discount(直接满减/即享) | card_apply(办卡首刷礼) | points_bonus(积分里程加赠兑换)
+    - audience: all | new_customer(新户) | existing_customer(老户) | invited(受邀) | unknown
+    - cadence: 简短周期/限次/刷新规则（如“限1次”“每周五”“每月2次·周五至日”），原文未提填 null
+    - deadline: 截止日期（如“2026-12-31”或“长期”），原文未提填 null
+    - path: 一句话参与方式（如“先在App报名”“BoC Pay扫码”），原文未提填 null
+    绝对不要为了填满字段而编造原文未写明的信息；仅输出 JSON 数组。
+    """
+
+    public static let schemaJSON: Data = Data("""
+    {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "issuer":   {"type": "string"},
+          "title":    {"type": "string"},
+          "benefit":  {"type": "string"},
+          "category": {"type": "string", "enum": ["task_campaign", "timed_drop", "direct_discount", "card_apply", "points_bonus"]},
+          "audience": {"type": "string", "enum": ["all", "new_customer", "existing_customer", "invited", "unknown"]},
+          "cadence":  {"type": ["string", "null"]},
+          "deadline": {"type": ["string", "null"]},
+          "path":     {"type": ["string", "null"]}
+        },
+        "required": ["issuer", "title", "benefit", "category", "audience", "cadence", "deadline", "path"],
+        "additionalProperties": false
+      }
+    }
+    """.utf8)
+
+    public static func discover(
+        source: SourceRecord,
+        transport: any AIInferenceTransport
+    ) async throws -> [DiscoverCard] {
+        let userText = OMLXClient.formatSourceInput(source)
+        let req = AIChatRequest(
+            systemPrompt: systemPrompt,
+            userContent: .text(userText),
+            jsonSchema: schemaJSON,
+            schemaName: "discover_offers",
+            thinkingBudget: nil,
+            maxTokens: 1024
+        )
+        let resp = try await transport.send(req)
+        guard resp.finishReason == "stop" else {
+            throw OMLXClientError.truncatedResponse(finishReason: resp.finishReason)
+        }
+        let data = try OMLXClient.extractJSONData(from: resp.content)
+        let decoded = try JSONDecoder().decode([DiscoverCard].self, from: data)
+        // Validate non-blank required fields before publication
+        for card in decoded {
+            guard !card.issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !card.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !card.benefit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw OMLXClientError.decodeFailed("blank_required_discover_field")
+            }
+        }
+        return decoded
+    }
+}
