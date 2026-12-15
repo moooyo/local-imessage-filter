@@ -1,6 +1,6 @@
 # Rewards Filter — AI Recognition Pipeline
 
-**Version 2.2 · 2026-12-16** · [Application Architecture](ARCHITECTURE.md) · [Product Requirements](PRD.md)
+**Version 2.3 · 2026-12-16** · [Application Architecture](ARCHITECTURE.md) · [Product Requirements](PRD.md)
 
 This document specifies the Mac-side local AI inference boundary (`DealRadarAI`) and its handoff into `DealRadarMacEngine` and `DealRadarCore`. All recognition runs on **one resident local `Qwen3.5-4B-8bit` model** served through oMLX. The [application](ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh) owns identities, evidence retention, deterministic validation (`EvidenceGuard`), persistence (`LibraryWriter`), planning, and CloudKit sync.
 
@@ -30,7 +30,7 @@ Authorized immutable source revision (sources row: revision, discover_status, fa
              └─► EvidenceGuard (no airline SMS, no vague progress, future cutoff clamp) ─► LibraryWriter
 ```
 
-`Discover` and `FactRead` are scheduled **independently** and tracked separately on `sources` (`discover_status`, `fact_status`). A single message can contain both a personal enrollment receipt and a new promotion; failure in one lane never rolls back or blocks the other.
+`Discover` and `FactRead` stay **strictly decoupled at the prompt level** and are tracked separately on `sources` (`discover_status`, `fact_status`) so a failure in one lane never rolls back the other. For any single `sources` row, `Discover(off)` and `FactGate(off)` may run concurrently, while `FactRead`'s `Match` and persistence wait for same-source `Discover` to commit—ensuring mixed "enrollment receipt + new offer" messages always resolve against the newly discovered offer without racing.
 
 ---
 
@@ -251,7 +251,7 @@ There is **no background incremental Wiki rewriting**. Offer detail pages show t
   - **Fast lane (`thinking: off` + `strict json_schema`, `temperature: 0`):** Pure single-task `Discover`, single-task `FactGate`, `Match`, `VisualPoster` (`QR#` + `MP#`), `Extract(Fit)` (flat DNF), and historical backfill.
   - **High-stakes lane (`thinking_budget: 512`, omitting `response_format` so oMLX keeps `<think>` active, with automatic retry via `off + strict json_schema` on decode failure):** 14-field structured `FactRead` and user-triggered `Extract(Planning)` pre-fill.
   - **Prose lane:** User-triggered `SummarizeCodec` Markdown summary without `strict json_schema`.
-- **Scheduler isolation & KV-cache memory budget:** Under a bounded concurrency pool (4–8 slots plugged in, 2–4 on battery), hard-reserve 1–2 slots for live incoming Messages/WeChat and interactive Mac actions ("AI Summarize", "Track → Pre-fill Schedule", Q&A), cap concurrent `b512` and VLM poster calls to 1–2 slots (bounding KV-cache memory spikes), and group queued backfill/article chunks by capability so oMLX sustains ~77–85% KV prefix-cache hit rates. Classify Mac sleep / local socket disconnects as retryable transient errors rather than permanent `failed`. Skip `Fit` extraction for already-expired historical offers. Never hold a GRDB write transaction during an inference call.
+- **Scheduler isolation & KV-cache memory budget:** Use a lightweight 2-priority `actor` queue (**High:** live incoming Messages/WeChat and interactive Mac actions like "AI Summarize", "Track → Pre-fill Schedule", and Q&A; **Low:** historical backfill and long-article chunks) with fixed concurrency of **2–4** requests and at most **1** concurrent heavy `b512` (`FactRead`) or VLM poster call to bound KV-cache memory spikes. Rely on oMLX's native continuous batching and KV prefix cache rather than client-side power-state slot juggling. Classify Mac sleep / local socket disconnects as retryable transient errors rather than permanent `failed`. Skip `Fit` extraction for already-expired historical offers. Never hold a GRDB write transaction during an inference call.
 
 ---
 
@@ -276,6 +276,7 @@ All AI codecs are verified against deterministic fixtures in `EvalFixtures/ai_pi
 | **FactGate (35 P0 + 120 noise)** | Pure `off` + `{"hasFact": bool}` (ZH) | **17/19 P0 recall** (0/16 P0 neg FP), **0/120 noise FP** (77% KV cache) | 15.3 s P0 (`@4x`), ~400 ms/msg (`@8x`) |
 | **FactRead v2 (35 P0, 14 fields)** | `b512` + `off` fallback (9 categories + typed fields) | **21/22 recall (95.5%)**, **0 safety violations**, exact `amount/unit/progressKind/credentialCode/expiresAt/cardLast4` | Bounded 1–2 slots |
 | **Match (36 reorder trials)** | `off` + strict `"NONE"` enum (ZH) | **21/21 positive**, **11/15 abstention** (4 residual links eliminated by `HardCandidateFilter`) | 5× faster than `b256` |
+| **Extract(Fit) (20 DNF cases)** | Pure `off` + strict flat-DNF schema (ZH) + Kleene 3-valued eval | **20/20 exact**, **0 false kills (`适用`→`不适用`)**, **0 false accepts**, **0 parse errors** | 21.0 s total (`@4x`) |
 | **SMS Noise Discover (120 msgs)** | Pure `Discover(off)` | **0/120 false positives** (84% KV cache) | ~171–422 ms/msg (`@8x`) |
 | **Visual QR Posters (8 posters, 11 QRs)** | Native Vision `QR#` + VLM (`off`, URL hints hidden) | **8/8 offer counts**, **11/11 purpose & primary-action accuracy**, **0 wrong primary actions** | 22.7 s (`@2x`) |
 | **Visual MiniProgram + Long Posters (6 posters, 7 MPs + 1 QR)** | Native Vision `QR#` + OCR/Rect/Radial `MP#` (`IoU 0.83–0.96`, 0 FP) + VLM (`off`) | **6/6 offer counts**, **8/8 purpose, owner & primary-action accuracy**, **0 wrong primary actions** | 17.2 s (`@2x`) |

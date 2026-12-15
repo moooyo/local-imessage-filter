@@ -37,7 +37,7 @@ Keep source delivery, evidence within the source, business objects and personal 
 
 **B6 and Q3.** Expiry, archiving, stopping tracking and ignoring do not delete. Explicit deletion moves a record to 30-day trash with restore and manual early purge. Never cascade-delete independent owned grants or active entitlements when deleting a parent campaign.
 
-Permanent purge clears recoverable content from the live library and keeps a minimal purged stub (`purged_at`) so stale sync replays or older backup merges do not silently resurrect the deleted record. Live permanent deletion never rewrites older independent backups or the upstream wx-db archive.
+Permanent purge hard-deletes expired trash records from SQLite and enqueues CloudKit `CKRecord` deletion (no permanent `purged_at` tombstones in personal v1). Live permanent deletion never rewrites older independent backups or the upstream wx-db archive.
 
 ## Device authority and conflicts
 
@@ -49,23 +49,23 @@ Permanent purge clears recoverable content from the live library and keeps a min
 
 A personal action is durable and visible immediately on the originating device, even offline. Display sync status without requiring Mac approval for phone actions.
 
-**E3.** Merge independent fields, respect protected user edits and `user_notes`, union distinct quota actions by unique action ID, and compare progress totals by known `cutoff_at` rather than network arrival time. Keep distinct voucher instances separate, and apply explicit official usage/remaining-count SMS and manual calibrations directly to `entitlement_logs` (no automatic SMS-to-manual corroboration matching or Q4 conflict state machine in personal v1). Deleted/purged stubs win over older edits unless explicitly restored.
+**E3.** Merge independent fields, respect protected user edits and `user_notes`, union distinct quota actions by unique action ID, and compare progress totals by known `cutoff_at` rather than network arrival time. Keep distinct voucher instances separate, and apply explicit official usage/remaining-count SMS and manual calibrations directly to `entitlement_logs` (no automatic SMS-to-manual corroboration matching or Q4 conflict state machine in personal v1). Newer `deleted_at` wins over older edits unless explicitly restored.
 
 ## Sync and device lifecycle
 
 - **E1:** Select **Off** or **CloudKit** (user's private Apple CloudKit database via native `CKSyncEngine`). WebDAV and multi-backend transport switching are dropped; Mac-only use with sync Off has zero sync overhead.
 - **E4:** Push and pull incremental `CKRecord` changes on local commits, foregrounding, periodic timers and CloudKit silent push notifications. Prioritize active credentials (`CKAsset`) and personal actions over bulk historical posters, and reconcile local notifications when remote updates arrive.
 - **E5–E6:** One Mac and at most one paired iPhone under the same Apple Account private CloudKit zone. Replacing an iPhone simply enables CloudKit on the new phone and pulls the existing private zone.
-- **E7 *(Retired)*:** Multi-backend migration is retired under CloudKit-only sync. After a full-replace snapshot restore or library reset, Mac rotates to a fresh private zone epoch (`RewardsFilterZone_<epoch>`) so stale remote records cannot resurrect cleared data.
+- **E7 *(Retired)*:** Multi-backend migration is retired under CloudKit-only sync. After a full-replace snapshot restore or library reset, Mac deletes and recreates the fixed `RewardsFilterZone` and pushes the restored library cleanly; iPhone receives CloudKit's native `zoneDeleted` / `zoneNotFound` signal and re-pulls from scratch.
 - **E8:** Pausing sync keeps local data, pending changes and existing local reminders working. Disabling sync on iPhone stops sync and clears sync-managed reminders on that phone without deleting Mac data. CloudKit outages never trigger local deletion; surface the error and retry on recovery.
 
 ## Backup and restore
 
-**F1–F3.** Mac manages simple, consistent SQLite snapshot backups (`dbPool.backup()` + hard-linked attachment pool) independent of sync and export:
+**F1–F3.** Mac manages simple, consistent SQLite snapshot backups (`dbPool.backup()` + incremental content-addressed attachment mirroring) independent of sync and export:
 - **Rotation (F1):** Keep 7 daily + 4 weekly automatic snapshots, plus unlimited manual snapshots. Always take an automatic pre-restore safety snapshot before a full replacement.
-- **Scope (F2):** Back up the whole personal library as one consistent snapshot (records, rules, protected edits, trash/purged stubs and referenced attachments), excluding runtime sync credentials and regenerable caches. Separate 3-layer partial dependency restoration is not required.
-- **Destinations (F3):** Always write local snapshots; optionally mirror snapshots to a chosen external folder, drive or NAS outside the sync directory on a best-effort basis (external unavailability never blocks local backups).
+- **Scope (F2):** Back up the whole personal library as one consistent snapshot (records, rules, protected edits, trash and referenced attachments), excluding runtime sync credentials and regenerable caches. Separate 3-layer partial dependency restoration is not required.
+- **Destinations (F3):** Always write local snapshots; optionally mirror snapshots and missing content-addressed attachments to a chosen external folder, drive or NAS outside the sync directory on a best-effort basis (external unavailability never blocks local backups).
 
-**F4 and Q3.** Before restoring, open the chosen snapshot read-only to preview record counts, then offer either **merge** (import missing/non-purged records while preserving newer local actions and known `purged_at` deletions) or **full replace** (after taking an automatic pre-restore safety snapshot, then relaunching and refreshing the sync baseline). Prior backups are never rewritten on live deletion.
+**F4 and Q3.** Before restoring, open the chosen snapshot read-only to preview record counts, then offer either **merge** (import missing records while preserving newer local actions) or **full replace** (after taking an automatic pre-restore safety snapshot, then relaunching and resetting the fixed CloudKit zone). Prior backups are never rewritten on live deletion.
 
 **F5.** Keep existing JSON and Markdown export scope separate from restorable backups; no new export formats are required.
