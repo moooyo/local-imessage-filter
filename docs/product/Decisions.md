@@ -17,7 +17,7 @@ Baseline 1.0 contains **62 primary decisions and four binding conflict rulings**
 | A7 | Lightweight iPhone creation | [Manual creation](Experience.md#import-and-manual-creation) | [S16](Acceptance.md#s16): A new record with an attachment survives offline restart. |
 | A8 | Mac-only AI material import | [Import](Experience.md#import-and-manual-creation) | [S16](Acceptance.md#s16): Phone attachments neither run inference nor enqueue extraction on Mac. |
 | A9.1 | wx-db supplies official-account articles | [Sources](Discovery.md#source-boundaries) | [S03](Acceptance.md#s03): A forwarded article can be enriched later without a second activity or direct retrieval. |
-| A9.2 | Fetch OpenGraph link-card metadata for external links | [Sources](Discovery.md#source-boundaries) | [S03](Acceptance.md#s03): Fetch only card-level preview metadata (`og:title`/`og:description`/`og:image`) with SSRF protection; never scrape full pages in background or execute action links. |
+| A9.2 | Fetch OpenGraph link-card metadata for external links | [Sources](Discovery.md#source-boundaries) | [S03](Acceptance.md#s03): Fetch only card-level preview metadata (`og:title`/`og:description`/`og:image`) via `LPMetadataProvider` or read-only HTTPS blocking loopback; never scrape full pages in background or execute action links. |
 | A10 | Ordinary operations and optional diagnostics | [Operations](Experience.md#background-operation-and-diagnostics) | [S10](Acceptance.md#s10): Separate source delay, analysis failure and write failure; expose available traces only in developer mode. |
 
 ## B — Acquisition and retention
