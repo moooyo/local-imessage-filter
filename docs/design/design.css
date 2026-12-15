@@ -294,6 +294,7 @@ small,
   .device
   :is(
     .desc,
+    .change,
     .meta,
     .subtle,
     .text,
@@ -1473,17 +1474,26 @@ small,
   overflow: hidden;
   margin-bottom: 10px;
   position: relative;
-  background: var(--accent);
+  background: var(--paper);
+  box-shadow: 0 1px 4px #172b4210;
 }
 .phone .offer {
   touch-action: pan-y;
   user-select: none;
   padding-block: 13px;
+  border-radius: 0;
+  box-shadow: none;
 }
 .swipeactions {
   position: absolute;
   inset: 0 0 0 auto;
   display: flex;
+  clip-path: inset(0 0 0 100%);
+  transition: clip-path 0.17s;
+}
+.swiped .swipeactions,
+.swipeactions:focus-within {
+  clip-path: inset(0);
 }
 .swipeactions button {
   flex-direction: column;
@@ -1497,7 +1507,8 @@ small,
 .swipeactions button:first-child {
   background: #99600c;
 }
-.phone .swiped .offer {
+.phone .swiped .offer,
+.phone .swipeactions:focus-within + .offer {
   transform: translateX(-132px);
 }
 .phone .item .logo,
@@ -2379,10 +2390,4 @@ blockquote {
 }
 .mac .macbar .counter {
   top: 0;
-}
-.swiped .offer {
-  border-radius: 20px;
-}
-.phone .swipewrap:focus-within .swipeactions:focus-within + .offer {
-  transform: translateX(-132px);
 }
