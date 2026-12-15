@@ -1,6 +1,6 @@
 # Replication, notification delivery and recovery
 
-> **Historical enterprise-scale study · 2026-12-15.** Superseded by the clean-slate per-origin log sync and GRDB snapshot design in [ARCHITECTURE.md](../ARCHITECTURE.md#6-lightweight-mac--iphone-sync--snapshots). Retain the conflict rules as reference invariants, not a required multi-epoch cutover protocol.
+> **Historical enterprise-scale study · 2026-12-15.** Superseded by the clean-slate per-origin log sync and GRDB snapshot design in [ARCHITECTURE.md](../ARCHITECTURE.md#6-sync--snapshot-backups). Retain the conflict rules as reference invariants, not a required multi-epoch cutover protocol.
 
 [Architecture](../ARCHITECTURE.md) · [Record policy](../product/Records.md) · [Notification policy](../product/Notifications.md)
 
