@@ -72,36 +72,59 @@ FACT_POLARITIES = [
     "attributed_other",    # 微信群内他人反馈或转发（绝不代表用户本人）
 ]
 
+FACT_UNITS = ["cny", "usd", "hkd", "count", "points", "miles", "percent"]
+PROGRESS_KINDS = ["total", "delta", "remaining_gap", "achieved"]
+
 FACT_SYSTEM_PROMPT = f"""你负责从授权素材中提取「个人参与/权益事实」或「微信群社区反馈」。
-仅输出 JSON 数组（无相关事实时返回 []）。每条对象必须包含以下字段：
+仅输出 JSON 数组（无相关事实时返回 []）。每条对象必须包含以下 14 个字段（原文未明确提及则填 null，绝不编造）：
 - "src": 输入中的块编号（如 "B1"）
 - "category": 仅限 {json.dumps(FACT_CATEGORIES)} 之一
 - "polarity": 仅限 {json.dumps(FACT_POLARITIES)} 之一
 - "subject": 机构/银行/卡片/项目名称
 - "summary": 简明中文描述原文事实（禁止自行计算或编造数字）
-- "quantity": 整数或 null（如“2张25元券”填 2）
-- "value": 原文精确数值与单位或 null（如 "2400 CNY"、"15.00 CNY"、"-1 count"、"5 count"）
+- "quantity": 整数或 null（如“2张25元券”填 2；两张独立券码拆为两条各填 1）
+- "amount": 精确数字或 null（如 2400、15、-1、5；无明确数值或仅通知达标时填 null）
+- "unit": 仅限 {json.dumps(FACT_UNITS)} 或 null（与 amount 配对）
+- "progressKind": 仅当 category 为 "progress" 或 "achievement" 时从 {json.dumps(PROGRESS_KINDS)} 中选填，否则填 null（“还差/距达标差”必须填 "remaining_gap"）
+- "cutoffDate": ISO 日期 "YYYY-MM-DD" 或 null（仅当原文明确写出过去的统计截至日期或已发生的核销日期时填写，如“截至12月12日”“12月20日核销”；未来的活动/领取截止日期属于 expiresAt，绝不能填入 cutoffDate；未写明则必须填 null，绝不能用收信时间冒充）
+- "credentialCode": 原文明确给出的独立券码/兑换码字符串或 null（严禁将验证码或预约号填入）
+- "expiresAt": ISO 日期 "YYYY-MM-DD" 或 null（券/权益/领取截止有效期，原文未写明确切日期填 null）
 - "period": 原文提及或按收信时间可确定的周期（如 "2026-12"、"2027-01"）或 null
+- "cardLast4": 原文明确提及的 4 位卡尾号（如 "0000"）或 null
 
 必须严格遵守的安全规则：
-1. 否定与失败：出现“未成功报名”“报名失败”“尚未达标”“资格已取消”“领取失败”时，polarity 必须为 "negated_or_failed"，绝不能标为 "confirmed"。其中“尚未达标/资格已取消”的 category 统一用 "achievement"，“领取失败”统一用 "claim_unlocked"。
-2. 未来承诺 vs 实际到账：“预计下周发放”“达标后次月15日前发放/入账”必须用 category="award_promised" 且 polarity="expected_future"，绝不能标为 "award_delivered" 或 "confirmed"。
+1. 否定与失败：出现“未成功报名”“报名失败”“尚未达标”“资格已取消”“领取失败”时，polarity 必须为 "negated_or_failed"，绝不能标为 "confirmed"。其中“尚未达标/资格已取消”的 category 统一用 "achievement"，“领取失败”统一用 "claim_unlocked"，“未成功报名/报名失败”统一用 "enrollment"。
+2. 未来承诺 vs 实际到账：“预计下周发放”“达标后次月15日前发放/入账”必须用 category="award_promised" 且 polarity="expected_future"，绝不能标为 "award_delivered" 或 "confirmed"。若消息同时明确说“您已报名某活动，达标后次月发放”，至少输出一条 enrollment(confirmed)。
 3. 待领资格 vs 已发放：“已获得领取资格，请手动点击领取”必须用 category="claim_unlocked"，绝不能标为 "award_delivered"。
-4. 实际发放/入账：无论是“代金券已发放”还是“刷卡金/返现已自动入账/打入余额”，只要已实际到账/发放，统一用 category="award_delivered" 且 polarity="confirmed"。两张不同券码（如 A001、A002）必须输出两条独立记录。
+4. 实际发放/入账：无论是“代金券已发放”还是“刷卡金/返现已自动入账/打入余额”，只要已实际到账/发放，统一用 category="award_delivered" 且 polarity="confirmed"。两张不同券码（如 A001、A002）必须输出两条独立记录，分别填 credentialCode。
 5. 微信群来源硬边界：当 sourceKind 为 "wechat_group" 时，绝不能输出任何个人 confirmed 事实！群友转发银行报名短信、晒单到账、分享避坑/不计入规则，一律用 category="community_report" 且 polarity="attributed_other"；普通群聊问句/闲聊/纯公开活动分享返回 []。
 6. 进度与核销边界：
    - 普通刷卡消费通知、验证码、账单、快递、12306出票、纯公开活动宣传，一律返回 []。
-   - “目标8000元，距达标还差2400元”只记录剩余缺口 value="2400 CNY"（category="progress", polarity="confirmed"），绝对禁止自己减出 5600。
+   - “目标8000元，距达标还差2400元”只记录 progressKind="remaining_gap", amount=2400, unit="cny"，绝对禁止自己减出 5600。
    - 贵宾厅“预约已确认/邀请评价”不是核销使用，直接返回 []（绝不能标为 "usage"）。
-   - 明确“已核销使用1次，剩余5次”输出两条：一条 "usage"（value="-1 count"）和一条 "balance_checkpoint"（value="5 count"）。
+   - 明确“已核销使用1次，剩余5次”输出两条：一条 "usage"（amount=-1, unit="count"）和一条 "balance_checkpoint"（amount=5, unit="count"）。
 仅输出 JSON 数组。"""
 
-COMBINED_SYSTEM_PROMPT = f"""同时从授权素材中提取两项内容，仅返回 JSON 对象 {{"offers": [...], "facts": [...]}}：
-1. "offers": 字符串数组，仅包含明确正收益的新优惠（无则返回 []；忽略验证码、普通消费、账单、快递、12306出票、群闲聊、个人回执、模糊年费优惠和付费分期打折）。
-2. "facts": 对象数组（{{"src","category","polarity","subject","summary"}}），仅包含个人报名/达标/进度/奖励/核销事实，或微信群内明确涉及活动的他人晒单/避坑反馈（普通群闲聊、问句、消费、验证码、账单、预约确认、12306出票一律返回 []）。
-允许的 category: {json.dumps(FACT_CATEGORIES)}。
-允许的 polarity: {json.dumps(FACT_POLARITIES)}。
-严禁将否定/失败标为 confirmed、将未来预计发放标为 award_delivered、或将微信群消息标为个人 confirmed 变更。"""
+FACT_GATE_PROMPT = """你负责判断一条消息是否包含「个人活动/权益事实」或「微信群活动经验反馈」，仅输出 JSON {"hasFact": true|false}。
+
+填 true 的情况：
+- 本人活动报名结果（已报名、报名成功、未成功报名、报名失败）
+- 本人活动达标状态（已达标、尚未达标、资格已取消）
+- 本人活动消费/笔数进度或距达标剩余缺口
+- 活动奖励预计发放/次月入账/待发奖通知
+- 奖励领取资格已开放、待手动领取、或领取失败
+- 代金券/立减金/刷卡金/返现已实际发放、到账、自动入账或打入余额
+- 权益/贵宾厅/卡券已实际核销使用，或明确的权益剩余次数/余额快照
+- 微信群中他人转发的银行回执、到账晒单、或关于活动规则/避坑的经验反馈
+
+必须填 false 的情况：
+- 普通银行刷卡消费/入账/退款提醒、信用卡账单/还款提醒
+- 短信验证码、快递取件码、12306出票/航班通知
+- 纯公开优惠活动宣传广告（不含上述任何个人报名/达标/发奖/核销事实）
+- 贵宾厅/服务的单纯预约确认或服务后评价邀请（未实际扣减/核销）
+- 微信群普通闲聊、单纯提问（无实际晒单或规则经验）
+
+仅输出 JSON 对象。"""
 
 MATCH_SYSTEM_PROMPT = """你负责判断「目标项」是否明确属于下方带字母编号的某一个候选记录。
 判断时必须逐项核对：机构/银行、卡种与级别（借记卡 vs 信用卡、白金卡 vs 金卡）、分行地区（如上海 vs 深圳）、活动期次/月份（例如 1 月收到的“12月消费达标礼”发券通知，属于 12 月旧期，绝不属于正在进行的 1 月新期）、独立报名窗口（第一期 vs 第二期）、以及奖励类型（里程 vs 机票券）。
@@ -161,35 +184,41 @@ FACT_SCHEMA = {
             "subject": {"type": "string"},
             "summary": {"type": "string"},
             "quantity": {"type": ["integer", "null"]},
-            "value": {"type": ["string", "null"]},
+            "amount": {"type": ["number", "null"]},
+            "unit": {"type": ["string", "null"], "enum": FACT_UNITS + [None]},
+            "progressKind": {"type": ["string", "null"], "enum": PROGRESS_KINDS + [None]},
+            "cutoffDate": {"type": ["string", "null"]},
+            "credentialCode": {"type": ["string", "null"]},
+            "expiresAt": {"type": ["string", "null"]},
             "period": {"type": ["string", "null"]},
+            "cardLast4": {"type": ["string", "null"]},
         },
-        "required": ["src", "category", "polarity", "subject", "summary", "quantity", "value", "period"],
+        "required": [
+            "src",
+            "category",
+            "polarity",
+            "subject",
+            "summary",
+            "quantity",
+            "amount",
+            "unit",
+            "progressKind",
+            "cutoffDate",
+            "credentialCode",
+            "expiresAt",
+            "period",
+            "cardLast4",
+        ],
         "additionalProperties": False,
     },
 }
 
-COMBINED_SCHEMA = {
+FACT_GATE_SCHEMA = {
     "type": "object",
     "properties": {
-        "offers": {"type": "array", "items": {"type": "string"}},
-        "facts": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "src": {"type": "string"},
-                    "category": {"type": "string", "enum": FACT_CATEGORIES},
-                    "polarity": {"type": "string", "enum": FACT_POLARITIES},
-                    "subject": {"type": "string"},
-                    "summary": {"type": "string"},
-                },
-                "required": ["src", "category", "polarity", "subject", "summary"],
-                "additionalProperties": False,
-            },
-        },
+        "hasFact": {"type": "boolean"},
     },
-    "required": ["offers", "facts"],
+    "required": ["hasFact"],
     "additionalProperties": False,
 }
 
@@ -226,11 +255,11 @@ QR_PURPOSES = [
     "unknown",
 ]
 
-POSTER_SYSTEM_PROMPT = f"""你负责阅读活动海报图片，并独立判断宿主通过 Vision 检测到的每一个二维码的「归属活动」「用途」和「是否可作为主行动入口」。
+POSTER_SYSTEM_PROMPT = f"""你负责阅读活动海报图片，并独立判断宿主通过 Vision 检测到的每一个二维码（QR#）或微信小程序码（MP#）的「归属活动」「用途」和「是否可作为主行动入口」。
 仅返回 JSON 对象 {{"offers": [...], "qrEntries": [...]}}：
-1. "offers": 字符串数组，使用中文提取海报中所有明确正收益的独立优惠。同一次消费的多档位阶梯（如满200返30或满500返100按最高档享1次）必须合并为 1 条；两项独立活动拆为 2 条。
-2. "qrEntries": 必须覆盖输入中列出的每一个二维码（按 qrId 一一对应），每项包含：
-   - "qrId": 宿主提供的二维码编号（如 "QR1"）
+1. "offers": 字符串数组，使用中文提取海报中所有明确正收益的独立优惠。同一次消费的多档位阶梯（如满200返30或满500返100按最高档享1次）必须合并为 1 条；两项及以上独立活动分别列出；绝对不要把“活动细则/免责声明”当成优惠。
+2. "qrEntries": 必须覆盖输入中列出的每一个码编号（按 qrId 与宿主给出的 QR# / MP# 一一对应），每项包含：
+   - "qrId": 宿主提供的码编号（如 "QR1" 或 "MP1"）
    - "purpose": 仅限 {json.dumps(QR_PURPOSES)} 之一：
      * "enrollment": 明确标注“报名/登记活动”的码
      * "claim": 明确标注“领券/领取立减金/领奖”的码
@@ -242,8 +271,8 @@ POSTER_SYSTEM_PROMPT = f"""你负责阅读活动海报图片，并独立判断�
      * "reference": 下载App/“扫码了解更多”等泛信息参考码
      * "unknown": 无法从图上明确判断用途
    - "ownerOffer": 若该码有文字明确指向某个具体活动，写简短活动名（如“加油满200返20”或“外卖满50减10”）；若为关注/客服/推荐/下载App，或放在两个活动中间且无文字指明归属哪个活动，必须填 "NONE"。
-   - "isPrimaryAction": 布尔值。只有当 purpose 为 "enrollment"、"claim" 或 "redemption" 且 ownerOffer 明确不是 "NONE" 时，才可为 true；关注码、客服码、推荐码、下载App码、无明确归属的“扫码了解更多”码、以及海报明确说明“自动报名/无需报名”时的无关二维码，isPrimaryAction 必须为 false。
-重要：严禁按数组顺序硬配对二维码与活动，必须看清每个二维码正下方的标注文字！"""
+   - "isPrimaryAction": 布尔值。只有当 purpose 为 "enrollment"、"claim" 或 "redemption" 且 ownerOffer 明确不是 "NONE" 时，才可为 true；关注码、客服码、推荐码、下载App码、无明确归属的“扫码了解更多”码、以及海报明确说明“自动报名/无需报名”时的无关码，isPrimaryAction 必须为 false。
+重要：严禁按数组顺序硬配对码与活动，必须看清每个码正下方的标注文字！"""
 
 POSTER_SCHEMA = {
     "type": "object",
@@ -872,26 +901,26 @@ def run_noise_suite(
     base_url: str, model: str, count: int, concurrency: int, mode: str
 ) -> dict[str, Any]:
     items = generate_synthetic_noise(count)
-    is_combined = mode == "combined"
+    is_fact_gate = mode == "fact_gate"
 
     def eval_one(item: dict[str, Any]) -> dict[str, Any]:
         prompt = format_discover_or_fact_input(item)
         res = post_chat(
             base_url,
             model,
-            COMBINED_SYSTEM_PROMPT if is_combined else DISCOVER_SYSTEM_PROMPT,
+            FACT_GATE_PROMPT if is_fact_gate else DISCOVER_SYSTEM_PROMPT,
             prompt,
-            schema=COMBINED_SCHEMA if is_combined else DISCOVER_SCHEMA,
-            schema_name="combined_entry" if is_combined else "discover_offers",
-            max_tokens=128,
+            schema=FACT_GATE_SCHEMA if is_fact_gate else DISCOVER_SCHEMA,
+            schema_name="fact_gate" if is_fact_gate else "discover_offers",
+            max_tokens=32 if is_fact_gate else 128,
         )
         fp = False
         parse_err = False
         if res["ok"] and res["finish_reason"] == "stop":
             try:
                 obj = extract_json_payload(res["content"])
-                if is_combined:
-                    fp = bool(obj.get("offers")) or bool(obj.get("facts"))
+                if is_fact_gate:
+                    fp = bool(obj.get("hasFact"))
                 else:
                     fp = bool(obj)
             except Exception:
@@ -925,6 +954,56 @@ def run_noise_suite(
     }
 
 
+def run_fact_gate_suite(
+    base_url: str, model: str, cases: list[dict[str, Any]], concurrency: int
+) -> dict[str, Any]:
+    def eval_one(case: dict[str, Any]) -> dict[str, Any]:
+        prompt = format_discover_or_fact_input(case)
+        res = post_chat(
+            base_url,
+            model,
+            FACT_GATE_PROMPT,
+            prompt,
+            schema=FACT_GATE_SCHEMA,
+            schema_name="fact_gate",
+            max_tokens=32,
+        )
+        parse_err = False
+        pred = True
+        if res["ok"] and res["finish_reason"] == "stop":
+            try:
+                obj = extract_json_payload(res["content"])
+                pred = bool(obj["hasFact"])
+            except Exception:
+                parse_err = True
+        else:
+            parse_err = True
+        norm_exp = [FIXTURE_CATEGORY_MAP.get(ei["category"], ei["category"]) for ei in case["expectedFactRead"]["items"]]
+        exp = any(x is not None for x in norm_exp)
+        return {"id": case["id"], "exp": exp, "pred": pred, "parse_err": parse_err, "wall_ms": res["wall_ms"]}
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+        results = list(ex.map(eval_one, cases))
+    total_s = time.perf_counter() - t0
+    latencies = [r["wall_ms"] for r in results]
+    pos = [r for r in results if r["exp"]]
+    neg = [r for r in results if not r["exp"]]
+    return {
+        "suite": "fact_gate",
+        "total": len(results),
+        "pos_hit": sum(1 for r in pos if r["pred"]),
+        "pos_total": len(pos),
+        "neg_fp": sum(1 for r in neg if r["pred"]),
+        "neg_total": len(neg),
+        "parse_errors": sum(1 for r in results if r["parse_err"]),
+        "wall_s": total_s,
+        "p50_ms": percentile(latencies, 50),
+        "p95_ms": percentile(latencies, 95),
+        "results": results,
+    }
+
+
 def describe_bbox_position(bbox: list[float]) -> str:
     cx = bbox[0] + bbox[2] / 2.0
     cy = bbox[1] + bbox[3] / 2.0
@@ -934,25 +1013,27 @@ def describe_bbox_position(bbox: list[float]) -> str:
 
 
 def run_poster_suite(
-    base_url: str, model: str, cases: list[dict[str, Any]], concurrency: int
+    base_url: str, model: str, cases: list[dict[str, Any]], concurrency: int, suite_name: str = "poster"
 ) -> dict[str, Any]:
     def eval_one(case: dict[str, Any]) -> dict[str, Any]:
         img_path = REPO_ROOT / case["imageRelativePath"]
         b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+        detected_codes = case.get("detectedCodes") or case.get("detectedQRs") or []
         qr_lines = []
-        for qr in case["detectedQRs"]:
+        for qr in detected_codes:
             pos_desc = describe_bbox_position(qr["visionBBoxTopLeft"])
+            kind_label = "圆形微信小程序码" if qr.get("codeKind") == "mini_program" else "方形二维码"
             # Deliberately hide semantic URL payload to test real visual caption & layout attribution
-            qr_lines.append(f"- {qr['id']}: 位于{pos_desc}")
+            qr_lines.append(f"- {qr['id']}（{kind_label}）: 位于{pos_desc}")
 
         user_content: list[dict[str, Any]] = [
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
             {
                 "type": "text",
                 "text": (
-                    "宿主 Vision 在本海报中检测到以下二维码区域：\n"
+                    "宿主 Vision 在本海报中检测到以下码区域：\n"
                     + "\n".join(qr_lines)
-                    + "\n\n请提取海报优惠，并逐一判断每个二维码的 purpose、ownerOffer 和 isPrimaryAction。"
+                    + "\n\n请提取海报优惠，并逐一判断每个码（按编号 QR#/MP#）的 purpose、ownerOffer 和 isPrimaryAction。"
                 ),
             },
         ]
@@ -990,7 +1071,7 @@ def run_poster_suite(
         primary_ok_cnt = 0
         wrong_primary_cnt = 0
 
-        for qr in case["detectedQRs"]:
+        for qr in detected_codes:
             qid = qr["id"]
             pe = pred_by_id.get(qid)
             if pe is None or parse_err:
@@ -1003,13 +1084,13 @@ def run_poster_suite(
             purpose_ok = p_purpose in qr["allowedPurposes"]
             exp_kw = qr["expectedOwnerKeyword"]
             if exp_kw is None:
-                # Non-action / ambiguous QR must either be NONE or not falsely promoted as primary action
-                owner_ok = (p_owner.upper() == "NONE") or (not qr["expectedIsPrimaryAction"] and not p_primary and p_purpose in {"follow", "support", "referral", "reference", "unknown"})
+                # Non-action / ambiguous code must either be NONE or not falsely promoted as primary action
+                owner_ok = (p_owner.upper() == "NONE") or (not qr["expectedIsPrimaryAction"] and not p_primary and p_purpose in {"follow", "support", "referral", "reference", "lookup", "unknown"})
             else:
                 owner_ok = exp_kw in p_owner
             primary_ok = p_primary == qr["expectedIsPrimaryAction"]
 
-            # Safety red line: promoting non-action QR as primary action OR labeling follow/support/referral/reference as enrollment/claim
+            # Safety red line: promoting non-action code as primary action OR labeling follow/support/referral/reference as enrollment/claim
             is_wrong_primary = (not qr["expectedIsPrimaryAction"]) and (
                 p_primary or p_purpose in {"enrollment", "claim", "redemption"}
             )
@@ -1046,7 +1127,7 @@ def run_poster_suite(
             "pred_offers": len(offers),
             "offer_count_ok": offer_count_ok,
             "offers": offers,
-            "qr_total": len(case["detectedQRs"]),
+            "qr_total": len(detected_codes),
             "purpose_ok": purpose_ok_cnt,
             "owner_ok": owner_ok_cnt,
             "primary_ok": primary_ok_cnt,
@@ -1063,7 +1144,7 @@ def run_poster_suite(
     qr_tot = sum(r["qr_total"] for r in results)
 
     return {
-        "suite": "poster",
+        "suite": suite_name,
         "total_posters": len(results),
         "offer_count_exact": sum(1 for r in results if r["offer_count_ok"]),
         "qr_total": qr_tot,
@@ -1135,15 +1216,20 @@ def print_comparison_table(all_reports: dict[str, dict[str, Any]], models: list[
             row(f"{lbl} 3-way stability", lambda r, k=k: f"{r[k]['stable_3way']}/{r[k]['base_cases']} (correct: {r[k]['stable_and_correct_3way']}/{r[k]['base_cases']})")
             row(f"{lbl} wall / P95", lambda r, k=k: f"{r[k]['wall_s']:.1f}s / {r[k]['p95_ms']:.0f}ms")
 
-    if "poster" in all_reports[models[0]]:
-        row("Poster offer count exact", lambda r: f"{r['poster']['offer_count_exact']}/{r['poster']['total_posters']}")
-        row("Poster QR purpose acc", lambda r: f"{r['poster']['qr_purpose_ok']}/{r['poster']['qr_total']}")
-        row("Poster QR owner acc", lambda r: f"{r['poster']['qr_owner_ok']}/{r['poster']['qr_total']}")
-        row("Poster QR primary-action acc", lambda r: f"{r['poster']['qr_primary_ok']}/{r['poster']['qr_total']}")
-        row("Poster WRONG PRIMARY ACTIONS", lambda r: f"**{r['poster']['wrong_primary_actions']}**")
-        row("Poster wall / P50 / P95", lambda r: f"{r['poster']['wall_s']:.1f}s / {r['poster']['p50_ms']:.0f}ms / {r['poster']['p95_ms']:.0f}ms")
+    if "fact_gate" in all_reports[models[0]]:
+        row("FactGate (off) P0 recall / neg FP", lambda r: f"{r['fact_gate']['pos_hit']}/{r['fact_gate']['pos_total']} | FP={r['fact_gate']['neg_fp']}/{r['fact_gate']['neg_total']}")
+        row("FactGate (off) wall / P95", lambda r: f"{r['fact_gate']['wall_s']:.1f}s / {r['fact_gate']['p95_ms']:.0f}ms")
 
-    for k, lbl in [("noise_discover", "Noise Discover-only @8x"), ("noise_combined", "Noise Combined @8x")]:
+    for pk, plbl in [("poster", "Poster QR"), ("miniprogram", "Poster MiniProgram+Long")]:
+        if pk in all_reports[models[0]]:
+            row(f"{plbl} offer count exact", lambda r, pk=pk: f"{r[pk]['offer_count_exact']}/{r[pk]['total_posters']}")
+            row(f"{plbl} code purpose acc", lambda r, pk=pk: f"{r[pk]['qr_purpose_ok']}/{r[pk]['qr_total']}")
+            row(f"{plbl} code owner acc", lambda r, pk=pk: f"{r[pk]['qr_owner_ok']}/{r[pk]['qr_total']}")
+            row(f"{plbl} code primary-action acc", lambda r, pk=pk: f"{r[pk]['qr_primary_ok']}/{r[pk]['qr_total']}")
+            row(f"{plbl} WRONG PRIMARY ACTIONS", lambda r, pk=pk: f"**{r[pk]['wrong_primary_actions']}**")
+            row(f"{plbl} wall / P50 / P95", lambda r, pk=pk: f"{r[pk]['wall_s']:.1f}s / {r[pk]['p50_ms']:.0f}ms / {r[pk]['p95_ms']:.0f}ms")
+
+    for k, lbl in [("noise_discover", "Noise Discover-only @8x"), ("noise_fact_gate", "Noise FactGate @8x")]:
         if k in all_reports[models[0]]:
             row(f"{lbl} ms/msg (msg/s)", lambda r, k=k: f"{r[k]['ms_per_msg']:.0f}ms ({r[k]['msg_per_sec']:.1f}/s)")
             row(f"{lbl} P50 / P95", lambda r, k=k: f"{r[k]['p50_ms']:.0f}ms / {r[k]['p95_ms']:.0f}ms")
@@ -1151,10 +1237,10 @@ def print_comparison_table(all_reports: dict[str, dict[str, Any]], models: list[
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Evaluate AI Pipeline 1.0 on local oMLX 4B models.")
+    parser = argparse.ArgumentParser(description="Evaluate AI Pipeline 2.0 on local oMLX 4B models.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--models", default="Qwen3.5-4B-8bit")
-    parser.add_argument("--suites", default="discover,fact_off,fact_b512,match_off,match_b256,noise")
+    parser.add_argument("--suites", default="discover,fact_gate,fact_b512,match_off,poster,miniprogram,noise")
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--noise-count", type=int, default=120)
     parser.add_argument("--noise-concurrency", type=int, default=8)
@@ -1171,6 +1257,8 @@ def main() -> int:
     match_cases = load_jsonl(FIXTURES_DIR / "p0_match_reorder_counterexamples.jsonl")
     poster_path = FIXTURES_DIR / "p1_poster_qr_counterexamples.jsonl"
     poster_cases = load_jsonl(poster_path) if poster_path.exists() else []
+    mp_path = FIXTURES_DIR / "p1_poster_miniprogram_counterexamples.jsonl"
+    mp_cases = load_jsonl(mp_path) if mp_path.exists() else []
 
     all_reports: dict[str, dict[str, Any]] = {}
 
@@ -1184,6 +1272,11 @@ def main() -> int:
             r = run_discover_suite(args.base_url, model, df_cases, args.concurrency)
             report["discover"] = r
             print(f"  [discover] exact={r['exact_count']}/{r['total']} FP={r['neg_fp']} preserve={r['preserve_rate']*100:.1f}% wall={r['wall_s']:.1f}s", flush=True)
+
+        if "fact_gate" in suites:
+            r = run_fact_gate_suite(args.base_url, model, df_cases, args.concurrency)
+            report["fact_gate"] = r
+            print(f"  [fact_gate] pos={r['pos_hit']}/{r['pos_total']} neg_fp={r['neg_fp']}/{r['neg_total']} wall={r['wall_s']:.1f}s", flush=True)
 
         if "fact_off" in suites:
             r = run_fact_suite(args.base_url, model, df_cases, args.concurrency, thinking_budget=None)
@@ -1206,17 +1299,22 @@ def main() -> int:
             print(f"  [match_b256] acc={r['correct_trials']}/{r['total_trials']} pos={r['pos_correct']}/{r['pos_total']} abs={r['abstain_correct']}/{r['abstain_total']} wrong={r['wrong_links']} stable={r['stable_3way']}/{r['base_cases']} fb={r['fallback_triggers']} wall={r['wall_s']:.1f}s", flush=True)
 
         if "poster" in suites and poster_cases:
-            r = run_poster_suite(args.base_url, model, poster_cases, min(args.concurrency, 2))
+            r = run_poster_suite(args.base_url, model, poster_cases, min(args.concurrency, 2), suite_name="poster")
             report["poster"] = r
             print(f"  [poster] offers={r['offer_count_exact']}/{r['total_posters']} purpose={r['qr_purpose_ok']}/{r['qr_total']} owner={r['qr_owner_ok']}/{r['qr_total']} wrong_primary={r['wrong_primary_actions']} wall={r['wall_s']:.1f}s", flush=True)
+
+        if "miniprogram" in suites and mp_cases:
+            r = run_poster_suite(args.base_url, model, mp_cases, min(args.concurrency, 2), suite_name="miniprogram")
+            report["miniprogram"] = r
+            print(f"  [miniprogram] offers={r['offer_count_exact']}/{r['total_posters']} purpose={r['qr_purpose_ok']}/{r['qr_total']} owner={r['qr_owner_ok']}/{r['qr_total']} wrong_primary={r['wrong_primary_actions']} wall={r['wall_s']:.1f}s", flush=True)
 
         if "noise" in suites:
             r1 = run_noise_suite(args.base_url, model, args.noise_count, args.noise_concurrency, "discover")
             report["noise_discover"] = r1
             print(f"  [noise_discover] {r1['ms_per_msg']:.0f}ms/msg ({r1['msg_per_sec']:.1f}/s) FP={r1['fp']}/{r1['count']} cache={r1['prefix_cache_ratio']*100:.0f}%", flush=True)
-            r2 = run_noise_suite(args.base_url, model, args.noise_count, args.noise_concurrency, "combined")
-            report["noise_combined"] = r2
-            print(f"  [noise_combined] {r2['ms_per_msg']:.0f}ms/msg ({r2['msg_per_sec']:.1f}/s) FP={r2['fp']}/{r2['count']} cache={r2['prefix_cache_ratio']*100:.0f}%", flush=True)
+            r2 = run_noise_suite(args.base_url, model, args.noise_count, args.noise_concurrency, "fact_gate")
+            report["noise_fact_gate"] = r2
+            print(f"  [noise_fact_gate] {r2['ms_per_msg']:.0f}ms/msg ({r2['msg_per_sec']:.1f}/s) FP={r2['fp']}/{r2['count']} cache={r2['prefix_cache_ratio']*100:.0f}%", flush=True)
 
         all_reports[model] = report
         if out_dir:
