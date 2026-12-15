@@ -1,150 +1,295 @@
 import Foundation
 import GRDB
-import SQLite3
 
-/// Owns the GRDB `DatabasePool` and `AttachmentStore` for a DealRadar storage root.
-///
-/// On iOS, `defaultDatabaseURL()` always resolves inside the app's private
-/// `Library/Application Support/DealRadar/` container — never inside the shared App Group —
-/// eliminating `0xdead10cc` watchdog terminations while keeping extensions decoupled.
+/// Private GRDB SQLite container (WAL mode, 7 tables, 6 indexes, no App Group).
+/// Supports both on-disk `DatabasePool` for production apps and in-memory `DatabaseQueue` for fast unit tests.
 public final class DatabaseContainer: Sendable {
-    public let databaseURL: URL
-    public let attachmentsDirectoryURL: URL
-    public let dbPool: DatabasePool
-    public let attachments: AttachmentStore
-    /// Non-nil when a pre-GRDB prototype SQLite file was archived before bootstrapping a clean DB.
-    public let archivedLegacyDatabaseURL: URL?
+    public let writer: any DatabaseWriter
+    public let databaseURL: URL?
 
-    public init(databaseURL: URL? = nil, attachmentsDirectoryURL: URL? = nil) throws {
-        let resolvedDBURL = try databaseURL ?? Self.defaultDatabaseURL()
-        let parentDir = resolvedDBURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+    public init(databaseURL: URL) throws {
+        let dir = databaseURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        #if os(iOS)
-        try Self.applyIOSFileProtection(to: parentDir)
-        #endif
-
-        // Clean pre-release bootstrap: archive any pre-GRDB prototype SQLite file without `grdb_migrations`.
-        let archivedURL = try Self.archivePreGRDBDatabaseIfNeeded(at: resolvedDBURL)
-
-        let config = Self.makeConfiguration()
-        let pool = try DatabasePool(path: resolvedDBURL.path, configuration: config)
-        try SchemaMigrations.makeMigrator().migrate(pool)
-
-        let resolvedAttachmentsURL = attachmentsDirectoryURL
-            ?? parentDir.appendingPathComponent("Attachments", isDirectory: true)
-        let attachmentStore = try AttachmentStore(directoryURL: resolvedAttachmentsURL, dbPool: pool)
-
-        #if os(iOS)
-        try Self.applyIOSFileProtection(to: resolvedDBURL)
-        try Self.applyIOSFileProtection(to: resolvedAttachmentsURL)
-        #endif
-
-        self.databaseURL = resolvedDBURL
-        self.attachmentsDirectoryURL = resolvedAttachmentsURL
-        self.dbPool = pool
-        self.attachments = attachmentStore
-        self.archivedLegacyDatabaseURL = archivedURL
+        var config = Configuration()
+        config.prepareDatabase { db in
+            try db.execute(sql: "PRAGMA journal_mode = WAL;")
+            try db.execute(sql: "PRAGMA synchronous = NORMAL;")
+            try db.execute(sql: "PRAGMA busy_timeout = 5000;")
+        }
+        let pool = try DatabasePool(path: databaseURL.path, configuration: config)
+        self.writer = pool
+        self.databaseURL = databaseURL
+        try Self.migrator.migrate(pool)
     }
 
-    /// Canonical private storage path (`Library/Application Support/DealRadar/dealradar.sqlite`)
-    /// on both macOS and iOS.
-    public static func defaultDatabaseURL() throws -> URL {
+    public init(inMemory: Bool = true) throws {
+        let queue = try DatabaseQueue()
+        self.writer = queue
+        self.databaseURL = nil
+        try Self.migrator.migrate(queue)
+    }
+
+    public static func defaultLibraryRoot() throws -> URL {
         let appSupport = try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
             appropriateFor: nil,
             create: true
         )
-        let dir = appSupport.appendingPathComponent("DealRadar", isDirectory: true)
+        let root = appSupport.appendingPathComponent("RewardsFilter", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    public static func defaultDatabaseURL() throws -> URL {
+        try defaultLibraryRoot().appendingPathComponent("library.sqlite")
+    }
+
+    /// Runs GRDB's online WAL-safe backup into `destinationURL`.
+    public func backup(to destinationURL: URL) throws {
+        let dir = destinationURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("dealradar.sqlite", isDirectory: false)
+        let dest = try DatabaseQueue(path: destinationURL.path)
+        try writer.backup(to: dest)
     }
 
-    public static func makeConfiguration() -> Configuration {
-        var config = Configuration()
-        config.foreignKeysEnabled = true
-        config.busyMode = .timeout(5.0)
-        #if os(iOS)
-        config.observesSuspensionNotifications = true
-        #endif
-        config.prepareDatabase { db in
-            // GRDB DatabasePool manages WAL mode automatically; only apply synchronous=NORMAL on writer connections.
-            if !db.configuration.readonly {
-                try db.execute(sql: "PRAGMA synchronous = NORMAL;")
-            }
+    // MARK: - v1 Clean-Slate 7-Table Schema
+
+    public static var migrator: DatabaseMigrator {
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration("v1_clean_7_tables") { db in
+            try db.execute(sql: """
+                -- 1. [Mac local] Authorized inputs, host-assigned B#/QR# anchors, revisioning, bounded attachment retries & dual-lane status
+                CREATE TABLE sources (
+                    id                        TEXT PRIMARY KEY,
+                    kind                      TEXT NOT NULL,
+                    stream_key                TEXT NOT NULL,
+                    upstream_id               TEXT,
+                    sender_id                 TEXT,
+                    revision                  INTEGER NOT NULL DEFAULT 1,
+                    received_at               TEXT NOT NULL,
+                    source_timezone           TEXT NOT NULL,
+                    discover_status           TEXT NOT NULL DEFAULT 'pending',
+                    fact_status               TEXT NOT NULL DEFAULT 'pending',
+                    attachment_retry_attempts INTEGER NOT NULL DEFAULT 0,
+                    failure_reason            TEXT,
+                    raw_text                  TEXT NOT NULL DEFAULT '',
+                    blocks_json               TEXT NOT NULL DEFAULT '[]',
+                    vision_codes_json         TEXT NOT NULL DEFAULT '[]',
+                    asset_hashes_json         TEXT NOT NULL DEFAULT '[]',
+                    pending_facts_json        TEXT NOT NULL DEFAULT '[]',
+                    created_at                TEXT NOT NULL,
+                    updated_at                TEXT NOT NULL,
+                    UNIQUE(stream_key, upstream_id)
+                );
+                CREATE INDEX idx_sources_pending
+                    ON sources(received_at DESC)
+                    WHERE discover_status = 'pending' OR fact_status = 'pending';
+                CREATE INDEX idx_sources_pending_facts
+                    ON sources(received_at DESC)
+                    WHERE pending_facts_json != '[]';
+
+                -- 2. [Synced] Discoverable offers (flat evidence absorption, split AI fit vs. user planning, synced attachments, per-field timestamps)
+                CREATE TABLE offers (
+                    id                         TEXT PRIMARY KEY,
+                    issuer                     TEXT NOT NULL,
+                    canonical_issuer           TEXT NOT NULL,
+                    entity_keys_json           TEXT NOT NULL DEFAULT '[]',
+                    title                      TEXT NOT NULL,
+                    benefit                    TEXT NOT NULL,
+                    category                   TEXT NOT NULL,
+                    audience                   TEXT NOT NULL,
+                    cadence                    TEXT,
+                    deadline                   TEXT,
+                    path                       TEXT,
+                    fit_json                   TEXT,
+                    fit_override               TEXT,
+                    planning_json              TEXT,
+                    entries_json               TEXT NOT NULL DEFAULT '[]',
+                    attachments_json           TEXT NOT NULL DEFAULT '[]',
+                    evidence_json              TEXT NOT NULL DEFAULT '[]',
+                    user_notes                 TEXT,
+                    ai_summary_markdown        TEXT,
+                    split_from_ids_json        TEXT NOT NULL DEFAULT '[]',
+                    split_from_source_ids_json TEXT NOT NULL DEFAULT '[]',
+                    source_ids_json            TEXT NOT NULL DEFAULT '[]',
+                    follow_override            TEXT,
+                    is_favorite                INTEGER NOT NULL DEFAULT 0,
+                    published_at               TEXT NOT NULL,
+                    deleted_at                 TEXT,
+                    ck_system_fields           BLOB,
+                    sync_dirty                 INTEGER NOT NULL DEFAULT 1,
+                    local_revision             INTEGER NOT NULL DEFAULT 0,
+                    created_at                 TEXT NOT NULL,
+                    ai_updated_at              TEXT NOT NULL,
+                    user_field_ts_json         TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX idx_offers_feed ON offers(deleted_at, category, published_at DESC);
+                CREATE INDEX idx_offers_issuer ON offers(deleted_at, canonical_issuer);
+
+                -- 3. [Synced] Personal catalog (cards, accounts, memberships & regions)
+                CREATE TABLE holdings (
+                    id                    TEXT PRIMARY KEY,
+                    kind                  TEXT NOT NULL,
+                    institution           TEXT NOT NULL,
+                    canonical_institution TEXT NOT NULL,
+                    name                  TEXT NOT NULL,
+                    network               TEXT,
+                    tier                  TEXT,
+                    card_type             TEXT,
+                    last4                 TEXT,
+                    region                TEXT,
+                    metadata_json         TEXT NOT NULL DEFAULT '{}',
+                    active                INTEGER NOT NULL DEFAULT 1,
+                    ck_system_fields      BLOB,
+                    sync_dirty            INTEGER NOT NULL DEFAULT 1,
+                    local_revision        INTEGER NOT NULL DEFAULT 0,
+                    created_at            TEXT NOT NULL,
+                    updated_at            TEXT NOT NULL
+                );
+
+                -- 4. [Synced] Scoped participation per (offer, period, optional holding) with deterministic UUIDv5 scope ID
+                CREATE TABLE participations (
+                    id                 TEXT PRIMARY KEY,
+                    offer_id           TEXT NOT NULL,
+                    period_key         TEXT NOT NULL,
+                    subject_holding_id TEXT,
+                    enrollment_state   TEXT NOT NULL DEFAULT 'not_enrolled',
+                    tracking_enabled   INTEGER NOT NULL DEFAULT 0,
+                    reminder_level     TEXT NOT NULL DEFAULT 'off',
+                    quota_use_ids_json TEXT NOT NULL DEFAULT '[]',
+                    logs_json          TEXT NOT NULL DEFAULT '[]',
+                    source_ids_json    TEXT NOT NULL DEFAULT '[]',
+                    ck_system_fields   BLOB,
+                    sync_dirty         INTEGER NOT NULL DEFAULT 1,
+                    local_revision     INTEGER NOT NULL DEFAULT 0,
+                    created_at         TEXT NOT NULL,
+                    ai_updated_at      TEXT NOT NULL,
+                    user_field_ts_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE UNIQUE INDEX idx_participations_scope
+                    ON participations(offer_id, period_key, COALESCE(subject_holding_id, ''));
+
+                -- 5. [Synced] Benefits wallet (6 independent families) with deterministic AI UUIDv5 ID & synced attachments
+                CREATE TABLE entitlements (
+                    id                      TEXT PRIMARY KEY,
+                    origin_key              TEXT UNIQUE,
+                    family                  TEXT NOT NULL,
+                    issuer                  TEXT NOT NULL,
+                    canonical_issuer        TEXT NOT NULL,
+                    title                   TEXT NOT NULL,
+                    value_display           TEXT NOT NULL,
+                    credential_code         TEXT,
+                    entry_url               TEXT,
+                    attachments_json        TEXT NOT NULL DEFAULT '[]',
+                    linked_holding_ids_json TEXT NOT NULL DEFAULT '[]',
+                    linked_offer_id         TEXT,
+                    linked_participation_id TEXT,
+                    period_key              TEXT,
+                    issuance_batch_id       TEXT,
+                    expires_at              TEXT,
+                    buckets_json            TEXT NOT NULL DEFAULT '[]',
+                    metadata_json           TEXT NOT NULL DEFAULT '{}',
+                    logs_json               TEXT NOT NULL DEFAULT '[]',
+                    state                   TEXT NOT NULL DEFAULT 'available',
+                    muted                   INTEGER NOT NULL DEFAULT 0,
+                    source_ids_json         TEXT NOT NULL DEFAULT '[]',
+                    deleted_at              TEXT,
+                    ck_system_fields        BLOB,
+                    sync_dirty              INTEGER NOT NULL DEFAULT 1,
+                    local_revision          INTEGER NOT NULL DEFAULT 0,
+                    created_at              TEXT NOT NULL,
+                    system_updated_at       TEXT NOT NULL,
+                    user_field_ts_json      TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX idx_entitlements_active ON entitlements(deleted_at, state, expires_at);
+
+                -- 6. [Synced] Personal profile, interest rules, quiet hours & reminder routing preferences
+                CREATE TABLE user_profile (
+                    id                      TEXT PRIMARY KEY,
+                    catalog_initialized     INTEGER NOT NULL DEFAULT 0,
+                    interest_rules_json     TEXT NOT NULL DEFAULT '[]',
+                    primary_reminder_device TEXT NOT NULL DEFAULT 'auto',
+                    quiet_start_hour        INTEGER NOT NULL DEFAULT 23,
+                    quiet_end_hour          INTEGER NOT NULL DEFAULT 8,
+                    ck_system_fields        BLOB,
+                    sync_dirty              INTEGER NOT NULL DEFAULT 1,
+                    local_revision          INTEGER NOT NULL DEFAULT 0,
+                    user_field_ts_json      TEXT NOT NULL DEFAULT '{}',
+                    updated_at              TEXT NOT NULL
+                );
+
+                -- 7. [Device local] Atomic control state
+                CREATE TABLE local_kv (
+                    key        TEXT PRIMARY KEY,
+                    value_blob BLOB NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+            """)
+
+            // Seed singleton default user_profile row cleanly.
+            let now = ISO8601Timestamp.string()
+            try db.execute(
+                sql: """
+                    INSERT OR IGNORE INTO user_profile (
+                        id, catalog_initialized, interest_rules_json, primary_reminder_device,
+                        quiet_start_hour, quiet_end_hour, sync_dirty, local_revision, user_field_ts_json, updated_at
+                    ) VALUES ('default', 0, '[]', 'auto', 23, 8, 0, 0, '{}', ?)
+                """,
+                arguments: [now]
+            )
         }
-        return config
+        return migrator
+    }
+}
+
+// MARK: - Local KV Keys & Pending CloudKit Delete Helper
+
+public enum LocalKVKey {
+    public static let pendingCKDeletes = "pending_ck_deletes"
+    public static let pendingAssetUploads = "pending_asset_uploads"
+    public static let ckSyncEngineState = "ck_sync_engine_state"
+    public static let selectionGeneration = "selection_generation"
+
+    public static func streamLiveCursor(_ streamKey: String) -> String {
+        "cursor:live:\(streamKey)"
     }
 
-    /// Detects an existing non-empty SQLite file that predates GRDB migrations (no `grdb_migrations` table,
-    /// or non-SQLite/incompatible prototype DB), moves it to `<stem>.pre-grdb.bak.sqlite`, and removes
-    /// stale `-wal`/`-shm` sidecars so GRDB initializes a clean v1 normalized database.
-    internal static func archivePreGRDBDatabaseIfNeeded(at dbURL: URL) throws -> URL? {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: dbURL.path) else { return nil }
-        let attrs = try? fm.attributesOfItem(atPath: dbURL.path)
-        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        if fileSize == 0 {
-            return nil
-        }
+    public static func streamBackfillCursor(_ streamKey: String) -> String {
+        "cursor:backfill:\(streamKey)"
+    }
+}
 
-        if hasGRDBMigrationsTable(at: dbURL) {
-            return nil
-        }
+public struct PendingCKDelete: Codable, Hashable, Sendable {
+    public let recordType: String
+    public let recordID: String
 
-        let dir = dbURL.deletingLastPathComponent()
-        let stem = dbURL.deletingPathExtension().lastPathComponent
-        var backupURL = dir.appendingPathComponent("\(stem).pre-grdb.bak.sqlite", isDirectory: false)
-        if fm.fileExists(atPath: backupURL.path) {
-            let suffix = Int(Date().timeIntervalSince1970)
-            backupURL = dir.appendingPathComponent("\(stem).pre-grdb.\(suffix).bak.sqlite", isDirectory: false)
-        }
+    public init(recordType: String, recordID: String) {
+        self.recordType = recordType
+        self.recordID = recordID
+    }
+}
 
-        try fm.moveItem(at: dbURL, to: backupURL)
-        for sidecarSuffix in ["-wal", "-shm"] {
-            let sidecar = URL(fileURLWithPath: dbURL.path + sidecarSuffix)
-            if fm.fileExists(atPath: sidecar.path) {
-                try? fm.removeItem(at: sidecar)
-            }
+public enum LocalKVStore {
+    public static func appendPendingCKDeletes(_ deletes: [PendingCKDelete], in db: Database, now: String = ISO8601Timestamp.string()) throws {
+        guard !deletes.isEmpty else { return }
+        var existing = try readCodable([PendingCKDelete].self, key: LocalKVKey.pendingCKDeletes, in: db) ?? []
+        var seen = Set(existing)
+        for item in deletes where seen.insert(item).inserted {
+            existing.append(item)
         }
-        return backupURL
+        try writeCodable(existing, key: LocalKVKey.pendingCKDeletes, in: db, now: now)
     }
 
-    private static func hasGRDBMigrationsTable(at dbURL: URL) -> Bool {
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
-            if let db { sqlite3_close(db) }
-            return false
-        }
-        defer { sqlite3_close(db) }
-
-        var stmt: OpaquePointer?
-        let sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grdb_migrations' LIMIT 1;"
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return false
-        }
-        defer { sqlite3_finalize(stmt) }
-        return sqlite3_step(stmt) == SQLITE_ROW
+    public static func readCodable<T: Decodable>(_ type: T.Type, key: String, in db: Database) throws -> T? {
+        guard let row = try LocalKVRecord.fetchOne(db, key: key) else { return nil }
+        return try JSONDecoder().decode(type, from: row.valueBlob)
     }
 
-    /// Posts GRDB's suspension notification (called by iOS main app on `scenePhase == .background`).
-    public static func postSuspendNotification() {
-        NotificationCenter.default.post(name: Database.suspendNotification, object: nil)
+    public static func writeCodable<T: Encodable>(_ value: T, key: String, in db: Database, now: String = ISO8601Timestamp.string()) throws {
+        let data = try JSONEncoder().encode(value)
+        let rec = LocalKVRecord(key: key, valueBlob: data, updatedAt: now)
+        try rec.save(db)
     }
-
-    /// Posts GRDB's resume notification (called by iOS main app on `scenePhase == .active`).
-    public static func postResumeNotification() {
-        NotificationCenter.default.post(name: Database.resumeNotification, object: nil)
-    }
-
-    #if os(iOS)
-    private static func applyIOSFileProtection(to url: URL) throws {
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        try FileManager.default.setAttributes(
-            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: url.path
-        )
-    }
-    #endif
 }
