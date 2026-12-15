@@ -50,7 +50,7 @@ The [register](Decisions.md) links each decision to its governing behavior and a
 
 ### S07
 
-**Reconcile usage.** Three cards share six points. Two one-point uses and a half-point service leave 3.5, not three independent balances. Confirm one use via an official notice: no second debit. Test an independent card allowance and four new visits plus one expiring rollover. With one visit left, log a use on each device offline. Retain both reports. Proven same use counts once, proven distinct uses both count, and ambiguity displays pending verification without promising availability or asserting zero. Allow additional actual-use recording and explicit reconciliation. Exercise all three resolution choices and undo after a reset. No misleading expiry quantity or duplicate notices per card.
+**Reconcile usage.** Three cards share six points. Two one-point uses and a half-point service leave 3.5, not three independent balances. Apply an explicit official usage debit SMS ("已核销 1 次") and remaining-count SMS ("剩余 5 次") directly to the balance, and verify manual usage, balance calibration and local undo work cleanly on both devices. Test an independent card allowance with manual expiry without duplicate expiry alerts per card.
 
 ### S08
 
@@ -86,7 +86,7 @@ The [register](Decisions.md) links each decision to its governing behavior and a
 
 ### S16
 
-**Sync via CloudKit and work offline.** Run Mac alone with sync off, then enable private-database CloudKit sync (`CKSyncEngine`). On an offline phone, create a lightweight manual record with an attachment (pinned until CloudKit confirms upload), update progress and reopen the app: records persist locally and never queue AI import. Reconnect with a simultaneous Mac change: verify semantic merge on `serverRecordChanged` (protected fields, progress cutoff dominance including undated-total protection, quota use set union, Q4 disputed use), out-of-order batch foreign-key safety and stable device-local layout.
+**Sync via CloudKit and work offline.** Run Mac alone with sync off, then enable private-database CloudKit sync (`CKSyncEngine`). On an offline phone, create a lightweight manual record with an attachment (pinned until CloudKit confirms upload), update progress and reopen the app: records persist locally and never queue AI import. Reconnect with a simultaneous Mac change: verify semantic merge on `serverRecordChanged` (protected fields, `user_notes`, progress cutoff dominance including undated-total protection, quota use set union), out-of-order batch foreign-key safety and stable device-local layout.
 
 ### S17
 

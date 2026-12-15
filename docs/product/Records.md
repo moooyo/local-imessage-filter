@@ -49,7 +49,7 @@ Permanent purge clears recoverable content from the live library and keeps a min
 
 A personal action is durable and visible immediately on the originating device, even offline. Display sync status without requiring Mac approval for phone actions.
 
-**E3 and Q4.** Merge independent fields, respect protected user edits, union distinct quota/usage actions by unique operation ID, and compare progress totals by `cutoff_at` rather than network arrival time. Keep distinct voucher instances separate and link corroborating official usage receipts without double-debiting. When two offline devices both use the last remaining shared allowance credit, retain both records and flag the entitlement `disputed` (**Q4**) for user resolution rather than guessing zero. Deleted/purged stubs win over older edits unless explicitly restored.
+**E3.** Merge independent fields, respect protected user edits and `user_notes`, union distinct quota actions by unique action ID, and compare progress totals by known `cutoff_at` rather than network arrival time. Keep distinct voucher instances separate, and apply explicit official usage/remaining-count SMS and manual calibrations directly to `entitlement_logs` (no automatic SMS-to-manual corroboration matching or Q4 conflict state machine in personal v1). Deleted/purged stubs win over older edits unless explicitly restored.
 
 ## Sync and device lifecycle
 
