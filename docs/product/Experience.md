@@ -46,15 +46,15 @@ Count each distinct actionable item in the first three groups once, including Ma
 
 | Reading order | Required content |
 |---|---|
-| Identity | Verified institution, short category, original publication time, saved/tracked indicators when true |
-| Lead | Concrete benefit together with essential threshold, maximum, audience or shared cap; never headline an unconditional amount for a conditional award |
-| Conditions | Short name, channel, eligibility restrictions, cadence and nearest relevant time **with its action** |
-| Personal fit | Eligible with one matching card name and total matching count when applicable; Pending or Ineligible with the key reason. No payment advice. |
-| Change | When materially changed, annotate date and reliable before/after values in place, or name the changed condition and link to evidence |
+| Identity | Institution and small, accessible saved/tracked marks only when true. Use the group heading for publication date in time mode. |
+| Lead | Concrete benefit with essential threshold, maximum, audience or shared cap. Never present a conditional award as unconditional. |
+| Context | One decisive restriction or the key Pending/Ineligible reason. Add an imminent outstanding deadline **with its action** when relevant. |
+
+Aim for three lines at standard text size, not a fixed height. Allow wrapping for accessibility and essential qualifiers. A material change may add a dated before/after annotation or name the changed condition when values are unavailable. Do not add a routine Eligible badge or card row.
 
 Keep the original chronological position on corrections, enrichment and reposts. When new matching activities arrive while reading, show a lightweight count at the top; only a tap returns to new content. No forced scroll, push, unread obligation or badge. Do not count reposts, reanalysis or historical backfill as live arrivals.
 
-**G5.** Use a single progressively disclosed detail. Lead with the benefit, current eligibility and explanation, important conditions, action and dates. Expose applicable periods, exclusions, limits, evidence and entries without empty filler. A field opens its supporting passage, PDF page or annotated original poster in context. Collapse original official wording by default. Keep community reports, official terms and personal notes separate. Label excerpts, missing originals, lazy downloads, unavailable entry points and unverified claims. On Mac provide explicit read-only AI summary, guarded link metadata, field locks, merge, split and protected single-item or date-range reanalysis with a difference preview. Direct edits are available on either device. Original links survive preview failure.
+**G5.** Use a single progressively disclosed detail. Show the campaign name, category, original publication time, benefit, conditions, cadence, action and dates. Explain current eligibility here, including one matching card name and the total match count when applicable, without payment advice. Expose applicable periods, exclusions, limits, evidence and entries without empty filler. A field opens its supporting passage, PDF page or annotated original poster in context. Collapse original official wording by default. Keep community reports, official terms and personal notes separate. Label excerpts, missing originals, lazy downloads, unavailable entry points and unverified claims. On Mac provide explicit read-only AI summary, guarded link metadata, field locks, merge, split and protected single-item or date-range reanalysis with a difference preview. Direct edits are available on either device. Original links survive preview failure.
 
 Save, Track and Not Interested are independent. Saving does not enroll or start tracking. Not Interested hides only this activity from normal Discovery, Favorites and search; keep its saved relationship and provide undo and secondary recovery. No persistent generalization to similar promotions. No effect on existing participation, owned benefits or their reminders.
 

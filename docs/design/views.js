@@ -132,7 +132,20 @@ function offerRow(d, id) {
   const x = offers[id],
     saved = db.favorites.includes(id),
     fit = fitOf(id);
-  const row = `<div class="item offer ${!narrow(d) && d.selected === id ? "selected" : ""}" data-action="select:${id}" tabindex="0" data-offer="${id}">${logo(x.bank)}<div class="grow"><div class="meta">${orgName(x)}<span>·</span>${x.type}<span class="grow"></span>${d.byOrg ? x.date + " " : ""}${x.at}</div><div class="benefit">${esc(db.edits[id] || x.value)}</div><div class="desc">${x.name} · ${x.cond}</div><div class="statuses">${fitPill(fit)}<span>${db.fit[id] === undefined ? x.match : "手动改判"}</span>${isTrack(id) ? tag("已跟踪", "blue") : ""}${saved ? `<span class="blueText" aria-label="已收藏">${icon("star", 14, true)}</span>` : ""}</div><div class="timing">${icon("clock", 13)} ${x.when}　${x.pace}</div>${x.change ? `<div class="change">${icon("reset", 13)} ${x.change}</div>` : ""}</div></div>`;
+  const mark = (name, label, filled = false) =>
+    `<span role="img" title="${label}" aria-label="${label}">${icon(name, 14, filled)}</span>`;
+  const condition = fit === 0
+    ? x.shortCondition || x.cond
+    : `<span class="fitIssue">${fitNames[fit]}</span> · ${db.fit[id] === undefined ? x.match : "手动判断"}`;
+  const due = x.nearDeadline && !db.confirmed.includes(id) &&
+    !(id === "market" && db.skipped.includes("now")) && !(id === "coffee" && db.claim);
+  const row = `<div class="item offer ${!narrow(d) && d.selected === id ? "selected" : ""}" data-action="select:${id}" tabindex="0" data-offer="${id}">
+    ${logo(x.bank)}<div class="grow">
+      <div class="meta">${orgName(x)}<span class="grow"></span>${d.byOrg ? x.date : ""}${saved ? mark("star", "已收藏", true) : ""}${isTrack(id) ? mark("track", "已跟踪") : ""}</div>
+      <div class="benefit">${esc(db.edits[id] || x.value)}</div>
+      <div class="desc">${condition}${due ? ` · ${x.when}` : ""}</div>
+      ${x.change ? `<div class="change">${icon("reset", 13)} ${x.change}</div>` : ""}
+    </div></div>`;
   if (!d.phone) return row;
   return `<div class="swipewrap"><div class="swipeactions">${button("save:" + id, icon("star", 18, saved) + (saved ? "取消" : "收藏"))}${button("track:" + id, icon("track") + (isTrack(id) ? "查看" : "跟踪"))}</div>${row}</div>`;
 }
@@ -296,6 +309,7 @@ function offerDetail(d, id) {
       tool("dots", "offerMenu:" + id, "活动操作"),
   );
   const facts = `<div class="factlinks">${[
+    ["适用条件", x.cond],
     ["活动时间", x.term],
     ["参与方式", x.rule],
     ["次数与限制", x.limit],
