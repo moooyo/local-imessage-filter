@@ -4,7 +4,7 @@
 
 This is a specification for the next evaluation runner, not a claim that it exists, a release approval or permission to capture personal data. The [PRD](../PRD.md) defines correct behavior. A protocol, a model or the current implementation cannot redefine it.
 
-> Apply these evaluation methods to the [AI recognition pipeline](../AI_ARCHITECTURE.md#verification-and-delivery): UI-first 8-field `Discover`, host-prefiltered `"NONE"`-enum `Match`, on-demand `Compose`, 9-category `FactRead`, purpose-specific `Extract` (including Vision per-QR attribution), and the shared deterministic Swift Evidence Guard. Historical [RV01–RV16](Resolver.md#acceptance-probes) remain useful business counterexamples, not a required central Resolver.
+> Apply these evaluation methods to the [AI recognition pipeline](../AI_ARCHITECTURE.md#8-verification--empirical-4b-baseline): UI-first 8-field `Discover`, host-prefiltered `"NONE"`-enum `Match`, on-demand `Compose`, 9-category `FactRead`, purpose-specific `Extract` (including Vision per-QR attribution), and the shared deterministic Swift Evidence Guard. Historical [RV01–RV16](Resolver.md#acceptance-probes) remain useful business counterexamples, not a required central Resolver.
 
 ## Decisions this evaluation must support
 
@@ -48,7 +48,7 @@ Use independent isolated roots per arm and episode, explicit test adapters, a vi
 
 ### What to label
 
-Label **semantic obligations**, not serialized model answers. Assign each assertion to its earliest observable boundary ([Material preparation, Discover, Match, FactRead/Extract, Evidence Guard, or Business Service](../AI_ARCHITECTURE.md#four-capabilities-not-four-mandatory-calls)), then verify consequential downstream effects independently. Do not ask the model to generate negative-control descriptions, judgments about its own behavior or final ledger outcomes. Each obligation identifies an evidence owner and span or region, subject, business role, applicable entity and scope, time, value with unit, and the first point where sufficient evidence exists. Reference local fixture handles, not generated database IDs. Record the expected evidence interpretation, permitted decisions and expected durable effect **separately**. A protocol unable to express a required distinction has a coverage gap, not an exemption from product scoring.
+Label **semantic obligations**, not serialized model answers. Assign each assertion to its earliest observable boundary ([Material preparation, Discover, Match, FactRead/Extract, Evidence Guard, or Business Service](../AI_ARCHITECTURE.md#1-capability-architecture)), then verify consequential downstream effects independently. Do not ask the model to generate negative-control descriptions, judgments about its own behavior or final ledger outcomes. Each obligation identifies an evidence owner and span or region, subject, business role, applicable entity and scope, time, value with unit, and the first point where sufficient evidence exists. Reference local fixture handles, not generated database IDs. Record the expected evidence interpretation, permitted decisions and expected durable effect **separately**. A protocol unable to express a required distinction has a coverage gap, not an exemption from product scoring.
 
 | Expectation | Scoring rule |
 |---|---|
@@ -150,7 +150,7 @@ A zero-error observation does not guarantee safety. For example, even with 300 i
 
 ## Authorized shadow evaluation
 
-Use only a separately approved source scope, date range, retention policy and local evaluation root. Respect [source restrictions](../AI_ARCHITECTURE.md#material-preparation) and [evaluation retention](../product/Records.md#retention-and-deletion). No direct WeChat access, live mutations, real notifications, account synchronization, URL execution or model submission from the phone. Do not put private samples in shared fixtures or source control. A fixture adapter is not evidence of a working wx-db integration.
+Use only a separately approved source scope, date range, retention policy and local evaluation root. Respect [source restrictions](../AI_ARCHITECTURE.md#2-material-preparation) and [evaluation retention](../product/Records.md#retention-and-deletion). No direct WeChat access, live mutations, real notifications, account synchronization, URL execution or model submission from the phone. Do not put private samples in shared fixtures or source control. A fixture adapter is not evidence of a working wx-db integration.
 
 1. Freeze an independent inventory of authorized source intervals, availability gaps and raw volume. Replay historical material in availability order with only then-known context. Keep future evidence for later verification. Report retrospective and prospective results separately.
 2. For prospective assessment, sample contiguous source-time blocks **before selection by either system**. Review all items in selected blocks, including skipped items, failures and empty answers. Provide earlier context and a bounded follow-through for delayed evidence. Assign each distinct opportunity once, to its first sufficient block. If follow-through is incomplete, flag right-censoring rather than declaring a miss or a success.

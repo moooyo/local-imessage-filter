@@ -39,7 +39,7 @@ A names Bank X, B posts a value, and A later shares a poster. Before A's poster,
 
 ## Interpretation boundary
 
-Use the [AI recognition pipeline](../AI_ARCHITECTURE.md) and [application handoff](../ARCHITECTURE.md#recognition-handoff). Publish discoveries independently of personal evidence work, optional linking and prose enrichment. Preserve the difference between a complete empty answer, a partial interpretation, a missing component and a failed call. The [business services](State.md#command-contract) own actual changes and durable receipts. Recompute affected activities and guides, not the entire archive. Eligibility and planning use committed facts, never a raw completion.
+Use the [AI recognition pipeline](../AI_ARCHITECTURE.md) and [application handoff](../ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh). Publish discoveries independently of personal evidence work, optional linking and prose enrichment. Preserve the difference between a complete empty answer, a partial interpretation, a missing component and a failed call. The [business services](State.md#command-contract) own actual changes and durable receipts. Recompute affected activities and guides, not the entire archive. Eligibility and planning use committed facts, never a raw completion.
 
 ## Fit, calendars and invalidation
 

@@ -18,7 +18,7 @@ Run the following as one continuous episode. Start with an initialized profile, 
 | 6 | Use one voucher on the offline phone. Receive official confirmation of that same use, replay the grant and restart both apps. | After sync, one is used and one usable, with exact codes and no duplicate debit, payout or expired reminder. |
 | 7 | Back up, change transport, restore in isolation and reconcile. | Both devices converge on the same identities, evidence, balances, action history and remaining future reminders. No second live library receives writes. |
 
-Repeat with the two enrollment confirmations reversed, duplicated source delivery, a failed write followed by retry, delayed attachments and an earlier recovery point. The same facts must give the same confirmed result. Also run a Mac-only variant with equivalent manual operations and sync off.
+Repeat with the two enrollment confirmations reversed, duplicated source delivery, a failed write followed by retry, delayed attachments and an earlier snapshot. The same facts must give the same confirmed result. Also run a Mac-only variant with equivalent manual operations and sync off.
 
 ## Scenario catalog
 

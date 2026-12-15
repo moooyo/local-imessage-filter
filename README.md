@@ -9,11 +9,11 @@ Two documents define the target architecture:
 - [Application architecture](docs/ARCHITECTURE.md) — device roles, local storage, business rules, workspaces, planning, notifications, sync and recovery.
 - [AI recognition pipeline](docs/AI_ARCHITECTURE.md) — source context, discovery, matching, Wiki composition, feature-specific extraction and evaluation.
 
-Start implementation from their [shared handoff](docs/ARCHITECTURE.md#recognition-handoff). Earlier engineering studies are background material, not additional pipeline stages.
+Start implementation from their [shared handoff](docs/ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh). Earlier engineering studies are background material, not additional pipeline stages.
 
 ## Requirements
 
-- macOS 26.0+ (macOS 27.0+ recommended for on-device Apple Intelligence `.vision` and Private Cloud Compute)
+- macOS 26.0+ / iOS 26.0+ with local oMLX serving `Qwen3.5-4B-8bit` on Mac
 - Xcode 26+ / 27+ (Swift 6.2+)
 - **Full Disk Access (FDA)** in *System Settings → Privacy & Security* for automatic macOS Messages monitoring (manual paste/drag-and-drop works without FDA)
 
