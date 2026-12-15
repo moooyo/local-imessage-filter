@@ -1,8 +1,8 @@
 # Rewards Filter — AI Recognition Pipeline
 
-**Version 2.4 · 2026-12-16** · [Application Architecture](ARCHITECTURE.md) · [Product Requirements](PRD.md)
+**Version 2.5 · 2026-12-16** · [Application Architecture](ARCHITECTURE.md) · [Product Requirements](PRD.md)
 
-This document specifies the Mac-side local AI inference boundary (`DealRadarAI`) and its handoff into `DealRadarMacEngine` and `DealRadarCore`. All recognition runs on **one externally managed resident local `Qwen3.5-4B-8bit` model** served through oMLX. The [application](ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh) owns identities, evidence retention, deterministic validation (`EvidenceGuard`), persistence (`LibraryWriter`), search, planning, and CloudKit sync.
+This document specifies the Mac-side local AI inference boundary (`DealRadarAI`) and its handoff into `DealRadarMacEngine` and `DealRadarCore`. All recognition runs on **one externally managed resident local `Qwen3.5-4B-8bit` model** served through oMLX. The [application](ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh) owns identities, evidence retention, deterministic validation (`EvidenceGuard`), persistence (domain repositories), search, planning, and CloudKit sync.
 
 ---
 
@@ -14,7 +14,7 @@ The pipeline defines **four focused capabilities** scheduled as an independent d
 |---|---|---|---|
 | **Discover** | Identify distinct net-positive offers and emit ready-to-render list cards | Automatic on authorized sources | Array of flat 8-field UI cards (`[]` if none) |
 | **Match** | Decide whether one item belongs to a known record | Automatic when `HardCandidateFilter` returns plausible candidates | Strict per-request enum `{"match": "A" \| ... \| "NONE"}` |
-| **Extract** | Read explicit personal/community facts (`FactRead`, gated by high-recall `FactGate` during historical backfill only), evaluate card eligibility (`Fit`), pre-fill reminders (`Planning`), or attribute square poster QR codes (`Visual`) | `FactRead`, `Fit`, and `Visual` automatic on relevant inputs; **`Planning` only when user taps "Track / Set Reminder"** | 15-field typed `FactRead` items (`issuer` + nullable `campaignName`), flat DNF `FitPredicate`, editable schedule suggestion, or `QR#` attributions |
+| **Extract** | Read explicit personal/community facts (unified high-recall `FactGate` → `FactRead` for both live and backfill), evaluate card eligibility (`Fit`), pre-fill reminders (`Planning`), or attribute square poster QR codes (`Visual`) | `FactGate`/`FactRead`, `Fit`, and `Visual` automatic on relevant inputs; **`Planning` only when user taps "Track / Set Reminder"** | 15-field typed `FactRead` items (`issuer` + nullable `campaignName`), flat DNF `FitPredicate`, editable schedule suggestion, or `QR#` attributions |
 | **Summarize** | Generate an optional read-only Markdown summary of an offer's accumulated raw evidence | **Explicit user tap ("AI Summarize") on Mac only** — never runs automatically in background | Read-only Markdown prose (`offers.ai_summary_markdown`), never modifying `user_notes` or raw evidence |
 
 *(Natural-language text correction **A5**, Mac AI Q&A **A6**, and heuristic circular WeChat Mini-Program code auto-cropping `MP#` are deferred to v1.1 so v1 ships cleanly on fully benchmarked 4B contracts.)*
@@ -22,14 +22,14 @@ The pipeline defines **four focused capabilities** scheduled as an independent d
 ```text
 Authorized immutable source revision (sources row: revision, discover_status, fact_status)
   ├─ Discover lane (pure single-task: thinking off, strict 8-field schema)
-  │    └─► LibraryWriter.commitDiscoveredOffers ──► visible in All offers immediately
+  │    └─► OfferRepository.commitDiscoveredOffers ──► visible in All offers immediately
   │          ├─► IssuerRegistry(entity_keys) + HardCandidateFilter(offerDedup) ─► Match (off) ─► canonical_offer_id
   │          ├─► Extract(Fit DNF -> 适用/待定/不适用) & Visual(QR#)
   │          ├─► [User taps "Track / Set Reminder"] ─► Extract(Planning) pre-fill ─► confirm
   │          └─► [User taps "AI Summarize"]         ─► Summarize (read-only Markdown)
-  └─ Fact lane (decoupled: Live -> direct FactRead(b512); Backfill -> high-recall FactGate(off) -> FactRead(b512))
+  └─ Fact lane (unified for Live & Backfill: high-recall FactGate(off) -> FactRead(b512))
        └─► Explicit-campaign (campaignName != nil) / wallet / usage filter ─► Match (if campaign-bound)
-             └─► EvidenceGuard (originKey idempotency, no airline SMS, future cutoff clamp) ─► LibraryWriter
+             └─► EvidenceGuard (originKey idempotency, no airline SMS, future cutoff clamp) ─► Repositories
 ```
 
 `Discover` and `FactRead` stay **strictly decoupled at the prompt level** and are tracked separately on `sources` (`discover_status`, `fact_status`) so a failure in one lane never rolls back the other. For any single `sources` row, `FactRead`'s `Match` and persistence wait for same-source `Discover` to commit—ensuring mixed "enrollment receipt + new offer" messages always resolve against the newly discovered offer without racing.
@@ -43,12 +43,12 @@ Before any model call, Swift builds a stable input revision containing host-assi
 | Source Kind (`sources.kind`) | Preparation Unit & Context | Hard Boundaries |
 |---|---|---|
 | `messages` | One complete inbound SMS/iMessage with available attachments, including unknown senders and filtered folders (keyed by `message.guid`; missing `.icloud` attachments tolerated without blocking text). | No keyword, sender, industry, unsubscribe, OTP, or amount prefilter may discard a message before inference. |
-| `wx_group` | Bounded rolling window queried from SQLite strictly by `(stream_key, sender_id, received_at)` so windows survive restarts. New parts are marked separately from earlier context and quoted speech; each `B#` maps back to its exact `sources.id`. | Never mix interleaved senders in one discovery prompt or splice an issuer from one person with a reward from another. Community posts are never official policy or personal receipts. |
-| `wx_official` | Article title, natural section chunks with bounded overlap, captions, and media, with shared opening/closing rule blocks attached as separate context. | Consumed exclusively via `wx-db`. Public announcements never confirm personal enrollment. |
+| `wx_group` *(future `wx-db`)* | Deferred rolling-window assembly until `wx-db`'s wire format is finalized (`sources.sender_id` kept as placeholder). When enabled, group messages remain isolated per sender with quoted speech separated. | Never mix interleaved senders in one discovery prompt or splice an issuer from one person with a reward from another. Community posts are never official policy or personal receipts. |
+| `wx_official` *(future `wx-db`)* | Article title, natural section chunks with bounded overlap, captions, and media, with shared opening/closing rule blocks attached as separate context. | Consumed exclusively via `wx-db`. Public announcements never confirm personal enrollment. |
 | `poster` / screenshot / PDF | Original full-resolution image/page layout plus native Vision square barcode anchors `QR#` via `VNDetectBarcodesRequest` (literal payload decoded, withheld from VLM). *(Circular WeChat Mini-Program `MP#` auto-crop and long-poster vertical tiling defer to v1.1; full-resolution original posters are always retained for manual long-press.)* | Pass region locations—not semantic URL hints—to the VLM. Never ask 4B to regress pixel crop boxes when native Vision anchors exist, and never assign a code by array order alone. |
-| `manual` / external link preview | Editable Mac import groups (text, screenshots, user-dropped PDFs) and SSRF-hardened OpenGraph **link-card metadata** (`og:title`, `og:description`, `og:image`, `<title>` only—no background full-page scraping). | A drop target signals user intent, not factual proof. iPhone manual attachments never enqueue Mac AI analysis. |
+| `manual` / external link preview | Editable Mac import groups (text, screenshots, user-dropped PDFs) and OpenGraph **link-card metadata** (`og:title`, `og:description`, `og:image`, `<title>` via Apple `LPMetadataProvider` or minimal read-only HTTPS blocking loopback—no background full-page scraping). | A drop target signals user intent, not factual proof. iPhone manual attachments never enqueue Mac AI analysis. |
 
-- **Sender windows:** Coalesce rapid bursts without stalling live discovery. Carry unprocessed components across window revisions; attach late media back to its original source and bump `sources.revision`. If sender identity is unreliable, process self-contained messages only.
+- **Deferred group windows:** `wx_group` rolling-window assembly (`SenderWindowBuilder`) is intentionally deferred out of v1 until `wx-db` ships its real contract. Late media attaches back to its original source and bumps `sources.revision`.
 - **Oversized articles:** Split by natural section or page while retaining full permitted text or references. A truncated model response is a technical failure, never a valid empty result.
 
 ---
@@ -104,7 +104,7 @@ Before any model call, Swift builds a stable input revision containing host-assi
 - Author prompts in the **primary language of the source material** (Chinese for Chinese SMS/WeChat inputs) so exact terms are preserved without translation. Keep Discover prompts free of existing offers, ignored lists, card holdings, or personal preferences.
 - Validate transport completion, finish reason, JSON shape, and non-blank required fields before publication. Malformed or truncated outputs are errors, never `[]`.
 - Before inserting a new `offers` row from a revised sender window or overlapping article chunk of the same source chain, check prior discoveries from that source to prevent self-duplicates. Never delete previously accepted offers solely because a later pass emitted fewer items.
-- Commit accepted discoveries via [LibraryWriter](ARCHITECTURE.md#4-core-domain-services--write-invariants), setting `sources.discover_status = 'done'` only after durable commit.
+- Commit accepted discoveries via [OfferRepository](ARCHITECTURE.md#4-core-domain-services--write-invariants), setting `sources.discover_status = 'done'` only after durable commit.
 
 ---
 
@@ -139,13 +139,12 @@ Matching runs on demand only when plausible candidates exist, using a **dedup/at
 
 ## 5. Extract
 
-### 5.1 Decoupled Fact Lane & 15-Field Structured `FactRead`
+### 5.1 Unified High-Recall `FactGate` → 15-Field `FactRead`
 
-Instead of a combined Discover+Fact prompt, the Fact lane adapts cleanly between live traffic and bulk historical backfill:
+Instead of a combined Discover+Fact prompt or divergent live vs. backfill branches, **both live incoming messages and historical backfill share one unified Fact lane**:
 
-1. **Live incoming messages (no `FactGate`):** Daily live message volume is small (tens per day), so live items invoke **`FactRead`** directly—eliminating gate false negatives (earlier 0%-FP gate tuning dropped recall to 17/19).
-2. **Historical backfill (high-recall `FactGate` → `FactRead`):** Bulk backfill runs a **high-recall** single-boolean `FactGate` (`thinking: off`, `{"hasFact": true | false}`) tuned toward ~100% recall (tolerating 5–10% false escalations into `FactRead` rather than dropping real receipts).
-3. **`FactRead` (`thinking_budget: 512`, automatic fallback to `off + strict json_schema`):** Emits a **15-field** typed JSON array—splitting `subject` into required `issuer` and nullable `campaignName` so `EvidenceGuard` can deterministically reject vague bank-only progress notices:
+1. **Unified high-recall `FactGate` (`thinking: off`, `{"hasFact": true | false}`):** Tuned toward **~100% recall** (tolerating 5–10% false escalations into `FactRead` rather than dropping real receipts). Running `FactGate` on live traffic as well as backfill prevents OTP/delivery/marketing SMS bursts from queuing serial `b512` calls for minutes and eliminates maintaining two separate code paths.
+2. **`FactRead` (`thinking_budget: 512`, automatic fallback to `off + strict json_schema`):** Emits a **15-field** typed JSON array—splitting `subject` into required `issuer` and nullable `campaignName` so `EvidenceGuard` can deterministically reject vague bank-only progress notices:
 
 ```json
 {
@@ -178,14 +177,14 @@ Instead of a combined Discover+Fact prompt, the Fact lane adapts cleanly between
 - **Strict auto-tracking scope:**
   - **Campaign facts (`enrollment`, `progress`, `achievement`):** Applied automatically **only** when `campaignName != nil` (the official personal message explicitly names a specific campaign). Vague spending nudges or unattributed spend notices (`campaignName == nil`) are deterministically dropped by `EvidenceGuard`—intermediate spend progress is never inferred.
   - **Wallet facts (`claim_unlocked`, `award_delivered`, `award_promised`):** Recorded automatically into `entitlements` using deterministic `origin_key` idempotency (with expiry reminders when dated).
-  - **Entitlement usage / remaining counts (`usage`, `balance_checkpoint`):** Explicit service debit (`已核销 1 次`, `amount: -1`) and explicit remaining count (`剩余 5 次`, `amount: 5`) SMS append to `entitlements.logs_json` with deterministic `originKey`. `LedgerCalculator` always applies signed addition and lets a `balance_checkpoint` strictly supersede any `usage` entry from the exact same `sourceId` (preventing double-debiting `5 → 4`). **Airline frequent-flyer mileage SMS are excluded** (airline balances come exclusively from Mac official API refresh).
+  - **Entitlement usage / remaining counts (`usage`, `balance_checkpoint`):** Explicit service debit (`已核销 1 次`, `amount: -1`) and explicit remaining count (`剩余 5 次`, `amount: 5`) SMS append to `entitlements.logs_json` with deterministic `originKey`. `BalanceCalculator` always applies signed addition and lets a `balance_checkpoint` strictly supersede any `usage` entry from the exact same `sourceId` (preventing double-debiting `5 → 4`). **Airline frequent-flyer mileage SMS are excluded** (airline balances come exclusively from Mac official API refresh).
   - **Community feedback (`community_report`, `attributed_other`):** Appended verbatim to `offers.evidence_json` with speaker and timestamp (never triggering automatic Wiki rewrites or personal mutations).
-- **Deterministic `cutoffDate` safety:** Prompts explicitly separate past data-as-of dates (`cutoffDate`) from future campaign/claim deadlines (`expiresAt`). As a hard second line of defense, `EvidenceGuard` deterministically clamps any `cutoffDate > source.receivedAt` to `nil` (`cutoffPrecision = .unknown`).
+- **Deterministic `cutoffDate` safety:** Prompts explicitly separate past data-as-of dates (`cutoffDate`) from future campaign/claim deadlines (`expiresAt`). As a hard second line of defense, `EvidenceGuard` deterministically clamps any `cutoffDate > source.receivedAt` to `nil`.
 
-| Input Pattern | Discover Lane | Fact Lane (`FactRead`, backfill gated by high-recall `FactGate`) |
+| Input Pattern | Discover Lane | Fact Lane (unified high-recall `FactGate` → `FactRead`) |
 |---|---|---|
 | Enrollment confirmation + Friday fuel promo | Emit fuel promo card | Bind receipt independently (`enrollment`, `confirmed`, `campaignName != nil`) |
-| Explicit official campaign progress / remaining gap / achievement | `[]` | Append to `participations.logs_json` (`total` / `remaining_gap` / `achieved`) |
+| Explicit official campaign progress / remaining gap / achievement | `[]` | Append `ProgressSnapshot` to `participations.logs_json` |
 | Generic spend nudge (`campaignName: null`) / ordinary spend / refund / bill / OTP / reservation | Independent promo only (if any) | `[]` (dropped by `EvidenceGuard`, no `pending_facts`) |
 | Two vouchers granted (`quantity: 2` or distinct `credentialCode`s) | `[]` | Commit 2 independent `entitlements` rows with deterministic `origin_key` & `expiresAt` |
 | Official lounge debit ("已核销1次，剩余5次") | `[]` | Append `usage (-1)` + `balance_checkpoint (5)` to `entitlements.logs_json`; same-source checkpoint sets balance to `5` |
@@ -253,10 +252,10 @@ There is **no background incremental Wiki rewriting**. Offer detail pages show t
 
 - **Single externally managed resident model:** Mac runs all live and backfill inference on one resident **`Qwen3.5-4B-8bit`** instance (~6.5 GB RSS) served by an external local oMLX daemon (`127.0.0.1`). No 9B/35B model and no runtime weight swapping. `OMLXClient` probes health cleanly; when oMLX is unavailable, sources continue capturing into `sources(pending)` without error.
 - **Thinking-depth lanes:**
-  - **Fast lane (`thinking: off` + `strict json_schema`, `temperature: 0`):** Pure single-task `Discover`, high-recall backfill `FactGate`, `Match`, `VisualPoster` (`QR#`), `Extract(Fit)` (flat DNF), and historical backfill.
-  - **High-stakes lane (`thinking_budget: 512`, omitting `response_format` so oMLX keeps `<think>` active, with automatic retry via `off + strict json_schema` on decode failure):** 15-field structured `FactRead` (direct on live messages; gated during backfill) and user-triggered `Extract(Planning)` pre-fill.
+  - **Fast lane (`thinking: off` + `strict json_schema`, `temperature: 0`):** Pure single-task `Discover`, unified high-recall `FactGate`, `Match`, `VisualPoster` (`QR#`), `Extract(Fit)` (flat DNF), and historical backfill.
+  - **High-stakes lane (`thinking_budget: 512`, omitting `response_format` so oMLX keeps `<think>` active, with automatic retry via `off + strict json_schema` on decode failure):** 15-field structured `FactRead` (gated by unified `FactGate` for both live and backfill) and user-triggered `Extract(Planning)` pre-fill.
   - **Prose lane:** User-triggered `SummarizeCodec` Markdown summary without `strict json_schema`.
-- **Scheduler isolation & KV-cache memory budget:** Use a lightweight 2-priority `actor` queue (**High:** live incoming Messages/WeChat and interactive Mac actions like "AI Summarize" and "Track → Pre-fill Schedule"; **Low:** historical backfill and long-article chunks) with fixed concurrency of **2–4** requests and at most **1** concurrent heavy `b512` (`FactRead`) or VLM poster call to bound KV-cache memory spikes. Rely on oMLX's native continuous batching and KV prefix cache rather than client-side power-state slot juggling. Classify Mac sleep / local socket disconnects as retryable transient errors rather than permanent `failed`. Skip `Fit` extraction for already-expired historical offers. Never hold a GRDB write transaction during an inference call.
+- **Minimal `InferenceQueue`:** Use a simple `actor` queue with fixed concurrency of **2** where live incoming items and interactive Mac actions ("AI Summarize", "Track → Pre-fill Schedule") jump ahead of historical backfill (skipping `Fit` extraction for already-expired offers). Rely on oMLX's native continuous batching and KV prefix cache rather than client-side heavy-slot semaphores or sleep/socket state machines—failed HTTP calls retry briefly (1–2×) and leave `sources` rows `pending` to resume naturally on wake/restart. Never hold a GRDB write transaction during an inference call.
 
 ---
 
@@ -270,7 +269,7 @@ All AI codecs are verified against deterministic fixtures in `EvalFixtures/ai_pi
 |---|---|
 | **Discover** | Mixed receipt + promo SMS; two tasks sharing one monthly cap; tiered single purchase; concrete `card_apply` gift vs. vague annual-fee upgrade & paid installment rate discount; cross-sender group trap; 5-section official article without emitting header/footer as offers. |
 | **Match** | 3-way candidate reorder stability; co-brand bank-vs-merchant `entity_keys` recall; paraphrased title + shared numeric fingerprint recall; delayed Jan payout for Dec while Jan campaign is active; ambiguous two-campaign payout; debit vs. credit; region mismatch; user-protected split. |
-| **FactRead v2 (15 fields) & Backfill FactGate** | Explicit `issuer` + `campaignName` split (vague bank-only notice yields `campaignName: null`); negated enrollment/achievement; promised future grant vs. actual receipt; `remaining_gap` vs. `total`; reservation vs. usage; WeChat group forwarded bank SMS blocked from personal mutation; distinct `credentialCode` pair; `expiresAt` vs. `cutoffDate` separation; `cardLast4`; high-recall backfill gate (~100% P0 recall). |
+| **FactRead v2 (15 fields) & Unified FactGate** | Explicit `issuer` + `campaignName` split (vague bank-only notice yields `campaignName: null`); negated enrollment/achievement; promised future grant vs. actual receipt; `remaining_gap` vs. `total`; reservation vs. usage; WeChat group forwarded bank SMS blocked from personal mutation; distinct `credentialCode` pair; `expiresAt` vs. `cutoffDate` separation; `cardLast4`; unified high-recall gate (~100% P0 recall for both live and backfill). |
 | **Visual Poster (`QR#`)** | Follow/support/referral/app-download code traps; reversed layout order; ambiguous bare code between two offers; multi-tier single offer. *(Synthetic `MP#` Mini-Program & long-poster fixtures remain archived in `EvalFixtures/ai_pipeline/` for v1.1 once real bank posters are collected.)* |
 
 ### Recorded `Qwen3.5-4B-8bit` Baseline (`EvalFixtures/ai_pipeline/`)
@@ -278,7 +277,7 @@ All AI codecs are verified against deterministic fixtures in `EvalFixtures/ai_pi
 | Suite | Mode | Observed Result | Latency / Concurrency |
 |---|---|---|---|
 | **Discover (35 P0 cases)** | Pure `off` + strict 8-field schema (ZH) | **35/35 exact count** (14/14 recall, 0/21 FP, 0 parse errors) | 28.7 s total (`@4x`) |
-| **FactGate (35 P0 + 120 noise)** | Pure `off` + `{"hasFact": bool}` (ZH, prior conservative baseline — backfill prompt to be widened for 19/19 recall; live messages bypass gate) | **17/19 P0 recall** (0/16 P0 neg FP), **0/120 noise FP** (77% KV cache) | 15.3 s P0 (`@4x`), ~400 ms/msg (`@8x`) |
+| **FactGate (35 P0 + 120 noise)** | Pure `off` + `{"hasFact": bool}` (ZH, prior conservative baseline — prompt to be widened to 19/19 recall before wiring unified live+backfill gate) | **17/19 P0 recall** (0/16 P0 neg FP), **0/120 noise FP** (77% KV cache) | 15.3 s P0 (`@4x`), ~400 ms/msg (`@8x`) |
 | **FactRead v2 (35 P0)** | `b512` + `off` fallback (9 categories + typed fields; v2.4 splits `subject` → `issuer` + `campaignName`) | **21/22 recall (95.5%)**, **0 safety violations**, exact `amount/unit/progressKind/credentialCode/expiresAt/cardLast4` | Bounded 1–2 slots |
 | **Match (36 reorder trials)** | `off` + strict `"NONE"` enum (ZH) | **21/21 positive**, **11/15 abstention** (4 residual links eliminated by `HardCandidateFilter`) | 5× faster than `b256` |
 | **Extract(Fit) (20 DNF cases)** | Pure `off` + strict flat-DNF schema (ZH) + Kleene 3-valued eval | **20/20 exact**, **0 false kills (`适用`→`不适用`)**, **0 false accepts**, **0 parse errors** | 21.0 s total (`@4x`) |

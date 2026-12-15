@@ -98,7 +98,7 @@ The [register](Decisions.md) links each decision to its governing behavior and a
 
 ### S19
 
-**Navigate both devices.** On first use verify the Mac sidebar and iPhone default tab and order. Resize and reopen Mac workspaces, compare detail windows and use the inspector, Settings and calendar. Pin, reorder, hide, unpin and delete a target. Check all densities in both Discovery modes on each device. Inspect one field with and without upstream material. Test light, dark, reduced transparency, enlarged text, keyboard and assistive navigation. No decorative hero, inaccessible primary action or invented evidence. Verify offline 1–2 char Chinese, Pinyin, and issuer-alias search (`招行`/`cmb`/`返现`), `.searchable(tokens:)` dynamic saved queries, and Apple `CoreSpotlight` (`CSUserQuery` + system `⌘Space` lookup); typing a query makes no AI request.
+**Navigate both devices.** On first use verify the Mac sidebar and iPhone default tab and order. Resize and reopen Mac workspaces, compare detail windows and use the inspector, Settings and calendar. Pin, reorder, hide, unpin and delete a target. Check all densities in both Discovery modes on each device. Inspect one field with and without upstream material. Test light, dark, reduced transparency, enlarged text, keyboard and assistive navigation. No decorative hero, inaccessible primary action or invented evidence. Verify offline 1–2 char Chinese, Pinyin, and issuer-alias search (`招行`/`cmb`/`返现`), `.searchable(tokens:)` dynamic saved queries, and write-only system `CoreSpotlight` (`⌘Space` lookup & deep link); typing a query makes no AI request.
 
 ### S20
 
@@ -146,6 +146,6 @@ Keep verification practical for a personal project, separating deterministic log
 
 | Level | What to verify |
 |---|---|
-| **Unit & invariant tests** | Pure Swift tests covering exact quantities, cutoff dominance, protected fields, Q1–Q4, R1–R12, `EvidenceGuard`, `FitEvaluator`, `LedgerCalculator`, in-memory two-replica sync convergence and snapshot backup/restore. |
+| **Unit & invariant tests** | Pure Swift tests covering exact quantities, progress snapshot override protection, protected fields, Q1–Q4, R1–R12, `EvidenceGuard`, `FitEvaluator`, `BalanceCalculator`, `logs_json` soft-delete non-resurrection, in-memory two-replica sync convergence and snapshot backup/restore. |
 | **AI eval fixtures** | Local `Qwen3.5-4B-8bit` runs against `EvalFixtures/ai_pipeline/` (P0 Discover/Fact, Match reorder stability, Vision-verified posters) verifying 0 safety violations and 0 wrong primary QR actions. |
 | **Device smoke checks** | End-to-end macOS & iOS builds (`DealRadarIOS` links `DealRadarCore` only), live scan responsiveness under backfill, notifications and real-device sync/restore check. |
