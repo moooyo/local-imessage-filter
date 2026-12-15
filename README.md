@@ -1,6 +1,15 @@
 # DealRadar (Local iMessage Filter)
 
-A native macOS application built with SwiftUI and standard macOS Liquid Glass controls that monitors user-authorized macOS Messages (`chat.db`) and manual text/image imports, separates valuable bank, payment-platform, and airline offers into **Campaigns** (progress-tracked) and **Rewards** (ready to redeem) using on-device Apple Intelligence or user-configured AI APIs, and archives them into dynamically grouped institution tabs.
+DealRadar is the Swift project for **Rewards Filter**, a personal offer discovery, campaign tracking and benefits app for Mac with an optional iPhone companion.
+
+Start with the [product requirements](docs/PRD.md), [decision register](docs/product/Decisions.md) and [acceptance scenarios](docs/product/Acceptance.md). These describe the target product, not a list of features already shipped. The existing build still contains earlier workflows.
+
+Two documents define the target architecture:
+
+- [Application architecture](docs/ARCHITECTURE.md) — device roles, local storage, business rules, workspaces, planning, notifications, sync and recovery.
+- [AI recognition pipeline](docs/AI_ARCHITECTURE.md) — source context, discovery, matching, Wiki composition, feature-specific extraction and evaluation.
+
+Start implementation from their [shared handoff](docs/ARCHITECTURE.md#recognition-handoff). Earlier engineering studies are background material, not additional pipeline stages.
 
 ## Requirements
 
@@ -23,22 +32,24 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 open dist/DealRadar.app
 ```
 
-## Architecture Overview
+## Existing implementation
 
-DealRadar uses a symmetric hexagonal module layout separating pure domain rules, SQLite storage, AI inference, CloudKit sync, and platform ingestion:
+This source map describes the current project. In particular, legacy local WeChat ingestion and transaction matching are not part of the target workflows. See the [source boundaries](docs/product/Discovery.md#source-boundaries) and [progress rules](docs/product/Participation.md#progress-and-payout).
 
-- `Sources/DealRadarExtensionKit/` — Lightweight shared kit linked by WidgetKit and Share Extension (`QRCodeRenderer`, `IssuerBrandBadge`, widget snapshots).
+- `Sources/DealRadarExtensionKit/` — Shared domain primitives, issuer identity and QR rendering helpers.
 - `Sources/DealRadarDomain/` — Pure Swift models, deterministic services, and AI pipeline contracts (`DealModels`, `DealLifecycleAndLedger`, `NormalizedMessageDocument`, `OfferStateMachineModels`, `AIContracts`, `OfferAIPipeline`, `IssuerRegistry`, `DeduplicationService`, `TriageBatchChunker`, `UserFeedbackMemory`, `TransactionModels`, `AirlineMileageModels`, `WeChatModels`). Zero GRDB, Vision, FoundationModels, Keychain, or SwiftUI dependencies.
 - `Sources/DealRadarCore/` — GRDB 7 SQLite WAL + FTS5 storage and application services (`DealRepository`, `IngestionEngine` + `IngestionEngine+BatchPool`, `ActiveDealContextRetriever`, `SemanticFeedbackStore`, `MileageOperationsService`, `TransactionIngestionService`, `CloudAPIKeyResolver`, `KeychainService`, `NotificationService`). Zero `Vision` or `FoundationModels` imports.
 - `Sources/DealRadarAI/` — Sibling AI inference module (`OfferIntelligenceEngine`, `OfferStateMachine`, `PolicyCompiler`, `PosterVisionAnalyzer`, `PosterLayoutClusterer`, `DocumentPreprocessor`, 6-stage `OfferValidationPipeline` incl. `StateTransitionGuardStage`, `AppleOnDeviceBackend`, `ApplePCCBackend`, `CloudAPIBackend`, `CascadeRoutingBackend`). Zero GRDB, Keychain, `ProcessInfo.environment`, or SwiftUI dependencies.
-- `Sources/DealRadarSync/` — Private-database CloudKit sync layer (`CloudKitSyncCoordinator`, `DealRecordCodec` v2 with `encryptedValues` & manifest diffing, `RemoteInboxCodec`, `SharedInboxQueue`).
-- `Sources/DealRadarMacIngestion/` — macOS-only local ingestion adapters (`MessagesReaderService`, WeChat SQLCipher VFS/zstd/image decoder, `WeChatMessageBundler`, `WeChatGapResilientSyncService`, `IngestionEngine+WeChatPool`).
-- `Sources/DealRadarEval/` — Offline AI evaluation harness CLI (`validate`, `sanitize`, `harvest`, `ablate`, `run`, `bench`, `compare`, `diff`) covering 8 suites (`triage`, `extraction`, `multi_offer`, `gray_zone`, `progress`, `state_machine`) across Apple On-Device, LAN, and Cloud models.
+- `Sources/DealRadarSync/` — CloudKit and WebDAV synchronization components.
+- `Sources/DealRadarMacIngestion/` — macOS Messages reader and legacy WeChat adapters.
+- `Sources/DealRadarEval/` — Offline AI evaluation CLI for fixture validation, model runs, benchmarks and comparisons.
 - `Sources/DealRadarOps/` — Diagnostic CLI utilities for WeChat replay, scan-log recovery, and deal rechecks.
 - `Sources/DealRadar/` — Native macOS SwiftUI Liquid Glass app (`DealRadarApp` composition root, `@Observable @MainActor` `DealStore`, `NavigationSplitView`, `MenuBarExtra`, `SettingsView`, `ScanLogView`, `QuickImportSheet`, `RescanSheet`, `OnboardingView`).
-- `ios/` — Native iOS companion app (`DealRadarIOS`), Share Extension (`DealRadarShareExtension`), and lightweight snapshot-driven WidgetKit extension (`DealRadarWidgets`).
+- `ios/` — Native iPhone companion app (`DealRadarIOS`).
 
-## Documents
+## Historical designs and technical references
+
+These documents provide implementation context. Where they differ from the [current PRD](docs/PRD.md), the PRD governs product behavior.
 
 - [AI Pipeline V2 Architecture](docs/ai-pipeline-v2.md)
 - [Product Requirements & Technical Architecture](docs/PRD_AND_ARCHITECTURE.md)

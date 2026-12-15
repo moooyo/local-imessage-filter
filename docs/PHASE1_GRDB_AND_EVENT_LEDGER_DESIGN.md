@@ -1,6 +1,7 @@
 # DealRadar Phase 1 Technical Design: GRDB Storage, Event-Sourced Progress Ledger & Unified Repository
 
-- **Status:** Implementation-Ready
+> **Historical technical reference.** The [Rewards Filter PRD](PRD.md) requires [durable outcomes](product/Records.md#durable-outcomes), not a particular event or storage model.
+
 - **Scope:** `DealRadarCore` (GRDB persistence, normalized schema, external-content FTS5, `DealLifecycle`, `CampaignProgressLedger`, `AttachmentStore`, `DealRepository`), `DealRadarSync` (change-stream integration), `DealRadar` (macOS `DealStore` thinning), `DealRadarIOS` (iOS `IOSDealStore` thinning & container relocation)
 - **Target Platforms:** macOS 26+, iOS 26+ (Swift 6.2, strict concurrency enabled)
 - **Pre-Release Policy:** Fresh pre-release refactor — zero legacy dual-write shims, zero v5/v6/v7 multi-release compatibility bloat.

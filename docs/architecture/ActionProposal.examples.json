@@ -1,0 +1,72 @@
+[
+  {
+    "id":"AP01", "source":"sms", "blocks":{"B1":"Your store card application has been submitted. Check the approval result later."}, "targets":{},
+    "reply":{"actions":[]},
+    "check":"No enrollment, holding or progress. An empty answer is not a permanent suppression."
+  },
+  {
+    "id":"AP02", "source":"sms", "blocks":{"B1":"Join Harbor Days by June 10. After registration, a single CNY 260 purchase in June gives a chance at a discount up to CNY 45."}, "targets":{},
+    "reply":{"actions":[{"op":"offer","src":["B1"],"target":"new","name":"Harbor Days","signup":"manual","registration":"by June 10","earning":"June","terms":[{"src":["B1"],"basis":"single_purchase","thresholds":["CNY 260"],"outcome":"discount","mode":"conditional","cap":"CNY 45"}]}]},
+    "check":"Search before creation. No personal enrollment, actual spend, grant or guaranteed discount."
+  },
+  {
+    "id":"AP03", "source":"sms", "blocks":{"B1":"Your June Harbor Days registration is confirmed.","B2":"The enrollment deadline is now June 12."}, "targets":{"C1":"Harbor Days"},
+    "reply":{"actions":[{"op":"participation","target":"C1","src":["B1"],"outcome":"enrolled","period":"June"},{"op":"offer","target":"C1","src":["B2"],"registration":"June 12"}]},
+    "check":"Separate personal status and changed terms. A protected deadline cannot block supported registration or be overwritten."
+  },
+  {
+    "id":"AP04", "source":"sms", "blocks":{"B1":"You qualified for Harbor Days last month.","B2":"Two CNY 15 vouchers will arrive next week for last month."}, "targets":{"C1":"Harbor Days"},
+    "reply":{"actions":[{"op":"participation","target":"C1","src":["B1"],"outcome":"qualified","period":"last month"},{"op":"benefit","target":"?","src":["B2"],"asset":"voucher","stage":"expected","period":"last month","when":"next week","count":"2","face":"CNY 15"}]},
+    "check":"No exact spend, claim, inventory or assumed allocation. Do not discard qualification."
+  },
+  {
+    "id":"AP05", "source":"sms", "blocks":{"B1":"Your May club credit was 70 points.","B2":"Your balance as of June 2 is 610 points.","B3":"Exchange points for a train ticket in the app."}, "targets":{"A1":"Club points"},
+    "reply":{"actions":[{"op":"measure","src":["B1"],"target":"A1","basis":"delta","value":"70 points","period":"May"},{"op":"measure","src":["B2"],"target":"A1","basis":"balance","value":"610 points","period":"?","cutoff":"June 2"},{"op":"attach","src":["B3"],"target":"A1","role":"guidance","detail":"Train ticket exchange"}]},
+    "check":"If the checkpoint covers the delta, 610 not 680. If coverage is uncertain, do not manufacture a sum. No use from guidance."
+  },
+  {
+    "id":"AP06", "source":"sms", "blocks":{"B1":"Your Coast reward codes for two CNY 17 coupons are E1 and E2. Exchange them at E3."}, "targets":{}, "references":{"E1":"credential","E2":"credential","E3":"entry"},
+    "reply":{"actions":[{"op":"benefit","src":["B1"],"subject":"S1","target":"?","asset":"coupon","stage":"credential","period":"?","refs":["E1","E2"],"count":"2","face":"CNY 17"},{"op":"attach","subject":"S1","src":["B1"],"target":"?","role":"entry","purpose":"redemption","ref":"E3"}]},
+    "check":"Preserve two references, not two wallet receipts. Entry ownership and launchability are independent. Do not execute it."
+  },
+  {
+    "id":"AP07", "source":"sms", "blocks":{"B1":"Two CNY 17 vouchers for May were delivered to your wallet today."}, "targets":{"W1":"May travel award","W2":"May dining award"},
+    "reply":{"actions":[{"op":"benefit","target":"?","src":["B1"],"asset":"voucher","stage":"delivered","period":"May","when":"today","count":"2","face":"CNY 17"}]},
+    "check":"Independently proven new batch may be recorded once without allocation. If newness is uncertain retain evidence, not two more assets. Settle neither W1 nor W2."
+  },
+  {
+    "id":"AP08", "source":"sms", "blocks":{"B1":"The club confirms that you used pass number E1 yesterday."}, "targets":{"R1":"Club pass linked to E1"}, "references":{"E1":"item reference"},
+    "reply":{"actions":[{"op":"use","src":["B1"],"target":"R1","when":"yesterday"}]},
+    "check":"The supplied scope identifies a single pass. If a manual action already records this use, corroborate without another debit."
+  },
+  {
+    "id":"AP09", "source":"sms", "blocks":{"B1":"Your service was cancelled and the allowance was returned."}, "targets":{"P1":"Travel allowance"},
+    "reply":{"actions":[{"op":"attach","src":["B1"],"target":"?","role":"return_report","detail":"Cancelled service; allowance reported returned"}]},
+    "check":"No proof of original debit or quantity. Proximity to an order and one available pool do not justify an increment."
+  },
+  {
+    "id":"AP10", "source":"sms", "blocks":{"B1":"You have one unused annual privilege redeemable for a museum visit.","B2":"Also: lodging from CNY 190."}, "targets":{"R1":"Annual privilege"},
+    "reply":{"actions":[{"op":"benefit","target":"R1","src":["B1"],"asset":"annual privilege","stage":"held","period":"?","count":"one"},{"op":"attach","target":"R1","src":["B1"],"role":"option","detail":"Museum visit"},{"op":"attach","target":"?","src":["B2"],"role":"lead","detail":"Lodging price mentioned separately"}]},
+    "check":"Confirm existing stock only if bound. Do not infer a second item, shared pool, exclusivity or face value from the price."
+  },
+  {
+    "id":"AP11", "source":"sms", "blocks":{"B1":"Register for Peak Week by May 4. During May, cumulative spend of CNY 900 allows a points-coupon claim.","B2":"At CNY 2400 and CNY 5100 you may enter a draw next month.","B3":"Regional restrictions apply; see the missing supplement."}, "targets":{},
+    "reply":{"actions":[{"op":"offer","target":"new","name":"Peak Week","src":["B1","B2","B3"],"signup":"manual","registration":"by May 4","earning":"May","terms":[{"src":["B1"],"basis":"cumulative","thresholds":["CNY 900"],"outcome":"voucher","mode":"conditional","reward":"points-coupon claim"},{"src":["B1","B2"],"basis":"cumulative","thresholds":["CNY 2400","CNY 5100"],"outcome":"draw_chance","mode":"conditional","when":"next month","qualifiers":["B3"]}],"unresolved":["B3"]}]},
+    "check":"Preserve three thresholds and two consequences, not a range. Do not infer stacking, drawing twice, enrollment or eligibility. Missing regional terms block dependent plans."
+  },
+  {
+    "id":"AP12", "source":"group", "blocks":{"B1":"I used my two coupons.","B2":"The Green Cafe offers CNY 7 off a single CNY 39 order."}, "targets":{},
+    "reply":{"actions":[{"op":"attach","target":"?","src":["B1"],"role":"community","detail":"Sender reports coupon use"},{"op":"offer","target":"new","src":["B2"],"name":"Green Cafe","terms":[{"src":["B2"],"basis":"single_purchase","thresholds":["CNY 39"],"outcome":"discount","mode":"fixed","reward":"CNY 7"}]}]},
+    "check":"No personal deduction or automatic association of the sender report with the cafe."
+  },
+  {
+    "id":"AP13", "source":"sms", "blocks":{"B1":"You are already registered for Lantern Festival this season."}, "targets":{},
+    "reply":{"actions":[{"op":"participation","target":"new","src":["B1"],"name":"Lantern Festival","period":"this season","outcome":"enrolled"}]},
+    "check":"Only after attributable evidence, sufficient scope and a complete lookup. No duplicate, invented terms or reversal of an explicit stop."
+  },
+  {
+    "id":"AP14", "source":"sms", "blocks":{"B1":"The Harbor Days total through May 20 was CNY 840. You still need CNY 160 for May."}, "targets":{"G1":"Harbor Days May spend"},
+    "reply":{"actions":[{"op":"measure","target":"G1","src":["B1"],"basis":"total","period":"May","cutoff":"May 20","value":"CNY 840"},{"op":"measure","target":"G1","src":["B1"],"basis":"gap","period":"May","value":"CNY 160"}]},
+    "check":"Keep both measured roles. Do not add them into a new total or infer a goal from them."
+  }
+]

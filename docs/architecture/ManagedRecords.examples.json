@@ -1,0 +1,75 @@
+[
+  {
+    "id": "MR01",
+    "source": "group",
+    "evidence": {"E1": "Blue Market members can get a weekend discount on selected produce. See the store for exclusions."},
+    "targets": {},
+    "reply": {"records": [{"to": "+1", "kind": "activity", "src": ["E1"], "title": "Blue Market weekend discount", "body": "Member discount on selected produce. Exclusions not specified."}]},
+    "expect": "Keep searchable community evidence, not a personal entitlement or an inferred reminder."
+  },
+  {
+    "id": "MR02",
+    "source": "public",
+    "evidence": {"E1": "Register for Blue Market Rewards in the app every month from June through December. Registration is open on days 1 through 5. The prize is a draw, not guaranteed."},
+    "targets": {},
+    "reply": {"records": [{"to": "+1", "kind": "activity", "src": ["E1"], "title": "Blue Market Rewards", "body": "Register in the app for the prize draw. No guaranteed prize.", "signup": "manual", "windows": [{"role": "registration", "time": "days 1 through 5", "repeat": "every month from June through December"}]}]},
+    "expect": "Seven possible slots only if the year and calendar are independently grounded. Eligibility and interest still govern planning. Do not mark enrolled."
+  },
+  {
+    "id": "MR03",
+    "source": "sms",
+    "evidence": {"E1": "Your December Blue Market registration is confirmed."},
+    "targets": {"A1": "Blue Market Rewards"},
+    "reply": {"records": [{"to": "A1", "src": ["E1"], "facts": [{"event": "registered", "scope": "December"}]}]},
+    "expect": "Given confirmed authority and period, record once and retire only the December signup alert. Preserve terms and older awards."
+  },
+  {
+    "id": "MR04",
+    "source": "sms",
+    "evidence": {"E1": "Your November Blue Market goal was achieved.", "E2": "Two CNY 15 vouchers for November will arrive next week."},
+    "targets": {"A1": "Blue Market Rewards"},
+    "reply": {"records": [{"to": "A1", "src": ["E1"], "facts": [{"event": "qualified", "scope": "November"}]}, {"to": "A1", "src": ["E2"], "facts": [{"event": "expected", "item": "voucher", "scope": "November", "count": "2", "face": "CNY 15"}], "windows": [{"role": "expected_delivery", "time": "next week"}]}]},
+    "expect": "The prior period can remain unsettled alongside December registration. No invented spend, claim task or wallet delivery."
+  },
+  {
+    "id": "MR05",
+    "source": "sms",
+    "evidence": {"E1": "For last month your club credited 70 points.", "E2": "Available balance as of today: 610 points.", "E3": "The redemption guide lists travel options."},
+    "targets": {"B1": "Club points account"},
+    "reply": {"records": [{"to": "B1", "src": ["E1"], "facts": [{"measure": "change", "value": "70 points", "scope": "last month"}]}, {"to": "B1", "src": ["E2"], "facts": [{"measure": "balance", "value": "610 points", "asOf": "today"}]}, {"to": "B1", "src": ["E3"], "body": "Travel redemption options are described in the guide."}]},
+    "expect": "Keep 610 if it covers the change; never infer 680 or a redemption from the guide. Leave coverage unknown when not established."
+  },
+  {
+    "id": "MR06",
+    "source": "sms",
+    "evidence": {"E1": "You received two CNY 17 meal voucher credentials, K1 and K2. Exchange in the app."},
+    "references": ["K1", "K2"],
+    "targets": {},
+    "reply": {"records": [{"to": "+1", "kind": "benefit", "src": ["E1"], "title": "Meal voucher credentials", "body": "Exchange in the app.", "facts": [{"event": "credential_received", "item": "meal voucher", "count": "2", "face": "CNY 17", "refs": ["K1", "K2"]}]}]},
+    "expect": "Preserve both references in one supported batch. Do not double the quantity on replay or infer two redeemed wallet items. No campaign required."
+  },
+  {
+    "id": "MR07",
+    "source": "sms",
+    "evidence": {"E1": "Your June challenge registration was successful."},
+    "targets": {"A1": "June fuel challenge", "A2": "June dining challenge"},
+    "reply": {"records": [{"to": "?", "kind": "activity", "src": ["E1"], "facts": [{"event": "registered", "scope": "June"}]}]},
+    "expect": "Preserve unbound evidence. Do not update either activity, create a third or cancel either reminder."
+  },
+  {
+    "id": "MR08",
+    "source": "sms",
+    "evidence": {"E1": "Your card purchase was approved. The current credit limit is shown in the app."},
+    "targets": {},
+    "reply": {"records": []},
+    "expect": "A complete empty answer is legitimate. No activity or progress."
+  },
+  {
+    "id": "MR09",
+    "source": "sms",
+    "evidence": {"E1": "Registration for Blue Market Rewards now closes on December 7 instead of December 5."},
+    "targets": {"A1": "Blue Market Rewards"},
+    "reply": {"records": [{"to": "A1", "src": ["E1"], "windows": [{"role": "registration", "time": "December 7", "boundary": "close"}]}]},
+    "expect": "For the same confirmed registration slot only, patch the closing boundary unless protected. No new series, opening change, lost prior receipt or alteration to the earning cutoff."
+  }
+]

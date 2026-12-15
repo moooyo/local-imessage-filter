@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Rewards Filter observation envelope 0.1 (host validation)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["facts"],
+  "properties": {
+    "facts": {"type": "array", "items": {"$ref": "#/$defs/fact"}}
+  },
+  "$defs": {
+    "block": {"type": "string", "pattern": "^B[1-9][0-9]*$"},
+    "value": {
+      "oneOf": [
+        {"type": "string", "pattern": "^V[1-9][0-9]*$"},
+        {"type": "object", "additionalProperties": false, "required": ["text"], "properties": {"text": {"type": "string", "pattern": "\\S"}}}
+      ]
+    },
+    "fact": {
+      "type": "object",
+      "required": ["kind", "src"],
+      "properties": {
+        "src": {"type": "array", "items": {"$ref": "#/$defs/block"}, "minItems": 1, "uniqueItems": true},
+        "about": {"$ref": "#/$defs/block"},
+        "issuer": {"$ref": "#/$defs/value"},
+        "subject": {"$ref": "#/$defs/value"},
+        "period": {"$ref": "#/$defs/value"},
+        "qualifier": {"type": "array", "items": {"$ref": "#/$defs/block"}, "minItems": 1, "uniqueItems": true}
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {"const": "offer"},
+            "threshold": {"$ref": "#/$defs/value"},
+            "reward": {"$ref": "#/$defs/value"}
+          },
+          "required": ["reward"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "registration"},
+            "method": {"enum": ["manual", "automatic", "exempt"]},
+            "cadence": {"$ref": "#/$defs/value"}
+          },
+          "required": ["method"]
+        },
+        {
+          "properties": {
+            "kind": {"enum": ["invited", "enrolled", "enrollment_failed", "achieved", "not_achieved", "claimable", "claimed"]}
+          }
+        },
+        {
+          "properties": {
+            "kind": {"enum": ["total", "gap", "delta", "balance"]},
+            "amount": {"$ref": "#/$defs/value"},
+            "cutoff": {"$ref": "#/$defs/value"}
+          },
+          "required": ["amount"]
+        },
+        {
+          "properties": {
+            "kind": {"enum": ["promised", "issued", "credited", "used", "expired", "withdrawn"]},
+            "count": {"$ref": "#/$defs/value"},
+            "face": {"$ref": "#/$defs/value"},
+            "amount": {"$ref": "#/$defs/value"}
+          },
+          "not": {"required": ["amount", "face"]}
+        },
+        {
+          "properties": {
+            "kind": {"const": "window"},
+            "role": {"enum": ["registration", "earning", "drop", "claim", "delivery", "use", "reset"]},
+            "start": {"$ref": "#/$defs/value"},
+            "end": {"$ref": "#/$defs/value"}
+          },
+          "required": ["role"],
+          "anyOf": [{"required": ["start"]}, {"required": ["end"]}]
+        },
+        {
+          "properties": {
+            "kind": {"const": "entry"},
+            "item": {"type": "string", "pattern": "^E[1-9][0-9]*$"},
+            "purpose": {"enum": ["registration", "claim", "redeem", "lookup", "support", "follow", "referral", "reference", "unknown"]}
+          },
+          "required": ["item", "purpose"]
+        },
+        {
+          "properties": {
+            "kind": {"enum": ["term", "report", "correction", "unresolved"]}
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "card"},
+            "product": {"$ref": "#/$defs/value"},
+            "suffix": {"$ref": "#/$defs/value"},
+            "holder": {"enum": ["primary", "additional"]}
+          },
+          "required": ["product"]
+        }
+      ],
+      "unevaluatedProperties": false
+    }
+  }
+}

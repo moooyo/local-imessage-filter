@@ -1,5 +1,7 @@
 # DealRadar AI Pipeline V2 — Zero-Compromise Architecture Specification
 
+> **Implementation-era reference.** The status below concerns Pipeline V2 only. The [Rewards Filter PRD](PRD.md) defines the target behavior independently of model topology.
+
 **Status:** Complete (M1–M4 Shipped on `main`)
 **Date:** 2026-12-14
 **Scope:** Complete decoupling of AI inference from UI and storage, native multimodal document IR with spatial OCR clustering, unified Active-Deal RAG state machine with RTT-adaptive execution topology, declarative policy compilation, and closed-loop feedback-to-recall optimization.

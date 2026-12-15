@@ -1,5 +1,7 @@
 # Product Requirements & Technical Architecture (v0.2)
 
+> **Superseded.** See the [Rewards Filter PRD](PRD.md) for current product requirements. The dual-track model and technical assumptions below are preserved for historical context.
+
 ## 1. Product Goal & Dual-Track Offer Model
 
 ### Positioning

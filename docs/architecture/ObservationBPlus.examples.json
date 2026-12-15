@@ -1,0 +1,155 @@
+[
+  {
+    "id": "BP01",
+    "source": "personalNotice",
+    "blocks": {"B1": "You may claim 2 dining vouchers, each worth CNY 15. Tap to claim."},
+    "answer": {"facts": [{"kind": "benefit", "src": ["B1"], "state": "claimable", "count": "2 dining vouchers", "face": "CNY 15"}]},
+    "expect": "One claim right covering two vouchers. No delivery, redemption or inventory increase."
+  },
+  {
+    "id": "BP02",
+    "source": "personalNotice",
+    "blocks": {"B1": "You can claim CNY 60 vouchers. See the app for quantity."},
+    "answer": {"facts": [{"kind": "benefit", "src": ["B1"], "state": "claimable", "face": "CNY 60"}]},
+    "expect": "Preserve the denomination. No count of 60 or default of one."
+  },
+  {
+    "id": "BP03",
+    "source": "personalNotice",
+    "blocks": {"B1": "You qualify to claim a reward. See the app for details."},
+    "answer": {"facts": [{"kind": "benefit", "src": ["B1"], "state": "claimable"}]},
+    "expect": "No synthetic count, zero amount or second claim. No assumption of personal achievement."
+  },
+  {
+    "id": "BP04",
+    "source": "personalNotice",
+    "blocks": {"B1": "You met the goal last month.", "B2": "You have not yet met the goal this month."},
+    "answer": {"facts": [
+      {"kind": "achievement", "src": ["B1"], "period": "last month", "state": "achieved"},
+      {"kind": "achievement", "src": ["B2"], "period": "this month", "state": "not_yet"}
+    ]},
+    "expect": "Two separate earning periods. No present success, irreversible failure or rollback of more recent evidence."
+  },
+  {
+    "id": "BP05",
+    "source": "personalNotice",
+    "blocks": {"B1": "We have automatically enrolled you for this quarter."},
+    "answer": {"facts": [{"kind": "enrollment", "src": ["B1"], "state": "enrolled", "method": "automatic", "period": "this quarter"}]},
+    "expect": "One personal success. No general rule for future quarters, achievement, claim right or delivery."
+  },
+  {
+    "id": "BP06",
+    "source": "article",
+    "blocks": {"B1": "Existing customers are enrolled automatically every quarter."},
+    "answer": {"facts": [{"kind": "registration", "src": ["B1"], "method": "automatic", "cadence": "every quarter"}]},
+    "expect": "A rule for the stated audience only. No personal participation."
+  },
+  {
+    "id": "BP07",
+    "source": "personalNotice",
+    "blocks": {"B1": "Your signup attempt failed. You can retry until Friday."},
+    "answer": {"facts": [
+      {"kind": "enrollment", "src": ["B1"], "state": "attempt_failed"},
+      {"kind": "window", "src": ["B1"], "role": "registration", "end": "Friday"}
+    ]},
+    "expect": "Do not infer success, permanent exclusion, cancellation of a separate enrollment or an exact clock time."
+  },
+  {
+    "id": "BP08",
+    "source": "personalNotice",
+    "blocks": {"B1": "You met the goal in November.", "B2": "Your 3 vouchers, each worth CNY 12, will be issued next week."},
+    "answer": {"facts": [
+      {"kind": "achievement", "src": ["B1"], "state": "achieved", "period": "November"},
+      {"kind": "benefit", "src": ["B2"], "about": "B1", "state": "promised", "count": "3 vouchers", "face": "CNY 12"}
+    ]},
+    "expect": "Preserve the timing expression in the evidence; do not mint vouchers or invent a payment deadline."
+  },
+  {
+    "id": "BP09",
+    "source": "personalNotice",
+    "blocks": {"B1": "You claimed the award yesterday.", "B2": "It has not yet been issued."},
+    "answer": {"facts": [
+      {"kind": "benefit", "src": ["B1"], "state": "claimed"},
+      {"kind": "benefit", "src": ["B2"], "about": "B1", "state": "not_issued"}
+    ]},
+    "expect": "Claim complete, delivery unconfirmed. No new item, revocation or invented use."
+  },
+  {
+    "id": "BP10",
+    "source": "personalNotice",
+    "blocks": {"B1": "You used 1 voucher worth CNY 30 yesterday.", "B2": "We issued 2 vouchers worth CNY 15 each today."},
+    "answer": {"facts": [
+      {"kind": "benefit", "src": ["B1"], "state": "used", "count": "1 voucher", "face": "CNY 30"},
+      {"kind": "benefit", "src": ["B2"], "state": "issued", "count": "2 vouchers", "face": "CNY 15"}
+    ]},
+    "expect": "One proposed use and one issuance, not a net cash amount. Do not debit a newly issued item for yesterday's use."
+  },
+  {
+    "id": "BP11",
+    "source": "personalNotice",
+    "blocks": {"B1": "We issued 3 vouchers worth CNY 90 in total."},
+    "answer": {"facts": [{"kind": "benefit", "src": ["B1"], "state": "issued", "count": "3 vouchers", "amount": "CNY 90"}]},
+    "expect": "Do not report a CNY 90 face value or assume three equal CNY 30 vouchers."
+  },
+  {
+    "id": "BP12",
+    "source": "personalNotice",
+    "blocks": {"B1": "Through October 31 your goal is CNY 4,000; you have accumulated CNY 2,750."},
+    "answer": {"facts": [{"kind": "total", "src": ["B1"], "amount": "CNY 2,750", "cutoff": "October 31"}]},
+    "expect": "No second total or reported gap. Only a service may derive a difference against a verified goal."
+  },
+  {
+    "id": "BP13",
+    "source": "personalNotice",
+    "blocks": {"B1": "We automatically enrolled you for December.", "B2": "Spend CNY 7,600 to receive a CNY 120 voucher."},
+    "answer": {"facts": [
+      {"kind": "enrollment", "src": ["B1"], "state": "enrolled", "method": "automatic", "period": "December"},
+      {"kind": "offer", "src": ["B2"], "about": "B1", "threshold": "CNY 7,600", "reward": "CNY 120 voucher"}
+    ]},
+    "expect": "Do not convert the condition into a total, an earned promise or an actual grant."
+  },
+  {
+    "id": "BP14",
+    "source": "group",
+    "blocks": {"B1": "Bank A: spend CNY 100 and get CNY 20.", "B2": "Bank B: spend CNY 500 and get CNY 50.", "B3": "Uncaptioned code"},
+    "entries": {"E1": "B3"},
+    "answer": {"facts": [
+      {"kind": "offer", "src": ["B1"], "threshold": "CNY 100", "reward": "CNY 20"},
+      {"kind": "offer", "src": ["B2"], "threshold": "CNY 500", "reward": "CNY 50"},
+      {"kind": "entry", "src": ["B3"], "item": "E1", "purpose": "unknown"}
+    ]},
+    "expect": "No code owner from adjacency. Keep the offers separate."
+  },
+  {
+    "id": "BP15",
+    "source": "group",
+    "blocks": {"B1": "My Bank A December challenge vouchers arrived today."},
+    "answer": {"facts": [{"kind": "report", "src": ["B1"]}]},
+    "expect": "Community report only. No personal issuance or settlement."
+  },
+  {
+    "id": "BP16",
+    "source": "personalNotice",
+    "blocks": {"B1": "You can claim 2 vouchers.", "B2": "Each is worth CNY 15."},
+    "request": {"kind": "benefit", "state": "claimable", "anchor": "B1", "allow": ["face"]},
+    "answer": {"facts": [{"kind": "benefit", "src": ["B1", "B2"], "state": "claimable", "face": "CNY 15"}]},
+    "expect": "Fill only the face value. Retain the original count and state. The repeated state identifies the target, not a new right."
+  },
+  {
+    "id": "BP17",
+    "source": "personalNotice",
+    "blocks": {"B1": "No information about your delivery is available yet."},
+    "answer": {"facts": []},
+    "expect": "An empty response is not proof of non-delivery."
+  },
+  {
+    "id": "BP18",
+    "source": "personalNotice",
+    "blocks": {"B1": "You may claim 2 vouchers of CNY 15 each for November.", "B2": "We issued 2 vouchers of CNY 15 each for October."},
+    "answer": {"facts": [
+      {"kind": "benefit", "src": ["B1"], "state": "claimable", "count": "2 vouchers", "face": "CNY 15", "period": "November"},
+      {"kind": "benefit", "src": ["B2"], "state": "issued", "count": "2 vouchers", "face": "CNY 15", "period": "October"}
+    ]},
+    "expect": "Two scopes, not a contradiction. The October delivery cannot settle November."
+  }
+]

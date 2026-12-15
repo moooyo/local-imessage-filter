@@ -1,6 +1,7 @@
 # Transaction-Driven Automatic Campaign Progress Design
 
-- **Status:** Proposed
+> **Retired proposal.** The [Rewards Filter PRD](PRD.md) excludes automatic progress from ordinary payment and refund alerts. See [progress and payout](product/Participation.md#progress-and-payout) for the manual and personal official evidence rules.
+
 - **Target Modules:** `DealRadarCore` (models, parsers, matcher, SQLite schema v6), `DealRadar` (macOS `MessagesReaderService` hook, Wallet & Review UI), `DealRadarIOS` (read-only synced progress & optional Shortcuts/Mail ingestion)
 - **Privacy Posture:** Local-only by default; raw transaction SMS text never leaves the device, even when `AppSettings.aiEngineMode == .cloudAPI` or `cloudKitSyncEnabled == true`.
 
