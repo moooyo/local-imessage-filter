@@ -1,233 +1,405 @@
-# Rewards Filter — Application architecture
+# Rewards Filter — Final Clean-Slate Architecture Specification
 
-**Target design 1.0 · 2026-12-15** · [AI recognition pipeline](AI_ARCHITECTURE.md) · [Product requirements](PRD.md)
+**Final design 2.0 · 2026-12-15** · [AI Recognition Pipeline](AI_ARCHITECTURE.md) · [Product Requirements](PRD.md)
 
-This document owns application state, device responsibilities, acquisition, planning, user interaction, replication and recovery. Its companion owns inference. Read these two designs together; neither describes shipped behavior, authorizes data access or initiates a migration. The [decision register](product/Decisions.md) and [acceptance catalog](product/Acceptance.md) govern product behavior. Existing Swift targets still use the DealRadar name.
+Rewards Filter is a **personal local-first macOS + iPhone application** for a single user (one Mac and at most one paired iPhone). **No legacy schema migration, dual-write or backward-compatibility layer is required** — this specification defines the complete, clean-slate v1 architecture ready for direct Swift 6 implementation.
 
-| Start here | Sections |
-|---|---|
-| Implement the first slice | [Runtime](#runtime-boundaries) · [Packages](#target-package-boundaries) · [Recognition handoff](#recognition-handoff) · [Acquisition](#acquisition-and-durable-work) |
-| Keep the library consistent | [Identity and storage](#business-identity-and-storage) · [Writes](#write-and-recovery-contract) · [Corrections](#correction-and-review) |
-| Build the user workflows | [Fit and planning](#profile-fit-and-planning) · [Progress and wallet](#progress-awards-and-benefits) · [Workspaces](#workspaces-and-interaction) · [Notifications](#notifications-and-pending-actions) |
-| Operate and verify | [Replication](#replication-and-device-lifecycle) · [Recovery](#originals-retention-and-recovery) · [End-to-end check](#end-to-end-check) · [Delivery](#delivery-and-operating-checks) |
+Companion [AI_ARCHITECTURE.md](AI_ARCHITECTURE.md) owns local `Qwen3.5-4B-8bit` inference contracts and empirical benchmarks. Earlier enterprise-scale architecture drafts ([State.md](architecture/State.md), [Replication.md](architecture/Replication.md), [Delivery.md](architecture/Delivery.md)) are archived references only.
 
-## System boundary
+---
 
-Use a **local-first modular application**. One Mac owns discovery, interpretation and planning. Each paired device has its own private SQLite library and can commit personal actions without a network round trip. They exchange business changes through one selected transport. They do not share a database file, a process, or a permanently available server.
+## 1. Architectural Decisions & Hard Boundaries
 
-The central constraint is ownership. A single message can grant two vouchers, two messages can confirm one use, and an old campaign can still owe an award. Neither a message, a model decision, a list row nor a sync packet is the unit of ownership. Give each fact a subject, a scope, an effective time and evidence. Apply it through one transactional command boundary per library.
+| Decision | Choice | Rationale |
+|---|---|---|
+| **Scale & rebuild** | Personal single-user app, clean-slate v1 DB | Eliminates migration code, multi-epoch cutovers, distributed consensus and 40-table normalization |
+| **Device split** | Mac owns acquisition, AI, planning & backups; iPhone is offline-first companion | `DealRadarIOS` links **only** `DealRadarCore`; zero AI or source-reader code reachable at compile time |
+| **AI runtime** | Single resident local `Qwen3.5-4B-8bit` via oMLX (no 9B/35B, no runtime model switching) | Differentiate WeChat throughput vs SMS accuracy via thinking depth (`off` vs `b512` + `off` fallback) and concurrency slot isolation |
+| **UI-first pipeline** | `Discover` emits flat 8-field UI cards directly on Pass 1 (verified 35/35, 0 FP) | Renders complete Discovery cards, institution grouping and `card_apply` (`new/existing/all`) immediately without waiting for Pass 2 |
+| **Write authority** | One serialized `LibraryWriter` actor + pure Swift `EvidenceGuard` + exact integer ledgers | Prevents floating-point drift, group-source personal mutations, negated false confirmations and future-grant inflation |
+| **Sync & backup** | Per-origin append-only log files over 3-method `SyncTransport` + GRDB `backup()` | Two devices never write the same remote file (zero file-level conflicts); snapshots take <50 ms with hard-linked attachments |
+| **App Groups** | None | All core Mac and iOS flows run cleanly inside the main app bundles (`dev.moooyo.rewardsfilter`) |
+
+---
+
+## 2. Package & Target Graph (3 Core Libraries)
+
+Replace the legacy 10-target package layout with **3 cohesive SwiftPM libraries**, **2 SwiftUI app targets**, and **1 CLI evaluation runner**. Remove direct WeChat SQLCipher/zstd decryption (`CZstdDecompress`, `WeChatDatabaseReader`) from the target graph.
 
 ```text
-Mac: authorized adapters → durable capture → Mac workers → business commands
-                                                           ↓
-Mac workspace ↔ local queries and writer ↔ change log and transfer queue
-                                                    ↕
-                                  Off | CloudKit | WebDAV (choose one)
-                                                    ↕
-iPhone workspace ↔ local queries and writer ↔ change log and transfer queue
+Package.swift (swift-tools-version: 6.2 · macOS 26 / iOS 26 · GRDB 7)
+│
+├── DealRadarCore  [macOS + iOS — shared kernel, depends ONLY on GRDB]
+│   ├── Domain/
+│   │   ├── ValueTypes.swift          # ScaledQuantity, CivilDate, OfferCategory(5), AudienceScope(5), WalletFamily(6)
+│   │   ├── OfferModels.swift         # OfferRecord, OfferEntry, OfferRules (Tiers, ValidWeekdays, PeriodQuota, FitPredicate)
+│   │   ├── ParticipationModels.swift # HoldingRecord, ParticipationRecord, ProgressLogRecord
+│   │   ├── EntitlementModels.swift   # EntitlementRecord, EntitlementLogRecord
+│   │   ├── SourceModels.swift        # SourceRecord, SourceBlock (B1/B2), VisionQRRegion (QR1/QR2)
+│   │   └── AIContracts.swift         # Pure value contracts for DiscoverCard, MatchChoice, FactReadItem, PosterQRAttribution
+│   ├── Rules/
+│   │   ├── EvidenceGuard.swift       # ~150-line deterministic safety guard for all AI-originated writes
+│   │   ├── EntryNormalizer.swift     # URL normalization, text+QR deduplication, primary-entry sorting
+│   │   ├── FitEvaluator.swift        # Single-card 3-valued (true/false/unknown) eligibility evaluator
+│   │   ├── LedgerCalculator.swift    # Progress cutoff dominance + multi-card shared pool balance & Q4 dispute detection
+│   │   └── CalendarPlanner.swift     # Finite 14-30 day occurrence expansion (enrollment, drops, weekdays, quota reset, expiry)
+│   ├── Storage/
+│   │   ├── DatabaseContainer.swift   # Private GRDB DatabasePool (WAL, FK ON, v1 schema + FTS5)
+│   │   ├── LibraryWriter.swift       # Single serialized actor owning all typed mutations, idempotency & selective undo
+│   │   └── AttachmentStore.swift     # Content-addressed attachments/<sha256>.<ext> (atomic temp+rename)
+│   ├── Sync/
+│   │   ├── SyncTransport.swift       # 3-method protocol: upload / list / download
+│   │   ├── SyncEngine.swift          # Per-origin append-only ops/mac_<seq>.json & ops/iphone_<seq>.json pull/push
+│   │   └── CloudKitTransport.swift / WebDAVTransport.swift  # Single active backend (or Off)
+│   ├── Notifications/
+│   │   └── NotificationReconciler.swift # Stable-ID UNUserNotificationCenter diff (enforces Q1 & Q2)
+│   └── Stores/
+│       └── WorkspaceStores.swift     # @MainActor @Observable stores fed by GRDB ValueObservation
+│
+├── DealRadarAI  [macOS only — depends ONLY on DealRadarCore domain contracts, ZERO DB handle]
+│   ├── OMLXClient.swift              # Local HTTP client: off+strict json_schema, b512+off fallback, concurrency-safe
+│   ├── VisionPosterAnalyzer.swift    # Native Apple Vision QR decoding (QR1/QR2 + bbox) & supplementary OCR
+│   ├── DiscoverCodec.swift           # Pass 1 UI-first 8-field Discover + optional combined SMS initial entry
+│   ├── MatchCodec.swift              # Strict per-request {"match":"A"|...|"NONE"} codec
+│   ├── FactAndExtractCodec.swift     # 9-cat FactRead + Fit / Planning / Progress / Wallet / Visual QR attribution
+│   └── ComposeCodec.swift            # On-demand incremental Markdown Wiki generator
+│
+├── DealRadarMacEngine  [macOS only — depends on DealRadarCore + DealRadarAI]
+│   ├── Sources/
+│   │   ├── SourceAdapter.swift       # Unified incremental + backfill paging contract + selectionGeneration guard
+│   │   ├── MessagesAdapter.swift     # Full inbound chat.db reader (unknown senders & filtered folders included)
+│   │   ├── WxDBAdapter.swift         # Future wx-db API port (fixture-backed until upstream contract exists)
+│   │   └── PublicDocAdapter.swift    # Safe informational webpage/PDF fetcher (blocks action URLs)
+│   ├── Processing/
+│   │   ├── SenderWindowBuilder.swift # Hard per-(account, group, sender) window isolation BEFORE inference
+│   │   ├── HardCandidateFilter.swift # Deterministic issuer/debit-credit/region/period prefilter before Match
+│   │   ├── PipelineOrchestrator.swift# Wires Discover, Match, FactRead, Extract, Compose -> EvidenceGuard -> LibraryWriter
+│   │   └── MacInferenceScheduler.swift # TaskGroup pool: live reserved slots + b512 cap + capability-batched backfill
+│   └── Backup/
+│       └── SnapshotBackupManager.swift # GRDB dbPool.backup(to:) + hard-linked attachments + preview merge/replace
+│
+├── DealRadar       [macOS App + MenuBarExtra] -> DealRadarCore, DealRadarAI, DealRadarMacEngine
+├── DealRadarIOS    [iPhone App]               -> DealRadarCore ONLY
+└── DealRadarEval   [macOS CLI Runner]         -> DealRadarCore, DealRadarAI, DealRadarMacEngine
 ```
 
-Both devices reconcile their own native reminders. Only the Mac creates future plans, maintains master business originals and manages backups. Sync is optional. Mac-only operation uses the same commands and local projections with no transport dependency.
+---
 
-## Architecture decisions
+## 3. Clean-Slate SQLite Schema (8 Tables + FTS5)
 
-| ID | Proposed decision | Why and what it costs |
+All tables live in one private GRDB `DatabasePool` per device with `PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL`. Small nested collections use typed JSON columns instead of join-table proliferation.
+
+### 3.1 Core Value Types (`DealRadarCore`)
+
+```swift
+public struct ScaledQuantity: Codable, Hashable, Sendable {
+    public let minorUnits: Int64   // e.g. 1245050 with scale 2 => 12450.50
+    public let scale: Int          // 0 for counts/points, 2 for currencies
+    public let unit: MeasureUnit   // .cny, .usd, .hkd, .count, .points, .miles, .percent
+}
+
+public struct CivilDate: Codable, Hashable, Comparable, Sendable {
+    public let year: Int           // Stored as ISO "YYYY-MM-DD" in SQLite
+    public let month: Int
+    public let day: Int
+}
+```
+
+### 3.2 DDL for the 8 Tables + FTS5
+
+```sql
+-- 1. Authorized inputs, host-assigned B1/QR1 anchors, and durable processing status
+CREATE TABLE sources (
+    id                TEXT PRIMARY KEY,
+    kind              TEXT NOT NULL,     -- messages | wx_group | wx_official | manual | poster
+    stream_key        TEXT NOT NULL,     -- account/group/chat namespace for cursor & revocation
+    upstream_id       TEXT,              -- upstream message/article ID for capture dedup
+    sender_id         TEXT,              -- stable sender ID (hard isolation key for wx_group)
+    received_at       TEXT NOT NULL,     -- ISO-8601 UTC instant
+    source_timezone   TEXT NOT NULL,     -- IANA zone e.g. Asia/Shanghai
+    status            TEXT NOT NULL,     -- pending | done | failed
+    failure_reason    TEXT,
+    raw_text          TEXT NOT NULL DEFAULT '',
+    blocks_json       TEXT NOT NULL DEFAULT '[]', -- [{"id":"B1","author":"...","quoted":false,"text":"..."}]
+    vision_qrs_json   TEXT NOT NULL DEFAULT '[]', -- [{"id":"QR1","payload":"...","bbox":[x,y,w,h]}]
+    asset_hashes_json TEXT NOT NULL DEFAULT '[]', -- ["<sha256>.png"]
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    UNIQUE(stream_key, upstream_id)
+);
+CREATE INDEX idx_sources_status ON sources(status, received_at DESC);
+
+-- 2. UI-first discoverable offers (5 categories) + structured rules + on-demand Wiki
+CREATE TABLE offers (
+    id                    TEXT PRIMARY KEY,
+    -- Pass 1 UI-First 8 fields (populated directly by Discover)
+    issuer                TEXT NOT NULL,
+    title                 TEXT NOT NULL,
+    benefit               TEXT NOT NULL,
+    category              TEXT NOT NULL, -- task_campaign | timed_drop | direct_discount | card_apply | points_bonus
+    audience              TEXT NOT NULL, -- all | new_customer | existing_customer | invited | unknown
+    cadence               TEXT,          -- nullable e.g. "每月2次 · 周五至日 · 1日刷新"
+    deadline              TEXT,          -- nullable civil date "2026-12-31" or "长期"
+    path                  TEXT,          -- nullable concise participation summary
+    -- Pass 2 & host-managed structured fields
+    entries_json          TEXT NOT NULL DEFAULT '[]', -- Deduplicated [OfferEntry]: url/passphrase/qr, primary sorted first
+    rules_json            TEXT NOT NULL DEFAULT '{}', -- OfferRules: enrollmentMode, tiers, validWeekdays, periodQuota, fitPredicate
+    wiki_markdown         TEXT,
+    wiki_stale            INTEGER NOT NULL DEFAULT 0,
+    -- Identity, user protections, attention & 30-day trash
+    canonical_offer_id    TEXT REFERENCES offers(id) ON DELETE SET NULL,
+    split_from_ids_json   TEXT NOT NULL DEFAULT '[]', -- Protected user split constraints
+    protected_fields_json TEXT NOT NULL DEFAULT '[]', -- Field names locked against AI overwrite
+    source_ids_json       TEXT NOT NULL DEFAULT '[]', -- Contributing sources.id list (reversible provenance)
+    follow_state          TEXT NOT NULL DEFAULT 'following', -- following | not_followed
+    is_favorite           INTEGER NOT NULL DEFAULT 0,
+    published_at          TEXT NOT NULL,
+    deleted_at            TEXT,          -- non-null => 30-day trash
+    created_at            TEXT NOT NULL,
+    updated_at            TEXT NOT NULL
+);
+CREATE INDEX idx_offers_feed ON offers(deleted_at, follow_state, category, published_at DESC);
+CREATE INDEX idx_offers_issuer ON offers(deleted_at, issuer);
+
+-- Derived local full-text search index (rebuildable from offers at any time)
+CREATE VIRTUAL TABLE offers_fts USING fts5(
+    offer_id UNINDEXED,
+    issuer, title, benefit, path, wiki_markdown
+);
+
+-- 3. Personal catalog (cards, accounts, memberships, regions, interest rules)
+CREATE TABLE holdings (
+    id            TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL, -- card | account | membership | region | interest_rule
+    institution   TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    network       TEXT,          -- unionpay | visa | mastercard | amex | jcb
+    tier          TEXT,          -- classic | gold | platinum | infinite
+    card_type     TEXT,          -- credit | debit
+    last4         TEXT,
+    region        TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    active        INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+-- 4. Scoped participation per (offer, period, optional card)
+CREATE TABLE participations (
+    id                 TEXT PRIMARY KEY,
+    offer_id           TEXT NOT NULL REFERENCES offers(id) ON DELETE CASCADE,
+    period_key         TEXT NOT NULL, -- e.g. "2026-12", "2026-Q4", "one_time"
+    subject_holding_id TEXT REFERENCES holdings(id) ON DELETE SET NULL,
+    enrollment_state   TEXT NOT NULL DEFAULT 'not_enrolled', -- not_enrolled | enrolled | skipped | stopped
+    tracking_enabled   INTEGER NOT NULL DEFAULT 0,
+    reminder_level     TEXT NOT NULL DEFAULT 'normal',       -- off | normal | priority | must_grab
+    quota_used_count   INTEGER NOT NULL DEFAULT 0,           -- drives dot counters e.g. BoC Pay 1/2
+    source_ids_json    TEXT NOT NULL DEFAULT '[]',
+    updated_at         TEXT NOT NULL,
+    UNIQUE(offer_id, period_key, subject_holding_id)
+);
+
+-- 5. Exact integer progress ledger (cutoff-ordered; never overwritten by older official notices)
+CREATE TABLE progress_logs (
+    id               TEXT PRIMARY KEY,
+    participation_id TEXT NOT NULL REFERENCES participations(id) ON DELETE CASCADE,
+    kind             TEXT NOT NULL, -- total | delta | remaining_gap | achieved
+    minor_units      INTEGER NOT NULL,
+    scale            INTEGER NOT NULL DEFAULT 0,
+    unit             TEXT NOT NULL, -- cny | usd | hkd | count | points | miles | percent
+    cutoff_at        TEXT NOT NULL, -- data-as-of instant (ISO-8601 UTC)
+    origin           TEXT NOT NULL, -- manual_mac | manual_iphone | official | screenshot
+    source_id        TEXT REFERENCES sources(id) ON DELETE SET NULL,
+    source_block     TEXT,          -- e.g. "B1"
+    superseded_by_id TEXT,
+    created_at       TEXT NOT NULL
+);
+CREATE INDEX idx_progress_part ON progress_logs(participation_id, cutoff_at DESC);
+
+-- 6. Benefits wallet (6 families; independent of Discovery)
+CREATE TABLE entitlements (
+    id                      TEXT PRIMARY KEY,
+    family                  TEXT NOT NULL, -- voucher_instance | allowance_pool | points_miles_account | membership_status | standing_privilege | recurring_claim_right
+    issuer                  TEXT NOT NULL,
+    title                   TEXT NOT NULL,
+    value_display           TEXT NOT NULL,
+    credential_code         TEXT,
+    entry_url               TEXT,
+    linked_holding_ids_json TEXT NOT NULL DEFAULT '[]', -- multi-card shared pool counted ONCE
+    linked_offer_id         TEXT REFERENCES offers(id) ON DELETE SET NULL,
+    expires_at              TEXT,          -- nullable civil date or ISO instant
+    reset_rule_json         TEXT,          -- nullable e.g. {"period":"yearly","month":1,"day":1,"carryoverMax":1}
+    state                   TEXT NOT NULL DEFAULT 'available', -- available | used | expired | claimable | disputed
+    muted                   INTEGER NOT NULL DEFAULT 0,        -- independent mute (Q1)
+    source_ids_json         TEXT NOT NULL DEFAULT '[]',
+    deleted_at              TEXT,
+    created_at              TEXT NOT NULL,
+    updated_at              TEXT NOT NULL
+);
+CREATE INDEX idx_entitlements_active ON entitlements(deleted_at, state, expires_at);
+
+-- 7. Entitlement balance / usage ledger (corroboration + Q4 conflict tracking)
+CREATE TABLE entitlement_logs (
+    id                  TEXT PRIMARY KEY,
+    entitlement_id      TEXT NOT NULL REFERENCES entitlements(id) ON DELETE CASCADE,
+    kind                TEXT NOT NULL, -- grant | use | balance_checkpoint | calibration | expiry_batch
+    delta_minor_units   INTEGER NOT NULL,
+    scale               INTEGER NOT NULL DEFAULT 0,
+    unit                TEXT NOT NULL,
+    effective_at        TEXT NOT NULL,
+    origin              TEXT NOT NULL, -- manual_mac | manual_iphone | official
+    source_id           TEXT REFERENCES sources(id) ON DELETE SET NULL,
+    source_block        TEXT,
+    corroborates_log_id TEXT,          -- links official confirmation to manual use without double-debit
+    conflict_flag       INTEGER NOT NULL DEFAULT 0, -- Q4 offline last-visit dispute
+    created_at          TEXT NOT NULL
+);
+CREATE INDEX idx_ent_logs_ent ON entitlement_logs(entitlement_id, effective_at DESC);
+
+-- 8. Unified idempotency receipt, append-only sync log & selective undo snapshot
+CREATE TABLE sync_ops (
+    op_id            TEXT PRIMARY KEY, -- UUID allocated before submission
+    origin_device    TEXT NOT NULL,    -- mac | iphone
+    seq              INTEGER NOT NULL, -- monotonic per origin_device
+    op_type          TEXT NOT NULL,
+    target_id        TEXT NOT NULL,
+    payload_json     TEXT NOT NULL,
+    undo_before_json TEXT,             -- prior values of touched fields only
+    created_at       TEXT NOT NULL,
+    UNIQUE(origin_device, seq)
+);
+```
+
+### 3.3 Key JSON Column Contracts
+
+```swift
+public struct OfferEntry: Codable, Hashable, Sendable {
+    public let label: String             // e.g. "海报报名页链接", "活动口令"
+    public let kind: EntryKind           // .url | .passphrase | .miniProgramCrop
+    public let value: String             // exact URL or passphrase (never strips meaningful query params)
+    public let purpose: QRPurpose        // .enrollment | .claim | .redemption | .lookup | .reference
+    public let fromPoster: Bool
+    public let qrAssetHash: String?      // optional cropped visual image for non-URL mini-program codes
+}
+
+public struct OfferRules: Codable, Hashable, Sendable {
+    public var enrollmentMode: EnrollmentMode?     // .manual | .auto | .none | .unknown
+    public var paymentChannel: String?             // e.g. "BoC Pay 扫码支付"
+    public var validWeekdays: [Int]?               // 1=Mon ... 7=Sun, e.g. [5, 6, 7]
+    public var periodQuota: PeriodQuota?           // {count: 2, period: .monthly, resetDay: 1}
+    public var dropSchedule: String?               // e.g. "daily 10:00"
+    public var tiers: [SpendTier]?                 // [{threshold: ScaledQuantity, reward: String, highestOnly: Bool}]
+    public var fitPredicate: FitPredicate?         // AND/OR/NOT over bank, cardType, tier, network, region, invited
+}
+```
+
+### 3.4 Attachment Storage (`AttachmentStore`)
+- Root folder: `<LibraryRoot>/attachments/<sha256>.<ext>`.
+- Write path: write bytes to `<LibraryRoot>/attachments/.tmp-<uuid>` → `fsync` → atomic `rename()` to `<sha256>.<ext>`.
+- Deduplicated automatically by SHA-256; never store raw image blobs in SQLite.
+
+---
+
+## 4. Core Business Services & Deterministic Invariants (`DealRadarCore`)
+
+### 4.1 Single Serialized `LibraryWriter` Actor
+Every local mutation (UI button, AI proposal, notification action, sync import, selective undo) calls one typed method on `LibraryWriter`:
+
+- **Sources & Offers:** `captureSource`, `markSourceStatus`, `commitDiscoveredOffers`, `linkOffers` (reversible merge), `splitOffer` (records protected split), `updateOfferFields` (sets `protected_fields_json`), `markWikiStale`, `commitWiki`, `setFollowState`, `softDeleteOffer` / `restoreOffer`.
+- **Participation & Progress:** `confirmEnrollment`, `setReminderLevel`, `incrementPeriodQuota`, `recordProgressObservation`.
+- **Benefits Wallet:** `grantEntitlements` (creates N distinct instances for quantity N), `recordEntitlementUse` (with optional corroboration), `recordBalanceCheckpoint`, `resolveQuotaConflict`.
+- **Control:** `applyRemoteSyncOp` (idempotent by `op_id`), `undoOperation(opID)` (compensates only fields whose current value still matches what `opID` wrote).
+
+**Transaction rule:** Never hold a GRDB write transaction during HTTP calls, Vision analysis or file I/O. Every write commits business tables + `offers_fts` update + `sync_ops` row atomically.
+
+### 4.2 Pure Swift `EvidenceGuard` (~150 Lines)
+Every AI-originated mutation passes through `EvidenceGuard.validate(proposal, source, existingState)` before calling `LibraryWriter`:
+
+1. **Source authority:** If `source.kind == .wxGroup`, reject any personal `confirmed` mutation (`enrollment`, `achievement`, `progress`, `award_delivered`, `claim_unlocked`, `usage`, `balance_checkpoint`). Permit only `community_report` (`attributed_other`) or public `Discover` offers from a single sender.
+2. **Negation / failure safety:** If `polarity == .negatedOrFailed`, forbid confirming enrollment, marking goal achieved, issuing vouchers or cancelling reminders.
+3. **Future vs actual payout:** `award_promised` (`expected_future`) and `claim_unlocked` can never call `grantEntitlements` as delivered/available vouchers; `claim_unlocked` creates a `recurring_claim_right` / `claimable` item only.
+4. **Non-economic notices:** Ordinary spend alerts, refunds, bills, OTPs and service reservations (`预约确认` / `邀请评价`) never write `progress_logs` or debit `entitlement_logs`.
+5. **Anchor & scope check:** Require a valid host-assigned `B1`/`QR1` reference belonging to `source`, non-empty subject, and valid numeric scale/unit; forbid promoting `follow` / `support` / `referral` / `reference` / ambiguous (`ownerOffer == "NONE"`) QRs into `entries_json`.
+6. **User protection & split guard:** Never overwrite any field listed in `protected_fields_json`, never auto-merge IDs listed in `split_from_ids_json`, and never resurrect an explicitly stopped participation from a public promo.
+
+### 4.3 Deterministic Rules
+- **`EntryNormalizer`:** Normalize URLs (trim whitespace, trailing `/`, lowercase scheme/host while **preserving case-sensitive paths and all query parameters**). Merge identical URLs extracted from text and Vision-decoded poster QRs into one `OfferEntry` (`fromPoster = true` if corroborated by a poster QR). Sort `.enrollment` / `.claim` entries ahead of `.lookup` / `.reference`. Keep non-URL mini-program codes as `.miniProgramCrop`.
+- **`FitEvaluator`:** Evaluate `FitPredicate` (`and`, `or`, `not`, `cardRequirement`, `regionRequirement`, `invited`) with Kleene 3-valued logic (`true / false / unknown`). Every conjunctive `cardRequirement` (e.g. `Bank A` + `Visa` + `Platinum`) must match **one single active holding** (never splice attributes across two cards). Before initial catalog setup is marked complete, missing holdings evaluate to `.unknown`; after setup, no holding at a required bank = `.false`, while bank present without matching tier/network = `.unknown`. Missing catalog never proves `new_customer`.
+- **`LedgerCalculator`:**
+  - *Progress:* Select the latest non-superseded `total` checkpoint by `cutoff_at`, then add only `delta` rows with `cutoff_at > checkpoint.cutoff_at`. An older official total (`12/12: 1800`) never displaces a newer manual total (`12/14: 2400`). A `remaining_gap` row is surfaced directly as an observed gap without synthesizing an attained total.
+  - *Entitlements:* Compute remaining balance per `entitlement_id` as `sum(grant) - count(distinct non-corroborated use)` (or latest `balance_checkpoint` + subsequent uncovered uses). A pool referenced by 3 cards in `linked_holding_ids_json` has one `entitlement_id` and is counted once. If two offline devices both debit the final remaining credit, retain both rows, set `conflict_flag = 1` and `state = .disputed` (Q4) rather than clamping to zero.
+- **`NotificationReconciler`:** On any commit or app wake, expand active `participations` and `entitlements` over the next 14–30 days (honoring `validWeekdays`, `periodQuota` exhaustion, quiet hours 23:00–08:00, and optional 08:00/21:00 digests), then diff against `UNUserNotificationCenter.pendingNotificationRequests()` by stable identifier `"\(slotID):\(offset)"`. Personal entitlement alerts (claim deadline, voucher/miles expiry) remain enabled even when the parent campaign is ignored unless `entitlement.muted == true` (**Q1**). Only `reminder_level == .mustGrab` schedules redundant offline reminders on both Mac and iPhone (**Q2**).
+
+---
+
+## 5. AI Pipeline Handoff & Mac Scheduler (`DealRadarAI` + `DealRadarMacEngine`)
+
+Full prompt contracts, JSON schemas and benchmark scores live in [AI_ARCHITECTURE.md](AI_ARCHITECTURE.md). Runtime orchestration follows this exact sequence:
+
+1. **Acquisition (`SourceAdapter`):**
+   - `MessagesAdapter` pages full authorized `chat.db` (unknown senders & filtered folders included), persisting raw records to `sources(status = 'pending')` and advancing the cursor in the same transaction.
+   - `WxDBAdapter` pulls only explicitly selected groups and official accounts, tagging each request with `selectionGeneration`; revoking a stream cancels queued work immediately.
+2. **Material Preparation:**
+   - `SenderWindowBuilder` groups `wx_group` messages strictly by `(account, group, stable_sender_id)` in Swift **before** inference (coalescing short bursts with bounded idle/span limits; never mixing interleaved senders or quoted speakers).
+   - `VisionPosterAnalyzer` decodes literal QR payloads and normalized boxes (`QR1`, `QR2`, ...) natively; oversized official articles split by natural section with opening/closing general rules passed as separate context.
+3. **Inference (`MacInferenceScheduler` on single resident `Qwen3.5-4B-8bit`):**
+   - **Concurrency pool** (4–8 slots plugged in, 2–4 on battery):
+     - **Slots 1–2 (hard-reserved):** Live WeChat/SMS `Discover` (`off`), combined SMS initial read (`off`, ~198 ms/msg, 0/120 FP), and explicit user questions.
+     - **Slots 3–4 (capped):** High-stakes SMS `FactRead(b512)` (triggered only when initial read detects personal-fact cues, automatic fallback to `off + strict json_schema` on decode error) and complex `Extract(Planning)` for followed offers.
+     - **Remaining slots:** Backfill & long-article chunks grouped by capability/prompt type to maintain ~78–85% oMLX KV Prefix Cache hit rate; skip `Extract` and `Compose` for already-expired historical offers.
+4. **Post-Discover Enrichment:**
+   - Commit Pass 1 UI-first 8-field `Offer` immediately (checking same-source prior discoveries locally first to avoid window-revision/chunk-overlap duplicates).
+   - `HardCandidateFilter` removes incompatible issuers, debit/credit mismatches, regional mismatches and non-overlapping periods before calling `Match` (`{"match": "A"|"B"|...|"NONE"}`, `off`).
+   - Run `Extract` (Fit / Planning / Visual QR) on demand; on any new evidence arrival, attach provenance and set `wiki_stale = 1`, regenerating `Compose` Markdown only for followed, imminent or opened offers.
+
+---
+
+## 6. Lightweight Mac ↔ iPhone Sync & Snapshots
+
+### 6.1 Append-Only Per-Origin Sync (`SyncEngine`)
+One minimal transport protocol (`SyncTransport`) implemented by a **single user-selected backend** (private CloudKit or NAS WebDAV; `Off` runs locally with zero sync overhead):
+
+```swift
+public protocol SyncTransport: Sendable {
+    func upload(path: String, data: Data) async throws
+    func list(prefix: String) async throws -> [String]
+    func download(path: String) async throws -> Data
+}
+```
+
+- **Remote namespace layout:**
+  - `ops/mac_000001.json`, `ops/mac_000002.json`, ... (written **only** by Mac)
+  - `ops/iphone_000001.json`, `ops/iphone_000002.json`, ... (written **only** by iPhone)
+  - `assets/<sha256>.<ext>` (immutable content-addressed attachments; Mac uploads active credentials/entries first, iPhone fetches historical posters on demand)
+- **Push & pull loop:** On local commit, foreground or periodic timer:
+  1. Upload local `sync_ops` batches with `seq > last_uploaded_seq` as an immutable file `ops/<device>_<next_seq>.json`.
+  2. List peer prefix `ops/<peer>_`, download files with `seq > peer_last_seq`, and pass each operation to `LibraryWriter.applyRemoteSyncOp` (idempotent via `op_id` PK).
+- **Deterministic conflict resolution:**
+  - Different fields or distinct ops: both apply.
+  - Protected user edit vs AI update: protected field wins.
+  - Concurrent progress totals: newer `cutoff_at` wins.
+  - Concurrent voucher/pool uses: both retained; corroborated official receipt links via `corroborates_log_id`; competing last-visit offline uses set `conflict_flag = 1` (Q4).
+  - Deletion vs older edit: `deleted_at` wins unless explicitly restored.
+- **Switching backend:** Take a local backup, change transport settings, upload a fresh Mac baseline snapshot and re-pair iPhone (replaying any unsent local `sync_ops`).
+
+### 6.2 Snapshot Backups (`SnapshotBackupManager`, Mac)
+- **Create:** Call GRDB's online WAL-safe `dbPool.backup(to: snapshotURL)` (<50 ms) into `<BackupRoot>/<yyyy-MM-dd>/library.sqlite`, hard-link referenced `attachments/<sha256>` into `<BackupRoot>/attachments_pool/`, and write `manifest.json` (schema version, timestamp, offer/entitlement counts) last.
+- **Rotate:** Keep 7 daily + 4 weekly automatic snapshots (plus unlimited manual snapshots); optionally mirror to an external drive or NAS folder outside the sync namespace.
+- **Restore:** Open chosen snapshot read-only to display record counts, then either **merge** missing/non-purged records via `LibraryWriter` (preserving newer phone actions & Q3 permanent deletions) or **replace** (taking an automatic pre-restore safety snapshot first) and relaunch.
+
+---
+
+## 7. UI Binding & 4-Step Clean-Slate Build Plan
+
+The SwiftUI layer (Mac 3-column workspace + optional trailing Evidence Inspector drawer; iPhone 4-tab Today / Discovery / Tracking / Benefits) observes `DealRadarCore` `@Observable` stores directly and renders:
+- Unified entry link rows with hover/click QR popover (after deterministic URL deduplication, primary action first);
+- Compact single-row list pills (`category`, short `cadence`, `fit`);
+- Honest fallback blocks for missing progress (`remaining_gap` / manual input + screenshot import) and missing entry paths (never fabricating `0%` bars or fake buttons);
+- Weekday highlight strips (`一..日`) and dot counters (`● ○`) for count-limited recurring offers.
+
+| Step | Scope | Exit Verification |
 |---|---|---|
-| AD01 | Keep native SwiftUI apps, Swift concurrency and the Swift package. Use a modular monolith on Mac, not a fleet of services. | Source access, model scheduling, planning and recovery share one operator and failure domain. Explicit quit and sleep create processing gaps, so catch-up is mandatory. |
-| AD02 | Keep GRDB 7, SQLite WAL and FTS5. Use current relational records for lifecycle and ownership, specialized ledgers for numeric facts, and a separate audit trail. | Full event replay would require every correction, split, release and restore to be reproducible under old reducers. Instead maintain a small set of transactional invariants and independently rebuild only derived data. |
-| AD03 | Submit typed business commands through one local writer. Separate analysis, authorization to change state, and delivery of effects. | More explicit contracts and retries, but a failed save cannot count as a successful scan. A slow model cannot hold a database transaction. |
-| AD04 | Commit sourced discoveries before optional association or enrichment. Handle personal facts independently. | The [recognition contract](AI_ARCHITECTURE.md#four-capabilities-not-four-mandatory-calls) tolerates incomplete descriptions and temporary duplicates. Only the owning service can authorize a personal change. |
-| AD05 | Model enrollment, earning, award, claim and use as independent calendars and scopes. Generate bounded action occurrences on Mac. | More relations than one lifecycle enum, but a December payout and a January task can coexist. The phone needs an explicit coverage horizon. |
-| AD06 | Replicate semantic changes and confirmed reference data through one backend, not last-writer-wins object snapshots. | Requires stable operation IDs, reconciliation and migration barriers. Preserves offline work and avoids an always-on custom server. |
-| AD07 | Keep immutable business originals outside SQLite, with relational references and independently verifiable recovery points. | Requires staging, retention roots and crash cleanup; copying a database alone is not a backup. |
-| AD08 | Exercise one real command, storage and planning implementation in production, deterministic tests and isolated experiments. | The test composition must deny access to live effects. Better model scores alone cannot justify a release. |
-
-## Runtime boundaries
-
-| Component | Runs where | May do | Must not do |
-|---|---|---|---|
-| Personal workspace | Both | Observe local queries; issue explicit commands from views, keyboard, notifications and manual input | Patch saved objects, infer external success or bypass validation |
-| Knowledge worker | Mac | Acquire authorized material, resolve evidence, generate proposals and request review | Edit personal state directly or wait for the phone to be online |
-| Planner | Mac | Evaluate fit and compound periods, produce finite occurrences and reminder intentions | Treat a public rule as actual enrollment or use |
-| Library kernel | Both | Validate and commit typed changes, reconcile facts, expose read models, invalidate affected projections | Make model, network, file transfer or notification calls in a transaction |
-| Device workers | Both | Transfer allowed changes and assets, reconcile native reminder requests, surface availability | Interpret transport arrival order as business authority |
-| Recovery manager | Mac | Pin originals, prepare recovery points, preview and apply validated restores | Treat a remote listing or export as a restorable library |
-| Evaluation runtime | Isolated Mac process or test composition | Feed ordered evidence and actions into disposable real libraries; collect effects | Resolve production paths, credentials, scheduler or sync handles implicitly |
-
-The Mac window, menu bar and optional background login share one runtime. Opening a second window adds subscriptions, not another scanner. Application startup opens the selected library, validates its generation and schema, recovers interrupted work, attaches observations and starts enabled workers. A missing or unrecognized library enters recovery, never an implicit empty reset. On wake, reconcile coverage, expiries, sync, notification requests and pending work. The phone opens its local view immediately, even if every external service is unavailable.
-
-## Target package boundaries
-
-Keep existing target names where practical. The following is a dependency budget, not a requirement to create a package per service. A proposed name is not evidence that a target exists today.
-
-| Target or boundary | Dependencies and responsibility |
-|---|---|
-| `DealRadarDomain` | Foundation-only values, evidence references, typed IDs, commands, result types, pure rules and merge functions. Move shared domain primitives here or into a tiny UI-free dependency; do not import brand UI to express a business type. |
-| `DealRadarCore` | Domain and GRDB. Library factory, transaction handlers, ledger calculations, queries, job persistence, attachment references and storage ports. Keep the pool private to storage. |
-| `DealRadarExtensionKit` | Reuse lightweight presentation assets, issuer branding and code rendering. No extension, shared container or new App Group required. |
-| `DealRadarSync` | Core's public change and asset ports, CloudKit and WebDAV adapters. No direct deal upsert, replay reducer or provider-specific business merge. |
-| `DealRadarAppCore` | Shared workspace clients, command submission, route resolution, observation lifecycle, account display and notification actions. Accept narrow interfaces, not a required AI or ingestion service. |
-| `DealRadarAI` | Model adapters, vision and task-specific codecs behind domain interfaces. No storage handle, business writer or production authority. |
-| `DealRadarMacIngestion` and `DealRadarWebIngestion` | Source readers, future wx-db client, public documents and existing airline refresh adapters. Move live dependencies out of the shared service container. Keep mileage refresh distinct from campaign analysis. |
-| Mac processing boundary | Compose Core, AI and source interfaces in a Mac-only library shared by the app and evaluation runner. Own job orchestration, retrieval, planning and Mac-only recovery. No views. |
-| App targets | Compose services explicitly. The phone links shared workspace, local storage, sync and platform presentation only. No transitively reachable analysis engine, source monitor or AI material queue. |
-| `DealRadarEval` and `DealRadarOps` | Build explicit test or administrative compositions. Diagnostics default to observation; any authorized business correction uses the same command boundary. |
-
-Compile the phone graph independently. Do not satisfy the existing shared initializer by injecting a dummy model. Move AI-assisted mileage interpretation into the Mac composition and expose local mileage queries and manual facts to both apps. Check the dependency graph as well as runtime calls; a feature flag alone is not separation.
-
-## Recognition handoff
-
-The Mac gives the [AI pipeline](AI_ARCHITECTURE.md#material-preparation) an immutable revision of permitted material. The host retains the library, selection generation, component IDs, revision, task, run ID and requested scope. A result references that envelope; generated text is never the only locator. There is no global model-authored mutation protocol.
-
-| Result | What the host commits | What must not follow implicitly |
-|---|---|---|
-| New opportunity | Stable `Offer` plus `OfferSource` linked to captured `Source` revisions; publish to All offers and search | A requirement to complete a Wiki, match an existing activity or prove eligibility first |
-| No new offer | A completed discovery receipt for the covered material | Closing the fact task, deleting an earlier discovery or dropping pending attachments |
-| Suggested association | Validated, reversible evidence or identity links, with the original references retained | Reassigning personal facts by similarity, recency or response order |
-| Revised explanation | A dated Wiki revision with evidence and field protections | Changes to an allowance, calendar or confirmed participation |
-| Proposed fact or typed feature result | Evidence and a scoped command if authority and dependencies are established; otherwise pending evidence | A grant from public terms, progress from a payment, or a write to an arbitrary candidate |
-| Missing input, failed run or failed commit | Recorded gap or retryable work, independent of committed siblings | A negative business result or a successful completion receipt |
-
-The contract is shared by live work, backfill, isolated evaluation and reviewed reanalysis. A manual import can require confirmation before publication; ordinary authorized discoveries do not become a confirmation queue.
-
-## Acquisition and durable work
-
-Each adapter reports supported history, incremental reads, stable identity and order, lookup, media quality, continuation and known gaps. Check permission before acquiring bodies, following references, assembling context or replaying. Changing selection invalidates queued reads and stale run IDs; a late result cannot reintroduce newly forbidden content. Apply [source-specific retention](product/Records.md#retention-and-deletion) to previously committed facts.
-
-- **Messages:** cover the full authorized inbound stream, including filtered folders. Detect cursor invalidation or source replacement. Do not limit discovery to known senders or an arbitrary history window.
-- **wx-db:** pull only explicitly selected groups and subscriptions, initially none. The upstream service owns WeChat extraction, the original archive and official-account retrieval. Preserve references, authors, quotes, order, revisions and late media. No direct WeChat database access. Missing API support is a visible dependency, not an empty source.
-- **Other material:** selectively retrieve public informational pages and rule PDFs; recheck redirects and never execute an enrollment, invitation, claim or redemption URL. Product handbook research requires a product-specific request. Keep Mac import drafts, file groups and proposed targets editable and recoverable. A phone attachment is a manual record asset only.
-
-On setup offer recovery first, then let manual use, profile entry, live capture and a one-time scan of all available authorized history proceed independently. Backfill toward a source boundary while processing live pages from a separate continuation. If the upstream cannot snapshot, overlap pages and reconcile stable IDs. Commit material or reliable references, missing-part markers, pending work and the safe cursor together. Never move past uncaptured input. Record captured and analyzed coverage separately. Resume interrupted pages on launch; do not schedule recurring full scans.
-
-A Mac queue actor persists work ID, target, input revision, priority, attempt, next retry and run ID. Coalesce only compatible work, such as the same sender window. Preserve still-unaccepted parts and independent siblings. Bound concurrency, serve urgent live work before history, reserve progress for backfill and pause experiments first. A late attachment invalidates only affected work. A changed profile requires reassessment, not a new source scan.
-
-## Business identity and storage
-
-Use stable opaque IDs and foreign keys. A display label, message ID, timestamp, card suffix, model array position or current list order cannot stand for a business identity. The following are logical relationships, not a schema migration:
-
-| Domain | Authority and relationships |
-|---|---|
-| Evidence | `Source` identifies upstream material or a submission, with ordered revisions and components. Evidence points to the supported passage, page, region or personal confirmation where available. Preserve speaker, authority and time. |
-| Discovery | `Offer` is the manageable opportunity, called an activity in product rules. `OfferSource` preserves one sourced interpretation and its anchors. One article may yield many offers; many materials may describe one offer. A sender window can reference multiple source parts. The Wiki is optional, versioned prose on the offer. |
-| Continuity | Independent identities, confirmed series, scoped terms and effective versions remain distinct. Keep canonical membership, prior IDs, explicit splits and negative links. Similarity can group rows visually without creating a Group entity or transferring ownership. |
-| Personal context | Institution, customer relationship, product, actual card, payment account, membership, invitation and region are related but separate. The catalog represents actual holdings, not the whole market. |
-| Participation | Link a tracking relationship to applicable enrollment windows, earning periods, goals, tiers and awards. One enrollment may cover many earning periods. An older award can remain unsettled alongside a new period. |
-| Benefits | An award can lead to a claim right and several distinct grants. Instances, balances, standing privileges and shared pools can also exist without an offer. Access paths to a pool do not own copies of it. |
-| Operations | Coverage, receipts, pending effects, transfer state, reviews and audit history support recovery. They are not independent authorities for balances, plan execution or ownership. |
-
-Keep current relations and rule versions in SQLite, numeric observations and allocations in specialized ledgers, business originals outside SQLite, and before/after history separately. Rebuild FTS5 indexes, presentation summaries, fit, task projections and desired notification requests from accepted state. Do not rebuild ownership by replaying a potentially pruned audit trail.
-
-Represent money, counts and points with exact scaled quantities and units. Keep zero, bounds, approximations and unknowns distinct. Do not total unlike currencies or programs. Store instants with governing zone and original precision, calendar dates as civil dates. Distinguish effective time, known-through cutoff, arrival and commit time.
-
-## Write and recovery contract
-
-Every local change, including a phone action, synced fact, correction, restore merge or model-assisted change, goes through a typed service operation. A command carries library and generation, operation ID, origin, target scope, relevant expected revisions and evidence. Keep the database pool private to the writer.
-
-1. Read a consistent snapshot. Perform inference, lookup, file staging and other slow work outside the transaction. Freeze the accepted input and result identities for retries.
-2. Under a serialized write, reject the wrong library or retired authority. Return the previous receipt for a duplicate operation. Detect incompatible reuse of an ID. Recheck dependencies, applicable period, ownership, user protections and evidence. Hold ambiguous effects without rejecting unrelated work.
-3. Commit the affected records, ledger entries, provenance, audit, idempotency receipt, projection invalidations and required outbox work atomically. Acknowledge only after a durable commit. A failed save is not a completed scan.
-4. Observe the commit locally. Workers deliver files, sync and notification changes afterward. On restart reconcile pending effects by stable identity, rather than blindly repeating an external action. Requeue stale calculations against a current snapshot; suppress invalidated plans before recomputing.
-
-Operation identity prevents retry duplication. Separate business identity checks reconcile two independent reports of one real event. If the relationship is uncertain, preserve the reports without pretending they prove either one or two events. A split repartitions supported facts, never clones progress, usage or grants. Preserve an unresolved fact once for review.
-
-## Profile, fit and planning
-
-Keep recognition, attention, eligibility and actionability independent. Following is the default discovery feed; All offers and Not followed retain genuine discoveries. Ignoring marketing is not rejecting an owned benefit. Recompute affected fit and future plans on changes to interests, holdings, regions, invitations or terms. Do not withdraw earned assets or reset participation.
-
-**Holdings.** Accept incomplete manual profiles and batch card screenshots on Mac. Preview matches, conflicts and updates; identical last digits are not proof. Before initial setup is complete, absence is unknown. After setup, no card at a required bank means no existing holding; a represented bank with a missing required product is unknown, not automatically ineligible. Absence is not evidence of new-customer status. Evaluate conjunctive requirements on the same card, preserve alternatives and exclusions, and distinguish residence, issuing branch, participation region and transaction location. Keep the reason and supporting holding for a decision.
-
-**Plan generation.** Mac creates bounded future occurrences for followed, eligible actions. Manual signup uses its actual window. Organizer-managed and unnecessary signup generate no manual task and no fictitious confirmation. Unknown eligibility or unsupported timing blocks only the dependent action. Direct-use offers stay available without automatic tracking. Timed releases and claims may need plans even without signup. An unambiguous official personal receipt confirms the matching scope once, cancels its prompts and starts tracking, even if rules are incomplete, unless an explicit stop or permanent ignore forbids resumption.
-
-**Time and scope.** Model overall validity, enrollment, earning, limits, award determination, claim, use and reset separately. Each names its owner, calendar, zone, effective interval, anchor, prerequisites, exceptions and applicable limits. Respect civil boundaries, rolling periods, consecutive periods and anniversaries. Do not guess a missing anchor. Intersect each calendar with its applicable terms; enforce simultaneous caps at their actual consumption event. Persist a finite coverage horizon beyond the longest reminder lead. Retain unsettled older obligations independently.
-
-A slot is identified by activity, obligation, subject, cycle and distinct occurrence, not by its mutable notification time. A moved opening updates a confirmed slot; an extra opening adds one. Keep prior responses when retiring a slot. Diff plans against dependency revisions before publishing. The phone can suppress fulfilled slots and reschedule received intentions, not invent obligations beyond coverage.
-
-**Example:** June through December, one signup per customer per quarter, monthly earning per card, two eligible cards and two awards total per customer. If partial June is included, there are at most three signup scopes and fourteen monthly card-goal scopes, all referencing one award limit. August signup alone proves neither July credit nor Q4 enrollment. A late payout belongs to its earned period. See [compound periods](product/Participation.md#planning-and-compound-periods).
-
-## Progress, awards and benefits
-
-- Progress is manual by default. A direct personal official notice may update only an unambiguous goal, subject, unit, period, meaning and cutoff. Preserve absolute totals, independent changes, corrections and achievement separately. A later-arriving older total cannot displace a newer confirmed one. Never infer progress from an ordinary spend or refund. A targeted screenshot update requires confirmation.
-- Keep qualification, claimability, claimed, delivered and used distinct per tier. A cash credit records a settled outcome, not a voucher. A claim right and its delivered item can have different validity windows. Do not call a missing receipt a failure or close outstanding awards merely because earning ended.
-- Track individual vouchers, codes, nights and passes by instance or known batch quantity. Preserve balance checkpoints, expiry buckets, mileage refresh, qualifying versus spendable units, membership terms, standing privileges and periodic claim rights. A public product promise is not an unused personal balance. No payment optimization, booking, cancellation or return workflow.
-- A pool owns its period and credits. Cards and services are access paths. Debit confirmed use once, apply rollover and reset only to supported quantities and periods, and preserve independent grants. Three cards sharing six visits still expose six visits. If two offline reports compete for one remaining visit, preserve both, withhold a definite balance and resolve as corroboration, independent use or calibration. Do not promise availability or clamp to zero (Q4).
-
-## Workspaces and interaction
-
-Use SwiftUI and native Liquid Glass controls on macOS and iOS 26+, with standard adaptive navigation and no immersive header requirement. Views subscribe to paginated local queries with stable selection IDs. Commands originate from the same typed routes whether invoked by touch, keyboard, menu bar, search or notification. No new App Group is required.
-
-| Surface | Read model and behavior |
-|---|---|
-| Discovery | One opportunity with sources. Switch chronology or institution grouping; remember browsing choice and compact, standard or detailed density by device and mode. Preserve selection and position. Show uncertain similarity inline. |
-| Tracking | One campaign row with overlapping states and filters. Calendar and quick updates address the exact period, goal and tier. Keep previous unpaid outcomes visible. |
-| Benefits | One inventory viewed by scenario, institution, card/account, type or expiry. Default to card/account on Mac and scenario on iPhone. Count pools once. Lead with usability, current amount, deadline and credential readiness. |
-| Today | Derived from outstanding occurrences and personal tasks, not another inventory. Apply per-device module visibility and ordering before deduplication. Hiding a module never completes an action or disables reminders. |
-| Detail and profiles | Progressive single-page detail, evidence inspector on Mac and focused presentation on phone. Link actual holdings, dedicated and shared rights. Offer compact or verified artwork views; avoid fabricated cards. |
-| Search | Local FTS5, quick results, full filters and saved dynamic queries. Explicit Mac-powered questions return read-only sourced answers. Typing is not an inference trigger. |
-
-Mac uses adaptive columns, customizable shortcuts, a persistent menu bar and independent workspace layout. Preview batch effects and support continuous keyboard review without capturing typing in editors. Import text, files, links and screenshots through one recoverable flow with editable grouping and target confirmation. Start iPhone on Today with Discovery, Tracking and Benefits as the other tabs. Allow contextual manual creation, confirmed enrollment, skips, progress, claims, use, notes and undo offline. Confirm target and quantity for ambiguous actions; opening an entry is never proof of success.
-
-## Notifications and pending actions
-
-The planner publishes action identity, period, entry, governing zone, validity, urgency and reminder offsets. Each device diffs its desired requests against native pending requests by action and offset. Reconcile after edits, time or permission changes, wake, sync and horizon replenishment. Recheck the actual target before executing a tap. A stale action cannot update another period. Snooze within validity; dismissing does not complete. Open a focused form when native input is insufficient.
-
-Apply the [notification policy](product/Notifications.md) as data, not independent view logic. Important actions can interrupt; ordinary followed items enter optional 08:00 and 21:00 digests. Skip empty or obsolete deliveries. Count unresolved actions rather than individual alerts. Separate business notification history, delivery attempts and system messages. Personal claim, receipt and expiry alerts survive marketing ignores unless independently muted (Q1).
-
-Base manual enrollment reminders on the signup window. Timed releases support off, ordinary, priority and must-grab. Group expiry by the quantity actually lapsing. Track achievement, claim, payout and bounded overdue checks separately. Honor quiet hours (default 23:00–08:00), OS permission and Focus. Prefer the likely active device with an agreed primary when uncertain. Only must-grab defaults to redundant offline scheduling (Q2). Neither delivery nor cancellation on an unreachable device is guaranteed.
-
-## Correction and review
-
-Protect the edited field and scope, not the entire object. Distinguish a recognition fix, private terms and a fixed preference. Show a before/after preview with evidence and affected plans for natural-language corrections. Remember confirmed distinctions separately from advisory examples at record, series, selected source, institution, product, general guidance and personal preference scope. Expose provenance, validity, last use, edit, disable and delete controls.
-
-Use impact to prioritize review. Imminent loss or a meaningful ambiguous write can create one actionable question; harmless gaps remain visible without creating work. Offer deferral and close resolved questions automatically. Record object and global history. Undo issues a compensating command for the affected field, action or batch, preserving later independent changes and never reversing an external action.
-
-Reanalysis uses an isolated library with frozen scope, evidence availability, cutoff and base revisions. No live effects. Compare outcomes, preview material changes and recheck protections, synced actions and revisions before applying eligible differences through normal commands. Never replace the library with shadow rows. Use a verified recovery point for large changes.
-
-## Replication and device lifecycle
-
-Each device commits locally and queues semantic changes in the same transaction. Maintain library ID, pairing generation, backend epoch, origin and per-origin sequence separately. Transfer immutable change batches, dependencies and asset references, not a live database file. Deduplicate incoming operations, track missing ranges and advance acknowledgment only through durable contiguous coverage. Retry out of order deliveries without treating arrival order as authority. Preserve tombstones or require a new verified baseline for a replica older than retained history.
-
-Merge independent fields and increments. Use causal order and a stable tie-break only for concurrent low-impact preferences, never for balances or ownership. Honor user protections, business cutoffs and confirmed identity. Keep distinct items distinct. An old edit cannot resurrect a deleted record. Preserve genuinely new offline work for review or as an independent right. For one baseline and the same changes, duplicate and reordered delivery must converge on the same business state.
-
-| Operation | Contract |
-|---|---|
-| Off or paired | One active Mac and at most one phone. Choose Off, private CloudKit or WebDAV. Confirm the intended library. CloudKit uses same-account discovery where supported; WebDAV uses a temporary one-use QR or manual pairing, never a durable password in the code. |
-| Normal transfer | Trigger on changes, foreground and recovery, with periodic checks for gaps. Prioritize personal actions, imminent plans and credentials. Use CloudKit change signals or lightweight WebDAV checks. Preserve work on outage or account mismatch; an empty remote response is not deletion. |
-| Pause or unpair | Pause preserves local changes and known reminders. Unpair warns about unsent work, retires authority, stops related reminders on reachable devices and offers read-only retention or explicit removal. Disclose inaccessible unsent changes. |
-| Backend migration | Stage a resumable copy under a new epoch. Reconcile both devices, verify a recovery point, pause publication at agreed watermarks, transfer the final delta and verify records and originals. Keep the old authority until cutover. Only one epoch accepts production writes. Queue later actions, then re-pair; never delete the old library automatically. |
-| Device replacement | Explicitly retire the prior pairing or Mac role. Restore or transfer a verified library, reconcile pending work, recheck permissions and source coverage. No implicit takeover or full reanalysis on pairing. |
-
-## Originals, retention and recovery
-
-Keep all genuine structured history, including unfollowed and expired offers. Retain original business Messages text and manual input, dated relevant web passages, and stable wx-db references with necessary excerpts rather than another chat archive. Keep source receipts, corrections and outcomes long term. Routine detailed diagnostics and uncollected SMS text expire after 30 days by default. Bound transient context, preserve unresolved work, and separate explicit developer capture and evaluation material from routine cleanup.
-
-Stage files outside the writer, check completeness and publish immutable versions before committing ready references. Preserve original-quality business attachments indefinitely by default on Mac. Track Mac, remote and phone availability independently, including missing originals and preview-only material. Recover abandoned staging after crashes. Check all live references, drafts, transfer jobs, trash and backup pins before collection.
-
-Sync structured business history. Prioritize active codes, tracked entries, essential terms and favorites on iPhone; fetch other originals on demand. Cache eviction does not delete masters. A phone-created original is not expendable until a durable copy is acknowledged. Mark offline readiness and dynamic credential freshness accurately.
-
-Explicit deletion enters 30-day trash with restore and confirmed early purge. Expiry, ignore and stopping tracking are not deletion. Purge exclusive live payloads, search and recoverable history, retain minimal anti-resurrection markers and propagate removal. Do not erase independent grants, the upstream archive or historical backups (Q3).
-
-**Backup.** Take a consistent SQLite snapshot with pinned original versions, not a file copy of an active WAL database. Store a verified manifest with generations, layer versions, coverage, counts and missing assets. Publish completion last. Automatic incremental rotation retains seven daily, four weekly and twelve monthly points; manual full copies persist until explicitly removed. Rotate only data unreachable from retained points. Maintain a local and an independent external destination with separate catalogs, retries and namespaces from sync.
-
-**Restore.** Support personal business data, knowledge/configuration and evaluation as separately selectable layers with dependency checks. Exclude credentials, regenerable caches, the wx-db archive and obsolete device authority. Existing JSON and Markdown exports are not backups. Preview in isolation, default to selective merge, preserve later actions and skip known later purges unless explicitly restored. Disclose missing deletion history and partial originals. Full replacement requires explicit loss confirmation.
-
-Before destructive migrations, large changes, resets or restore, reconcile pending phone work, pause competing writes, recheck the preview and require a verified recovery point. Validate a staged root and use a durable switch journal to recover the last verified root after interruption. Establish a fresh sync baseline and rebuild future plans without replaying historical alerts. Never assume an unreachable phone has no unsent changes.
-
-## End-to-end check
-
-1. A selected sender shares an offer and later a poster. A separate article clarifies the terms. Confirm one opportunity with several evidence links, not a second task for the repost. A profile change recomputes fit without rereading the source.
-2. The person opens an entry on iPhone, then confirms signup. An official receipt contains no new offer. The fact path corroborates the same enrollment and cancels remaining scoped prompts. A manual 2,400 through December 14 survives an older official 1,800 through December 12.
-3. In January a notice grants two identical vouchers for December. Settle the December award, create two independently usable instances, and do not enroll the person for January. Use one offline. Reorder deliveries, repeat the receipt and restart after each commit. One voucher remains usable; one is used.
-4. Repeat after correction, selective undo and restore. Verify current ownership, issue count, source links, outstanding actions and absence of stale reminders. Run a disputed last shared credit as a separate variant. The outcome must remain unresolved until reconciled.
-
-## Delivery and operating checks
-
-Start with disposable storage, deterministic time, a fake source, a notification sink and no live credentials. Prove durable intake, immediate discovery, independent personal evidence work and retry first. Add identity, enrichment, fit and scoped business operations incrementally with the [AI delivery sequence](AI_ARCHITECTURE.md#verification-and-delivery). Exercise real command handlers on two local replicas before enabling provider effects. Test permission revocation, stale results, replay, storage failure, offline conflicts, missing assets, interrupted restore and backend cutover. Compare business outcomes rather than layout or cache state.
-
-Show last successful capture, analysis, plan coverage and synchronization separately. Ordinary controls expose progress, gaps, pause, resume and retry. Optional Mac diagnostics expose actual run, context, version and outcome details where retained, never invented data. Phone status stays lightweight. Real provider access, notifications, visual entry ownership and upstream history require separate evidence.
-
-## Non-goals and unresolved dependencies
-
-Do not add a general event bus, distributed consensus, a vector database, a permanent second inference stack, a separate task database or a compatibility dual-write layer by default. Introduce a new component only against a measured failure of the simpler design. The proposed runtime uses no direct WeChat reader, automatic transaction matching, phone AI, or autonomous external signup.
-
-The specific wx-db interface, quality of upstream originals, signed CloudKit access, supported WebDAV capabilities, native notification affordances and visual attribution precision remain [verification obligations](product/Acceptance.md#capability-checks). No choice here assumes they work. The engineering plan starts with two isolated local libraries and fake delivery, so these checks need not block the business kernel.
+| **Step 1 · `DealRadarCore` Kernel** | 8-table GRDB schema + FTS5, `ScaledQuantity`/`CivilDate`, `LibraryWriter`, `EvidenceGuard`, `EntryNormalizer`, `FitEvaluator`, `LedgerCalculator`, `CalendarPlanner`, `AttachmentStore` | Pure Swift unit tests pass: Dec enrollment + older-cutoff progress protection + Jan dual-voucher grant/use + 3-card shared pool + Q4 offline conflict + BoC Pay Fri–Sun 2/month quota + all `EvidenceGuard` blocks + URL dedup |
+| **Step 2 · `DealRadarAI` & `DealRadarMacEngine`** | oMLX `Qwen3.5-4B-8bit` client, `VisionPosterAnalyzer`, 4-capability codecs, `MessagesAdapter`, fixture `WxDBAdapter`, `SenderWindowBuilder`, `HardCandidateFilter`, `MacInferenceScheduler` | Passes `EvalFixtures/ai_pipeline/` (35 P0 Discover/Fact, 36 Match reorder trials, 8 Vision-verified posters) with 0 safety violations, 0 wrong primary QR actions, and verified live-slot priority under backfill |
+| **Step 3 · Sync, Notifications & Backups** | `SyncEngine` + in-memory convergence tests + 1 primary `SyncTransport` (CloudKit or WebDAV) + `NotificationReconciler` (Q1/Q2) + `SnapshotBackupManager` | Two-replica reorder/duplicate/offline-conflict tests converge deterministically; snapshot backup & merge/replace restore verified into empty root |
+| **Step 4 · Native macOS & iOS UI** | Wire designer's final macOS & iPhone SwiftUI specs to `DealRadarCore` stores; remove `DealRadarAI` from `ios/project.yml` | Both `DealRadar` (macOS) and `DealRadarIOS` (iPhone) build cleanly (`DealRadarIOS` has zero AI/ingestion dependencies) and pass end-to-end manual & live scan checks |

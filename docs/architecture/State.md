@@ -1,5 +1,7 @@
 # Business state and commands
 
+> **Historical enterprise-scale study · 2026-12-15.** Superseded by the clean-slate 8-table personal architecture in [ARCHITECTURE.md](../ARCHITECTURE.md). Retain the ledger and conflict examples as reference invariants, not a required table or command-bus blueprint.
+
 [Architecture](../ARCHITECTURE.md) · [Participation requirements](../product/Participation.md) · [Record integrity](../product/Records.md)
 
 ## One authority per fact
