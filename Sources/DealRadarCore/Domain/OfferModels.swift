@@ -1,0 +1,444 @@
+import Foundation
+import GRDB
+
+// MARK: - Offer Sub-Models
+
+public enum EntryKind: String, Codable, Hashable, CaseIterable, Sendable {
+    case url
+    case passphrase
+}
+
+public enum QRPurpose: String, Codable, Hashable, CaseIterable, Sendable {
+    case enrollment
+    case claim
+    case redemption
+    case lookup
+    case support
+    case follow
+    case referral
+    case reference
+    case unknown
+
+    public var isActionablePrimary: Bool {
+        switch self {
+        case .enrollment, .claim, .redemption: return true
+        default: return false
+        }
+    }
+
+    public var isBlockedFromEntries: Bool {
+        switch self {
+        case .support, .follow, .referral, .reference, .unknown: return true
+        case .enrollment, .claim, .redemption, .lookup: return false
+        }
+    }
+}
+
+public struct OfferEntry: Codable, Hashable, Sendable {
+    public let label: String
+    public let kind: EntryKind
+    public let value: String
+    public let purpose: QRPurpose
+    public let fromPoster: Bool
+    public let sourceId: String?
+    public let previewTitle: String?
+    public let previewDescription: String?
+    public let previewImageHash: String?
+
+    public init(
+        label: String,
+        kind: EntryKind,
+        value: String,
+        purpose: QRPurpose,
+        fromPoster: Bool = false,
+        sourceId: String? = nil,
+        previewTitle: String? = nil,
+        previewDescription: String? = nil,
+        previewImageHash: String? = nil
+    ) {
+        self.label = label
+        self.kind = kind
+        self.value = value
+        self.purpose = purpose
+        self.fromPoster = fromPoster
+        self.sourceId = sourceId
+        self.previewTitle = previewTitle
+        self.previewDescription = previewDescription
+        self.previewImageHash = previewImageHash
+    }
+}
+
+public enum EvidenceKind: String, Codable, Hashable, CaseIterable, Sendable {
+    case official
+    case community
+    case personal
+}
+
+public struct OfferEvidence: Codable, Hashable, Sendable {
+    public static let maxNoteUTF8Bytes = 2_048
+
+    public let sourceId: String
+    public let blockId: String?
+    public let kind: EvidenceKind
+    public let speaker: String?
+    public let note: String
+    public let assetHash: String?
+    public let regionBBox: [Double]?
+    public let observedAt: String
+
+    public init(
+        sourceId: String,
+        blockId: String? = nil,
+        kind: EvidenceKind,
+        speaker: String? = nil,
+        note: String,
+        assetHash: String? = nil,
+        regionBBox: [Double]? = nil,
+        observedAt: String
+    ) {
+        self.sourceId = sourceId
+        self.blockId = blockId
+        self.kind = kind
+        self.speaker = speaker
+        self.note = Self.truncateNote(note)
+        self.assetHash = assetHash
+        self.regionBBox = regionBBox
+        self.observedAt = observedAt
+    }
+
+    public var dedupKey: String {
+        "\(sourceId)::\(blockId ?? "")::\(kind.rawValue)"
+    }
+
+    public static func truncateNote(_ raw: String) -> String {
+        guard raw.utf8.count > maxNoteUTF8Bytes else { return raw }
+        var result = ""
+        var bytes = 0
+        for ch in raw {
+            let count = String(ch).utf8.count
+            if bytes + count > maxNoteUTF8Bytes - 3 { break }
+            result.append(ch)
+            bytes += count
+        }
+        return result + "..."
+    }
+}
+
+// MARK: - Split AI FitPredicate vs. User-Confirmed OfferPlanningRules
+
+public struct SingleCardClause: Codable, Hashable, Sendable {
+    public let bank: String?
+    public let cardType: CardType?
+    public let network: CardNetwork?
+    public let minTier: CardTier?
+    public let specificProduct: String?
+    public let region: String?
+    public let audience: AudienceScope?
+
+    public init(
+        bank: String? = nil,
+        cardType: CardType? = nil,
+        network: CardNetwork? = nil,
+        minTier: CardTier? = nil,
+        specificProduct: String? = nil,
+        region: String? = nil,
+        audience: AudienceScope? = nil
+    ) {
+        self.bank = bank
+        self.cardType = cardType
+        self.network = network
+        self.minTier = minTier
+        self.specificProduct = specificProduct
+        self.region = region
+        self.audience = audience
+    }
+}
+
+public struct FitPredicate: Codable, Hashable, Sendable {
+    public let clauses: [SingleCardClause]
+    public let exclusions: [String]
+    public let hasUnmodeledCondition: Bool
+    public let unknownNotes: [String]
+
+    public init(
+        clauses: [SingleCardClause] = [],
+        exclusions: [String] = [],
+        hasUnmodeledCondition: Bool = false,
+        unknownNotes: [String] = []
+    ) {
+        self.clauses = clauses
+        self.exclusions = exclusions
+        self.hasUnmodeledCondition = hasUnmodeledCondition
+        self.unknownNotes = unknownNotes
+    }
+}
+
+public enum EnrollmentMode: String, Codable, Hashable, CaseIterable, Sendable {
+    case manual
+    case auto
+    case none
+    case unknown
+}
+
+public enum QuotaPeriod: String, Codable, Hashable, CaseIterable, Sendable {
+    case daily
+    case weekly
+    case monthly
+    case quarterly
+    case yearly
+    case total
+}
+
+public struct PeriodQuota: Codable, Hashable, Sendable {
+    public let count: Int
+    public let period: QuotaPeriod
+    public let resetDay: Int?
+
+    public init(count: Int, period: QuotaPeriod, resetDay: Int? = nil) {
+        self.count = count
+        self.period = period
+        self.resetDay = resetDay
+    }
+}
+
+public struct SpendTier: Codable, Hashable, Sendable {
+    public let threshold: ScaledQuantity
+    public let reward: String
+    public let highestOnly: Bool
+
+    public init(threshold: ScaledQuantity, reward: String, highestOnly: Bool = true) {
+        self.threshold = threshold
+        self.reward = reward
+        self.highestOnly = highestOnly
+    }
+}
+
+public struct OfferPlanningRules: Codable, Hashable, Sendable {
+    public var enrollmentMode: EnrollmentMode?
+    public var enrollmentDeadline: String? // ISO civil date or UTC instant
+    public var paymentChannel: String?
+    public var validWeekdays: [Int]?
+    public var periodQuota: PeriodQuota?
+    public var dropSchedule: DropSchedule?
+    public var tiers: [SpendTier]?
+
+    public init(
+        enrollmentMode: EnrollmentMode? = nil,
+        enrollmentDeadline: String? = nil,
+        paymentChannel: String? = nil,
+        validWeekdays: [Int]? = nil,
+        periodQuota: PeriodQuota? = nil,
+        dropSchedule: DropSchedule? = nil,
+        tiers: [SpendTier]? = nil
+    ) {
+        self.enrollmentMode = enrollmentMode
+        self.enrollmentDeadline = enrollmentDeadline
+        self.paymentChannel = paymentChannel
+        self.validWeekdays = validWeekdays
+        self.periodQuota = periodQuota
+        self.dropSchedule = dropSchedule
+        self.tiers = tiers
+    }
+}
+
+// MARK: - OfferRecord (GRDB Table: offers)
+
+public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "offers"
+
+    public var id: String
+    public var issuer: String
+    public var canonicalIssuer: String
+    public var entityKeysJSON: String
+    public var title: String
+    public var benefit: String
+    public var category: OfferCategory
+    public var audience: AudienceScope
+    public var cadence: String?
+    public var deadline: String?
+    public var path: String?
+
+    public var fitJSON: String?
+    public var fitOverride: FitOverride?
+    public var planningJSON: String?
+
+    public var entriesJSON: String
+    public var attachmentsJSON: String
+    public var evidenceJSON: String
+    public var userNotes: String?
+    public var aiSummaryMarkdown: String?
+
+    public var splitFromIdsJSON: String
+    public var splitFromSourceIdsJSON: String
+    public var sourceIdsJSON: String
+    public var followOverride: FollowOverride?
+    public var isFavorite: Bool
+    public var publishedAt: String
+    public var deletedAt: String?
+
+    public var ckSystemFields: Data?
+    public var syncDirty: Bool
+    public var localRevision: Int64
+    public var createdAt: String
+    public var aiUpdatedAt: String
+    public var userFieldTsJSON: String
+
+    public enum CodingKeys: String, CodingKey {
+        case id
+        case issuer
+        case canonicalIssuer = "canonical_issuer"
+        case entityKeysJSON = "entity_keys_json"
+        case title
+        case benefit
+        case category
+        case audience
+        case cadence
+        case deadline
+        case path
+        case fitJSON = "fit_json"
+        case fitOverride = "fit_override"
+        case planningJSON = "planning_json"
+        case entriesJSON = "entries_json"
+        case attachmentsJSON = "attachments_json"
+        case evidenceJSON = "evidence_json"
+        case userNotes = "user_notes"
+        case aiSummaryMarkdown = "ai_summary_markdown"
+        case splitFromIdsJSON = "split_from_ids_json"
+        case splitFromSourceIdsJSON = "split_from_source_ids_json"
+        case sourceIdsJSON = "source_ids_json"
+        case followOverride = "follow_override"
+        case isFavorite = "is_favorite"
+        case publishedAt = "published_at"
+        case deletedAt = "deleted_at"
+        case ckSystemFields = "ck_system_fields"
+        case syncDirty = "sync_dirty"
+        case localRevision = "local_revision"
+        case createdAt = "created_at"
+        case aiUpdatedAt = "ai_updated_at"
+        case userFieldTsJSON = "user_field_ts_json"
+    }
+
+    public init(
+        id: String = UUID().uuidString,
+        issuer: String,
+        canonicalIssuer: String? = nil,
+        entityKeys: [String] = [],
+        title: String,
+        benefit: String,
+        category: OfferCategory,
+        audience: AudienceScope = .unknown,
+        cadence: String? = nil,
+        deadline: String? = nil,
+        path: String? = nil,
+        fitPredicate: FitPredicate? = nil,
+        fitOverride: FitOverride? = nil,
+        planningRules: OfferPlanningRules? = nil,
+        entries: [OfferEntry] = [],
+        attachments: [AttachmentRef] = [],
+        evidence: [OfferEvidence] = [],
+        userNotes: String? = nil,
+        aiSummaryMarkdown: String? = nil,
+        splitFromIds: [String] = [],
+        splitFromSourceIds: [String] = [],
+        sourceIds: [String] = [],
+        followOverride: FollowOverride? = nil,
+        isFavorite: Bool = false,
+        publishedAt: String = ISO8601Timestamp.string(),
+        deletedAt: String? = nil,
+        ckSystemFields: Data? = nil,
+        syncDirty: Bool = true,
+        localRevision: Int64 = 1,
+        createdAt: String = ISO8601Timestamp.string(),
+        aiUpdatedAt: String = ISO8601Timestamp.string(),
+        userFieldTs: [String: String] = [:]
+    ) {
+        self.id = id
+        self.issuer = issuer
+        self.canonicalIssuer = canonicalIssuer ?? IssuerRegistry.canonicalName(for: issuer)
+        self.entityKeysJSON = CoreJSON.encode(entityKeys)
+        self.title = title
+        self.benefit = benefit
+        self.category = category
+        self.audience = audience
+        self.cadence = cadence
+        self.deadline = deadline
+        self.path = path
+        self.fitJSON = fitPredicate.map { CoreJSON.encode($0) }
+        self.fitOverride = fitOverride
+        self.planningJSON = planningRules.map { CoreJSON.encode($0) }
+        self.entriesJSON = CoreJSON.encode(entries)
+        self.attachmentsJSON = CoreJSON.encode(attachments)
+        self.evidenceJSON = CoreJSON.encode(evidence)
+        self.userNotes = userNotes
+        self.aiSummaryMarkdown = aiSummaryMarkdown
+        self.splitFromIdsJSON = CoreJSON.encode(splitFromIds)
+        self.splitFromSourceIdsJSON = CoreJSON.encode(splitFromSourceIds)
+        self.sourceIdsJSON = CoreJSON.encode(sourceIds)
+        self.followOverride = followOverride
+        self.isFavorite = isFavorite
+        self.publishedAt = publishedAt
+        self.deletedAt = deletedAt
+        self.ckSystemFields = ckSystemFields
+        self.syncDirty = syncDirty
+        self.localRevision = localRevision
+        self.createdAt = createdAt
+        self.aiUpdatedAt = aiUpdatedAt
+        self.userFieldTsJSON = CoreJSON.encode(userFieldTs)
+    }
+
+    // MARK: Typed Accessors
+
+    public var entityKeys: [String] {
+        get { CoreJSON.decode([String].self, from: entityKeysJSON, default: []) }
+        set { entityKeysJSON = CoreJSON.encode(Array(Set(newValue)).sorted()) }
+    }
+
+    public var fitPredicate: FitPredicate? {
+        get { CoreJSON.decodeOptional(FitPredicate.self, from: fitJSON) }
+        set { fitJSON = newValue.map { CoreJSON.encode($0) } }
+    }
+
+    public var planningRules: OfferPlanningRules? {
+        get { CoreJSON.decodeOptional(OfferPlanningRules.self, from: planningJSON) }
+        set { planningJSON = newValue.map { CoreJSON.encode($0) } }
+    }
+
+    public var entries: [OfferEntry] {
+        get { CoreJSON.decode([OfferEntry].self, from: entriesJSON, default: []) }
+        set { entriesJSON = CoreJSON.encode(newValue) }
+    }
+
+    public var attachments: [AttachmentRef] {
+        get { CoreJSON.decode([AttachmentRef].self, from: attachmentsJSON, default: []) }
+        set { attachmentsJSON = CoreJSON.encode(newValue) }
+    }
+
+    public var evidence: [OfferEvidence] {
+        get { CoreJSON.decode([OfferEvidence].self, from: evidenceJSON, default: []) }
+        set { evidenceJSON = CoreJSON.encode(newValue) }
+    }
+
+    public var splitFromIds: [String] {
+        get { CoreJSON.decode([String].self, from: splitFromIdsJSON, default: []) }
+        set { splitFromIdsJSON = CoreJSON.encode(Array(Set(newValue)).sorted()) }
+    }
+
+    public var splitFromSourceIds: [String] {
+        get { CoreJSON.decode([String].self, from: splitFromSourceIdsJSON, default: []) }
+        set { splitFromSourceIdsJSON = CoreJSON.encode(Array(Set(newValue)).sorted()) }
+    }
+
+    public var sourceIds: [String] {
+        get { CoreJSON.decode([String].self, from: sourceIdsJSON, default: []) }
+        set { sourceIdsJSON = CoreJSON.encode(Array(Set(newValue)).sorted()) }
+    }
+
+    public var userFieldTimestamps: [String: String] {
+        get { CoreJSON.decode([String: String].self, from: userFieldTsJSON, default: [:]) }
+        set { userFieldTsJSON = CoreJSON.encode(newValue) }
+    }
+
+    public func isFieldProtected(_ fieldKey: String) -> Bool {
+        userFieldTimestamps[fieldKey] != nil
+    }
+}

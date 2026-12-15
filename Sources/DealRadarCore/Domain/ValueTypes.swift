@@ -1,0 +1,431 @@
+import CryptoKit
+import Foundation
+
+// MARK: - Deterministic UUIDv5 & ISO-8601 Time Utilities
+
+public enum DeterministicUUID {
+    /// Fixed Rewards Filter namespace UUID for deterministic record IDs.
+    public static let namespace = UUID(uuidString: "7B4E2F10-9C3A-4E81-B6D2-3A5F09E1C4A8")!
+
+    /// Generates an RFC 4122 version-5 deterministic UUID string (36-char uppercase ASCII,
+    /// compatible with CloudKit CKRecord.ID.recordName) from `name` under `namespace`.
+    public static func make(name: String, namespace: UUID = DeterministicUUID.namespace) -> String {
+        var nsBytes = [UInt8](repeating: 0, count: 16)
+        withUnsafeBytes(of: namespace.uuid) { raw in
+            for i in 0..<16 { nsBytes[i] = raw[i] }
+        }
+        var data = Data(nsBytes)
+        data.append(Data(name.utf8))
+        let digest = Insecure.SHA1.hash(data: data)
+        var bytes = Array(digest.prefix(16))
+        // Set version = 5 (0101xxxx) and RFC 4122 variant (10xxxxxx)
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        let uuid = uuid_t(
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        )
+        return UUID(uuid: uuid).uuidString
+    }
+
+    /// Deterministic UUIDv5 for `participations.id` scoped to `(offerId, periodKey, subjectHoldingId)`.
+    public static func participationID(
+        offerId: String,
+        periodKey: String,
+        subjectHoldingId: String?
+    ) -> String {
+        make(name: "participation:\(offerId):\(periodKey):\(subjectHoldingId ?? "")")
+    }
+
+    /// Deterministic UUIDv5 for AI-granted `entitlements.id` from `originKey`.
+    public static func entitlementID(originKey: String) -> String {
+        make(name: "entitlement:\(originKey)")
+    }
+
+    /// Deterministic UUIDv5 for embedded `logs_json` entries from `originKey`.
+    public static func logEntryID(originKey: String) -> String {
+        make(name: "log:\(originKey)")
+    }
+}
+
+public enum ISO8601Timestamp {
+    public static func string(from date: Date = Date()) -> String {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        return fmt.string(from: date)
+    }
+
+    public static func date(from string: String) -> Date? {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = fmt.date(from: string) { return d }
+        fmt.formatOptions = [.withInternetDateTime]
+        return fmt.date(from: string)
+    }
+
+    public static func civilDate(from timestamp: String, timeZoneIdentifier: String = "Asia/Shanghai") -> CivilDate? {
+        if let direct = CivilDate(isoString: String(timestamp.prefix(10))) {
+            if timestamp.count == 10 { return direct }
+        }
+        guard let date = date(from: timestamp) else { return nil }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: timeZoneIdentifier) ?? TimeZone(secondsFromGMT: 0)!
+        let comps = cal.dateComponents([.year, .month, .day], from: date)
+        guard let y = comps.year, let m = comps.month, let d = comps.day else { return nil }
+        return CivilDate(year: y, month: m, day: d)
+    }
+}
+
+// MARK: - Core Value Types
+
+public enum MeasureUnit: String, Codable, Hashable, CaseIterable, Sendable {
+    case cny
+    case usd
+    case hkd
+    case count
+    case points
+    case miles
+    case percent
+}
+
+public struct ScaledQuantity: Codable, Hashable, Sendable {
+    /// Uniform fixed scale = 2 (hundredths) across all units:
+    ///   1245050  (.cny)     => ¥12,450.50
+    ///   350      (.points)  => 3.5 points (supports 0.5-point shared pool deductions)
+    ///   150      (.percent) => 1.5% cashback
+    ///   10000000 (.miles)   => 100,000 miles (Int64 holds up to 9e16 whole units)
+    public static let scale: Int = 2
+    public static let scaleFactor: Int64 = 100
+
+    public let minorUnits: Int64
+    public let unit: MeasureUnit
+
+    public init(minorUnits: Int64, unit: MeasureUnit) {
+        self.minorUnits = minorUnits
+        self.unit = unit
+    }
+
+    public init(decimal: Decimal, unit: MeasureUnit) {
+        var scaled = decimal * Decimal(Self.scaleFactor)
+        var rounded = Decimal()
+        NSDecimalRound(&rounded, &scaled, 0, .plain)
+        self.minorUnits = NSDecimalNumber(decimal: rounded).int64Value
+        self.unit = unit
+    }
+
+    public init(double: Double, unit: MeasureUnit) {
+        self.init(decimal: Decimal(string: String(double)) ?? Decimal(double), unit: unit)
+    }
+
+    public var decimalValue: Decimal {
+        Decimal(minorUnits) / Decimal(Self.scaleFactor)
+    }
+
+    public var formattedString: String {
+        let sign = minorUnits < 0 ? "-" : ""
+        let absUnits = minorUnits.magnitude
+        let whole = absUnits / 100
+        let frac = absUnits % 100
+        let numStr: String
+        if frac == 0 {
+            numStr = "\(sign)\(whole)"
+        } else if frac % 10 == 0 {
+            numStr = "\(sign)\(whole).\(frac / 10)"
+        } else {
+            numStr = String(format: "%@%llu.%02llu", sign, whole, frac)
+        }
+        switch unit {
+        case .cny: return "¥\(numStr)"
+        case .usd: return "$\(numStr)"
+        case .hkd: return "HK$\(numStr)"
+        case .count: return "\(numStr)次"
+        case .points: return "\(numStr)点"
+        case .miles: return "\(numStr)里程"
+        case .percent: return "\(numStr)%"
+        }
+    }
+}
+
+public struct CivilDate: Codable, Hashable, Comparable, Sendable, CustomStringConvertible {
+    public let year: Int
+    public let month: Int
+    public let day: Int
+
+    public init(year: Int, month: Int, day: Int) {
+        self.year = year
+        self.month = month
+        self.day = day
+    }
+
+    public init?(isoString: String) {
+        let parts = isoString.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "-")
+        guard parts.count == 3,
+              let y = Int(parts[0]),
+              let m = Int(parts[1]),
+              let d = Int(parts[2]),
+              (1900...2200).contains(y),
+              (1...12).contains(m),
+              (1...31).contains(d) else {
+            return nil
+        }
+        self.year = y
+        self.month = m
+        self.day = d
+    }
+
+    public var isoString: String {
+        String(format: "%04d-%02d-%02d", year, month, day)
+    }
+
+    public var description: String { isoString }
+
+    public func date(in timeZoneIdentifier: String = "Asia/Shanghai", hour: Int = 9, minute: Int = 0) -> Date? {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: timeZoneIdentifier) ?? TimeZone(secondsFromGMT: 0)!
+        let comps = DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: 0)
+        return cal.date(from: comps)
+    }
+
+    public func addingDays(_ days: Int) -> CivilDate {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        guard let base = cal.date(from: DateComponents(year: year, month: month, day: day, hour: 12)),
+              let next = cal.date(byAdding: .day, value: days, to: base) else {
+            return self
+        }
+        let c = cal.dateComponents([.year, .month, .day], from: next)
+        return CivilDate(year: c.year ?? year, month: c.month ?? month, day: c.day ?? day)
+    }
+
+    public static func < (lhs: CivilDate, rhs: CivilDate) -> Bool {
+        if lhs.year != rhs.year { return lhs.year < rhs.year }
+        if lhs.month != rhs.month { return lhs.month < rhs.month }
+        return lhs.day < rhs.day
+    }
+}
+
+public enum DropCadence: String, Codable, Hashable, CaseIterable, Sendable {
+    case daily
+    case weekly
+    case monthly
+    case oneTime = "one_time"
+}
+
+public struct DropSchedule: Codable, Hashable, Sendable {
+    public let cadence: DropCadence
+    public let hour: Int
+    public let minute: Int
+    public let timezone: String
+    public let weekdays: [Int]? // 1=Mon...7=Sun when cadence == .weekly
+    public let dayOfMonth: Int? // 1...31 when cadence == .monthly
+    public let oneTimeDate: CivilDate? // when cadence == .oneTime
+
+    public init(
+        cadence: DropCadence,
+        hour: Int,
+        minute: Int,
+        timezone: String = "Asia/Shanghai",
+        weekdays: [Int]? = nil,
+        dayOfMonth: Int? = nil,
+        oneTimeDate: CivilDate? = nil
+    ) {
+        self.cadence = cadence
+        self.hour = hour
+        self.minute = minute
+        self.timezone = timezone
+        self.weekdays = weekdays
+        self.dayOfMonth = dayOfMonth
+        self.oneTimeDate = oneTimeDate
+    }
+}
+
+public enum AttachmentRole: String, Codable, Hashable, CaseIterable, Sendable {
+    case poster
+    case manualPhoto = "manual_photo"
+    case credential
+    case document
+}
+
+public struct AttachmentRef: Codable, Hashable, Sendable {
+    public let sha256: String
+    public let ext: String
+    public let role: AttachmentRole
+    public let sourceId: String?
+    public let caption: String?
+
+    public init(
+        sha256: String,
+        ext: String,
+        role: AttachmentRole,
+        sourceId: String? = nil,
+        caption: String? = nil
+    ) {
+        self.sha256 = sha256.lowercased()
+        self.ext = ext.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        self.role = role
+        self.sourceId = sourceId
+        self.caption = caption
+    }
+
+    public var filename: String {
+        "\(sha256).\(ext)"
+    }
+}
+
+// MARK: - Domain Enums
+
+public enum OfferCategory: String, Codable, Hashable, CaseIterable, Sendable {
+    case taskCampaign = "task_campaign"
+    case timedDrop = "timed_drop"
+    case directDiscount = "direct_discount"
+    case cardApply = "card_apply"
+    case pointsBonus = "points_bonus"
+}
+
+public enum AudienceScope: String, Codable, Hashable, CaseIterable, Sendable {
+    case all
+    case newCustomer = "new_customer"
+    case existingCustomer = "existing_customer"
+    case invited
+    case unknown
+}
+
+public enum WalletFamily: String, Codable, Hashable, CaseIterable, Sendable {
+    case voucherInstance = "voucher_instance"
+    case allowancePool = "allowance_pool"
+    case pointsMilesAccount = "points_miles_account"
+    case membershipStatus = "membership_status"
+    case standingPrivilege = "standing_privilege"
+    case recurringClaimRight = "recurring_claim_right"
+}
+
+public enum HoldingKind: String, Codable, Hashable, CaseIterable, Sendable {
+    case card
+    case account
+    case membership
+    case region
+}
+
+public enum CardNetwork: String, Codable, Hashable, CaseIterable, Sendable {
+    case unionpay
+    case visa
+    case mastercard
+    case amex
+    case jcb
+}
+
+public enum CardTier: String, Codable, Hashable, CaseIterable, Comparable, Sendable {
+    case classic
+    case gold
+    case platinum
+    case infinite
+
+    public var rank: Int {
+        switch self {
+        case .classic: return 1
+        case .gold: return 2
+        case .platinum: return 3
+        case .infinite: return 4
+        }
+    }
+
+    public static func < (lhs: CardTier, rhs: CardTier) -> Bool {
+        lhs.rank < rhs.rank
+    }
+}
+
+public enum CardType: String, Codable, Hashable, CaseIterable, Sendable {
+    case credit
+    case debit
+}
+
+public enum FollowOverride: String, Codable, Hashable, CaseIterable, Sendable {
+    case following
+    case notFollowed = "not_followed"
+    case ignored
+}
+
+public enum FitOverride: String, Codable, Hashable, CaseIterable, Sendable {
+    case eligible
+    case ineligible
+}
+
+public enum FitStatus: String, Codable, Hashable, CaseIterable, Sendable {
+    case eligible = "适用"
+    case pending = "待定"
+    case ineligible = "不适用"
+}
+
+public enum EnrollmentState: String, Codable, Hashable, CaseIterable, Sendable {
+    case notEnrolled = "not_enrolled"
+    case enrolled
+    case skipped
+    case stopped
+}
+
+public enum ReminderLevel: String, Codable, Hashable, CaseIterable, Sendable {
+    case off
+    case normal
+    case priority
+    case mustGrab = "must_grab"
+}
+
+public enum EntitlementState: String, Codable, Hashable, CaseIterable, Sendable {
+    case promised
+    case claimable
+    case available
+    case used
+    case expired
+}
+
+public enum PrimaryReminderDevice: String, Codable, Hashable, CaseIterable, Sendable {
+    case auto
+    case iphone
+    case mac
+    case both
+}
+
+public enum SourceKind: String, Codable, Hashable, CaseIterable, Sendable {
+    case messages
+    case wxGroup = "wx_group"
+    case wxOfficial = "wx_official"
+    case manual
+    case poster
+}
+
+public enum LaneStatus: String, Codable, Hashable, CaseIterable, Sendable {
+    case pending
+    case done
+    case failed
+    case skipped
+}
+
+// MARK: - JSON Codec Helper
+
+public enum CoreJSON {
+    public static func encode<T: Encodable>(_ value: T) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(value),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
+    }
+
+    public static func decode<T: Decodable>(_ type: T.Type, from json: String, default fallback: T) -> T {
+        guard let data = json.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(type, from: data) else {
+            return fallback
+        }
+        return decoded
+    }
+
+    public static func decodeOptional<T: Decodable>(_ type: T.Type, from json: String?) -> T? {
+        guard let json, !json.isEmpty, let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+}
