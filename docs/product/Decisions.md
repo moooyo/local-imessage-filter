@@ -56,7 +56,7 @@ Baseline 1.0 contains **62 primary decisions and four binding conflict rulings**
 | D3 | On-demand reanalysis honoring protections | [Reanalysis](Records.md#correction-and-review) | [S15](Acceptance.md#s15): Rerun selected records while preserving protected fields and confirming rule overwrites. |
 | D4 | Merge confirmed matches, separate distinct records, group uncertainty | [Identity](Discovery.md#identity-and-consolidation) | [S14](Acceptance.md#s14): A user split survives reanalysis without duplicating progress or grants. |
 | D5 | Prioritize review by real impact | [Review](Records.md#correction-and-review) | [S14](Acceptance.md#s14): Actionable ambiguity escalates; harmless gaps stay out of pending tasks. |
-| D6 | Lightweight recent local undo | [History](Records.md#correction-and-review) | [S15](Acceptance.md#s15): Compensate untouched fields from recent local operations while preserving later independent edits. |
+| D6 | Short-term in-memory Toast undo | [History](Records.md#correction-and-review) | [S15](Acceptance.md#s15): Reverse recent delete/use/skip actions via short-lived Toast undo without a persistent `action_log` table. |
 
 ## E — Device collaboration
 
@@ -68,7 +68,7 @@ Baseline 1.0 contains **62 primary decisions and four binding conflict rulings**
 | E4 | Change-driven transfer plus CloudKit silent push & periodic reconciliation | [Transfer](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Reconnect and recover missed work; urgent entries precede historical files. |
 | E5 | One Mac and at most one paired iPhone | [Device roles](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Mac alone remains usable; replacing a phone simply signs into the same iCloud private library. |
 | E6 | Same-account CloudKit private library discovery | [Pairing](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Discover and confirm the existing private CloudKit zone under the same Apple Account (no QR/WebDAV pairing). |
-| E7 | *(Retired — CloudKit-only)* | [Sync lifecycle](Records.md#sync-and-device-lifecycle) | Retired when WebDAV was dropped; full-replace restore rotates the CloudKit zone epoch ([S17](Acceptance.md#s17)). |
+| E7 | *(Retired — CloudKit-only)* | [Sync lifecycle](Records.md#sync-and-device-lifecycle) | Retired when WebDAV was dropped; full-replace restore deletes and recreates the fixed `RewardsFilterZone` ([S17](Acceptance.md#s17)). |
 | E8 | Safe pause, unpair and outage behavior | [Device lifecycle](Records.md#sync-and-device-lifecycle) | [S17](Acceptance.md#s17): Pausing retains writes; turning sync off stops phone sync reminders; outages never delete data. |
 
 ## F — Backup and restore
@@ -76,9 +76,9 @@ Baseline 1.0 contains **62 primary decisions and four binding conflict rulings**
 | ID | Decision | Governing section | Acceptance check |
 |---|---|---|---|
 | F1 | 7 daily + 4 weekly snapshots, manual copies and pre-restore safety copy | [Backup](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Retained snapshots restore cleanly; full replace always takes a safety snapshot first. |
-| F2 | Single-library SQLite + hard-linked attachment snapshots | [Backup scope](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Consistent whole-library backup excluding runtime credentials and regenerable caches. |
+| F2 | Single-library SQLite snapshots + incremental attachment mirroring | [Backup scope](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Consistent whole-library backup excluding runtime credentials and regenerable caches. |
 | F3 | Local snapshots with optional external mirror | [Destinations](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): External folder/NAS unavailability never blocks local backups. |
-| F4 | Read-only preview, merge or full replace restore | [Restore](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Preview counts, merge without resurrecting purged items, or replace safely with relaunch. |
+| F4 | Read-only preview, merge or full replace restore | [Restore](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Preview counts, merge missing records while preserving newer local actions, or replace safely with relaunch and native zone reset. |
 | F5 | No export expansion | [Export](Records.md#backup-and-restore) | [S18](Acceptance.md#s18): Existing JSON and Markdown remain separate from restorable backups. |
 
 ## G — Native experience
@@ -109,5 +109,5 @@ These rules take precedence when the corresponding policies conflict. They do no
 |---|---|---|---|
 | Q1 | Personal rights survive marketing ignores | [Personal evidence](Participation.md#enrollment-and-personal-evidence) | [S04](Acceptance.md#s04): Notify for a personal right unless independently muted without resuming a stopped campaign. |
 | Q2 | Default redundant offline delivery only for must-grab | [Routing](Notifications.md#delivery-and-quiet-hours) | [S13](Acceptance.md#s13): Disconnect the pair; priority alone does not default to dual delivery. |
-| Q3 | Live permanent deletion does not rewrite independent backups | [Restore](Records.md#backup-and-restore) | [S09](Acceptance.md#s09): Skip known later deletions by default and disclose missing deletion history. |
+| Q3 | *(Simplified for personal v1)* Live permanent deletion does not rewrite independent backups | [Restore](Records.md#backup-and-restore) | [S09](Acceptance.md#s09): Expired 30-day trash hard-deletes from SQLite and CloudKit without permanent `purged_at` tombstones; independent backups are never rewritten. |
 | Q4 | *(Simplified for personal v1)* Direct usage ledger with manual calibration | [Usage](Participation.md#allowances-and-usage) | [S07](Acceptance.md#s07): Apply explicit official usage/remaining-count SMS and manual taps directly; user calibrates or undoes manually if both overlap. |

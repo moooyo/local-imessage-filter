@@ -96,7 +96,7 @@ To keep v1 focused and maintainable for one user, the following capabilities are
 | Opt-in campaign reminders | **C3, C4** | **Wallet items auto-remind** (dated vouchers, claim deadlines, airline expiring miles); **campaign enrollment/drop reminders are opt-in** when the user taps "Track / Set Reminder" (AI pre-fills times for confirmation). |
 | Allowance resets & carryover | **C5, Participation** | Ordinary counted-service pools store current balance + optional manual expiry (no automatic periodic reset or carryover calculation engine); airline expiry batches come directly from official API responses. |
 | Remote iPhone → Mac AI relay | **A6, G10, C9** | **Deferred to v1.1.** iPhone uses fast offline local search/filters; explicit AI Q&A and text corrections run locally on Mac. |
-| Cross-device field-level undo | **D6** | **Simplified.** Recent local undo on the originating device plus daily GRDB snapshot recovery. |
+| Cross-device field-level undo | **D6** | **Simplified.** Short-term in-memory Toast undo for recent actions (no persistent `action_log` table) plus daily GRDB snapshot recovery. |
 | Complex compound rules & nested Fit AST | **A2, Participation** | **Pragmatic automation.** Keep flat-DNF single-card fit (`适用`/`待定`/`不适用`) and common schedules; display complex conditional/multi-quarter prose as readable terms & manual checklists. |
 | Secondary UI permutation matrix | **G4, G6, G8, G15** | **Incremental.** Ship clean default densities, essential Today sections, institution/card/expiry wallet views and core Mac shortcuts in v1; expand extra view modes and continuous single-key review later. |
 

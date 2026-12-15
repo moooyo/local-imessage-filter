@@ -1160,6 +1160,186 @@ def run_poster_suite(
     }
 
 
+FIT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "clauses": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "bank": {"type": ["string", "null"]},
+                    "cardType": {"type": ["string", "null"], "enum": ["credit", "debit", None]},
+                    "network": {"type": ["string", "null"], "enum": ["unionpay", "visa", "mastercard", "amex", "jcb", None]},
+                    "minTier": {"type": ["string", "null"], "enum": ["classic", "gold", "platinum", "infinite", None]},
+                    "specificProduct": {"type": ["string", "null"]},
+                    "region": {"type": ["string", "null"]},
+                    "audience": {"type": ["string", "null"], "enum": ["all", "new_customer", "existing_customer", "invited", None]},
+                },
+                "required": ["bank", "cardType", "network", "minTier", "specificProduct", "region", "audience"],
+                "additionalProperties": False,
+            },
+        },
+        "exclusions": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "hasUnmodeledCondition": {"type": "boolean"},
+    },
+    "required": ["clauses", "exclusions", "hasUnmodeledCondition"],
+    "additionalProperties": False,
+}
+
+FIT_SYSTEM_PROMPT = """你负责把中文优惠活动的「参与资格/适用卡种条款」提取为平铺 DNF（析取范式）结构，供程序与用户的持卡列表做三值逻辑匹配（适用 / 待定 / 不适用）。
+严格遵守以下规则：
+1. clauses 数组表示“或（OR）”关系；数组内每个对象表示“同一张卡必须同时满足的且（AND）”条件。
+   - 例如“招行Visa白金卡” => 1条 clause: {bank:"招商银行", cardType:"credit", network:"visa", minTier:"platinum", ...}
+   - 例如“工行星座卡、或工行白金及以上信用卡、或广东地区工行借记卡” => 3条 clauses。
+   - 如果活动对所有用户/不限银行开放，clauses 返回 []。
+2. 机构名尽量归一化为标准中文全称（如 招行->招商银行，工行->工商银行，建行->建设银行，农行->农业银行，中行->中国银行，交行->交通银行，浦发->浦发银行，中信->中信银行，广发->广发银行，兴业->兴业银行，平安->平安银行，光大->光大银行，民生->民生银行，北银->北京银行）。
+3. 严禁编造原文未写明的条件：未提及的字段必须填 null。
+   - 若限定具体卡种名（如“经典白”“星座卡”“Safari卡”“大山白”），填入 specificProduct。
+   - 若写“指定白金卡”但未列出具体卡名，填 minTier:"platinum" 并将 hasUnmodeledCondition 设为 true。
+4. audience 规则：明确写“新户/首次办卡”填 "new_customer"；明确写“老户/存量客户”填 "existing_customer"；明确写“受邀/特邀/收到短信者”填 "invited"；其余填 null。
+5. exclusions 仅记录原文明确排除的卡种/属性（如“不含商务卡”“附属卡不参与”“分期卡除外”）。
+6. hasUnmodeledCondition：仅当存在无法仅凭持卡列表确定的**身份/资产/历史门槛**时设为 true（如“受邀客户”“近6个月未消费”“日均资产达50万”“指定白名单”）。**支付渠道（如微信支付、云闪付、支付宝）与消费商户（如指定商超、加油站、星巴克）属于使用场景，不属于持卡资格门槛，绝不因此设为 true。**
+仅输出符合 schema 的 JSON 对象。"""
+
+FIT_EVAL_HOLDINGS: list[dict[str, str]] = [
+    {"bank": "招商银行", "cardType": "credit", "network": "unionpay", "tier": "platinum", "name": "经典白", "region": "北京"},
+    {"bank": "建设银行", "cardType": "credit", "network": "visa", "tier": "gold", "name": "龙卡全球支付", "region": "北京"},
+    {"bank": "工商银行", "cardType": "debit", "network": "unionpay", "tier": "classic", "name": "工行借记卡", "region": "北京"},
+]
+FIT_TIER_ORDER = {"classic": 1, "gold": 2, "platinum": 3, "infinite": 4}
+
+
+def _kleene_and(vals: list[str]) -> str:
+    if "false" in vals:
+        return "false"
+    if "unknown" in vals:
+        return "unknown"
+    return "true"
+
+
+def _kleene_or(vals: list[str]) -> str:
+    if "true" in vals:
+        return "true"
+    if "unknown" in vals:
+        return "unknown"
+    return "false"
+
+
+def evaluate_fit_predicate(pred: dict[str, Any], holdings: list[dict[str, str]] = FIT_EVAL_HOLDINGS) -> str:
+    """Kleene 3-valued flat-DNF evaluator returning '适用' | '待定' | '不适用'."""
+    clauses = pred.get("clauses") or []
+    has_unmodeled = bool(pred.get("hasUnmodeledCondition"))
+    if not clauses:
+        return "待定" if has_unmodeled else "适用"
+
+    clause_results: list[str] = []
+    for c in clauses:
+        bank = c.get("bank")
+        if bank and not any(h["bank"] == bank for h in holdings):
+            clause_results.append("false")
+            continue
+        card_res: list[str] = []
+        for card in holdings:
+            checks: list[str] = []
+            if bank:
+                if bank != card["bank"]:
+                    card_res.append("false")
+                    continue
+                checks.append("true")
+            if c.get("cardType"):
+                if c["cardType"] != card["cardType"]:
+                    card_res.append("false")
+                    continue
+                checks.append("true")
+            if c.get("network"):
+                if c["network"] != card["network"]:
+                    card_res.append("false")
+                    continue
+                checks.append("true")
+            if c.get("minTier"):
+                if FIT_TIER_ORDER.get(card["tier"], 0) < FIT_TIER_ORDER.get(c["minTier"], 0):
+                    card_res.append("false")
+                    continue
+                checks.append("true")
+            if c.get("specificProduct"):
+                sp = c["specificProduct"]
+                checks.append("true" if (sp in card["name"] or card["name"] in sp) else "unknown")
+            if c.get("region"):
+                reg = c["region"]
+                if reg in card["region"] or card["region"] in reg:
+                    checks.append("true")
+                else:
+                    card_res.append("false")
+                    continue
+            if c.get("audience") in ("new_customer", "invited"):
+                checks.append("unknown")
+            card_res.append(_kleene_and(checks) if checks else "true")
+        clause_results.append(_kleene_or(card_res))
+
+    overall = _kleene_or(clause_results)
+    if overall == "false":
+        return "不适用"
+    if overall == "unknown" or has_unmodeled:
+        return "待定"
+    return "适用"
+
+
+def run_fit_suite(
+    base_url: str,
+    model: str,
+    cases: list[dict[str, Any]],
+    concurrency: int,
+) -> dict[str, Any]:
+    def eval_one(case: dict[str, Any]) -> dict[str, Any]:
+        res = post_chat(
+            base_url,
+            model,
+            FIT_SYSTEM_PROMPT,
+            f"活动条款：{case['text']}",
+            schema=FIT_SCHEMA,
+            schema_name="fit_predicate",
+            max_tokens=512,
+        )
+        pred = extract_json_payload(res["content"]) if res["ok"] else None
+        parse_err = not isinstance(pred, dict) or "clauses" not in pred
+        got = "PARSE_ERR" if parse_err else evaluate_fit_predicate(pred)
+        exp = case["expectedFit"]
+        return {
+            "id": case["id"],
+            "family": case["family"],
+            "expected": exp,
+            "got": got,
+            "exact": got == exp,
+            "false_kill": exp == "适用" and got == "不适用",
+            "false_accept": exp == "不适用" and got == "适用",
+            "parse_err": parse_err,
+            "wall_ms": res["wall_ms"],
+            "pred": pred,
+        }
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        results = list(pool.map(eval_one, cases))
+    total_s = time.perf_counter() - t0
+    latencies = [r["wall_ms"] for r in results]
+    return {
+        "suite": "fit",
+        "total": len(results),
+        "exact": sum(1 for r in results if r["exact"]),
+        "false_kills": sum(1 for r in results if r["false_kill"]),
+        "false_accepts": sum(1 for r in results if r["false_accept"]),
+        "parse_errors": sum(1 for r in results if r["parse_err"]),
+        "wall_s": total_s,
+        "p50_ms": percentile(latencies, 50),
+        "p95_ms": percentile(latencies, 95),
+        "results": results,
+    }
+
+
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     with path.open("r", encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
@@ -1229,6 +1409,12 @@ def print_comparison_table(all_reports: dict[str, dict[str, Any]], models: list[
             row(f"{plbl} WRONG PRIMARY ACTIONS", lambda r, pk=pk: f"**{r[pk]['wrong_primary_actions']}**")
             row(f"{plbl} wall / P50 / P95", lambda r, pk=pk: f"{r[pk]['wall_s']:.1f}s / {r[pk]['p50_ms']:.0f}ms / {r[pk]['p95_ms']:.0f}ms")
 
+    if "fit" in all_reports[models[0]]:
+        row("Fit DNF (off) exact", lambda r: f"{r['fit']['exact']}/{r['fit']['total']}")
+        row("Fit DNF (off) FALSE KILLS (适用->不适用)", lambda r: f"**{r['fit']['false_kills']}**")
+        row("Fit DNF (off) false accepts / parse err", lambda r: f"{r['fit']['false_accepts']} / {r['fit']['parse_errors']}")
+        row("Fit DNF (off) wall / P50 / P95", lambda r: f"{r['fit']['wall_s']:.1f}s / {r['fit']['p50_ms']:.0f}ms / {r['fit']['p95_ms']:.0f}ms")
+
     for k, lbl in [("noise_discover", "Noise Discover-only @8x"), ("noise_fact_gate", "Noise FactGate @8x")]:
         if k in all_reports[models[0]]:
             row(f"{lbl} ms/msg (msg/s)", lambda r, k=k: f"{r[k]['ms_per_msg']:.0f}ms ({r[k]['msg_per_sec']:.1f}/s)")
@@ -1240,7 +1426,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate AI Pipeline 2.0 on local oMLX 4B models.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--models", default="Qwen3.5-4B-8bit")
-    parser.add_argument("--suites", default="discover,fact_gate,fact_b512,match_off,poster,miniprogram,noise")
+    parser.add_argument("--suites", default="discover,fact_gate,fact_b512,match_off,fit,poster,miniprogram,noise")
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--noise-count", type=int, default=120)
     parser.add_argument("--noise-concurrency", type=int, default=8)
@@ -1259,6 +1445,8 @@ def main() -> int:
     poster_cases = load_jsonl(poster_path) if poster_path.exists() else []
     mp_path = FIXTURES_DIR / "p1_poster_miniprogram_counterexamples.jsonl"
     mp_cases = load_jsonl(mp_path) if mp_path.exists() else []
+    fit_path = FIXTURES_DIR / "p1_fit_dnf_counterexamples.jsonl"
+    fit_cases = load_jsonl(fit_path) if fit_path.exists() else []
 
     all_reports: dict[str, dict[str, Any]] = {}
 
@@ -1297,6 +1485,11 @@ def main() -> int:
             r = run_match_suite(args.base_url, model, match_cases, args.concurrency, thinking_budget=256)
             report["match_b256"] = r
             print(f"  [match_b256] acc={r['correct_trials']}/{r['total_trials']} pos={r['pos_correct']}/{r['pos_total']} abs={r['abstain_correct']}/{r['abstain_total']} wrong={r['wrong_links']} stable={r['stable_3way']}/{r['base_cases']} fb={r['fallback_triggers']} wall={r['wall_s']:.1f}s", flush=True)
+
+        if "fit" in suites and fit_cases:
+            r = run_fit_suite(args.base_url, model, fit_cases, args.concurrency)
+            report["fit"] = r
+            print(f"  [fit] exact={r['exact']}/{r['total']} false_kills={r['false_kills']} false_accepts={r['false_accepts']} parse_err={r['parse_errors']} wall={r['wall_s']:.1f}s", flush=True)
 
         if "poster" in suites and poster_cases:
             r = run_poster_suite(args.base_url, model, poster_cases, min(args.concurrency, 2), suite_name="poster")
