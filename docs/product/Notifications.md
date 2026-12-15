@@ -19,7 +19,7 @@ Before scheduling, verify that the opportunity is still valid and the action is 
 
 ## Enrollment and timed releases
 
-**C3.** For eligible manual enrollment, schedule an opening reminder and the following close-relative reminders. Use the enrollment window, not the earning period. Express the requirement to enroll manually and whether accrual begins only afterward. No manual prompt for automatic or unnecessary enrollment. An uncertain rule is a verification issue, not a confirmed obligation.
+**C3 (Opt-in on Track).** Campaign enrollment reminders are scheduled **only after the user opts in** ("Track / Set Reminder" on an offer, with AI pre-filling suggested window times for confirmation). Once confirmed, schedule an opening reminder and the following close-relative reminders using the enrollment window, not the earning period. Express the requirement to enroll manually and whether accrual begins only afterward. No automatic enrollment notifications for untracked or merely followed offers.
 
 | Window length | Lead time before close |
 |---|---|

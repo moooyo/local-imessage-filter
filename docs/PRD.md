@@ -38,8 +38,8 @@ Today is a view, not a fourth inventory. Cards and accounts supply personal cont
 ## Scope and exclusions
 
 - Discover genuine offers across all industries within authorized sources. Personal interest affects visibility, not what qualifies for recognition. Manage financial, travel and everyday benefits, including manually held benefits independent of any message.
-- Assess eligibility against the person's cards, memberships, regions, invitations and applicable terms. Proactively schedule relevant enrollment and timed opportunities. Distinguish an opportunity from the person's enrollment, achievement, award and redemption.
-- Track progress manually except for unambiguous official notices about the person. Preserve existing airline balance refresh as a distinct account capability. Do not build purchase matching, spend estimation from transaction alerts, payment recommendations, spending optimization or general financial management.
+- Assess eligibility against the person's cards, memberships, regions, invitations and applicable terms (surfacing uncertain matches as Pending / 待定 rather than guessing). Schedule reminders automatically for explicitly dated owned benefits, and plan campaign enrollment/timed-drop reminders on opt-in when the user chooses to track an offer. Distinguish an opportunity from the person's enrollment, achievement, award and redemption.
+- Auto-track campaign progress only from unambiguous official notices that explicitly name a specific campaign (enrollment, progress/gap, achievement, claim or grant); intermediate spend is optional manual memo. Preserve existing Mac official API airline balance refresh as the sole automatic mileage source (no airline mileage SMS parsing). Do not build purchase matching, spend estimation from transaction alerts, payment recommendations, spending optimization or general financial management.
 - Never submit an external enrollment, claim or redemption on the person's behalf. Opening an entry is navigation. Confirming an action records a fact; undoing it does not undo the external action. Do not build reservation, cancellation, refund or return workflows for services.
 - Do not build a general subscription, software license or stored-value portfolio manager, a nationwide card-product catalog, autonomous account discovery, or continuous monitoring of bank websites. A monthly membership granted as a benefit remains in scope.
 - No direct WeChat acquisition, independent iPhone AI, new App Group dependency, WebDAV or multi-backend sync, multiple active Macs or automatic device takeover. Do not expand the existing export formats.
@@ -85,15 +85,19 @@ The [application architecture](ARCHITECTURE.md) and [AI recognition pipeline](AI
 
 ### Personal v1 scope trim
 
-To keep v1 focused and maintainable for one user, the following secondary capabilities are explicitly retired or deferred beyond v1 (decision IDs are preserved in [Decisions.md](product/Decisions.md)):
+To keep v1 focused and maintainable for one user, the following capabilities are explicitly simplified, retired or deferred beyond v1 (decision IDs are preserved in [Decisions.md](product/Decisions.md)):
 
 | Area | Decision IDs | Personal v1 posture |
 |---|---|---|
 | Sync transport & backend migration | **E1, E6, E7** | **CloudKit Private DB or Off only.** WebDAV transport, QR pairing and backend migration (**E7**) are retired. |
+| Auto-tracking boundaries | **A3, Participation** | **Explicit-campaign official notices only** for campaign progress (intermediate spend is optional manual memo); **Mac official API only** for airline mileage (no mileage SMS parsing); **direct debit/balance updates** for clear official usage SMS without automatic manual-vs-SMS corroboration or Q4 conflict state machine. |
+| Evidence vs. automatic Wiki | **A4** | **Raw chronological evidence timeline + dedicated user notes**, with an explicit user-triggered "AI Summarize" button on Mac (no background incremental Markdown Wiki rewriting). |
+| External links & card handbooks | **A9.2** | **OpenGraph link-card metadata preview only** (`og:title`/`og:description`/`og:image`) for external links; no background full-page/PDF scraping; per-product card handbook lookup deferred to v1.1. |
+| Opt-in campaign reminders | **C3, C4** | **Wallet items auto-remind** (dated vouchers, claim deadlines, airline expiring miles); **campaign enrollment/drop reminders are opt-in** when the user taps "Track / Set Reminder" (AI pre-fills times for confirmation). |
+| Allowance resets & carryover | **C5, Participation** | Ordinary counted-service pools store current balance + optional manual expiry (no automatic periodic reset or carryover calculation engine); airline expiry batches come directly from official API responses. |
 | Remote iPhone → Mac AI relay | **A6, G10, C9** | **Deferred to v1.1.** iPhone uses fast offline local search/filters; explicit AI Q&A and text corrections run locally on Mac. |
-| Per-product card handbook lookup | **A9.2** | **Deferred to v1.1.** v1 keeps SSRF-hardened read-only public offer/rule page & PDF retrieval. |
 | Cross-device field-level undo | **D6** | **Simplified.** Recent local undo on the originating device plus daily GRDB snapshot recovery. |
-| Complex compound rules & nested Fit AST | **A2, Participation** | **Pragmatic automation.** Execute flat-DNF single-card fit and common daily/weekly/monthly/drop rules; display complex conditional/multi-quarter prose as readable terms & manual checklists. |
+| Complex compound rules & nested Fit AST | **A2, Participation** | **Pragmatic automation.** Keep flat-DNF single-card fit (`适用`/`待定`/`不适用`) and common schedules; display complex conditional/multi-quarter prose as readable terms & manual checklists. |
 | Secondary UI permutation matrix | **G4, G6, G8, G15** | **Incremental.** Ship clean default densities, essential Today sections, institution/card/expiry wallet views and core Mac shortcuts in v1; expand extra view modes and continuous single-key review later. |
 
 Validate core business invariants (exact quantities, cutoff dominance, protected edits, Q1–Q4), local 4B model eval fixtures and real device behavior separately using the [acceptance checks](product/Acceptance.md#release-evidence). Unverified upstream integrations (such as wx-db) must expose their actual availability and fallback.

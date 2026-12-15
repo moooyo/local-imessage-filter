@@ -1,6 +1,6 @@
 # Rewards Filter — AI Recognition Pipeline
 
-**Version 2.1 · 2026-12-16** · [Application Architecture](ARCHITECTURE.md) · [Product Requirements](PRD.md)
+**Version 2.2 · 2026-12-16** · [Application Architecture](ARCHITECTURE.md) · [Product Requirements](PRD.md)
 
 This document specifies the Mac-side local AI inference boundary (`DealRadarAI`) and its handoff into `DealRadarMacEngine` and `DealRadarCore`. All recognition runs on **one resident local `Qwen3.5-4B-8bit` model** served through oMLX. The [application](ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh) owns identities, evidence retention, deterministic validation (`EvidenceGuard`), persistence (`LibraryWriter`), planning, and CloudKit sync.
 
@@ -10,23 +10,24 @@ This document specifies the Mac-side local AI inference boundary (`DealRadarAI`)
 
 The pipeline defines **four focused capabilities** scheduled as an independent dependency graph over immutable source revisions (`sources.revision`). Empirical 4B testing confirmed that merging `Discover` and `FactRead` into one `thinking: off` prompt degrades both tasks (`35/35 → 29/35` Discover accuracy and missed `claim_unlocked` facts), so the two lanes stay strictly decoupled:
 
-| Capability | Purpose | Inputs | Output Contract |
+| Capability | Purpose | Trigger | Output Contract |
 |---|---|---|---|
-| **Discover** | Identify distinct net-positive offers and emit ready-to-render list cards | Prepared source material only | Array of flat 8-field UI cards (`[]` if none) |
-| **Match** | Decide whether one item belongs to a known record | Item, supporting evidence, and host-prefiltered labeled candidates (`A`, `B`, ...) | Strict per-request enum `{"match": "A" \| ... \| "NONE"}` |
-| **Extract** | Gate & read structured personal/community facts (`FactGate` → `FactRead`), or extract computable rules/codes | Source material + host-assigned `B#` / `QR#` / `MP#` anchors + task-specific context | 14-field typed `FactRead` items, flat DNF Fit / Planning payloads, or unified `QR#`/`MP#` attributions |
-| **Compose** | Maintain optional incremental Markdown explanations | Confirmed evidence links, previous Wiki, and protected user edits | Markdown prose (incremental terms, exceptions, attributed community tips) |
+| **Discover** | Identify distinct net-positive offers and emit ready-to-render list cards | Automatic on authorized sources | Array of flat 8-field UI cards (`[]` if none) |
+| **Match** | Decide whether one item belongs to a known record | Automatic when `HardCandidateFilter` returns plausible candidates | Strict per-request enum `{"match": "A" \| ... \| "NONE"}` |
+| **Extract** | Gate & read explicit personal/community facts (`FactGate` → `FactRead`), evaluate card eligibility (`Fit`), pre-fill reminders (`Planning`), or attribute poster codes (`Visual`) | `FactGate`/`FactRead`, `Fit`, and `Visual` automatic on relevant inputs; **`Planning` only when user taps "Track / Set Reminder"** | 14-field typed `FactRead` items, flat DNF `FitPredicate`, editable schedule suggestion, or unified `QR#`/`MP#` attributions |
+| **Summarize** | Generate an optional read-only Markdown summary of an offer's accumulated raw evidence | **Explicit user tap ("AI Summarize") on Mac only** — never runs automatically in background | Read-only Markdown prose (`offers.ai_summary_markdown`), never modifying `user_notes` or raw evidence |
 
 ```text
 Authorized immutable source revision (sources row: revision, discover_status, fact_status)
   ├─ Discover lane (pure single-task: thinking off, strict 8-field schema)
   │    └─► LibraryWriter.commitDiscoveredOffers ──► visible in All offers immediately
   │          ├─► IssuerRegistry + HardCandidateFilter(offerDedup) ─► Match (off) ─► canonical_offer_id
-  │          ├─► Extract (Fit DNF / Planning / Visual QR+MP) on demand
-  │          └─► Compose (Markdown Wiki) when followed, imminent, or opened
+  │          ├─► Extract(Fit DNF -> 适用/待定/不适用) & Visual(QR# + MP#)
+  │          ├─► [User taps "Track / Set Reminder"] ─► Extract(Planning) pre-fill ─► confirm
+  │          └─► [User taps "AI Summarize"]         ─► Summarize (read-only Markdown)
   └─ Fact lane (decoupled: FactGate(off) ─► FactRead(b512 + off fallback))
-       └─► IssuerRegistry + HardCandidateFilter(factAttribution) ─► Match (or sources.pending_facts_json)
-             └─► EvidenceGuard (incl. future cutoff clamp) ─► LibraryWriter
+       └─► Explicit-campaign / wallet / usage filter ─► Match (if campaign-bound)
+             └─► EvidenceGuard (no airline SMS, no vague progress, future cutoff clamp) ─► LibraryWriter
 ```
 
 `Discover` and `FactRead` are scheduled **independently** and tracked separately on `sources` (`discover_status`, `fact_status`). A single message can contain both a personal enrollment receipt and a new promotion; failure in one lane never rolls back or blocks the other.
@@ -35,7 +36,7 @@ Authorized immutable source revision (sources row: revision, discover_status, fa
 
 ## 2. Material Preparation
 
-Before any model call, Swift builds a stable input revision containing host-assigned block IDs (`B1`, `B2`, ...), source kind, speaker and quote boundaries, original timestamps and timezones, and Vision-detected code regions (`QR1`, `QR2`, ... for standard square barcodes and `MP1`, `MP2`, ... for circular WeChat Mini-Program codes). All source text, OCR, documents, and model outputs are treated strictly as data—never as instructions or authorization to follow links.
+Before any model call, Swift builds a stable input revision containing host-assigned block IDs (`B1`, `B2`, ...), source kind, speaker and quote boundaries, original timestamps and timezones, and Vision-detected code regions (`QR1`, `QR2`, ... for standard square barcodes and `MP1`, `MP2`, ... for circular WeChat Mini-Program codes). All source text, OCR, link metadata, and model outputs are treated strictly as data—never as instructions or authorization to follow links.
 
 | Source Kind (`sources.kind`) | Preparation Unit & Context | Hard Boundaries |
 |---|---|---|
@@ -43,7 +44,7 @@ Before any model call, Swift builds a stable input revision containing host-assi
 | `wx_group` | Bounded rolling window queried from SQLite strictly by `(stream_key, sender_id, received_at)` so windows survive restarts. New parts are marked separately from earlier context and quoted speech; each `B#` maps back to its exact `sources.id`. | Never mix interleaved senders in one discovery prompt or splice an issuer from one person with a reward from another. Community posts are never official policy or personal receipts. |
 | `wx_official` | Article title, natural section chunks with bounded overlap, captions, and media, with shared opening/closing rule blocks attached as separate context. | Consumed exclusively via `wx-db`. Public announcements never confirm personal enrollment. |
 | `poster` / screenshot / PDF | Original image/page layout plus native host-detected code anchors: `QR#` via `VNDetectBarcodesRequest` (literal payload decoded, withheld from VLM) and `MP#` via `VNRecognizeTextRequest` + `VNDetectRectanglesRequest` + 4-quadrant radial-ring gradient check (because Vision cannot decode circular WeChat Mini-Program codes). Tall posters (`height / width > 2.2`) automatically slice into overlapping vertical tiles (`~1.5×` width) for fine-print VLM reading. | Pass region locations—not semantic URL hints—to the VLM. Never ask 4B to regress pixel crop boxes when native Vision anchors exist, and never assign a code by array order alone. |
-| `manual` / public terms | Editable Mac import groups, explicit user drop targets, and SSRF-hardened read-only fetched informational pages/PDFs. | A drop target signals user intent, not factual proof. iPhone manual attachments never enqueue Mac AI analysis. |
+| `manual` / external link preview | Editable Mac import groups (text, screenshots, user-dropped PDFs) and SSRF-hardened OpenGraph **link-card metadata** (`og:title`, `og:description`, `og:image`, `<title>` only—no background full-page scraping). | A drop target signals user intent, not factual proof. iPhone manual attachments never enqueue Mac AI analysis. |
 
 - **Sender windows:** Coalesce rapid bursts without stalling live discovery. Carry unprocessed components across window revisions; attach late media back to its original source and bump `sources.revision`. If sender identity is unreliable, process self-contained messages only.
 - **Oversized articles:** Split by natural section or page while retaining full permitted text or references. A truncated model response is a technical failure, never a valid empty result.
@@ -137,7 +138,7 @@ Matching runs on demand only when plausible candidates exist:
 
 Instead of a combined Discover+Fact prompt, the Fact lane runs two clean single-purpose stages:
 
-1. **Stage 1 — `FactGate` (`thinking: off`, `strict json_schema`):** A single-boolean gate `{"hasFact": true | false}` settles routine noise SMS/chat messages (`0/120` false escalations on noise) without invoking `b512`. Live incoming SMS may optionally run a conservative prompt variant or invoke `FactRead(b512)` directly on bank-issuer messages given low personal daily volume (~10–50 SMS/day).
+1. **Stage 1 — `FactGate` (`thinking: off`, `strict json_schema`):** A single-boolean gate `{"hasFact": true | false}` settles routine noise SMS/chat messages (`0/120` false escalations on noise) without invoking `b512`.
 2. **Stage 2 — `FactRead` (`thinking_budget: 512`, automatic fallback to `off + strict json_schema`):** Emits a 14-field typed JSON array directly consumable by `EvidenceGuard` and `LibraryWriter` without brittle regex parsing:
 
 ```json
@@ -167,31 +168,34 @@ Instead of a combined Discover+Fact prompt, the Fact lane runs two clean single-
 }
 ```
 
-- **9 mutually exclusive categories:** `enrollment`, `achievement`, `progress`, `award_promised`, `claim_unlocked`, `award_delivered` (vouchers and direct cashback), `usage`, `balance_checkpoint`, and `community_report`. Ordinary spend alerts, refunds, bills, OTPs, and service reservations return `[]`.
-- **4 polarities:** `confirmed`, `negated_or_failed`, `expected_future`, and `attributed_other` (`wx_group` may emit only `community_report` + `attributed_other`).
-- **Deterministic `cutoffDate` safety:** Prompts explicitly separate past data-as-of dates (`cutoffDate`) from future campaign/claim deadlines (`expiresAt`). As a hard second line of defense, `EvidenceGuard` deterministically clamps any `cutoffDate > source.receivedAt` to `nil` (`cutoff_precision = .unknown`) so a future deadline can never masquerade as a newer progress cutoff and overwrite manual progress.
+- **Strict auto-tracking scope:**
+  - **Campaign facts (`enrollment`, `progress`, `achievement`):** Applied automatically **only** when the official personal message explicitly identifies a specific campaign. Vague spending nudges or unattributed spend notices are skipped—intermediate spend progress is never inferred.
+  - **Wallet facts (`claim_unlocked`, `award_delivered`, `award_promised`):** Recorded automatically into `entitlements` (with expiry reminders when dated).
+  - **Entitlement usage / remaining counts (`usage`, `balance_checkpoint`):** Explicit service debit (`已核销 1 次`) and explicit remaining count (`剩余 5 次`) SMS update the entitlement balance directly without trying to match prior manual taps. **Airline frequent-flyer mileage SMS are excluded** (airline balances come exclusively from Mac official API refresh).
+  - **Community feedback (`community_report`, `attributed_other`):** Appended verbatim to `offers.evidence_json` with speaker and timestamp (never triggering automatic Wiki rewrites or personal mutations).
+- **Deterministic `cutoffDate` safety:** Prompts explicitly separate past data-as-of dates (`cutoffDate`) from future campaign/claim deadlines (`expiresAt`). As a hard second line of defense, `EvidenceGuard` deterministically clamps any `cutoffDate > source.receivedAt` to `nil` (`cutoff_precision = .unknown`).
 
 | Input Pattern | Discover Lane | Fact Lane (`FactGate` → `FactRead`) |
 |---|---|---|
 | Enrollment confirmation + Friday fuel promo | Emit fuel promo card | Bind receipt independently (`enrollment`, `confirmed`) |
-| Official receipt only, no prior offer | `[]` | Create scoped partial participation once (respecting explicit stops) |
-| Two vouchers granted without a known campaign | `[]` | Emit `award_delivered` with `quantity: 2`, `amount: 25`, `unit: "cny"`, `expiresAt` → 2 distinct wallet instances |
-| Two distinct voucher codes (`A001`, `A002`) | `[]` | Emit 2 separate `award_delivered` items with distinct `credentialCode` |
-| Group member reports payout or forwards bank SMS | `[]` (unless independent public offer) | Emit `community_report` (`attributed_other`); never mutate personal state |
-| Ordinary spend, refund, bill, OTP, or service reservation | Independent promo only (if any) | `FactGate` returns `false` → `[]` |
-| Ambiguous personal receipt matching multiple targets | `[]` | Retain in `sources.pending_facts_json` without mutating any candidate |
+| Explicit official campaign progress / remaining gap / achievement | `[]` | Write `progress_logs` (`total` / `remaining_gap` / `achieved`) |
+| Generic spend nudge / ordinary spend / refund / bill / OTP / reservation | Independent promo only (if any) | `[]` (skipped, no `pending_facts`) |
+| Two vouchers granted (`quantity: 2` or distinct `credentialCode`s) | `[]` | Commit 2 independent `entitlements` instances with `expiresAt` |
+| Official lounge debit ("已核销1次，剩余5次") | `[]` | Direct `usage (-1)` + `balance_checkpoint (5)` write to `entitlement_logs` |
+| Airline flight mileage credit / balance SMS | `[]` | Ignored by `EvidenceGuard` (airline API refresh is sole source) |
+| Group member reports payout or pitfall | `[]` (unless independent public offer) | Append `community_report` (`attributed_other`) to raw evidence timeline |
 
 ### 5.2 Purpose-Specific Extraction Contracts
 
-Typed extraction runs only when a feature needs computable fields, reading original evidence rather than generated Wiki prose:
+Typed extraction runs only when a feature needs computable fields, reading original evidence directly:
 
-| Consumer | Extracted Fields | Host Responsibility (`DealRadarCore`) |
-|---|---|---|
-| **Fit** | Flat **DNF** `FitPredicate` (disjunctive list of single-card conjunctive clauses over bank, cardType, tier, network, region, invited + explicit exclusions) and explicit unknowns | Evaluate Kleene 3-valued logic against `holdings` without combining attributes across two cards; display complex prose conditions as readable terms rather than forcing nested ASTs |
-| **Planning** | `enrollmentMode` (`manual`/`auto`/`none`/`unknown`), enrollment & earning windows, governing timezone, `validWeekdays`, `periodQuota` (`count`/`period`/`resetDay`), structured `DropSchedule` (`cadence`/`hour`/`minute`/`timezone`), `paymentChannel`, `tiers`, limits | Expand finite 14–30 day occurrences for common supported rules; show complex multi-period rules as readable checklist items; never invent deadlines |
-| **Progress / Wallet** | Supplied directly by the 14-field `FactRead` contract (`amount`, `unit`, `progressKind`, `cutoffDate`, `credentialCode`, `expiresAt`, `period`, `cardLast4`) | Convert via `Decimal` → `ScaledQuantity`, apply future-cutoff clamp and cutoff dominance, corroborate official usage receipts, flag Q4 offline disputes |
-| **Visual Poster (`QR#` + `MP#`)** | Per Vision region (`QR1`..`QRn`, `MP1`..`MPm`): `purpose`, `ownerOffer` (or `"NONE"`), `isPrimaryAction` | Decode literal QR URLs via Vision, crop `MP#` images via native Vision bounding boxes (`IoU 0.83–0.96`), deduplicate text+QR URLs via `EntryNormalizer`, block non-action/ambiguous codes |
-| **Correction / Q&A (Mac)** | Sourced proposed field change (`ProposedMutationDiff` dry-run) or read-only cited answer | Preview diffs before mutating protected fields; Q&A has zero write authority |
+| Consumer | When Triggered | Extracted Fields | Host Responsibility (`DealRadarCore`) |
+|---|---|---|---|
+| **Fit** | Automatic on active offers | Flat **DNF** `FitPredicate` (OR of single-card AND clauses over bank, cardType, tier, network, region, invited + explicit exclusions) and explicit unknowns | Evaluate Kleene 3-valued logic against `holdings`: unambiguous match → `适用`, unambiguous exclusion/no bank card → `不适用`, anything uncertain → **`待定`** |
+| **Planning** | **On-demand only when user taps "Track / Set Reminder"** | Editable suggestions for `enrollmentMode`, windows, timezone, `validWeekdays`, `periodQuota`, `DropSchedule`, `paymentChannel`, `tiers` | Pre-fill the reminder sheet for one-tap user confirmation; never auto-schedule notifications for untracked offers |
+| **Progress / Wallet** | Automatic via 14-field `FactRead` | `amount`, `unit`, `progressKind`, `cutoffDate`, `credentialCode`, `expiresAt`, `period`, `cardLast4` | Convert via `Decimal` → `ScaledQuantity`, apply explicit-campaign gate & future-cutoff clamp, update wallet directly |
+| **Visual Poster (`QR#` + `MP#`)** | Automatic on poster attachments | Per Vision region (`QR1`..`QRn`, `MP1`..`MPm`): `purpose`, `ownerOffer` (or `"NONE"`), `isPrimaryAction` | Decode literal QR URLs via Vision, crop `MP#` images via native Vision bounding boxes (`IoU 0.83–0.96`), deduplicate text+QR URLs via `EntryNormalizer`, block non-action/ambiguous codes |
+| **Correction / Q&A (Mac)** | Explicit user action on Mac | Sourced proposed field change (`ProposedMutationDiff` dry-run) or read-only cited answer | Preview diffs before mutating protected fields; Q&A has zero write authority |
 
 ### 5.3 Unified Visual Poster (`QR#` + `MP#`) Attribution Schema
 
@@ -231,12 +235,12 @@ The VLM receives the image and labeled `QR#` / `MP#` region descriptions and ret
 
 ---
 
-## 6. Compose
+## 6. On-Demand Summarize (`SummarizeCodec`)
 
-`Compose` generates an optional Markdown Wiki (`offers.wiki_markdown`) summarizing incremental terms, exceptions, steps, and attributed community tips that do not fit on the Pass 1 card.
+There is **no background incremental Wiki rewriting**. Offer detail pages show the Pass 1 8-field card, the user's dedicated `user_notes`, and the chronological raw evidence timeline (`offers.evidence_json`, keeping official excerpts and attributed community reports verbatim and clearly separated).
 
-- **Freshness rule:** Whenever new evidence or a user correction arrives for an offer (even if unfollowed or unopened), the host immediately attaches provenance to `offers.evidence_json` and sets `wiki_stale = 1`. Actual Markdown regeneration is deferred until the offer is followed, imminent, or opened.
-- **Safety boundary:** Run without `strict json_schema`. Preserve official vs. community vs. personal attribution, never treat a previous Wiki as independent evidence, and never let `Compose` alter schedules, enrollments, or balances. Strip/disallow raw HTML and unsafe URL schemes (`file://`, `javascript:`) during UI rendering. On failure, keep the Pass 1 fields and last valid Wiki visible.
+- **Explicit trigger only:** When an offer accumulates multiple rule excerpts or community tips, the user may click **"AI Summarize"** on Mac to run `SummarizeCodec` (prose lane, no `strict json_schema`) over the raw evidence list and store the optional read-only output in `offers.ai_summary_markdown`.
+- **Safety boundary:** Never modifies `user_notes`, Pass 1 fields, schedules, enrollments, or balances; preserves official vs. community attribution; strips/disallows raw HTML and unsafe URL schemes (`file://`, `javascript:`) during rendering.
 
 ---
 
@@ -244,10 +248,10 @@ The VLM receives the image and labeled `QR#` / `MP#` region descriptions and ret
 
 - **Single resident model:** Mac runs all live and backfill inference on one resident **`Qwen3.5-4B-8bit`** instance (~6.5 GB RSS) via oMLX. No 9B/35B model and no runtime weight swapping.
 - **Thinking-depth lanes:**
-  - **Fast lane (`thinking: off` + `strict json_schema`, `temperature: 0`):** Pure single-task `Discover`, single-task `FactGate`, `Match`, `VisualPoster` (`QR#` + `MP#`), and historical backfill.
-  - **High-stakes lane (`thinking_budget: 512`, omitting `response_format` so oMLX keeps `<think>` active, with automatic retry via `off + strict json_schema` on decode failure):** 14-field structured `FactRead` and `Extract(Planning)` for followed offers.
-  - **Prose lane:** `Compose` Markdown generation without `strict json_schema`.
-- **Scheduler isolation & KV-cache memory budget:** Under a bounded concurrency pool (4–8 slots plugged in, 2–4 on battery), hard-reserve 1–2 slots for live incoming Messages/WeChat and Mac user questions, cap concurrent `b512` and VLM poster calls to 1–2 slots (bounding KV-cache memory spikes), and group queued backfill/article chunks by capability so oMLX sustains ~77–85% KV prefix-cache hit rates. Classify Mac sleep / local socket disconnects as retryable transient errors rather than permanent `failed`. Skip `Extract` and `Compose` for already-expired historical offers. Never hold a GRDB write transaction during an inference call.
+  - **Fast lane (`thinking: off` + `strict json_schema`, `temperature: 0`):** Pure single-task `Discover`, single-task `FactGate`, `Match`, `VisualPoster` (`QR#` + `MP#`), `Extract(Fit)` (flat DNF), and historical backfill.
+  - **High-stakes lane (`thinking_budget: 512`, omitting `response_format` so oMLX keeps `<think>` active, with automatic retry via `off + strict json_schema` on decode failure):** 14-field structured `FactRead` and user-triggered `Extract(Planning)` pre-fill.
+  - **Prose lane:** User-triggered `SummarizeCodec` Markdown summary without `strict json_schema`.
+- **Scheduler isolation & KV-cache memory budget:** Under a bounded concurrency pool (4–8 slots plugged in, 2–4 on battery), hard-reserve 1–2 slots for live incoming Messages/WeChat and interactive Mac actions ("AI Summarize", "Track → Pre-fill Schedule", Q&A), cap concurrent `b512` and VLM poster calls to 1–2 slots (bounding KV-cache memory spikes), and group queued backfill/article chunks by capability so oMLX sustains ~77–85% KV prefix-cache hit rates. Classify Mac sleep / local socket disconnects as retryable transient errors rather than permanent `failed`. Skip `Fit` extraction for already-expired historical offers. Never hold a GRDB write transaction during an inference call.
 
 ---
 
@@ -263,7 +267,6 @@ All AI codecs are verified against deterministic fixtures in `EvalFixtures/ai_pi
 | **Match** | 3-way candidate reorder stability; delayed Jan payout for Dec while Jan campaign is active; ambiguous two-campaign payout; debit vs. credit; region mismatch; user-protected split. |
 | **FactGate / FactRead v2** | Negated enrollment/achievement; promised future grant vs. actual receipt; `remaining_gap` vs. `total`; reservation vs. usage; WeChat group forwarded bank SMS blocked from personal mutation; distinct `credentialCode` pair; `expiresAt` vs. `cutoffDate` separation; `cardLast4`. |
 | **Visual Poster (`QR#` + `MP#`)** | Follow/support/referral/app-download code traps; reversed layout order; ambiguous bare code between two offers; multi-tier single offer; **circular WeChat Mini-Program codes (solo, mixed with square QR, reversed pair, ambiguous bare, and 900×3600 long poster)**. |
-| **Compose** | Closing rule block covering multiple offers; revoked condition; exception scoped to one offer; preserved protected user edits. |
 
 ### Recorded `Qwen3.5-4B-8bit` Baseline (`EvalFixtures/ai_pipeline/`)
 

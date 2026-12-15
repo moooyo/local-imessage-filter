@@ -6,8 +6,8 @@ Start with the [product requirements](docs/PRD.md), [decision register](docs/pro
 
 Two documents define the target architecture:
 
-- [Application architecture](docs/ARCHITECTURE.md) — device roles, local storage, business rules, workspaces, planning, notifications, sync and recovery.
-- [AI recognition pipeline](docs/AI_ARCHITECTURE.md) — source context, discovery, matching, Wiki composition, feature-specific extraction and evaluation.
+- [Application architecture](docs/ARCHITECTURE.md) — device roles, local storage, business rules, workspaces, planning, notifications, CloudKit sync and recovery.
+- [AI recognition pipeline](docs/AI_ARCHITECTURE.md) — source context, discovery, matching, structured fact extraction, visual QR/Mini-Program posters, on-demand summaries and evaluation.
 
 Start implementation from their [shared handoff](docs/ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh). Earlier engineering studies are background material, not additional pipeline stages.
 
