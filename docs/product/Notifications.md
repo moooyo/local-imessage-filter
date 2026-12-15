@@ -54,7 +54,7 @@ Offer the relevant entry or instructions rather than executing anything. Multipl
 | Bank points, counted services, annual allowance reset | 30, 7 |
 | Video or lifestyle membership | 7, 1 |
 
-Only alert on actual expiring portions. If three uses remain and one rolls over, say two lapse. Never send one alert per card for one shared pool. Suppress exhausted, redeemed, fully carried or already claimed opportunities. A newly issued voucher may still have a separate use deadline. Invite verification of an unknown balance without stating a loss amount.
+Only alert on explicitly dated expiring items and airline API expiry batches (ordinary counted-service pools use optional manual expiry without automatic annual reset or carryover math). Never send one alert per card for one shared pool. Suppress exhausted, redeemed, or already claimed opportunities. A newly issued voucher may still have a separate use deadline. Invite verification of an unknown balance without stating a loss amount.
 
 **C6.** Distinguish the following stages:
 
@@ -77,7 +77,7 @@ Allow confirmation, rescheduling, a not-earned outcome and explicit closure. Rec
 - Defer ordinary news and payouts to a digest; defer ordinary enrollment until morning only if still actionable. For known overnight deadlines and ordinary drops, warn before quiet hours when useful.
 - Priority activities follow user preferences. Must-grab alerts may run on schedule; support per-occurrence exceptions. Respect OS authorization and Focus. An opportunity first seen after quiet hours began cannot be pre-announced retroactively. Never send an expired action the next morning.
 
-**C8 and Q2.** Mac creates plans; iPhone can schedule previously received reminders locally without a live Mac. Prefer a recently active Mac, or iPhone when Mac sleeps or the phone is actively in use. Activity signals are best effort. A synchronized completion cancels remaining applicable requests on both devices. When disconnected or delivery is uncertain, **only explicitly marked must-grab items default to redundant delivery on both devices**. Ordinary and priority notifications favor avoiding duplicates. Quiet hours still apply. Two deliveries never imply two tasks or two uses.
+**C8 and Q2.** Mac creates plans; iPhone schedules received reminders locally without a live Mac. Because pure CloudKit Private DB has no real-time online heartbeat, routing uses a **static primary reminder device setting** (`auto` = iPhone when paired / Mac when sync is Off, or explicit `iPhone` / `Mac` / `Both`) for normal and priority reminders to avoid duplicate pings. A synchronized completion cancels remaining applicable requests on both devices. **Only explicitly marked must-grab items default to redundant offline delivery on both devices (Q2).** Quiet hours still apply. Two deliveries never imply two tasks or two uses.
 
 Pending schedules must be reconciled at appropriate time boundaries, resume, synchronization, permission changes, and relevant edits or confirmations. Ensure no unbounded recurring delivery survives activity end. If OS capacity is constrained, prioritize upcoming actionable reminders, expose unplanned gaps and replenish as permitted. Neither backend guarantees immediate background delivery of an opportunity just discovered on a sleeping device. Do not promise exact delivery or cancellation across a disconnected pair.
 

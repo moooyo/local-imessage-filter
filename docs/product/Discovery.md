@@ -35,11 +35,11 @@ Answer four questions independently: is there an opportunity or relevant fact, i
 
 | Interest and personal fit | Default display | Automatic action |
 |---|---|---|
-| Followed, eligible, manual enrollment required | Following and participation plan | Plan the correct enrollment window; clearly label manual action |
-| Followed, eligible, no enrollment required | Available opportunities | No enrollment task. User chooses long-term tracking. A separate limited claim or timed drop can still need a plan. |
+| Followed, eligible, manual enrollment required | Following (eligible badge) | No automatic reminder or signup task until the user taps **Track / Set Reminder** (opt-in planning) |
+| Followed, eligible, no enrollment required | Available opportunities | No enrollment task; user opts in to track or set reminders as desired |
 | Followed, eligible, organizer enrolls automatically | Show the rule and actual known participation separately | No manual enrollment reminder; the public rule alone does not confirm the person's registration |
-| Followed, uncertain | Following, with the missing condition | No formal enrollment. Request verification only when consequential. |
-| Followed, definitely ineligible | Retained in All offers as inapplicable | No plan |
+| Followed, uncertain | Following, with the missing condition (`待定`) | No formal enrollment or automatic reminder |
+| Followed, definitely ineligible | Retained in All offers as inapplicable (`不适用`) | No plan |
 | Not followed | Not followed and All offers | No promotional alerts, digest or plan; preserve [personal evidence exceptions](Participation.md#enrollment-and-personal-evidence) |
 
 ## Conversations and community intelligence

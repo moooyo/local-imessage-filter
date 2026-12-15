@@ -28,7 +28,7 @@ These are business distinctions, not a prescribed list of stored enum values. A 
 
 ## Planning and compound periods
 
-For followed and eligible offers, generate action opportunities from supported rules. Clearly mark manual enrollment; do not create a manual signup task for organizer-managed or unnecessary enrollment. Unknown mechanisms remain unresolved. Direct-use offers go to Available; the person chooses whether to track them. Plan time-sensitive coupon drops and periodic claims when eligible, even without a separate signup. A plan is not an obligation to act.
+Campaign plans and reminders are **opt-in**: merely following an eligible offer does not auto-schedule promotional reminders. When the user taps **Track / Set Reminder** on an offer, AI pre-fills suggested enrollment windows, timed drops, or recurring occurrences from supported rules for one-tap confirmation. Clearly mark manual enrollment; do not create a manual signup task for organizer-managed or unnecessary enrollment. Unknown mechanisms remain unresolved. A plan is not an obligation to act.
 
 Each applicable rule must answer **when**, **for whom**, **which action counts**, and **what resets**. Preserve original wording, governing version and effective interval.
 
