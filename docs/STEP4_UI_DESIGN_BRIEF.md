@@ -1,205 +1,155 @@
-# Rewards Filter — Step 4 UI/UX Design Brief & Liquid Glass Specification
+# Rewards Filter — Step 4 Product & UI Design Requirements Brief
 
 **v1 Designer Handoff · 2026-12-16** · [Architecture Spec](ARCHITECTURE.md) · [Product Requirements](PRD.md)
 
-This brief defines every screen, layout hierarchy, component, interaction state, and visual rule required to design **Rewards Filter v1** for **macOS 26/27 (`DealRadar`)** and **iOS 26/27 (`DealRadarIOS`)**, strictly adhering to Apple's **WWDC25/26/27 Liquid Glass Human Interface Guidelines (HIG)**.
+This document defines the **product requirements, information architecture, functional capabilities, and WWDC 26/27 Liquid Glass design guardrails** for **Rewards Filter v1** on **macOS 26/27** and **iOS 26/27**.
 
-> **Scope discipline:** Rewards Filter is a personal single-user app (1 Mac + at most 1 paired iPhone) for offer discovery, campaign tracking, and benefits inventory—**never** payment optimization or general personal finance. This brief covers the **focused v1 UI** only; secondary permutations (compact/detailed list densities, custom sidebar pins, customizable Today modules, 3 extra wallet views, multi-window comparison, continuous single-key review) are intentionally deferred to v1.1.
-
----
-
-## 1. WWDC 26/27 Liquid Glass Design Principles
-
-Designs must embrace the modern Apple **Liquid Glass** visual language without sacrificing legibility on dense Chinese financial typography:
-
-1. **Strict Layer Separation (Glass for Controls, Opaque for Content):**
-   - **Floating Liquid Glass Layer:** Sidebars (`NavigationSplitView`), floating iOS tab bars (with scroll-edge minimization), toolbars, search pills, segmented controls, popovers, confirmation sheets, Toast undo capsules, and iOS floating detail action bars.
-   - **Predominantly Opaque Content Layer:** List rows, detail surfaces, progress cards, voucher credential cards, and evidence timelines MUST sit on crisp, mostly opaque semantic system surfaces (`windowBackground` / `systemGroupedBackground` / elevated cards) so dense Chinese text, amounts (`¥2,400.00`, `3.5点`, `52,000里程`), and dates remain effortless to scan.
-   - **Never stack Glass on Glass:** Avoid putting glass cards inside glass sheets or translucent text over busy posters.
-2. **Concentric Geometry & Spatial Rhythm:**
-   - Match nested corner radii concentrically (outer sheet/window radius → inner card radius → pill/button radius) following macOS 26/27 and iOS 26/27 container metrics.
-   - Let content scroll cleanly underneath floating Liquid Glass toolbars and tab bars with soft scroll-edge fade/blur transitions rather than hard hairline dividers.
-3. **No Decorative Immersive Hero Headers (Rule G1):**
-   - Never place full-bleed decorative banners or stock photography at the top of offer or benefit detail screens.
-   - Lead immediately with what matters: **Issuer Identity → Title & Primary Benefit → Eligibility (`适用`/`待定`/`不适用`) → Deadline → Primary Action**.
-   - Show real visuals only where functional: verified `IssuerLogos`, user/official card art (clean typographic fallback if unavailable), original full-resolution posters, and scannable QR codes.
-4. **Semantic Color, Tabular Numerals & Accessibility:**
-   - Use vibrant accent tints sparingly inside Liquid Glass primary actions and active selections; keep neutral chrome quiet so urgency and eligibility badges pop immediately.
-   - **Never encode status by color alone:** always pair color with an icon and explicit Chinese text label (`适用` / `待定` / `不适用`, `必抢`, `已静音`, `待续签`).
-   - Use **monospaced/tabular numerals** (`fontVariant(.tabularNumbers)`) for every monetary amount, point balance (`3.5 点`), mileage count (`52,000`), and countdown date.
-   - Deliver both **Light Mode** and **Dark Mode** tokens, and verify contrast under **Reduced Transparency**, **Increased Contrast**, and **Dynamic Type (Accessibility XL)**.
-
-### Semantic Status & Badge System
-
-| State | Chinese Label | Visual Cue (Icon + Color Token) | Usage |
-|---|---|---|---|
-| Eligible | `适用` | Checkmark circle · System Green | `FitEvaluator` pass or user `fit_override = eligible` |
-| Pending / Unknown | `待定` | Questionmark circle · System Amber/Orange | Uninitialized catalog, invited/new-customer, or unverified tier |
-| Ineligible | `不适用` | Xmark circle · System Secondary Gray | Bank absent after init, debit/credit mismatch, or user override |
-| Must-Grab | `必抢` | Flame / Bolt fill · System Red/Orange | Q2 dual-device redundant timed-drop reminder |
-| Shared Pool | `N 张卡共享` | Link / Rectangle stack · System Indigo/Blue | Multi-card shared allowance pool (counted once) |
-| Locked Field | `已锁定` | Lock fill · Subtle Secondary | Field present in `user_field_ts_json` (protected from AI) |
-| Needs Reauth | `待续签` | Exclamation triangle · System Orange | Airline `metadata_json.sessionNeedsReauth == true` |
-| Offline / Pending Sync | `待同步` | iCloud arrow up · Secondary Blue | Local edits or iPhone manual photos awaiting CloudKit ack |
+> **Note to the Designer:** This brief intentionally describes **what the user needs to see and do**—not how to lay out screens. Exact spatial structure, visual hierarchy, component geometry, and interaction choreography are yours to explore and craft.
 
 ---
 
-## 2. Information Architecture & Platform Entry Points
+## 1. Product Overview & Mental Model
 
-| Platform | Default Entry | Primary Navigation | Device Role |
-|---|---|---|---|
-| **macOS 26/27 (`DealRadar`)** | Last workspace (or `Discovery` on first launch) | Fixed Liquid Glass Sidebar: **Today**, **Discovery**, **Tracking**, **Benefits**, **Holdings** + bottom status strip + `MenuBarExtra` + native `Settings` window (`⌘,`) | Full workstation: Messages acquisition, local `Qwen3.5-4B-8bit` (oMLX) + optional one-time fast API backfill, flat merge/split, Mac Import, Airline API refresh, 7-day local snapshots |
-| **iOS 26/27 (`DealRadarIOS`)** | **Today** | Floating Liquid Glass 4-Tab Bar: **Today**, **Discovery**, **Tracking**, **Benefits** (+ top-bar Holdings/Settings & `+` Manual Create) | 100% offline-first companion: browse, offline search, confirm enrollment, log manual progress, redeem vouchers, manual record + photo creation (**A7**), local reminders |
+### What Rewards Filter Is
+**Rewards Filter** is a **local-first personal app** (one Mac + at most one paired iPhone) that helps one user discover genuine offers, evaluate card eligibility, track campaign progress and deadlines, and keep an accurate inventory of owned benefits.
 
-> **Core mental model:** `Today` is a derived actionable view, never a fourth inventory. An offer can appear across Today, Discovery, and Tracking simultaneously without duplicating data.
+Users receive hundreds of bank SMS messages, airline notices, promotional posters, and external links. Information is fragmented, payouts arrive weeks later across month boundaries, and multiple cards often share one lounge/service allowance pool. Rewards Filter turns that noise into calm clarity: **know what needs attention today, whether your cards qualify, and exactly how many vouchers, points, or miles remain**.
 
----
+### Hard Product Boundaries (What It Is NOT)
+- **Not a budgeting or spending app:** Never recommend which card to swipe, never estimate spend from ordinary transaction SMS, and never act as a personal finance tracker.
+- **Never acts externally on the user's behalf:** Opening a link is strictly navigation; confirming enrollment, claim, or redemption is an explicit user action recording a fact.
+- **Calm and honest:** Do not turn every discovered promo or missing detail into a chore. An **empty Today** is healthy and desirable. Uncertain eligibility must be surfaced honestly as **待定 (Pending)** rather than guessed.
 
-## 3. macOS 26/27 Screen-by-Screen Specifications
+### Device Roles
+- **macOS (`DealRadar` — Full Workstation):** Owns inbound Messages acquisition, local AI recognition (`Qwen3.5-4B-8bit` via oMLX, plus an optional temporary fast remote OpenAI-compatible API override for the one-time initial full history scan), airline official API balance refresh, offer merging/splitting, material import, and rolling 7-day local SQLite snapshot backups.
+- **iOS (`DealRadarIOS` — Offline-First Companion):** Zero AI runtime or AI configuration. Works completely offline without Mac awake for browsing, instant offline search, opening entries, confirming enrollment, logging progress, presenting voucher codes/QR for redemption, lightweight manual creation with photo attachments, and local reminders.
 
-### M1. Main Workspace Shell (`NavigationSplitView` — 3 Columns + Optional Inspector)
-- **Column 1 (Fixed Sidebar, 210–240 pt, Liquid Glass):**
-  - Top fixed items: `今日 (Today)` (shows numeric badge of distinct actionable items only), `发现 (Discovery)`, `跟踪 (Tracking)`, `卡包 (Benefits)`, `持卡 (Holdings)`.
-  - Bottom fixed health footer (compact, non-technical):
-    - Source & AI dot (`信息已连接 · 4B 就绪` / `oMLX 未运行` / `历史首扫中 42%`)
-    - Sync status (`iCloud 已同步` / `同步已关闭` / `待同步 3 项`)
-- **Column 2 (List Column, 320–400 pt):** Search/filter toolbar + scrollable content list.
-- **Column 3 (Detail Column, flexible):** Progressive disclosure detail view.
-- **Optional Trailing Evidence Inspector (300–340 pt, toggle `⌥⌘I`):** Opens when inspecting an offer field or evidence row; shows original source SMS text or full-resolution poster image with the exact `QR#` / evidence bounding box highlighted.
-
-### M2. Today (Mac — Fixed 4-Section Priority Feed)
-Empty sections hide automatically; duplicate tasks across sections collapse to the highest-priority section:
-1. **待确认 (Needs Confirmation — Mac Only):** Surfaces `sources.pending_facts_json` (ambiguous personal official receipts matching ≥ 2 active offers). Card displays receipt summary, received date, and 2–3 candidate offer pills for 1-click **"绑定到此活动"** or **"忽略"**.
-2. **即将到期权益 (Expiring Wallet Items):** Dated vouchers, claim deadlines, and airline `buckets_json` expiry batches within 14 days, with direct **"复制券码"** / **"标记已用"** buttons.
-3. **已跟踪截止与抢购 (Tracked Deadlines & Drops):** Upcoming signup deadlines & timed drops (highlighting `必抢` badge) with **"打开入口"** (navigation only) and **"已报名"** (explicit confirmation).
-4. **进行中达标任务 (Active Progress):** Enrolled campaigns displaying the latest honest `ProgressSnapshot` (e.g. `已消费 ¥2,400 · 截至 12-14` or `距达标还差 ¥600`) + inline **"记一笔进度"** button.
-- **Empty State:** Calm, centered icon + *"今日暂无待办事项 — 去「发现」看看新优惠，或休息一下"* (never feels broken).
-
-### M3. Discovery List & Progressive Offer Detail (Mac)
-- **Toolbar (Liquid Glass):**
-  - Scope segmented pill: `关注` (default) · `全部` · `未关注` · `收藏`
-  - Grouping toggle: `按时间` · `按机构`
-  - Native `.searchable(tokens:)` (`⌘K` focus) with filter token chips (`机构`, `分类`, `资格`, `仅收藏`) and saved dynamic filter dropdown.
-- **List Row (Single Clean Standard Density — ~84 pt height):**
-  - Left: 32×32 pt verified issuer logo (`IssuerLogos`) in concentric rounded square.
-  - Row 1: Offer Title (bold, 1 line) + Fit Badge (`适用` / `待定` / `不适用`) + Star icon (if favorited).
-  - Row 2: Primary Benefit Callout (accent/primary emphasis, tabular numerals, e.g. `每周五加油满200返20 · 共享60元上限`).
-  - Row 3: Metadata chips (`task_campaign`/`timed_drop`/etc. · `新户`/`老户`/`受邀` · Cadence · Deadline badge `12-31 截止` · `已跟踪` dot).
-- **Progressive Detail View (Zero Hero Banner):**
-  1. **Header Block:** Issuer logo + canonical issuer name, Title, Benefit callout, Audience & Category tags, Deadline/Cadence, interactive **Fit Badge** (click opens popover showing exact `fit_json` card clauses matched/missing + 1-click **`fit_override`** switch: *自动判定 / 标记适用 / 标记不适用*).
-  2. **Primary Action Strip:** **"跟踪 / 设提醒"** (opens editable `planning_json` confirmation sheet pre-filled by `Extract(Planning)`), **"AI 总结"** (Mac-only on-demand button generating read-only `ai_summary_markdown` card), Favorite, Follow Override (`关注` / `不关注` / `永久忽略`), Edit Fields, More (`合并至...` / `按来源拆分` / `移入回收站`).
-  3. **Unified Entry Rows (`entries_json`):** Primary enrollment/claim actions first. URL rows display guarded OpenGraph preview (`previewTitle`, `previewDescription`, optional thumbnail `previewImageHash`), **"打开链接"**, and hover/click **QR Popover** (`QRCodeRenderer`). Passphrase rows display monospaced code + **"复制口令"**.
-  4. **Synced Posters & Photos (`attachments_json`):** Horizontal thumbnail strip opening full-resolution zoomable poster sheet (never compressed thumbnails as final view).
-  5. **User Notes (`user_notes`):** Distinct warm-tinted or subtle bordered editable text field labeled *"我的笔记（AI 永不覆盖）"*.
-  6. **On-Demand AI Summary (`ai_summary_markdown`):** Shown only after user taps "AI 总结", clearly badged *"AI 只读整理 · 以原始证据为准"* with a Regenerate/Hide control.
-  7. **Chronological Raw Evidence Timeline (`evidence_json`):** Clean vertical timeline strictly distinguishing **官方来源 (Official badge)** from **社区反馈 (Community badge + speaker + timestamp)**; clicking any item opens the Trailing Evidence Inspector.
-- **Direct Field Edit Sheet:** Standard native form for Pass 1 fields; edited fields display a subtle lock badge (`user_field_ts_json`) with an **"解除锁定"** action so AI can update that field again if desired.
-- **Flat Merge & Split Sheets:**
-  - *Merge:* Pick target offer → preview absorbed evidence count & non-locked field promotions → Confirm.
-  - *Split:* Checkboxes next to `sourceId` groups inside `evidence_json` → enter optional new title → split into independent offer with permanent non-remerge lock.
-
-### M4. Tracking Workspace & Calendar (Mac)
-- **Top Control Bar:** View mode toggle (`活动列表` | `日历月视图`) + non-exclusive filter pills (`全部` / `待报名` / `进行中` / `待领奖` / `已结束`).
-- **List Row (1 Row per Campaign):** Issuer logo, Campaign Title, Active Period badge (`2026-12`), Enrollment State pill (`未报名` / `已报名` / `已跳过` / `已停跟`), Reminder Level badge (`必抢` / `普通` / `关`), Headline `ProgressSnapshot` (explicitly displaying `已消费 ¥2,400` or `还差 ¥600` or `已达标` without fabricating totals), Period Quota counter (`已用 1/2 次` + `+1`), and Quick Actions.
-- **Month Calendar View:** Full-width clean monthly grid showing actionable pills (Signup Deadlines, Timed Drops, Claim Deadlines) vs. muted informational dates; clicking an event opens that exact offer & period.
-- **Track / Set Reminder Confirmation Sheet:** Editable `OfferPlanningRules` pre-filled by AI: Enrollment Mode, Enrollment Deadline, Drop Schedule (`cadence` / `hour:minute` / timezone), Reminder Level (`关` / `普通` / `重要` / `必抢 · 双端离线提醒`), showing exact preview of the 3-trigger schedule (`提前 1 天 + 1 小时` or `开抢前 10 分钟`).
-
-### M5. Benefits Wallet (Mac — 2 Core Views)
-- **Toolbar:** Segmented view switcher (**`按到期时间`** | **`按卡片/账户`**) + Status filter pills (`可用` / `待领取` / `预计发放` / `已使用` / `已过期`) + `+ 新增权益`.
-- **Card / Row Anatomy by Family:**
-  - **Voucher (`voucher_instance`):** Issuer logo, Title, Value (`¥25`, tabular bold), Expiry badge (`剩 5 天` in amber/red), Monospaced `credential_code` + Copy + QR button, Primary **"标记已用"** button (triggers 8 s Liquid Glass Toast Undo), Mute bell toggle (**Q1**).
-  - **Shared Allowance Pool (`allowance_pool`):** Prominent **`3 张卡共享`** badge, large remaining balance (`3.5 点`, tabular), linked card chips, **`-1 / -0.5 使用`** stepper + **`校准余额`** button + expandable ledger (`logs_json` showing official SMS debits, checkpoints, and manual uses with soft-delete undo).
-  - **Airline Mileage Account (`points_miles_account`):** Airline logo, Program Name (`明珠俱乐部`), Elite Tier pill (`明珠金卡`), Available Miles (`52,000 里程`), Qualifying progress (`41,200 定级里程 · 12.5 航段`), Expiry Batch list (`buckets_json`, e.g. `2027-03 到期 4,500 里程`), Last Refreshed timestamp, and Mac-only **"刷新航司余额"** button (switches to orange **"登录续签"** when `sessionNeedsReauth == true`).
-  - **Claim Right / Membership / Privilege:** Clear visual badge distinguishing *"待领取资格（尚未发券）"* vs. *"已到手可用凭证"*.
-
-### M6. Holdings Catalog (Mac)
-- Clean grouped list by Institution (`canonical_institution`): Cards (`credit`/`debit`, `network`, `tier`, `last4`, `region`), Accounts, Memberships, Regions.
-- Top banner when `catalog_initialized == false`: *"完成持卡录入后，系统可将未持卡银行自动标记为「不适用」"* + **"标记录入完成"** button.
-- Clicking a holding shows linked dedicated & shared benefits (`linked_holding_ids_json`) and matching eligible offers.
-
-### M7. Mac Companion Surfaces (Menu Bar, Import, Onboarding, Settings)
-- **MenuBarExtra Popover (320 pt width, Liquid Glass):**
-  - Header: Status pill (`信息监听中` · `oMLX 4B 就绪` · `iCloud 已同步`) + Pause/Resume icon button.
-  - Up Next: Top 3 urgent Today items (clickable to open main window on that record).
-  - Footer: **"快速导入 (⌘I)"** + **"打开主窗口"**.
-- **Focused Mac Import Sheet (`⌘I`):**
-  - Single unified drop zone / paste area accepting text, URL, poster image, or PDF.
-  - Processing spinner → **Proposed Changes Preview** (shows extracted `DiscoverCard` / `FactRead` diff, highlighting any locked fields in `user_field_ts_json`) → **"确认入库"** / **"取消"**.
-- **First-Launch Onboarding Sheet (3 Lightweight Steps):**
-  1. **起步方式:** *"新建空白库"* vs. *"从本地快照恢复"* vs. *"接入已有 iCloud 同步库"*.
-  2. **数据源与 AI 配置:** Messages Full Disk Access permission check + Local oMLX (`127.0.0.1:8000 · Qwen3.5-4B-8bit`) probe + collapsible **"一次性历史全量首扫加速（可选外部 OpenAI 兼容 API）"** form (Base URL, Model, API Key stored in Keychain, Concurrency slider `4–16`, auto-disabled after initial scan).
-  3. **并行启用:** Immediately enters main workspace with a dismissible progress strip (`实时消息监听中` | `历史全量扫描 1,420 / 8,900` with Pause/Resume) and setup checklist (Holdings, Interests, Notifications, iPhone Pairing).
-- **Native macOS Settings Window (`⌘,` — 6 Clean Tabs):**
-  1. `数据源`: Messages FDA status & cursor progress; `wx-db` placeholder status ("尚未接入").
-  2. `AI 引擎`: Local oMLX URL/model/health indicator + optional one-time initial backfill remote API override.
-  3. `兴趣规则`: Include/Exclude rule builder (`issuer`, `category`, `network`, `region`, `keyword`) showing live preview of matched count.
-  4. `提醒`: Primary reminder device (`自动` / `仅 iPhone` / `仅 Mac` / `双端`), Quiet hours (`23:00 – 08:00`), clear note explaining 3-trigger model & Q2 `必抢` dual-device redundancy.
-  5. `同步与备份`: CloudKit toggle (`开启 iCloud 私有同步` / `关闭`), Sync Now + status; **7-Day Local Snapshots** list (filename, timestamp, file size) + **"立即备份"**, **"手动导出"**, **"全量恢复"** (with confirmation explaining automatic pre-restore safety copy & CloudKit zone reset).
-  6. `回收站与诊断`: 30-day Trash list (Restore / Empty Trash) + off-by-default Developer Diagnostics toggle.
+### Core Mental Model (4 Spaces + Personal Holdings)
+1. **Today (`今日`):** A derived view of actionable items needing attention now or soon—never a fourth separate inventory.
+2. **Discovery (`发现`):** Structured archive of genuine net-positive offers answering *"What is available, and do my cards qualify?"*
+3. **Tracking (`跟踪`):** Period-scoped campaign participation answering *"What did I join, what remains, and when are my deadlines or drops?"*
+4. **Benefits (`卡包`):** Personal inventory of owned entitlements across 6 families answering *"What do I own, how do I use it, and when does it lapse?"*
+5. **Holdings (`持卡`):** Personal catalog of cards, accounts, memberships, and regions providing eligibility context and shared-pool ownership.
 
 ---
 
-## 4. iOS 26/27 Screen-by-Screen Specifications (`DealRadarIOS`)
+## 2. Visual Direction & WWDC 26/27 Liquid Glass Guardrails
 
-Design strictly for **one-handed iPhone ergonomics** (iPhone 17 Pro reference width `402 pt`, adaptive down to `375 pt`) using iOS 26/27's **Floating Liquid Glass Tab Bar**:
+Designs should feel unmistakably native to **macOS 26/27** and **iOS 26/27**, adhering to Apple's **WWDC 26/27 Liquid Glass Human Interface Guidelines**:
 
-### I1. Navigation Chrome
-- **Floating Liquid Glass 4-Tab Bar:** `今日 (Today)` · `发现 (Discovery)` · `跟踪 (Tracking)` · `卡包 (Benefits)` (minimizes smoothly on scroll).
-- **Top Navigation Bar:**
-  - Right actions: **`+` Manual Create** button (A7) + **Profile/Settings** button (opens Holdings & lightweight iPhone Settings sheet—no 5th tab).
-  - Pull-down native `.searchable(tokens:)` on Discovery / Tracking / Benefits powered offline by `LocalSearchEngine`.
-- **Floating Liquid Glass Toast Undo Capsule:** Appears above the tab bar for 6–8 seconds after Delete, Mark Used, or Skip with a high-contrast **"撤销"** button.
+- **Liquid Glass Discipline:** Reserve Liquid Glass for floating navigation, controls, overlays, and transient feedback. Keep primary content surfaces crisp and highly legible so dense Chinese terms, monetary amounts (`¥2,400`), fractional pool balances (`3.5 点`), and mileage counts (`52,000 里程`) remain effortless to scan. Avoid stacking translucent glass layers on top of other glass layers.
+- **No Decorative Immersive Hero Banners (G1):** Do not place decorative header photography or generic brand art above offer or benefit details. Lead with actionable facts.
+- **Authentic Functional Visuals Only:** Use verified issuer logos (`IssuerLogos`), real user/official card art (with a clean non-fabricated fallback when absent), full-resolution original posters, and scannable QR codes.
+- **Typography & Numbers:** Use tabular/monospaced numerals for all monetary amounts, point balances, mileage counts, and dates.
+- **Semantic Clarity & Accessibility:** Never rely on color alone to convey status—always pair with clear icons and Chinese labels. Support **Light Mode**, **Dark Mode**, **Reduced Transparency**, **Increased Contrast**, **Dynamic Type**, keyboard navigation (Mac), and VoiceOver.
 
-### I2. Today (iPhone — Default Launch Tab)
-- Fixed 3 sections (omitting Mac-only `pending_facts`):
-  1. **即将到期权益** (with 1-tap Copy Code / Mark Used)
-  2. **已跟踪截止与抢购** (with 1-tap Open Entry / Confirm Enrolled; `必抢` visually accented)
-  3. **进行中进度** (with inline quick progress sheet)
-- Top subtle freshness chip when offline or syncing (`离线模式 · 仅本机数据` / `待同步 2 项`).
-
-### I3. Discovery & Detail (iPhone)
-- **List:** Same single clean Standard density card adapted for mobile; top horizontal pill bar for Scope (`关注` / `全部` / `未关注` / `收藏`) + `按时间/按机构` menu.
-- **Contextual Gestures (Rule G14):**
-  - Leading swipe: Favorite / Track.
-  - Trailing swipe: Unfollow / Soft-Delete to Trash (**never** permanent delete on full swipe!).
-  - Long-press context menu: Open Primary Entry, Track, Toggle Favorite, Copy Benefit, Move to Trash.
-- **Detail Screen:**
-  - Progressive scroll layout (zero decorative hero image): Issuer & Title → Benefit & Fit Badge (tap to set `fit_override`) → Unified Entries (tap URL opens Safari/App; tap QR shows full-screen brightness-boosted scannable QR sheet) → Synced Posters (tap opens pinch-to-zoom viewer with lazy `CKAsset` download spinner if not yet cached) → User Notes → Optional read-only AI Summary (if generated on Mac) → Chronological Evidence.
-  - **Floating Liquid Glass Bottom Action Bar:** 1–2 state-specific primary buttons (e.g., **"打开报名入口"** + **"跟踪 / 设提醒"** or **"标记已报名"**) + secondary `…` menu.
-
-### I4. Tracking & Benefits (iPhone)
-- **Tracking:** Campaign cards + toggleable compact month calendar with day agenda below; 1-tap inline progress update sheet (amount, unit, cutoff date) & quota `+1`.
-- **Benefits (2 Core Views):** Segmented Liquid Glass pill (**`按到期`** | **`按卡片`**).
-  - Vouchers: Large tap-to-copy credential code + full-screen QR code presentation + **"标记已用"** (deduplicates accidental double-taps).
-  - Shared Pools: Explicit **`N 张卡共享`** badge + exact `3.5 点` balance + explicit quantity picker (`0.5` / `1` / custom) for multi-use deductions + offline balance calibration.
-  - Airline Miles: Read-only synced API balance, expiry batches, and qualifying stats + **"手动校准"** (no WebView login on iPhone).
-
-### I5. Lightweight Manual Creation Sheet (`+` Button — A7/A8)
-- Segmented type picker: `优惠` | `跟踪任务` | `卡包权益`.
-- Minimal fast-entry fields: Institution (autocomplete from `IssuerRegistry`), Title, Value/Benefit, optional Expiry/Deadline, optional Link/Voucher Code, optional Note, and **Add Photo** (Camera / Photo Library → stores in `AttachmentStore` & `attachments_json`, pinned in `pending_asset_uploads` until CloudKit ack; subtle caption *"仅作为本机与同步凭证，不触发 AI 分析"*).
-
-### I6. iPhone Holdings & Lightweight Settings Sheet
-- Quick access to Holdings catalog (view/add/edit cards & `catalog_initialized`), CloudKit Sync status & On/Off toggle (with clear warning that disabling sync clears iPhone reminders without deleting Mac data), Notification preferences (Primary device & Quiet hours), and Offline Attachment Cache size + Evict Cache button (never deletes Mac/iCloud master originals).
+### Required Semantic States
+- Eligibility: **`适用` (Eligible)** · **`待定` (Pending/Unknown)** · **`不适用` (Ineligible)**
+- Urgency: **`必抢` (Must-Grab — dual-device offline alert)**
+- Sharing: **`N 张卡共享` (Shared allowance pool — counted once)**
+- Field protection: **`已锁定` (User-edited field protected from AI overwrite)**
+- Account health: **`待续签` (Airline API session expired — visually distinct from `0` balance)**
+- Sync state: **`离线` / `待同步` (Local changes or iPhone photos awaiting iCloud)**
 
 ---
 
-## 5. Required Edge-Case & State Designs
+## 3. Navigation & Entry Requirements
 
-Please include visual states for every primary screen:
-- **Empty States:** Valid empty Today; empty Discovery before first scan; empty search results with clear-filter action; uninitialized Holdings nudge.
-- **Loading & Progressive Backfill:** Non-blocking live + backfill progress strip on Mac; lazy `CKAsset` poster download placeholder on iPhone.
-- **Offline & Degraded States:** Offline iPhone banner (all local browse/search/manual actions remain enabled); Mac `oMLX` offline notice (SMS capture continues cleanly); Airline `sessionNeedsReauth` warning (distinct from zero balance!).
-- **Error States:** Clear separation between *missing permission (FDA)*, *AI unavailable*, and *CloudKit outage*—never display a failed fetch as `0` balance.
+### macOS
+- Access to the core spaces (**Today**, **Discovery**, **Tracking**, **Benefits**, **Holdings**) plus Settings.
+- **Direct Institution Quick-Jump:** Users must be able to jump directly from primary navigation to:
+  1. **Banks where the user holds cards/accounts** (dynamically derived from `holdings`).
+  2. **All payment platforms** (e.g., WeChat Pay, Alipay, Cloud QuickPass, AlipayHK, Apple Pay, JD Pay, e-CNY).
+  3. **The user's tracked airlines** (e.g., Air China, China Eastern, China Southern, Juneyao, etc.).
+  - Selecting any institution opens a focused view of that institution's offers, tracking tasks, cards/accounts, and benefits/mileage balances together.
+- At-a-glance, non-technical indicators of source/AI readiness and iCloud sync health.
+- **Menu Bar Companion (`MenuBarExtra`):** Closing the main window leaves background acquisition running; the menu bar exposes system health, Pause/Resume, upcoming urgent actions, Quick Import, and reopening the main window.
+
+### iOS
+- **Today** is the default launch destination, alongside **Discovery**, **Tracking**, and **Benefits** as primary destinations.
+- **Holdings** and lightweight **iPhone Settings** must be cleanly reachable without crowding primary navigation.
+- Fast access to **lightweight manual creation** (with optional photo attachment).
+
+---
+
+## 4. Functional & Information Requirements by Capability
+
+### 4.1 Today (`今日`)
+- Prioritize urgent, actionable items and hide empty categories automatically; deduplicate items so one task never appears twice.
+- **Required item types:**
+  1. **Needs Confirmation *(Mac only)*:** Ambiguous personal official receipts matching ≥ 2 active offers (`pending_facts_json`)—display receipt summary and candidate offers so the user can bind to one offer or dismiss.
+  2. **Expiring Wallet Items:** Dated vouchers, claim deadlines, and airline expiry batches nearing expiration, with quick copy/redeem actions.
+  3. **Tracked Deadlines & Timed Drops:** Opt-in tracked signup deadlines and upcoming drops (highlighting `必抢`), clearly distinguishing *opening an entry link* from *confirming enrollment*.
+  4. **Active Progress:** Enrolled campaigns displaying the latest honest progress snapshot (`已消费 ¥2,400`, `还差 ¥600`, or `已达标`) with quick manual progress entry.
+- Calm, reassuring empty state when nothing requires action.
+
+### 4.2 Discovery & Offer Detail (`发现`)
+- **Browsing & Filtering:**
+  - Feed scopes: **Following** (default), **All Offers**, **Not Followed**, **Favorites**.
+  - Browsing modes: **Chronological** vs. **By Institution**.
+  - Single clean standard information density (v1).
+  - Offline instant search (`.searchable(tokens:)`) supporting short Chinese terms, Pinyin, Traditional/Simplified, issuer aliases (`招行`/`cmb`), domain synonyms (`贵宾厅`/`龙腾`), combinable filter tokens (institution, category, eligibility, favorites), and dynamic saved queries—typing never triggers AI.
+- **Offer Summary Information:** Verified issuer logo & name, concise title, primary net-positive benefit & qualifiers (e.g., `最高`/`共享上限`), eligibility badge, category (`达标挑战`/`定时抢购`/`直接满减`/`办卡礼`/`积分里程`), audience (`新户`/`老户`/`受邀`/`不限`), cadence, deadline, and tracked/favorite indicators.
+- **Offer Detail Information & Capabilities:**
+  - **Eligibility explanation & manual override:** Show why the offer is `适用`/`待定`/`不适用` against user's cards, and allow manual override (`fit_override`: Auto / Eligible / Ineligible) without altering AI-extracted terms.
+  - **Opt-in Track / Set Reminder:** Trigger AI-prefilled editable schedule confirmation (`planning_json`).
+  - **On-Demand AI Summary *(Mac only)*:** Explicit user action generating a read-only Markdown summary clearly labeled as secondary to raw evidence.
+  - **Unified Entries:** Deduplicated URLs (with guarded OpenGraph title/description/image preview and scannable QR presentation) and passphrases (1-tap copy), prioritizing enrollment/claim/redemption links first.
+  - **Full-Resolution Original Posters & Synced Photos:** Viewable at original quality on both Mac and iPhone (indicating lazy download/offline cache state on iPhone).
+  - **Personal Notes (`user_notes`):** Clearly distinguished personal freeform notes never modified by AI.
+  - **Chronological Raw Evidence & Source Inspection:** Visually separate **Official Terms** from **Community Reports** (preserving speaker and time). On Mac, allow inspecting the underlying original SMS passage or full-resolution poster with the detected `QR#` region highlighted.
+  - **Correction & Consolidation:** Direct editing of offer fields (indicating user-locked fields protected from AI overwrite, with ability to unlock), Mac-only flat merge into another offer, splitting selected sources into a new independent offer, and moving to 30-day Trash with short-lived Undo.
+
+### 4.3 Tracking & Calendar (`跟踪`)
+- One entry per campaign with non-exclusive filters (`待报名`, `进行中`, `待领奖`, `历史`) plus an alternate **Calendar** view showing signup windows, timed drops, and claim deadlines.
+- Per-period actions: Confirm Enrollment, Skip/Stop Period, Record Period Quota Use (`+1`), Add/Edit Manual Progress Snapshot (explicit amount, unit, cutoff date—never fabricating attained totals from gaps or achievements), and adjust **3-Trigger Reminders** (`关`/`普通`/`重要`/`必抢`, previewing: 1d + 1h for deadlines; 10m before timed drops; dual-device offline redundancy for `必抢`).
+
+### 4.4 Benefits Wallet (`卡包`)
+- Two core v1 views: **By Expiry (`按到期`)** and **By Card / Account (`按卡片/账户`)**, combinable with status filters (`可用`/`待领取`/`预计发放`/`已使用`/`已过期`) and manual benefit creation.
+- **Tailored capabilities across the 6 wallet families:**
+  - **Vouchers (`voucher_instance`):** Value, expiry countdown, exact credential code (1-tap copy & bright scannable QR), direct "Mark Used" (deduplicating accidental double-taps, with Toast Undo), and independent alert mute (**Q1**).
+  - **Shared Allowance Pools (`allowance_pool`):** Explicit multi-card sharing indicator (never double-counted in totals), exact fractional remaining balance (`3.5 点`), explicit quantity selection for usage (`0.5`/`1`/custom), manual balance calibration, and inspectable usage ledger with undo.
+  - **Airline Mileage Accounts (`points_miles_account`):** Balance, program name, elite tier, qualifying miles & segments (`12.5 航段`), official expiring batches (`buckets_json`), last refresh timestamp. Mac provides official API refresh and re-login trigger when `sessionNeedsReauth` is true; iPhone displays synced data and supports offline manual calibration.
+  - **Claim Rights / Memberships / Privileges:** Clearly distinguish an unissued periodic claim right from a usable voucher.
+
+### 4.5 Holdings (`持卡目录`)
+- Manage personal cards (institution, name, credit/debit, network, tier, optional last 4 digits, region), accounts, memberships, and regions.
+- Explicit **`catalog_initialized`** confirmation control so the user can indicate initial card setup is complete (shifting missing banks from `待定` to `不适用`).
+- Inspect dedicated & shared benefits and matching offers linked to each card/institution.
+
+### 4.6 Mac Import, Onboarding & Settings
+- **Focused Mac Import:** Single entry to paste or drop text, links, poster images, or PDFs, showing a preview of proposed additions/updates (respecting user-locked fields) before confirming.
+- **Onboarding (Mac):** Offer *New Library* vs. *Restore from Local Snapshot* vs. *Connect Existing iCloud Library* first; configure Messages Full Disk Access, local oMLX (`Qwen3.5-4B-8bit`), and an optional **one-time temporary fast remote OpenAI-compatible API** for initial full history backfill; let the user start using the app while live monitoring and historical backfill run in parallel.
+- **Mac Settings:** Sources (Messages + future `wx-db` status), AI Engine (local oMLX health + optional one-time backfill API), Interest Rules (include/exclude by issuer/category/network/region/keyword), Notifications (static primary reminder device `auto`/`iPhone`/`Mac`/`Both` + quiet hours + 3-trigger overview), Sync & Backup (CloudKit On/Off + rolling 7-day local SQLite snapshots showing filename/timestamp/size + Backup Now / Export / Full-Replace Restore with automatic safety copy warning), 30-Day Trash (Restore / Empty), and off-by-default Developer Diagnostics.
+
+### 4.7 iPhone Offline Creation, Actions & Lightweight Settings
+- **Manual Creation (A7/A8):** Create an Offer, Tracking Task, or Benefit offline with optional link, voucher code, note, and **Camera/Photo attachment** (clearly stating photos sync as personal records and never trigger Mac AI analysis).
+- **Safe Mobile Interactions (G14):** Reversible gestures (never permanent deletion on full swipe), explicit quantity picker for multi-use benefits, double-tap protection, and a transient **Undo** notification after Delete, Mark Used, or Skip.
+- **Lightweight iPhone Settings:** CloudKit On/Off & freshness/pending upload count, reminder device & quiet hours, and local attachment cache size + Clear Cache (clarifying master originals remain safe on Mac/iCloud).
+
+---
+
+## 5. Required Edge States & v1 Scope Boundaries
+
+### Edge States to Design
+- **Empty states:** Valid empty Today; empty Discovery before first scan; zero search results with filter reset; uninitialized Holdings reminder.
+- **In-progress states:** Non-blocking Mac live + historical backfill progress; iPhone lazy remote poster loading.
+- **Offline & degraded states:** Offline iPhone indicator (all local actions remain available); Mac oMLX offline notice (SMS capture still running); Airline `待续签` state clearly distinct from `0` balance.
+- **Error separation:** Distinct messaging for missing Full Disk Access, AI server offline, and CloudKit outage.
+
+### Explicitly Out of Scope for v1 (Deferred to v1.1 — Do Not Design Now)
+- Multiple Discovery list densities (compact/detailed)
+- Arbitrary custom sidebar drag-reorder pins
+- Customizable Today module reordering or per-module limits
+- 3 additional Benefits wallet views beyond By Expiry and By Card
+- Mac independent multi-window comparison, multi-batch import draft regrouping, continuous single-key review mode, and global clipboard shortcuts
+- Scheduled morning/evening (08:00/21:00) digest notifications, separate notification history view, system CoreSpotlight search, and natural-language AI Q&A
 
 ---
 
 ## 6. Expected Designer Deliverables
 
-1. **Design Tokens & Component Kit (Figma / Sketch):**
-   - Light & Dark Liquid Glass material specs, semantic color tokens, SF Pro / PingFang SC typography scale (with tabular numeral styles), concentric radius scale, and reusable components (Offer Card, Fit Badge, Shared Pool Card, Voucher Credential Sheet, Evidence Timeline Row, Floating Action Bar, Toast Undo Capsule).
-2. **macOS Key Artboards (1440×900 & 1100×760 narrow adaptive):**
-   - Today (with `Needs Confirmation` card), Discovery + Offer Detail + Trailing Evidence Inspector, Tracking (List + Month Calendar), Benefits (By Expiry + By Card with Shared Pool & Airline card), Holdings, MenuBarExtra Popover, Focused Mac Import Sheet, Onboarding, and Settings (Sync & 7-Day Backup tab).
-3. **iOS Key Artboards (iPhone 17 Pro 402×874, Light + Dark):**
-   - Today, Discovery (with `.searchable(tokens:)` active), Offer Detail (with Floating Liquid Glass Action Bar & Poster Viewer), Tracking (List + Compact Calendar), Benefits (By Expiry + Voucher Credential/QR Sheet + Shared Pool Usage Sheet), Manual Create Sheet (with Photo Attachment), and Toast Undo overlay.
-4. **Interactive Prototype / Motion Notes:**
-   - iOS Floating Tab Bar scroll minimization, Liquid Glass sheet/popover morphing, swipe-action thresholds (no destructive full swipe), and Toast Undo entrance/exit timing.
+1. **Design Tokens & Component Library (Figma / Sketch):** Light & Dark Liquid Glass material & semantic color tokens, typography scale (including tabular numerals), and reusable domain components.
+2. **macOS Key Screens (Desktop & Narrow Window):** Today (with Mac Needs Confirmation), Discovery + Offer Detail + Source Inspection, Institution Quick-Jump view, Tracking (List + Calendar + Track Confirmation), Benefits (By Expiry + By Card, covering Vouchers / Shared Pools / Airlines), Holdings, Menu Bar Companion, Mac Import, Onboarding, and Settings (especially Sync & 7-Day Snapshots).
+3. **iOS Key Screens (Light & Dark):** Today, Discovery (with token search), Offer Detail + Poster/QR Presentation, Tracking, Benefits (By Expiry + By Card + Shared Pool Quantity Picker), Manual Creation (with Photo Attachment), Holdings/Settings, and Undo feedback.
+4. **Interaction & Motion Notes:** Liquid Glass transitions, iOS navigation scroll behavior, safe swipe thresholds, and Undo timing.
