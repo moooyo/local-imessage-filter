@@ -8,53 +8,19 @@ Separate the action a person can take, its reminder schedule, delivery attempts 
 
 Before scheduling, verify that the opportunity is still valid and the action is outstanding. Apply personal overrides, quiet hours and grouping before choosing a delivery device. Recheck validity when the app can act on a change.
 
-**C1 and Q1.** Important, time-sensitive actions merit immediate alerts. Ordinary discoveries within the person's interests belong in a digest. Repeated forwards, routine progress and background analysis do not each produce a notification. Suppress promotional notices and digests for unfollowed or ignored marketing. A confirmed personal award, right to claim or expiring owned benefit is still recorded and eligible for its own reminders unless independently muted. This does not resume a stopped campaign.
+**C1 and Q1.** Important, time-sensitive actions merit immediate alerts under the **pragmatic 3-trigger v1 model** (wallet expiry, tracked campaign signup/deadline, timed drop). Repeated forwards, routine progress, historical backfill and unfollowed marketing do not produce interruptions. A confirmed personal award, right to claim or expiring owned benefit is still recorded and eligible for its own wallet expiry reminders unless independently muted. This does not resume a stopped campaign.
 
-**C2.** Allow independent switches and delivery times for both summaries. Do not send an empty digest. Opening a digest leads to the relevant view of Today. Backfill is not new publication. A missed schedule must not cause a backlog of obsolete digests.
-
-| Digest | Default local time | Content |
-|---|---|---|
-| Morning | 08:00 | Today's required actions, openings, timed drops, deadlines and expiring items |
-| Evening | 21:00 | New followed discoveries, material changes, useful community updates, still-actionable items and tomorrow's schedule |
+**C2 *(Simplified for personal v1)*.** Offline pre-computed morning (08:00) and evening (21:00) digest notifications are omitted in v1; Today serves as the live summary view whenever the user opens the app.
 
 ## Enrollment and timed releases
 
-**C3 (Opt-in on Track).** Campaign enrollment reminders are scheduled **only after the user opts in** ("Track / Set Reminder" on an offer, with AI pre-filling suggested window times for confirmation). Once confirmed, schedule an opening reminder and the following close-relative reminders using the enrollment window, not the earning period. Express the requirement to enroll manually and whether accrual begins only afterward. No automatic enrollment notifications for untracked or merely followed offers.
+**C3 (Opt-in on Track).** Campaign signup and deadline reminders are scheduled **only after the user opts in** ("Track / Set Reminder" on an offer, with AI pre-filling suggested window times for confirmation). Once confirmed, default reminders schedule at **1 day and 1 hour before** (user-editable; past lead times skipped). No automatic enrollment notifications for untracked or merely followed offers. Cancel remaining prompts after signup, completion or skip.
 
-| Window length | Lead time before close |
-|---|---|
-| Under 2 hours | 15 minutes |
-| 2 hours to under 24 hours | 1 hour |
-| 1 through 7 days | 6 hours |
-| Over 7 through 30 days | 24 hours |
-| Over 30 days | 7 days and 24 hours |
-
-Do not place closing reminders before opening. Coalesce overlapping or near-identical alerts for one opportunity. If discovered late, surface any remaining action promptly rather than replaying missed reminders. Cancel remaining reminders for that scope after success or a skip. Recalculate after changed eligibility, rules or cancellation. Digest appearances are separate.
-
-**C4.** For limited releases, time the alert relative to opening. A single occurrence can override the recurring preference. Do not send both a generic opening alert and a timed-release alert for the same action at the same instant. If enrollment and a drop are separate actions they can each have a plan.
-
-| Level | Standalone alert times |
-|---|---|
-| Off | Keep visible in the plan without an independent alert |
-| Ordinary (default) | 5 minutes before |
-| Priority | 10 minutes and 1 minute before |
-| Must-grab | 10 minutes before, 1 minute before and at opening |
-
-Offer the relevant entry or instructions rather than executing anything. Multiple simultaneous openings may share an alert if every action remains reachable. Skip consumed or exhausted opportunities. An uncertain shared limit must not appear as assured availability.
+**C4 (Opt-in Timed Drops).** When timed-drop alerts are enabled on Track, schedule a focused alert **10 minutes before opening** (`DropSchedule` in its governing timezone). Do not emit duplicate alerts for the same occurrence, and skip consumed or exhausted opportunities. Setting `reminder_level == must_grab` enables redundant offline delivery on both Mac and iPhone (**Q2**).
 
 ## Expiry and awards
 
-**C5.** Use type defaults with per-item overrides, including digest-only. Group ordinary reminders and allow important benefits to alert independently. Short validity can reduce the schedule; do not send a reminder for a time before the benefit exists. Calculate by the appropriate deadline, not by the parent campaign's expiry.
-
-| Benefit or event | Default lead times in days |
-|---|---|
-| Ordinary voucher, code or periodic claim | 3, 1 |
-| Hotel night | 60, 30, 7 |
-| Airline miles, airline or hotel status | 90, 30, 7 |
-| Bank points, counted services, annual allowance reset | 30, 7 |
-| Video or lifestyle membership | 7, 1 |
-
-Only alert on explicitly dated expiring items and airline API expiry batches (ordinary counted-service pools use optional manual expiry without automatic annual reset or carryover math). Never send one alert per card for one shared pool. Suppress exhausted, redeemed, or already claimed opportunities. A newly issued voucher may still have a separate use deadline. Invite verification of an unknown balance without stating a loss amount.
+**C5 (Automatic Wallet Expiry).** Automatically schedule reminders at **7 days and 1 day before** for explicitly dated expiring owned benefits (`entitlements.expires_at`), `claim_unlocked` deadlines, and airline API expiry batches (`buckets_json`), skipping leads already in the past and respecting independent mute (**Q1**). Ordinary counted-service pools use optional manual expiry without automatic annual reset or carryover math. Never send one alert per card for one shared pool. Suppress exhausted, redeemed or already-claimed items.
 
 **C6.** Distinguish the following stages:
 
@@ -81,10 +47,8 @@ Allow confirmation, rescheduling, a not-earned outcome and explicit closure. Rec
 
 Pending schedules must be reconciled at appropriate time boundaries, resume, synchronization, permission changes, and relevant edits or confirmations. Ensure no unbounded recurring delivery survives activity end. If OS capacity is constrained, prioritize upcoming actionable reminders, expose unplanned gaps and replenish as permitted. Neither backend guarantees immediate background delivery of an opportunity just discovered on a sleeping device. Do not promise exact delivery or cancellation across a disconnected pair.
 
-## Interaction and history
+## Interaction and pending items
 
-**C9.** Offer the richest supported native actions: open entry, confirmed signup, skip occurrence or period, claim, receipt, redemption, snooze and dismiss. Where supported, accept progress, remaining quantity, received amount, notes or a natural-language correction request. For ambiguous, destructive or unsupported input, open a focused confirmation page for that exact object. AI corrections require Mac analysis and user review. No new App Group is assumed.
+**C9 *(Simplified for personal v1)*.** Tapping a notification opens the target record directly in the main app (no lock-screen progress-entry forms or App Group dependencies). Dismissing a notification never marks an offer used, and navigation never proves external success.
 
-Snooze options must remain inside the action window. Validate the intended identity, period, allowance and current state again on execution. A stale notification may show its historical context but cannot apply to a new period. Deduplicate repeated actions, support undo, and synchronize the resulting personal action. Dismissing a notification does not mark an offer used. Navigation never proves external success.
-
-**C10.** A secondary notification center provides pending actions, searchable business notification history and separate system messages. The badge counts distinct unresolved actions, not unread promotions. The same task must disappear from pending views when completed in Today or on another device after sync. Preserve notification history separately from business change history and actual delivery evidence. Keep system diagnostics on Mac and expose only relevant freshness, sync and availability issues on iPhone.
+**C10 *(Simplified for personal v1)*.** Today is the single view of active pending items (plus Mac Today's "Needs Confirmation" block for ambiguous receipts). Completing an item removes it across devices after sync; no separate persistent notification-history table is maintained in v1. Keep system diagnostics on Mac and expose only relevant freshness, sync and availability status on iPhone.

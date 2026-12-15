@@ -10,15 +10,15 @@ Keep source delivery, evidence within the source, business objects and personal 
 
 ## Correction and review
 
-**A5 and D1.** Permit direct field edits on Mac and iPhone. Protect edited fields individually (`protected_fields_json`, not entire records) so later AI updates never overwrite user corrections, personal terms or `user_notes`, while still allowing non-conflicting fields and new entries to update. *(Natural-language text correction is deferred to v1.1.)*
+**A5 and D1.** Permit direct field edits on Mac and iPhone. Protect edited fields individually via per-field timestamps (`user_field_ts_json`, not entire records) so later AI updates never overwrite user corrections, personal terms or `user_notes`, while non-conflicting fields and new entries still update cleanly and concurrent cross-device edits to different fields never clobber one another. *(Natural-language text correction is deferred to v1.1.)*
 
-**D2.** Preserve explicit user constraints—protected fields, confirmed splits (`split_from_ids`), manual merges and optional notes—directly on the library records so they survive prompt or model changes. A separate multi-scope correction-memory subsystem is out of scope for the personal v1 build. Ignoring an offer never trains recognition to treat it as noise.
+**D2.** Preserve explicit user constraints—per-field timestamps (`user_field_ts_json`), confirmed splits (`split_from_ids_json`, `split_from_source_ids_json`), flat merges and optional `user_notes`—directly on the library records so they survive prompt or model changes. A separate multi-scope correction-memory subsystem is out of scope for the personal v1 build. Ignoring an offer never trains recognition to treat it as noise.
 
-**D3.** Prompt updates apply to future analysis by default. When the user explicitly requests reanalysis of an offer or date range, rerun the pipeline while respecting `protected_fields` and user splits, and ask confirmation before overwriting existing rules or deadlines. Do not flood notifications for old opportunities. A dedicated shadow sandbox comparison engine is not required.
+**D3.** Prompt updates apply to future analysis by default. When the user explicitly requests reanalysis of an offer or date range, rerun the pipeline while respecting `user_field_ts_json` and user splits, and ask confirmation before overwriting existing rules or deadlines. Do not flood notifications for old opportunities. A dedicated shadow sandbox comparison engine is not required.
 
-**D4.** Apply the [non-destructive consolidation contract](Discovery.md#identity-and-consolidation) to local analysis and incoming sync. User decisions to split two offers bind subsequent matching.
+**D4.** Apply **flat evidence absorption** on confirmed offer matches (absorbing source-tagged `evidence_json`, `entries_json` and `attachments_json` into the target offer, promoting richer non-user-locked fields, and removing the duplicate rather than maintaining parent-pointer chains). User splits extract selected source evidence into a new offer and bind subsequent matching via `split_from_ids_json` and `split_from_source_ids_json`.
 
-**D5.** Escalate uncertainty only when it affects an actionable right or imminent deadline (e.g. an ambiguous personal receipt matching two candidates). Keep harmless missing fields visible as unknown without turning them into pending chores.
+**D5.** Escalate uncertainty only when it affects an actionable right or imminent deadline (routing ambiguous multi-candidate explicit receipts into `sources.pending_facts_json` for one-tap confirmation in Mac Today). Keep harmless missing fields visible as unknown without turning them into pending chores.
 
 **D6.** Support short-term in-memory Toast undo (5–10 s) for recent local delete/use/skip actions without a persistent `action_log` table. Undo is a local state correction, not an external bank action. A full multi-filter global audit explorer is out of scope.
 
@@ -49,7 +49,7 @@ Permanent purge hard-deletes expired trash records from SQLite and enqueues Clou
 
 A personal action is durable and visible immediately on the originating device, even offline. Display sync status without requiring Mac approval for phone actions.
 
-**E3.** Merge independent fields using split user vs. AI/system timestamps (`user_updated_at` vs. `ai_updated_at` / `system_updated_at` so background Mac AI updates never overwrite offline iPhone user actions), respect protected user edits and `user_notes`, union embedded progress/entitlement logs (`logs_json`) and distinct quota actions by unique ID, and compare progress totals by known `cutoff_at` rather than network arrival time. Keep distinct voucher instances separate, and apply explicit official usage/remaining-count SMS and manual calibrations directly to embedded `logs_json` (signed sums, with same-source `balance_checkpoint` superseding `usage`; no Q4 conflict state machine in personal v1). Newer `deleted_at` wins over older edits unless explicitly restored.
+**E3.** Merge independent user-editable fields individually via per-field timestamps (`user_field_ts_json`) and AI/system fields via `ai_updated_at` / `system_updated_at` so Mac AI enrichment never overwrites offline iPhone actions and concurrent cross-device edits to different fields (e.g. `user_notes` + `deadline` vs. `is_favorite` + `title`) all survive without clobbering. Key `participations` by deterministic scope ID so simultaneous Mac/iPhone enrollments converge on one `CKRecord`. Union `attachments_json`, `evidence_json`, embedded progress/entitlement logs (`logs_json`, preserving `deletedAt` tombstones) and `quota_use_ids_json` by unique ID/`sha256`, and compare progress totals by known `cutoffDate` rather than network arrival time. Keep distinct voucher instances separate, enforce arithmetic sign deterministically by `category` in Swift, and apply explicit official usage/remaining-count SMS and manual calibrations directly to embedded `logs_json` (with same-source `balance_checkpoint` superseding `usage`; no Q4 conflict state machine in personal v1). Restoring from trash advances `user_field_ts_json["deleted_at"]`.
 
 ## Sync and device lifecycle
 
@@ -61,11 +61,11 @@ A personal action is durable and visible immediately on the originating device, 
 
 ## Backup and restore
 
-**F1–F3.** Mac manages simple, consistent SQLite snapshot backups (`dbPool.backup()` + incremental content-addressed attachment mirroring) independent of sync and export:
-- **Rotation (F1):** Keep 7 daily + 4 weekly automatic snapshots, plus unlimited manual snapshots. Always take an automatic pre-restore safety snapshot before a full replacement.
-- **Scope (F2):** Back up the whole personal library as one consistent snapshot (records, rules, protected edits, trash and referenced attachments), excluding runtime sync credentials and regenerable caches. Separate 3-layer partial dependency restoration is not required.
-- **Destinations (F3):** Always write local snapshots; optionally mirror snapshots and missing content-addressed attachments to a chosen external folder, drive or NAS outside the sync directory on a best-effort basis (external unavailability never blocks local backups).
+**F1–F3.** Mac manages simple, consistent local SQLite snapshot backups (`dbPool.backup(to:)`) independent of sync and export:
+- **Rotation (F1):** Keep the latest **7 rolling daily automatic local snapshots**, plus unlimited manual backup exports. Always take an automatic pre-restore safety snapshot before a full replacement.
+- **Scope (F2):** Back up the whole personal SQLite library as one consistent snapshot excluding runtime sync state and Keychain credentials.
+- **Destinations (F3):** Write snapshots locally under app support; external archival or NAS mirroring is left to macOS Time Machine or manual folder copies rather than a custom incremental attachment-mirror engine in v1.
 
-**F4 and Q3.** Before restoring, open the chosen snapshot read-only to preview record counts, then perform **full replace** (after taking an automatic pre-restore safety snapshot, replacing the live DB, relaunching, and deleting/recreating the fixed `RewardsFilterZone`). Offline dual-DB merge restore is omitted for personal v1 simplicity. Prior backups are never rewritten on live deletion.
+**F4 and Q3.** Select a backup snapshot (displaying filename, timestamp and file size) and perform **full replace** (taking an automatic pre-restore safety snapshot first, replacing the live DB, relaunching, and deleting/recreating the fixed `RewardsFilterZone`). Dedicated read-only preview screens and offline dual-DB merge restore are omitted for personal v1 simplicity. Prior backups are never rewritten on live deletion.
 
 **F5.** Keep existing JSON and Markdown export scope separate from restorable backups; no new export formats are required.
