@@ -71,7 +71,7 @@ Package.swift (swift-tools-version: 6.2 · macOS 26 / iOS 26 · GRDB 7)
 │   │   └── IssuerLogos/              # Bundled verified issuer artwork assets
 │   ├── Domain/
 │   │   ├── ValueTypes.swift          # Uniform scale=2 ScaledQuantity, CivilDate, DropSchedule, AttachmentRef, enums
-│   │   ├── OfferModels.swift         # OfferRecord, OfferEntry, OfferRules, OfferEvidence (with optional assetHash & regionBBox)
+│   │   ├── OfferModels.swift         # OfferRecord, OfferEntry, FitPredicate, OfferPlanningRules, OfferEvidence (with assetHash & regionBBox)
 │   │   ├── ParticipationModels.swift # HoldingRecord, ParticipationRecord (deterministic scope ID), ProgressSnapshot
 │   │   ├── EntitlementModels.swift   # EntitlementRecord, EntitlementBucket, AirlineMetadata, EntitlementLogEntry
 │   │   ├── SourceModels.swift        # SourceRecord, SourceBlock (B1/B2), VisionCodeRegion (QR1/QR2), PendingFactItem
@@ -176,93 +176,102 @@ public struct AttachmentRef: Codable, Hashable, Sendable {
 ### 3.2 SQLite Schema (5 Synced + 2 Local = 7 Tables)
 
 ```sql
--- 1. [Mac local] Authorized inputs, host-assigned B#/QR# anchors, revisioning, attachment retries & dual-lane status
+-- 1. [Mac local] Authorized inputs, host-assigned B#/QR# anchors, revisioning, bounded attachment retries & dual-lane status
 CREATE TABLE sources (
-    id                      TEXT PRIMARY KEY,
-    kind                    TEXT NOT NULL,     -- messages | wx_group | wx_official | manual | poster
-    stream_key              TEXT NOT NULL,     -- account/group/chat namespace for cursors & revocation
-    upstream_id             TEXT,              -- stable upstream ID (message.guid for chat.db, never ROWID)
-    sender_id               TEXT,              -- optional sender identifier (placeholder for future wx-db)
-    revision                INTEGER NOT NULL DEFAULT 1, -- incremented when late/retried attachments or article body arrive
-    received_at             TEXT NOT NULL,     -- ISO-8601 UTC instant
-    source_timezone         TEXT NOT NULL,     -- IANA zone, e.g. Asia/Shanghai
-    discover_status         TEXT NOT NULL DEFAULT 'pending', -- pending | done | failed | skipped
-    fact_status             TEXT NOT NULL DEFAULT 'pending', -- pending | done | failed | skipped
-    attachment_retry_pending INTEGER NOT NULL DEFAULT 0,     -- 1 when an .icloud/in-flight SMS attachment awaits deferred recheck
-    failure_reason          TEXT,
-    raw_text                TEXT NOT NULL DEFAULT '',
-    blocks_json             TEXT NOT NULL DEFAULT '[]', -- [{"id":"B1","author":"...","quoted":false,"text":"..."}]
-    vision_codes_json       TEXT NOT NULL DEFAULT '[]', -- [{"id":"QR1","kind":"qr","payload":"...","bbox":[x,y,w,h]}]
-    asset_hashes_json       TEXT NOT NULL DEFAULT '[]', -- ["<sha256>.png"]
-    pending_facts_json      TEXT NOT NULL DEFAULT '[]', -- [PendingFactItem]: ambiguous multi-candidate explicit campaign receipts
-    created_at              TEXT NOT NULL,
-    updated_at              TEXT NOT NULL,
+    id                        TEXT PRIMARY KEY,
+    kind                      TEXT NOT NULL,     -- messages | wx_group | wx_official | manual | poster
+    stream_key                TEXT NOT NULL,     -- account/group/chat namespace for cursors & revocation
+    upstream_id               TEXT,              -- stable upstream ID (message.guid for chat.db, never ROWID)
+    sender_id                 TEXT,              -- optional sender identifier (placeholder for future wx-db)
+    revision                  INTEGER NOT NULL DEFAULT 1, -- incremented when late/retried attachments or article body arrive
+    received_at               TEXT NOT NULL,     -- ISO-8601 UTC instant
+    source_timezone           TEXT NOT NULL,     -- IANA zone, e.g. Asia/Shanghai
+    discover_status           TEXT NOT NULL DEFAULT 'pending', -- pending | done | failed | skipped
+    fact_status               TEXT NOT NULL DEFAULT 'pending', -- pending | done | failed | skipped
+    attachment_retry_attempts INTEGER NOT NULL DEFAULT 0,      -- bounded retry counter (0 = none needed; max 2: 30 s + next launch)
+    failure_reason            TEXT,
+    raw_text                  TEXT NOT NULL DEFAULT '',
+    blocks_json               TEXT NOT NULL DEFAULT '[]', -- [{"id":"B1","author":"...","quoted":false,"text":"..."}]
+    vision_codes_json         TEXT NOT NULL DEFAULT '[]', -- [{"id":"QR1","kind":"qr","payload":"...","bbox":[x,y,w,h]}]
+    asset_hashes_json         TEXT NOT NULL DEFAULT '[]', -- ["<sha256>.png"]
+    pending_facts_json        TEXT NOT NULL DEFAULT '[]', -- [PendingFactItem]: ambiguous multi-candidate explicit campaign receipts
+    created_at                TEXT NOT NULL,
+    updated_at                TEXT NOT NULL,
     UNIQUE(stream_key, upstream_id)
 );
-CREATE INDEX idx_sources_pending ON sources(discover_status, fact_status, received_at DESC);
+CREATE INDEX idx_sources_pending
+    ON sources(received_at DESC)
+    WHERE discover_status = 'pending' OR fact_status = 'pending';
+CREATE INDEX idx_sources_pending_facts
+    ON sources(received_at DESC)
+    WHERE pending_facts_json != '[]';
 
--- 2. [Synced] Discoverable offers (flat evidence absorption, synced attachments, per-field user timestamps)
+-- 2. [Synced] Discoverable offers (flat evidence absorption, split AI fit vs. user planning, synced attachments, per-field timestamps)
 CREATE TABLE offers (
-    id                        TEXT PRIMARY KEY,
+    id                         TEXT PRIMARY KEY,
     -- Pass 1 UI-first 8 fields (populated by Discover)
-    issuer                    TEXT NOT NULL,
-    canonical_issuer          TEXT NOT NULL, -- Normalized via IssuerRegistry for indexing & grouping
-    entity_keys_json          TEXT NOT NULL DEFAULT '[]', -- Normalized bank/payment/merchant keys for dedup recall
-    title                     TEXT NOT NULL,
-    benefit                   TEXT NOT NULL,
-    category                  TEXT NOT NULL, -- task_campaign | timed_drop | direct_discount | card_apply | points_bonus
-    audience                  TEXT NOT NULL, -- all | new_customer | existing_customer | invited | unknown
-    cadence                   TEXT,          -- nullable, e.g. "每月2次 · 周五至日 · 1日刷新"
-    deadline                  TEXT,          -- nullable civil date "2026-12-31" or "长期"
-    path                      TEXT,          -- nullable concise participation summary
+    issuer                     TEXT NOT NULL,
+    canonical_issuer           TEXT NOT NULL, -- Normalized via IssuerRegistry for indexing & grouping
+    entity_keys_json           TEXT NOT NULL DEFAULT '[]', -- Normalized bank/payment/merchant keys for dedup recall
+    title                      TEXT NOT NULL,
+    benefit                    TEXT NOT NULL,
+    category                   TEXT NOT NULL, -- task_campaign | timed_drop | direct_discount | card_apply | points_bonus
+    audience                   TEXT NOT NULL, -- all | new_customer | existing_customer | invited | unknown
+    cadence                    TEXT,          -- nullable, e.g. "每月2次 · 周五至日 · 1日刷新"
+    deadline                   TEXT,          -- nullable civil date "2026-12-31" or "长期"
+    path                       TEXT,          -- nullable concise participation summary
+    -- Split AI eligibility vs. user-confirmed planning & manual eligibility override
+    fit_json                   TEXT,          -- nullable FitPredicate (AI-owned -> merges strictly by ai_updated_at)
+    fit_override               TEXT,          -- NULL => dynamic FitEvaluator(fit_json, holdings); else 'eligible' | 'ineligible' (user LWW)
+    planning_json              TEXT,          -- nullable OfferPlanningRules (user opt-in on Track -> user_field_ts_json["planning_json"])
     -- Enrichment, synced attachments, chronological evidence timeline & user notes
-    entries_json              TEXT NOT NULL DEFAULT '[]', -- [OfferEntry], deduplicated with primary action first
-    attachments_json          TEXT NOT NULL DEFAULT '[]', -- [AttachmentRef]: synced poster/photo refs for Mac & iPhone
-    rules_json                TEXT NOT NULL DEFAULT '{}', -- OfferRules (Fit DNF + optional user-confirmed planning rules)
-    evidence_json             TEXT NOT NULL DEFAULT '[]', -- [OfferEvidence]: bounded raw official excerpts & community reports
-    user_notes                TEXT,                       -- user's own freeform notes (never touched by AI)
-    ai_summary_markdown       TEXT,                       -- optional read-only summary generated on explicit user tap
-    -- Split constraints, per-field protection & lifecycle
-    split_from_ids_json       TEXT NOT NULL DEFAULT '[]', -- Offer IDs explicitly split from this offer
-    split_from_source_ids_json TEXT NOT NULL DEFAULT '[]',-- Source IDs explicitly split out (never re-merged)
-    source_ids_json           TEXT NOT NULL DEFAULT '[]', -- Contributing sources.id list
-    follow_override           TEXT,          -- NULL => dynamic interest_rules_json; else 'following' | 'not_followed' | 'ignored'
-    is_favorite               INTEGER NOT NULL DEFAULT 0,
-    published_at              TEXT NOT NULL,
-    deleted_at                TEXT,          -- non-null => 30-day trash; hard-deleted on expiry/manual purge
-    ck_system_fields          BLOB,          -- encoded CKRecord system fields for CKSyncEngine
-    sync_dirty                INTEGER NOT NULL DEFAULT 1, -- set to 1 in write tx, cleared only when local_revision matches ack
-    local_revision            INTEGER NOT NULL DEFAULT 0, -- device-local monotonic counter (never synced)
-    created_at                TEXT NOT NULL,
-    ai_updated_at             TEXT NOT NULL, -- Advanced by Mac AI enrichment only
-    user_field_ts_json        TEXT NOT NULL DEFAULT '{}'  -- [fieldKey: ISO-8601 UTC]: unified AI-overwrite lock & per-field CloudKit LWW
+    entries_json               TEXT NOT NULL DEFAULT '[]', -- [OfferEntry], deduplicated with primary action first; merged by normalized value union
+    attachments_json           TEXT NOT NULL DEFAULT '[]', -- [AttachmentRef]: synced poster/photo refs for Mac & iPhone
+    evidence_json              TEXT NOT NULL DEFAULT '[]', -- [OfferEvidence]: bounded raw official excerpts & community reports (<= 2 KB/note)
+    user_notes                 TEXT,                       -- user's own freeform notes (never touched by AI)
+    ai_summary_markdown        TEXT,                       -- optional read-only summary generated on explicit user tap
+    -- Split constraints, attention & lifecycle
+    split_from_ids_json        TEXT NOT NULL DEFAULT '[]', -- Offer IDs explicitly split from this offer
+    split_from_source_ids_json TEXT NOT NULL DEFAULT '[]', -- Source IDs explicitly split out (never re-merged)
+    source_ids_json            TEXT NOT NULL DEFAULT '[]', -- Contributing sources.id list
+    follow_override            TEXT,          -- NULL => dynamic interest_rules_json; else 'following' | 'not_followed' | 'ignored'
+    is_favorite                INTEGER NOT NULL DEFAULT 0,
+    published_at               TEXT NOT NULL,
+    deleted_at                 TEXT,          -- non-null => 30-day trash; hard-deleted on expiry/manual purge
+    ck_system_fields           BLOB,          -- encoded CKRecord system fields for CKSyncEngine
+    sync_dirty                 INTEGER NOT NULL DEFAULT 1, -- set to 1 in write tx, cleared only when local_revision matches ack
+    local_revision             INTEGER NOT NULL DEFAULT 0, -- device-local monotonic counter (never synced)
+    created_at                 TEXT NOT NULL,
+    ai_updated_at              TEXT NOT NULL, -- Advanced by Mac AI enrichment only
+    user_field_ts_json         TEXT NOT NULL DEFAULT '{}'  -- [fieldKey: ISO-8601 UTC]: unified AI-overwrite lock & per-field CloudKit LWW
 );
 CREATE INDEX idx_offers_feed ON offers(deleted_at, category, published_at DESC);
 CREATE INDEX idx_offers_issuer ON offers(deleted_at, canonical_issuer);
 
 -- 3. [Synced] Personal catalog (cards, accounts, memberships & regions)
 CREATE TABLE holdings (
-    id               TEXT PRIMARY KEY,
-    kind             TEXT NOT NULL, -- card | account | membership | region
-    institution      TEXT NOT NULL,
-    name             TEXT NOT NULL,
-    network          TEXT,          -- unionpay | visa | mastercard | amex | jcb
-    tier             TEXT,          -- classic | gold | platinum | infinite
-    card_type        TEXT,          -- credit | debit
-    last4            TEXT,
-    region           TEXT,
-    metadata_json    TEXT NOT NULL DEFAULT '{}',
-    active           INTEGER NOT NULL DEFAULT 1,
-    ck_system_fields BLOB,
-    sync_dirty       INTEGER NOT NULL DEFAULT 1,
-    local_revision   INTEGER NOT NULL DEFAULT 0,
-    created_at       TEXT NOT NULL,
-    updated_at       TEXT NOT NULL
+    id                    TEXT PRIMARY KEY,
+    kind                  TEXT NOT NULL, -- card | account | membership | region
+    institution           TEXT NOT NULL,
+    canonical_institution TEXT NOT NULL, -- Normalized via IssuerRegistry for FitEvaluator & wallet grouping
+    name                  TEXT NOT NULL,
+    network               TEXT,          -- unionpay | visa | mastercard | amex | jcb
+    tier                  TEXT,          -- classic | gold | platinum | infinite
+    card_type             TEXT,          -- credit | debit
+    last4                 TEXT,
+    region                TEXT,
+    metadata_json         TEXT NOT NULL DEFAULT '{}',
+    active                INTEGER NOT NULL DEFAULT 1,
+    ck_system_fields      BLOB,
+    sync_dirty            INTEGER NOT NULL DEFAULT 1,
+    local_revision        INTEGER NOT NULL DEFAULT 0,
+    created_at            TEXT NOT NULL,
+    updated_at            TEXT NOT NULL
 );
 
--- 4. [Synced] Scoped participation per (offer, period, optional holding) with deterministic scope ID & embedded progress snapshots
+-- 4. [Synced] Scoped participation per (offer, period, optional holding) with deterministic UUIDv5 scope ID & embedded progress snapshots
 CREATE TABLE participations (
-    id                 TEXT PRIMARY KEY, -- Deterministic ID derived from (offer_id, period_key, COALESCE(subject_holding_id, ''))
+    id                 TEXT PRIMARY KEY, -- Deterministic UUIDv5 from (offer_id, period_key, COALESCE(subject_holding_id, ''))
     offer_id           TEXT NOT NULL,    -- logical ref to offers.id
     period_key         TEXT NOT NULL,    -- e.g. "2026-12", "2026-Q4", "one_time"
     subject_holding_id TEXT,             -- optional logical ref to holdings.id
@@ -275,18 +284,20 @@ CREATE TABLE participations (
     ck_system_fields   BLOB,
     sync_dirty         INTEGER NOT NULL DEFAULT 1,
     local_revision     INTEGER NOT NULL DEFAULT 0,
+    created_at         TEXT NOT NULL,
     ai_updated_at      TEXT NOT NULL,
     user_field_ts_json TEXT NOT NULL DEFAULT '{}'            -- Per-field user edit timestamps for conflict-free CloudKit LWW
 );
 CREATE UNIQUE INDEX idx_participations_scope
     ON participations(offer_id, period_key, COALESCE(subject_holding_id, ''));
 
--- 5. [Synced] Benefits wallet (6 independent families) with synced attachments, embedded ledger & AI origin idempotency
+-- 5. [Synced] Benefits wallet (6 independent families) with deterministic AI UUIDv5 ID, synced attachments & embedded ledger
 CREATE TABLE entitlements (
-    id                      TEXT PRIMARY KEY,
-    origin_key              TEXT UNIQUE,   -- deterministic AI idempotency key (null for manual creations)
-    family                  TEXT NOT NULL, -- voucher_instance | allowance_pool | points_miles_account | membership_status | standing_privilege | recurring_claim_right
+    id                      TEXT PRIMARY KEY, -- Deterministic UUIDv5 from origin_key for AI grants; random UUID for manual items
+    origin_key              TEXT UNIQUE,      -- deterministic AI idempotency key (null for manual creations)
+    family                  TEXT NOT NULL,    -- voucher_instance | allowance_pool | points_miles_account | membership_status | standing_privilege | recurring_claim_right
     issuer                  TEXT NOT NULL,
+    canonical_issuer        TEXT NOT NULL,    -- Normalized via IssuerRegistry for wallet grouping & search
     title                   TEXT NOT NULL,
     value_display           TEXT NOT NULL,
     credential_code         TEXT,
@@ -314,15 +325,18 @@ CREATE TABLE entitlements (
 );
 CREATE INDEX idx_entitlements_active ON entitlements(deleted_at, state, expires_at);
 
--- 6. [Synced] Personal profile, interest rules & reminder routing preferences (single row id = 'default')
+-- 6. [Synced] Personal profile, interest rules, quiet hours & reminder routing preferences (single row id = 'default')
 CREATE TABLE user_profile (
     id                      TEXT PRIMARY KEY, -- 'default'
-    catalog_initialized     INTEGER NOT NULL DEFAULT 0, -- 0 => missing bank is 待定; 1 => missing bank is 不适用
-    interest_rules_json     TEXT NOT NULL DEFAULT '[]', -- [InterestRule] evaluated dynamically against offers
+    catalog_initialized     INTEGER NOT NULL DEFAULT 0,   -- 0 => missing bank is 待定; 1 => missing bank is 不适用
+    interest_rules_json     TEXT NOT NULL DEFAULT '[]',   -- [InterestRule] evaluated dynamically against offers
     primary_reminder_device TEXT NOT NULL DEFAULT 'auto', -- auto (iPhone if paired, else Mac) | iphone | mac | both
+    quiet_start_hour        INTEGER NOT NULL DEFAULT 23,  -- 0...23 local reminder quiet-hours start
+    quiet_end_hour          INTEGER NOT NULL DEFAULT 8,   -- 0...23 local reminder quiet-hours end
     ck_system_fields        BLOB,
     sync_dirty              INTEGER NOT NULL DEFAULT 1,
     local_revision          INTEGER NOT NULL DEFAULT 0,
+    user_field_ts_json      TEXT NOT NULL DEFAULT '{}',   -- Per-field LWW so concurrent settings edits never clobber
     updated_at              TEXT NOT NULL
 );
 
@@ -346,6 +360,7 @@ public struct OfferEntry: Codable, Hashable, Sendable {
     public let sourceId: String?         // originating source for clean evidence splitting
     public let previewTitle: String?     // optional OpenGraph title from LinkMetadataAdapter
     public let previewDescription: String?
+    public let previewImageHash: String? // optional content-addressed og:image hash in AttachmentStore
 }
 
 public struct OfferEvidence: Codable, Hashable, Sendable {
@@ -359,14 +374,21 @@ public struct OfferEvidence: Codable, Hashable, Sendable {
     public let observedAt: String        // ISO-8601 UTC instant
 }
 
-public struct OfferRules: Codable, Hashable, Sendable {
+/// Stored in `offers.fit_json` (AI-owned -> merges strictly by `ai_updated_at`).
+public struct FitPredicate: Codable, Hashable, Sendable {
+    public let clauses: [SingleCardClause] // Flat DNF: OR of single-card AND clauses over bank/cardType/tier/network/region
+    public let exclusions: [CardExclusion] // Explicit exclusions (e.g. supplementary cards)
+    public let unknownNotes: [String]      // Unverifiable terms surfaced as "待定" (e.g. "限受邀客户")
+}
+
+/// Stored in `offers.planning_json` (opt-in user schedule confirmed on Track -> merges by `user_field_ts_json["planning_json"]`).
+public struct OfferPlanningRules: Codable, Hashable, Sendable {
     public var enrollmentMode: EnrollmentMode? // .manual | .auto | .none | .unknown
     public var paymentChannel: String?         // e.g. "BoC Pay 扫码支付"
     public var validWeekdays: [Int]?           // 1=Mon ... 7=Sun
     public var periodQuota: PeriodQuota?       // {count: 2, period: .monthly, resetDay: 1}
     public var dropSchedule: DropSchedule?
     public var tiers: [SpendTier]?             // [{threshold: ScaledQuantity, reward: String, highestOnly: Bool}]
-    public var fitPredicate: FitPredicate?     // Flat DNF: OR of single-card AND clauses + explicit exclusions
 }
 
 public struct ProgressSnapshot: Codable, Hashable, Sendable {
@@ -479,9 +501,9 @@ Every AI-originated proposal passes `EvidenceGuard.validate(proposal, source, ex
 
 ### 4.3 Deterministic Rules, In-App Search & 3-Trigger Notifications
 
-- **`IssuerRegistry`:** Normalizes issuer, payment-app, and major co-brand merchant aliases (`招商银行`, `招行信用卡`, `掌上生活` → `cmb`; `中石化` → `sinopec`) to populate `canonical_issuer` and `entity_keys_json`.
+- **`IssuerRegistry`:** Normalizes issuer, payment-app, and major co-brand merchant aliases (`招商银行`, `招行信用卡`, `掌上生活` → `cmb`; `中石化` → `sinopec`) to populate `offers.canonical_issuer`, `offers.entity_keys_json`, `holdings.canonical_institution`, and `entitlements.canonical_issuer`.
 - **`EntryNormalizer`:** Trims whitespace and trailing slashes, lowercases scheme and host, preserves case-sensitive paths and query parameters, merges identical URLs across text links and Vision-decoded poster `QR#` codes into one `OfferEntry` (`fromPoster = true` when corroborated by a poster QR), and orders `.enrollment`/`.claim` entries ahead of `.lookup`/`.reference`.
-- **`FitEvaluator`:** Evaluates flat DNF `FitPredicate` clauses using Kleene 3-valued logic (`true` → 适用, `false` → 不适用, `unknown` → **待定**). Conjunctive card requirements must hold on one single active `holdings` row. Before `user_profile.catalog_initialized == 1`, missing holdings evaluate to `.unknown` (待定); afterward, holding no card at a required bank evaluates to `.false`, while holding another card at that bank evaluates unverified tier/network checks to `.unknown` (待定). Missing catalog history never proves `new_customer`.
+- **`FitEvaluator`:** Evaluates effective eligibility as `offers.fit_override ?? evaluate(fit_json, holdings)`. When `fit_override` is `NULL`, evaluates flat DNF `FitPredicate` clauses (`offers.fit_json`) using Kleene 3-valued logic (`true` → 适用, `false` → 不适用, `unknown` → **待定**) against normalized `holdings.canonical_institution`. Conjunctive card requirements must hold on one single active `holdings` row. Before `user_profile.catalog_initialized == 1`, missing holdings evaluate to `.unknown` (待定); afterward, holding no card at a required bank evaluates to `.false`, while holding another card at that bank evaluates unverified tier/network checks to `.unknown` (待定). Missing catalog history never proves `new_customer`. Setting `fit_override` (`'eligible'` | `'ineligible'`) lets the user confirm or dismiss a `待定` offer (such as an invited-only campaign) without mutating AI-owned `fit_json`.
 - **`InterestEvaluator`:** Computes each offer's effective follow state dynamically from `offers.follow_override ?? evaluate(user_profile.interest_rules_json, offer)`. Changing an interest rule updates only the single `user_profile` row.
 - **`BalanceCalculator`:**
   - *Progress snapshots (`participations.logs_json`, excluding `deletedAt != nil`):* Progress is stored as a chronological snapshot timeline. Headline selection picks the latest active snapshot by `cutoffDate` (falling back to `createdAt`), while enforcing that an older official `cutoffDate` or an undated official snapshot (`cutoffDate == nil`) never displaces a newer `isManualOverride` snapshot (undated official notes remain visible in the timeline). `isRemainingGap` displays directly without fabricating attained totals; `isAchieved` leaves `value` nil unless an exact amount was observed.
@@ -499,7 +521,7 @@ Every AI-originated proposal passes `EvidenceGuard.validate(proposal, source, ex
   - **Trigger 2 — Tracked campaign signup / deadline (opt-in on Track):** Scheduled only after the user taps "Track / Set Reminder" (pre-filled by `Extract(Planning)` for editable confirmation) at **1 day and 1 hour before** (or user-adjusted offsets); remaining prompts cancel once enrolled, completed, or skipped.
   - **Trigger 3 — Timed drop (opt-in on Track):** Scheduled **10 minutes before** opening (`DropSchedule` in its governing timezone).
   - **Device routing & Q2 redundancy (C8):** Triggers 1–2 and ordinary drops route to `user_profile.primary_reminder_device` (`auto` = iPhone when paired / Mac when sync is Off, or explicit `iphone` / `mac` / `both`), while `reminder_level == .mustGrab` always schedules redundant offline reminders on both Mac and iPhone (**Q2**).
-  - **Quiet hours, tap-to-open & iOS 60-request window:** Reconciles `UNUserNotificationCenter` pending requests by stable ID `"\(slotID):\(offset)"`, honoring quiet hours (23:00–08:00; `must_grab` exempt when configured) and never delivering expired tasks. Tapping a notification opens the target record directly (no lock-screen progress-entry forms, no offline pre-computed morning/evening digest notifications, no separate notification-history table). On iOS, occurrences within the next 14–30 days sort by urgency/fire date and cap at `.prefix(60)` (safely below Apple's 64-request limit). Full reconciliation runs deterministically on every foreground launch, sync commit, and background app refresh.
+  - **Quiet hours, tap-to-open & iOS 60-request window:** Reconciles `UNUserNotificationCenter` pending requests by stable ID `"\(slotID):\(offset)"`, honoring configurable quiet hours (`user_profile.quiet_start_hour`–`quiet_end_hour`, default 23:00–08:00; `must_grab` exempt when configured) and never delivering expired tasks. Tapping a notification opens the target record directly (no lock-screen progress-entry forms, no offline pre-computed morning/evening digest notifications, no separate notification-history table). On iOS, occurrences within the next 14–30 days sort by urgency/fire date and cap at `.prefix(60)` (safely below Apple's 64-request limit). Full reconciliation runs deterministically on every foreground launch, sync commit, and background app refresh.
 
 ---
 
@@ -512,7 +534,7 @@ All inference contracts, schemas, link-safety gating, and 4B benchmark results a
 - **`MessagesAdapter`:** Read-only pager over authorized inbound `chat.db` rows (including unknown senders and filtered folders, decoding `message.attributedBody` `typedstream` payloads when `message.text` is empty):
   - **Dual cursors in `local_kv`:** Tracks `live_high_water_rowid` (advancing forward for new messages) independently from `backfill_floor_rowid` (stepping backward to `0` during the one-time full history scan).
   - **Stable `guid` identity:** Persists `message.guid` as `sources.upstream_id`.
-  - **Attachment tolerance & delayed retry:** Records missing/evicted `.icloud` or still-downloading attachment placeholders without blocking text capture, sets `sources.attachment_retry_pending = 1`, and performs a lightweight deferred recheck (30 seconds later + on next app launch) that converts `.heic`, copies newly materialized files to `AttachmentStore`, bumps `sources.revision`, and clears the retry flag.
+  - **Attachment tolerance & bounded delayed retry:** Records missing/evicted `.icloud` or still-downloading attachment placeholders without blocking text capture, increments `sources.attachment_retry_attempts` up to a hard cap of **2** (30 seconds later + on next app launch), converts `.heic`, copies newly materialized files to `AttachmentStore`, bumps `sources.revision`, and resets the counter to `0` once materialized (stopping cleanly after attempt 2 if Apple permanently evicted an old attachment).
 - **`WxDBAdapter`:** Minimal placeholder port reserved for future user-selected WeChat groups and official-account subscriptions from `wx-db` (with `sources.sender_id` kept ready for sender isolation once the upstream contract is defined).
 - **`LinkMetadataAdapter` (guarded auto-fetch at ingestion):** Automatically fetches OpenGraph card preview metadata (`og:title`, `og:description`, `og:image`, `<title>`) via Apple `LPMetadataProvider` (or a minimal read-only HTTPS GET capped at ~64 KB) for non-action URLs during ingestion **only after passing two mandatory pre-fetch safety guards**:
   1. **Deterministic personal-token & SSRF URL guard (Swift, before any network I/O):** Rejects loopback/private hosts (`localhost`, `127.0.0.1`, `::1`, RFC1918), embedded `@` userinfo, `wx-db` official-account redirects, known enrollment/claim/redemption action URLs, and **any URL carrying personal/tracking tokens** (query parameter names or path keys matching `token`, `access_token`, `auth`, `ticket`, `code`, `openid`, `unionid`, `uid`, `user_id`, `phone`, `mobile`, `sig`, `sign`, `signature`, `session`, `sid`, `key`, `secret`, `invite`, `share_id`, `utm_user`, or high-entropy opaque token query values ≥ 24 chars).
@@ -549,10 +571,10 @@ Sync operates in two modes: **CloudKit** (same-account Apple CloudKit Private Da
   - Uses durable **`sync_dirty = 1`** flags paired with device-local **`local_revision`** counters on all 5 synced tables (plus `pending_ck_deletes` in `local_kv`) as a crash-safe, race-free outbox: local transactions set `sync_dirty = 1, local_revision += 1`; `nextRecordZoneChangeBatch` captures the sent `local_revision`; `sentRecordZoneChanges` clears `sync_dirty = 0` **only when `local_revision` still matches**, so edits made while a batch is in flight are never lost. Startup replays any remaining dirty rows.
   - Uses Apple's change tokens, incremental delta fetches, rate-limit backoff, network-recovery retries, and best-effort `CKDatabaseSubscription` silent pushes (`UIBackgroundModes: [remote-notification]` and `aps-environment` on iOS), complemented by full foreground reconciliation.
 - **6-Type Record Model & Field-Level LWW Conflict Merge:**
-  - **5 entity record types (`Offer`, `Holding`, `Participation`, `Entitlement`, `UserProfile`):** Each row maps 1:1 to a `CKRecord` storing its `ck_system_fields`. `Participation` uses its deterministic composite `id` as the `CKRecord.ID.recordName`, ensuring offline iPhone enrollments and Mac SMS receipts converge on the exact same `CKRecord` instead of colliding on `idx_participations_scope`. On `serverRecordChanged` conflicts, all entities follow one deterministic merge policy:
-    1. **Per-field user LWW (`user_field_ts_json`):** For every user-editable field (including `follow_override`, `is_favorite`, `deleted_at`, `user_notes`, edited Pass 1 fields, `enrollment_state`, `tracking_enabled`, `reminder_level`, `entitlement.state`, `muted`), compare `local.user_field_ts[field]` vs. `remote.user_field_ts[field]` independently; the newer timestamp wins **for that field only**, and `user_field_ts_json` merges by taking the maximum timestamp per key. (`Holding` and `UserProfile` rows resolve by newer `updated_at`.) Editing `user_notes` on iPhone while toggling `is_favorite` or editing `title` on Mac preserves both changes losslessly.
-    2. **Append/embedded array fields** (`attachments_json`, `evidence_json`, `source_ids_json`, `split_from_ids_json`, `split_from_source_ids_json`, `quota_use_ids_json`, `participations.logs_json`, `entitlements.logs_json`) merge by **ID / `originKey` / `sha256` set union**. For `logs_json` entries carrying `deletedAt`, a non-nil `deletedAt` wins over an active copy so deleted or undone entries never resurrect.
-    3. **AI / system-owned fields** (any offer field absent from merged `user_field_ts_json`, plus airline `buckets_json` and `metadata_json`) resolve by newer **`ai_updated_at`** / **`system_updated_at`**.
+  - **5 entity record types (`Offer`, `Holding`, `Participation`, `Entitlement`, `UserProfile`):** Each row maps 1:1 to a `CKRecord` storing its `ck_system_fields`. `Participation` uses its deterministic UUIDv5 scope `id` (and AI-granted `Entitlement` rows use a deterministic UUIDv5 derived from `origin_key`) as `CKRecord.ID.recordName`, ensuring concurrent Mac/iPhone enrollments or re-scanned AI grants converge on the exact same `CKRecord` instead of colliding on SQLite unique indexes. On `serverRecordChanged` conflicts, all entities follow one deterministic merge policy:
+    1. **Per-field user LWW (`user_field_ts_json`):** For every user-editable field (including `follow_override`, `fit_override`, `planning_json`, `is_favorite`, `deleted_at`, `user_notes`, edited Pass 1 fields, `enrollment_state`, `tracking_enabled`, `reminder_level`, `entitlement.state`, `muted`, and `user_profile` preferences), compare `local.user_field_ts[field]` vs. `remote.user_field_ts[field]` independently; the newer timestamp wins **for that field only**, and `user_field_ts_json` merges by taking the maximum timestamp per key. (`Holding` rows resolve by newer `updated_at`.) Editing `user_notes` on iPhone while toggling `is_favorite` or editing `title` on Mac preserves both changes losslessly.
+    2. **Append/embedded array fields** (`entries_json` keyed by normalized `value`, `attachments_json` by `sha256`, `evidence_json` by `(sourceId, blockId)`, `source_ids_json`, `split_from_ids_json`, `split_from_source_ids_json`, `quota_use_ids_json`, `participations.logs_json`, `entitlements.logs_json`) merge by **deterministic set union**. For `logs_json` entries carrying `deletedAt`, a non-nil `deletedAt` wins over an active copy so deleted or undone entries never resurrect.
+    3. **AI / system-owned fields** (`fit_json`, `ai_summary_markdown`, any Pass 1 offer field absent from merged `user_field_ts_json`, plus airline `buckets_json` and `metadata_json`) resolve strictly by newer **`ai_updated_at`** / **`system_updated_at`**.
   - **1 content-addressed `Attachment` record type (`CKAsset`, keyed by `sha256`):** Uploaded once and immutable; iPhone downloads remote assets referenced by `attachments_json` lazily on first view and caches them locally.
   - **Sync scope:** Device-local `sources`, `local_revision`, Mac AI diagnostics, and Keychain credentials never enter CloudKit. `OfferEvidence.note` is capped at 2 KB per entry so `CKRecord` payloads remain far below CloudKit's 1 MB limit.
 - **Topological import:** Incoming `fetchedRecordZoneChanges` batches commit inside one `SyncApplier` transaction ordered `user_profile` → `holdings` → `offers` → `participations` → `entitlements`. For `participations`, `SyncApplier` also checks logical scope `(offer_id, period_key, subject_holding_id)` as a safety net, absorbing any mismatched-ID duplicate and enqueueing its orphan `CKRecord` deletion.
