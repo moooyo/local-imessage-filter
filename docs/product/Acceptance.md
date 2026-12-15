@@ -16,7 +16,7 @@ Run the following as one continuous episode. Start with an initialized profile, 
 | 4 | Record CNY 2,400 through December 14. Receive a total of CNY 1,800 through December 12, an ordinary payment, a refund and a separate achievement notice. | Keep CNY 2,400 as the latest known exact total. Record achievement without fabricating CNY 3,000. Preserve the older observation and distinguish the earning period from payout. |
 | 5 | End December without payment confirmation. In January receive one notice explicitly granting two CNY 25 vouchers for December, with distinct codes. | No January renewal. December remains pending until the grant. Exactly two independently usable instances link to one issuance and the correct December tier. |
 | 6 | Use one voucher on the offline phone. Receive official confirmation of that same use, replay the grant and restart both apps. | After sync, one is used and one usable, with exact codes and no duplicate debit, payout or expired reminder. |
-| 7 | Back up, change transport, restore in isolation and reconcile. | Both devices converge on the same identities, evidence, balances, action history and remaining future reminders. No second live library receives writes. |
+| 7 | Back up, restore in isolation (rotating the CloudKit zone epoch) and reconcile. | Both devices converge on the same identities, evidence, balances, action history and remaining future reminders. No second live library receives writes. |
 
 Repeat with the two enrollment confirmations reversed, duplicated source delivery, a failed write followed by retry, delayed attachments and an earlier snapshot. The same facts must give the same confirmed result. Also run a Mac-only variant with equivalent manual operations and sync off.
 
@@ -82,15 +82,15 @@ The [register](Decisions.md) links each decision to its governing behavior and a
 
 ### S15
 
-**Reanalyze and undo.** Trigger on-demand reanalysis of an offer or date range: verify protected fields and splits are preserved, rule changes ask for confirmation, and no flood of old alerts is sent. Undo a recent field edit or action via `LibraryWriter.undoOperation`: verify untouched fields revert while later independent edits remain intact.
+**Reanalyze and undo.** Trigger on-demand reanalysis of an offer or date range: verify protected fields and splits are preserved, rule changes ask for confirmation, and no flood of old alerts is sent. Undo a recent local field edit or action via `LibraryWriter.undoLocalAction`: verify untouched fields revert while later independent edits remain intact.
 
 ### S16
 
-**Pair and work offline.** Run Mac alone with sync off, then exercise CloudKit or WebDAV independently. On an offline phone, create a lightweight manual record with an attachment, update progress and reopen the app: records persist locally and never queue AI import. Reconnect with a simultaneous Mac change: verify semantic merge (progress cutoff, quota use set union, Q4 disputed use), out-of-order peer file tolerance and stable device-local layout.
+**Sync via CloudKit and work offline.** Run Mac alone with sync off, then enable private-database CloudKit sync (`CKSyncEngine`). On an offline phone, create a lightweight manual record with an attachment (pinned until CloudKit confirms upload), update progress and reopen the app: records persist locally and never queue AI import. Reconnect with a simultaneous Mac change: verify semantic merge on `serverRecordChanged` (protected fields, progress cutoff dominance including undated-total protection, quota use set union, Q4 disputed use), out-of-order batch foreign-key safety and stable device-local layout.
 
 ### S17
 
-**Pause, switch backend and recover from outages.** Pause sync with pending phone edits, verify local edits and reminders stay intact, then resume. Switch backend by taking a local backup, changing transport settings, uploading a fresh Mac baseline and re-pairing the phone (with its fresh `deviceId`). Inject an empty or failing remote listing: verify zero local data loss and clean retry on recovery. Verify unpairing stops phone sync reminders without deleting Mac data.
+**Pause, rotate zone on reset and recover from outages.** Pause sync with pending phone edits, verify local edits and reminders stay intact, then resume. Perform a full-replace restore on Mac and verify CloudKit zone-epoch rotation prevents stale remote records from resurrecting replaced state. Inject a CloudKit outage: verify zero local data loss and clean retry on recovery. Verify disabling sync on iPhone stops phone sync reminders without deleting Mac data.
 
 ### S18
 
@@ -136,8 +136,8 @@ Validate these dependencies before claiming the corresponding complete experienc
 | A9.1 | wx-db contract and observed history, cursor recovery, references, quotes, article body and late media | Show available evidence and missing ranges; no direct WeChat access. |
 | B4 | Full-quality retrieval and recovery of each supported original type, including upstream media | Label the actual quality; retain the best available copy and expose missing originals. |
 | C9 | Supported actions, text input, routing and confirmation on actual target OS versions without a new App Group | Open the relevant record and focused form. |
-| E1 | Signed Mac and phone access to the same permitted CloudKit container and library | Explain unavailability; allow local use or explicit WebDAV selection. |
-| E4 | Foreground, sleep and reconnect sync checks for CloudKit / supported WebDAV server | Expose freshness and retry on reconnect; keep local plans usable offline. |
+| E1 | Signed Mac and phone access to the same permitted CloudKit container (`iCloud.com.dealradar.sync`) | Explain unavailability; continue local Mac-only use with sync Off. |
+| E4 | Foreground, sleep, silent push and reconnect sync checks on CloudKit private DB | Expose freshness and retry on reconnect; keep local plans usable offline. |
 | G5 | Passage and region attribution on actual originals, including multi-offer posters and externally supplied material | Display the retained source or excerpt and identify unavailable precision. |
 
 ## Release evidence

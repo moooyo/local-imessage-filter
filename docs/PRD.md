@@ -42,16 +42,16 @@ Today is a view, not a fourth inventory. Cards and accounts supply personal cont
 - Track progress manually except for unambiguous official notices about the person. Preserve existing airline balance refresh as a distinct account capability. Do not build purchase matching, spend estimation from transaction alerts, payment recommendations, spending optimization or general financial management.
 - Never submit an external enrollment, claim or redemption on the person's behalf. Opening an entry is navigation. Confirming an action records a fact; undoing it does not undo the external action. Do not build reservation, cancellation, refund or return workflows for services.
 - Do not build a general subscription, software license or stored-value portfolio manager, a nationwide card-product catalog, autonomous account discovery, or continuous monitoring of bank websites. A monthly membership granted as a benefit remains in scope.
-- No direct WeChat acquisition, independent iPhone AI, new App Group dependency, simultaneous production sync backends, multiple active Macs or automatic device takeover. Do not expand the existing export formats.
+- No direct WeChat acquisition, independent iPhone AI, new App Group dependency, WebDAV or multi-backend sync, multiple active Macs or automatic device takeover. Do not expand the existing export formats.
 
 ## Product boundaries
 
 | Actor | Owns | Must not assume |
 |---|---|---|
 | Mac | Source access, model execution, interpretation, personal fit, plan creation, original business materials, diagnostics and backups | That every user action originated on Mac, or that an AI result can override a personal fact |
-| iPhone | Local browsing, existing plans, manual actions and lightweight creation; optional explicit text queries and correction requests to Mac | That Mac is online, that opening a link succeeded, or that attached material is an AI import |
+| iPhone | Local browsing, offline search, existing plans, manual actions and lightweight creation | That Mac is online, that opening a link succeeded, or that attached material is an AI import |
 | wx-db | Upstream WeChat extraction, source archive and official-account article retrieval | Availability of any specific API, historical depth or original file until verified |
-| Sync provider | Transfer of the selected library and device actions | Authority to infer outcomes from arrival order or to act as the only backup |
+| CloudKit (Private DB) | Optional same-account transfer of the selected library and device actions (or Off for Mac-only use) | Authority to infer outcomes from arrival order or to act as the only backup |
 | AI provider | Interpretation of supplied material under a user-configured, trusted service | That a trusted service makes all source claims true or all predictions authoritative |
 
 Use the same analysis path for the one-time initial history scan and ongoing work. Both historical backfill and incremental message analysis run on a single resident local 4B model on Mac (no runtime model switching, no 9B/35B dependency, no larger fallback and no recurring full scans). Preserve the same business rules regardless of provider. Analysis may suggest relationships and changes; only a validated business operation can alter personal records.
@@ -81,6 +81,19 @@ A manual update records CNY 2,400 through December 14. A later message reporting
 
 ## Readiness and change control
 
-The [application architecture](ARCHITECTURE.md) and [AI recognition pipeline](AI_ARCHITECTURE.md) describe the target implementation. Rewards Filter is a **single-user personal project** built clean-slate for v1 (no legacy migration layer); reliability and operational mechanisms intentionally favor simplicity, local snapshots and pragmatic recoverability over enterprise high-availability or multi-epoch distributed protocols.
+The [application architecture](ARCHITECTURE.md) and [AI recognition pipeline](AI_ARCHITECTURE.md) describe the target implementation. Rewards Filter is a **single-user personal project** built clean-slate for v1 (no legacy migration layer); reliability and operational mechanisms intentionally favor simplicity, native CloudKit private-database sync (`CKSyncEngine`), local snapshots and pragmatic recoverability over enterprise high-availability or multi-backend protocols.
+
+### Personal v1 scope trim
+
+To keep v1 focused and maintainable for one user, the following secondary capabilities are explicitly retired or deferred beyond v1 (decision IDs are preserved in [Decisions.md](product/Decisions.md)):
+
+| Area | Decision IDs | Personal v1 posture |
+|---|---|---|
+| Sync transport & backend migration | **E1, E6, E7** | **CloudKit Private DB or Off only.** WebDAV transport, QR pairing and backend migration (**E7**) are retired. |
+| Remote iPhone → Mac AI relay | **A6, G10, C9** | **Deferred to v1.1.** iPhone uses fast offline local search/filters; explicit AI Q&A and text corrections run locally on Mac. |
+| Per-product card handbook lookup | **A9.2** | **Deferred to v1.1.** v1 keeps SSRF-hardened read-only public offer/rule page & PDF retrieval. |
+| Cross-device field-level undo | **D6** | **Simplified.** Recent local undo on the originating device plus daily GRDB snapshot recovery. |
+| Complex compound rules & nested Fit AST | **A2, Participation** | **Pragmatic automation.** Execute flat-DNF single-card fit and common daily/weekly/monthly/drop rules; display complex conditional/multi-quarter prose as readable terms & manual checklists. |
+| Secondary UI permutation matrix | **G4, G6, G8, G15** | **Incremental.** Ship clean default densities, essential Today sections, institution/card/expiry wallet views and core Mac shortcuts in v1; expand extra view modes and continuous single-key review later. |
 
 Validate core business invariants (exact quantities, cutoff dominance, protected edits, Q1–Q4), local 4B model eval fixtures and real device behavior separately using the [acceptance checks](product/Acceptance.md#release-evidence). Unverified upstream integrations (such as wx-db) must expose their actual availability and fallback.

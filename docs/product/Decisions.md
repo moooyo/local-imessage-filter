@@ -13,7 +13,7 @@ Baseline 1.0 contains **62 primary decisions and four binding conflict rulings**
 | A3 | Track confirmed personal enrollment | [Enrollment](Participation.md#enrollment-and-personal-evidence) | [S04](Acceptance.md#s04): Start once from a clear receipt, not from an invitation or an ambiguous forward. Respect explicit stops. |
 | A4 | Update relevant information as it arrives; interpret group shares per sender | [Community intelligence](Discovery.md#conversations-and-community-intelligence) | [S03](Acceptance.md#s03): Combine one sender's parts, never different participants' fragments. Update an unopened, unfollowed guide from an attributable correction without a promotional alert. |
 | A5 | Direct edits and previewed text corrections | [Corrections](Records.md#correction-and-review) | [S14](Acceptance.md#s14): Preview a Mac interpretation before changing protected fields. |
-| A6 | Local text search, filters and optional AI questions | [Search](Experience.md#search-and-questions) | [S19](Acceptance.md#s19): Offline lookup works; an explicit answer links to evidence and changes nothing. |
+| A6 | Local text search, filters and optional Mac AI questions | [Search](Experience.md#search-and-questions) | [S19](Acceptance.md#s19): Offline lookup works on both devices; explicit Mac AI answers link to evidence and change nothing (phone→Mac relay deferred to v1.1). |
 | A7 | Lightweight iPhone creation | [Manual creation](Experience.md#import-and-manual-creation) | [S16](Acceptance.md#s16): A new record with an attachment survives offline restart. |
 | A8 | Mac-only AI material import | [Import](Experience.md#import-and-manual-creation) | [S16](Acceptance.md#s16): Phone attachments neither run inference nor enqueue extraction on Mac. |
 | A9.1 | wx-db supplies official-account articles | [Sources](Discovery.md#source-boundaries) | [S03](Acceptance.md#s03): A forwarded article can be enriched later without a second activity or direct retrieval. |
@@ -56,20 +56,20 @@ Baseline 1.0 contains **62 primary decisions and four binding conflict rulings**
 | D3 | On-demand reanalysis honoring protections | [Reanalysis](Records.md#correction-and-review) | [S15](Acceptance.md#s15): Rerun selected records while preserving protected fields and confirming rule overwrites. |
 | D4 | Merge confirmed matches, separate distinct records, group uncertainty | [Identity](Discovery.md#identity-and-consolidation) | [S14](Acceptance.md#s14): A user split survives reanalysis without duplicating progress or grants. |
 | D5 | Prioritize review by real impact | [Review](Records.md#correction-and-review) | [S14](Acceptance.md#s14): Actionable ambiguity escalates; harmless gaps stay out of pending tasks. |
-| D6 | Selective undo for recent actions | [History](Records.md#correction-and-review) | [S15](Acceptance.md#s15): Compensate untouched fields from recent operations while preserving later independent facts. |
+| D6 | Lightweight recent local undo | [History](Records.md#correction-and-review) | [S15](Acceptance.md#s15): Compensate untouched fields from recent local operations while preserving later independent edits. |
 
 ## E — Device collaboration
 
 | ID | Decision | Governing section | Acceptance check |
 |---|---|---|---|
-| E1 | Off, CloudKit or WebDAV | [Transport](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Each mode works independently without a simultaneous second production backend. |
+| E1 | Off or CloudKit Private DB (CloudKit-only) | [Transport](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Run Mac-only with sync Off or sync via Apple CloudKit Private DB (`CKSyncEngine`); WebDAV is dropped. |
 | E2 | Mac knowledge, shared personal actions, local presentation | [Authority](Records.md#device-authority-and-conflicts) | [S16](Acceptance.md#s16): Phone edits persist without Mac approval; workspace layout remains local. |
-| E3 | Merge by business meaning | [Conflicts](Records.md#device-authority-and-conflicts) | [S06](Acceptance.md#s06): Repeated increments count once; a delayed older total cannot displace a newer one. |
-| E4 | Change-driven transfer plus periodic reconciliation | [Transfer](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Reconnect and recover missed work; urgent entries precede historical files. |
-| E5 | One Mac and at most one paired iPhone | [Device roles](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Mac alone remains usable; replacing a phone uses a fresh local device ID. |
-| E6 | CloudKit same-account sync or direct WebDAV setup | [Pairing](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Pair via private CloudKit or direct WebDAV credentials (optional QR convenience). |
-| E7 | Backup-then-switch backend migration | [Migration](Records.md#sync-and-device-lifecycle) | [S17](Acceptance.md#s17): Take a local snapshot, switch transport, upload fresh Mac baseline and re-pair phone. |
-| E8 | Safe pause, unpair and outage behavior | [Device lifecycle](Records.md#sync-and-device-lifecycle) | [S17](Acceptance.md#s17): Pausing retains writes; unpairing stops sync reminders; outages never delete data. |
+| E3 | Merge by business meaning | [Conflicts](Records.md#device-authority-and-conflicts) | [S06](Acceptance.md#s06): Repeated increments count once; a delayed older or undated total cannot displace a newer known-cutoff total. |
+| E4 | Change-driven transfer plus CloudKit silent push & periodic reconciliation | [Transfer](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Reconnect and recover missed work; urgent entries precede historical files. |
+| E5 | One Mac and at most one paired iPhone | [Device roles](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Mac alone remains usable; replacing a phone simply signs into the same iCloud private library. |
+| E6 | Same-account CloudKit private library discovery | [Pairing](Records.md#sync-and-device-lifecycle) | [S16](Acceptance.md#s16): Discover and confirm the existing private CloudKit zone under the same Apple Account (no QR/WebDAV pairing). |
+| E7 | *(Retired — CloudKit-only)* | [Sync lifecycle](Records.md#sync-and-device-lifecycle) | Retired when WebDAV was dropped; full-replace restore rotates the CloudKit zone epoch ([S17](Acceptance.md#s17)). |
+| E8 | Safe pause, unpair and outage behavior | [Device lifecycle](Records.md#sync-and-device-lifecycle) | [S17](Acceptance.md#s17): Pausing retains writes; turning sync off stops phone sync reminders; outages never delete data. |
 
 ## F — Backup and restore
 

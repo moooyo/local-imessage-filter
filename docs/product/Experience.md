@@ -62,7 +62,7 @@ Lead benefit detail with current usability, remaining value, expiry and the entr
 
 Offer full results with combinable filters such as institution, card, status, category, date, region, attention and eligibility. Include archived and unfollowed results when requested. Save dynamic queries rather than frozen result lists; allow pinning them on Mac. Local search and filters must work without a model, network or awake Mac on the phone's available data.
 
-Offer a separate, explicit natural-language action. For example, “Which of my unused hotel nights expire before July?” must distinguish known expiries from missing dates and cite the underlying records. Show freshness, scope and missing material. An answer is not a new fact, an external research request or a spending recommendation. Route explicit phone text questions and correction requests to Mac. If unavailable, keep basic search usable and report that analysis is unavailable. Never start AI work on each keystroke.
+Offer a separate, explicit natural-language action **on Mac**. For example, “Which of my unused hotel nights expire before July?” must distinguish known expiries from missing dates and cite the underlying records. Show freshness, scope and missing material. An answer is not a new fact, an external research request or a spending recommendation. Never start AI work on each keystroke. (Remote iPhone → Mac AI question and correction relay is deferred to v1.1; iPhone relies on fast offline local search and filters in v1.)
 
 ## Import and manual creation
 

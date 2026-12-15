@@ -53,11 +53,11 @@ A personal action is durable and visible immediately on the originating device, 
 
 ## Sync and device lifecycle
 
-- **E1:** Select Off, CloudKit or WebDAV. Only one backend is active at a time; Mac-only use with sync Off has zero sync overhead.
-- **E4:** Push and pull incremental per-origin operation files on local changes, foregrounding and periodic timers. Prioritize active credentials and personal actions over bulk historical posters, and reconcile local notifications when remote updates arrive.
-- **E5–E6:** One Mac and at most one paired iPhone. CloudKit uses the user's same-account private database; WebDAV uses direct server URL/credential configuration (with optional QR convenience; no expiring single-use pairing token protocol required). Replacing an iPhone simply assigns a fresh local device ID on the new install.
-- **E7:** To switch sync backend, take a local Mac snapshot backup, change the transport setting, upload a fresh Mac baseline and re-pair the iPhone (replaying any unsent local ops). Do not write to two backends simultaneously or automatically delete the old remote data.
-- **E8:** Pausing sync keeps local data, queued ops and existing local reminders working. Unpairing stops sync and clears sync-managed reminders on that phone without deleting Mac data. Remote outages or empty listings never trigger local deletion; surface the error and retry on recovery.
+- **E1:** Select **Off** or **CloudKit** (user's private Apple CloudKit database via native `CKSyncEngine`). WebDAV and multi-backend transport switching are dropped; Mac-only use with sync Off has zero sync overhead.
+- **E4:** Push and pull incremental `CKRecord` changes on local commits, foregrounding, periodic timers and CloudKit silent push notifications. Prioritize active credentials (`CKAsset`) and personal actions over bulk historical posters, and reconcile local notifications when remote updates arrive.
+- **E5–E6:** One Mac and at most one paired iPhone under the same Apple Account private CloudKit zone. Replacing an iPhone simply enables CloudKit on the new phone and pulls the existing private zone.
+- **E7 *(Retired)*:** Multi-backend migration is retired under CloudKit-only sync. After a full-replace snapshot restore or library reset, Mac rotates to a fresh private zone epoch (`RewardsFilterZone_<epoch>`) so stale remote records cannot resurrect cleared data.
+- **E8:** Pausing sync keeps local data, pending changes and existing local reminders working. Disabling sync on iPhone stops sync and clears sync-managed reminders on that phone without deleting Mac data. CloudKit outages never trigger local deletion; surface the error and retry on recovery.
 
 ## Backup and restore
 

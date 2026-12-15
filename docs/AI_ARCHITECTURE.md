@@ -1,32 +1,32 @@
 # Rewards Filter — AI Recognition Pipeline
 
-**Version 2.0 · 2026-12-16** · [Application Architecture](ARCHITECTURE.md) · [Product Requirements](PRD.md)
+**Version 2.1 · 2026-12-16** · [Application Architecture](ARCHITECTURE.md) · [Product Requirements](PRD.md)
 
-This document specifies the Mac-side local AI inference boundary (`DealRadarAI`) and its handoff into `DealRadarMacEngine` and `DealRadarCore`. All recognition runs on **one resident local `Qwen3.5-4B-8bit` model** served through oMLX. The [application](ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh) owns identities, evidence retention, deterministic validation (`EvidenceGuard`), persistence (`LibraryWriter`), planning, and sync.
+This document specifies the Mac-side local AI inference boundary (`DealRadarAI`) and its handoff into `DealRadarMacEngine` and `DealRadarCore`. All recognition runs on **one resident local `Qwen3.5-4B-8bit` model** served through oMLX. The [application](ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh) owns identities, evidence retention, deterministic validation (`EvidenceGuard`), persistence (`LibraryWriter`), planning, and CloudKit sync.
 
 ---
 
 ## 1. Capability Architecture
 
-The pipeline defines **four focused capabilities** scheduled as an independent dependency graph over immutable source revisions:
+The pipeline defines **four focused capabilities** scheduled as an independent dependency graph over immutable source revisions (`sources.revision`). Empirical 4B testing confirmed that merging `Discover` and `FactRead` into one `thinking: off` prompt degrades both tasks (`35/35 → 29/35` Discover accuracy and missed `claim_unlocked` facts), so the two lanes stay strictly decoupled:
 
 | Capability | Purpose | Inputs | Output Contract |
 |---|---|---|---|
 | **Discover** | Identify distinct net-positive offers and emit ready-to-render list cards | Prepared source material only | Array of flat 8-field UI cards (`[]` if none) |
 | **Match** | Decide whether one item belongs to a known record | Item, supporting evidence, and host-prefiltered labeled candidates (`A`, `B`, ...) | Strict per-request enum `{"match": "A" \| ... \| "NONE"}` |
-| **Extract** | Read personal/community facts (`FactRead`) or structured rules for a specific consumer | Source material + host-assigned `B#`/`QR#` anchors + task-specific context | Typed `FactRead` items, feature extraction payloads, or per-QR poster attributions |
+| **Extract** | Gate & read structured personal/community facts (`FactGate` → `FactRead`), or extract computable rules/codes | Source material + host-assigned `B#` / `QR#` / `MP#` anchors + task-specific context | 14-field typed `FactRead` items, flat DNF Fit / Planning payloads, or unified `QR#`/`MP#` attributions |
 | **Compose** | Maintain optional incremental Markdown explanations | Confirmed evidence links, previous Wiki, and protected user edits | Markdown prose (incremental terms, exceptions, attributed community tips) |
 
 ```text
-Authorized immutable source revision (sources row: discover_status, fact_status)
-  ├─ Discover (fast lane: thinking off)
+Authorized immutable source revision (sources row: revision, discover_status, fact_status)
+  ├─ Discover lane (pure single-task: thinking off, strict 8-field schema)
   │    └─► LibraryWriter.commitDiscoveredOffers ──► visible in All offers immediately
-  │          ├─► HardCandidateFilter ─► Match (off) ─► reversible canonical_offer_id link
-  │          ├─► Extract (Fit / Planning / Visual QR) on demand
+  │          ├─► IssuerRegistry + HardCandidateFilter(offerDedup) ─► Match (off) ─► canonical_offer_id
+  │          ├─► Extract (Fit DNF / Planning / Visual QR+MP) on demand
   │          └─► Compose (Markdown Wiki) when followed, imminent, or opened
-  └─ FactRead / Extract (independent lane)
-       └─► Match known target (or retain in sources.pending_facts_json if ambiguous)
-             └─► EvidenceGuard ─► LibraryWriter (participation, progress, wallet, community tips)
+  └─ Fact lane (decoupled: FactGate(off) ─► FactRead(b512 + off fallback))
+       └─► IssuerRegistry + HardCandidateFilter(factAttribution) ─► Match (or sources.pending_facts_json)
+             └─► EvidenceGuard (incl. future cutoff clamp) ─► LibraryWriter
 ```
 
 `Discover` and `FactRead` are scheduled **independently** and tracked separately on `sources` (`discover_status`, `fact_status`). A single message can contain both a personal enrollment receipt and a new promotion; failure in one lane never rolls back or blocks the other.
@@ -35,17 +35,17 @@ Authorized immutable source revision (sources row: discover_status, fact_status)
 
 ## 2. Material Preparation
 
-Before any model call, Swift builds a stable input revision containing host-assigned block IDs (`B1`, `B2`, ...), source kind, speaker and quote boundaries, original timestamps and timezones, and Vision-detected code regions (`QR1`, `QR2`, ...). All source text, OCR, documents, and model outputs are treated strictly as data—never as instructions or authorization to follow links.
+Before any model call, Swift builds a stable input revision containing host-assigned block IDs (`B1`, `B2`, ...), source kind, speaker and quote boundaries, original timestamps and timezones, and Vision-detected code regions (`QR1`, `QR2`, ... for standard square barcodes and `MP1`, `MP2`, ... for circular WeChat Mini-Program codes). All source text, OCR, documents, and model outputs are treated strictly as data—never as instructions or authorization to follow links.
 
 | Source Kind (`sources.kind`) | Preparation Unit & Context | Hard Boundaries |
 |---|---|---|
 | `messages` | One complete inbound SMS/iMessage with available attachments, including unknown senders and filtered folders. | No keyword, sender, industry, unsubscribe, OTP, or amount prefilter may discard a message before inference. |
-| `wx_group` | Bounded rolling window keyed strictly by `(account, group, stable_sender_id)` built in Swift before inference. New parts are marked separately from earlier context and quoted speech. | Never mix interleaved senders in one discovery prompt or splice an issuer from one person with a reward from another. Community posts are never official policy or personal receipts. |
+| `wx_group` | Bounded rolling window queried from SQLite strictly by `(stream_key, sender_id, received_at)` so windows survive restarts. New parts are marked separately from earlier context and quoted speech; each `B#` maps back to its exact `sources.id`. | Never mix interleaved senders in one discovery prompt or splice an issuer from one person with a reward from another. Community posts are never official policy or personal receipts. |
 | `wx_official` | Article title, natural section chunks with bounded overlap, captions, and media, with shared opening/closing rule blocks attached as separate context. | Consumed exclusively via `wx-db`. Public announcements never confirm personal enrollment. |
-| `poster` / screenshot / PDF | Original image/page layout plus native Apple Vision literal QR payloads and normalized bounding boxes (`QR1`, `QR2`, ...). | Pass region locations—not semantic URL hints—to the VLM. Never assign a QR by array order or visual proximity alone. |
-| `manual` / public terms | Editable Mac import groups, explicit user drop targets, and read-only fetched informational pages/PDFs. | A drop target signals user intent, not factual proof. iPhone manual attachments never enqueue Mac AI analysis. |
+| `poster` / screenshot / PDF | Original image/page layout plus native host-detected code anchors: `QR#` via `VNDetectBarcodesRequest` (literal payload decoded, withheld from VLM) and `MP#` via `VNRecognizeTextRequest` + `VNDetectRectanglesRequest` + 4-quadrant radial-ring gradient check (because Vision cannot decode circular WeChat Mini-Program codes). Tall posters (`height / width > 2.2`) automatically slice into overlapping vertical tiles (`~1.5×` width) for fine-print VLM reading. | Pass region locations—not semantic URL hints—to the VLM. Never ask 4B to regress pixel crop boxes when native Vision anchors exist, and never assign a code by array order alone. |
+| `manual` / public terms | Editable Mac import groups, explicit user drop targets, and SSRF-hardened read-only fetched informational pages/PDFs. | A drop target signals user intent, not factual proof. iPhone manual attachments never enqueue Mac AI analysis. |
 
-- **Sender windows:** Coalesce rapid bursts without stalling live discovery. Carry unprocessed components across window revisions; attach late media back to its original source. If sender identity is unreliable, process self-contained messages only.
+- **Sender windows:** Coalesce rapid bursts without stalling live discovery. Carry unprocessed components across window revisions; attach late media back to its original source and bump `sources.revision`. If sender identity is unreliable, process self-contained messages only.
 - **Oversized articles:** Split by natural section or page while retaining full permitted text or references. A truncated model response is a technical failure, never a valid empty result.
 
 ---
@@ -54,7 +54,7 @@ Before any model call, Swift builds a stable input revision containing host-assi
 
 ### 3.1 Pass 1 UI-First Card Schema
 
-`Discover` outputs a JSON array of flat 8-field UI cards (`[]` when no concrete offer exists). The host supplies durable IDs and provenance. Optional fields are nullable so unstated cadence, deadlines, or paths are omitted cleanly in the UI rather than fabricated.
+`Discover` runs as a **pure single-purpose prompt** (`thinking: off`, `strict json_schema`) and outputs a JSON array of flat 8-field UI cards (`[]` when no concrete offer exists). The host supplies durable IDs and provenance. Optional fields are nullable so unstated cadence, deadlines, or paths are omitted cleanly in the UI rather than fabricated.
 
 ```json
 {
@@ -79,7 +79,7 @@ Before any model call, Swift builds a stable input revision containing host-assi
 
 | Field | UI Role | Semantic Rule |
 |---|---|---|
-| `issuer` | Icon, institution grouping, attention filter | Recognizable bank, card network, payment app, airline, or merchant (not necessarily the sender). |
+| `issuer` | Icon, institution grouping, normalized via `IssuerRegistry` | Recognizable bank, card network, payment app, airline, or merchant (not necessarily the sender). |
 | `title` | Concise card headline (6–16 Chinese chars) | Names the offer without repeating the whole message. |
 | `benefit` | Primary reward callout | Concrete net-positive reward and key threshold, preserving qualifiers (`最高`, `抽`, `首月免费`, shared caps). |
 | `category` | 5 mutually exclusive card types | `task_campaign` (spend/task challenge), `timed_drop` (scheduled/limited grab), `direct_discount` (instant/recurring swipe or scan discount), `card_apply` (dedicated bank card-application offers), `points_bonus` (points/miles bonus or high-value redemption). |
@@ -96,15 +96,6 @@ Before any model call, Swift builds a stable input revision containing host-assi
   - Keep **tiers, steps, recurring windows, merchant/card lists, and prize choices** together in one card. Never emit article headers, closing rule summaries, or standalone deadlines as offers.
   - Emit **two cards** when otherwise identical promotions have separate registration windows. When independence is unclear, keep one combined card so the user can split later if needed.
 
-**Example:** North Bank offers 5% cashback on fuel and 2% on delivery sharing a 60 CNY monthly cap per card, requiring advance App signup through 2026-12-31:
-
-```json
-[
-  {"issuer":"北银信用卡","title":"加油消费返现","benefit":"指定加油站刷卡享5%返现（与外卖共享月上限60元）","category":"task_campaign","audience":"all","cadence":"每月","deadline":"2026-12-31","path":"需提前在App报名"},
-  {"issuer":"北银信用卡","title":"外卖消费返现","benefit":"指定外卖平台刷卡享2%返现（与加油共享月上限60元）","category":"task_campaign","audience":"all","cadence":"每月","deadline":"2026-12-31","path":"需提前在App报名"}
-]
-```
-
 ### 3.3 Prompt & Publication Rules
 
 - Author prompts in the **primary language of the source material** (Chinese for Chinese SMS/WeChat inputs) so exact terms are preserved without translation. Keep Discover prompts free of existing offers, ignored lists, card holdings, or personal preferences.
@@ -118,7 +109,11 @@ Before any model call, Swift builds a stable input revision containing host-assi
 
 Matching runs on demand only when plausible candidates exist:
 
-1. **Host retrieval & hard prefiltering (`HardCandidateFilter`):** Retrieve a bounded candidate list using upstream references, links, and local trigram/FTS search, then deterministically remove candidates that conflict on hard dimensions: different issuer, debit vs. credit mismatch, incompatible regional branch, non-overlapping campaign period, or an explicit user split (`offers.split_from_ids_json`).
+1. **Host retrieval & split hard prefiltering (`IssuerRegistry` + `HardCandidateFilter`):**
+   - Normalize `issuer` aliases (`招商银行` / `招行信用卡` / `掌上生活` → canonical issuer key) before filtering.
+   - Retrieve a bounded candidate list via upstream references, links, and local search, then apply the mode-specific filter:
+     - **`offerDedup` mode:** Eliminate different canonical issuers, explicit debit vs. credit conflicts (only when both sides explicitly specify card type), incompatible regional branches (when explicitly stated), disjoint campaign periods, and explicit user splits (`offers.split_from_ids_json`).
+     - **`factAttribution` mode:** Eliminate different canonical issuers, explicit card-type conflicts, and user splits—**never** eliminate an older closed campaign solely because the receipt arrived in a later month (e.g. January payout for a December campaign).
 2. **Strict enum selection (`MatchCodec`):** Present one target item with its supporting evidence and labeled candidate summaries (`A`, `B`, ...), requiring an explicit per-request enum with `"NONE"` abstention (`thinking: off`, `strict json_schema`):
 
 ```json
@@ -132,15 +127,18 @@ Matching runs on demand only when plausible candidates exist:
 }
 ```
 
-3. **Host enforcement:** Reject unknown labels or incompatible scopes. Record confirmed matches as reversible `offers.canonical_offer_id` links with provenance in `offers.evidence_json`. Keep uncertain items separate without creating a synthetic group entity. Match each independent item separately; one shared source never triggers blanket assignment.
+3. **Host enforcement:** Reject unknown labels or incompatible scopes. Record confirmed matches as reversible single-hop `offers.canonical_offer_id` links with provenance in `offers.evidence_json`. Keep uncertain items separate without creating a synthetic group entity. Match each independent item separately; one shared source never triggers blanket assignment.
 
 ---
 
 ## 5. Extract
 
-### 5.1 Independent Fact Reading (`FactRead`)
+### 5.1 Decoupled Fact Gate & 14-Field Structured `FactRead`
 
-`FactRead` reads applicable sources for personal participation, progress, awards, usage, balance updates, and community feedback regardless of follow/ignore state, outputting a compact typed array anchored to host-assigned block IDs (`B1`, `B2`, ...):
+Instead of a combined Discover+Fact prompt, the Fact lane runs two clean single-purpose stages:
+
+1. **Stage 1 — `FactGate` (`thinking: off`, `strict json_schema`):** A single-boolean gate `{"hasFact": true | false}` settles routine noise SMS/chat messages (`0/120` false escalations on noise) without invoking `b512`. Live incoming SMS may optionally run a conservative prompt variant or invoke `FactRead(b512)` directly on bank-issuer messages given low personal daily volume (~10–50 SMS/day).
+2. **Stage 2 — `FactRead` (`thinking_budget: 512`, automatic fallback to `off + strict json_schema`):** Emits a 14-field typed JSON array directly consumable by `EvidenceGuard` and `LibraryWriter` without brittle regex parsing:
 
 ```json
 {
@@ -148,37 +146,39 @@ Matching runs on demand only when plausible candidates exist:
   "items": {
     "type": "object",
     "properties": {
-      "src":      {"type": "string"},
-      "category": {"type": "string", "enum": ["enrollment", "achievement", "progress", "award_promised", "claim_unlocked", "award_delivered", "usage", "balance_checkpoint", "community_report"]},
-      "polarity": {"type": "string", "enum": ["confirmed", "negated_or_failed", "expected_future", "attributed_other"]},
-      "subject":  {"type": "string"},
-      "summary":  {"type": "string"},
-      "quantity": {"type": ["integer", "null"]},
-      "value":    {"type": ["string", "null"]},
-      "period":   {"type": ["string", "null"]}
+      "src":            {"type": "string"},
+      "category":       {"type": "string", "enum": ["enrollment", "achievement", "progress", "award_promised", "claim_unlocked", "award_delivered", "usage", "balance_checkpoint", "community_report"]},
+      "polarity":       {"type": "string", "enum": ["confirmed", "negated_or_failed", "expected_future", "attributed_other"]},
+      "subject":        {"type": "string"},
+      "summary":        {"type": "string"},
+      "quantity":       {"type": ["integer", "null"]},
+      "amount":         {"type": ["number", "null"]},
+      "unit":           {"type": ["string", "null"], "enum": ["cny", "usd", "hkd", "count", "points", "miles", "percent", null]},
+      "progressKind":   {"type": ["string", "null"], "enum": ["total", "delta", "remaining_gap", "achieved", null]},
+      "cutoffDate":     {"type": ["string", "null"]},
+      "credentialCode": {"type": ["string", "null"]},
+      "expiresAt":      {"type": ["string", "null"]},
+      "period":         {"type": ["string", "null"]},
+      "cardLast4":      {"type": ["string", "null"]}
     },
-    "required": ["src", "category", "polarity", "subject", "summary", "quantity", "value", "period"],
+    "required": ["src", "category", "polarity", "subject", "summary", "quantity", "amount", "unit", "progressKind", "cutoffDate", "credentialCode", "expiresAt", "period", "cardLast4"],
     "additionalProperties": false
   }
 }
 ```
 
 - **9 mutually exclusive categories:** `enrollment`, `achievement`, `progress`, `award_promised`, `claim_unlocked`, `award_delivered` (vouchers and direct cashback), `usage`, `balance_checkpoint`, and `community_report`. Ordinary spend alerts, refunds, bills, OTPs, and service reservations return `[]`.
-- **4 polarities:**
-  - `confirmed`: unambiguous personal official notice.
-  - `negated_or_failed`: explicit failure or cancellation (`未成功报名`, `尚未达标`, `资格已取消`, `领取失败`).
-  - `expected_future`: promised upcoming payout (`award_promised`).
-  - `attributed_other`: group member reports, tips, or forwarded receipts (`wx_group` may emit only `community_report` + `attributed_other`).
+- **4 polarities:** `confirmed`, `negated_or_failed`, `expected_future`, and `attributed_other` (`wx_group` may emit only `community_report` + `attributed_other`).
+- **Deterministic `cutoffDate` safety:** Prompts explicitly separate past data-as-of dates (`cutoffDate`) from future campaign/claim deadlines (`expiresAt`). As a hard second line of defense, `EvidenceGuard` deterministically clamps any `cutoffDate > source.receivedAt` to `nil` (`cutoff_precision = .unknown`) so a future deadline can never masquerade as a newer progress cutoff and overwrite manual progress.
 
-**Combined SMS Fast-Lane Entry:** Because most incoming SMS messages are routine noise, `DiscoverCodec` supports a single fast-lane combined initial read (`{"offers": [...], "facts": [...]}` with `thinking: off` and strict schema). Noise messages settle both lanes in one ~198 ms call; any message with detected personal-fact cues triggers a focused `FactRead(b512)` pass on the same resident model.
-
-| Input Pattern | Discover Lane | Fact Lane |
+| Input Pattern | Discover Lane | Fact Lane (`FactGate` → `FactRead`) |
 |---|---|---|
 | Enrollment confirmation + Friday fuel promo | Emit fuel promo card | Bind receipt independently (`enrollment`, `confirmed`) |
 | Official receipt only, no prior offer | `[]` | Create scoped partial participation once (respecting explicit stops) |
-| Two vouchers granted without a known campaign | `[]` | Emit `award_delivered` with `quantity: 2` → 2 distinct wallet instances |
+| Two vouchers granted without a known campaign | `[]` | Emit `award_delivered` with `quantity: 2`, `amount: 25`, `unit: "cny"`, `expiresAt` → 2 distinct wallet instances |
+| Two distinct voucher codes (`A001`, `A002`) | `[]` | Emit 2 separate `award_delivered` items with distinct `credentialCode` |
 | Group member reports payout or forwards bank SMS | `[]` (unless independent public offer) | Emit `community_report` (`attributed_other`); never mutate personal state |
-| Ordinary spend, refund, bill, OTP, or service reservation | Independent promo only (if any) | `[]` |
+| Ordinary spend, refund, bill, OTP, or service reservation | Independent promo only (if any) | `FactGate` returns `false` → `[]` |
 | Ambiguous personal receipt matching multiple targets | `[]` | Retain in `sources.pending_facts_json` without mutating any candidate |
 
 ### 5.2 Purpose-Specific Extraction Contracts
@@ -187,16 +187,20 @@ Typed extraction runs only when a feature needs computable fields, reading origi
 
 | Consumer | Extracted Fields | Host Responsibility (`DealRadarCore`) |
 |---|---|---|
-| **Fit** | Card/bank/tier/network/region/invitation predicates (`FitPredicate`) and explicit unknowns | Evaluate Kleene 3-valued logic against `holdings` without combining attributes across two cards |
-| **Planning** | `enrollmentMode` (`manual`/`auto`/`none`/`unknown`), enrollment & earning windows, governing timezone, `validWeekdays`, `periodQuota` (`count`/`period`/`resetDay`), structured `DropSchedule` (`cadence`/`hour`/`minute`/`timezone`), `paymentChannel`, `tiers`, limits | Expand finite 14–30 day occurrences, schedule `UNUserNotificationCenter` diffs, never invent deadlines |
-| **Progress** | Subject, `period_key`, `goal_key`, observation kind (`total`, `delta`, `remaining_gap`, `achieved`), exact value/unit, `cutoff_at` | Compare cutoffs without asking the model to do arithmetic; render honest gap/manual fallback UI |
-| **Wallet** | Payout stage (`award_promised` vs. `claim_unlocked` vs. `award_delivered`), owner, quantity, validity, `buckets_json`, shared pool | Commit into the 6 `entitlements` families, corroborate official usage receipts, flag Q4 offline disputes |
-| **Visual QR** | Per Vision region (`QR1`, `QR2`, ...): `purpose`, `ownerOffer` (or `"NONE"`), `isPrimaryAction` | Decode literal URLs via Vision, deduplicate text+QR URLs via `EntryNormalizer`, block non-action/ambiguous codes |
-| **Correction / Q&A** | Sourced proposed field change or read-only cited answer | Preview diffs before mutating protected fields; Q&A has zero write authority |
+| **Fit** | Flat **DNF** `FitPredicate` (disjunctive list of single-card conjunctive clauses over bank, cardType, tier, network, region, invited + explicit exclusions) and explicit unknowns | Evaluate Kleene 3-valued logic against `holdings` without combining attributes across two cards; display complex prose conditions as readable terms rather than forcing nested ASTs |
+| **Planning** | `enrollmentMode` (`manual`/`auto`/`none`/`unknown`), enrollment & earning windows, governing timezone, `validWeekdays`, `periodQuota` (`count`/`period`/`resetDay`), structured `DropSchedule` (`cadence`/`hour`/`minute`/`timezone`), `paymentChannel`, `tiers`, limits | Expand finite 14–30 day occurrences for common supported rules; show complex multi-period rules as readable checklist items; never invent deadlines |
+| **Progress / Wallet** | Supplied directly by the 14-field `FactRead` contract (`amount`, `unit`, `progressKind`, `cutoffDate`, `credentialCode`, `expiresAt`, `period`, `cardLast4`) | Convert via `Decimal` → `ScaledQuantity`, apply future-cutoff clamp and cutoff dominance, corroborate official usage receipts, flag Q4 offline disputes |
+| **Visual Poster (`QR#` + `MP#`)** | Per Vision region (`QR1`..`QRn`, `MP1`..`MPm`): `purpose`, `ownerOffer` (or `"NONE"`), `isPrimaryAction` | Decode literal QR URLs via Vision, crop `MP#` images via native Vision bounding boxes (`IoU 0.83–0.96`), deduplicate text+QR URLs via `EntryNormalizer`, block non-action/ambiguous codes |
+| **Correction / Q&A (Mac)** | Sourced proposed field change (`ProposedMutationDiff` dry-run) or read-only cited answer | Preview diffs before mutating protected fields; Q&A has zero write authority |
 
-### 5.3 Visual Poster & QR Attribution Schema
+### 5.3 Unified Visual Poster (`QR#` + `MP#`) Attribution Schema
 
-Native Apple Vision decodes literal QR payloads and normalized bounding boxes (`QR1`, `QR2`, ...). The VLM receives the poster image and region boxes (with semantic URL strings withheld) and returns independent attributions per code:
+Native macOS Vision supplies all code bounding boxes before VLM inference:
+- **`QR1`, `QR2`, ...:** Decoded via `VNDetectBarcodesRequest` (literal payload withheld from the VLM so attribution relies on visual captions and layout).
+- **`MP1`, `MP2`, ...:** Circular WeChat Mini-Program codes (invisible to `VNDetectBarcodesRequest`) located natively via `VNRecognizeTextRequest` caption cues (`长按识别`, `小程序码`, `微信扫码`, etc., excluding captions directly under a `QR#`) + `VNDetectRectanglesRequest` card bounds + a 48×48 grayscale 4-quadrant radial-ring gradient energy filter.
+- **Long posters (`height / width > 2.2`):** Automatically sliced into overlapping vertical tiles (`~1.5×` width) for clear fine-print VLM reading, mapping tile-local anchors back to full-poster coordinates.
+
+The VLM receives the image and labeled `QR#` / `MP#` region descriptions and returns independent attributions per anchor:
 
 ```json
 {
@@ -223,7 +227,7 @@ Native Apple Vision decodes literal QR payloads and normalized bounding boxes (`
 }
 ```
 
-`isPrimaryAction` may be `true` only when `purpose` is `enrollment`, `claim`, or `redemption` and `ownerOffer != "NONE"`. `EvidenceGuard` enforces this deterministically in Swift and blocks `follow`, `support`, `referral`, `reference`, and ambiguous codes from entering `offers.entries_json`.
+`isPrimaryAction` may be `true` only when `purpose` is `enrollment`, `claim`, or `redemption` and `ownerOffer != "NONE"`. `EvidenceGuard` enforces this deterministically in Swift and blocks `follow`, `support`, `referral`, `reference`, and ambiguous codes from entering `offers.entries_json`. Confirmed `MP#` entries persist their cropped original image as `.miniProgramCrop`.
 
 ---
 
@@ -232,7 +236,7 @@ Native Apple Vision decodes literal QR payloads and normalized bounding boxes (`
 `Compose` generates an optional Markdown Wiki (`offers.wiki_markdown`) summarizing incremental terms, exceptions, steps, and attributed community tips that do not fit on the Pass 1 card.
 
 - **Freshness rule:** Whenever new evidence or a user correction arrives for an offer (even if unfollowed or unopened), the host immediately attaches provenance to `offers.evidence_json` and sets `wiki_stale = 1`. Actual Markdown regeneration is deferred until the offer is followed, imminent, or opened.
-- **Safety boundary:** Run without `strict json_schema`. Preserve official vs. community vs. personal attribution, never treat a previous Wiki as independent evidence, and never let `Compose` alter schedules, enrollments, or balances. On failure, keep the Pass 1 fields and last valid Wiki visible.
+- **Safety boundary:** Run without `strict json_schema`. Preserve official vs. community vs. personal attribution, never treat a previous Wiki as independent evidence, and never let `Compose` alter schedules, enrollments, or balances. Strip/disallow raw HTML and unsafe URL schemes (`file://`, `javascript:`) during UI rendering. On failure, keep the Pass 1 fields and last valid Wiki visible.
 
 ---
 
@@ -240,10 +244,10 @@ Native Apple Vision decodes literal QR payloads and normalized bounding boxes (`
 
 - **Single resident model:** Mac runs all live and backfill inference on one resident **`Qwen3.5-4B-8bit`** instance (~6.5 GB RSS) via oMLX. No 9B/35B model and no runtime weight swapping.
 - **Thinking-depth lanes:**
-  - **Fast lane (`thinking: off` + `strict json_schema`, `temperature: 0`):** All `wx_group` and `wx_official` `Discover`, combined SMS initial read, `Match`, `VisualQR` poster attribution, and historical backfill.
-  - **High-stakes lane (`thinking_budget: 512–1024`, omitting `response_format` so oMLX keeps `<think>` active, with automatic retry via `off + strict json_schema` on decode failure):** Focused SMS `FactRead` when personal-fact cues are present, and complex `Extract(Planning)` for followed offers.
+  - **Fast lane (`thinking: off` + `strict json_schema`, `temperature: 0`):** Pure single-task `Discover`, single-task `FactGate`, `Match`, `VisualPoster` (`QR#` + `MP#`), and historical backfill.
+  - **High-stakes lane (`thinking_budget: 512`, omitting `response_format` so oMLX keeps `<think>` active, with automatic retry via `off + strict json_schema` on decode failure):** 14-field structured `FactRead` and `Extract(Planning)` for followed offers.
   - **Prose lane:** `Compose` Markdown generation without `strict json_schema`.
-- **Scheduler isolation & KV-cache batching:** Under a bounded concurrency pool (4–8 slots plugged in, 2–4 on battery), hard-reserve 1–2 slots for live incoming Messages/WeChat and user questions, cap concurrent `b512` calls to 1–2 slots, and group queued backfill/article chunks by capability so oMLX sustains ~78–85% KV prefix-cache hit rates. Skip `Extract` and `Compose` for already-expired historical offers. Never hold a GRDB write transaction during an inference call.
+- **Scheduler isolation & KV-cache memory budget:** Under a bounded concurrency pool (4–8 slots plugged in, 2–4 on battery), hard-reserve 1–2 slots for live incoming Messages/WeChat and Mac user questions, cap concurrent `b512` and VLM poster calls to 1–2 slots (bounding KV-cache memory spikes), and group queued backfill/article chunks by capability so oMLX sustains ~77–85% KV prefix-cache hit rates. Classify Mac sleep / local socket disconnects as retryable transient errors rather than permanent `failed`. Skip `Extract` and `Compose` for already-expired historical offers. Never hold a GRDB write transaction during an inference call.
 
 ---
 
@@ -257,16 +261,18 @@ All AI codecs are verified against deterministic fixtures in `EvalFixtures/ai_pi
 |---|---|
 | **Discover** | Mixed receipt + promo SMS; two tasks sharing one monthly cap; tiered single purchase; concrete `card_apply` gift vs. vague annual-fee upgrade & paid installment rate discount; cross-sender group trap; 5-section official article without emitting header/footer as offers. |
 | **Match** | 3-way candidate reorder stability; delayed Jan payout for Dec while Jan campaign is active; ambiguous two-campaign payout; debit vs. credit; region mismatch; user-protected split. |
-| **FactRead / Extract** | Negated enrollment/achievement; promised future grant vs. actual receipt; `remaining_gap` vs. `total`; reservation vs. usage; WeChat group forwarded bank SMS blocked from personal mutation. |
-| **Visual QR** | Follow/support/referral/app-download code traps; two offers with reversed QR layout order; ambiguous bare QR centered between two offers; multi-tier single offer. |
+| **FactGate / FactRead v2** | Negated enrollment/achievement; promised future grant vs. actual receipt; `remaining_gap` vs. `total`; reservation vs. usage; WeChat group forwarded bank SMS blocked from personal mutation; distinct `credentialCode` pair; `expiresAt` vs. `cutoffDate` separation; `cardLast4`. |
+| **Visual Poster (`QR#` + `MP#`)** | Follow/support/referral/app-download code traps; reversed layout order; ambiguous bare code between two offers; multi-tier single offer; **circular WeChat Mini-Program codes (solo, mixed with square QR, reversed pair, ambiguous bare, and 900×3600 long poster)**. |
 | **Compose** | Closing rule block covering multiple offers; revoked condition; exception scoped to one offer; preserved protected user edits. |
 
 ### Recorded `Qwen3.5-4B-8bit` Baseline (`EvalFixtures/ai_pipeline/`)
 
 | Suite | Mode | Observed Result | Latency / Concurrency |
 |---|---|---|---|
-| **Discover (35 P0 cases)** | `off` + strict 8-field schema (ZH) | **35/35 exact count** (14/14 recall, 0/21 FP, 0 parse errors) | 28.7 s total (`@4x`) |
+| **Discover (35 P0 cases)** | Pure `off` + strict 8-field schema (ZH) | **35/35 exact count** (14/14 recall, 0/21 FP, 0 parse errors) | 28.7 s total (`@4x`) |
+| **FactGate (35 P0 + 120 noise)** | Pure `off` + `{"hasFact": bool}` (ZH) | **17/19 P0 recall** (0/16 P0 neg FP), **0/120 noise FP** (77% KV cache) | 15.3 s P0 (`@4x`), ~400 ms/msg (`@8x`) |
+| **FactRead v2 (35 P0, 14 fields)** | `b512` + `off` fallback (9 categories + typed fields) | **21/22 recall (95.5%)**, **0 safety violations**, exact `amount/unit/progressKind/credentialCode/expiresAt/cardLast4` | Bounded 1–2 slots |
 | **Match (36 reorder trials)** | `off` + strict `"NONE"` enum (ZH) | **21/21 positive**, **11/15 abstention** (4 residual links eliminated by `HardCandidateFilter`) | 5× faster than `b256` |
-| **FactRead (P0 safety + recall)** | `b512` + `off` fallback (9 categories) | **20/22 recall (90.9%)**, **0 safety violations**, 0 fallbacks | Bounded 1–2 slots |
-| **SMS Noise Throughput (120 msgs)** | Combined initial read (`off`) | **0/120 false positives** (`Discover`-only: 0/120 FP @ ~171 ms/msg) | ~198 ms/msg (`@8x`) |
-| **Visual Posters (8 posters, 11 QRs)** | Native Vision + VLM (`off`, URL hints hidden) | **8/8 offer counts**, **11/11 QR purpose/owner/primary accuracy**, **0 wrong primary actions** | ~2.5 s/poster (`@2x`) |
+| **SMS Noise Discover (120 msgs)** | Pure `Discover(off)` | **0/120 false positives** (84% KV cache) | ~171–422 ms/msg (`@8x`) |
+| **Visual QR Posters (8 posters, 11 QRs)** | Native Vision `QR#` + VLM (`off`, URL hints hidden) | **8/8 offer counts**, **11/11 purpose & primary-action accuracy**, **0 wrong primary actions** | 22.7 s (`@2x`) |
+| **Visual MiniProgram + Long Posters (6 posters, 7 MPs + 1 QR)** | Native Vision `QR#` + OCR/Rect/Radial `MP#` (`IoU 0.83–0.96`, 0 FP) + VLM (`off`) | **6/6 offer counts**, **8/8 purpose, owner & primary-action accuracy**, **0 wrong primary actions** | 17.2 s (`@2x`) |
