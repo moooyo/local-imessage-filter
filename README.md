@@ -47,13 +47,13 @@ This source map describes the current project. In particular, legacy local WeCha
 - `Sources/DealRadar/` — Native macOS SwiftUI Liquid Glass app (`DealRadarApp` composition root, `@Observable @MainActor` `DealStore`, `NavigationSplitView`, `MenuBarExtra`, `SettingsView`, `ScanLogView`, `QuickImportSheet`, `RescanSheet`, `OnboardingView`).
 - `ios/` — Native iPhone companion app (`DealRadarIOS`).
 
-## Historical designs and technical references
+## Archived historical designs
 
-These documents provide implementation context. Where they differ from the [current PRD](docs/PRD.md), the PRD governs product behavior.
+These earlier engineering studies are archived under `docs/archive/` for historical reference only. Where they differ from the [current PRD](docs/PRD.md) and [v1 architecture](docs/ARCHITECTURE.md), the active v1 documents govern.
 
-- [AI Pipeline V2 Architecture](docs/ai-pipeline-v2.md)
-- [Product Requirements & Technical Architecture](docs/PRD_AND_ARCHITECTURE.md)
-- [UI Design Specification (MVP v0.1)](docs/UI_DESIGN_SPEC.md)
-- [AI Offline Evaluation Harness Design](docs/AI_EVAL_HARNESS_DESIGN.md)
-- [Sync & Storage Refactor Design](docs/SYNC_AND_STORAGE_REFACTOR_DESIGN.md)
-- [Transaction Auto-Progress Design](docs/TRANSACTION_AUTO_PROGRESS_DESIGN.md)
+- [AI Pipeline V2 Architecture](docs/archive/ai-pipeline-v2.md)
+- [Product Requirements & Technical Architecture (v0.2)](docs/archive/PRD_AND_ARCHITECTURE.md)
+- [UI Design Specification (MVP v0.1)](docs/archive/UI_DESIGN_SPEC.md)
+- [AI Offline Evaluation Harness Design](docs/archive/AI_EVAL_HARNESS_DESIGN.md)
+- [Sync & Storage Refactor Design](docs/archive/SYNC_AND_STORAGE_REFACTOR_DESIGN.md)
+- [Transaction Auto-Progress Design](docs/archive/TRANSACTION_AUTO_PROGRESS_DESIGN.md)

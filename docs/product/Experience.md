@@ -10,14 +10,14 @@ Use native Liquid Glass for navigation and controls, not layers of translucent t
 
 Support light and dark appearances, scaled text, reduced transparency, keyboard focus and assistive navigation. Status, urgency and selection must not depend on color alone. Retain readable amounts, units, dates and accessible action names at large text sizes. Provide a discoverable alternative to gestures and shortcuts. Empty, loading, filtered-out, offline and failed states must be distinguishable; a failed fetch is not a zero balance.
 
-**G2.** Default Mac browsing to sidebar, list and detail. Let users resize columns, collapse the sidebar or inspector, and open independent detail windows to compare records. Remember widths, selection and position by workspace. Collapse to fewer columns in a narrow window without losing the route back. The calendar can use the full month with an optional inspector. Operations and evaluation may use the available width. Use a separate native Settings window.
+**G2.** Default Mac browsing to standard 3-column `NavigationSplitView` (sidebar, list and detail) with an optional trailing Evidence Inspector and a separate native Settings window. Remember selection and column widths. *(Independent side-by-side comparison windows defer to v1.1.)*
 
-**G3.** Keep the four primary destinations fixed. Let the person pin and reorder institutions, cards, accounts, offers, ongoing tasks, benefit categories and saved searches. Support collapsible groups and hidden secondary destinations. Pins are references; removing one does not delete its target. A missing target must not permit stale actions. Badges count actionable matters, not unread items. Keep source health and sync status at the bottom and developer tools out of ordinary navigation.
+**G3.** Keep the primary destinations fixed in the v1 sidebar (Today, Discovery, Tracking, Benefits, Holdings), with source health and sync status at the bottom and developer tools out of ordinary navigation. *(Custom sidebar pinning and reordering defer to v1.1.)*
 
 ## Onboarding
 
-1. On first Mac launch, open the main window. Offer a new library or recovery from a snapshot backup or existing synchronized library before starting a new scan. Preview snapshot record counts and check permissions and originals before resuming an existing library; do not treat pairing as a new installation of every source.
-2. On a new library, allow manual use immediately. Configure model availability and source permissions independently. Explain Messages coverage and let the person explicitly choose wx-db groups and subscriptions. Never imply that a missing upstream connection is a completed scan.
+1. On first Mac launch, open the main window. Offer a new library or recovery from a local SQLite snapshot backup (showing filename, timestamp and size) or existing CloudKit library before starting a new scan. Check permissions and originals before resuming an existing library; do not treat pairing as a new installation of every source.
+2. On a new library, allow manual use immediately. Configure local oMLX (`Qwen3.5-4B-8bit`), optional temporary fast remote OpenAI-compatible API for the one-time initial backfill, and source permissions independently. Explain Messages coverage and let the person explicitly choose wx-db groups and subscriptions. Never imply that a missing upstream connection is a completed scan.
 3. As soon as an authorized source and analysis are ready, start its [resumable full scan](Discovery.md#initial-and-ongoing-acquisition). Give new material priority. Show live and historical work separately. Allow cancellation and continuation without counting unread material as processed.
 4. Offer a dismissible checklist for profile, interests, notifications, optional phone pairing and backup. These tasks can proceed while scanning. Skipped card setup is not an empty confirmed catalog. On setup or later edits, recompute applicable opportunities without requiring resubmission of the original material.
 5. Show useful results progressively. Newly found historical records must not overwhelm Today. Explain missing permissions and allow later setup without discarding manual entries. On iPhone, focus setup on pairing, local availability and notifications, not source or model configuration.
@@ -26,17 +26,11 @@ Support light and dark appearances, scaled text, reduced transparency, keyboard 
 
 Today answers what the person can do now or soon. Prioritize urgent deadlines and imminent releases. Include relevant enrollment, progress tasks, claims, outstanding awards, expiring benefits and consequential questions. Make future dates accessible. Show the object, applicable period, deadline, reason and next action; distinguish opening an entry from confirming an outcome.
 
-**G6.** Allow reordering, hiding, collapsing, setting item limits per module and restoring defaults separately on each device. Omit empty sections, provide access to overflow and present a useful empty state. Deduplicate an action across visible modules after applying visibility preferences. Hiding one module must not hide a candidate that belongs in another visible module, change notification policy or resolve work. Completion removes the pending action everywhere it is shown, locally first and remotely after sync.
+**G6.** Present Today in a clean fixed priority order in v1: **Needs Confirmation** (Mac only, for ambiguous `pending_facts_json` receipts) → **Expiring Wallet Items** → **Tracked Deadlines & Drops** → **Active Progress**. Omit empty sections, deduplicate actions cleanly across sections, and present a useful empty state. Completing an action removes it everywhere locally first and remotely after sync. *(Customizable Today module reordering and per-module limits defer to v1.1.)*
 
 ## Discovery and detail
 
-**G4.** Combine [feed scope](Discovery.md#recognition-and-attention), chronological or institution browsing, and compact, standard or detailed density. Standard is the initial density. Remember the browsing choice per device and density per device and mode. Preserve selection and reading position when possible; if a filter excludes the selection, explain the change rather than acting on a different record. Support keyboard traversal on Mac and inline expansion of similar activities.
-
-| Density | What the row conveys |
-|---|---|
-| Compact | Institution, offer, main benefit and nearest relevant time or state |
-| Standard | Add a short condition, eligibility and useful tracked, saved or changed indicators |
-| Detailed | Add applicable cards, timing, material restrictions and relevant updates without requiring a detail visit |
+**G4.** Combine [feed scope](Discovery.md#recognition-and-attention) with chronological or institution browsing in a single clean **standard** list density in v1 (showing institution, offer, benefit, short condition/eligibility, nearest relevant time/state, and tracked/saved indicators), remembering the browsing mode per device and preserving selection. *(Compact/detailed density permutations defer to v1.1.)*
 
 **G5.** Use a single progressively disclosed detail page. Put the benefit, current action, personal fit, key terms and deadline first. Show what is known, missing or excluded and why. Then reveal relevant periods, thresholds, tiers, entries, instructions, official sources, community reports, changes and history as needed. Omit empty sections. Keep official claims separate from experience reports.
 
@@ -50,7 +44,7 @@ The alternate calendar shows actual enrollment windows, drops, progress boundari
 
 ## Wallet and profiles
 
-**G8.** Offer views by use scenario, institution, card or account, benefit type and expiry. Default to card or account on Mac and scenario on iPhone, then remember each choice independently. Combine with status filters, favorites and pins. A transfer service may appear under both travel and airport scenarios. It has one balance, not two. Show shared limits explicitly and count each distinct [pool or instance](Participation.md#allowances-and-usage) once in any total.
+**G8.** Provide two core Benefits wallet views in v1: **By Expiry** and **By Card / Account**, combined with status filters and favorites. Show shared limits explicitly and count each distinct [pool or instance](Participation.md#allowances-and-usage) once in any total. *(Additional scenario, institution and benefit-type views defer to v1.1.)*
 
 Lead benefit detail with current usability, remaining value, expiry and the entry or credential. Follow with instructions, restrictions, account, evidence, usage and reset history. Make it easy to distinguish an actual voucher from a periodic right to claim one. For unavailable credentials, say whether retrieval or a live external app is needed. Never suggest that a saved dynamic code guarantees entry.
 
@@ -58,29 +52,21 @@ Lead benefit detail with current usability, remaining value, expiry and the entr
 
 ## Search and questions
 
-**A6 and G10.** Provide a Spotlight-style quick panel with ⌘K on Mac and native SwiftUI `.searchable(tokens:)` on both devices, backed in-app by an offline in-memory `NLTokenizer` + Pinyin + `IssuerRegistry` alias + synonym scorer (`LocalSearchEngine`). Publish active offers and usable vouchers one-way to Apple **`CoreSpotlight`** (`CSSearchableIndex`) for system `⌘Space` lookup and deep linking. Distinguish objects from actions; selecting an action opens the relevant control, never silently changes data. Link matches to the right object, period and evidence.
+**A6 and G10.** Provide a quick search shortcut (⌘K) on Mac and native SwiftUI `.searchable(tokens:)` on both devices, backed offline in memory by `LocalSearchEngine` (`NLTokenizer` + Pinyin + `IssuerRegistry` alias + domain synonym scorer). Offer combinable token filters (institution, card, status, category, date, region, attention, eligibility) and dynamic saved queries. Local search must work completely offline without a model, network or awake Mac.
 
-Offer full results with combinable token filters such as institution, card, status, category, date, region, attention and eligibility. Include archived and unfollowed results when requested. Save dynamic queries rather than frozen result lists; allow pinning them on Mac. Local search and system Spotlight entries must work offline without a model, network or awake Mac on the phone's available data.
-
-*(Explicit natural-language AI Q&A — both local on Mac and remote iPhone → Mac relay — is deferred to v1.1; v1 relies on fast offline native token/Pinyin/alias search, write-only system Spotlight indexing, and dynamic saved filters.)*
+*(System `CoreSpotlight` / `⌘Space` indexing and explicit natural-language AI Q&A are deferred to v1.1.)*
 
 ## Import and manual creation
 
-**G13.** Use one Mac import flow for pasted text, links, images, PDFs and mixed drag-and-drop submissions. Global import defaults to automatic interpretation. A drop on a card, campaign, goal, benefit or institution suggests an editable intent and target. Show what will be added, linked or updated before confirmation. A drop target is evidence of intent, not evidence that the material matches it.
+**G13.** Provide a focused Mac import sheet in v1 accepting pasted text, links, images or PDFs, showing a proposed preview of additions/updates for confirmation before commit. *(Multi-batch drag-and-drop regrouping and unfinished draft recovery defer to v1.1.)*
 
-- Permit regrouping, splitting and reassigning materials. One screenshot can contain several cards; several screenshots can overlap. Preview each proposed addition, update, possible duplicate and unresolved match. Follow the [personal catalog rules](Discovery.md#personal-profile-and-eligibility).
-- For progress, show the proposed period, goal, value, unit and cutoff. For a grant, distinguish a new instance from additional evidence of an existing one. Flag mismatches rather than silently changing the destination.
-- Allow background analysis and later review. Preserve unfinished submissions and partial outcomes across interruption. Retry only failed work, correct the interpretation, create manually, link as evidence, save for reference or explicitly discard. Nothing unrecognized should vanish on dismissal.
-
-**A7 and A8.** On iPhone, a toolbar add action creates a lightweight activity, task, benefit, voucher or allowance with an optional note, link or photo. Save locally without waiting for Mac. Attachments are part of the record. Neither adding one nor syncing it starts or queues AI import. No phone image, webpage or document submission for analysis, even when Mac is available. Explicit text questions and corrections are not a general import channel.
+**A7 and A8.** On iPhone, a toolbar add action creates a lightweight activity, task, benefit, voucher or allowance with an optional note, link or photo (`attachments_json`). Save locally without waiting for Mac. Attachments sync via CloudKit `CKAsset` and neither adding one nor syncing it starts or queues Mac AI import.
 
 ## Device interactions
 
-**G14.** Use direct buttons in Today, swipe and long-press actions in Discovery, inline progress in Tracking and quick credential access and usage in Benefits. A native floating detail bar presents one or two state-specific actions. Put secondary actions in a menu. Distinguish recording signup, claim, delivery and actual use. Require an explicit quantity for multiple uses, confirm consequential or ambiguous changes and prevent permanent deletion by full swipe. Deduplicate repeated taps, provide undo and show pending sync without blocking the local action.
+**G14.** Use direct buttons in Today, swipe and long-press actions in Discovery, inline progress in Tracking and quick credential access and usage in Benefits. A native floating detail bar presents one or two state-specific actions. Put secondary actions in a menu. Distinguish recording signup, claim, delivery and actual use. Require an explicit quantity for multiple uses, confirm consequential or ambiguous changes and prevent permanent deletion by full swipe. Deduplicate repeated taps, provide Toast undo and show pending sync without blocking the local action.
 
-**G15.** Support native keyboard navigation, business actions, multi-selection, Quick Look, side-by-side windows and contextual drops on Mac. Preview batch scope, exclusions and consequences. Report partial failures and allow targeted retry or undo. An optional configurable global quick-import shortcut reads the clipboard only when explicitly invoked. Ordinary background operation must not monitor the clipboard.
-
-Continuous review is an explicit mode: show the current item, supporting material, available decisions and remaining queue. Allow keyboard decisions, deferral, undo and advancement to the next unresolved item. Disable single-key decisions during text entry and outside this mode. Leaving review preserves completed decisions and undecided work. A full shortcut remapping system is not required.
+**G15.** Support standard native keyboard navigation, confirmation previews and Toast undo on Mac without background clipboard monitoring. *(Continuous single-key review mode, multi-window Quick Look comparison and optional global clipboard shortcuts defer to v1.1.)*
 
 ## Background operation and diagnostics
 
