@@ -6,46 +6,33 @@ Start with the [product requirements](docs/PRD.md), [decision register](docs/pro
 
 Two documents define the target architecture:
 
-- [Application architecture](docs/ARCHITECTURE.md) — device roles, local storage, business rules, workspaces, planning, notifications, CloudKit sync and recovery.
+- [Application architecture](docs/ARCHITECTURE.md) — device roles, local storage, business rules, workspaces, planning, notifications, CloudKit sync and integrity.
 - [AI recognition pipeline](docs/AI_ARCHITECTURE.md) — source context, discovery, matching, structured fact extraction, visual QR posters, on-demand summaries and evaluation.
 
 Start implementation from their [shared handoff](docs/ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh). Earlier engineering studies are background material, not additional pipeline stages.
 
-## Requirements
+## Interactive design reference
 
-- macOS 26.0+ / iOS 26.0+ with local oMLX serving `Qwen3.5-4B-8bit` on Mac
-- Xcode 26+ / 27+ (Swift 6.2+)
-- **Full Disk Access (FDA)** in *System Settings → Privacy & Security* for automatic macOS Messages monitoring (manual paste/drag-and-drop works without FDA)
+Open [the dual-device prototype](docs/design/index.html) locally in a browser. No server, model, login or real user data is required. See [the walkthrough and limitations](docs/design/README.md) and [Step 4 design brief](docs/STEP4_UI_DESIGN_BRIEF.md). Discovery, Tracking and the unified Wallet are the only primary destinations. The pending panel summarizes upcoming actions without replacing the current workspace.
 
-## Build, Test & Run
+## Development baseline
+
+Target macOS and iOS 26+ with Xcode 26+ and Swift 6.2+. The Mac target uses local oMLX with `Qwen3.5-4B-8bit`. Automatic Messages monitoring requires Full Disk Access on the Mac; manual use does not. Phone actions and search must work without an online Mac.
+
+[Package.swift](Package.swift) currently exports three library products:
+
+- [DealRadarCore](Sources/DealRadarCore) — domain, GRDB persistence, eligibility, offline search, reminders and CloudKit.
+- [DealRadarAI](Sources/DealRadarAI) — recognition contracts, model transport and visual analysis for the Mac.
+- [DealRadarMacEngine](Sources/DealRadarMacEngine) — Mac input adapters, processing orchestration and account services.
+
+Build and test the Swift package on a Mac with the full Xcode developer directory selected:
 
 ```bash
-# Run unit tests
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
-
-# Build and package dist/DealRadar.app
-# Automatically signs with your local Developer ID / Apple Development certificate (or CODESIGN_IDENTITY=...)
-# so macOS Full Disk Access (TCC) persists across rebuilds.
-./scripts/build-app.sh debug   # or: ./scripts/build-app.sh release
-
-# Launch the app (optional --scan-1y or --scan-all triggers an immediate resumable backfill)
-open dist/DealRadar.app
+swift build
+swift test
 ```
 
-## Existing implementation
-
-This source map describes the current project. In particular, legacy local WeChat ingestion and transaction matching are not part of the target workflows. See the [source boundaries](docs/product/Discovery.md#source-boundaries) and [progress rules](docs/product/Participation.md#progress-and-payout).
-
-- `Sources/DealRadarExtensionKit/` — Shared domain primitives, issuer identity and QR rendering helpers.
-- `Sources/DealRadarDomain/` — Pure Swift models, deterministic services, and AI pipeline contracts (`DealModels`, `DealLifecycleAndLedger`, `NormalizedMessageDocument`, `OfferStateMachineModels`, `AIContracts`, `OfferAIPipeline`, `IssuerRegistry`, `DeduplicationService`, `TriageBatchChunker`, `UserFeedbackMemory`, `TransactionModels`, `AirlineMileageModels`, `WeChatModels`). Zero GRDB, Vision, FoundationModels, Keychain, or SwiftUI dependencies.
-- `Sources/DealRadarCore/` — GRDB 7 SQLite WAL + FTS5 storage and application services (`DealRepository`, `IngestionEngine` + `IngestionEngine+BatchPool`, `ActiveDealContextRetriever`, `SemanticFeedbackStore`, `MileageOperationsService`, `TransactionIngestionService`, `CloudAPIKeyResolver`, `KeychainService`, `NotificationService`). Zero `Vision` or `FoundationModels` imports.
-- `Sources/DealRadarAI/` — Sibling AI inference module (`OfferIntelligenceEngine`, `OfferStateMachine`, `PolicyCompiler`, `PosterVisionAnalyzer`, `PosterLayoutClusterer`, `DocumentPreprocessor`, 6-stage `OfferValidationPipeline` incl. `StateTransitionGuardStage`, `AppleOnDeviceBackend`, `ApplePCCBackend`, `CloudAPIBackend`, `CascadeRoutingBackend`). Zero GRDB, Keychain, `ProcessInfo.environment`, or SwiftUI dependencies.
-- `Sources/DealRadarSync/` — CloudKit and WebDAV synchronization components.
-- `Sources/DealRadarMacIngestion/` — macOS Messages reader and legacy WeChat adapters.
-- `Sources/DealRadarEval/` — Offline AI evaluation CLI for fixture validation, model runs, benchmarks and comparisons.
-- `Sources/DealRadarOps/` — Diagnostic CLI utilities for WeChat replay, scan-log recovery, and deal rechecks.
-- `Sources/DealRadar/` — Native macOS SwiftUI Liquid Glass app (`DealRadarApp` composition root, `@Observable @MainActor` `DealStore`, `NavigationSplitView`, `MenuBarExtra`, `SettingsView`, `ScanLogView`, `QuickImportSheet`, `RescanSheet`, `OnboardingView`).
-- `ios/` — Native iPhone companion app (`DealRadarIOS`).
+These commands do not build either native app. Step 4 still requires a Mac executable and replacement of stale dependencies in the [iOS project](ios/project.yml). Do not treat older app packaging scripts, old iOS screens or snapshot-related kernel tests as release evidence. The target scope excludes built-in backup and whole-library restore. Code and tests for retired behavior may still exist until the implementation is reconciled.
 
 ## Archived historical designs
 
