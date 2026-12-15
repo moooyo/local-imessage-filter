@@ -58,11 +58,11 @@ Lead benefit detail with current usability, remaining value, expiry and the entr
 
 ## Search and questions
 
-**A6 and G10.** Provide a Spotlight-style quick panel with ⌘K on Mac and navigation search on iPhone. Return local results while typing, including matching titles, institutions, benefits, notes, retained passages and identifiers. Distinguish objects from actions; selecting an action opens the relevant control, never silently changes data. Link matches to the right object, period and evidence.
+**A6 and G10.** Provide a Spotlight-style quick panel with ⌘K on Mac and native SwiftUI `.searchable(tokens:)` on both devices, backed by an offline in-memory `NLTokenizer` + Pinyin + `IssuerRegistry` alias + synonym scorer and Apple **`CoreSpotlight`** (`CSSearchableIndex` + `CSUserQuery`, enabling typo-tolerant / on-device semantic lookup and system `⌘Space` voucher/offer search without SQLite FTS5). Distinguish objects from actions; selecting an action opens the relevant control, never silently changes data. Link matches to the right object, period and evidence.
 
-Offer full results with combinable filters such as institution, card, status, category, date, region, attention and eligibility. Include archived and unfollowed results when requested. Save dynamic queries rather than frozen result lists; allow pinning them on Mac. Local search and filters must work without a model, network or awake Mac on the phone's available data.
+Offer full results with combinable token filters such as institution, card, status, category, date, region, attention and eligibility. Include archived and unfollowed results when requested. Save dynamic queries rather than frozen result lists; allow pinning them on Mac. Local and CoreSpotlight search must work offline without a model, network or awake Mac on the phone's available data.
 
-Offer a separate, explicit natural-language action **on Mac**. For example, “Which of my unused hotel nights expire before July?” must distinguish known expiries from missing dates and cite the underlying records. Show freshness, scope and missing material. An answer is not a new fact, an external research request or a spending recommendation. Never start AI work on each keystroke. (Remote iPhone → Mac AI question and correction relay is deferred to v1.1; iPhone relies on fast offline local search and filters in v1.)
+*(Explicit natural-language AI Q&A — both local on Mac and remote iPhone → Mac relay — is deferred to v1.1; v1 relies on fast offline native token/Pinyin/alias search, CoreSpotlight `CSUserQuery`, and dynamic saved filters.)*
 
 ## Import and manual creation
 

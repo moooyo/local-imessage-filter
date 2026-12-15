@@ -10,7 +10,7 @@ Keep source delivery, evidence within the source, business objects and personal 
 
 ## Correction and review
 
-**A5 and D1.** Permit direct field edits and explicit natural-language correction on Mac (previewing proposed changes before applying). Protect edited fields individually (not entire records) so later AI updates never overwrite user corrections, personal terms or fixed notes, while still allowing non-conflicting fields and new entries to update.
+**A5 and D1.** Permit direct field edits on Mac and iPhone. Protect edited fields individually (`protected_fields_json`, not entire records) so later AI updates never overwrite user corrections, personal terms or `user_notes`, while still allowing non-conflicting fields and new entries to update. *(Natural-language text correction is deferred to v1.1.)*
 
 **D2.** Preserve explicit user constraints—protected fields, confirmed splits (`split_from_ids`), manual merges and optional notes—directly on the library records so they survive prompt or model changes. A separate multi-scope correction-memory subsystem is out of scope for the personal v1 build. Ignoring an offer never trains recognition to treat it as noise.
 
@@ -20,7 +20,7 @@ Keep source delivery, evidence within the source, business objects and personal 
 
 **D5.** Escalate uncertainty only when it affects an actionable right or imminent deadline (e.g. an ambiguous personal receipt matching two candidates). Keep harmless missing fields visible as unknown without turning them into pending chores.
 
-**D6.** Support undo of recent local actions by compensating only fields whose current values still match what that operation wrote, preserving later independent edits. Undo is a local state correction, not an external bank action. A full multi-filter global audit explorer is out of scope.
+**D6.** Support short-term in-memory Toast undo (5–10 s) for recent local delete/use/skip actions without a persistent `action_log` table. Undo is a local state correction, not an external bank action. A full multi-filter global audit explorer is out of scope.
 
 ## Retention and deletion
 
@@ -49,7 +49,7 @@ Permanent purge hard-deletes expired trash records from SQLite and enqueues Clou
 
 A personal action is durable and visible immediately on the originating device, even offline. Display sync status without requiring Mac approval for phone actions.
 
-**E3.** Merge independent fields, respect protected user edits and `user_notes`, union distinct quota actions by unique action ID, and compare progress totals by known `cutoff_at` rather than network arrival time. Keep distinct voucher instances separate, and apply explicit official usage/remaining-count SMS and manual calibrations directly to `entitlement_logs` (no automatic SMS-to-manual corroboration matching or Q4 conflict state machine in personal v1). Newer `deleted_at` wins over older edits unless explicitly restored.
+**E3.** Merge independent fields using split user vs. AI/system timestamps (`user_updated_at` vs. `ai_updated_at` / `system_updated_at` so background Mac AI updates never overwrite offline iPhone user actions), respect protected user edits and `user_notes`, union embedded progress/entitlement logs (`logs_json`) and distinct quota actions by unique ID, and compare progress totals by known `cutoff_at` rather than network arrival time. Keep distinct voucher instances separate, and apply explicit official usage/remaining-count SMS and manual calibrations directly to embedded `logs_json` (signed sums, with same-source `balance_checkpoint` superseding `usage`; no Q4 conflict state machine in personal v1). Newer `deleted_at` wins over older edits unless explicitly restored.
 
 ## Sync and device lifecycle
 
@@ -66,6 +66,6 @@ A personal action is durable and visible immediately on the originating device, 
 - **Scope (F2):** Back up the whole personal library as one consistent snapshot (records, rules, protected edits, trash and referenced attachments), excluding runtime sync credentials and regenerable caches. Separate 3-layer partial dependency restoration is not required.
 - **Destinations (F3):** Always write local snapshots; optionally mirror snapshots and missing content-addressed attachments to a chosen external folder, drive or NAS outside the sync directory on a best-effort basis (external unavailability never blocks local backups).
 
-**F4 and Q3.** Before restoring, open the chosen snapshot read-only to preview record counts, then offer either **merge** (import missing records while preserving newer local actions) or **full replace** (after taking an automatic pre-restore safety snapshot, then relaunching and resetting the fixed CloudKit zone). Prior backups are never rewritten on live deletion.
+**F4 and Q3.** Before restoring, open the chosen snapshot read-only to preview record counts, then perform **full replace** (after taking an automatic pre-restore safety snapshot, replacing the live DB, relaunching, and deleting/recreating the fixed `RewardsFilterZone`). Offline dual-DB merge restore is omitted for personal v1 simplicity. Prior backups are never rewritten on live deletion.
 
 **F5.** Keep existing JSON and Markdown export scope separate from restorable backups; no new export formats are required.
