@@ -1,5 +1,7 @@
 # UI Design Specification (MVP v0.1)
 
+> **Superseded.** The [native experience requirements](product/Experience.md) in the [Rewards Filter PRD](PRD.md) replace this earlier interface specification.
+
 This specification reflects the implemented native macOS SwiftUI interface built strictly with **standard Apple macOS 26/27 Liquid Glass controls** and the **Campaign (`活动`) vs. Reward (`奖励`)** dual-track workflow.
 
 ---

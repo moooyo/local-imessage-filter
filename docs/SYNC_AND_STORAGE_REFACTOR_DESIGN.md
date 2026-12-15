@@ -1,6 +1,7 @@
 # DealRadar Stage-2 Technical Design: Storage & CloudKit Sync Refactor
 
-- **Status**: Proposed
+> **Historical technical proposal.** The [record and synchronization requirements](product/Records.md) govern device authority, backend selection and recovery. This proposal does not select the current product architecture.
+
 - **Scope**: `DealRadarCore` (SQLite persistence, domain models, conflict resolution, deduplication) and `DealRadarSync` (`CKSyncEngine` coordinator, record codecs, attachment lifecycle)
 - **Target Platforms**: macOS 26+, iOS 26+ (Swift 6.2)
 

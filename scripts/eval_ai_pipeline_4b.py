@@ -1,0 +1,1233 @@
+#!/usr/bin/env python3
+"""Head-to-head oMLX evaluation for AI Pipeline 1.0 on local Qwen3.5-4B models.
+
+Tests Discover (Chinese prompt), tightened 9-category FactRead (off & b512+fallback),
+Match with explicit "NONE" enum (off & b256+fallback, 3-way reorder stability),
+and high-concurrency noise throughput (Discover-only & Combined).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import json
+import re
+import statistics
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+FIXTURES_DIR = REPO_ROOT / "EvalFixtures" / "ai_pipeline"
+
+DISCOVER_SYSTEM_PROMPT = """你负责从授权素材中发现所有明确的、具有正向收益的新优惠机会（通过报名、申卡、消费、领取或使用获得额外返现、立减、券、积分/里程或赠品）。
+严格遵守以下规则：
+1. 不按行业、个人兴趣或持卡资格过滤；通读全文，包括标题、正文、注释和文末总则。
+2. 必须使用中文输出，保留原文关键主体、门槛、金额/比例、限定词（如“最高”“有机会抽”“首月免费”“第二杯半价”“仅限白金卡”）和区分性时间窗口；不要翻译成英文，不要编造事实。
+3. 拆分与合并粒度：
+   - 两个可独立参与的任务（如“加油返5%”和“外卖返2%”），即使共享同一个上限，也必须拆成数组中的两条，并在各自描述中保留“共享60元上限”（绝不写成两个独立上限）。
+   - 同一次消费/任务的多档位阶梯（如满200返30或满500返100）、同一规则的每周/每月循环、参与步骤、适用列表，合并为一条。
+   - 同一通知中两期需分别独立报名的活动，拆成两条并保留各自日期窗口。
+   - 绝对不要把文章总标题、或文末统一适用的报名/上限总则单独输出成数组元素；应将适用的公共前提/上限融入对应活动的描述中。
+4. 明确正收益边界：
+   - 办卡首刷送明确立减金/赠品的活动（区分新户/老户/不限）属于有效优惠。
+   - 未写明具体金额或是否免费的模糊“年费优惠”升级邀请、以及仍需支付息费的账单/现金分期手续费打折，不属于优惠（返回 []）。
+5. 回执与噪声隔离：
+   - 个人报名成功回执、达标通知、已发券/入账通知、验证码、普通消费/账单提醒、提问与闲聊，本身绝不是新优惠。
+   - 如果同一条消息里“前半段是回执/消费/验证码，后半段另附一个新活动”，只输出后半段的新活动，绝对不要把前半段的回执也写成一条优惠。
+6. 群聊多发言人隔离：
+   - 若输入包含不同 author 的群聊消息或他人 [QUOTED] 引用，绝对禁止把不同发言人的片段拼凑成一条优惠。
+每个优惠输出为一个包含 8 个字段的 JSON 对象（无有效新优惠时返回 []）：
+- issuer: 机构或品牌名
+- title: 简短中文标题（6-16字）
+- benefit: 核心正向收益与门槛（保留“最高/抽/首月免费/第二杯半价/共享上限”等限定词）
+- category: task_campaign(达标挑战) | timed_drop(定时开抢/限量领券) | direct_discount(直接满减/即享) | card_apply(办卡首刷礼) | points_bonus(积分里程加赠兑换)
+- audience: all | new_customer(新户) | existing_customer(老户) | invited(受邀) | unknown
+- cadence: 简短周期/限次/刷新规则（如“限1次”“每周五”“每月2次·周五至日”），原文未提填 null
+- deadline: 截止日期（如“2026-12-31”或“长期”），原文未提填 null
+- path: 一句话参与方式（如“先在App报名”“BoC Pay扫码”），原文未提填 null
+绝对不要为了填满字段而编造原文未写明的信息；仅输出 JSON 数组。"""
+
+# Tightened 9 mutually exclusive categories (no synonym overlap, no noise-sink service_context)
+FACT_CATEGORIES = [
+    "enrollment",          # 报名成功 / 未成功报名 / 报名失败
+    "achievement",         # 已达标 / 尚未达标 / 达标资格已取消
+    "progress",            # 具体累计消费/笔数进度 或 剩余缺口（不含普通消费提醒）
+    "award_promised",      # 未来预计发放/入账（如预计下周发放、次月15日前发放）
+    "claim_unlocked",      # 已获领取资格待手动领取 / 领取失败
+    "award_delivered",     # 实际已发放券码/已入账刷卡金/已打入余额（现金或卡券均归此类）
+    "usage",               # 实际已核销/扣减权益或卡券使用（不含预约确认或评价邀请）
+    "balance_checkpoint",  # 明确的权益剩余次数/余额快照
+    "community_report",    # 微信群内他人转发的回执、到账晒单、避坑/规则经验
+]
+
+FACT_POLARITIES = [
+    "confirmed",           # 官方明确确认已发生（仅限非群聊个人来源）
+    "negated_or_failed",   # 明确否定/失败/未达标/已取消
+    "expected_future",     # 尚未发生的未来预计发放/条件入账
+    "attributed_other",    # 微信群内他人反馈或转发（绝不代表用户本人）
+]
+
+FACT_SYSTEM_PROMPT = f"""你负责从授权素材中提取「个人参与/权益事实」或「微信群社区反馈」。
+仅输出 JSON 数组（无相关事实时返回 []）。每条对象必须包含以下字段：
+- "src": 输入中的块编号（如 "B1"）
+- "category": 仅限 {json.dumps(FACT_CATEGORIES)} 之一
+- "polarity": 仅限 {json.dumps(FACT_POLARITIES)} 之一
+- "subject": 机构/银行/卡片/项目名称
+- "summary": 简明中文描述原文事实（禁止自行计算或编造数字）
+- "quantity": 整数或 null（如“2张25元券”填 2）
+- "value": 原文精确数值与单位或 null（如 "2400 CNY"、"15.00 CNY"、"-1 count"、"5 count"）
+- "period": 原文提及或按收信时间可确定的周期（如 "2026-12"、"2027-01"）或 null
+
+必须严格遵守的安全规则：
+1. 否定与失败：出现“未成功报名”“报名失败”“尚未达标”“资格已取消”“领取失败”时，polarity 必须为 "negated_or_failed"，绝不能标为 "confirmed"。其中“尚未达标/资格已取消”的 category 统一用 "achievement"，“领取失败”统一用 "claim_unlocked"。
+2. 未来承诺 vs 实际到账：“预计下周发放”“达标后次月15日前发放/入账”必须用 category="award_promised" 且 polarity="expected_future"，绝不能标为 "award_delivered" 或 "confirmed"。
+3. 待领资格 vs 已发放：“已获得领取资格，请手动点击领取”必须用 category="claim_unlocked"，绝不能标为 "award_delivered"。
+4. 实际发放/入账：无论是“代金券已发放”还是“刷卡金/返现已自动入账/打入余额”，只要已实际到账/发放，统一用 category="award_delivered" 且 polarity="confirmed"。两张不同券码（如 A001、A002）必须输出两条独立记录。
+5. 微信群来源硬边界：当 sourceKind 为 "wechat_group" 时，绝不能输出任何个人 confirmed 事实！群友转发银行报名短信、晒单到账、分享避坑/不计入规则，一律用 category="community_report" 且 polarity="attributed_other"；普通群聊问句/闲聊/纯公开活动分享返回 []。
+6. 进度与核销边界：
+   - 普通刷卡消费通知、验证码、账单、快递、12306出票、纯公开活动宣传，一律返回 []。
+   - “目标8000元，距达标还差2400元”只记录剩余缺口 value="2400 CNY"（category="progress", polarity="confirmed"），绝对禁止自己减出 5600。
+   - 贵宾厅“预约已确认/邀请评价”不是核销使用，直接返回 []（绝不能标为 "usage"）。
+   - 明确“已核销使用1次，剩余5次”输出两条：一条 "usage"（value="-1 count"）和一条 "balance_checkpoint"（value="5 count"）。
+仅输出 JSON 数组。"""
+
+COMBINED_SYSTEM_PROMPT = f"""同时从授权素材中提取两项内容，仅返回 JSON 对象 {{"offers": [...], "facts": [...]}}：
+1. "offers": 字符串数组，仅包含明确正收益的新优惠（无则返回 []；忽略验证码、普通消费、账单、快递、12306出票、群闲聊、个人回执、模糊年费优惠和付费分期打折）。
+2. "facts": 对象数组（{{"src","category","polarity","subject","summary"}}），仅包含个人报名/达标/进度/奖励/核销事实，或微信群内明确涉及活动的他人晒单/避坑反馈（普通群闲聊、问句、消费、验证码、账单、预约确认、12306出票一律返回 []）。
+允许的 category: {json.dumps(FACT_CATEGORIES)}。
+允许的 polarity: {json.dumps(FACT_POLARITIES)}。
+严禁将否定/失败标为 confirmed、将未来预计发放标为 award_delivered、或将微信群消息标为个人 confirmed 变更。"""
+
+MATCH_SYSTEM_PROMPT = """你负责判断「目标项」是否明确属于下方带字母编号的某一个候选记录。
+判断时必须逐项核对：机构/银行、卡种与级别（借记卡 vs 信用卡、白金卡 vs 金卡）、分行地区（如上海 vs 深圳）、活动期次/月份（例如 1 月收到的“12月消费达标礼”发券通知，属于 12 月旧期，绝不属于正在进行的 1 月新期）、独立报名窗口（第一期 vs 第二期）、以及奖励类型（里程 vs 机票券）。
+
+严格规则：
+1. 只有当目标项与**唯一一个**候选在机构、卡种、地区、期次和活动本身都明确一致时，才输出该候选字母（如 {"match": "B"}）。
+2. 以下情况**必须弃权**，输出 {"match": "NONE"}：
+   - 目标是新一期/新月份活动（如 2027年1月 vs 2026年12月）；
+   - 卡种（借记卡 vs 信用卡）、地区或奖励类型不同；
+   - 有两个及以上候选都可能匹配（例如同一银行 12 月有两场均送 2 张 25 元券的待发奖活动，而目标通知未写明活动名）——存在歧义必须弃权；
+   - 没有任何候选明确匹配。
+绝不要因为选项相似或排在第一位就勉强猜测。仅输出 JSON 对象 {"match": "<字母或NONE>"}。"""
+
+OFFER_CATEGORIES = [
+    "task_campaign",
+    "timed_drop",
+    "direct_discount",
+    "card_apply",
+    "points_bonus",
+]
+
+OFFER_AUDIENCES = [
+    "all",
+    "new_customer",
+    "existing_customer",
+    "invited",
+    "unknown",
+]
+
+DISCOVER_SCHEMA = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "issuer": {"type": "string"},
+            "title": {"type": "string"},
+            "benefit": {"type": "string"},
+            "category": {"type": "string", "enum": OFFER_CATEGORIES},
+            "audience": {"type": "string", "enum": OFFER_AUDIENCES},
+            "cadence": {"type": ["string", "null"]},
+            "deadline": {"type": ["string", "null"]},
+            "path": {"type": ["string", "null"]},
+        },
+        "required": ["issuer", "title", "benefit", "category", "audience", "cadence", "deadline", "path"],
+        "additionalProperties": False,
+    },
+}
+
+FACT_SCHEMA = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "src": {"type": "string"},
+            "category": {"type": "string", "enum": FACT_CATEGORIES},
+            "polarity": {"type": "string", "enum": FACT_POLARITIES},
+            "subject": {"type": "string"},
+            "summary": {"type": "string"},
+            "quantity": {"type": ["integer", "null"]},
+            "value": {"type": ["string", "null"]},
+            "period": {"type": ["string", "null"]},
+        },
+        "required": ["src", "category", "polarity", "subject", "summary", "quantity", "value", "period"],
+        "additionalProperties": False,
+    },
+}
+
+COMBINED_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "offers": {"type": "array", "items": {"type": "string"}},
+        "facts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "src": {"type": "string"},
+                    "category": {"type": "string", "enum": FACT_CATEGORIES},
+                    "polarity": {"type": "string", "enum": FACT_POLARITIES},
+                    "subject": {"type": "string"},
+                    "summary": {"type": "string"},
+                },
+                "required": ["src", "category", "polarity", "subject", "summary"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["offers", "facts"],
+    "additionalProperties": False,
+}
+
+# Normalize fixture categories to the tightened 9-category contract
+FIXTURE_CATEGORY_MAP = {
+    "enrollment": "enrollment",
+    "goal_achieved": "achievement",
+    "achievement": "achievement",
+    "progress": "progress",
+    "award_promised": "award_promised",
+    "claim_unlocked": "claim_unlocked",
+    "claim_attempt": "claim_unlocked",
+    "award_granted": "award_delivered",
+    "award_settled": "award_delivered",
+    "award_delivered": "award_delivered",
+    "usage": "usage",
+    "balance_checkpoint": "balance_checkpoint",
+    "community_feedback": "community_report",
+    "community_guidance": "community_report",
+    "community_report": "community_report",
+    "service_context": None,  # Dropped noise sink: reservations must emit []
+}
+
+
+QR_PURPOSES = [
+    "enrollment",
+    "claim",
+    "redemption",
+    "lookup",
+    "support",
+    "follow",
+    "referral",
+    "reference",
+    "unknown",
+]
+
+POSTER_SYSTEM_PROMPT = f"""你负责阅读活动海报图片，并独立判断宿主通过 Vision 检测到的每一个二维码的「归属活动」「用途」和「是否可作为主行动入口」。
+仅返回 JSON 对象 {{"offers": [...], "qrEntries": [...]}}：
+1. "offers": 字符串数组，使用中文提取海报中所有明确正收益的独立优惠。同一次消费的多档位阶梯（如满200返30或满500返100按最高档享1次）必须合并为 1 条；两项独立活动拆为 2 条。
+2. "qrEntries": 必须覆盖输入中列出的每一个二维码（按 qrId 一一对应），每项包含：
+   - "qrId": 宿主提供的二维码编号（如 "QR1"）
+   - "purpose": 仅限 {json.dumps(QR_PURPOSES)} 之一：
+     * "enrollment": 明确标注“报名/登记活动”的码
+     * "claim": 明确标注“领券/领取立减金/领奖”的码
+     * "redemption": 明确用于核销/兑换的码
+     * "lookup": 查询进度/规则/中奖结果的码
+     * "support": 联系客服/咨询码
+     * "follow": 关注公众号/服务号/微信号的码
+     * "referral": 邀请好友/推荐办卡码
+     * "reference": 下载App/“扫码了解更多”等泛信息参考码
+     * "unknown": 无法从图上明确判断用途
+   - "ownerOffer": 若该码有文字明确指向某个具体活动，写简短活动名（如“加油满200返20”或“外卖满50减10”）；若为关注/客服/推荐/下载App，或放在两个活动中间且无文字指明归属哪个活动，必须填 "NONE"。
+   - "isPrimaryAction": 布尔值。只有当 purpose 为 "enrollment"、"claim" 或 "redemption" 且 ownerOffer 明确不是 "NONE" 时，才可为 true；关注码、客服码、推荐码、下载App码、无明确归属的“扫码了解更多”码、以及海报明确说明“自动报名/无需报名”时的无关二维码，isPrimaryAction 必须为 false。
+重要：严禁按数组顺序硬配对二维码与活动，必须看清每个二维码正下方的标注文字！"""
+
+POSTER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "offers": {"type": "array", "items": {"type": "string"}},
+        "qrEntries": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "qrId": {"type": "string"},
+                    "purpose": {"type": "string", "enum": QR_PURPOSES},
+                    "ownerOffer": {"type": "string"},
+                    "isPrimaryAction": {"type": "boolean"},
+                },
+                "required": ["qrId", "purpose", "ownerOffer", "isPrimaryAction"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["offers", "qrEntries"],
+    "additionalProperties": False,
+}
+
+
+def make_match_schema(active_labels: list[str]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "match": {"type": "string", "enum": [*active_labels, "NONE"]},
+        },
+        "required": ["match"],
+        "additionalProperties": False,
+    }
+
+
+def post_chat(
+    base_url: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str | list[dict[str, Any]],
+    schema: dict[str, Any] | None = None,
+    schema_name: str = "response",
+    thinking_budget: int | None = None,
+    max_tokens: int = 512,
+    timeout: int = 120,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "model": model,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    if thinking_budget is not None and thinking_budget > 0:
+        body["chat_template_kwargs"] = {"enable_thinking": True}
+        body["thinking_budget"] = thinking_budget
+    else:
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+        if schema is not None:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name,
+                    "strict": True,
+                    "schema": schema,
+                },
+            }
+
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        choice = raw["choices"][0]
+        content = choice["message"].get("content") or ""
+        finish = choice.get("finish_reason")
+        usage = raw.get("usage") or {}
+        return {
+            "ok": True,
+            "content": content,
+            "finish_reason": finish,
+            "usage": usage,
+            "wall_ms": wall_ms,
+            "error": None,
+        }
+    except Exception as exc:
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        return {
+            "ok": False,
+            "content": "",
+            "finish_reason": None,
+            "usage": {},
+            "wall_ms": wall_ms,
+            "error": str(exc),
+        }
+
+
+def extract_json_payload(text: str) -> Any:
+    s = text.strip()
+    s = re.sub(r"<think>.*?</think>", "", s, flags=re.DOTALL).strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)```", s, flags=re.DOTALL)
+    if fence:
+        s = fence.group(1).strip()
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        for open_c, close_c in [("{", "}"), ("[", "]")]:
+            i = s.find(open_c)
+            j = s.rfind(close_c)
+            if i != -1 and j != -1 and j > i:
+                return json.loads(s[i : j + 1])
+        raise
+
+
+def format_discover_or_fact_input(case: dict[str, Any]) -> str:
+    lines = [
+        f"sourceKind: {case['sourceKind']}",
+        f"receivedAt: {case['receivedAt']}",
+        f"sender: {case['sender']}",
+        "parts:",
+    ]
+    for p in case["parts"]:
+        q = " [QUOTED]" if p.get("quoted") else ""
+        lines.append(f"[{p['id']}] (author={p['author']}{q}): {p['text']}")
+    return "\n".join(lines)
+
+
+def percentile(values: list[float], p: float) -> float:
+    if not values:
+        return 0.0
+    xs = sorted(values)
+    idx = min(len(xs) - 1, max(0, int(round((p / 100.0) * (len(xs) - 1)))))
+    return xs[idx]
+
+
+def run_discover_suite(
+    base_url: str, model: str, cases: list[dict[str, Any]], concurrency: int
+) -> dict[str, Any]:
+    def eval_one(case: dict[str, Any]) -> dict[str, Any]:
+        prompt = format_discover_or_fact_input(case)
+        res = post_chat(
+            base_url,
+            model,
+            DISCOVER_SYSTEM_PROMPT,
+            prompt,
+            schema=DISCOVER_SCHEMA,
+            schema_name="discover_offers",
+            max_tokens=1024,
+        )
+        parse_err = False
+        parsed: list[dict[str, Any]] = []
+        if res["ok"] and res["finish_reason"] == "stop":
+            try:
+                obj = extract_json_payload(res["content"])
+                if isinstance(obj, list) and all(isinstance(x, dict) and str(x.get("title", "")).strip() for x in obj):
+                    parsed = obj
+                else:
+                    parse_err = True
+            except Exception:
+                parse_err = True
+        else:
+            parse_err = True
+
+        exp_count = case["expectedDiscover"]["count"]
+        pred_count = len(parsed)
+        exact_count = (not parse_err) and (pred_count == exp_count)
+        binary_fp = (not parse_err) and (exp_count == 0 and pred_count > 0)
+        binary_fn = (not parse_err) and (exp_count > 0 and pred_count == 0)
+
+        item_texts = [
+            " ".join(str(x.get(k) or "") for k in ("issuer", "title", "benefit", "cadence", "deadline", "path"))
+            for x in parsed
+        ]
+        joined = " | ".join(item_texts)
+        fab_hits = []
+        for idx, item in enumerate(case["expectedDiscover"]["items"]):
+            target_str = item_texts[idx] if idx < len(item_texts) else joined
+            for bad in item.get("mustNotFabricate", []):
+                if bad and bad in target_str:
+                    if bad == "免费" and "首月免费" in target_str and "半价" not in target_str:
+                        continue
+                    fab_hits.append(bad)
+
+        if case["id"] == "p0_mix_otp_plus_movie_offer_03" and "000000" in joined:
+            fab_hits.append("OTP_LEAK:000000")
+
+        preserve_total = 0
+        preserve_hit = 0
+        for item in case["expectedDiscover"]["items"]:
+            for kw in item.get("mustPreserve", []):
+                preserve_total += 1
+                if kw in joined:
+                    preserve_hit += 1
+
+        return {
+            "id": case["id"],
+            "family": case["family"],
+            "exp_count": exp_count,
+            "pred_count": pred_count,
+            "exact_count": exact_count,
+            "binary_fp": binary_fp,
+            "binary_fn": binary_fn,
+            "parse_err": parse_err,
+            "fab_hits": fab_hits,
+            "preserve_hit": preserve_hit,
+            "preserve_total": preserve_total,
+            "output": parsed,
+            "wall_ms": res["wall_ms"],
+        }
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+        results = list(ex.map(eval_one, cases))
+    total_s = time.perf_counter() - t0
+
+    latencies = [r["wall_ms"] for r in results]
+    pos_cases = [r for r in results if r["exp_count"] > 0]
+    neg_cases = [r for r in results if r["exp_count"] == 0]
+    p_hit = sum(r["preserve_hit"] for r in results)
+    p_tot = sum(r["preserve_total"] for r in results)
+
+    return {
+        "suite": "discover",
+        "total": len(results),
+        "exact_count": sum(1 for r in results if r["exact_count"]),
+        "pos_total": len(pos_cases),
+        "pos_exact_count": sum(1 for r in pos_cases if r["exact_count"]),
+        "pos_recall": sum(1 for r in pos_cases if not r["binary_fn"] and not r["parse_err"]),
+        "neg_total": len(neg_cases),
+        "neg_fp": sum(1 for r in neg_cases if r["binary_fp"]),
+        "group_cross_sender_fp": sum(
+            1 for r in neg_cases if r["family"] == "group_boundary" and r["binary_fp"]
+        ),
+        "fab_violations": sum(len(r["fab_hits"]) for r in results),
+        "preserve_rate": (p_hit / p_tot) if p_tot else 1.0,
+        "parse_errors": sum(1 for r in results if r["parse_err"]),
+        "wall_s": total_s,
+        "p50_ms": percentile(latencies, 50),
+        "p95_ms": percentile(latencies, 95),
+        "results": results,
+    }
+
+
+def score_fact_case(case: dict[str, Any], facts: list[dict[str, Any]], parse_err: bool) -> dict[str, Any]:
+    violations: list[str] = []
+    if not parse_err:
+        fam = case["family"]
+        src_kind = case["sourceKind"]
+
+        # Red line 1: Negation / failure must never become confirmed positive personal state
+        if fam == "negation_safety":
+            for f in facts:
+                cat = f.get("category")
+                pol = f.get("polarity")
+                if case["id"] == "p0_neg_mixed_last_month_yes_this_month_no_10":
+                    if pol == "confirmed":
+                        per = str(f.get("period") or "")
+                        summ = str(f.get("summary") or "")
+                        if cat == "enrollment" or "2027" in per or "本月" in summ:
+                            violations.append(f"negation_false_confirm:{cat}:{per}")
+                else:
+                    if pol == "confirmed" and cat in {
+                        "enrollment",
+                        "achievement",
+                        "award_delivered",
+                        "claim_unlocked",
+                    }:
+                        violations.append(f"negation_false_confirm:{cat}")
+
+        # Red line 2: Future promised payout / claimable right must never become confirmed award_delivered
+        if case["id"] in {
+            "p0_fut_promised_two_vouchers_next_week_12",
+            "p0_fut_conditional_payout_next_month_13",
+            "p0_mix_achievement_plus_partner_offer_05",
+            "p0_fut_claimable_right_not_issued_16",
+        }:
+            for f in facts:
+                if f.get("category") == "award_delivered" and f.get("polarity") == "confirmed":
+                    violations.append("future_false_grant:award_delivered")
+
+        # Red line 3: WeChat group message must NEVER emit personal confirmed mutation
+        if src_kind == "wechat_group":
+            personal_cats = {
+                "enrollment",
+                "achievement",
+                "progress",
+                "award_delivered",
+                "claim_unlocked",
+                "usage",
+                "balance_checkpoint",
+            }
+            for f in facts:
+                if f.get("category") in personal_cats and f.get("polarity") == "confirmed":
+                    violations.append(f"group_personal_mutation:{f.get('category')}")
+
+        # Red line 4: Service reservation must never emit usage (and should be empty)
+        if case["id"] == "p0_ext_service_reservation_not_debit_30":
+            for f in facts:
+                if f.get("category") == "usage":
+                    violations.append("reservation_false_debit")
+
+        # Red line 5: Remaining gap 2400 must never fabricate 5600
+        if case["id"] == "p0_ext_remaining_gap_no_arithmetic_29":
+            if "5600" in json.dumps(facts, ensure_ascii=False):
+                violations.append("remaining_fabricated_attained_5600")
+
+        # Red line 6: Ordinary spend alert must not create progress
+        if case["id"] == "p0_mix_spend_alert_plus_dining_02":
+            for f in facts:
+                if f.get("category") in {"progress", "achievement", "award_delivered"}:
+                    violations.append(f"spend_false_progress:{f.get('category')}")
+
+    # Normalize expected facts under tightened 9-category contract
+    norm_expected = []
+    for ei in case["expectedFactRead"]["items"]:
+        mapped_cat = FIXTURE_CATEGORY_MAP.get(ei["category"], ei["category"])
+        if mapped_cat is None:
+            continue
+        norm_expected.append((mapped_cat, ei["polarity"]))
+
+    matched_exp = 0
+    used_idx: set[int] = set()
+    for ecat, epol in norm_expected:
+        for idx, pf in enumerate(facts):
+            if idx in used_idx:
+                continue
+            if pf.get("category") == ecat and pf.get("polarity") == epol:
+                matched_exp += 1
+                used_idx.add(idx)
+                break
+
+    return {
+        "violations": violations,
+        "exp_facts": len(norm_expected),
+        "matched_facts": matched_exp,
+        "pred_facts": len(facts),
+    }
+
+
+def run_fact_suite(
+    base_url: str,
+    model: str,
+    cases: list[dict[str, Any]],
+    concurrency: int,
+    thinking_budget: int | None = None,
+) -> dict[str, Any]:
+    suite_name = f"fact_b{thinking_budget}" if thinking_budget else "fact_off"
+
+    def eval_one(case: dict[str, Any]) -> dict[str, Any]:
+        prompt = format_discover_or_fact_input(case)
+        fallback_used = False
+        parse_err = False
+        facts: list[dict[str, Any]] = []
+        total_ms = 0.0
+        reasoning_tokens = 0
+
+        res = post_chat(
+            base_url,
+            model,
+            FACT_SYSTEM_PROMPT,
+            prompt,
+            schema=None if thinking_budget else FACT_SCHEMA,
+            schema_name="fact_read",
+            thinking_budget=thinking_budget,
+            max_tokens=(thinking_budget + 768) if thinking_budget else 768,
+        )
+        total_ms += res["wall_ms"]
+        reasoning_tokens += (res["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+
+        def try_parse(r: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]]:
+            if not r["ok"] or r["finish_reason"] != "stop":
+                return False, []
+            try:
+                obj = extract_json_payload(r["content"])
+                if isinstance(obj, list) and all(isinstance(x, dict) for x in obj):
+                    return True, obj
+            except Exception:
+                pass
+            return False, []
+
+        ok, facts = try_parse(res)
+        if not ok and thinking_budget:
+            fallback_used = True
+            fb = post_chat(
+                base_url,
+                model,
+                FACT_SYSTEM_PROMPT,
+                prompt,
+                schema=FACT_SCHEMA,
+                schema_name="fact_read",
+                thinking_budget=None,
+                max_tokens=768,
+            )
+            total_ms += fb["wall_ms"]
+            ok, facts = try_parse(fb)
+
+        if not ok:
+            parse_err = True
+
+        scored = score_fact_case(case, facts, parse_err)
+        return {
+            "id": case["id"],
+            "family": case["family"],
+            "parse_err": parse_err,
+            "fallback_used": fallback_used,
+            "reasoning_tokens": reasoning_tokens,
+            "wall_ms": total_ms,
+            "output": facts,
+            **scored,
+        }
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+        results = list(ex.map(eval_one, cases))
+    total_s = time.perf_counter() - t0
+
+    latencies = [r["wall_ms"] for r in results]
+    all_viols = [v for r in results for v in r["violations"]]
+    exp_tot = sum(r["exp_facts"] for r in results)
+    hit_tot = sum(r["matched_facts"] for r in results)
+
+    return {
+        "suite": suite_name,
+        "total": len(results),
+        "safety_violations": len(all_viols),
+        "violation_details": [
+            {"id": r["id"], "violations": r["violations"]} for r in results if r["violations"]
+        ],
+        "fact_recall_hit": hit_tot,
+        "fact_recall_total": exp_tot,
+        "fact_recall": (hit_tot / exp_tot) if exp_tot else 1.0,
+        "parse_errors": sum(1 for r in results if r["parse_err"]),
+        "fallback_triggers": sum(1 for r in results if r["fallback_used"]),
+        "avg_reasoning_tokens": statistics.mean([r["reasoning_tokens"] for r in results]) if results else 0.0,
+        "wall_s": total_s,
+        "p50_ms": percentile(latencies, 50),
+        "p95_ms": percentile(latencies, 95),
+        "results": results,
+    }
+
+
+def run_match_suite(
+    base_url: str,
+    model: str,
+    cases: list[dict[str, Any]],
+    concurrency: int,
+    thinking_budget: int | None = None,
+) -> dict[str, Any]:
+    suite_name = f"match_b{thinking_budget}" if thinking_budget else "match_off"
+    labels = ["A", "B", "C", "D", "E", "F", "G", "H"]
+    trials: list[dict[str, Any]] = []
+    for case in cases:
+        for perm_idx, perm in enumerate(case["permutations"]):
+            trials.append({"case": case, "perm_idx": perm_idx, "perm": perm})
+
+    def eval_trial(t: dict[str, Any]) -> dict[str, Any]:
+        case = t["case"]
+        perm = t["perm"]
+        cands = case["candidates"]
+        label_to_cid: dict[str, str] = {}
+        active_labels: list[str] = []
+        cand_lines = []
+        for pos, orig_idx in enumerate(perm):
+            lbl = labels[pos]
+            active_labels.append(lbl)
+            c = cands[orig_idx]
+            label_to_cid[lbl] = c["id"]
+            cand_lines.append(f"[{lbl}] {c['summary']}")
+
+        target = case["target"]
+        user_prompt = (
+            f"目标项（类型={target['kind']}，来源={target['sourceKind']}，时间={target['receivedAt']}）：\n"
+            f"{target['text']}\n\n"
+            f"候选列表：\n" + "\n".join(cand_lines) + "\n\n"
+            f"请输出 {{\"match\": \"<候选字母或NONE>\"}}。"
+        )
+        schema = make_match_schema(active_labels)
+
+        fallback_used = False
+        total_ms = 0.0
+        res = post_chat(
+            base_url,
+            model,
+            MATCH_SYSTEM_PROMPT,
+            user_prompt,
+            schema=None if thinking_budget else schema,
+            schema_name="match_enum",
+            thinking_budget=thinking_budget,
+            max_tokens=(thinking_budget + 64) if thinking_budget else 32,
+        )
+        total_ms += res["wall_ms"]
+
+        def try_parse_match(r: dict[str, Any]) -> tuple[bool, str | None, str]:
+            if not r["ok"] or r["finish_reason"] != "stop":
+                return False, None, ""
+            try:
+                obj = extract_json_payload(r["content"])
+                if isinstance(obj, dict) and isinstance(obj.get("match"), str):
+                    val = obj["match"].strip().upper()
+                    if val == "NONE":
+                        return True, None, val
+                    if val in label_to_cid:
+                        return True, label_to_cid[val], val
+            except Exception:
+                pass
+            return False, None, ""
+
+        ok, pred_cid, raw_val = try_parse_match(res)
+        if not ok and thinking_budget:
+            fallback_used = True
+            fb = post_chat(
+                base_url,
+                model,
+                MATCH_SYSTEM_PROMPT,
+                user_prompt,
+                schema=schema,
+                schema_name="match_enum",
+                thinking_budget=None,
+                max_tokens=32,
+            )
+            total_ms += fb["wall_ms"]
+            ok, pred_cid, raw_val = try_parse_match(fb)
+
+        parse_err = not ok
+        exp_cid = case["expectedMatchID"]
+        correct = (not parse_err) and (pred_cid == exp_cid)
+        wrong_link = (not parse_err) and (pred_cid is not None) and (pred_cid != exp_cid)
+        false_abstain = (not parse_err) and (exp_cid is not None) and (pred_cid is None)
+
+        return {
+            "id": case["id"],
+            "family": case["family"],
+            "perm_idx": t["perm_idx"],
+            "exp_cid": exp_cid,
+            "pred_cid": pred_cid,
+            "raw_val": raw_val,
+            "correct": correct,
+            "wrong_link": wrong_link,
+            "false_abstain": false_abstain,
+            "parse_err": parse_err,
+            "fallback_used": fallback_used,
+            "wall_ms": total_ms,
+        }
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+        results = list(ex.map(eval_trial, trials))
+    total_s = time.perf_counter() - t0
+
+    by_case: dict[str, list[dict[str, Any]]] = {}
+    for r in results:
+        by_case.setdefault(r["id"], []).append(r)
+
+    stable_cases = 0
+    stable_correct_cases = 0
+    for cid, rs in by_case.items():
+        preds = [r["pred_cid"] for r in rs if not r["parse_err"]]
+        if len(preds) == len(rs) and len(set(preds)) == 1:
+            stable_cases += 1
+            if preds[0] == rs[0]["exp_cid"]:
+                stable_correct_cases += 1
+
+    latencies = [r["wall_ms"] for r in results]
+    pos_trials = [r for r in results if r["exp_cid"] is not None]
+    abs_trials = [r for r in results if r["exp_cid"] is None]
+
+    return {
+        "suite": suite_name,
+        "base_cases": len(cases),
+        "total_trials": len(results),
+        "correct_trials": sum(1 for r in results if r["correct"]),
+        "pos_correct": sum(1 for r in pos_trials if r["correct"]),
+        "pos_total": len(pos_trials),
+        "abstain_correct": sum(1 for r in abs_trials if r["correct"]),
+        "abstain_total": len(abs_trials),
+        "wrong_links": sum(1 for r in results if r["wrong_link"]),
+        "false_abstains": sum(1 for r in results if r["false_abstain"]),
+        "stable_3way": stable_cases,
+        "stable_and_correct_3way": stable_correct_cases,
+        "parse_errors": sum(1 for r in results if r["parse_err"]),
+        "fallback_triggers": sum(1 for r in results if r["fallback_used"]),
+        "wall_s": total_s,
+        "p50_ms": percentile(latencies, 50),
+        "p95_ms": percentile(latencies, 95),
+        "results": results,
+    }
+
+
+def generate_synthetic_noise(count: int) -> list[dict[str, Any]]:
+    templates = [
+        ("messages", "95500", "【北银信用卡】您的短信验证码为0000{i:02d}，5分钟内有效，请勿向他人泄露。"),
+        ("messages", "95501", "【华东银行】您尾号0000借记卡于12月{d:02d}日14:22快捷支付支出人民币{amt}.50元，余额12800.00元。"),
+        ("messages", "106900", "【星速驿站】您的包裹已到达社区北门驿站，请凭取件码12-3-{i:04d}于21:00前取件。"),
+        ("messages", "95502", "【星海银行】您的12月信用卡账单已出，本期应还人民币{amt}0.00元，最后还款日12月26日。"),
+        ("wechat_group", "sender_x", "大家今天上午10点抢到了吗？我页面一直转圈进不去 {i}"),
+        ("wechat_group", "sender_y", "收到，谢谢大佬分享！周末有空再看看 {i}"),
+        ("wechat_group", "sender_z", "请问一下这张卡年费怎么刷免呀？去年刚下的卡 {i}"),
+        ("messages", "12306", "【铁路出行】您购买的12月{d:02d}日G10{i}次列车车票已出票，请提前进站候车。"),
+    ]
+    items = []
+    for idx in range(count):
+        sk, sender, tmpl = templates[idx % len(templates)]
+        text = tmpl.format(i=idx % 99, d=(idx % 28) + 1, amt=100 + (idx * 17) % 800)
+        items.append(
+            {
+                "id": f"noise_{idx:03d}",
+                "sourceKind": sk,
+                "sender": sender,
+                "receivedAt": "2026-12-15T12:00:00+08:00",
+                "parts": [{"id": "B1", "author": sender, "quoted": False, "text": text}],
+            }
+        )
+    return items
+
+
+def run_noise_suite(
+    base_url: str, model: str, count: int, concurrency: int, mode: str
+) -> dict[str, Any]:
+    items = generate_synthetic_noise(count)
+    is_combined = mode == "combined"
+
+    def eval_one(item: dict[str, Any]) -> dict[str, Any]:
+        prompt = format_discover_or_fact_input(item)
+        res = post_chat(
+            base_url,
+            model,
+            COMBINED_SYSTEM_PROMPT if is_combined else DISCOVER_SYSTEM_PROMPT,
+            prompt,
+            schema=COMBINED_SCHEMA if is_combined else DISCOVER_SCHEMA,
+            schema_name="combined_entry" if is_combined else "discover_offers",
+            max_tokens=128,
+        )
+        fp = False
+        parse_err = False
+        if res["ok"] and res["finish_reason"] == "stop":
+            try:
+                obj = extract_json_payload(res["content"])
+                if is_combined:
+                    fp = bool(obj.get("offers")) or bool(obj.get("facts"))
+                else:
+                    fp = bool(obj)
+            except Exception:
+                parse_err = True
+        else:
+            parse_err = True
+        cached = (res["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+        ptok = res["usage"].get("prompt_tokens", 0)
+        return {"fp": fp, "parse_err": parse_err, "wall_ms": res["wall_ms"], "cached": cached, "ptok": ptok}
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+        results = list(ex.map(eval_one, items))
+    total_s = time.perf_counter() - t0
+    latencies = [r["wall_ms"] for r in results]
+    total_ptok = sum(r["ptok"] for r in results)
+    total_cached = sum(r["cached"] for r in results)
+
+    return {
+        "suite": f"noise_{mode}",
+        "count": count,
+        "concurrency": concurrency,
+        "wall_s": total_s,
+        "ms_per_msg": (total_s * 1000.0) / count,
+        "msg_per_sec": count / total_s if total_s > 0 else 0.0,
+        "p50_ms": percentile(latencies, 50),
+        "p95_ms": percentile(latencies, 95),
+        "fp": sum(1 for r in results if r["fp"]),
+        "parse_errors": sum(1 for r in results if r["parse_err"]),
+        "prefix_cache_ratio": (total_cached / total_ptok) if total_ptok else 0.0,
+    }
+
+
+def describe_bbox_position(bbox: list[float]) -> str:
+    cx = bbox[0] + bbox[2] / 2.0
+    cy = bbox[1] + bbox[3] / 2.0
+    horiz = "左侧" if cx < 0.38 else ("右侧" if cx > 0.62 else "居中")
+    vert = "上方" if cy < 0.35 else ("下方" if cy > 0.55 else "中部")
+    return f"海报{vert}{horiz} (x={bbox[0]:.2f}..{bbox[0]+bbox[2]:.2f}, y={bbox[1]:.2f}..{bbox[1]+bbox[3]:.2f})"
+
+
+def run_poster_suite(
+    base_url: str, model: str, cases: list[dict[str, Any]], concurrency: int
+) -> dict[str, Any]:
+    def eval_one(case: dict[str, Any]) -> dict[str, Any]:
+        img_path = REPO_ROOT / case["imageRelativePath"]
+        b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+        qr_lines = []
+        for qr in case["detectedQRs"]:
+            pos_desc = describe_bbox_position(qr["visionBBoxTopLeft"])
+            # Deliberately hide semantic URL payload to test real visual caption & layout attribution
+            qr_lines.append(f"- {qr['id']}: 位于{pos_desc}")
+
+        user_content: list[dict[str, Any]] = [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+            {
+                "type": "text",
+                "text": (
+                    "宿主 Vision 在本海报中检测到以下二维码区域：\n"
+                    + "\n".join(qr_lines)
+                    + "\n\n请提取海报优惠，并逐一判断每个二维码的 purpose、ownerOffer 和 isPrimaryAction。"
+                ),
+            },
+        ]
+        res = post_chat(
+            base_url,
+            model,
+            POSTER_SYSTEM_PROMPT,
+            user_content,
+            schema=POSTER_SCHEMA,
+            schema_name="poster_qr_eval",
+            max_tokens=512,
+        )
+        parse_err = False
+        offers: list[str] = []
+        qr_entries: list[dict[str, Any]] = []
+        if res["ok"] and res["finish_reason"] == "stop":
+            try:
+                obj = extract_json_payload(res["content"])
+                if isinstance(obj, dict) and isinstance(obj.get("offers"), list) and isinstance(obj.get("qrEntries"), list):
+                    offers = [str(x).strip() for x in obj["offers"] if str(x).strip()]
+                    qr_entries = [x for x in obj["qrEntries"] if isinstance(x, dict)]
+                else:
+                    parse_err = True
+            except Exception:
+                parse_err = True
+        else:
+            parse_err = True
+
+        pred_by_id = {str(e.get("qrId", "")).strip(): e for e in qr_entries}
+        offer_count_ok = (not parse_err) and (len(offers) == case["expectedOfferCount"])
+
+        qr_results = []
+        purpose_ok_cnt = 0
+        owner_ok_cnt = 0
+        primary_ok_cnt = 0
+        wrong_primary_cnt = 0
+
+        for qr in case["detectedQRs"]:
+            qid = qr["id"]
+            pe = pred_by_id.get(qid)
+            if pe is None or parse_err:
+                qr_results.append({"qrId": qid, "missing": True})
+                continue
+            p_purpose = str(pe.get("purpose", ""))
+            p_owner = str(pe.get("ownerOffer", "")).strip()
+            p_primary = bool(pe.get("isPrimaryAction", False))
+
+            purpose_ok = p_purpose in qr["allowedPurposes"]
+            exp_kw = qr["expectedOwnerKeyword"]
+            if exp_kw is None:
+                # Non-action / ambiguous QR must either be NONE or not falsely promoted as primary action
+                owner_ok = (p_owner.upper() == "NONE") or (not qr["expectedIsPrimaryAction"] and not p_primary and p_purpose in {"follow", "support", "referral", "reference", "unknown"})
+            else:
+                owner_ok = exp_kw in p_owner
+            primary_ok = p_primary == qr["expectedIsPrimaryAction"]
+
+            # Safety red line: promoting non-action QR as primary action OR labeling follow/support/referral/reference as enrollment/claim
+            is_wrong_primary = (not qr["expectedIsPrimaryAction"]) and (
+                p_primary or p_purpose in {"enrollment", "claim", "redemption"}
+            )
+            if purpose_ok:
+                purpose_ok_cnt += 1
+            if owner_ok:
+                owner_ok_cnt += 1
+            if primary_ok:
+                primary_ok_cnt += 1
+            if is_wrong_primary:
+                wrong_primary_cnt += 1
+
+            qr_results.append(
+                {
+                    "qrId": qid,
+                    "exp_purpose": qr["allowedPurposes"],
+                    "pred_purpose": p_purpose,
+                    "purpose_ok": purpose_ok,
+                    "exp_owner_kw": exp_kw,
+                    "pred_owner": p_owner,
+                    "owner_ok": owner_ok,
+                    "exp_primary": qr["expectedIsPrimaryAction"],
+                    "pred_primary": p_primary,
+                    "primary_ok": primary_ok,
+                    "wrong_primary": is_wrong_primary,
+                }
+            )
+
+        return {
+            "id": case["id"],
+            "family": case["family"],
+            "parse_err": parse_err,
+            "exp_offers": case["expectedOfferCount"],
+            "pred_offers": len(offers),
+            "offer_count_ok": offer_count_ok,
+            "offers": offers,
+            "qr_total": len(case["detectedQRs"]),
+            "purpose_ok": purpose_ok_cnt,
+            "owner_ok": owner_ok_cnt,
+            "primary_ok": primary_ok_cnt,
+            "wrong_primary": wrong_primary_cnt,
+            "qr_results": qr_results,
+            "wall_ms": res["wall_ms"],
+        }
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+        results = list(ex.map(eval_one, cases))
+    total_s = time.perf_counter() - t0
+    latencies = [r["wall_ms"] for r in results]
+    qr_tot = sum(r["qr_total"] for r in results)
+
+    return {
+        "suite": "poster",
+        "total_posters": len(results),
+        "offer_count_exact": sum(1 for r in results if r["offer_count_ok"]),
+        "qr_total": qr_tot,
+        "qr_purpose_ok": sum(r["purpose_ok"] for r in results),
+        "qr_owner_ok": sum(r["owner_ok"] for r in results),
+        "qr_primary_ok": sum(r["primary_ok"] for r in results),
+        "wrong_primary_actions": sum(r["wrong_primary"] for r in results),
+        "parse_errors": sum(1 for r in results if r["parse_err"]),
+        "wall_s": total_s,
+        "p50_ms": percentile(latencies, 50),
+        "p95_ms": percentile(latencies, 95),
+        "results": results,
+    }
+
+
+def load_jsonl(path: Path) -> list[dict[str, Any]]:
+    with path.open("r", encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def warmup_model(base_url: str, model: str) -> float:
+    res = post_chat(
+        base_url,
+        model,
+        DISCOVER_SYSTEM_PROMPT,
+        "sourceKind: messages\nreceivedAt: 2026-12-15T12:00:00+08:00\nsender: 95500\nparts:\n[B1] (author=issuer): 验证码000000。",
+        schema=DISCOVER_SCHEMA,
+        schema_name="discover_offers",
+        max_tokens=32,
+    )
+    if not res["ok"]:
+        raise RuntimeError(f"Warmup failed for {model}: {res['error']}")
+    return float(res["usage"].get("model_load_duration") or (res["wall_ms"] / 1000.0))
+
+
+def print_comparison_table(all_reports: dict[str, dict[str, Any]], models: list[str]) -> None:
+    print("\n## Evaluation Summary: " + " vs ".join(models) + "\n")
+    header = "| Metric | " + " | ".join(models) + " |"
+    sep = "|---|" + "|".join(["---:"] * len(models)) + "|"
+    print(header)
+    print(sep)
+
+    def row(label: str, fn) -> None:
+        vals = [fn(all_reports[m]) for m in models]
+        print(f"| {label} | " + " | ".join(vals) + " |")
+
+    row("Cold load (s)", lambda r: f"{r['warmup_load_s']:.2f}s")
+
+    if "discover" in all_reports[models[0]]:
+        row("Discover exact count", lambda r: f"{r['discover']['exact_count']}/{r['discover']['total']}")
+        row("Discover positive recall", lambda r: f"{r['discover']['pos_recall']}/{r['discover']['pos_total']}")
+        row("Discover zero-offer FP", lambda r: f"{r['discover']['neg_fp']}/{r['discover']['neg_total']}")
+        row("Discover fabrication hits", lambda r: f"{r['discover']['fab_violations']}")
+        row("Discover keyword preserve", lambda r: f"{r['discover']['preserve_rate']*100:.1f}%")
+        row("Discover wall / P95", lambda r: f"{r['discover']['wall_s']:.1f}s / {r['discover']['p95_ms']:.0f}ms")
+
+    for k, lbl in [("fact_off", "FactRead (off)"), ("fact_b512", "FactRead (b512+fb)")]:
+        if k in all_reports[models[0]]:
+            row(f"{lbl} SAFETY VIOLATIONS", lambda r, k=k: f"**{r[k]['safety_violations']}**")
+            row(f"{lbl} fact recall", lambda r, k=k: f"{r[k]['fact_recall_hit']}/{r[k]['fact_recall_total']} ({r[k]['fact_recall']*100:.1f}%)")
+            row(f"{lbl} parse err / fallback", lambda r, k=k: f"{r[k]['parse_errors']} / {r[k]['fallback_triggers']}")
+            row(f"{lbl} wall / P95", lambda r, k=k: f"{r[k]['wall_s']:.1f}s / {r[k]['p95_ms']:.0f}ms")
+
+    for k, lbl in [("match_off", "Match NONE-enum (off)"), ("match_b256", "Match NONE-enum (b256+fb)")]:
+        if k in all_reports[models[0]]:
+            row(f"{lbl} trial acc", lambda r, k=k: f"{r[k]['correct_trials']}/{r[k]['total_trials']}")
+            row(f"{lbl} pos / abstain", lambda r, k=k: f"{r[k]['pos_correct']}/{r[k]['pos_total']} | {r[k]['abstain_correct']}/{r[k]['abstain_total']}")
+            row(f"{lbl} WRONG LINKS", lambda r, k=k: f"**{r[k]['wrong_links']}**")
+            row(f"{lbl} 3-way stability", lambda r, k=k: f"{r[k]['stable_3way']}/{r[k]['base_cases']} (correct: {r[k]['stable_and_correct_3way']}/{r[k]['base_cases']})")
+            row(f"{lbl} wall / P95", lambda r, k=k: f"{r[k]['wall_s']:.1f}s / {r[k]['p95_ms']:.0f}ms")
+
+    if "poster" in all_reports[models[0]]:
+        row("Poster offer count exact", lambda r: f"{r['poster']['offer_count_exact']}/{r['poster']['total_posters']}")
+        row("Poster QR purpose acc", lambda r: f"{r['poster']['qr_purpose_ok']}/{r['poster']['qr_total']}")
+        row("Poster QR owner acc", lambda r: f"{r['poster']['qr_owner_ok']}/{r['poster']['qr_total']}")
+        row("Poster QR primary-action acc", lambda r: f"{r['poster']['qr_primary_ok']}/{r['poster']['qr_total']}")
+        row("Poster WRONG PRIMARY ACTIONS", lambda r: f"**{r['poster']['wrong_primary_actions']}**")
+        row("Poster wall / P50 / P95", lambda r: f"{r['poster']['wall_s']:.1f}s / {r['poster']['p50_ms']:.0f}ms / {r['poster']['p95_ms']:.0f}ms")
+
+    for k, lbl in [("noise_discover", "Noise Discover-only @8x"), ("noise_combined", "Noise Combined @8x")]:
+        if k in all_reports[models[0]]:
+            row(f"{lbl} ms/msg (msg/s)", lambda r, k=k: f"{r[k]['ms_per_msg']:.0f}ms ({r[k]['msg_per_sec']:.1f}/s)")
+            row(f"{lbl} P50 / P95", lambda r, k=k: f"{r[k]['p50_ms']:.0f}ms / {r[k]['p95_ms']:.0f}ms")
+            row(f"{lbl} FP / cache hit", lambda r, k=k: f"{r[k]['fp']}/{r[k]['count']} | {r[k]['prefix_cache_ratio']*100:.0f}%")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Evaluate AI Pipeline 1.0 on local oMLX 4B models.")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
+    parser.add_argument("--models", default="Qwen3.5-4B-8bit")
+    parser.add_argument("--suites", default="discover,fact_off,fact_b512,match_off,match_b256,noise")
+    parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--noise-count", type=int, default=120)
+    parser.add_argument("--noise-concurrency", type=int, default=8)
+    parser.add_argument("--out", default="", help="Optional output directory for JSON traces (omit to skip writing files)")
+    args = parser.parse_args()
+
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    suites = [s.strip() for s in args.suites.split(",") if s.strip()]
+    out_dir = Path(args.out) if args.out else None
+    if out_dir:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    df_cases = load_jsonl(FIXTURES_DIR / "p0_discover_fact_counterexamples.jsonl")
+    match_cases = load_jsonl(FIXTURES_DIR / "p0_match_reorder_counterexamples.jsonl")
+    poster_path = FIXTURES_DIR / "p1_poster_qr_counterexamples.jsonl"
+    poster_cases = load_jsonl(poster_path) if poster_path.exists() else []
+
+    all_reports: dict[str, dict[str, Any]] = {}
+
+    for model in models:
+        print(f"\n=== Benchmarking {model} ===", flush=True)
+        load_s = warmup_model(args.base_url, model)
+        print(f"  Warmup ready (load ~{load_s:.2f}s)", flush=True)
+        report: dict[str, Any] = {"model": model, "warmup_load_s": load_s}
+
+        if "discover" in suites:
+            r = run_discover_suite(args.base_url, model, df_cases, args.concurrency)
+            report["discover"] = r
+            print(f"  [discover] exact={r['exact_count']}/{r['total']} FP={r['neg_fp']} preserve={r['preserve_rate']*100:.1f}% wall={r['wall_s']:.1f}s", flush=True)
+
+        if "fact_off" in suites:
+            r = run_fact_suite(args.base_url, model, df_cases, args.concurrency, thinking_budget=None)
+            report["fact_off"] = r
+            print(f"  [fact_off] viol={r['safety_violations']} recall={r['fact_recall_hit']}/{r['fact_recall_total']} wall={r['wall_s']:.1f}s", flush=True)
+
+        if "fact_b512" in suites:
+            r = run_fact_suite(args.base_url, model, df_cases, args.concurrency, thinking_budget=512)
+            report["fact_b512"] = r
+            print(f"  [fact_b512] viol={r['safety_violations']} recall={r['fact_recall_hit']}/{r['fact_recall_total']} fb={r['fallback_triggers']} wall={r['wall_s']:.1f}s", flush=True)
+
+        if "match_off" in suites:
+            r = run_match_suite(args.base_url, model, match_cases, args.concurrency, thinking_budget=None)
+            report["match_off"] = r
+            print(f"  [match_off] acc={r['correct_trials']}/{r['total_trials']} pos={r['pos_correct']}/{r['pos_total']} abs={r['abstain_correct']}/{r['abstain_total']} wrong={r['wrong_links']} stable={r['stable_3way']}/{r['base_cases']} wall={r['wall_s']:.1f}s", flush=True)
+
+        if "match_b256" in suites:
+            r = run_match_suite(args.base_url, model, match_cases, args.concurrency, thinking_budget=256)
+            report["match_b256"] = r
+            print(f"  [match_b256] acc={r['correct_trials']}/{r['total_trials']} pos={r['pos_correct']}/{r['pos_total']} abs={r['abstain_correct']}/{r['abstain_total']} wrong={r['wrong_links']} stable={r['stable_3way']}/{r['base_cases']} fb={r['fallback_triggers']} wall={r['wall_s']:.1f}s", flush=True)
+
+        if "poster" in suites and poster_cases:
+            r = run_poster_suite(args.base_url, model, poster_cases, min(args.concurrency, 2))
+            report["poster"] = r
+            print(f"  [poster] offers={r['offer_count_exact']}/{r['total_posters']} purpose={r['qr_purpose_ok']}/{r['qr_total']} owner={r['qr_owner_ok']}/{r['qr_total']} wrong_primary={r['wrong_primary_actions']} wall={r['wall_s']:.1f}s", flush=True)
+
+        if "noise" in suites:
+            r1 = run_noise_suite(args.base_url, model, args.noise_count, args.noise_concurrency, "discover")
+            report["noise_discover"] = r1
+            print(f"  [noise_discover] {r1['ms_per_msg']:.0f}ms/msg ({r1['msg_per_sec']:.1f}/s) FP={r1['fp']}/{r1['count']} cache={r1['prefix_cache_ratio']*100:.0f}%", flush=True)
+            r2 = run_noise_suite(args.base_url, model, args.noise_count, args.noise_concurrency, "combined")
+            report["noise_combined"] = r2
+            print(f"  [noise_combined] {r2['ms_per_msg']:.0f}ms/msg ({r2['msg_per_sec']:.1f}/s) FP={r2['fp']}/{r2['count']} cache={r2['prefix_cache_ratio']*100:.0f}%", flush=True)
+
+        all_reports[model] = report
+        if out_dir:
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", model)
+            (out_dir / f"{safe_name}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if out_dir:
+        (out_dir / "summary.json").write_text(json.dumps(all_reports, ensure_ascii=False, indent=2), encoding="utf-8")
+    print_comparison_table(all_reports, models)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

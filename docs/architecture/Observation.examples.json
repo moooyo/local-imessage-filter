@@ -1,0 +1,156 @@
+[
+  {
+    "id": "P01",
+    "case": "Automatic enrollment and a conditional reward, not personal spend or delivery",
+    "source": "personalNotice",
+    "blocks": {"B1": "Bank A: You have been automatically enrolled this month.", "B2": "Spend CNY 7,600 to receive a CNY 120 voucher."},
+    "values": {"V1": ["B1", 45, 10, "this month"], "V2": ["B2", 6, 9, "CNY 7,600"], "V3": ["B2", 29, 15, "CNY 120 voucher"]},
+    "answer": {"facts": [
+      {"kind": "registration", "src": ["B1"], "method": "automatic"},
+      {"kind": "enrolled", "src": ["B1"], "period": "V1"},
+      {"kind": "offer", "src": ["B2"], "about": "B1", "threshold": "V2", "reward": "V3"}
+    ]},
+    "expect": "Bind enrollment only where the host can identify the window. No progress total, voucher or new enrollment reminder."
+  },
+  {
+    "id": "P02",
+    "case": "Previous award and new terms in one notice",
+    "source": "personalNotice",
+    "blocks": {"B1": "Bank A: You qualified for the November challenge.", "B2": "We issued two CNY 25 vouchers for it.", "B3": "For December, spend CNY 5,000 to get CNY 100.", "B4": "Sign up every month."},
+    "values": {"V1": ["B1", 30, 8, "November"], "V2": ["B2", 10, 3, "two"], "V3": ["B2", 14, 6, "CNY 25"], "V4": ["B3", 4, 8, "December"], "V5": ["B3", 20, 9, "CNY 5,000"], "V6": ["B3", 37, 7, "CNY 100"], "V7": ["B4", 8, 11, "every month"]},
+    "answer": {"facts": [
+      {"kind": "achieved", "src": ["B1"], "period": "V1"},
+      {"kind": "issued", "src": ["B1", "B2"], "about": "B1", "period": "V1", "count": "V2", "face": "V3"},
+      {"kind": "offer", "src": ["B3"], "period": "V4", "threshold": "V5", "reward": "V6"},
+      {"kind": "registration", "src": ["B4"], "about": "B3", "method": "manual", "cadence": "V7"}
+    ]},
+    "expect": "One issuance observation with quantity two. No second batch from replay. Never settle December from November evidence."
+  },
+  {
+    "id": "P03",
+    "case": "Total, gap and target are not additive",
+    "source": "personalNotice",
+    "blocks": {"B1": "Bank A December challenge: enrolled successfully.", "B2": "Through December 15, you have accumulated CNY 1,800.", "B3": "You still need CNY 200 to reach the CNY 2,000 goal."},
+    "values": {"V1": ["B2", 8, 11, "December 15"], "V2": ["B2", 42, 9, "CNY 1,800"], "V3": ["B3", 15, 7, "CNY 200"], "V4": ["B3", 36, 9, "CNY 2,000"]},
+    "answer": {"facts": [
+      {"kind": "enrolled", "src": ["B1"]},
+      {"kind": "total", "src": ["B2"], "about": "B1", "amount": "V2", "cutoff": "V1"},
+      {"kind": "gap", "src": ["B3"], "about": "B1", "amount": "V3"}
+    ]},
+    "expect": "Validate the gap against the applicable known goal. It is not a second progress write or proof of achievement."
+  },
+  {
+    "id": "P04",
+    "case": "Promised, not delivered",
+    "source": "personalNotice",
+    "blocks": {"B1": "Bank B: You have qualified this period.", "B2": "Three CNY 12 vouchers will be issued next week."},
+    "values": {"V1": ["B2", 0, 5, "Three"], "V2": ["B2", 6, 6, "CNY 12"]},
+    "answer": {"facts": [
+      {"kind": "achieved", "src": ["B1"]},
+      {"kind": "promised", "src": ["B2"], "about": "B1", "count": "V1", "face": "V2"}
+    ]},
+    "expect": "Preserve the timing phrase in B2. Do not invent an exact payout deadline or issue usable items."
+  },
+  {
+    "id": "P05",
+    "case": "Two offers from one sender and one unassigned code",
+    "source": "group",
+    "blocks": {"B1": "Bank A: spend CNY 3,000 and get CNY 50.", "B2": "Bank B: spend CNY 100 and get CNY 20.", "B3": "Uncaptioned code image"},
+    "values": {"V1": ["B1", 14, 9, "CNY 3,000"], "V2": ["B1", 32, 6, "CNY 50"], "V3": ["B2", 14, 7, "CNY 100"], "V4": ["B2", 30, 6, "CNY 20"]},
+    "entries": {"E1": "B3"},
+    "answer": {"facts": [
+      {"kind": "offer", "src": ["B1"], "threshold": "V1", "reward": "V2"},
+      {"kind": "offer", "src": ["B2"], "threshold": "V3", "reward": "V4"},
+      {"kind": "entry", "src": ["B3"], "item": "E1", "purpose": "unknown"}
+    ]},
+    "expect": "Keep the code as material only. No recommendation, referral, personal right or forced owner."
+  },
+  {
+    "id": "P06",
+    "case": "One code is for support; the other is enrollment",
+    "source": "group",
+    "blocks": {"B1": "Bank C: spend CNY 200 and get CNY 20.", "B2": "First code image", "B3": "Second code image", "B4": "The first code is for support; the second is for Bank C signup."},
+    "values": {"V1": ["B1", 14, 7, "CNY 200"], "V2": ["B1", 30, 6, "CNY 20"]},
+    "entries": {"E1": "B2", "E2": "B3"},
+    "answer": {"facts": [
+      {"kind": "offer", "src": ["B1"], "threshold": "V1", "reward": "V2"},
+      {"kind": "entry", "src": ["B2", "B4"], "about": "B1", "item": "E1", "purpose": "support"},
+      {"kind": "entry", "src": ["B3", "B4"], "about": "B1", "item": "E2", "purpose": "registration"}
+    ]},
+    "expect": "Only E2 can be considered for signup. Preserve its community origin and verify launchability separately."
+  },
+  {
+    "id": "P07",
+    "case": "A different participant supplied the issuer in a quote",
+    "source": "group",
+    "blocks": {"B1": "Spend CNY 7,000 and get CNY 90."},
+    "values": {"V1": ["B1", 6, 9, "CNY 7,000"], "V2": ["B1", 24, 6, "CNY 90"]},
+    "answer": {"facts": []},
+    "expect": "No issuer from the excluded quote or catalog. Preserve context while the sender window is open."
+  },
+  {
+    "id": "P08",
+    "case": "A supported non-cash benefit lacks a prepared value token",
+    "source": "article",
+    "blocks": {"B1": "Bank D cardholders get one complimentary hotel night.", "B2": "Additional cards are excluded."},
+    "values": {"V1": ["B1", 0, 6, "Bank D"]},
+    "answer": {"facts": [
+      {"kind": "offer", "src": ["B1"], "issuer": "V1", "reward": {"text": "one complimentary hotel night"}, "qualifier": ["B2"]},
+      {"kind": "term", "src": ["B2"], "about": "B1"}
+    ]},
+    "expect": "Record the public offer and restriction. No personal hotel night, and no automatic fit until the exclusion can be evaluated."
+  },
+  {
+    "id": "P09",
+    "case": "Supplement for a missing amount pair only",
+    "source": "personalNotice",
+    "blocks": {"B1": "Bank A: You have been automatically enrolled this month.", "B2": "Spend CNY 7,600 to receive a CNY 120 voucher."},
+    "values": {"V2": ["B2", 6, 9, "CNY 7,600"], "V3": ["B2", 29, 15, "CNY 120 voucher"]},
+    "request": {"kind": "offer", "about": "B1", "src": ["B2"], "allow": ["threshold", "reward"]},
+    "answer": {"facts": [{"kind": "offer", "src": ["B2"], "about": "B1", "threshold": "V2", "reward": "V3"}]},
+    "expect": "Merge this relation only. Ignore missing siblings and do not apply competing newer edits blindly."
+  },
+  {
+    "id": "P10",
+    "case": "Two cards with identical suffixes",
+    "source": "manualCard",
+    "blocks": {"B1": "Bank A Platinum, primary, ending 3086", "B2": "Bank B Travel, additional, ending 3086"},
+    "values": {"V1": ["B1", 7, 8, "Platinum"], "V2": ["B1", 33, 4, "3086"], "V3": ["B2", 7, 6, "Travel"], "V4": ["B2", 34, 4, "3086"]},
+    "answer": {"facts": [
+      {"kind": "card", "src": ["B1"], "product": "V1", "suffix": "V2", "holder": "primary"},
+      {"kind": "card", "src": ["B2"], "product": "V3", "suffix": "V4", "holder": "additional"}
+    ]},
+    "expect": "Preview two separate cards. The suffix is not a unique key and does not establish shared benefits."
+  },
+  {
+    "id": "P11",
+    "case": "A failed attempt is not successful registration or a permanent exclusion",
+    "source": "personalNotice",
+    "blocks": {"B1": "Bank E: Your registration attempt was unsuccessful this month."},
+    "values": {},
+    "answer": {"facts": [{"kind": "enrollment_failed", "src": ["B1"]}]},
+    "expect": "Do not mark enrollment, cancel valid future attempts or infer that a separate earlier enrollment was revoked."
+  },
+  {
+    "id": "P12",
+    "case": "Claim and use deadlines are distinct",
+    "source": "article",
+    "blocks": {"B1": "Shop A offers a CNY 20 voucher.", "B2": "Claim by December 20.", "B3": "Use by January 15."},
+    "values": {"V1": ["B1", 16, 14, "CNY 20 voucher"], "V2": ["B2", 9, 11, "December 20"], "V3": ["B3", 7, 10, "January 15"]},
+    "answer": {"facts": [
+      {"kind": "offer", "src": ["B1"], "reward": "V1"},
+      {"kind": "window", "src": ["B2"], "about": "B1", "role": "claim", "end": "V2"},
+      {"kind": "window", "src": ["B3"], "about": "B1", "role": "use", "end": "V3"}
+    ]},
+    "expect": "Do not collapse into one expiration. Resolve years and zones only from supported context."
+  },
+  {
+    "id": "P13",
+    "case": "Equal values are not interchangeable roles",
+    "source": "article",
+    "blocks": {"B1": "Bank A", "B2": "Spend CNY 100, get CNY 100 in store credit."},
+    "values": {"V1": ["B2", 6, 7, "CNY 100"], "V2": ["B2", 19, 7, "CNY 100"]},
+    "answer": {"facts": [{"kind": "offer", "src": ["B2"], "about": "B1", "threshold": "V1", "reward": "V2"}]},
+    "expect": "The threshold and reward have identical digits but distinct positions. Swapping references changes the evidence assignment even though the values are equal."
+  }
+]

@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AP-0.1 synthetic text pilot, host validation only",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["actions"],
+  "properties": {
+    "actions": {"type": "array", "items": {"$ref": "#/$defs/action"}}
+  },
+  "$defs": {
+    "literal": {"type": "string", "pattern": "\\S"},
+    "source": {"type": "string", "pattern": "^B[1-9][0-9]*$"},
+    "sources": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/source"}},
+    "reference": {"type": "string", "pattern": "^E[1-9][0-9]*$"},
+    "campaign": {"type": "string", "pattern": "^(C[1-9][0-9]*|new|\\?)$"},
+    "term": {
+      "type": "object", "additionalProperties": false,
+      "required": ["src", "outcome"],
+      "properties": {
+        "src": {"$ref": "#/$defs/sources"},
+        "basis": {"enum": ["single_purchase", "cumulative", "count", "activation", "other"]},
+        "thresholds": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/literal"}},
+        "outcome": {"enum": ["discount", "cashback", "voucher", "points", "draw_chance", "exchange", "other"]},
+        "mode": {"enum": ["fixed", "rate", "random", "conditional", "unknown"]},
+        "reward": {"$ref": "#/$defs/literal"},
+        "cap": {"$ref": "#/$defs/literal"},
+        "when": {"$ref": "#/$defs/literal"},
+        "qualifiers": {"$ref": "#/$defs/sources"}
+      },
+      "dependentRequired": {"thresholds": ["basis"]}
+    },
+    "action": {
+      "type": "object",
+      "required": ["op", "target", "src"],
+      "properties": {
+        "src": {"$ref": "#/$defs/sources"},
+        "subject": {"type": "string", "pattern": "^S[1-9][0-9]*$"},
+        "unresolved": {"$ref": "#/$defs/sources"}
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "op": {"const": "offer"},
+            "target": {"$ref": "#/$defs/campaign"},
+            "name": {"$ref": "#/$defs/literal"},
+            "signup": {"enum": ["manual", "automatic", "none", "unknown"]},
+            "registration": {"$ref": "#/$defs/literal"},
+            "earning": {"$ref": "#/$defs/literal"},
+            "terms": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/term"}}
+          },
+          "anyOf": [{"required": ["terms"]}, {"required": ["signup"]}, {"required": ["registration"]}, {"required": ["earning"]}],
+          "if": {"properties": {"target": {"const": "new"}}},
+          "then": {"required": ["name", "terms"]}
+        },
+        {
+          "required": ["outcome", "period"],
+          "properties": {
+            "op": {"const": "participation"},
+            "target": {"$ref": "#/$defs/campaign"},
+            "name": {"$ref": "#/$defs/literal"},
+            "outcome": {"enum": ["enrolled", "not_enrolled", "attempt_failed", "qualified", "not_yet", "not_earned"]},
+            "period": {"$ref": "#/$defs/literal"},
+            "tier": {"$ref": "#/$defs/literal"}
+          },
+          "if": {"properties": {"target": {"const": "new"}}},
+          "then": {"required": ["name"], "properties": {"outcome": {"const": "enrolled"}}}
+        },
+        {
+          "required": ["basis", "value", "period"],
+          "properties": {
+            "op": {"const": "measure"},
+            "target": {"type": "string", "pattern": "^([GAP][1-9][0-9]*|\\?)$"},
+            "basis": {"enum": ["total", "delta", "gap", "balance"]},
+            "value": {"$ref": "#/$defs/literal"},
+            "period": {"$ref": "#/$defs/literal"},
+            "cutoff": {"$ref": "#/$defs/literal"},
+            "when": {"$ref": "#/$defs/literal"}
+          },
+          "if": {"properties": {"basis": {"enum": ["total", "balance"]}}},
+          "then": {"required": ["cutoff"]}
+        },
+        {
+          "required": ["asset", "stage", "period"],
+          "properties": {
+            "op": {"const": "benefit"},
+            "target": {"type": "string", "pattern": "^([WR][1-9][0-9]*|direct|\\?)$"},
+            "asset": {"$ref": "#/$defs/literal"},
+            "stage": {"enum": ["expected", "claimable", "claimed", "credential", "delivered", "held", "not_delivered", "expired"]},
+            "period": {"$ref": "#/$defs/literal"},
+            "when": {"$ref": "#/$defs/literal"},
+            "validity": {"$ref": "#/$defs/literal"},
+            "count": {"$ref": "#/$defs/literal"},
+            "face": {"$ref": "#/$defs/literal"},
+            "cap": {"$ref": "#/$defs/literal"},
+            "destination": {"$ref": "#/$defs/literal"},
+            "refs": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/reference"}}
+          },
+          "if": {"properties": {"stage": {"const": "credential"}}},
+          "then": {"required": ["refs"]},
+          "else": {"not": {"required": ["refs"]}}
+        },
+        {
+          "required": ["when"],
+          "properties": {
+            "op": {"const": "use"},
+            "target": {"type": "string", "pattern": "^([RP][1-9][0-9]*|\\?)$"},
+            "when": {"$ref": "#/$defs/literal"},
+            "count": {"$ref": "#/$defs/literal"},
+            "period": {"$ref": "#/$defs/literal"}
+          }
+        },
+        {
+          "required": ["role"],
+          "properties": {
+            "op": {"const": "attach"},
+            "target": {"type": "string", "pattern": "^([CGAPWR][1-9][0-9]*|\\?)$"},
+            "role": {"enum": ["lead", "entry", "community", "option", "guidance", "service", "return_report", "possible_link", "condition"]},
+            "ref": {"$ref": "#/$defs/reference"},
+            "purpose": {"enum": ["enrollment", "claim", "redemption", "lookup", "support", "follow", "other", "unknown"]},
+            "detail": {"$ref": "#/$defs/literal"}
+          },
+          "if": {"properties": {"role": {"const": "entry"}}},
+          "then": {"required": ["ref", "purpose"]},
+          "else": {"not": {"anyOf": [{"required": ["ref"]}, {"required": ["purpose"]}]}}
+        }
+      ],
+      "unevaluatedProperties": false
+    }
+  }
+}

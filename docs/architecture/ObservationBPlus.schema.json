@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "B+ 0.2 — host-side observation contract",
+  "type": "object",
+  "required": ["facts"],
+  "additionalProperties": false,
+  "properties": {
+    "facts": {"type": "array", "items": {"$ref": "#/$defs/fact"}}
+  },
+  "$defs": {
+    "block": {"type": "string", "pattern": "^B[1-9][0-9]*$"},
+    "blocks": {"type": "array", "items": {"$ref": "#/$defs/block"}, "minItems": 1, "uniqueItems": true},
+    "literal": {"type": "string", "pattern": "\\S"},
+    "fact": {
+      "type": "object",
+      "required": ["kind", "src"],
+      "properties": {
+        "src": {"$ref": "#/$defs/blocks"},
+        "about": {"$ref": "#/$defs/block"},
+        "issuer": {"$ref": "#/$defs/literal"},
+        "subject": {"$ref": "#/$defs/literal"},
+        "period": {"$ref": "#/$defs/literal"},
+        "qualifier": {"$ref": "#/$defs/blocks"}
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {"const": "offer"},
+            "threshold": {"$ref": "#/$defs/literal"},
+            "reward": {"$ref": "#/$defs/literal"}
+          },
+          "required": ["reward"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "registration"},
+            "method": {"enum": ["manual", "automatic", "exempt"]},
+            "cadence": {"$ref": "#/$defs/literal"}
+          },
+          "required": ["method"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "enrollment"},
+            "state": {"enum": ["invited", "enrolled", "not_enrolled", "attempt_failed"]},
+            "method": {"enum": ["manual", "automatic"]}
+          },
+          "required": ["state"],
+          "if": {"required": ["method"]},
+          "then": {"properties": {"state": {"const": "enrolled"}}}
+        },
+        {
+          "properties": {
+            "kind": {"const": "achievement"},
+            "state": {"enum": ["achieved", "not_yet", "not_earned"]}
+          },
+          "required": ["state"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "benefit"},
+            "state": {"enum": ["claimable", "claimed", "promised", "not_issued", "issued", "credited", "used", "expired", "withdrawn"]},
+            "count": {"$ref": "#/$defs/literal"},
+            "face": {"$ref": "#/$defs/literal"},
+            "amount": {"$ref": "#/$defs/literal"}
+          },
+          "required": ["state"],
+          "not": {"required": ["face", "amount"]}
+        },
+        {
+          "properties": {
+            "kind": {"enum": ["total", "gap", "delta", "balance"]},
+            "amount": {"$ref": "#/$defs/literal"},
+            "cutoff": {"$ref": "#/$defs/literal"}
+          },
+          "required": ["amount"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "window"},
+            "role": {"enum": ["registration", "earning", "drop", "claim", "delivery", "use", "reset"]},
+            "start": {"$ref": "#/$defs/literal"},
+            "end": {"$ref": "#/$defs/literal"}
+          },
+          "required": ["role"],
+          "anyOf": [{"required": ["start"]}, {"required": ["end"]}]
+        },
+        {
+          "properties": {
+            "kind": {"const": "entry"},
+            "item": {"type": "string", "pattern": "^E[1-9][0-9]*$"},
+            "purpose": {"enum": ["registration", "claim", "redeem", "lookup", "support", "follow", "referral", "reference", "unknown"]}
+          },
+          "required": ["item", "purpose"]
+        },
+        {
+          "properties": {
+            "kind": {"enum": ["term", "report", "correction", "unresolved"]}
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "card"},
+            "product": {"$ref": "#/$defs/literal"},
+            "suffix": {"$ref": "#/$defs/literal"},
+            "holder": {"enum": ["primary", "additional"]}
+          },
+          "required": ["product"]
+        }
+      ],
+      "unevaluatedProperties": false
+    }
+  }
+}

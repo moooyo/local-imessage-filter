@@ -1,5 +1,7 @@
 # DealRadar Offline AI Evaluation Harness — Technical Design
 
+> **Historical technical reference.** Use the [business outcome evaluation design](architecture/Evaluation.md) and [release evidence](product/Acceptance.md#release-evidence) for new evaluations. The legacy suites, example commands and thresholds below do not define current acceptance.
+
 ## 1. Overview & Goals
 
 DealRadar's core value depends on an AI-first extraction pipeline (`AIAnalyzerService`) running across heterogeneous backends (`AIEngineMode.appleOnDevice`, `.applePCC`, and `.cloudAPI` including LAN OpenAI-compatible endpoints, Anthropic, and Gemini). Prompt revisions, FoundationModels OS updates, or model swaps can silently degrade recall on real bank/airline offers, leak OTP/transaction noise into the inbox, misclassify `OfferKind` (`campaign` vs. `reward`), or hallucinate coupon codes and URLs.
