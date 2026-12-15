@@ -58,7 +58,7 @@ Lead benefit detail with current usability, remaining value, expiry and the entr
 
 ## Search and questions
 
-**A6 and G10.** Provide a Spotlight-style quick panel with ⌘K on Mac and native SwiftUI `.searchable(tokens:)` on both devices, backed solely in-app by an offline in-memory `NLTokenizer` + Pinyin + `IssuerRegistry` alias + synonym scorer (`LocalSearchEngine`, no SQLite FTS5 or dual-engine merge). Publish active offers and usable vouchers one-way to Apple **`CoreSpotlight`** (`CSSearchableIndex`) for system `⌘Space` lookup and deep linking. Distinguish objects from actions; selecting an action opens the relevant control, never silently changes data. Link matches to the right object, period and evidence.
+**A6 and G10.** Provide a Spotlight-style quick panel with ⌘K on Mac and native SwiftUI `.searchable(tokens:)` on both devices, backed in-app by an offline in-memory `NLTokenizer` + Pinyin + `IssuerRegistry` alias + synonym scorer (`LocalSearchEngine`). Publish active offers and usable vouchers one-way to Apple **`CoreSpotlight`** (`CSSearchableIndex`) for system `⌘Space` lookup and deep linking. Distinguish objects from actions; selecting an action opens the relevant control, never silently changes data. Link matches to the right object, period and evidence.
 
 Offer full results with combinable token filters such as institution, card, status, category, date, region, attention and eligibility. Include archived and unfollowed results when requested. Save dynamic queries rather than frozen result lists; allow pinning them on Mac. Local search and system Spotlight entries must work offline without a model, network or awake Mac on the phone's available data.
 
