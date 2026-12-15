@@ -81,8 +81,6 @@ A manual update records CNY 2,400 through December 14. A later message reporting
 
 ## Readiness and change control
 
-The [application architecture](ARCHITECTURE.md) and [AI recognition pipeline](AI_ARCHITECTURE.md) describe the target implementation. They do not change the requirements or their approval status.
+The [application architecture](ARCHITECTURE.md) and [AI recognition pipeline](AI_ARCHITECTURE.md) describe the target implementation. Rewards Filter is a **single-user personal project** built clean-slate for v1 (no legacy migration layer); reliability and operational mechanisms intentionally favor simplicity, local snapshots and pragmatic recoverability over enterprise high-availability or multi-epoch distributed protocols.
 
-Release evidence must distinguish local deterministic behavior, model performance, real device behavior and upstream availability. Use the [acceptance gates](product/Acceptance.md#release-evidence) rather than a single model score. Unverified capabilities must expose their actual availability and fallback. Existing installations must not be cleared, reindexed into a new definition of ownership or migrated to a different backend without a separate migration decision and a verified recovery path.
-
-This baseline does not select an AI topology, event-sourcing strategy, database schema, WebDAV pairing protocol, wx-db wire format, numerical performance budget or release date. The constraints in this specification still apply to whichever implementation is selected.
+Validate core business invariants (exact quantities, cutoff dominance, protected edits, Q1–Q4), local 4B model eval fixtures and real device behavior separately using the [acceptance checks](product/Acceptance.md#release-evidence). Unverified upstream integrations (such as wx-db) must expose their actual availability and fallback.

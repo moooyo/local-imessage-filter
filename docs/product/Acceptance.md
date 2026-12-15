@@ -62,7 +62,7 @@ The [register](Decisions.md) links each decision to its governing behavior and a
 
 ### S10
 
-**Explain operations and retention.** Close the Mac window during backfill, pause and resume from the menu bar, inject an unavailable upstream, a model error and a failed save, then sleep, wake, quit and reopen. Show separate read, analysis and transfer times, failed work, retry controls and catch-up. Verify optional background login. iPhone shows freshness and relevant issues only. Advance past 30 days: ordinary detailed traces and uncollected SMS bodies expire; scan reasons, unresolved work and evaluation cases remain. Developer mode alone does not extend retention. Explicit scoped recording retains only the intended traces and identifies missing provider metrics.
+**Explain operations and diagnostics.** Close the Mac window during backfill, pause and resume from the menu bar, inject an unavailable upstream or model error, then quit and reopen. Show separate scan, analysis and sync status, failed items and retry controls. iPhone shows freshness and relevant sync issues only. Keep evaluation fixtures separate from live data and debug details behind the optional developer toggle.
 
 ### S11
 
@@ -78,23 +78,23 @@ The [register](Decisions.md) links each decision to its governing behavior and a
 
 ### S14
 
-**Correct without losing later actions.** Group similar offers, merge a confirmed subset, then split it manually. Each personal action has one owner or remains explicitly unresolved. Correct a deadline directly and preview a text correction with a different scope. Apply personal terms and a fixed note. Introduce new public terms for a future period. Exercise all seven memory scopes, change model, disable a memory and remove another. Only relevant constraints apply. Missing evidence or a model's suggested remerge cannot undo the split. Escalate an actionable ambiguity near its deadline; later reliable evidence resolves it without making every incomplete field a task.
+**Correct without losing later actions.** Group similar offers, merge a confirmed subset, then split it manually. Edit a deadline directly and preview a text correction on Mac. Confirm that protected fields (`protected_fields_json`) and explicit splits (`split_from_ids_json`) survive later AI updates and prompt changes. Escalate actionable ambiguity near a deadline without turning harmless missing fields into pending chores.
 
 ### S15
 
-**Shadow, apply and undo.** Run isolated reanalysis with a harmless addition, changed deadline, missing previous field and proposed merge. Verify zero production writes, sync effects and alerts during comparison. Redeem an item on iPhone after preview. Reconcile before applying affected changes; retain the use, earlier supported field and protected split. Inspect both histories by source, batch, time, object and device. Undo a field, one operation and a batch separately. Later independent changes survive and obsolete notices do not reappear.
+**Reanalyze and undo.** Trigger on-demand reanalysis of an offer or date range: verify protected fields and splits are preserved, rule changes ask for confirmation, and no flood of old alerts is sent. Undo a recent field edit or action via `LibraryWriter.undoOperation`: verify untouched fields revert while later independent edits remain intact.
 
 ### S16
 
-**Pair and work offline.** Run Mac alone with sync off, then exercise each backend separately. Discover and confirm the intended CloudKit library. Test temporary WebDAV pairing, expiry and manual fallback. Refuse a second active phone without explicit replacement. On an offline phone, create each lightweight record type with a note, link or photo, update progress and reopen the app. Records are durable; no AI import is queued. Reconnect with a simultaneous Mac change. Verify semantic merge, urgent entry transfer ahead of bulk assets, periodic repair of a missed change and stable device-specific layout. Replay in the opposite order.
+**Pair and work offline.** Run Mac alone with sync off, then exercise CloudKit or WebDAV independently. On an offline phone, create a lightweight manual record with an attachment, update progress and reopen the app: records persist locally and never queue AI import. Reconnect with a simultaneous Mac change: verify semantic merge (progress cutoff, quota use set union, Q4 disputed use), out-of-order peer file tolerance and stable device-local layout.
 
 ### S17
 
-**Pause, move and replace.** Pause with outstanding phone work. Known local plans and edits remain available. Resume, begin migration and interrupt the new service. The old library remains authoritative until the recovery point, pending changes and complete target are verified. Resume transfer, cut over, reconnect and try a stale upload. Never write to both production backends or automatically erase the old one. Test an empty remote response, account change, unpair with unsent work, read-only retention, explicit cleanup, lost phone and replacement Mac. No remote outage causes local deletion, no assumed remote wipe and no automatic takeover.
+**Pause, switch backend and recover from outages.** Pause sync with pending phone edits, verify local edits and reminders stay intact, then resume. Switch backend by taking a local backup, changing transport settings, uploading a fresh Mac baseline and re-pairing the phone (with its fresh `deviceId`). Inject an empty or failing remote listing: verify zero local data loss and clean retry on recovery. Verify unpairing stops phone sync reminders without deleting Mac data.
 
 ### S18
 
-**Restore a consistent library.** Rotate beyond seven daily, four weekly and twelve monthly backups. Restore retained points and a manual full copy with shared originals. Disconnect the external destination: local recovery continues and pending external work retries later. Inspect default exclusions and optional evaluation data. Restore each layer independently and together. Test a missing reference, a failed pre-change backup and a mid-restore interruption. Preview selective merge and full replacement with newer phone actions and permanent deletions. Do not resume sync until verified and reconciled. Confirm existing JSON and Markdown exports still work without using export as a backup.
+**Snapshot backup and restore.** Create automatic daily/weekly snapshots and a manual snapshot with hard-linked attachments, rotate past 7 daily snapshots and restore an older retained point into an empty root. Disconnect the optional external backup folder: local snapshots still succeed. Preview a snapshot's counts read-only, then test both **merge** (preserving newer local actions and skipping known `purged_at` items) and **full replace** (creating an automatic pre-restore safety snapshot first). Confirm existing JSON/Markdown exports stay separate.
 
 ### S19
 
@@ -137,21 +137,15 @@ Validate these dependencies before claiming the corresponding complete experienc
 | B4 | Full-quality retrieval and recovery of each supported original type, including upstream media | Label the actual quality; retain the best available copy and expose missing originals. |
 | C9 | Supported actions, text input, routing and confirmation on actual target OS versions without a new App Group | Open the relevant record and focused form. |
 | E1 | Signed Mac and phone access to the same permitted CloudKit container and library | Explain unavailability; allow local use or explicit WebDAV selection. |
-| E4 | Measured foreground, background, sleep and reconnect behavior for supported WebDAV services | Expose freshness and missed transfers; use known local plans and reconcile on resume. |
-| E6 | Temporary QR pairing and expiry with supported WebDAV configurations | Provide manual configuration; never claim automatic setup without it working. |
+| E4 | Foreground, sleep and reconnect sync checks for CloudKit / supported WebDAV server | Expose freshness and retry on reconnect; keep local plans usable offline. |
 | G5 | Passage and region attribution on actual originals, including multi-offer posters and externally supplied material | Display the retained source or excerpt and identify unavailable precision. |
 
 ## Release evidence
 
-Report results by affected decision and scenario, build, OS, provider or model version, input set and device configuration. Separate observed passes, failures, blocked dependencies and cases not run. Provide reproducible before/after state and side-effect counts for failures. Do not mark a requirement delivered solely because a corresponding type, dependency or prior design exists.
+Keep verification practical for a personal project, separating deterministic logic from model behavior and device checks:
 
 | Level | What to verify |
 |---|---|
-| L0 — Business invariants | Exact identities, quantities, units, currencies, dates, windows, protected fields, retry behavior and durable outcomes. A known wrong personal mutation or lost right is a failure, not an acceptable average. |
-| L1 — Interpretation | Measure recognition, extraction, evidence attribution, entry ownership and target selection separately. Include genuine visual inputs, hard negatives, ambiguous and absent targets, multiple offers and mixed messages. Decoded text alone cannot validate image handling. |
-| L2 — Episodes | Run ordered streams through actual retrieval, planning, persistence, notifications and reconciliation. Check intermediate state, not just the final answer. Include the release journey and applicable regression gates. |
-| L3 — Operations | Observe sustained live input alongside backfill, retries and experiments. Measure delay to actionable discovery, queue recovery, throughput, latency, review burden, resource use, provider failures and cost. Validate actual device constraints separately. |
-
-For model comparisons, freeze equivalent inputs and available historical context. Do not inject expected targets, future evidence or answer labels. Keep reviewed regression cases separate from genuinely unseen evaluation data; an often-tuned set is not blind. Model disagreements can nominate cases for review but cannot label ground truth by themselves. Keep experiments isolated from personal changes and outbound effects.
-
-Report timely recall over **all** known opportunities, including ones missed through processing failures. Also report valid-response quality, precision, missed and late opportunities, incorrect merges or splits, wrong entry ownership, unsupported personal updates, exact numeric accuracy and failures by stage. State denominators and unresolved labels. Missing baselines are not successful comparisons. No aggregate score overrides a failed personal-data invariant. Numerical performance targets require a separate decision based on representative measurements.
+| **Unit & invariant tests** | Pure Swift tests covering exact quantities, cutoff dominance, protected fields, Q1–Q4, R1–R12, `EvidenceGuard`, `FitEvaluator`, `LedgerCalculator`, in-memory two-replica sync convergence and snapshot backup/restore. |
+| **AI eval fixtures** | Local `Qwen3.5-4B-8bit` runs against `EvalFixtures/ai_pipeline/` (P0 Discover/Fact, Match reorder stability, Vision-verified posters) verifying 0 safety violations and 0 wrong primary QR actions. |
+| **Device smoke checks** | End-to-end macOS & iOS builds (`DealRadarIOS` links `DealRadarCore` only), live scan responsiveness under backfill, notifications and real-device sync/restore check. |
