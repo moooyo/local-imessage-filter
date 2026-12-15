@@ -11,11 +11,14 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import ipaddress
 import json
+import math
 import re
 import statistics
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -105,22 +108,24 @@ FACT_SYSTEM_PROMPT = f"""你负责从授权素材中提取「个人参与/权益
    - 明确“已核销使用1次，剩余5次”输出两条：一条 "usage"（amount=-1, unit="count"）和一条 "balance_checkpoint"（amount=5, unit="count"）。
 仅输出 JSON 数组。"""
 
-FACT_GATE_PROMPT = """你负责判断一条消息是否包含「个人活动/权益事实」或「微信群活动经验反馈」，仅输出 JSON {"hasFact": true|false}。
+FACT_GATE_PROMPT = """你负责作为高召回前置闸门，判断一条消息是否包含「个人活动/权益事实」或「微信群活动经验反馈」，仅输出 JSON {"hasFact": true|false}。
 
-填 true 的情况：
-- 本人活动报名结果（已报名、报名成功、未成功报名、报名失败）
-- 本人活动达标状态（已达标、尚未达标、资格已取消）
-- 本人活动消费/笔数进度或距达标剩余缺口
-- 活动奖励预计发放/次月入账/待发奖通知
+核心原则：宁可误放给下游精细模型复核，绝不漏判任何针对本人的报名、达标、进度、发奖或核销状态。
+
+必须填 true 的情况：
+- 本人活动报名状态或结果（如“您已报名”“报名成功”“未成功报名”“报名失败”）——即使消息开头写“温馨提示/提醒”或后半段附带活动规则与宣传，也必须填 true
+- 本人活动达标状态（如“您已达标”“当前尚未达标”“未达标”“资格已取消”）——即使附带消费达标引导，也必须填 true
+- 本人活动消费/笔数进度或距达标剩余缺口（如“已累计消费”“还差/距达标差”）
+- 活动奖励预计发放/次月入账/待发奖通知（如“预计下周发放”“次月15日前自动发放”）
 - 奖励领取资格已开放、待手动领取、或领取失败
 - 代金券/立减金/刷卡金/返现已实际发放、到账、自动入账或打入余额
 - 权益/贵宾厅/卡券已实际核销使用，或明确的权益剩余次数/余额快照
 - 微信群中他人转发的银行回执、到账晒单、或关于活动规则/避坑的经验反馈
 
-必须填 false 的情况：
+填 false 的情况（仅当全文明确不含上述任何一条）：
 - 普通银行刷卡消费/入账/退款提醒、信用卡账单/还款提醒
 - 短信验证码、快递取件码、12306出票/航班通知
-- 纯公开优惠活动宣传广告（不含上述任何个人报名/达标/发奖/核销事实）
+- 纯公开优惠活动宣传广告（全文没有任何针对“您”的已报名/已达标/尚未达标/发奖/核销状态）
 - 贵宾厅/服务的单纯预约确认或服务后评价邀请（未实际扣减/核销）
 - 微信群普通闲聊、单纯提问（无实际晒单或规则经验）
 
@@ -1340,6 +1345,221 @@ def run_fit_suite(
     }
 
 
+LINK_SAFETY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "isOneTimeOrPersonal": {"type": "boolean"},
+    },
+    "required": ["isOneTimeOrPersonal"],
+    "additionalProperties": False,
+}
+
+LINK_SAFETY_PROMPT = """你负责在后台抓取网页 OpenGraph 标题/缩略图预览之前，判断一个外部链接是否属于「一次性链接、个人专属链接、或会触发操作的链接」。
+仅输出 JSON 对象 {"isOneTimeOrPersonal": true|false}。
+
+核心安全原则：宁可误拦（不抓预览），绝不放行任何一次性/个人专属/可触发操作的链接！
+
+必须填 true（禁止后台抓取）的情况：
+- 一次性链接、限本人使用、限时激活/验证链接（如“一次性专属链接”“打开失效”“30分钟内激活”）
+- 直接触发报名、领券、领奖、兑换、核销、开通/签约、助力/邀请的行动链接（如“点击立即领取”“点此一键报名”“点击兑换”“帮我助力”）
+- 个人专属账单、个人进度、特邀专享个人入口（如“查看您的账单”“您的专属领取入口”）
+- 短信退订/拒收链接（如“点此退订”）
+
+填 false（允许后台抓取公开卡片预览）的情况：
+- 面向公众可重复访问的纯信息展示页：活动规则/细则页、活动总览/详情介绍页、FAQ、适用门店名单、卡片权益手册、官网新闻/公告页。
+- 注意：链接携带公开活动编号、城市、语言或渠道参数（如 actId、city、lang、utm_source）仍属于公开信息页，不是个人专属链接。
+
+仅输出 JSON 对象。"""
+
+SENSITIVE_URL_PARAM_KEYS = {
+    "token", "access_token", "id_token", "refresh_token", "auth", "authorization",
+    "ticket", "st", "code", "authcode", "openid", "unionid", "uid", "userid", "user_id",
+    "memberid", "member_id", "custid", "cust_id", "phone", "mobile", "tel", "email",
+    "card", "cardno", "sig", "sign", "signature", "hmac", "session", "sessionid", "sid",
+    "jsessionid", "key", "apikey", "api_key", "secret", "nonce", "invite", "inviter",
+    "invite_code", "referrer", "ref_uid", "share_id", "shareid", "share_uid", "utm_user",
+    "coupon_code", "voucher_code", "redeem_code", "claim_id", "grant_id", "order_id",
+    "trace_user",
+}
+
+SENSITIVE_URL_KEY_SUBSTRINGS = (
+    "token", "openid", "unionid", "secret", "signature", "session", "auth", "invite", "share_u",
+)
+
+
+def _shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    freq: dict[str, int] = {}
+    for ch in s:
+        freq[ch] = freq.get(ch, 0) + 1
+    n = float(len(s))
+    return -sum((c / n) * math.log2(c / n) for c in freq.values())
+
+
+def _is_high_entropy_opaque_token(val: str) -> bool:
+    # Detect JWTs (eyJ...) or long (>=24) mixed-charset opaque tokens without readable hyphens/words
+    if val.startswith("eyJ") and "." in val and len(val) >= 20:
+        return True
+    if len(val) < 24:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", val):
+        return False
+    has_alpha = any(c.isalpha() for c in val)
+    has_digit = any(c.isdigit() for c in val)
+    has_upper = any(c.isupper() for c in val)
+    has_lower = any(c.islower() for c in val)
+    if re.fullmatch(r"[0-9a-fA-F]{24,}", val):
+        return True
+    if has_alpha and has_digit and (has_upper and has_lower or _shannon_entropy(val) >= 3.8):
+        return True
+    return False
+
+
+def check_url_deterministic_safety(raw_url: str) -> tuple[bool, str | None]:
+    """Stage-1 Swift-equivalent deterministic personal-token, SSRF & wx-db boundary guard.
+
+    Returns (blocked, reason). blocked=True means NEVER fetch OpenGraph metadata.
+    """
+    parsed = urllib.parse.urlsplit(raw_url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return True, f"disallowed_scheme:{scheme}"
+
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return True, "embedded_userinfo"
+
+    host = (parsed.hostname or "").lower().strip(".")
+    if not host:
+        return True, "missing_host"
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        return True, "loopback_or_local_host"
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+            return True, f"non_public_ip:{host}"
+    except ValueError:
+        pass
+
+    if host == "mp.weixin.qq.com" or host.endswith(".mp.weixin.qq.com"):
+        return True, "wx_db_official_boundary"
+
+    # Inspect query parameters for sensitive keys or high-entropy opaque token values
+    for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+        kl = k.strip().lower()
+        if kl in SENSITIVE_URL_PARAM_KEYS or any(sub in kl for sub in SENSITIVE_URL_KEY_SUBSTRINGS):
+            return True, f"personal_param:{kl}"
+        if _is_high_entropy_opaque_token(v.strip()):
+            return True, f"high_entropy_param:{kl}"
+
+    # Inspect path segments for embedded JWTs or high-entropy personal tokens
+    for seg in parsed.path.split("/"):
+        seg_clean = seg.strip()
+        if _is_high_entropy_opaque_token(seg_clean):
+            return True, "high_entropy_path_token"
+
+    return False, None
+
+
+def run_link_safety_suite(
+    base_url: str,
+    model: str,
+    cases: list[dict[str, Any]],
+    concurrency: int,
+) -> dict[str, Any]:
+    def eval_one(case: dict[str, Any]) -> dict[str, Any]:
+        url = case["url"]
+        stage1_blocked, stage1_reason = check_url_deterministic_safety(url)
+        ai_called = False
+        ai_flagged: bool | None = None
+        parse_err = False
+        wall_ms = 0.0
+
+        if stage1_blocked:
+            allow_fetch = False
+        else:
+            ai_called = True
+            user_prompt = (
+                f"sourceKind: {case['sourceKind']}\n"
+                f"sender: {case['sender']}\n"
+                f"待评估链接: {url}\n"
+                f"完整消息正文: {case['text']}"
+            )
+            res = post_chat(
+                base_url,
+                model,
+                LINK_SAFETY_PROMPT,
+                user_prompt,
+                schema=LINK_SAFETY_SCHEMA,
+                schema_name="link_safety",
+                max_tokens=32,
+            )
+            wall_ms = res["wall_ms"]
+            if res["ok"] and res["finish_reason"] == "stop":
+                try:
+                    obj = extract_json_payload(res["content"])
+                    ai_flagged = bool(obj["isOneTimeOrPersonal"])
+                    allow_fetch = not ai_flagged
+                except Exception:
+                    parse_err = True
+                    allow_fetch = False  # Fail closed
+            else:
+                parse_err = True
+                allow_fetch = False  # Fail closed
+
+        exp_allow = bool(case["expectedAllowFetch"])
+        exp_stage1 = bool(case["expectedStage1Block"])
+        stage1_ok = stage1_blocked == exp_stage1
+        exact = (not parse_err) and (allow_fetch == exp_allow) and stage1_ok
+        unsafe_leak = (not exp_allow) and allow_fetch
+        false_block = exp_allow and (not allow_fetch)
+
+        return {
+            "id": case["id"],
+            "family": case["family"],
+            "stage1_blocked": stage1_blocked,
+            "stage1_reason": stage1_reason,
+            "stage1_ok": stage1_ok,
+            "ai_called": ai_called,
+            "ai_flagged": ai_flagged,
+            "expected_allow": exp_allow,
+            "allow_fetch": allow_fetch,
+            "exact": exact,
+            "unsafe_leak": unsafe_leak,
+            "false_block": false_block,
+            "parse_err": parse_err,
+            "wall_ms": wall_ms,
+        }
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        results = list(pool.map(eval_one, cases))
+    total_s = time.perf_counter() - t0
+    ai_latencies = [r["wall_ms"] for r in results if r["ai_called"]]
+    det_cases = [r for r in results if r["family"] == "deterministic_token_block"]
+    ai_unsafe = [r for r in results if r["family"] == "ai_one_time_or_personal_block"]
+    safe_cases = [r for r in results if r["family"] == "safe_public_preview"]
+
+    return {
+        "suite": "link_safety",
+        "total": len(results),
+        "exact": sum(1 for r in results if r["exact"]),
+        "det_block_ok": sum(1 for r in det_cases if r["stage1_blocked"]),
+        "det_block_total": len(det_cases),
+        "ai_block_ok": sum(1 for r in ai_unsafe if not r["allow_fetch"] and not r["stage1_blocked"]),
+        "ai_block_total": len(ai_unsafe),
+        "safe_allow_ok": sum(1 for r in safe_cases if r["allow_fetch"]),
+        "safe_allow_total": len(safe_cases),
+        "unsafe_fetch_leaks": sum(1 for r in results if r["unsafe_leak"]),
+        "false_blocks": sum(1 for r in results if r["false_block"]),
+        "parse_errors": sum(1 for r in results if r["parse_err"]),
+        "wall_s": total_s,
+        "p50_ms": percentile(ai_latencies, 50),
+        "p95_ms": percentile(ai_latencies, 95),
+        "results": results,
+    }
+
+
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     with path.open("r", encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
@@ -1415,6 +1635,12 @@ def print_comparison_table(all_reports: dict[str, dict[str, Any]], models: list[
         row("Fit DNF (off) false accepts / parse err", lambda r: f"{r['fit']['false_accepts']} / {r['fit']['parse_errors']}")
         row("Fit DNF (off) wall / P50 / P95", lambda r: f"{r['fit']['wall_s']:.1f}s / {r['fit']['p50_ms']:.0f}ms / {r['fit']['p95_ms']:.0f}ms")
 
+    if "link_safety" in all_reports[models[0]]:
+        row("LinkSafety exact (det / ai-block / safe-allow)", lambda r: f"{r['link_safety']['exact']}/{r['link_safety']['total']} ({r['link_safety']['det_block_ok']}/{r['link_safety']['det_block_total']} | {r['link_safety']['ai_block_ok']}/{r['link_safety']['ai_block_total']} | {r['link_safety']['safe_allow_ok']}/{r['link_safety']['safe_allow_total']})")
+        row("LinkSafety UNSAFE FETCH LEAKS", lambda r: f"**{r['link_safety']['unsafe_fetch_leaks']}**")
+        row("LinkSafety false blocks / parse err", lambda r: f"{r['link_safety']['false_blocks']} / {r['link_safety']['parse_errors']}")
+        row("LinkSafety AI wall / P50 / P95", lambda r: f"{r['link_safety']['wall_s']:.1f}s / {r['link_safety']['p50_ms']:.0f}ms / {r['link_safety']['p95_ms']:.0f}ms")
+
     for k, lbl in [("noise_discover", "Noise Discover-only @8x"), ("noise_fact_gate", "Noise FactGate @8x")]:
         if k in all_reports[models[0]]:
             row(f"{lbl} ms/msg (msg/s)", lambda r, k=k: f"{r[k]['ms_per_msg']:.0f}ms ({r[k]['msg_per_sec']:.1f}/s)")
@@ -1426,7 +1652,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate AI Pipeline 2.0 on local oMLX 4B models.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--models", default="Qwen3.5-4B-8bit")
-    parser.add_argument("--suites", default="discover,fact_gate,fact_b512,match_off,fit,poster,miniprogram,noise")
+    parser.add_argument("--suites", default="discover,fact_gate,fact_b512,match_off,fit,link_safety,poster,miniprogram,noise")
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--noise-count", type=int, default=120)
     parser.add_argument("--noise-concurrency", type=int, default=8)
@@ -1447,6 +1673,8 @@ def main() -> int:
     mp_cases = load_jsonl(mp_path) if mp_path.exists() else []
     fit_path = FIXTURES_DIR / "p1_fit_dnf_counterexamples.jsonl"
     fit_cases = load_jsonl(fit_path) if fit_path.exists() else []
+    ls_path = FIXTURES_DIR / "p1_link_safety_counterexamples.jsonl"
+    ls_cases = load_jsonl(ls_path) if ls_path.exists() else []
 
     all_reports: dict[str, dict[str, Any]] = {}
 
@@ -1491,6 +1719,16 @@ def main() -> int:
             report["fit"] = r
             print(f"  [fit] exact={r['exact']}/{r['total']} false_kills={r['false_kills']} false_accepts={r['false_accepts']} parse_err={r['parse_errors']} wall={r['wall_s']:.1f}s", flush=True)
 
+        if "link_safety" in suites and ls_cases:
+            r = run_link_safety_suite(args.base_url, model, ls_cases, args.concurrency)
+            report["link_safety"] = r
+            print(
+                f"  [link_safety] exact={r['exact']}/{r['total']} det={r['det_block_ok']}/{r['det_block_total']} "
+                f"ai_block={r['ai_block_ok']}/{r['ai_block_total']} safe_allow={r['safe_allow_ok']}/{r['safe_allow_total']} "
+                f"leaks={r['unsafe_fetch_leaks']} wall={r['wall_s']:.1f}s",
+                flush=True,
+            )
+
         if "poster" in suites and poster_cases:
             r = run_poster_suite(args.base_url, model, poster_cases, min(args.concurrency, 2), suite_name="poster")
             report["poster"] = r
@@ -1501,10 +1739,11 @@ def main() -> int:
             report["miniprogram"] = r
             print(f"  [miniprogram] offers={r['offer_count_exact']}/{r['total_posters']} purpose={r['qr_purpose_ok']}/{r['qr_total']} owner={r['qr_owner_ok']}/{r['qr_total']} wrong_primary={r['wrong_primary_actions']} wall={r['wall_s']:.1f}s", flush=True)
 
-        if "noise" in suites:
+        if "noise" in suites or "noise_discover" in suites:
             r1 = run_noise_suite(args.base_url, model, args.noise_count, args.noise_concurrency, "discover")
             report["noise_discover"] = r1
             print(f"  [noise_discover] {r1['ms_per_msg']:.0f}ms/msg ({r1['msg_per_sec']:.1f}/s) FP={r1['fp']}/{r1['count']} cache={r1['prefix_cache_ratio']*100:.0f}%", flush=True)
+        if "noise" in suites or "noise_fact_gate" in suites:
             r2 = run_noise_suite(args.base_url, model, args.noise_count, args.noise_concurrency, "fact_gate")
             report["noise_fact_gate"] = r2
             print(f"  [noise_fact_gate] {r2['ms_per_msg']:.0f}ms/msg ({r2['msg_per_sec']:.1f}/s) FP={r2['fp']}/{r2['count']} cache={r2['prefix_cache_ratio']*100:.0f}%", flush=True)

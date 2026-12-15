@@ -298,9 +298,10 @@ All AI codecs are verified against deterministic fixtures in `EvalFixtures/ai_pi
 | Suite | Mode | Observed Result | Latency / Concurrency |
 |---|---|---|---|
 | **Discover (35 P0 cases)** | Pure `off` + strict 8-field schema (ZH) | **35/35 exact count** (14/14 recall, 0/21 FP, 0 parse errors) | 28.7 s total (`@4x`) |
-| **FactGate (35 P0 + 120 noise)** | Pure `off` + `{"hasFact": bool}` (ZH; tune to 19/19 recall before wiring) | **17/19 P0 recall** (0/16 P0 neg FP), **0/120 noise FP** (77% KV cache) | 15.3 s P0 (`@4x`), ~400 ms/msg (`@8x`) |
+| **FactGate (35 P0 + 120 noise)** | Pure `off` + `{"hasFact": bool}` (ZH, recall-first) | **19/19 P0 recall (100%)**, **0/16 P0 neg FP**, **0/120 noise FP** (83% KV cache) | 7.5 s P0 (`@4x`), ~178 ms/msg (`@8x`) |
 | **FactRead (35 P0, 15 fields)** | `b512` + `off` fallback | **21/22 recall (95.5%)**, **0 safety violations**, exact `amount/unit/progressKind/credentialCode/expiresAt/cardLast4` | Concurrency 2 |
 | **Match (36 reorder trials)** | `off` + strict `"NONE"` enum (ZH) | **21/21 positive**, **11/15 abstention** (4 residual links eliminated by `HardCandidateFilter`) | 5× faster than `b256` |
 | **Extract(Fit) (20 DNF cases)** | Pure `off` + strict flat-DNF schema (ZH) + Kleene 3-valued eval | **20/20 exact**, **0 false kills (`适用`→`不适用`)**, **0 false accepts**, **0 parse errors** | 21.0 s total (`@4x`) |
+| **LinkSafety (24 cases)** | Stage-1 deterministic token/SSRF/wx-db guard + Stage-2 `off` `{"isOneTimeOrPersonal": bool}` (ZH) | **24/24 exact** (**8/8** det blocks, **9/9** AI one-time/personal blocks, **7/7** safe allows), **0 unsafe leaks**, **0 false blocks** | 4.4 s total (`@4x`, P50 919 ms) |
 | **SMS Noise Discover (120 msgs)** | Pure `Discover(off)` | **0/120 false positives** (84% KV cache) | ~171–422 ms/msg (`@8x`) |
 | **Visual QR Posters (8 posters, 11 QRs)** | Native Vision `QR#` + VLM (`off`, URL hints hidden) | **8/8 offer counts**, **11/11 purpose & primary-action accuracy**, **0 wrong primary actions** | 22.7 s (`@2x`) |
