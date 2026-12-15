@@ -168,7 +168,6 @@ small,
 .statuses,
 .meta,
 .deadline,
-.timing,
 .matchbox > .flex,
 .tracklink,
 .heading,
@@ -300,7 +299,6 @@ small,
     .text,
     .fine,
     small,
-    .timing,
     .statuses,
     .fact,
     .kv,
@@ -830,17 +828,25 @@ small,
   margin-top: 4px;
   overflow-wrap: anywhere;
 }
-.statuses,
-.timing {
+.statuses {
   color: var(--dim);
   font-size: 12px;
   gap: 5px 8px;
   flex-wrap: wrap;
   margin-top: 8px;
 }
-.timing {
-  gap: 5px;
-  margin-top: 6px;
+.item.offer {
+  padding-block: 11px;
+}
+.offer .meta [role="img"] {
+  display: inline-flex;
+  color: var(--accent);
+}
+.offer .fitIssue {
+  color: var(--gold);
+}
+.offer .desc {
+  margin-top: 2px;
 }
 .tag {
   display: inline-flex;
@@ -1472,7 +1478,7 @@ small,
 .phone .offer {
   touch-action: pan-y;
   user-select: none;
-  min-height: 146px;
+  padding-block: 13px;
 }
 .swipeactions {
   position: absolute;
@@ -1513,9 +1519,8 @@ small,
 .phone .item .statuses {
   font-size: 12.5px;
 }
-.phone .timing {
-  font-size: 12.5px;
-  margin-top: 7px;
+.offer .benefit {
+  margin-top: 3px;
 }
 .phone .reader {
   background: var(--page);
