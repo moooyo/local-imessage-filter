@@ -238,6 +238,100 @@ struct DealRadarStep2Tests {
         #expect(ranked.first?.id == "cmb-9")
     }
 
+    @Test("Audit #29 & #34: HardCandidateFilter recalls corrected current issuer and active long-term campaigns older than 120 days")
+    func testHardCandidateFilterIssuerCorrectionAndLongTermRecall() throws {
+        // Audit #29: Correcting issuer from 招行 to 建行 must recall 建行 receipts
+        let db = try DatabaseContainer(inMemory: true)
+        let repo = OfferRepository(container: db)
+        let initial = try repo.insertOffer(
+            OfferRecord(
+                id: "offer-corrected",
+                issuer: "招行",
+                title: "Coffee",
+                benefit: "10",
+                category: .directDiscount,
+                publishedAt: "2026-12-01T10:00:00Z"
+            )
+        )
+        let corrected = try repo.updateOfferFields(
+            offerId: initial.id,
+            patch: .init(issuer: "建行"),
+            basedOn: initial,
+            now: "2026-12-02T10:00:00Z"
+        )
+        let ccbReceipt = CandidateTarget(
+            issuer: "建行",
+            title: "Coffee",
+            text: "建行Coffee报名成功",
+            receivedAt: "2026-12-10T10:00:00Z"
+        )
+        #expect(HardCandidateFilter.selectCandidates(for: ccbReceipt, from: [corrected], mode: .factAttribution).map(\.id) == ["offer-corrected"])
+        #expect(HardCandidateFilter.selectCandidates(for: ccbReceipt, from: [corrected], mode: .offerDedup).map(\.id) == ["offer-corrected"])
+
+        // Even an in-memory record with stale entityKeys recalls its current issuer
+        let staleKeysOffer = OfferRecord(
+            id: "offer-stale-keys",
+            issuer: "中国建设银行",
+            entityKeys: ["cmb"],
+            title: "Coffee",
+            benefit: "10",
+            category: .directDiscount,
+            publishedAt: "2026-12-01T10:00:00Z"
+        )
+        #expect(HardCandidateFilter.selectCandidates(for: ccbReceipt, from: [staleKeysOffer], mode: .factAttribution).map(\.id) == ["offer-stale-keys"])
+
+        // Audit #34: Long-term campaign published > 120 days ago remains recallable alongside far-future deadline
+        let longTermOffer = OfferRecord(
+            id: "offer-long",
+            issuer: "招商银行",
+            entityKeys: ["cmb"],
+            title: "长期咖啡礼",
+            benefit: "满20减10",
+            category: .directDiscount,
+            deadline: "长期",
+            publishedAt: "2026-01-01T10:00:00Z"
+        )
+        let farDeadlineOffer = OfferRecord(
+            id: "offer-far",
+            issuer: "招商银行",
+            entityKeys: ["cmb"],
+            title: "长期咖啡礼",
+            benefit: "满20减10",
+            category: .directDiscount,
+            deadline: "2027-12-31",
+            publishedAt: "2026-01-01T10:00:00Z"
+        )
+        let undatedOldOffer = OfferRecord(
+            id: "offer-old-nil",
+            issuer: "招商银行",
+            entityKeys: ["cmb"],
+            title: "长期咖啡礼",
+            benefit: "满20减10",
+            category: .directDiscount,
+            deadline: nil,
+            publishedAt: "2026-01-01T10:00:00Z"
+        )
+        let receipt = CandidateTarget(
+            issuer: "招行",
+            title: "长期咖啡礼",
+            text: "长期咖啡礼报名成功",
+            receivedAt: "2026-12-15T10:00:00Z"
+        )
+        let recalledFact = HardCandidateFilter.selectCandidates(
+            for: receipt,
+            from: [longTermOffer, farDeadlineOffer, undatedOldOffer],
+            mode: .factAttribution
+        )
+        #expect(Set(recalledFact.map(\.id)) == ["offer-long", "offer-far"])
+
+        let recalledDedup = HardCandidateFilter.selectCandidates(
+            for: receipt,
+            from: [longTermOffer, farDeadlineOffer, undatedOldOffer],
+            mode: .offerDedup
+        )
+        #expect(Set(recalledDedup.map(\.id)) == ["offer-long", "offer-far"])
+    }
+
     // MARK: - 4. InferenceQueue Priority (Live Jumps Ahead of Backfill) & Concurrency Cap
 
     @Test("InferenceQueue prioritizes live & interactive ahead of backfill while honoring maxConcurrency")
@@ -332,7 +426,6 @@ struct DealRadarStep2Tests {
 
         let orchestrator = PipelineOrchestrator(
             offerRepository: offerRepo,
-            walletRepository: walletRepo,
             sourceRepository: sourceRepo,
             attachmentStore: attachStore,
             transport: mock

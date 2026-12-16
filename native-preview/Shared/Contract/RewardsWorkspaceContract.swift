@@ -109,14 +109,7 @@ public enum TargetedUndoKind: Hashable, Sendable {
 /// Captures the exact minimal state delta produced by confirming or ignoring a receipt.
 public enum ReceiptAppliedEffect: Hashable, Sendable {
     case ignoredCampaignFact
-    case boundOffer(
-        offerId: String,
-        periodKey: String,
-        subjectHoldingId: String?,
-        createdParticipation: Bool,
-        previousEnrollmentState: EnrollmentState?,
-        previousTrackingEnabled: Bool?
-    )
+    case boundOffer(EnrollmentReceiptUndo)
     case appliedSharedPoolUsage(handle: ReceiptUndoHandle)
 }
 

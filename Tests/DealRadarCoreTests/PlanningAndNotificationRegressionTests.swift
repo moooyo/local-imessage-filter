@@ -596,4 +596,402 @@ struct PlanningAndNotificationRegressionTests {
         #expect(CalendarPlanner.quotaUseCount(for: decQPart, quota: PeriodQuota(count: 4, period: .total), participations: allQ) == 4)
         #expect(CalendarPlanner.quotaUseCount(for: decQPart, quota: PeriodQuota(count: 2, period: .monthly), participations: allQ) == 1)
     }
+
+    // MARK: - Group 21: Cross-Timezone Date-Only Enrollment Deadline & Quiet-Hour Revalidation
+
+    @Test("Group 21: date-only enrollment deadlines evaluate in governing time zone both eastbound and westbound, and quiet-hour deferral rechecks governing expiry")
+    func testCrossTimezoneDateOnlyEnrollmentAndQuietDeferral() throws {
+        let tzHST = TimeZone(identifier: "Pacific/Honolulu")!
+        let tzNY = TimeZone(identifier: "America/New_York")!
+
+        // 1A: China offer (govTZ = Asia/Shanghai), date-only enrollmentDeadline = 2026-12-20.
+        // At 2026-12-20T18:00:00Z => 2026-12-21 02:00 +08:00 (expired in SH), 2026-12-20 10:00 -08:00 (LA).
+        let cnOffer = OfferRecord(
+            id: "offer-g21-cn",
+            issuer: "CMB",
+            title: "CN Date-Only Signup",
+            benefit: "CNY 100",
+            category: .taskCampaign,
+            deadline: "2026-12-20",
+            planningRules: OfferPlanningRules(enrollmentMode: .manual, enrollmentDeadline: "2026-12-20"),
+            trackedAt: "2026-12-10T00:00:00Z"
+        )
+        let cnPart = ParticipationRecord(offerId: cnOffer.id, periodKey: "2026-12", trackingEnabled: true, reminderLevel: .normal)
+        let nowAfterCNExpiry = try iso("2026-12-20T18:00:00Z")
+
+        let occLA = CalendarPlanner.expandTrackedOccurrences(
+            offers: [cnOffer], participations: [cnPart],
+            from: nowAfterCNExpiry, to: nowAfterCNExpiry.addingTimeInterval(7 * 86_400),
+            localTimeZone: tzLA
+        )
+        let pendingLA = PendingActionPlanner.plan(
+            offers: [cnOffer], participations: [cnPart], entitlements: [],
+            device: .iphone, now: nowAfterCNExpiry, localTimeZone: tzLA
+        )
+        #expect(occLA.isEmpty)
+        #expect(pendingLA.badgeCount == 0)
+
+        // Quiet-hour deferral in Honolulu (UTC-10, quiet 23-08, daytimeHour=23):
+        // 1d lead (Dec 19 23:00 HST) defers to Dec 20 08:00 HST = Dec 21 02:00 +08:00 (2h past SH expiry) -> dropped!
+        let hstProfile = UserProfileRecord(primaryReminderDevice: .iphone, quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 23)
+        let remHST = CalendarPlanner.planReminders(
+            offers: [cnOffer], participations: [cnPart], entitlements: [],
+            profile: hstProfile, device: .iphone, syncEnabled: true,
+            now: try iso("2026-12-19T00:00:00Z"), localTimeZone: tzHST
+        )
+        #expect(remHST.isEmpty)
+
+        // 1B: US offer (dropSchedule.timezone = America/New_York), date-only enrollmentDeadline = 2026-12-20.
+        // At 2026-12-20T18:00:00Z => NY is Dec 20 13:00 EST (11h open!), SH is Dec 21 02:00 CST.
+        let usOffer = OfferRecord(
+            id: "offer-g21-us",
+            issuer: "Chase",
+            title: "US Date-Only Signup + Drop",
+            benefit: "$50",
+            category: .timedDrop,
+            deadline: "2026-12-25",
+            planningRules: OfferPlanningRules(
+                enrollmentMode: .manual,
+                enrollmentDeadline: "2026-12-20",
+                dropSchedule: DropSchedule(cadence: .oneTime, hour: 10, minute: 0, timezone: "America/New_York", oneTimeDate: CivilDate(year: 2026, month: 12, day: 22))
+            ),
+            trackedAt: "2026-12-10T00:00:00Z"
+        )
+        let usPart = ParticipationRecord(offerId: usOffer.id, periodKey: "2026-12", trackingEnabled: true, reminderLevel: .normal)
+        let usPendingNY = PendingActionPlanner.plan(offers: [usOffer], participations: [usPart], entitlements: [], device: .iphone, now: nowAfterCNExpiry, localTimeZone: tzNY)
+        let usPendingSH = PendingActionPlanner.plan(offers: [usOffer], participations: [usPart], entitlements: [], device: .iphone, now: nowAfterCNExpiry, localTimeZone: tzSH)
+        let usEnrollNY = usPendingNY.items.filter { $0.identity.stableID.contains(":enrollment:") }
+        let usEnrollSH = usPendingSH.items.filter { $0.identity.stableID.contains(":enrollment:") }
+        #expect(usEnrollNY.count == 1)
+        #expect(usEnrollSH.count == 1)
+        #expect(usEnrollSH.first?.governingTimeZoneID == "America/New_York")
+
+        // Stale date-only confirmation rejected once expired in governing zone (SH), allowed while open in NY.
+        let db = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: db)
+        let walletRepo = WalletRepository(container: db)
+        _ = try offerRepo.insertOffer(cnOffer)
+        _ = try offerRepo.insertOffer(usOffer)
+        let storedCN = try walletRepo.enableTrackingAndReminders(offerId: cnOffer.id, periodKey: "2026-12", now: "2026-12-10T00:00:00Z")
+        let storedUS = try walletRepo.enableTrackingAndReminders(offerId: usOffer.id, periodKey: "2026-12", now: "2026-12-10T00:00:00Z")
+        let cnSlot = OccurrenceIdentity(participationID: storedCN.id, offerID: cnOffer.id, periodKey: "2026-12", kind: .enrollmentWindow, slotKey: "2026-12-20")
+        let usSlot = OccurrenceIdentity(participationID: storedUS.id, offerID: usOffer.id, periodKey: "2026-12", kind: .enrollmentWindow, slotKey: "2026-12-20")
+        #expect(throws: WriteConflict.stale(cnSlot.stateKey)) {
+            try walletRepo.changeOccurrence(cnSlot, to: .enrolled, basedOn: storedCN, now: "2026-12-20T18:00:00Z")
+        }
+        let confirmedUS = try walletRepo.changeOccurrence(usSlot, to: .enrolled, basedOn: storedUS, now: "2026-12-20T18:00:00Z")
+        #expect(confirmedUS.occurrenceState(for: usSlot)?.status == .enrolled)
+    }
+
+    // MARK: - Group 22: PeriodQuota Exhaustion Suppresses Future Enrollment Windows & Blocks Confirmation
+
+    @Test("Group 22: quota exhaustion suppresses future enrollment windows across all surfaces, blocks stale confirmation, and preserves historical/unsettled records")
+    func testQuotaExhaustionSuppressesEnrollmentAndBlocksConfirmation() throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: db)
+        let walletRepo = WalletRepository(container: db)
+
+        // 2A: Days 1, 11, 21 — monthly cap 1 exhausted on Dec 1.
+        let multiDayOffer = try offerRepo.insertOffer(OfferRecord(
+            id: "offer-g22-days11121",
+            issuer: "BOC",
+            title: "Days 1/11/21 One Monthly Claim",
+            benefit: "CNY 30",
+            category: .taskCampaign,
+            deadline: "2026-12-31",
+            planningRules: OfferPlanningRules(
+                enrollmentMode: .manual,
+                enrollmentDeadline: "2026-12-01",
+                additionalEnrollmentDeadlines: ["2026-12-11", "2026-12-21"],
+                periodQuota: PeriodQuota(count: 1, period: .monthly)
+            ),
+            trackedAt: "2026-12-01T00:00:00Z"
+        ))
+        var p2a = try walletRepo.enableTrackingAndReminders(offerId: multiDayOffer.id, periodKey: "2026-12", reminderLevel: .normal, now: "2026-12-01T00:00:00Z")
+        let dec1ID = OccurrenceIdentity(participationID: p2a.id, offerID: multiDayOffer.id, periodKey: "2026-12", kind: .enrollmentWindow, slotKey: "2026-12-01")
+        let dec11ID = OccurrenceIdentity(participationID: p2a.id, offerID: multiDayOffer.id, periodKey: "2026-12", kind: .enrollmentWindow, slotKey: "2026-12-11")
+        p2a = try walletRepo.changeOccurrence(dec1ID, to: .enrolled, basedOn: p2a, now: "2026-12-01T08:00:00+08:00")
+        p2a = try walletRepo.recordPeriodQuotaUse(offerId: multiDayOffer.id, periodKey: "2026-12", useActionId: "win-dec1", now: "2026-12-01T12:00:00Z")
+
+        let nowDec10 = try iso("2026-12-10T09:00:00+08:00")
+        let profile = UserProfileRecord(primaryReminderDevice: .iphone, daytimeReminderHour: 10)
+        #expect(CalendarPlanner.expandTrackedOccurrences(offers: [multiDayOffer], participations: [p2a], from: nowDec10, to: try iso("2026-12-31T23:59:59+08:00"), localTimeZone: tzSH).isEmpty)
+        #expect(PendingActionPlanner.plan(offers: [multiDayOffer], participations: [p2a], entitlements: [], device: .iphone, now: nowDec10, windowDays: 14, localTimeZone: tzSH).badgeCount == 0)
+        #expect(CalendarPlanner.planReminders(offers: [multiDayOffer], participations: [p2a], entitlements: [], profile: profile, device: .iphone, syncEnabled: true, now: nowDec10, localTimeZone: tzSH).isEmpty)
+
+        // Calendar preserves historical confirmed Dec 1 while suppressing unconfirmed Dec 11 & Dec 21.
+        let cal2a = CalendarPlanner.planCalendarEvents(offers: [multiDayOffer], participations: [p2a], entitlements: [], year: 2026, month: 12, localTimeZone: tzSH)
+        #expect(cal2a.map(\.localDate) == [CivilDate(year: 2026, month: 12, day: 1)])
+        #expect(cal2a.first?.subtitle == "已报名")
+
+        // Stale confirmation of Dec 11 must be blocked.
+        #expect(throws: WriteConflict.inactive) {
+            try walletRepo.changeOccurrence(dec11ID, to: .enrolled, basedOn: p2a, now: "2026-12-10T09:00:00+08:00")
+        }
+
+        // 2B: Hybrid campaign with total cap 2 exhausted across Oct + Nov suppresses BOTH enrollment and drops while keeping unsettled claimable entitlement.
+        let hybridOffer = try offerRepo.insertOffer(OfferRecord(
+            id: "offer-g22-hybrid-total",
+            issuer: "CMB",
+            title: "Enroll + Drop Win Twice Overall",
+            benefit: "CNY 100",
+            category: .timedDrop,
+            deadline: "2026-12-31",
+            planningRules: OfferPlanningRules(
+                enrollmentMode: .manual,
+                enrollmentDeadline: "2026-12-15",
+                periodQuota: PeriodQuota(count: 2, period: .total),
+                dropSchedule: DropSchedule(cadence: .weekly, hour: 10, minute: 0, timezone: "Asia/Shanghai", weekdays: [5])
+            ),
+            trackedAt: "2026-10-01T00:00:00Z"
+        ))
+        _ = try walletRepo.enableTrackingAndReminders(offerId: hybridOffer.id, periodKey: "2026-10", now: "2026-10-01T00:00:00Z")
+        let octPart = try walletRepo.recordPeriodQuotaUse(offerId: hybridOffer.id, periodKey: "2026-10", useActionId: "win-oct", now: "2026-10-05T00:00:00Z")
+        _ = try walletRepo.enableTrackingAndReminders(offerId: hybridOffer.id, periodKey: "2026-11", now: "2026-11-01T00:00:00Z")
+        let novPart = try walletRepo.recordPeriodQuotaUse(offerId: hybridOffer.id, periodKey: "2026-11", useActionId: "win-nov", now: "2026-11-05T00:00:00Z")
+        let decPart = try walletRepo.enableTrackingAndReminders(offerId: hybridOffer.id, periodKey: "2026-12", reminderLevel: .normal, now: "2026-12-01T00:00:00Z")
+        let unsettledNovClaim = EntitlementRecord(
+            id: "ent-g22-nov-claim",
+            family: .voucherInstance,
+            issuer: "CMB",
+            title: "Nov Claimable Award",
+            valueDisplay: "CNY 100",
+            linkedOfferId: hybridOffer.id,
+            periodKey: "2026-11",
+            expiresAt: "2026-12-15",
+            state: .claimable
+        )
+
+        #expect(CalendarPlanner.expandTrackedOccurrences(offers: [hybridOffer], participations: [octPart, novPart, decPart], from: nowDec10, to: try iso("2026-12-31T23:59:59+08:00"), localTimeZone: tzSH).isEmpty)
+        let pending2b = PendingActionPlanner.plan(offers: [hybridOffer], participations: [octPart, novPart, decPart], entitlements: [unsettledNovClaim], device: .iphone, now: nowDec10, localTimeZone: tzSH)
+        #expect(pending2b.items.map(\.identity) == [.walletExpiry(entitlementID: unsettledNovClaim.id)])
+        #expect(CalendarPlanner.planReminders(offers: [hybridOffer], participations: [octPart, novPart, decPart], entitlements: [], profile: profile, device: .iphone, syncEnabled: true, now: nowDec10, localTimeZone: tzSH).isEmpty)
+
+        let decEnrollID = OccurrenceIdentity(participationID: decPart.id, offerID: hybridOffer.id, periodKey: "2026-12", kind: .enrollmentWindow, slotKey: "2026-12-15")
+        #expect(throws: WriteConflict.inactive) {
+            try walletRepo.changeOccurrence(decEnrollID, to: .enrolled, basedOn: decPart, now: "2026-12-10T09:00:00+08:00")
+        }
+    }
+
+    // MARK: - Group 23: Weekly/Daily Quota Scoping & Weekly/Daily PeriodKey Bounding
+
+    @Test("Group 23: weekly/daily quotas never over-suppress undated monthly uses, scope dated uses to exact week/day, and bound ISO week/day period keys without unbounded fallback")
+    func testWeeklyDailyQuotaScopingAndPeriodKeyBounding() throws {
+        let weeklyOffer = OfferRecord(
+            id: "offer-g23-weekly",
+            issuer: "SPDB",
+            title: "Fridays 10:00 Once Weekly",
+            benefit: "CNY 20",
+            category: .timedDrop,
+            deadline: "2027-01-31",
+            planningRules: OfferPlanningRules(
+                enrollmentMode: EnrollmentMode.none,
+                periodQuota: PeriodQuota(count: 1, period: .weekly),
+                dropSchedule: DropSchedule(cadence: .weekly, hour: 10, minute: 0, timezone: "Asia/Shanghai", weekdays: [5])
+            ),
+            trackedAt: "2026-12-01T00:00:00Z"
+        )
+        let nowDec10 = try iso("2026-12-10T09:00:00+08:00")
+        let decEnd = try iso("2026-12-31T23:59:59+08:00")
+
+        // 4A: Undated quotaUseId on monthly "2026-12" must NOT exhaust all remaining Fridays under .weekly cap.
+        let undatedPart = ParticipationRecord(offerId: weeklyOffer.id, periodKey: "2026-12", trackingEnabled: true, reminderLevel: .normal, quotaUseIds: ["use-dec4"])
+        let occ4a = CalendarPlanner.expandTrackedOccurrences(offers: [weeklyOffer], participations: [undatedPart], from: nowDec10, to: decEnd, localTimeZone: tzSH)
+        let pend4a = PendingActionPlanner.plan(offers: [weeklyOffer], participations: [undatedPart], entitlements: [], device: .iphone, now: nowDec10, localTimeZone: tzSH)
+        let rem4a = CalendarPlanner.planReminders(offers: [weeklyOffer], participations: [undatedPart], entitlements: [], profile: UserProfileRecord(primaryReminderDevice: .iphone), device: .iphone, syncEnabled: true, now: nowDec10, localTimeZone: tzSH)
+        #expect(occ4a.map(\.localDate.isoString) == ["2026-12-11", "2026-12-18", "2026-12-25"])
+        #expect(pend4a.badgeCount == 1)
+        #expect(rem4a.count == 3)
+
+        // Dated weekly quota use on Mon Dec 7 (2026-W50) via recordPeriodQuotaUse suppresses Fri Dec 11 (W50) only, keeping W51/W52 open!
+        let db = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: db)
+        let walletRepo = WalletRepository(container: db)
+        _ = try offerRepo.insertOffer(weeklyOffer)
+        var datedPart = try walletRepo.enableTrackingAndReminders(offerId: weeklyOffer.id, periodKey: "2026-12", reminderLevel: .normal, now: "2026-12-01T00:00:00Z")
+        datedPart = try walletRepo.recordPeriodQuotaUse(
+            offerId: weeklyOffer.id, periodKey: "2026-12", useActionId: "win-mon",
+            occurredOn: CivilDate(year: 2026, month: 12, day: 7), now: "2026-12-07T10:30:00+08:00"
+        )
+        let occDated = CalendarPlanner.expandTrackedOccurrences(offers: [weeklyOffer], participations: [datedPart], from: nowDec10, to: decEnd, localTimeZone: tzSH)
+        #expect(occDated.map(\.localDate.isoString) == ["2026-12-18", "2026-12-25"])
+        let dec11Drop = OccurrenceIdentity(participationID: datedPart.id, offerID: weeklyOffer.id, periodKey: "2026-12", kind: .timedDrop, slotKey: "2026-12-11@10:00")
+        #expect(throws: WriteConflict.inactive) {
+            try walletRepo.changeOccurrence(dec11Drop, to: .enrolled, basedOn: datedPart, now: "2026-12-10T09:00:00+08:00")
+        }
+
+        // Daily quota with dated use suppresses only that single day.
+        let dailyOffer = OfferRecord(
+            id: "offer-g23-daily",
+            issuer: "SPDB",
+            title: "Daily Drop Once Per Day",
+            benefit: "CNY 5",
+            category: .timedDrop,
+            deadline: "2026-12-31",
+            planningRules: OfferPlanningRules(
+                enrollmentMode: EnrollmentMode.none,
+                periodQuota: PeriodQuota(count: 1, period: .daily),
+                dropSchedule: DropSchedule(cadence: .daily, hour: 10, minute: 0, timezone: "Asia/Shanghai")
+            ),
+            trackedAt: "2026-12-01T00:00:00Z"
+        )
+        let dailyPart = ParticipationRecord(
+            offerId: dailyOffer.id, periodKey: "2026-12", trackingEnabled: true,
+            quotaUseIds: [ParticipationRecord.datedQuotaUseID("win-1", on: CivilDate(year: 2026, month: 12, day: 11))]
+        )
+        let dailyOcc = CalendarPlanner.expandTrackedOccurrences(
+            offers: [dailyOffer], participations: [dailyPart],
+            from: nowDec10, to: try iso("2026-12-12T23:59:59+08:00"), localTimeZone: tzSH
+        )
+        #expect(dailyOcc.map(\.localDate.isoString) == ["2026-12-10", "2026-12-12"])
+
+        // 4B: Explicit ISO week periodKey "2026-W49" bounds strictly to Mon 2026-11-30..Sun 2026-12-06 (only Fri 12-04).
+        let weekPart = ParticipationRecord(offerId: weeklyOffer.id, periodKey: "2026-W49", trackingEnabled: true, reminderLevel: .normal)
+        let occ4b = CalendarPlanner.expandTrackedOccurrences(
+            offers: [weeklyOffer], participations: [weekPart],
+            from: try iso("2026-12-01T00:00:00+08:00"), to: try iso("2027-02-15T00:00:00+08:00"), localTimeZone: tzSH
+        )
+        #expect(occ4b.map(\.localDate.isoString) == ["2026-12-04"])
+
+        // Explicit daily periodKey "2026-12-11" bounds strictly to that day; unparseable/invalid periodKeys never expand unboundedly!
+        let dayKeyPart = ParticipationRecord(offerId: dailyOffer.id, periodKey: "2026-12-11", trackingEnabled: true)
+        let dayKeyOcc = CalendarPlanner.expandTrackedOccurrences(offers: [dailyOffer], participations: [dayKeyPart], from: nowDec10, to: decEnd, localTimeZone: tzSH)
+        #expect(dayKeyOcc.map(\.localDate.isoString) == ["2026-12-11"])
+
+        let badWeekPart = ParticipationRecord(offerId: weeklyOffer.id, periodKey: "2025-W53", trackingEnabled: true)
+        let unknownKeyPart = ParticipationRecord(offerId: weeklyOffer.id, periodKey: "custom-cycle", trackingEnabled: true)
+        #expect(CalendarPlanner.periodBounds(for: "2025-W53") == nil)
+        #expect(CalendarPlanner.periodBounds(for: "2026-02-30") == nil)
+        #expect(CalendarPlanner.expandTrackedOccurrences(offers: [weeklyOffer], participations: [badWeekPart, unknownKeyPart], from: nowDec10, to: decEnd, localTimeZone: tzSH).isEmpty)
+    }
+
+    // MARK: - Group 24: Personal Reminders Respect Offer Expiry & Quiet-Hour Deferral Revalidation
+
+    @Test("Group 24: personal reminders cancel when offer expires, when quiet-hour deferral crosses deadline, or when quota is exhausted")
+    func testPersonalReminderExpiryAndQuietDeferralRevalidation() throws {
+        let profile = UserProfileRecord(primaryReminderDevice: .iphone, quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 10)
+
+        // 3A: Timed offer ends 07:45+08:00; personal reminder at 07:30+08:00 defers to 08:00+08:00 (>= 07:45) -> cancelled!
+        let earlyEndOffer = OfferRecord(
+            id: "offer-g24-early",
+            issuer: "ICBC",
+            title: "Ends at 07:45",
+            benefit: "CNY 50",
+            category: .taskCampaign,
+            deadline: "2026-12-20T07:45:00+08:00",
+            planningRules: OfferPlanningRules(enrollmentMode: .manual, enrollmentDeadline: "2026-12-20T07:45:00+08:00"),
+            trackedAt: "2026-12-18T00:00:00Z"
+        )
+        let earlyEndPart = ParticipationRecord(
+            offerId: earlyEndOffer.id,
+            periodKey: "2026-12",
+            trackingEnabled: true,
+            reminderLevel: .normal,
+            personalReminders: [
+                PersonalReminderTime(id: "pr-0730", fireAt: "2026-12-20T07:30:00+08:00", timeZone: "Asia/Shanghai", enabled: true, label: "My 07:30 alarm"),
+            ]
+        )
+        let rem3a = CalendarPlanner.planReminders(
+            offers: [earlyEndOffer], participations: [earlyEndPart], entitlements: [],
+            profile: profile, device: .iphone, syncEnabled: true,
+            now: try iso("2026-12-19T20:00:00+08:00"), localTimeZone: tzSH
+        )
+        #expect(rem3a.filter { $0.kind == .personalReminder }.isEmpty)
+
+        // 3B: Date-only expired offer (deadline=2026-12-19); personal reminder for Dec 22 -> cancelled!
+        let expiredOffer = OfferRecord(
+            id: "offer-g24-expired",
+            issuer: "CITIC",
+            title: "Ended Dec 19",
+            benefit: "CNY 20",
+            category: .taskCampaign,
+            deadline: "2026-12-19",
+            planningRules: OfferPlanningRules(enrollmentMode: .manual, enrollmentDeadline: "2026-12-19"),
+            trackedAt: "2026-12-10T00:00:00Z"
+        )
+        let expiredPart = ParticipationRecord(
+            offerId: expiredOffer.id,
+            periodKey: "2026-12",
+            trackingEnabled: true,
+            reminderLevel: .off,
+            personalReminders: [
+                PersonalReminderTime(id: "pr-dec22", fireAt: "2026-12-22T10:00:00+08:00", timeZone: "Asia/Shanghai", enabled: true, label: "Offline reminder"),
+            ]
+        )
+        let rem3b = CalendarPlanner.planReminders(
+            offers: [expiredOffer], participations: [expiredPart], entitlements: [],
+            profile: profile, device: .iphone, syncEnabled: true,
+            now: try iso("2026-12-20T09:00:00+08:00"), localTimeZone: tzSH
+        )
+        #expect(rem3b.isEmpty)
+
+        // WalletRepository.savePersonalReminder rejects active personal reminders past known deadline, while allowing disabled saved drafts.
+        let db = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: db)
+        let walletRepo = WalletRepository(container: db)
+        _ = try offerRepo.insertOffer(expiredOffer)
+        let stored = try walletRepo.enableTrackingAndReminders(offerId: expiredOffer.id, periodKey: "2026-12", now: "2026-12-10T00:00:00Z")
+        #expect(throws: WriteConflict.stale("fire_at")) {
+            try walletRepo.savePersonalReminder(
+                PersonalReminderTime(id: "pr-past-cutoff", fireAt: "2026-12-22T10:00:00+08:00", timeZone: "Asia/Shanghai", enabled: true),
+                basedOn: stored, now: "2026-12-15T10:00:00+08:00"
+            )
+        }
+        let savedDisabled = try walletRepo.savePersonalReminder(
+            PersonalReminderTime(id: "pr-disabled-draft", fireAt: "2026-12-22T10:00:00+08:00", timeZone: "Asia/Shanghai", enabled: false),
+            basedOn: stored, now: "2026-12-15T10:00:00+08:00"
+        )
+        #expect(savedDisabled.personalReminders.first?.enabled == false)
+    }
+
+    // MARK: - Group 36: Unknown Enrollment Mode Prompts Verification Without Mandatory Reminder
+
+    @Test("Group 36: enrollmentMode == .unknown prompts enrollment verification separately from fit verification and never schedules a mandatory signup reminder")
+    func testUnknownEnrollmentModePromptsVerificationWithoutMandatoryReminder() throws {
+        let now = try iso("2026-12-20T09:00:00+08:00")
+        let decEnd = try iso("2026-12-31T00:00:00+08:00")
+        let profile = UserProfileRecord(catalogInitialized: true, primaryReminderDevice: .iphone)
+
+        let unkOffer = OfferRecord(
+            id: "offer-g36-unknown",
+            issuer: "ABC",
+            title: "Unknown Enrollment Mode",
+            benefit: "CNY 50",
+            category: .taskCampaign,
+            deadline: "2026-12-25",
+            planningRules: OfferPlanningRules(enrollmentMode: .unknown, enrollmentDeadline: "2026-12-25"),
+            trackedAt: "2026-12-10T00:00:00Z"
+        )
+        let unkPart = ParticipationRecord(offerId: unkOffer.id, periodKey: "2026-12", trackingEnabled: true, reminderLevel: .normal)
+
+        let occ = CalendarPlanner.expandTrackedOccurrences(offers: [unkOffer], participations: [unkPart], from: now, to: decEnd, localTimeZone: tzSH)
+        let rem = CalendarPlanner.planReminders(offers: [unkOffer], participations: [unkPart], entitlements: [], profile: profile, device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH)
+        let pending = PendingActionPlanner.plan(offers: [unkOffer], participations: [unkPart], entitlements: [], profile: profile, device: .iphone, now: now, localTimeZone: tzSH)
+
+        #expect(occ.count == 1)
+        #expect(occ[0].label == "核对报名方式")
+        #expect(!occ[0].requiresFitVerification)
+        #expect(occ[0].requiresEnrollmentVerification)
+        #expect(occ[0].requiresVerification)
+        #expect(rem.isEmpty)
+
+        #expect(pending.badgeCount == 1)
+        #expect(pending.items[0].detail == "核对报名方式")
+        #expect(!pending.items[0].requiresFitVerification)
+        #expect(pending.items[0].requiresEnrollmentVerification)
+        #expect(!pending.items[0].remindersEnabled)
+
+        // When BOTH fit is pending AND enrollment mode is unknown, both verification flags are distinct and true.
+        var bothUncertain = unkOffer
+        bothUncertain.fitPredicate = FitPredicate(clauses: [SingleCardClause(bank: "ABC", audience: .invited)], hasUnmodeledCondition: true)
+        let bothOcc = CalendarPlanner.expandTrackedOccurrences(
+            offers: [bothUncertain], participations: [unkPart],
+            holdings: [HoldingRecord(kind: .card, institution: "ABC", name: "Card", cardType: .credit)],
+            profile: profile, from: now, to: decEnd, localTimeZone: tzSH
+        )
+        #expect(bothOcc.count == 1)
+        #expect(bothOcc[0].requiresFitVerification)
+        #expect(bothOcc[0].requiresEnrollmentVerification)
+        #expect(bothOcc[0].label == "核对资格与报名方式")
+    }
 }

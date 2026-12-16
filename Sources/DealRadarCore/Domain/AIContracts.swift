@@ -47,7 +47,7 @@ public struct MatchChoice: Codable, Hashable, Sendable {
     }
 }
 
-// MARK: - 15-Field FactRead Contract
+// MARK: - 17-Field FactRead Contract
 
 public enum FactCategory: String, Codable, Hashable, CaseIterable, Sendable {
     case enrollment
@@ -77,6 +77,11 @@ public enum ProgressKind: String, Codable, Hashable, CaseIterable, Sendable {
     case achieved
 }
 
+public enum RewardKind: String, Codable, Hashable, CaseIterable, Sendable {
+    case voucher
+    case cashCredit = "cash_credit"
+}
+
 public struct FactReadItem: Codable, Hashable, Sendable {
     public let src: String
     public let category: FactCategory
@@ -93,6 +98,8 @@ public struct FactReadItem: Codable, Hashable, Sendable {
     public let expiresAt: String?
     public let period: String?
     public let cardLast4: String?
+    public let rewardKind: RewardKind?
+    public let payoutDeadline: String?
 
     public init(
         src: String,
@@ -109,7 +116,9 @@ public struct FactReadItem: Codable, Hashable, Sendable {
         credentialCode: String? = nil,
         expiresAt: String? = nil,
         period: String? = nil,
-        cardLast4: String? = nil
+        cardLast4: String? = nil,
+        rewardKind: RewardKind? = nil,
+        payoutDeadline: String? = nil
     ) {
         self.src = src
         self.category = category
@@ -126,6 +135,8 @@ public struct FactReadItem: Codable, Hashable, Sendable {
         self.expiresAt = expiresAt
         self.period = period
         self.cardLast4 = cardLast4
+        self.rewardKind = rewardKind
+        self.payoutDeadline = payoutDeadline
     }
 }
 

@@ -62,7 +62,7 @@ struct DiscoveryTransactionTests {
             let db = try DatabaseContainer(databaseURL: url)
             let repo = OfferRepository(container: db)
             let sources = SourceRepository(container: db)
-            let pipeline = PipelineOrchestrator(offerRepository: repo, walletRepository: WalletRepository(container: db),
+            let pipeline = PipelineOrchestrator(offerRepository: repo,
                                                 sourceRepository: sources, attachmentStore: try AttachmentStore(libraryRoot: root), transport: Transport())
             if interrupt {
                 _ = try sources.captureSource(source)

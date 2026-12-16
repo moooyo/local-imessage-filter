@@ -91,8 +91,35 @@ public enum SyncMergeRules {
 
         let pickUserOrAI = FieldMerge(left: localTS, right: remoteTS, leftSystem: local.aiUpdatedAt, rightSystem: remote.aiUpdatedAt)
         var merged = local
-        merged.enrollmentState = pickUserOrAI("enrollment_state", local.enrollmentState, remote.enrollmentState)
-        merged.trackingEnabled = pickUserOrAI("tracking_enabled", local.trackingEnabled, remote.trackingEnabled)
+        if localTS["enrollment_state"] != nil || remoteTS["enrollment_state"] != nil {
+            merged.enrollmentState = FieldClock.pick(
+                local.enrollmentState,
+                remote.enrollmentState,
+                at: localTS["enrollment_state"],
+                remoteTS["enrollment_state"]
+            )
+        } else if local.enrollmentState == .notEnrolled || remote.enrollmentState == .notEnrolled {
+            // Without an explicit user decision, `.notEnrolled` is an unconfirmed default
+            // (such as tapping Track offline) and must not overwrite a confirmed official enrollment.
+            merged.enrollmentState = local.enrollmentState == .notEnrolled ? remote.enrollmentState : local.enrollmentState
+        } else {
+            merged.enrollmentState = FieldClock.pick(
+                local.enrollmentState,
+                remote.enrollmentState,
+                at: local.aiUpdatedAt,
+                remote.aiUpdatedAt
+            )
+        }
+        if localTS["tracking_enabled"] != nil || remoteTS["tracking_enabled"] != nil {
+            merged.trackingEnabled = FieldClock.pick(
+                local.trackingEnabled,
+                remote.trackingEnabled,
+                at: localTS["tracking_enabled"],
+                remoteTS["tracking_enabled"]
+            )
+        } else {
+            merged.trackingEnabled = local.trackingEnabled || remote.trackingEnabled
+        }
         merged.reminderLevel = pickUserOrAI("reminder_level", local.reminderLevel, remote.reminderLevel)
         merged.occurrenceStates = local.occurrenceStates.merging(remote.occurrenceStates) { a, b in
             FieldClock.pick(a, b, at: a.updatedAt, b.updatedAt)
@@ -157,6 +184,7 @@ public enum SyncMergeRules {
         }.sorted()
         merged.ledger = mergeEntitlementLogs(local.ledger, remote.ledger)
         merged.reconcileVoucherState()
+        WalletRepository.reconcileAirlineCalibrationMetadata(&merged)
         merged.sourceIds = Array(Set(local.sourceIds + remote.sourceIds)).sorted()
 
         merged.linkedOfferId = FieldClock.pick(local.linkedOfferId, remote.linkedOfferId, at: local.systemUpdatedAt, remote.systemUpdatedAt)
@@ -411,15 +439,15 @@ public final class SyncApplier: Sendable {
             }
 
             for remote in batch.userProfiles where !pending("UserProfile", remote.id) {
-                _ = try mergeAndPersist(remote, mode: .inboundRemote, in: db, merge: SyncMergeRules.mergeUserProfile, orphanDeletes: &orphanDeletes)
+                _ = try mergeAndPersist(remote, mode: .inboundRemote, in: db, now: now, merge: SyncMergeRules.mergeUserProfile, orphanDeletes: &orphanDeletes)
                 appliedModifications += 1
             }
             for remote in batch.holdings where !pending("Holding", remote.id) {
-                _ = try mergeAndPersist(remote, mode: .inboundRemote, in: db, merge: SyncMergeRules.mergeHolding, orphanDeletes: &orphanDeletes)
+                _ = try mergeAndPersist(remote, mode: .inboundRemote, in: db, now: now, merge: SyncMergeRules.mergeHolding, orphanDeletes: &orphanDeletes)
                 appliedModifications += 1
             }
             for remote in batch.offers where !pending("Offer", remote.id) {
-                _ = try mergeAndPersist(remote, mode: .inboundRemote, in: db, merge: SyncMergeRules.mergeOffer, orphanDeletes: &orphanDeletes)
+                _ = try mergeAndPersist(remote, mode: .inboundRemote, in: db, now: now, merge: SyncMergeRules.mergeOffer, orphanDeletes: &orphanDeletes)
                 appliedModifications += 1
             }
             for remote in batch.participations where !pending("Participation", remote.id) {
@@ -427,6 +455,7 @@ public final class SyncApplier: Sendable {
                     remote,
                     mode: .inboundRemote,
                     in: db,
+                    now: now,
                     merge: SyncMergeRules.mergeParticipation,
                     fallbackMatch: Self.matchParticipationScope,
                     orphanDeletes: &orphanDeletes
@@ -438,6 +467,7 @@ public final class SyncApplier: Sendable {
                     remote,
                     mode: .inboundRemote,
                     in: db,
+                    now: now,
                     merge: SyncMergeRules.mergeEntitlement,
                     fallbackMatch: Self.matchEntitlementOriginKey,
                     orphanDeletes: &orphanDeletes
@@ -530,15 +560,17 @@ public final class SyncApplier: Sendable {
                 }
             }
 
-            if !orphanDeletes.isEmpty {
-                try LocalKVStore.appendPendingCKDeletes(orphanDeletes, in: db, now: now)
+            let remoteDeletedSet = Set(batch.deletedRecordIDs)
+            let orphanDeletesToQueue = orphanDeletes.filter { !remoteDeletedSet.contains($0) }
+            if !orphanDeletesToQueue.isEmpty {
+                try LocalKVStore.appendPendingCKDeletes(orphanDeletesToQueue, in: db, now: now)
             }
 
             return CloudKitBatchApplyResult(
                 appliedModifications: appliedModifications,
                 appliedDeletes: appliedDeletes,
                 remoteDeleteConflicts: newOrUpdatedConflicts,
-                orphanDeletesQueued: orphanDeletes
+                orphanDeletesQueued: orphanDeletesToQueue
             )
         }
     }
@@ -555,16 +587,16 @@ public final class SyncApplier: Sendable {
 
             switch remote {
             case .userProfile(let rec):
-                output = .userProfile(try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, merge: SyncMergeRules.mergeUserProfile, orphanDeletes: &orphanDeletes))
+                output = .userProfile(try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, now: now, merge: SyncMergeRules.mergeUserProfile, orphanDeletes: &orphanDeletes))
             case .holding(let rec):
-                output = .holding(try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, merge: SyncMergeRules.mergeHolding, orphanDeletes: &orphanDeletes))
+                output = .holding(try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, now: now, merge: SyncMergeRules.mergeHolding, orphanDeletes: &orphanDeletes))
             case .offer(let rec):
-                let parent = try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, merge: SyncMergeRules.mergeOffer, orphanDeletes: &orphanDeletes)
+                let parent = try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, now: now, merge: SyncMergeRules.mergeOffer, orphanDeletes: &orphanDeletes)
                 try WalletRepository.applyStopIfNeeded(parent, in: db)
                 output = .offer(parent)
             case .participation(let rec):
                 let part = try mergeAndPersist(
-                    rec, mode: .serverRecordChanged, in: db, merge: SyncMergeRules.mergeParticipation,
+                    rec, mode: .serverRecordChanged, in: db, now: now, merge: SyncMergeRules.mergeParticipation,
                     fallbackMatch: Self.matchParticipationScope, orphanDeletes: &orphanDeletes
                 )
                 if let parent = try OfferRecord.fetchOne(db, key: part.offerId) {
@@ -576,6 +608,7 @@ public final class SyncApplier: Sendable {
                     rec,
                     mode: .serverRecordChanged,
                     in: db,
+                    now: now,
                     merge: SyncMergeRules.mergeEntitlement,
                     fallbackMatch: Self.matchEntitlementOriginKey,
                     orphanDeletes: &orphanDeletes
@@ -755,8 +788,9 @@ public final class SyncApplier: Sendable {
         _ remote: Record,
         mode: MergeMode,
         in db: Database,
+        now: String,
         merge: (Record, Record) -> Record,
-        fallbackMatch: ((Database, Record) throws -> (match: Record, orphanRecordType: String)?)? = nil,
+        fallbackMatch: ((Database, Record) throws -> (match: Record, canonicalID: String?, orphanRecordType: String)?)? = nil,
         orphanDeletes: inout [PendingCKDelete]
     ) throws -> Record {
         if mode == .serverRecordChanged {
@@ -780,20 +814,66 @@ public final class SyncApplier: Sendable {
             try merged.update(db)
             return merged
         } else if let fallback = try fallbackMatch?(db, remote) {
+            let winnerID = Self.chooseWinningID(
+                localID: fallback.match.id,
+                remoteID: remote.id,
+                canonicalID: fallback.canonicalID
+            )
             var merged = merge(fallback.match, remote)
-            merged.id = fallback.match.id
-            // Keep canonical local record's ckSystemFields (not the orphan remote record's system fields).
-            merged.ckSystemFields = fallback.match.ckSystemFields
-            let payloadChanged = !Self.hasEqualPayload(fallback.match, merged)
-            merged.syncDirty = true
-            merged.localRevision = (payloadChanged || !fallback.match.syncDirty || mode == .serverRecordChanged)
-                ? fallback.match.localRevision + 1
-                : fallback.match.localRevision
-            try merged.update(db)
-            if remote.id != fallback.match.id {
-                orphanDeletes.append(PendingCKDelete(recordType: fallback.orphanRecordType, recordID: remote.id))
+            merged.id = winnerID
+
+            if winnerID == fallback.match.id {
+                // Keep canonical local record's ckSystemFields (not the orphan remote record's system fields).
+                merged.ckSystemFields = fallback.match.ckSystemFields
+                let payloadChanged = !Self.hasEqualPayload(fallback.match, merged)
+                switch mode {
+                case .inboundRemote:
+                    merged.syncDirty = fallback.match.syncDirty || payloadChanged
+                    merged.localRevision = payloadChanged ? fallback.match.localRevision + 1 : fallback.match.localRevision
+                case .serverRecordChanged:
+                    merged.syncDirty = true
+                    merged.localRevision = fallback.match.localRevision + 1
+                }
+                try merged.update(db)
+                if remote.id != fallback.match.id {
+                    Self.appendUniqueDelete(
+                        PendingCKDelete(recordType: fallback.orphanRecordType, recordID: remote.id),
+                        to: &orphanDeletes
+                    )
+                }
+                return merged
+            } else {
+                // Remote ID wins the deterministic total order: migrate the local row to remote.id
+                // so all peers converge on the exact same surviving record instead of deleting each other.
+                merged.ckSystemFields = remote.ckSystemFields
+                let differsFromRemote = !Self.hasEqualPayload(remote, merged)
+                switch mode {
+                case .inboundRemote:
+                    merged.syncDirty = differsFromRemote || (fallback.match.syncDirty && remote.ckSystemFields == nil)
+                    merged.localRevision = merged.syncDirty ? max(1, fallback.match.localRevision + 1) : 0
+                case .serverRecordChanged:
+                    merged.syncDirty = true
+                    merged.localRevision = max(1, fallback.match.localRevision + 1)
+                }
+                try fallback.match.delete(db)
+                try merged.insert(db)
+                if Record.databaseTableName == ParticipationRecord.databaseTableName {
+                    try db.execute(
+                        sql: """
+                            UPDATE entitlements
+                            SET linked_participation_id = ?, sync_dirty = 1, local_revision = local_revision + 1
+                            WHERE linked_participation_id = ?
+                        """,
+                        arguments: [merged.id, fallback.match.id]
+                    )
+                }
+                try removeRemoteDeleteConflict(tableName: Record.databaseTableName, recordID: fallback.match.id, in: db, now: now)
+                Self.appendUniqueDelete(
+                    PendingCKDelete(recordType: fallback.orphanRecordType, recordID: fallback.match.id),
+                    to: &orphanDeletes
+                )
+                return merged
             }
-            return merged
         } else {
             var rec = remote
             switch mode {
@@ -806,6 +886,31 @@ public final class SyncApplier: Sendable {
             }
             try rec.insert(db)
             return rec
+        }
+    }
+
+    /// Deterministic total order for duplicate logical-identity records with distinct IDs:
+    /// prefer the deterministic UUIDv5 canonical ID if present, otherwise the lexicographically smaller ID.
+    private static func chooseWinningID(localID: String, remoteID: String, canonicalID: String?) -> String {
+        if let canonicalID {
+            if localID == canonicalID { return localID }
+            if remoteID == canonicalID { return remoteID }
+        }
+        return localID < remoteID ? localID : remoteID
+    }
+
+    private static func appendUniqueDelete(_ delete: PendingCKDelete, to list: inout [PendingCKDelete]) {
+        if !list.contains(delete) {
+            list.append(delete)
+        }
+    }
+
+    private func removeRemoteDeleteConflict(tableName: String, recordID: String, in db: Database, now: String) throws {
+        var conflicts = try loadRemoteDeleteConflicts(in: db)
+        let originalCount = conflicts.count
+        conflicts.removeAll { $0.tableName == tableName && $0.recordID == recordID }
+        if conflicts.count != originalCount {
+            try saveRemoteDeleteConflicts(conflicts, in: db, now: now)
         }
     }
 
@@ -824,7 +929,7 @@ public final class SyncApplier: Sendable {
     private static func matchParticipationScope(
         _ db: Database,
         _ remote: ParticipationRecord
-    ) throws -> (match: ParticipationRecord, orphanRecordType: String)? {
+    ) throws -> (match: ParticipationRecord, canonicalID: String?, orphanRecordType: String)? {
         guard let scopeMatch = try ParticipationRecord.fetchOne(
             db,
             sql: """
@@ -835,18 +940,24 @@ public final class SyncApplier: Sendable {
         ) else {
             return nil
         }
-        return (scopeMatch, "Participation")
+        let canonical = DeterministicUUID.participationID(
+            offerId: remote.offerId,
+            periodKey: remote.periodKey,
+            subjectHoldingId: remote.subjectHoldingId
+        )
+        return (scopeMatch, canonical, "Participation")
     }
 
     private static func matchEntitlementOriginKey(
         _ db: Database,
         _ remote: EntitlementRecord
-    ) throws -> (match: EntitlementRecord, orphanRecordType: String)? {
+    ) throws -> (match: EntitlementRecord, canonicalID: String?, orphanRecordType: String)? {
         guard let ok = remote.originKey, !ok.isEmpty,
               let originMatch = try EntitlementRecord.filter(Column("origin_key") == ok).fetchOne(db) else {
             return nil
         }
-        return (originMatch, "Entitlement")
+        let canonical = DeterministicUUID.entitlementID(originKey: ok)
+        return (originMatch, canonical, "Entitlement")
     }
 
     private func loadRemoteDeleteConflicts(in db: Database) throws -> [RemoteDeleteConflict] {

@@ -341,13 +341,9 @@ public final class OMLXClient: AIInferenceTransport, @unchecked Sendable {
             "sender: \(source.senderId ?? source.streamKey)",
             "parts:",
         ]
-        if source.blocks.isEmpty {
-            lines.append("[B1] (author=\(source.senderId ?? "issuer")): \(source.rawText)")
-        } else {
-            for b in source.blocks {
-                let q = b.quoted ? " [QUOTED]" : ""
-                lines.append("[\(b.id)] (author=\(b.author)\(q)): \(b.text)")
-            }
+        for b in source.evidenceBlocks {
+            let q = b.quoted ? " [QUOTED]" : ""
+            lines.append("[\(b.id)] (author=\(b.author)\(q)): \(b.text)")
         }
         return lines.joined(separator: "\n")
     }

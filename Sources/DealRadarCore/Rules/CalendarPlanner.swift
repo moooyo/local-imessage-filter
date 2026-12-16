@@ -176,7 +176,7 @@ public enum CalendarPlanner {
                     occurrenceState: occ.effectiveState,
                     airlineEvent: nil,
                     isMuted: false,
-                    remindersEnabled: occ.remindersEnabled
+                    remindersEnabled: occ.remindersEnabled && !occ.requiresEnrollmentVerification
                 )
             )
         }
@@ -280,6 +280,38 @@ public enum CalendarPlanner {
         )
     }
 
+    static func governingTimeZone(for offer: OfferRecord) -> TimeZone {
+        offer.planningRules?.dropSchedule.flatMap { TimeZone(identifier: $0.timezone) }
+            ?? TimeZone(identifier: "Asia/Shanghai")!
+    }
+
+    /// Exclusive upper-bound instant (`fireDate < cutoff`) for a parsed deadline in its governing time zone.
+    static func validityCutoffInstant(for parsed: ParsedDeadline, in governingTimeZone: TimeZone) -> Date? {
+        switch parsed {
+        case .timed(let instant):
+            return instant
+        case .dateOnly(let civil):
+            return civil.addingDays(1).date(in: governingTimeZone.identifier, hour: 0, minute: 0)
+        }
+    }
+
+    /// Earliest applicable exclusive expiry instant from `offer.deadline` and optional `periodKey` bounds,
+    /// evaluated in the offer's governing time zone.
+    static func offerValidityCutoff(for offer: OfferRecord, periodKey: String? = nil) -> Date? {
+        let govTZ = governingTimeZone(for: offer)
+        var cutoffs: [Date] = []
+        if let deadline = offer.deadline.flatMap(parseDeadline),
+           let cutoff = validityCutoffInstant(for: deadline, in: govTZ) {
+            cutoffs.append(cutoff)
+        }
+        if let periodKey,
+           let bounds = periodBounds(for: periodKey),
+           let periodEnd = bounds.end.addingDays(1).date(in: govTZ.identifier, hour: 0, minute: 0) {
+            cutoffs.append(periodEnd)
+        }
+        return cutoffs.min()
+    }
+
     static func civilDate(of date: Date, in timeZone: TimeZone) -> CivilDate {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = timeZone
@@ -289,10 +321,19 @@ public enum CalendarPlanner {
 
     static func periodBounds(for periodKey: String) -> (start: CivilDate, end: CivilDate)? {
         let key = periodKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        // "YYYY-MM"
         let parts = key.split(separator: "-")
-        if parts.count == 2, let year = Int(parts[0]) {
-            if let month = Int(parts[1]), (1...12).contains(month) {
+        // "YYYY-MM-DD" (explicit daily period)
+        if parts.count == 3,
+           parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+           let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]),
+           let monthRange = monthBounds(year: year, month: month),
+           (1...monthRange.end.day).contains(day) {
+            let civil = CivilDate(year: year, month: month, day: day)
+            return (civil, civil)
+        }
+        if parts.count == 2, parts[0].count == 4, let year = Int(parts[0]), (1900...2200).contains(year) {
+            // "YYYY-MM"
+            if parts[1].count == 2, let month = Int(parts[1]), (1...12).contains(month) {
                 return monthBounds(year: year, month: month)
             }
             // "YYYY-Q[1-4]"
@@ -305,12 +346,32 @@ public enum CalendarPlanner {
                 }
                 return (first, last)
             }
+            // "YYYY-W[01-53]" (ISO 8601 week, Monday through Sunday)
+            if parts[1].count == 3, (parts[1].hasPrefix("W") || parts[1].hasPrefix("w")),
+               let week = Int(parts[1].dropFirst()), (1...53).contains(week) {
+                return isoWeekBounds(year: year, week: week)
+            }
         }
         // "YYYY"
         if key.count == 4, let year = Int(key), (1900...2200).contains(year) {
             return (CivilDate(year: year, month: 1, day: 1), CivilDate(year: year, month: 12, day: 31))
         }
         return nil
+    }
+
+    static func isoWeekBounds(year: Int, week: Int) -> (start: CivilDate, end: CivilDate)? {
+        guard (1900...2200).contains(year), (1...53).contains(week) else { return nil }
+        var cal = Calendar(identifier: .iso8601)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let comps = DateComponents(hour: 12, weekday: 2, weekOfYear: week, yearForWeekOfYear: year)
+        guard let monday = cal.date(from: comps) else { return nil }
+        let check = cal.dateComponents([.yearForWeekOfYear, .weekOfYear, .year, .month, .day], from: monday)
+        guard check.yearForWeekOfYear == year, check.weekOfYear == week,
+              let y = check.year, let m = check.month, let d = check.day else {
+            return nil
+        }
+        let start = CivilDate(year: y, month: m, day: d)
+        return (start, start.addingDays(6))
     }
 
     static func monthBounds(year: Int, month: Int) -> (start: CivilDate, end: CivilDate)? {

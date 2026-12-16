@@ -36,6 +36,9 @@ public struct PendingFactItem: Codable, Hashable, Sendable {
     public let fact: FactReadItem
     public let candidateOfferIds: [String]
     public let candidateEntitlementIds: [String]
+    public let candidatePeriodKeys: [String]
+    public let candidateHoldingIds: [String]
+    public let candidateSlots: [String]
     public let createdAt: String
 
     public init(
@@ -43,12 +46,18 @@ public struct PendingFactItem: Codable, Hashable, Sendable {
         fact: FactReadItem,
         candidateOfferIds: [String] = [],
         candidateEntitlementIds: [String] = [],
+        candidatePeriodKeys: [String] = [],
+        candidateHoldingIds: [String] = [],
+        candidateSlots: [String] = [],
         createdAt: String = ISO8601Timestamp.string()
     ) {
         self.id = id
         self.fact = fact
         self.candidateOfferIds = candidateOfferIds
         self.candidateEntitlementIds = candidateEntitlementIds
+        self.candidatePeriodKeys = candidatePeriodKeys
+        self.candidateHoldingIds = candidateHoldingIds
+        self.candidateSlots = candidateSlots
         self.createdAt = createdAt
     }
 }
@@ -74,6 +83,7 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
     public var assetHashesJSON: String
     public var pendingFactsJSON: String
     public var dismissedFactIdsJSON: String
+    public var appliedFactIdsJSON: String
     public var createdAt: String
     public var updatedAt: String
 
@@ -96,6 +106,7 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         case assetHashesJSON = "asset_hashes_json"
         case pendingFactsJSON = "pending_facts_json"
         case dismissedFactIdsJSON = "dismissed_fact_ids_json"
+        case appliedFactIdsJSON = "applied_fact_ids_json"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
@@ -140,6 +151,7 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         self.assetHashesJSON = CoreJSON.encode(assetHashes)
         self.pendingFactsJSON = CoreJSON.encode(pendingFacts)
         self.dismissedFactIdsJSON = CoreJSON.encode(dismissedFactIds)
+        self.appliedFactIdsJSON = "[]"
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -147,6 +159,18 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
     public var blocks: [SourceBlock] {
         get { CoreJSON.decode([SourceBlock].self, from: blocksJSON, default: []) }
         set { blocksJSON = CoreJSON.encode(newValue) }
+    }
+
+    /// Use the same host-assigned anchor for raw text in both inference and validation.
+    public var evidenceBlocks: [SourceBlock] {
+        let stored = blocks
+        guard stored.isEmpty, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return stored }
+        return [SourceBlock(id: "B1", author: senderId ?? "issuer", text: rawText)]
+    }
+
+    var appliedFactIds: Set<String> {
+        get { Set(CoreJSON.decode([String].self, from: appliedFactIdsJSON, default: [])) }
+        set { appliedFactIdsJSON = CoreJSON.encode(newValue.sorted()) }
     }
 
     public var visionCodes: [VisionCodeRegion] {

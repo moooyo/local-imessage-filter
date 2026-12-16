@@ -13,14 +13,122 @@ public struct TrackedOccurrence: Equatable, Hashable, Sendable {
     public var remindersEnabled: Bool { reminderLevel != .off }
     public let reminderLevel: ReminderLevel
     public let requiresFitVerification: Bool
+    public let requiresEnrollmentVerification: Bool
+    public var requiresVerification: Bool { requiresFitVerification || requiresEnrollmentVerification }
     public let label: String
 
     public var offerID: String { identity.offerID }
     public var participationID: String { identity.participationID }
     public var periodKey: String { identity.periodKey }
+
+    public init(
+        identity: OccurrenceIdentity,
+        issuer: String,
+        offerTitle: String,
+        localDate: CivilDate,
+        exactTime: Date?,
+        governingTimeZoneID: String,
+        effectiveState: EnrollmentState,
+        reminderLevel: ReminderLevel,
+        requiresFitVerification: Bool,
+        requiresEnrollmentVerification: Bool = false,
+        label: String
+    ) {
+        self.identity = identity
+        self.issuer = issuer
+        self.offerTitle = offerTitle
+        self.localDate = localDate
+        self.exactTime = exactTime
+        self.governingTimeZoneID = governingTimeZoneID
+        self.effectiveState = effectiveState
+        self.reminderLevel = reminderLevel
+        self.requiresFitVerification = requiresFitVerification
+        self.requiresEnrollmentVerification = requiresEnrollmentVerification
+        self.label = label
+    }
+}
+
+/// Deduplicated, period- and validity-bounded enrollment deadline slot resolved in the offer's governing time zone.
+struct ResolvedEnrollmentSlot: Equatable, Hashable, Sendable {
+    let localDate: CivilDate
+    let exactTime: Date?
+    let slotKey: String
+    let governingTimeZoneID: String
 }
 
 extension CalendarPlanner {
+    // MARK: - Enrollment Deadline Slot Resolution (Reusable by Receipt Matching & Planning)
+
+    /// Enumerates deduplicated, period- and validity-bounded enrollment deadline slots for `offer` in `periodKey`,
+    /// resolved strictly in the offer's governing time zone (never the viewer's device time zone).
+    static func resolvedEnrollmentSlots(
+        for offer: OfferRecord,
+        periodKey: String
+    ) -> [ResolvedEnrollmentSlot] {
+        let planning = offer.planningRules
+        let effectiveMode = planning?.enrollmentMode ?? .unknown
+        if effectiveMode == .auto || effectiveMode == EnrollmentMode.none {
+            return []
+        }
+
+        var rawDeadlines: [String] = []
+        if let first = planning?.enrollmentDeadline { rawDeadlines.append(first) }
+        if let extra = planning?.additionalEnrollmentDeadlines { rawDeadlines.append(contentsOf: extra) }
+        if rawDeadlines.isEmpty, let deadline = offer.deadline { rawDeadlines.append(deadline) }
+        guard !rawDeadlines.isEmpty else { return [] }
+
+        let govTZ = governingTimeZone(for: offer)
+        let pBounds = periodBounds(for: periodKey)
+        let offerValidity = offer.deadline.flatMap(parseDeadline)
+
+        var seenSlotKeys: Set<String> = []
+        var validSlots: [ResolvedEnrollmentSlot] = []
+        for deadlineStr in rawDeadlines {
+            guard let parsed = parseDeadline(deadlineStr) else { continue }
+            let slot: ResolvedEnrollmentSlot
+            switch parsed {
+            case .dateOnly(let civil):
+                slot = ResolvedEnrollmentSlot(
+                    localDate: civil,
+                    exactTime: nil,
+                    slotKey: OccurrenceIdentity.dateSlotKey(civil),
+                    governingTimeZoneID: govTZ.identifier
+                )
+            case .timed(let instant):
+                // A timed slot has the same key on both devices, even when the viewer travels.
+                let parts = dateComponents(of: instant, in: govTZ)
+                slot = ResolvedEnrollmentSlot(
+                    localDate: parts.civil,
+                    exactTime: instant,
+                    slotKey: OccurrenceIdentity.timedSlotKey(parts.civil, hour: parts.hour, minute: parts.minute),
+                    governingTimeZoneID: govTZ.identifier
+                )
+            }
+
+            if let pBounds, slot.localDate < pBounds.start || slot.localDate > pBounds.end { continue }
+            if let offerValidity {
+                switch offerValidity {
+                case .dateOnly(let last):
+                    if slot.localDate > last { continue }
+                case .timed(let last):
+                    if let exact = slot.exactTime {
+                        if exact > last { continue }
+                    } else if slot.localDate > civilDate(of: last, in: govTZ) {
+                        continue
+                    }
+                }
+            }
+            guard seenSlotKeys.insert(slot.slotKey).inserted else { continue }
+            validSlots.append(slot)
+        }
+
+        return validSlots.sorted { lhs, rhs in
+            if lhs.localDate != rhs.localDate { return lhs.localDate < rhs.localDate }
+            if let lt = lhs.exactTime, let rt = rhs.exactTime, lt != rt { return lt < rt }
+            return lhs.slotKey < rhs.slotKey
+        }
+    }
+
     // MARK: - Tracked Campaign Occurrence Expansion
 
     /// Expands tracked campaign occurrences (enrollment windows & timed drops) using stable `OccurrenceIdentity`
@@ -39,8 +147,6 @@ extension CalendarPlanner {
         let offerByID = Dictionary(
             uniqueKeysWithValues: offers.filter { $0.deletedAt == nil }.map { ($0.id, $0) }
         )
-        let startCivil = civilDate(of: startDate, in: localTimeZone)
-        let endCivil = civilDate(of: endDate, in: localTimeZone)
         var results: [TrackedOccurrence] = []
 
         for part in participations {
@@ -53,66 +159,25 @@ extension CalendarPlanner {
             if fitStatus == .ineligible && part.enrollmentState != .enrolled {
                 continue
             }
-            let requiresFitVerification = (fitStatus == .pending && part.enrollmentState != .enrolled)
             let planning = offer.planningRules
+            let effectiveEnrollmentMode = planning?.enrollmentMode ?? .unknown
             let pBounds = periodBounds(for: part.periodKey)
             let offerValidity = offer.deadline.flatMap(parseDeadline)
-            let govTZ = planning?.dropSchedule.flatMap { TimeZone(identifier: $0.timezone) }
-                ?? TimeZone(identifier: "Asia/Shanghai")!
+            let govTZ = governingTimeZone(for: offer)
+            let govStartCivil = civilDate(of: startDate, in: govTZ)
+            let govEndCivil = civilDate(of: endDate, in: govTZ)
 
-            // 1. Enrollment window (independent from timed drops; never created for .auto or .none)
-            var rawDeadlines = planning?.additionalEnrollmentDeadlines ?? []
-            if let first = planning?.enrollmentDeadline { rawDeadlines.append(first) }
-            if rawDeadlines.isEmpty, let deadline = offer.deadline { rawDeadlines.append(deadline) }
-            if planning?.enrollmentMode == .auto || planning?.enrollmentMode == EnrollmentMode.none {
-                rawDeadlines.removeAll()
-            }
-
-            // Filter by period bounds & offer validity and deduplicate before determining whether
-            // this period has multiple independent enrollment windows.
-            var seenSlotKeys: Set<String> = []
-            var validSlots: [(civil: CivilDate, exact: Date?, slotKey: String, tzID: String)] = []
-            for deadlineStr in rawDeadlines {
-                guard let parsed = parseDeadline(deadlineStr) else { continue }
-                let slot: (civil: CivilDate, exact: Date?, slotKey: String, tzID: String)
-                switch parsed {
-                case .dateOnly(let civil):
-                    slot = (civil, nil, OccurrenceIdentity.dateSlotKey(civil), localTimeZone.identifier)
-                case .timed(let instant):
-                    // A timed slot has the same key on both devices, even when the viewer travels.
-                    let parts = dateComponents(of: instant, in: govTZ)
-                    slot = (
-                        parts.civil,
-                        instant,
-                        OccurrenceIdentity.timedSlotKey(parts.civil, hour: parts.hour, minute: parts.minute),
-                        govTZ.identifier
-                    )
-                }
-
-                if let pBounds, slot.civil < pBounds.start || slot.civil > pBounds.end { continue }
-                if let offerValidity {
-                    switch offerValidity {
-                    case .dateOnly(let last):
-                        if slot.civil > last { continue }
-                    case .timed(let last):
-                        if let exact = slot.exact {
-                            if exact > last { continue }
-                        } else if slot.civil > civilDate(of: last, in: govTZ) {
-                            continue
-                        }
-                    }
-                }
-                guard seenSlotKeys.insert(slot.slotKey).inserted else { continue }
-                validSlots.append(slot)
-            }
-
+            // 1. Enrollment windows (independent from timed drops; never created for .auto or .none;
+            // evaluated in the offer's governing time zone and bounded by confirmed period quota).
+            let validSlots = resolvedEnrollmentSlots(for: offer, periodKey: part.periodKey)
             let enrollmentFallback: EnrollmentState = validSlots.count > 1 ? .notEnrolled : part.enrollmentState
+
             for slot in validSlots {
-                if let exact = slot.exact {
+                if let exact = slot.exactTime {
                     guard exact >= startDate && exact <= endDate else { continue }
                 } else {
                     if case .timed(let last) = offerValidity, last < startDate { continue }
-                    guard slot.civil >= startCivil && slot.civil <= endCivil else { continue }
+                    guard slot.localDate >= govStartCivil && slot.localDate <= govEndCivil else { continue }
                 }
                 let identity = OccurrenceIdentity(
                     participationID: part.id,
@@ -121,73 +186,103 @@ extension CalendarPlanner {
                     kind: .enrollmentWindow,
                     slotKey: slot.slotKey
                 )
-                let occState = part.occurrenceState(for: identity)?.status ?? enrollmentFallback
+                let recordedState = part.occurrenceState(for: identity)?.status ?? enrollmentFallback
+                let slotQuotaExhausted = isQuotaExhausted(
+                    for: part,
+                    quota: planning?.periodQuota,
+                    on: slot.localDate,
+                    participations: participations
+                )
+                let occState: EnrollmentState
+                if recordedState != .notEnrolled {
+                    occState = recordedState
+                } else if slotQuotaExhausted {
+                    occState = .skipped
+                } else {
+                    occState = .notEnrolled
+                }
+
+                let requiresFitVerification = (fitStatus == .pending && occState != .enrolled)
+                let requiresEnrollmentVerification = (effectiveEnrollmentMode == .unknown && occState != .enrolled)
+                let label: String
+                if requiresEnrollmentVerification && requiresFitVerification {
+                    label = "核对资格与报名方式"
+                } else if requiresEnrollmentVerification {
+                    label = "核对报名方式"
+                } else if requiresFitVerification {
+                    label = "核对报名截止"
+                } else {
+                    label = "报名截止"
+                }
+
                 if includeInactiveStates || (occState != .skipped && occState != .enrolled) {
                     results.append(
                         TrackedOccurrence(
                             identity: identity,
                             issuer: offer.issuer,
                             offerTitle: offer.title,
-                            localDate: slot.civil,
-                            exactTime: slot.exact,
-                            governingTimeZoneID: slot.tzID,
+                            localDate: slot.localDate,
+                            exactTime: slot.exactTime,
+                            governingTimeZoneID: slot.governingTimeZoneID,
                             effectiveState: occState,
                             reminderLevel: part.reminderLevel,
                             requiresFitVerification: requiresFitVerification,
-                            label: requiresFitVerification ? "核对报名截止" : "报名截止"
+                            requiresEnrollmentVerification: requiresEnrollmentVerification,
+                            label: label
                         )
                     )
                 }
             }
 
-            // 2. Timed drops (strictly bounded by period, offer validity, confirmed quota, and per-occurrence state)
+            // 2. Timed drops (strictly bounded by period, offer validity, per-slot confirmed quota, and per-occurrence state)
             if let drop = planning?.dropSchedule {
-                let quotaExhausted = isQuotaExhausted(
-                    for: part,
-                    quota: planning?.periodQuota,
-                    participations: participations
+                let openings = expandDropOpenings(
+                    drop,
+                    from: startDate,
+                    to: endDate,
+                    periodBounds: pBounds,
+                    offerValidity: offerValidity
                 )
-                if !quotaExhausted || includeInactiveStates {
-                    let openings = expandDropOpenings(
-                        drop,
-                        from: startDate,
-                        to: endDate,
-                        periodBounds: pBounds,
-                        offerValidity: offerValidity
+                for opening in openings {
+                    let identity = OccurrenceIdentity(
+                        participationID: part.id,
+                        offerID: offer.id,
+                        periodKey: part.periodKey,
+                        kind: .timedDrop,
+                        slotKey: OccurrenceIdentity.timedSlotKey(opening.civil, hour: opening.hour, minute: opening.minute)
                     )
-                    for opening in openings {
-                        let identity = OccurrenceIdentity(
-                            participationID: part.id,
-                            offerID: offer.id,
-                            periodKey: part.periodKey,
-                            kind: .timedDrop,
-                            slotKey: OccurrenceIdentity.timedSlotKey(opening.civil, hour: opening.hour, minute: opening.minute)
-                        )
-                        let recordedState = part.occurrenceState(for: identity)?.status
-                        let occState: EnrollmentState
-                        if let recordedState, recordedState != .notEnrolled {
-                            occState = recordedState
-                        } else if quotaExhausted {
-                            occState = .skipped
-                        } else {
-                            occState = recordedState ?? .notEnrolled
-                        }
-                        if includeInactiveStates || (occState != .skipped && occState != .enrolled) {
-                            results.append(
-                                TrackedOccurrence(
-                                    identity: identity,
-                                    issuer: offer.issuer,
-                                    offerTitle: offer.title,
-                                    localDate: opening.civil,
-                                    exactTime: opening.instant,
-                                    governingTimeZoneID: opening.timeZoneID,
-                                    effectiveState: occState,
-                                    reminderLevel: part.reminderLevel,
-                                    requiresFitVerification: requiresFitVerification,
-                                    label: "定时开抢"
-                                )
+                    let openingQuotaExhausted = isQuotaExhausted(
+                        for: part,
+                        quota: planning?.periodQuota,
+                        on: opening.civil,
+                        participations: participations
+                    )
+                    let recordedState = part.occurrenceState(for: identity)?.status
+                    let occState: EnrollmentState
+                    if let recordedState, recordedState != .notEnrolled {
+                        occState = recordedState
+                    } else if openingQuotaExhausted {
+                        occState = .skipped
+                    } else {
+                        occState = recordedState ?? .notEnrolled
+                    }
+                    let requiresFitVerification = (fitStatus == .pending && occState != .enrolled)
+                    if includeInactiveStates || (occState != .skipped && occState != .enrolled) {
+                        results.append(
+                            TrackedOccurrence(
+                                identity: identity,
+                                issuer: offer.issuer,
+                                offerTitle: offer.title,
+                                localDate: opening.civil,
+                                exactTime: opening.instant,
+                                governingTimeZoneID: opening.timeZoneID,
+                                effectiveState: occState,
+                                reminderLevel: part.reminderLevel,
+                                requiresFitVerification: requiresFitVerification,
+                                requiresEnrollmentVerification: false,
+                                label: "定时开抢"
                             )
-                        }
+                        )
                     }
                 }
             }
@@ -200,82 +295,129 @@ extension CalendarPlanner {
         }
     }
 
-    // MARK: - Quota Scoping (Shared with WalletRepository)
+    // MARK: - Quota Scoping (Shared with WalletRepository & Reminders)
 
-    /// Counts distinct confirmed quota uses across all participations relevant to `quota.period`
-    /// within the same `(offerId, subjectHoldingId)` scope as `participation`.
+    private enum QuotaBucket: Hashable {
+        case total
+        case yearly(Int)
+        case quarterly(Int, Int)
+        case monthly(Int, Int)
+        case weekly(isoYear: Int, isoWeek: Int)
+        case daily(CivilDate)
+    }
+
+    /// Counts distinct confirmed quota uses matching the reset bucket for `(participation, quota.period, occurrenceDate)`
+    /// within the same `(offerId, subjectHoldingId)` scope.
+    /// When an undated use belongs to a participation whose `periodKey` is coarser than `quota.period` (e.g., an undated
+    /// use on `"2026-12"` under a `.weekly` or `.daily` quota), it is NOT misattributed to every sub-period.
     static func quotaUseCount(
         for participation: ParticipationRecord,
         quota: PeriodQuota,
+        on occurrenceDate: CivilDate? = nil,
         participations: [ParticipationRecord]
     ) -> Int {
-        var usedIDs = Set(participation.quotaUseIds)
-        for other in participations where other.id != participation.id {
+        let targetBucket: QuotaBucket?
+        if let occurrenceDate {
+            targetBucket = quotaBucket(for: occurrenceDate, period: quota.period)
+        } else {
+            targetBucket = quotaBucket(forPeriodKey: participation.periodKey, period: quota.period)
+        }
+        guard let targetBucket else { return 0 }
+
+        var seenPartIDs: Set<String> = []
+        var candidates: [ParticipationRecord] = []
+        if seenPartIDs.insert(participation.id).inserted {
+            candidates.append(participation)
+        }
+        for other in participations {
             guard other.offerId == participation.offerId,
                   other.subjectHoldingId == participation.subjectHoldingId,
-                  isParticipation(other, inQuotaScopeOf: participation, period: quota.period) else {
+                  seenPartIDs.insert(other.id).inserted else {
                 continue
             }
-            usedIDs.formUnion(other.quotaUseIds)
+            candidates.append(other)
+        }
+
+        var usedIDs: Set<String> = []
+        for candidate in candidates {
+            for useID in candidate.quotaUseIds {
+                if quotaBucket(forUseID: useID, in: candidate, period: quota.period) == targetBucket {
+                    usedIDs.insert(useID)
+                }
+            }
         }
         return usedIDs.count
     }
 
-    /// Returns `true` when `quota` is exhausted for `participation` across all relevant `participations`.
+    /// Returns `true` when `quota` is confirmed exhausted for `(participation, occurrenceDate)` across all relevant `participations`.
     static func isQuotaExhausted(
         for participation: ParticipationRecord,
         quota: PeriodQuota?,
+        on occurrenceDate: CivilDate? = nil,
         participations: [ParticipationRecord]
     ) -> Bool {
         guard let quota else { return false }
-        return quotaUseCount(for: participation, quota: quota, participations: participations) >= max(0, quota.count)
+        return quotaUseCount(
+            for: participation,
+            quota: quota,
+            on: occurrenceDate,
+            participations: participations
+        ) >= max(0, quota.count)
     }
 
-    private static func isParticipation(
-        _ other: ParticipationRecord,
-        inQuotaScopeOf target: ParticipationRecord,
-        period: QuotaPeriod
-    ) -> Bool {
+    private static func quotaBucket(for date: CivilDate, period: QuotaPeriod) -> QuotaBucket {
         switch period {
         case .total:
-            return true
+            return .total
         case .yearly:
-            guard let targetBounds = periodBounds(for: target.periodKey),
-                  let otherBounds = periodBounds(for: other.periodKey),
-                  targetBounds.start.year == targetBounds.end.year,
-                  otherBounds.start.year == otherBounds.end.year else {
-                return other.periodKey == target.periodKey
-            }
-            return otherBounds.start.year == targetBounds.start.year
+            return .yearly(date.year)
         case .quarterly:
-            guard let targetBounds = periodBounds(for: target.periodKey),
-                  let otherBounds = periodBounds(for: other.periodKey),
-                  targetBounds.start.year == targetBounds.end.year,
-                  otherBounds.start.year == otherBounds.end.year else {
-                return other.periodKey == target.periodKey
-            }
-            let targetStartQ = (targetBounds.start.month - 1) / 3
-            let targetEndQ = (targetBounds.end.month - 1) / 3
-            let otherStartQ = (otherBounds.start.month - 1) / 3
-            let otherEndQ = (otherBounds.end.month - 1) / 3
-            guard targetStartQ == targetEndQ, otherStartQ == otherEndQ else {
-                return other.periodKey == target.periodKey
-            }
-            return otherBounds.start.year == targetBounds.start.year && otherStartQ == targetStartQ
+            return .quarterly(date.year, (date.month - 1) / 3 + 1)
         case .monthly:
-            guard let targetBounds = periodBounds(for: target.periodKey),
-                  let otherBounds = periodBounds(for: other.periodKey),
-                  targetBounds.start.year == targetBounds.end.year,
-                  targetBounds.start.month == targetBounds.end.month,
-                  otherBounds.start.year == otherBounds.end.year,
-                  otherBounds.start.month == otherBounds.end.month else {
-                return other.periodKey == target.periodKey
-            }
-            return otherBounds.start.year == targetBounds.start.year
-                && otherBounds.start.month == targetBounds.start.month
-        case .weekly, .daily:
-            return other.periodKey == target.periodKey
+            return .monthly(date.year, date.month)
+        case .weekly:
+            let iso = isoWeek(of: date)
+            return .weekly(isoYear: iso.year, isoWeek: iso.week)
+        case .daily:
+            return .daily(date)
         }
+    }
+
+    private static func quotaBucket(forPeriodKey periodKey: String, period: QuotaPeriod) -> QuotaBucket? {
+        if period == .total { return .total }
+        guard let bounds = periodBounds(for: periodKey) else { return nil }
+        let startBucket = quotaBucket(for: bounds.start, period: period)
+        let endBucket = quotaBucket(for: bounds.end, period: period)
+        return startBucket == endBucket ? startBucket : nil
+    }
+
+    private static func quotaBucket(
+        forUseID useID: String,
+        in participation: ParticipationRecord,
+        period: QuotaPeriod
+    ) -> QuotaBucket? {
+        if period == .total { return .total }
+        if let explicitDate = extractQuotaUseDate(from: useID) {
+            return quotaBucket(for: explicitDate, period: period)
+        }
+        return quotaBucket(forPeriodKey: participation.periodKey, period: period)
+    }
+
+    private static func isoWeek(of date: CivilDate) -> (year: Int, week: Int) {
+        var cal = Calendar(identifier: .iso8601)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        guard let dt = cal.date(from: DateComponents(year: date.year, month: date.month, day: date.day, hour: 12)) else {
+            return (date.year, 1)
+        }
+        let comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: dt)
+        return (comps.yearForWeekOfYear ?? date.year, comps.weekOfYear ?? 1)
+    }
+
+    /// Only interpret the structured prefix written by datedQuotaUseID; action IDs are opaque.
+    static func extractQuotaUseDate(from useID: String) -> CivilDate? {
+        guard useID.dropFirst(10).hasPrefix("::"), let day = CivilDate(isoString: String(useID.prefix(10))),
+              let bounds = monthBounds(year: day.year, month: day.month), day <= bounds.end else { return nil }
+        return day
     }
 
     private static func dateComponents(of date: Date, in timeZone: TimeZone) -> (civil: CivilDate, hour: Int, minute: Int) {
@@ -336,8 +478,10 @@ extension CalendarPlanner {
             results.append(DropOpening(instant: dt, civil: d, hour: drop.hour, minute: drop.minute, timeZoneID: tz.identifier))
 
         case .daily, .weekly, .monthly:
-            // Strict no-fabrication guards (Participation.md / ARCHITECTURE.md):
-            // Never expand nil/empty weekly weekdays into daily, never fabricate day 1 for nil monthly dayOfMonth.
+            // Strict no-fabrication & explicit period-bound guards (Participation.md / ARCHITECTURE.md):
+            // Never expand recurring drops without explicit period bounds, never expand nil/empty weekly
+            // weekdays into daily, and never fabricate day 1 for nil monthly dayOfMonth.
+            guard periodBounds != nil else { return [] }
             if drop.cadence == .weekly {
                 guard let weekdays = drop.weekdays, !weekdays.isEmpty else { return [] }
             }

@@ -79,7 +79,37 @@ public struct PendingActionItem: Equatable, Hashable, Sendable {
     public let isMuted: Bool
     public let remindersEnabled: Bool
     public let requiresFitVerification: Bool
+    public let requiresEnrollmentVerification: Bool
+    public var requiresVerification: Bool { requiresFitVerification || requiresEnrollmentVerification }
     public let airlineEvent: AirlineValidityEvent?
+
+    public init(
+        identity: ActionEventIdentity,
+        section: PendingActionSection,
+        title: String,
+        detail: String,
+        localDate: CivilDate,
+        exactTime: Date?,
+        governingTimeZoneID: String,
+        isMuted: Bool,
+        remindersEnabled: Bool,
+        requiresFitVerification: Bool,
+        requiresEnrollmentVerification: Bool = false,
+        airlineEvent: AirlineValidityEvent?
+    ) {
+        self.identity = identity
+        self.section = section
+        self.title = title
+        self.detail = detail
+        self.localDate = localDate
+        self.exactTime = exactTime
+        self.governingTimeZoneID = governingTimeZoneID
+        self.isMuted = isMuted
+        self.remindersEnabled = remindersEnabled
+        self.requiresFitVerification = requiresFitVerification
+        self.requiresEnrollmentVerification = requiresEnrollmentVerification
+        self.airlineEvent = airlineEvent
+    }
 }
 
 public struct PendingActionSummary: Equatable, Sendable {
@@ -233,13 +263,14 @@ public enum PendingActionPlanner {
 
         // MARK: Section 3 — Tracked Enrollment Deadlines & Timed Drops Within 7 Days
         // Visibility is strictly independent of `participation.reminderLevel` (C10).
+        // Pad expansion end by 1 day so DST transitions never clip a date-only item on `govToday + windowDays`.
         let occurrences = CalendarPlanner.expandTrackedOccurrences(
             offers: offers,
             participations: participations,
             holdings: holdings,
             profile: profile,
             from: now,
-            to: windowEndInstant,
+            to: windowEndInstant.addingTimeInterval(86_400),
             localTimeZone: localTimeZone,
             includeInactiveStates: false
         )
@@ -265,8 +296,9 @@ public enum PendingActionPlanner {
                 exactTime: occ.exactTime,
                 governingTimeZoneID: occ.governingTimeZoneID,
                 isMuted: false,
-                remindersEnabled: occ.remindersEnabled,
+                remindersEnabled: occ.remindersEnabled && !occ.requiresEnrollmentVerification,
                 requiresFitVerification: occ.requiresFitVerification,
+                requiresEnrollmentVerification: occ.requiresEnrollmentVerification,
                 airlineEvent: nil
             )
         }

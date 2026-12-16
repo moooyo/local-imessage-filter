@@ -568,7 +568,8 @@ struct DealRadarCoreKernelTests {
         ]
         // Single-card conjunction: CMB + Visa -> must NOT splice CMB UnionPay + CCB Visa!
         let cmbVisa = FitPredicate(clauses: [SingleCardClause(bank: "招商银行", cardType: .credit, network: .visa)])
-        #expect(FitEvaluator.evaluate(predicate: cmbVisa, holdings: holdings, catalogInitialized: true) == .ineligible)
+        // The bank is represented but a missing product is unknown, not proof of exclusion.
+        #expect(FitEvaluator.evaluate(predicate: cmbVisa, holdings: holdings, catalogInitialized: true) == .pending)
 
         // Missing bank: unknown before init, ineligible after init
         let bocOnly = FitPredicate(clauses: [SingleCardClause(bank: "中国银行", cardType: .credit)])

@@ -66,7 +66,8 @@ public final class LocalSearchEngine: @unchecked Sendable {
         scope: OfferScope = .global,
         holdings: [HoldingRecord] = [],
         catalogInitialized: Bool = false,
-        includeIneligible: Bool = false
+        includeIneligible: Bool = false,
+        now: Date = Date()
     ) -> [SearchHit] {
         let snapshot = lock.withLock { self.index }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -82,7 +83,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
                 holdings: holdings,
                 catalogInitialized: catalogInitialized,
                 includeIneligible: includeIneligible,
-                providerKeys: entry.providerKeys
+                providerKeys: entry.providerKeys, now: now
             ) else { continue }
             if !matchesTokenFilters(
                 entry: entry,
@@ -117,7 +118,8 @@ public final class LocalSearchEngine: @unchecked Sendable {
 
         return hits.sorted { lhs, rhs in
             if lhs.score != rhs.score { return lhs.score > rhs.score }
-            return lhs.offer.publishedAt > rhs.offer.publishedAt
+            let left = FieldClock.key(lhs.offer.publishedAt), right = FieldClock.key(rhs.offer.publishedAt)
+            return left == right ? lhs.offer.id < rhs.offer.id : left > right
         }
     }
 

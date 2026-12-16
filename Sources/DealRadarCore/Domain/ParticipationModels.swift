@@ -108,6 +108,7 @@ public struct ProgressSnapshot: Codable, Hashable, Sendable {
     public let originKey: String?
     public let label: String
     public let value: ScaledQuantity?
+    public let progressKind: ProgressKind
     public let isRemainingGap: Bool
     public let isAchieved: Bool
     public let cutoffDate: CivilDate?
@@ -122,6 +123,7 @@ public struct ProgressSnapshot: Codable, Hashable, Sendable {
         originKey: String? = nil,
         label: String,
         value: ScaledQuantity? = nil,
+        progressKind: ProgressKind? = nil,
         isRemainingGap: Bool = false,
         isAchieved: Bool = false,
         cutoffDate: CivilDate? = nil,
@@ -141,8 +143,19 @@ public struct ProgressSnapshot: Codable, Hashable, Sendable {
         self.originKey = originKey
         self.label = label
         self.value = value
-        self.isRemainingGap = isRemainingGap
-        self.isAchieved = isAchieved
+        let resolvedKind: ProgressKind
+        if let progressKind {
+            resolvedKind = progressKind
+        } else if isAchieved {
+            resolvedKind = .achieved
+        } else if isRemainingGap {
+            resolvedKind = .remainingGap
+        } else {
+            resolvedKind = .total
+        }
+        self.progressKind = resolvedKind
+        self.isRemainingGap = isRemainingGap || resolvedKind == .remainingGap
+        self.isAchieved = isAchieved || resolvedKind == .achieved
         self.cutoffDate = cutoffDate
         self.origin = origin
         self.sourceId = sourceId
@@ -287,6 +300,14 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
     public var quotaUseIds: [String] {
         get { CoreJSON.decode([String].self, from: quotaUseIdsJSON, default: []) }
         set { quotaUseIdsJSON = CoreJSON.encode(Array(Set(newValue)).sorted()) }
+    }
+
+    /// Formats a quota use identifier with an explicit civil date (`YYYY-MM-DD::actionId`)
+    /// so sub-period quotas (daily/weekly) can be scoped using existing `quota_use_ids_json`.
+    public static func datedQuotaUseID(_ actionId: String, on date: CivilDate) -> String {
+        let trimmed = actionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "\(date.isoString)::"
+        return trimmed.hasPrefix(prefix) ? trimmed : "\(prefix)\(trimmed)"
     }
 
     public var logs: [ProgressSnapshot] {

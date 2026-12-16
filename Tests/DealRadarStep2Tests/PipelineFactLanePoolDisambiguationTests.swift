@@ -86,7 +86,6 @@ struct PipelineFactLanePoolDisambiguationTests {
 
             let orchestrator = PipelineOrchestrator(
                 offerRepository: offerRepo,
-                walletRepository: walletRepo,
                 sourceRepository: sourceRepo,
                 attachmentStore: attachStore,
                 transport: transport
@@ -197,7 +196,6 @@ struct PipelineFactLanePoolDisambiguationTests {
 
         let orchestrator = PipelineOrchestrator(
             offerRepository: offerRepo,
-            walletRepository: walletRepo,
             sourceRepository: sourceRepo,
             attachmentStore: attachStore,
             transport: transport
@@ -285,7 +283,6 @@ struct PipelineFactLanePoolDisambiguationTests {
 
         let orchestrator = PipelineOrchestrator(
             offerRepository: offerRepo,
-            walletRepository: walletRepo,
             sourceRepository: sourceRepo,
             attachmentStore: attachStore,
             transport: transport

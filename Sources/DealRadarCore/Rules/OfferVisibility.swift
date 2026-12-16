@@ -9,31 +9,40 @@ public enum OfferScope: Sendable {
 public enum OfferVisibility {
     public static func includes(
         _ offer: OfferRecord, scope: OfferScope, holdings: [HoldingRecord],
-        catalogInitialized: Bool, includeIneligible: Bool = false
+        catalogInitialized: Bool, includeIneligible: Bool = false, now: Date = Date()
     ) -> Bool {
         includes(
             offer, scope: scope, holdings: holdings,
             catalogInitialized: catalogInitialized,
             includeIneligible: includeIneligible,
-            providerKeys: nil
+            providerKeys: nil, now: now
         )
     }
 
     static func includes(
         _ offer: OfferRecord, scope: OfferScope, holdings: [HoldingRecord],
         catalogInitialized: Bool, includeIneligible: Bool = false,
-        providerKeys: Set<String>?
+        providerKeys: Set<String>?, now: Date
     ) -> Bool {
         guard offer.deletedAt == nil else { return false }
         guard offer.isDismissed == (scope == .dismissed) else { return false }
         switch scope {
         case .global, .dismissed: return true
-        case .favorites: return offer.isFavorite
+        case .favorites: return offer.isFavorite && !hasEnded(offer, now: now)
         case .discovery:
-            guard isAssociated(offer, holdings: holdings, providerKeys: providerKeys) else { return false }
+            guard !hasEnded(offer, now: now), isAssociated(offer, holdings: holdings, providerKeys: providerKeys) else { return false }
             return includeIneligible || FitEvaluator.evaluate(
                 offer: offer, holdings: holdings, catalogInitialized: catalogInitialized
             ) != .ineligible
+        }
+    }
+
+    private static func hasEnded(_ offer: OfferRecord, now: Date) -> Bool {
+        guard let raw = offer.deadline, let deadline = CalendarPlanner.parseDeadline(raw) else { return false }
+        switch deadline {
+        case .timed(let date): return date <= now
+        case .dateOnly(let day):
+            return day < CalendarPlanner.civilDate(of: now, in: CalendarPlanner.governingTimeZone(for: offer))
         }
     }
 

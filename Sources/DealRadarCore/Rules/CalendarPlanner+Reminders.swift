@@ -215,6 +215,9 @@ extension CalendarPlanner {
             includeInactiveStates: false
         )
 
+        let offerByID = Dictionary(
+            uniqueKeysWithValues: offers.filter { $0.deletedAt == nil }.map { ($0.id, $0) }
+        )
         var ruleFireDatesByParticipation: [String: [Date]] = [:]
 
         for occ in occurrences where occ.remindersEnabled {
@@ -222,6 +225,8 @@ extension CalendarPlanner {
 
             switch occ.identity.kind {
             case .enrollmentWindow, .campaignDeadline:
+                // Unknown enrollment mechanisms prompt verification instead of scheduling a mandatory signup alert.
+                guard !occ.requiresEnrollmentVerification else { continue }
                 // C4: Only timed drops support must_grab; enrollment/deadline reminders always follow primary device.
                 guard isPrimary else { continue }
                 let generated: [ScheduledReminder]
@@ -241,6 +246,7 @@ extension CalendarPlanner {
                     )
                 } else {
                     // C3: Date-only deadlines use designated daytime reminder hour; NEVER fabricate 18:00 or 1h lead.
+                    let offerCutoff = offerByID[occ.offerID].flatMap { offerValidityCutoff(for: $0, periodKey: occ.periodKey) }
                     generated = makeDateOnlyLeadReminders(
                         eventIdentity: eventID,
                         title: "\(occ.issuer) · \(occ.offerTitle)",
@@ -249,6 +255,7 @@ extension CalendarPlanner {
                         dayLeads: [("1d", 1)],
                         daytimeHour: daytimeHour,
                         governingTimeZoneID: occ.governingTimeZoneID,
+                        maxDeadline: offerCutoff,
                         profile: profile,
                         now: now,
                         horizonEnd: horizonEnd,
@@ -299,9 +306,6 @@ extension CalendarPlanner {
 
         // MARK: Trigger 5 — Offline iPhone Personal Reminder Times (C3, deduplicated against Mac rule plans)
         if isPrimary {
-            let offerByID = Dictionary(
-                uniqueKeysWithValues: offers.filter { $0.deletedAt == nil }.map { ($0.id, $0) }
-            )
             for part in participations {
                 guard part.trackingEnabled else { continue }
                 guard part.enrollmentState != .skipped else { continue }
@@ -310,6 +314,12 @@ extension CalendarPlanner {
 
                 let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
                 if fitStatus == .ineligible && part.enrollmentState != .enrolled {
+                    continue
+                }
+
+                let govTZ = governingTimeZone(for: offer)
+                let effectiveCutoff = offerValidityCutoff(for: offer, periodKey: part.periodKey)
+                if let effectiveCutoff, now >= effectiveCutoff {
                     continue
                 }
 
@@ -339,12 +349,21 @@ extension CalendarPlanner {
                     }
                     guard let finalFire = adjustOrdinaryReminderForQuietHours(
                         fireDate: rawFire,
-                        deadline: nil,
+                        deadline: effectiveCutoff,
                         profile: profile,
                         localTimeZone: localTimeZone
                     ),
                     PersonalReminderTime.isValidFutureInstant(fireDate: finalFire, now: now, timeZoneIdentifier: pr.timeZone),
                     finalFire <= horizonEnd else {
+                        continue
+                    }
+                    let fireCivil = civilDate(of: finalFire, in: govTZ)
+                    if isQuotaExhausted(
+                        for: part,
+                        quota: offer.planningRules?.periodQuota,
+                        on: fireCivil,
+                        participations: participations
+                    ) {
                         continue
                     }
                     // Deduplicate against final (post-quiet-hour) rule fire times within 10 minutes
@@ -419,13 +438,21 @@ extension CalendarPlanner {
         dayLeads: [(String, Int)],
         daytimeHour: Int,
         governingTimeZoneID: String,
+        maxDeadline: Date? = nil,
         profile: UserProfileRecord,
         now: Date,
         horizonEnd: Date,
         localTimeZone: TimeZone
     ) -> [ScheduledReminder] {
-        // Business validity ends at the end of `localDate` in the governing zone.
-        let endOfValidityDay = localDate.addingDays(1).date(in: governingTimeZoneID, hour: 0, minute: 0)
+        // Business validity ends at the end of `localDate` in the governing zone (clamped by any tighter offer cutoff).
+        let endOfDay = localDate.addingDays(1).date(in: governingTimeZoneID, hour: 0, minute: 0)
+        let endOfValidityDay: Date?
+        switch (endOfDay, maxDeadline) {
+        case (let a?, let b?): endOfValidityDay = min(a, b)
+        case (let a?, nil): endOfValidityDay = a
+        case (nil, let b?): endOfValidityDay = b
+        case (nil, nil): endOfValidityDay = nil
+        }
         var out: [ScheduledReminder] = []
 
         for (label, daysBefore) in dayLeads {
@@ -559,12 +586,16 @@ extension CalendarPlanner {
     }
 
     /// Defers ordinary reminders inside quiet hours to `quietEndHour:00` only if still before `deadline`.
+    /// Also rejects any raw fire date already at or after `deadline`.
     private static func adjustOrdinaryReminderForQuietHours(
         fireDate: Date,
         deadline: Date?,
         profile: UserProfileRecord,
         localTimeZone: TimeZone
     ) -> Date? {
+        if let deadline, fireDate >= deadline {
+            return nil
+        }
         guard isInQuietHours(fireDate, profile: profile, localTimeZone: localTimeZone) else {
             return fireDate
         }

@@ -169,6 +169,44 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
     }
 }
 
+/// Structured reward metadata persisted in `entitlements.metadata_json` for non-airline entitlements.
+public struct RewardMetadata: Codable, Hashable, Sendable {
+    public var rewardKind: RewardKind?
+    public var amountMinorUnits: Int64?
+    public var amountUnit: MeasureUnit?
+    /// Non-authoritative estimated payout date (never schedules D+1/D+8 overdue checks).
+    public var estimatedPayoutDate: String?
+    /// IDs of later-stage entitlements that closed/fulfilled this claimable or promised stage.
+    public var fulfilledByIds: [String]?
+    /// IDs of prior claimable/promised entitlements closed/fulfilled by this entitlement.
+    public var fulfillsIds: [String]?
+
+    public init(
+        rewardKind: RewardKind? = nil,
+        amountMinorUnits: Int64? = nil,
+        amountUnit: MeasureUnit? = nil,
+        estimatedPayoutDate: String? = nil,
+        fulfilledByIds: [String]? = nil,
+        fulfillsIds: [String]? = nil
+    ) {
+        self.rewardKind = rewardKind
+        self.amountMinorUnits = amountMinorUnits
+        self.amountUnit = amountUnit
+        self.estimatedPayoutDate = estimatedPayoutDate
+        self.fulfilledByIds = fulfilledByIds.flatMap { $0.isEmpty ? nil : Array(Set($0)).sorted() }
+        self.fulfillsIds = fulfillsIds.flatMap { $0.isEmpty ? nil : Array(Set($0)).sorted() }
+    }
+
+    public var isEmpty: Bool {
+        rewardKind == nil
+            && amountMinorUnits == nil
+            && amountUnit == nil
+            && estimatedPayoutDate == nil
+            && (fulfilledByIds ?? []).isEmpty
+            && (fulfillsIds ?? []).isEmpty
+    }
+}
+
 // MARK: - EntitlementRecord (GRDB Table: entitlements)
 
 public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, PersistableRecord {
@@ -258,6 +296,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         expectedPayoutDeadline: String? = nil,
         buckets: [EntitlementBucket] = [],
         airlineMetadata: AirlineMetadata? = nil,
+        rewardMetadata: RewardMetadata? = nil,
         logs: [EntitlementLogEntry] = [],
         state: EntitlementState = .available,
         muted: Bool = false,
@@ -294,7 +333,13 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         self.expiresAt = expiresAt
         self.expectedPayoutDeadline = expectedPayoutDeadline
         self.bucketsJSON = CoreJSON.encode(buckets)
-        self.metadataJSON = airlineMetadata.map { CoreJSON.encode($0) } ?? "{}"
+        if let airlineMetadata {
+            self.metadataJSON = CoreJSON.encode(airlineMetadata)
+        } else if let rewardMetadata, !rewardMetadata.isEmpty {
+            self.metadataJSON = CoreJSON.encode(rewardMetadata)
+        } else {
+            self.metadataJSON = "{}"
+        }
         self.logsJSON = CoreJSON.encode(logs)
         self.state = state
         self.muted = muted
@@ -328,6 +373,27 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         set { metadataJSON = CoreJSON.encode(newValue) }
     }
 
+    public var rewardMetadata: RewardMetadata {
+        get {
+            guard family != .pointsMilesAccount else { return RewardMetadata() }
+            return CoreJSON.decode(RewardMetadata.self, from: metadataJSON, default: RewardMetadata())
+        }
+        set {
+            guard family != .pointsMilesAccount else { return }
+            metadataJSON = newValue.isEmpty ? "{}" : CoreJSON.encode(newValue)
+        }
+    }
+
+    /// True when this record represents a settled historical cash credit rather than a redeemable voucher.
+    public var isCashCredit: Bool {
+        state == .credited || rewardMetadata.rewardKind == .cashCredit
+    }
+
+    /// True when this record is an active, redeemable wallet voucher instance.
+    public var isRedeemableVoucher: Bool {
+        deletedAt == nil && family == .voucherInstance && state == .available && !isCashCredit
+    }
+
     // Preserve both replicas' action IDs so each undo targets only its own observation.
     // A single voucher has one economic effect even if both devices observed its use.
     var ledger: [EntitlementLogEntry] {
@@ -356,7 +422,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     }
 
     mutating func reconcileVoucherState() {
-        guard family == .voucherInstance, state == .used || state == .available else { return }
+        guard family == .voucherInstance, !isCashCredit, state == .used || state == .available else { return }
         let uses = ledger.filter { $0.kind == .use }
         guard !uses.isEmpty else { return }
         state = uses.contains { $0.deletedAt == nil } ? .used : .available

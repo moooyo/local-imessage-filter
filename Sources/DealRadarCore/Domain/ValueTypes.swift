@@ -385,6 +385,8 @@ public enum EntitlementState: String, Codable, Hashable, CaseIterable, Sendable 
     case available
     case used
     case expired
+    case fulfilled
+    case credited
 }
 
 public enum PrimaryReminderDevice: String, Codable, Hashable, CaseIterable, Sendable {

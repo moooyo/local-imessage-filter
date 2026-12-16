@@ -6,7 +6,7 @@ public enum DiscoverCodec {
     public static let systemPrompt = """
     你负责从授权素材中发现所有明确的、具有正向收益的新优惠机会（通过报名、申卡、消费、领取或使用获得额外返现、立减、券、积分/里程或赠品）。
     严格遵守以下规则：
-    1. 不按行业、个人兴趣或持卡资格过滤；通读全文，包括标题、正文、注释和文末总则。
+    1. 不按行业、个人兴趣或持卡资格过滤；通读全文，包括标题、正文、注释和文末总则；若附带海报图片，同样完整阅读图片中的标题、规则、门槛、日期与小字。
     2. 必须使用中文输出，保留原文关键主体、门槛、金额/比例、限定词（如“最高”“有机会抽”“首月免费”“第二杯半价”“仅限白金卡”）和区分性时间窗口；不要翻译成英文，不要编造事实。
     3. 拆分与合并粒度：
        - 两个可独立参与的任务（如“加油返5%”和“外卖返2%”），即使共享同一个上限，也必须拆成数组中的两条，并在各自描述中保留“共享60元上限”（绝不写成两个独立上限）。
@@ -56,24 +56,62 @@ public enum DiscoverCodec {
 
     public static func discover(
         source: SourceRecord,
+        posterImages: [PosterImageMaterial] = [],
         transport: any AIInferenceTransport
     ) async throws -> [DiscoverCard] {
-        let userText = OMLXClient.formatSourceInput(source)
-        let req = AIChatRequest(
-            systemPrompt: systemPrompt,
-            userContent: .text(userText),
-            jsonSchema: schemaJSON,
-            schemaName: "discover_offers",
-            thinkingBudget: nil,
-            maxTokens: 1024
-        )
-        let resp = try await transport.send(req)
+        let baseText = OMLXClient.formatSourceInput(source)
+        if posterImages.isEmpty {
+            let req = AIChatRequest(
+                systemPrompt: systemPrompt,
+                userContent: .text(baseText),
+                jsonSchema: schemaJSON,
+                schemaName: "discover_offers",
+                thinkingBudget: nil,
+                maxTokens: 1024
+            )
+            let resp = try await transport.send(req)
+            return try decodeValidatedCards(from: resp)
+        }
+
+        // Deliver every attached poster image to the extractor so pure-image, delayed-attachment,
+        // and multi-image sources never lose visual offer material.
+        var merged: [DiscoverCard] = []
+        var seen: Set<DiscoverCard> = []
+        let total = posterImages.count
+        for (index, poster) in posterImages.enumerated() {
+            let imageText = """
+            \(baseText)
+            posterAttachment: \(index + 1)/\(total) (\(poster.filename))
+            请结合上述文本与附带海报图片内容，提取所有明确正收益的独立优惠。若文本为空，请直接从海报图片中提取优惠。
+            """
+            let normalizedImage = VisionPosterAnalyzer.pngEncodedImageData(from: poster.imageData)
+            let req = AIChatRequest(
+                systemPrompt: systemPrompt,
+                userContent: .multimodalImageAndText(
+                    imageBase64PNG: normalizedImage.base64EncodedString(),
+                    text: imageText
+                ),
+                jsonSchema: schemaJSON,
+                schemaName: "discover_offers",
+                thinkingBudget: nil,
+                maxTokens: 1024
+            )
+            let resp = try await transport.send(req)
+            let cards = try decodeValidatedCards(from: resp)
+            for card in cards where seen.insert(card).inserted {
+                merged.append(card)
+            }
+        }
+        return merged
+    }
+
+    private static func decodeValidatedCards(from resp: AIChatResponse) throws -> [DiscoverCard] {
         guard resp.finishReason == "stop" else {
             throw OMLXClientError.truncatedResponse(finishReason: resp.finishReason)
         }
         let data = try OMLXClient.extractJSONData(from: resp.content)
         let decoded = try JSONDecoder().decode([DiscoverCard].self, from: data)
-        // Validate non-blank required fields before publication
+        // Validate non-blank required fields before publication.
         for card in decoded {
             guard !card.issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !card.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

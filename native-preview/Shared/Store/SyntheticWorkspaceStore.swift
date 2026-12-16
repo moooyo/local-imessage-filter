@@ -46,7 +46,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             keys.compactMap { key in
                 guard let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) else { return nil }
                 let count = offers.filter {
-                    OfferVisibility.includes($0, scope: .global, holdings: holdings, catalogInitialized: profile.catalogInitialized)
+                    OfferVisibility.includes($0, scope: .discovery, holdings: holdings, catalogInitialized: profile.catalogInitialized, now: previewInstant)
                         && IssuerRegistry.canonicalKey(for: $0.issuer) == key
                 }.count
                 return InstitutionSidebarItem(key: known.key, name: known.canonicalName, domain: known.domain, offerCount: count)
@@ -70,7 +70,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
 
         return searchEngine.search(
             query: searchQuery, tokens: tokens, scope: scope == .favorites ? .favorites : .discovery,
-            holdings: holdings, catalogInitialized: profile.catalogInitialized, includeIneligible: includeIneligible
+            holdings: holdings, catalogInitialized: profile.catalogInitialized, includeIneligible: includeIneligible, now: previewInstant
         ).map { hit in
             let offer = hit.offer
             let meta = catalog.offerMeta[offer.id]
@@ -361,20 +361,19 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
                   let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
                 throw WorkspaceWriteError.recordNotFound("所选活动不可用。")
             }
-            let existing = activeParticipation(for: offerId)
-            let periodKey = pending.fact.period ?? existing?.periodKey ?? catalog.offerMeta[offerId]?.periodKey ?? "2026-12"
-            let holdingId = existing?.subjectHoldingId ?? matchedHoldingId(for: offer)
+            guard let periodKey = pending.fact.period else {
+                throw WorkspaceWriteError.staleState("请先核对回执期次。")
+            }
+            let matches = participations.filter { $0.offerId == offerId && $0.periodKey == periodKey }
+            guard matches.count <= 1 else { throw WorkspaceWriteError.staleState("请先核对回执对应的卡片。") }
+            let existing = matches.first
             do {
-                try walletRepo.recordOfficialEnrollment(
-                    offerId: offerId, periodKey: periodKey, subjectHoldingId: holdingId, sourceId: source.id, now: now
+                let undo = try sourceRepo.confirmPendingEnrollment(
+                    sourceId: source.id, pending: pending, offer: offer, periodKey: periodKey,
+                    holdingID: existing?.subjectHoldingId, basedOn: existing, now: now
                 )
-                try sourceRepo.removeCampaignFact(sourceId: source.id, pendingFactId: receiptId, now: now)
+                effect = .boundOffer(undo)
             } catch { throw mapCoreError(error, defaultMessage: "回执归属失败。") }
-            effect = .boundOffer(
-                offerId: offerId, periodKey: periodKey, subjectHoldingId: holdingId,
-                createdParticipation: existing == nil,
-                previousEnrollmentState: existing?.enrollmentState, previousTrackingEnabled: existing?.trackingEnabled
-            )
             message = "已将回执归属到「\(offer.title)」"
 
         case .applySharedPoolUsage(let entitlementId):
@@ -500,8 +499,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         return (updated, TargetedUndoToken(kind: .entitlementUse(entitlementId: entitlementId, logEntryId: entry.id)))
     }
 
-    /// Preview-only scoped undo for Mac receipt actions: delegates shared-pool receipts to real
-    /// `ReceiptConfirmationService` and rolls back synthetic ambiguous enrollment via real Core commands.
+    /// Delegate scoped receipt undo to the same kernel as confirmation.
     private func undoReceiptEffect(
         sourceId: String, pendingFact: PendingFactItem, effect: ReceiptAppliedEffect, now: String
     ) -> Bool {
@@ -513,21 +511,8 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             return !result.wasNoOp
         case .ignoredCampaignFact:
             return (try? sourceRepo.queueCampaignFact(sourceId: sourceId, item: pendingFact, now: now)) != nil
-        case .boundOffer(let offerId, let periodKey, let holdingId, let created, let prevEnroll, let prevTrack):
-            do {
-                if created {
-                    try walletRepo.confirmEnrollment(
-                        offerId: offerId, periodKey: periodKey, subjectHoldingId: holdingId, state: .notEnrolled, now: now
-                    )
-                    try walletRepo.stopTracking(offerId: offerId, now: now)
-                } else if prevTrack == true, let prev = prevEnroll {
-                    try walletRepo.confirmEnrollment(
-                        offerId: offerId, periodKey: periodKey, subjectHoldingId: holdingId, state: prev, now: now
-                    )
-                }
-                try sourceRepo.queueCampaignFact(sourceId: sourceId, item: pendingFact, now: now)
-                return true
-            } catch { return false }
+        case .boundOffer(let handle):
+            return (try? sourceRepo.undoPendingEnrollment(handle, now: now)) != nil
         }
     }
 
