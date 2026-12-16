@@ -446,15 +446,12 @@ const initial = () => ({
   complete: true,
   receipts: true,
   paused: false,
-  sync: true,
-  primary: 0,
   quiet: true,
   newCount: true,
   unlocked: false,
   changed: false,
 });
-const session = (phone) => ({
-  phone,
+const session = () => ({
   space: 0,
   org: "",
   scope: 0,
@@ -470,12 +467,9 @@ const session = (phone) => ({
   airKey: "",
   airDate: "",
   airKind: "",
-  formBase: null,
   panels: [],
   term: "",
   articleScroll: 0,
-  tall: false,
-  deferArrival: false,
   wallet: 0,
   status: 0,
   selected: "market",
@@ -488,7 +482,6 @@ const session = (phone) => ({
   query: "",
   global: false,
   expanded: false,
-  offline: false,
   warning: true,
   scroll: 0,
   showSide: true,
@@ -496,15 +489,12 @@ const session = (phone) => ({
   last: null,
 });
 let db = initial(),
-  mac = session(false),
-  phone = session(true),
+  mac = session(),
   scenario = "normal",
-  layout = innerWidth < 810 ? 2 : 0,
+  layout = innerWidth < 810 ? 1 : 0,
   night = false,
   contrast = false,
   larger = false,
-  current = mac,
-  detached,
   seq = 0;
 const orgName = (x) => issuers[x.bank] + (x.other ? " × " + issuers[x.other] : "");
 const fitOf = (id) => db.fit[id] ?? offers[id].fit;
@@ -578,7 +568,6 @@ function discoverList(d, expanded = false) {
   const result = db.order.filter((id) => {
     const x = offers[id];
     return (
-      !(d.deferArrival && id === "cinema") &&
       !hidden(id) &&
       !x.unrelated &&
       facetMatch(x, id, d.facets) &&
@@ -716,7 +705,7 @@ function walletList(d) {
 function pending(d) {
   if (db.empty) return [];
   const result = [];
-  if (!d.phone && db.receipts)
+  if (db.receipts)
     result.push([0, "cmb", "报名回执归属待确认", "2 个候选 · 12 月期", "bind", "核对"]);
   if (!db.claim)
     result.push([1, "ccb", "¥25 咖啡礼领取资格", "明天 18:00 领取截止", "direct:2:claim", "查看"]);

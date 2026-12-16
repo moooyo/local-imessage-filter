@@ -326,15 +326,6 @@ function calendarEventSub(e) {
   return `${label} · ${x.period}`;
 }
 
-// Break 4-char CJK event labels into balanced 2-line cells on iPhone instead of truncating to cryptic 2-char prefixes.
-function phoneCalendarLabel(label) {
-  if (label.length <= 3) return label;
-  if (/^\p{Script=Han}{4}$/u.test(label)) return `${label.slice(0, 2)}\n${label.slice(2)}`;
-  const monthSplit = label.match(/^(\d{1,2}\s*月)(.+)$/);
-  if (monthSplit) return `${monthSplit[1]}\n${monthSplit[2]}`;
-  return label;
-}
-
 function calendarDayAriaLabel(year, month, day, isToday, dayEvents) {
   const weekday = CAL_WEEKDAYS[new Date(year, month - 1, day).getDay()];
   const parts = [`${year} 年 ${month} 月 ${day} 日`, weekday];
@@ -368,14 +359,7 @@ function calendar(d) {
     let badge = "";
     if (first) {
       const isInfo = dayEvents.every((ev) => ev[2] === "预计发放");
-      const text =
-        dayEvents.length > 1
-          ? d.phone
-            ? `${dayEvents.length} 项`
-            : `${first[2]} +${dayEvents.length - 1}`
-          : d.phone
-            ? phoneCalendarLabel(first[2])
-            : first[2];
+      const text = dayEvents.length > 1 ? `${first[2]} +${dayEvents.length - 1}` : first[2];
       badge = `<span class="${isInfo ? "infoDay" : ""}">${esc(text)}</span>`;
     }
     const cls = `${isActive ? "chosen " : ""}${isToday ? "today" : ""}`;
@@ -570,13 +554,12 @@ function reminderSheet(d, id) {
     const personalNote = db.personal[id]
       ? `<div class="callout">我的核对提醒 · ${esc(db.personal[id].replace("T", " "))}${level === "关" ? "（当前已关闭）" : "（仅个人核对，不含官方报名提醒）"}</div>`
       : "";
-    const personalBox = d.phone
-      ? `<label class="input">我的核对提醒时间（独立于官方规则）<input id="personal" type="datetime-local" min="${DEMO_MIN_PERSONAL}" value="${esc(db.personal[id] || "")}" autocomplete="off"></label>` +
-        helpText(
-          `示例当前时间 ${DEMO_NOW_LABEL}（北京时间），需晚于当前时间。资格未确认前仅可设个人核对提醒。`,
-        ) +
-        primary("personal:" + id, "保存个人核对时间")
-      : "";
+    const personalBox =
+      `<label class="input">我的核对提醒时间（独立于官方规则）<input id="personal" type="datetime-local" min="${DEMO_MIN_PERSONAL}" value="${esc(db.personal[id] || "")}" autocomplete="off"></label>` +
+      helpText(
+        `示例当前时间 ${DEMO_NOW_LABEL}（北京时间），需晚于当前时间。资格未确认前仅可设个人核对提醒。`,
+      ) +
+      primary("personal:" + id, "保存个人核对时间");
     return (
       `<h3>${esc(x.name)}</h3>` +
       helpText(`${x.period} · ${x.when}`) +
@@ -635,15 +618,14 @@ function reminderSheet(d, id) {
 
   const plan = db.personal[id] ? `我的提醒 · ${esc(db.personal[id].replace("T", " "))}（已启用）` : autoPlan;
   const deviceLine =
-    level === "必抢" ? "Mac 和 iPhone 各自安排" : `主设备 · ${["自动", "iPhone", "Mac", "两端"][db.primary]}`;
-  const personalBox =
-    d.phone && available
-      ? `<label class="input">我的提醒时间（独立于官方规则）<input id="personal" type="datetime-local" min="${DEMO_MIN_PERSONAL}" value="${esc(db.personal[id] || "")}" autocomplete="off"></label>` +
-        helpText(
-          `示例当前时间 ${DEMO_NOW_LABEL}（北京时间），需晚于当前时间。保存将启用个人提醒；离线也能先保存，同步后同一动作不重复提醒。`,
-        ) +
-        primary("personal:" + id, "保存并开启提醒")
-      : "";
+    level === "必抢" ? "Mac 时效提醒 · 免打扰期间按时提醒" : "Mac 本地通知 · 遵守免打扰时段";
+  const personalBox = available
+    ? `<label class="input">我的提醒时间（独立于官方规则）<input id="personal" type="datetime-local" min="${DEMO_MIN_PERSONAL}" value="${esc(db.personal[id] || "")}" autocomplete="off"></label>` +
+      helpText(
+        `示例当前时间 ${DEMO_NOW_LABEL}（北京时间），需晚于当前时间。保存将启用个人提醒，不修改官方规则时间。`,
+      ) +
+      primary("personal:" + id, "保存并开启提醒")
+    : "";
 
   return (
     `<h3>${esc(x.name)}</h3>` +

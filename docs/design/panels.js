@@ -129,58 +129,45 @@ function pendingSheet(d) {
       .join("") + helpText("角标只计算行动项。关闭提醒或静音，不会移除待办。")
   );
 }
-function settings(d) {
+function settings() {
   return (
     stack(
-      (d.phone
-        ? ""
-        : line("health", "list", "运行中心", db.paused ? "已暂停" : "采集、识别及任务状态") +
-          line("sources", "note", "数据源与本机模型", "信息、wx-db、oMLX") +
-          line("reprocess", "reset", "重新分析", "单条或按日期范围")) +
+      line("health", "list", "运行中心", db.paused ? "已暂停" : "采集、识别及任务状态") +
+        line("sources", "note", "数据源与本机模型", "信息、wx-db、oMLX") +
+        line("reprocess", "reset", "重新分析", "单条或按日期范围") +
         line("notification", "bell", "提醒与免打扰", db.quiet ? "23:00–08:00" : "免打扰已关") +
-        line("sync", "cloud", "iCloud 同步", db.sync ? "已开启" : "已关闭") +
         line("manage", "cards", "卡包资料", "卡片、账户、初始录入") +
         line("hidden", "eye", "不感兴趣", `${db.hidden.length} 条已隐藏`) +
         line("trash", "trash", "回收站", "保留 30 天") +
-        line("setup", "layers", d.phone ? "连接设备" : "首次使用引导", "演示初始化流程"),
+        line("setup", "layers", "首次使用引导", "演示初始化流程"),
     ) + helpText("设置仅在本次预览中生效。")
   );
 }
-function health(d) {
+function health() {
   const status = (title, t, failed = false) => kv(title, tag(t, failed ? "warm" : "positive"));
   return (
-    `<h3>${d.phone ? "此 iPhone" : "Mac 运行中心"}</h3>` +
-    (!d.phone
-      ? status("短信权限", scenario === "permission" ? "未授权" : "已授权", scenario === "permission") +
-        status(
-          "本机识别",
-          scenario === "model" ? "离线" : db.paused ? "暂停" : "就绪",
-          scenario === "model" || db.paused,
-        ) +
-        kv(
-          "实时采集",
-          scenario === "empty" ? "待配置" : scenario === "permission" ? "等待授权" : "10:03 已读取",
-        ) +
-        kv(
-          "历史扫描",
-          scenario === "empty" ? "尚未开始" : scenario === "scan" ? "短信 126 / 480 · 海报 8 / 32" : "已完成",
-        )
-      : "") +
+    "<h3>Mac 运行中心</h3>" +
+    status("短信权限", scenario === "permission" ? "未授权" : "已授权", scenario === "permission") +
     status(
-      "同步",
-      scenario === "sync" ? "暂不可用" : d.offline ? "离线" : db.sync ? "已同步" : "关闭",
-      scenario === "sync" || d.offline,
+      "本机识别",
+      scenario === "model" ? "离线" : db.paused ? "暂停" : "就绪",
+      scenario === "model" || db.paused,
     ) +
-    kv("最近同步", "09:40") +
-    kv("待上传", pendingEdits(d) + " 项") +
-    (d.phone
-      ? (d.offline ? action("reconnect", "模拟恢复联网") : "") + action("sync", "缓存与同步")
-      : stack(
-          line("pause", "clock", db.paused ? "继续识别" : "暂停识别", "短信采集不受影响") +
-            line("sources", "gear", "检查权限与模型") +
-            line("retry", "reset", "重试失败项目") +
-            line("reprocess", "calendar", "按日期重新分析"),
-        )) +
+    kv(
+      "实时采集",
+      scenario === "empty" ? "待配置" : scenario === "permission" ? "等待授权" : "10:03 已读取",
+    ) +
+    kv(
+      "历史扫描",
+      scenario === "empty" ? "尚未开始" : scenario === "scan" ? "短信 126 / 480 · 海报 8 / 32" : "已完成",
+    ) +
+    kv("资料库", "仅本机 SQLite") +
+    stack(
+      line("pause", "clock", db.paused ? "继续识别" : "暂停识别", "短信采集不受影响") +
+        line("sources", "gear", "检查权限与模型") +
+        line("retry", "reset", "重试失败项目") +
+        line("reprocess", "calendar", "按日期重新分析"),
+    ) +
     helpText("本机示例 · 只展示必要状态与失败原因。")
   );
 }
@@ -263,8 +250,8 @@ function sheetData(d) {
           line("hidden", "eye", "不感兴趣", "查看或恢复已隐藏活动") +
             line("institutions", "globe", "机构直达") +
             line("settings", "gear", "设置") +
-            line("health", "cloud", "运行状态") +
-            (d.phone ? "" : line("menubar", "layers", "菜单栏伴随窗口")),
+            line("health", "list", "运行状态") +
+            line("menubar", "layers", "菜单栏伴随窗口"),
         ),
       ];
     case "menubar":
@@ -285,11 +272,9 @@ function sheetData(d) {
           line("note:" + id, "edit", "我的笔记") +
             line("edit:" + id, "lock", "修改收益与锁定字段") +
             line("fit:" + id, "cards", "资格判定") +
-            (d.phone
-              ? ""
-              : line("summary:" + id, "layers", "按需总结") +
-                line("merge:" + id, "link", "合并或按来源拆分") +
-                line("reprocess:" + id, "reset", "重新分析")) +
+            line("summary:" + id, "layers", "按需总结") +
+            line("merge:" + id, "link", "合并或按来源拆分") +
+            line("reprocess:" + id, "reset", "重新分析") +
             line("hide:" + id, "eye", "不感兴趣", "隐藏此活动，保留收藏、跟踪和权益") +
             line("delete:" + id, "trash", "移入回收站", "30 天内可恢复"),
         ),
@@ -310,8 +295,7 @@ function sheetData(d) {
         ) + helpText("正式应用在写入前展示差异，未确定归属的个人事实需要单独核对。"),
       ];
     case "poster":
-      if (d.offline || scenario === "scan")
-        return ["活动海报", helpText(d.offline ? "原图未缓存，联网后查看。" : "海报正在加载…")];
+      if (scenario === "scan") return ["活动海报", helpText("海报正在加载…")];
       return [
         "海报 · 报名入口",
         `<div class="posterFrame"><div class="posterImage"><img src="${poster}" alt="示例加油礼活动海报，报名二维码在下方"><span></span></div></div>` +
@@ -321,18 +305,14 @@ function sheetData(d) {
     case "evidence":
       return [
         "原文与依据",
-        `<h3>${x.source}</h3><small>${orgName(x)} · ${x.change ? "12/16" : x.date}</small><blockquote>${x.quote}</blockquote>${id !== "fuel" ? "" : d.offline ? helpText("原图未缓存，联网后查看。") : scenario === "scan" ? helpText("海报正在加载…") : button("poster:fuel", "查看原图与报名码", "text")}${x.community ? heading("社区反馈 · 非官方") + `<p>${x.community}</p>` : ""}` +
+        `<h3>${x.source}</h3><small>${orgName(x)} · ${x.change ? "12/16" : x.date}</small><blockquote>${x.quote}</blockquote>${id !== "fuel" ? "" : scenario === "scan" ? helpText("海报正在加载…") : button("poster:fuel", "查看原图与报名码", "text")}${x.community ? heading("社区反馈 · 非官方") + `<p>${x.community}</p>` : ""}` +
           helpText("本页使用虚构的原文片段，不代表真实活动。"),
       ];
     case "open":
       return [
-        d.offline ? "需要网络" : "打开官方入口",
+        "打开官方入口",
         `<h3>${esc(x.name)}</h3>` +
-          helpText(
-            d.offline
-              ? "外部页面暂时不可用，已缓存的规则仍可查看。"
-              : "原型不会打开真实外链。返回后不会自动标为报名、领取或已用。",
-          ) +
+          helpText("原型不会打开真实外链。返回后不会自动标为报名、领取或已用。") +
           primary("close", "返回活动"),
       ];
     case "fit":
@@ -537,7 +517,7 @@ function sheetData(d) {
             db.complete ? "已完成 · 点按改为未完成" : "未完成 · 缺少卡片仅表示未知",
           ) +
             line("add", "plus", "新增卡片、账户或权益") +
-            (!d.phone ? line("import", "upload", "从银行截图导入", "核对后再录入") : ""),
+            line("import", "upload", "从银行截图导入", "核对后再录入"),
         ) + helpText("持卡信息在卡包中维护。无权益的卡也参与资格判断。"),
       ];
     case "add":
@@ -547,8 +527,7 @@ function sheetData(d) {
           navAdd
             .map((n, j) => line("draft:" + j, ["discover", "track", "wallet", "cards", "person"][j], n))
             .join(""),
-        ) +
-          helpText(d.phone ? "可离线保存。照片仅作个人凭证，同步后不触发 AI。" : "手动填写不触发材料识别。"),
+        ) + helpText("手动填写不触发材料识别。"),
       ];
     case "draft":
       return form(
@@ -561,42 +540,21 @@ function sheetData(d) {
                 .join("")}</select></label>` +
               input("tail", +id === 4 ? "会员号 / 账号尾号（选填）" : "尾号（选填）")
             : input("desc", "说明（选填）", "", "条件、期限或笔记")) +
-          (d.phone && +id < 3
-            ? `<div class="inlineactions">${action("camera", icon("camera") + " 拍照")}${action("camera", "选取照片")}</div><p id="attached" class="fine">仅模拟附图，不读取相册。</p>`
-            : "") +
           helpText("不要输入真实个人信息。只在当前页面内保留。"),
         "create",
         "保存示例",
       );
     case "settings":
-      return ["设置", settings(d)];
+      return ["设置", settings()];
     case "health":
-      return ["运行状态", health(d)];
-    case "sync":
-      return [
-        "同步与本地缓存",
-        stack(
-          line(
-            "toggleSync",
-            "cloud",
-            "CloudKit 私人数据库",
-            db.sync ? "已开启 · 点按关闭" : "已关闭 · 点按开启",
-          ),
-        ) +
-          kv("最近同步", "今天 09:40") +
-          kv("待上传", pendingEdits(d) + " 项") +
-          (d.phone && d.offline ? action("reconnect", "模拟恢复联网") : "") +
-          (d.phone ? action("cache", "清理本机缓存") : "") +
-          helpText("不会删除未上传的凭证、Mac 原件或云端资料。"),
-      ];
+      return ["运行状态", health()];
     case "notification":
       return [
         "提醒与免打扰",
-        heading("主要提醒设备") +
-          selectMenu("primary", ["自动 · 配对后优先 iPhone", "iPhone", "Mac", "两端"], db.primary) +
-          stack(line("quiet", "moon", "免打扰", db.quiet ? "23:00–08:00 · 已开启" : "已关闭")) +
+        stack(line("quiet", "moon", "免打扰", db.quiet ? "23:00–08:00 · 已开启" : "已关闭")) +
+          kv("通知方式", "Mac 本地通知") +
           helpText(
-            "卡包到期提前 7 天和 1 天。定级里程与航段按同账户同日合并，提前 7 天、1 天提醒；兑换到期单独安排。跟踪默认不通知；开启后，截止提前 1 天、1 小时，开抢提前 10 分钟。纯日期不安排小时提醒。只有已过官方最晚期限的未发奖励才在次日及首次复查 7 天后复查，确认后取消。",
+            "卡包到期提前 7 天和 1 天。定级里程与航段按同账户同日合并，提前 7 天、1 天提醒；兑换到期单独安排。跟踪默认不通知；开启后，截止提前 1 天、1 小时，开抢提前 10 分钟；仅定时抢购可选「必抢」（免打扰期间按时提醒）。纯日期不安排小时提醒。只有已过官方最晚期限的未发奖励才在次日及首次复查 7 天后复查，确认后取消。",
           ),
       ];
     case "sources":
@@ -605,7 +563,7 @@ function sheetData(d) {
         stack(
           line("health", "note", "短信与 iMessage", "授权后覆盖所有可读取的来信") +
             line("health", "globe", "wx-db", "未接入 · 不直接读取微信") +
-            line("health", "layers", "oMLX · Qwen3.5-4B-8bit", "实时分析仅在 Mac 本地运行"),
+            line("health", "layers", "oMLX · d3-flash-oQ4e + Qwen3.5-4B-8bit", "实时分析仅在 Mac 本地运行"),
         ) + helpText("外部快速 API 只可用于初次全量扫描。没有授权不会发送资料。"),
       ];
     case "import":
@@ -659,14 +617,11 @@ function sheetData(d) {
       ];
     case "setup":
       return [
-        d.phone ? "连接已有资料" : "欢迎使用 Rewards Filter",
-        d.phone
-          ? helpText("使用同一 iCloud 账户。离线可浏览已有记录，添加照片不触发识别。") +
-            primary("finishSetup", "体验已同步资料")
-          : stack(
-              line("setupNext", "plus", "新建本地资料库") +
-                line("finishSetup", "cloud", "接入已有 iCloud 资料库"),
-            ) + helpText("也可以先手动使用，稍后再配置来源和通知。"),
+        "欢迎使用 Rewards Filter",
+        stack(
+          line("setupNext", "plus", "配置本机数据源并扫描", "信息、wx-db 与本机 oMLX 模型") +
+            line("finishSetup", "layers", "先手动浏览示例资料库", "稍后再配置来源和通知"),
+        ) + helpText("所有资料与识别均保存在本机 Mac，不依赖云同步。"),
       ];
     case "setupNext":
       return [
@@ -683,7 +638,7 @@ function sheetData(d) {
   }
 }
 function showSheet(d) {
-  const root = d.phone ? $("#phone") : $("#mac");
+  const root = $("#mac");
   const prior = $(".overlay", root);
   const retained = !!prior;
   if (!d.sheet) {
@@ -701,10 +656,9 @@ function showSheet(d) {
   const pop = ["pending", "menubar", "more", "add", "offerMenu", "trackMenu"].includes(d.sheet);
   root.insertAdjacentHTML(
     "beforeend",
-    `<div class="overlay ${pop ? "popover" : ""}"><section role="dialog" aria-label="${esc(title)}" class="sheet ${d.sheet} ${d.tall ? "tall" : ""}">${d.phone ? button("tall", "<span></span>", "grab", "展开或收起面板") : ""}<div class="sheethead">${d.panels.length ? tool("left", "panelBack", "返回上一级", 16) : ""}<h2 class="grow">${title}</h2>${tool("close", "close", "关闭", 16)}</div><div class="scroll sheetbody">${body}</div></section></div>`,
+    `<div class="overlay ${pop ? "popover" : ""}"><section role="dialog" aria-label="${esc(title)}" class="sheet ${d.sheet}"><div class="sheethead">${d.panels.length ? tool("left", "panelBack", "返回上一级", 16) : ""}<h2 class="grow">${title}</h2>${tool("close", "close", "关闭", 16)}</div><div class="scroll sheetbody">${body}</div></section></div>`,
   );
   $(".overlay", root).dataset.target = d.target;
-  reviewForm(d);
   focusPanel(d, retained);
   if (d.sheet === "use") previewDebit(d);
 }
