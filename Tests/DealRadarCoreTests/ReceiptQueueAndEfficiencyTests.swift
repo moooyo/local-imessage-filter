@@ -83,7 +83,7 @@ struct ReceiptQueueAndEfficiencyTests {
         )
     }
 
-    @Test("Campaign queue helpers reject pool receipts while coexisting cleanly with same-source campaign facts")
+    @Test("A dismissed campaign stays dismissed on replay and its undo never changes a coexisting pool receipt")
     func testCampaignQueueBoundaryAndCoexistence() throws {
         let db = try DatabaseContainer(inMemory: true)
         let wallet = WalletRepository(container: db)
@@ -111,57 +111,40 @@ struct ReceiptQueueAndEfficiencyTests {
             return
         }
 
-        // Campaign queue operations must refuse to remove or re-queue pool receipts.
-        #expect(throws: SourceRepositoryError.unsupportedCampaignPendingFact(pendingReceipt.id)) {
-            try sources.removeCampaignFact(sourceId: src.id, pendingFactId: pendingReceipt.id)
+        // The campaign command must not accept pool receipts, including a forged category or target list.
+        #expect(throws: ReceiptConfirmationError.unsupportedFactCategory(.usage)) {
+            try sources.receipts.dismissCampaignFact(sourceId: src.id, pending: pendingReceipt)
         }
-        #expect(throws: SourceRepositoryError.unsupportedCampaignPendingFact(pendingReceipt.id)) {
-            try sources.queueCampaignFact(sourceId: src.id, item: pendingReceipt)
+        let fact = FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed,
+                                issuer: "招商银行", campaignName: "年末活动", summary: "已报名", period: "2026-12")
+        let forged = PendingFactItem(id: pendingReceipt.id, fact: fact, candidateOfferIds: ["offer-1"])
+        #expect(throws: ReceiptConfirmationError.unsupportedFactCategory(.usage)) {
+            try sources.receipts.dismissCampaignFact(sourceId: src.id, pending: forged)
         }
-
-        // Non-empty candidateEntitlementIds or communityReport are rejected even with campaign categories.
-        let misroutedCampaign = PendingFactItem(
-            id: "pf-misrouted",
-            fact: FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招商银行", campaignName: "活动", summary: "已报名"),
-            candidateOfferIds: ["offer-1"],
-            candidateEntitlementIds: ["pool-a"]
-        )
-        #expect(throws: SourceRepositoryError.unsupportedCampaignPendingFact("pf-misrouted")) {
-            try sources.queueCampaignFact(sourceId: src.id, item: misroutedCampaign)
-        }
-
-        // Same-source campaign pending fact works independently alongside the pool receipt.
-        let campaignPending = PendingFactItem(
-            id: "pf-campaign-1",
-            fact: FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招商银行", campaignName: "年末活动", summary: "已报名"),
-            candidateOfferIds: ["offer-1", "offer-2"]
-        )
-        _ = try sources.queueCampaignFact(sourceId: src.id, item: campaignPending)
-        #expect(try sources.receipts.fetchPendingEntitlementReceipts().map(\.pendingFactId) == [pendingReceipt.id])
-
-        // Receipt service refuses to dismiss a campaign pending fact.
+        let misrouted = PendingFactItem(id: pendingReceipt.id, fact: fact, candidateEntitlementIds: ["pool-a"])
         #expect(throws: ReceiptConfirmationError.unsupportedFactCategory(.enrollment)) {
-            try sources.receipts.dismissEntitlementReceipt(sourceId: src.id, pendingFactId: campaignPending.id)
+            try sources.receipts.dismissCampaignFact(sourceId: src.id, pending: misrouted)
         }
 
-        // Removing the campaign fact leaves the pending pool receipt untouched.
-        let removedCampaign = try sources.removeCampaignFact(sourceId: src.id, pendingFactId: campaignPending.id)
-        #expect(removedCampaign.id == campaignPending.id)
-        #expect(try sources.receipts.fetchPendingEntitlementReceipts().map(\.pendingFactId) == [pendingReceipt.id])
-
-        // Dismiss via dedicated receipt command persists decision and blocks generic re-queue.
+        let target = try OfferRepository(container: db).insertOffer(.init(
+            id: "offer-1", issuer: fact.issuer, title: "年末活动", benefit: "10", category: .taskCampaign))
+        let plans: [SourceRepository.FactPlan] = [.init(fact: fact, unresolved: [target])]
+        _ = try sources.commitFacts(plans, source: src)
+        let campaign = try #require(try sources.fetchSourcesWithPendingFacts().first?.pendingFacts.first { $0.fact == fact })
+        #expect(throws: ReceiptConfirmationError.unsupportedFactCategory(.enrollment)) {
+            try sources.receipts.dismissEntitlementReceipt(sourceId: src.id, pendingFactId: campaign.id)
+        }
+        let undo = try sources.receipts.dismissCampaignFact(sourceId: src.id, pending: campaign)
+        try sources.markSourceLaneStatus(sourceId: src.id, factStatus: .pending)
+        let replay = try sources.commitFacts([.init(fact: fact, target: target)], source: src)
+        #expect(replay.applied == 0 && replay.queued == 0)
+        #expect(try wallet.fetchParticipations().isEmpty)
+        #expect(try sources.fetchSourcesWithPendingFacts().first?.pendingFacts == [pendingReceipt])
+        try sources.receipts.undoCampaignDismissal(undo)
+        #expect(try sources.fetchSourcesWithPendingFacts().first?.pendingFacts == [pendingReceipt, campaign])
+        #expect(throws: WriteConflict.stale("receipt")) { try sources.receipts.undoCampaignDismissal(undo) }
         _ = try sources.receipts.dismissEntitlementReceipt(sourceId: src.id, pendingFactId: pendingReceipt.id)
-        #expect(throws: SourceRepositoryError.unsupportedCampaignPendingFact(pendingReceipt.id)) {
-            try sources.queueCampaignFact(sourceId: src.id, item: pendingReceipt)
-        }
-        let forgedCollision = PendingFactItem(
-            id: pendingReceipt.id,
-            fact: FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招商银行", campaignName: "年末活动", summary: "已报名"),
-            candidateOfferIds: ["offer-1", "offer-2"]
-        )
-        #expect(throws: SourceRepositoryError.unsupportedCampaignPendingFact(pendingReceipt.id)) {
-            try sources.queueCampaignFact(sourceId: src.id, item: forgedCollision)
-        }
+        #expect(try sources.fetchSourcesWithPendingFacts().first?.pendingFacts == [campaign])
 
         // Expiring pool-b and replaying normal ingest does NOT auto-debit pool-a.
         try db.writer.write { rawDB in

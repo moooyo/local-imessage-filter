@@ -185,7 +185,7 @@ struct AcquisitionAndPosterDiscoveryTests {
                 AIChatResponse(content: #"{"offers":["周五咖啡"],"qrEntries":[{"qrId":"QR1","purpose":"enrollment","ownerOffer":"周五咖啡","isPrimaryAction":true},{"qrId":"QR1","purpose":"claim","ownerOffer":"周六咖啡","isPrimaryAction":true},{"qrId":"QR99","purpose":"enrollment","ownerOffer":"周五咖啡","isPrimaryAction":true}]}"#)
             }
             let sanitized = try await VisionPosterAnalyzer.attributePosterCodes(
-                imagePNGData: Data("mock".utf8),
+                poster: .init(assetHash: "mock", filename: "mock.png", imageData: Data("mock".utf8)),
                 visionCodes: [VisionCodeRegion(id: "QR1", payload: "https://example.invalid/1", bbox: [0, 0, 0.2, 0.2], assetHash: "p")],
                 transport: badSanitizer
             )

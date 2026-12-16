@@ -135,7 +135,7 @@ public enum SyncMergeRules {
             }
         }
         merged.personalReminders = reminders.values.sorted { $0.id < $1.id }
-        merged.quotaUseIds = Array(Set(local.quotaUseIds + remote.quotaUseIds)).sorted()
+        merged.quotaUseIds = local.quotaUseIds + remote.quotaUseIds
         merged.logs = mergeProgressLogs(local.logs, remote.logs)
         merged.sourceIds = Array(Set(local.sourceIds + remote.sourceIds)).sorted()
         merged.createdAt = FieldClock.earliest(local.createdAt, remote.createdAt)

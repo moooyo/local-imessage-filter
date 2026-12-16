@@ -109,8 +109,8 @@ public struct ProgressSnapshot: Codable, Hashable, Sendable {
     public let label: String
     public let value: ScaledQuantity?
     public let progressKind: ProgressKind
-    public let isRemainingGap: Bool
-    public let isAchieved: Bool
+    public var isRemainingGap: Bool { progressKind == .remainingGap }
+    public var isAchieved: Bool { progressKind == .achieved }
     public let cutoffDate: CivilDate?
     public let origin: LogOrigin
     public let sourceId: String?
@@ -123,9 +123,7 @@ public struct ProgressSnapshot: Codable, Hashable, Sendable {
         originKey: String? = nil,
         label: String,
         value: ScaledQuantity? = nil,
-        progressKind: ProgressKind? = nil,
-        isRemainingGap: Bool = false,
-        isAchieved: Bool = false,
+        progressKind: ProgressKind = .total,
         cutoffDate: CivilDate? = nil,
         origin: LogOrigin,
         sourceId: String? = nil,
@@ -143,19 +141,7 @@ public struct ProgressSnapshot: Codable, Hashable, Sendable {
         self.originKey = originKey
         self.label = label
         self.value = value
-        let resolvedKind: ProgressKind
-        if let progressKind {
-            resolvedKind = progressKind
-        } else if isAchieved {
-            resolvedKind = .achieved
-        } else if isRemainingGap {
-            resolvedKind = .remainingGap
-        } else {
-            resolvedKind = .total
-        }
-        self.progressKind = resolvedKind
-        self.isRemainingGap = isRemainingGap || resolvedKind == .remainingGap
-        self.isAchieved = isAchieved || resolvedKind == .achieved
+        self.progressKind = progressKind
         self.cutoffDate = cutoffDate
         self.origin = origin
         self.sourceId = sourceId
@@ -245,7 +231,7 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         self.reminderLevel = reminderLevel
         self.occurrenceStatesJSON = CoreJSON.encode(occurrenceStates)
         self.personalRemindersJSON = CoreJSON.encode(personalReminders)
-        self.quotaUseIdsJSON = CoreJSON.encode(Array(Set(quotaUseIds)).sorted())
+        self.quotaUseIdsJSON = CoreJSON.encode(Self.canonicalQuotaIDs(quotaUseIds))
         self.logsJSON = CoreJSON.encode(logs)
         self.sourceIdsJSON = CoreJSON.encode(Array(Set(sourceIds)).sorted())
         self.ckSystemFields = ckSystemFields
@@ -297,17 +283,53 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         personalReminders = items
     }
 
-    public var quotaUseIds: [String] {
-        get { CoreJSON.decode([String].self, from: quotaUseIdsJSON, default: []) }
-        set { quotaUseIdsJSON = CoreJSON.encode(Array(Set(newValue)).sorted()) }
+    struct QuotaUse {
+        let actionId: String
+        let occurredOn: CivilDate?
+        var encoded: String { occurredOn.map { "\($0.isoString)::\(actionId)" } ?? actionId }
     }
 
-    /// Formats a quota use identifier with an explicit civil date (`YYYY-MM-DD::actionId`)
-    /// so sub-period quotas (daily/weekly) can be scoped using existing `quota_use_ids_json`.
-    public static func datedQuotaUseID(_ actionId: String, on date: CivilDate) -> String {
-        let trimmed = actionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prefix = "\(date.isoString)::"
-        return trimmed.hasPrefix(prefix) ? trimmed : "\(prefix)\(trimmed)"
+    public var quotaUseIds: [String] {
+        get { CoreJSON.decode([String].self, from: quotaUseIdsJSON, default: []) }
+        set { quotaUseIdsJSON = CoreJSON.encode(Self.canonicalQuotaIDs(newValue)) }
+    }
+
+    // A date belongs to the action, not its identity. Opaque IDs may themselves contain colons.
+    static func parseQuotaUse(_ raw: String) -> QuotaUse {
+        let prefix = String(raw.prefix(10))
+        guard raw.count > 12, raw.dropFirst(10).hasPrefix("::"),
+              let day = CivilDate(isoString: prefix), day.isoString == prefix, isValidCalendarDate(day) else {
+            return QuotaUse(actionId: raw, occurredOn: nil)
+        }
+        return QuotaUse(actionId: String(raw.dropFirst(12)), occurredOn: day)
+    }
+
+    static func isValidCalendarDate(_ day: CivilDate) -> Bool {
+        guard let bounds = CalendarPlanner.monthBounds(year: day.year, month: day.month) else { return false }
+        return day >= bounds.start && day <= bounds.end
+    }
+
+    // Prefer dated evidence over an undated retry, then the earliest date regardless of merge order.
+    static func resolvedQuotaUses(from ids: [String]) -> [QuotaUse] {
+        var byAction: [String: QuotaUse] = [:]
+        for raw in ids {
+            let use = parseQuotaUse(raw)
+            guard !use.actionId.isEmpty else { continue }
+            if let previous = byAction[use.actionId] {
+                guard let day = use.occurredOn, previous.occurredOn.map({ day < $0 }) ?? true else { continue }
+            }
+            byAction[use.actionId] = use
+        }
+        return Array(byAction.values)
+    }
+
+    private static func canonicalQuotaIDs(_ ids: [String]) -> [String] {
+        resolvedQuotaUses(from: ids).map(\.encoded).sorted()
+    }
+
+    mutating func appendProgress(_ snapshot: ProgressSnapshot) {
+        logs = SyncMergeRules.mergeProgressLogs(logs, [snapshot])
+        if let id = snapshot.sourceId { sourceIds = Set(sourceIds + [id]).sorted() }
     }
 
     public var logs: [ProgressSnapshot] {

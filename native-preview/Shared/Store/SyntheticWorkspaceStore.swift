@@ -350,8 +350,8 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
                     activeToast = WorkspaceToast(message: "已忽略该回执")
                     return nil
                 } else {
-                    try sourceRepo.removeCampaignFact(sourceId: source.id, pendingFactId: receiptId, now: now)
-                    effect = .ignoredCampaignFact
+                    effect = .ignoredCampaignFact(try sourceRepo.receipts.dismissCampaignFact(
+                        sourceId: source.id, pending: pending, now: now))
                 }
             } catch { throw mapCoreError(error, defaultMessage: "这条回执已处理。") }
             message = "已忽略该回执"
@@ -389,7 +389,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         }
 
         reload()
-        let token = TargetedUndoToken(kind: .receiptConfirmation(sourceId: source.id, pendingFact: pending, appliedEffect: effect))
+        let token = TargetedUndoToken(kind: .receiptConfirmation(effect))
         activeToast = WorkspaceToast(message: message, undoToken: token)
         return token
     }
@@ -431,8 +431,8 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
                   item.logs.contains(where: { $0.id == logEntryId && $0.deletedAt == nil }) else { return false }
             reverted = (try? walletRepo.softDeleteEntitlementLog(entitlementId: entitlementId, logId: logEntryId, now: now)) != nil
 
-        case .receiptConfirmation(let sourceId, let pendingFact, let appliedEffect):
-            reverted = undoReceiptEffect(sourceId: sourceId, pendingFact: pendingFact, effect: appliedEffect, now: now)
+        case .receiptConfirmation(let appliedEffect):
+            reverted = undoReceiptEffect(effect: appliedEffect, now: now)
         }
 
         if reverted {
@@ -500,17 +500,15 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
     }
 
     /// Delegate scoped receipt undo to the same kernel as confirmation.
-    private func undoReceiptEffect(
-        sourceId: String, pendingFact: PendingFactItem, effect: ReceiptAppliedEffect, now: String
-    ) -> Bool {
+    private func undoReceiptEffect(effect: ReceiptAppliedEffect, now: String) -> Bool {
         switch effect {
         case .appliedSharedPoolUsage(let handle):
             guard let result = try? sourceRepo.receipts.undoEntitlementReceiptConfirmation(
                 handle, restorePendingFact: true, now: now
             ) else { return false }
             return !result.wasNoOp
-        case .ignoredCampaignFact:
-            return (try? sourceRepo.queueCampaignFact(sourceId: sourceId, item: pendingFact, now: now)) != nil
+        case .ignoredCampaignFact(let handle):
+            return (try? sourceRepo.receipts.undoCampaignDismissal(handle, now: now)) != nil
         case .boundOffer(let handle):
             return (try? sourceRepo.undoPendingEnrollment(handle, now: now)) != nil
         }

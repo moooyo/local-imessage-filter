@@ -3,8 +3,6 @@ import GRDB
 
 public enum SourceRepositoryError: Error, Equatable, Sendable {
     case sourceNotFound(String)
-    case pendingFactNotFound(String)
-    case unsupportedCampaignPendingFact(String)
 }
 
 /// Manages Mac-local `sources` dual-lane queue, atomic stream cursors in `local_kv`,
@@ -174,7 +172,7 @@ public final class SourceRepository: Sendable {
                 }
             }
             if !visionCodes.isEmpty {
-                let mergedCodes = Self.mergeVisionCodes(existing: src.visionCodes, incoming: visionCodes)
+                let mergedCodes = VisionCodeRegion.merging(src.visionCodes, with: visionCodes)
                 if mergedCodes != src.visionCodes {
                     src.visionCodes = mergedCodes
                     changedMaterial = true
@@ -198,51 +196,6 @@ public final class SourceRepository: Sendable {
         }
     }
 
-    private static func mergeVisionCodes(
-        existing: [VisionCodeRegion],
-        incoming: [VisionCodeRegion]
-    ) -> [VisionCodeRegion] {
-        var merged = existing
-        var usedIDs = Set(existing.map(\.id))
-        var nextIndex = max(
-            existing.count + 1,
-            existing.compactMap { region -> Int? in
-                guard region.id.hasPrefix("QR"), let n = Int(region.id.dropFirst(2)) else { return nil }
-                return n + 1
-            }.max() ?? 1
-        )
-
-        for code in incoming {
-            let duplicate = merged.contains { current in
-                current.kind == code.kind
-                    && current.payload == code.payload
-                    && current.bbox == code.bbox
-                    && current.assetHash?.lowercased() == code.assetHash?.lowercased()
-            }
-            if duplicate { continue }
-
-            let finalID: String
-            if !code.id.isEmpty && !usedIDs.contains(code.id) {
-                finalID = code.id
-            } else {
-                while usedIDs.contains("QR\(nextIndex)") { nextIndex += 1 }
-                finalID = "QR\(nextIndex)"
-                nextIndex += 1
-            }
-            usedIDs.insert(finalID)
-            merged.append(
-                VisionCodeRegion(
-                    id: finalID,
-                    kind: code.kind,
-                    payload: code.payload,
-                    bbox: code.bbox,
-                    assetHash: code.assetHash
-                )
-            )
-        }
-        return merged
-    }
-
     // MARK: - Ambiguous Multi-Candidate Pending Facts (Mac Today "Needs Confirmation")
 
     public func fetchSourcesWithPendingFacts() throws -> [SourceRecord] {
@@ -255,64 +208,6 @@ public final class SourceRepository: Sendable {
                     ORDER BY received_at DESC
                 """
             )
-        }
-    }
-
-    private static func isCampaignPendingFact(_ item: PendingFactItem) -> Bool {
-        !item.isAmbiguousEntitlementPoolReceipt
-            && item.candidateEntitlementIds.isEmpty
-            && item.fact.category != .communityReport
-    }
-
-    @discardableResult
-    public func queueCampaignFact(
-        sourceId: String,
-        item: PendingFactItem,
-        now: String = ISO8601Timestamp.string()
-    ) throws -> SourceRecord {
-        guard Self.isCampaignPendingFact(item) else {
-            throw SourceRepositoryError.unsupportedCampaignPendingFact(item.id)
-        }
-        return try db.write { db in
-            guard var src = try SourceRecord.fetchOne(db, key: sourceId) else {
-                throw SourceRepositoryError.sourceNotFound(sourceId)
-            }
-            if src.appliedFactIds.contains(item.id) || src.dismissedFactIds.contains(item.id) {
-                throw SourceRepositoryError.unsupportedCampaignPendingFact(item.id)
-            }
-            var items = src.pendingFacts
-            if !items.contains(where: { $0.id == item.id }) {
-                items.append(item)
-                src.pendingFacts = items
-                src.updatedAt = now
-                try src.update(db)
-            }
-            return src
-        }
-    }
-
-    @discardableResult
-    public func removeCampaignFact(
-        sourceId: String,
-        pendingFactId: String,
-        now: String = ISO8601Timestamp.string()
-    ) throws -> PendingFactItem {
-        try db.write { db in
-            guard var src = try SourceRecord.fetchOne(db, key: sourceId) else {
-                throw SourceRepositoryError.sourceNotFound(sourceId)
-            }
-            var items = src.pendingFacts
-            guard let idx = items.firstIndex(where: { $0.id == pendingFactId }) else {
-                throw SourceRepositoryError.pendingFactNotFound(pendingFactId)
-            }
-            guard Self.isCampaignPendingFact(items[idx]) else {
-                throw SourceRepositoryError.unsupportedCampaignPendingFact(pendingFactId)
-            }
-            let removed = items.remove(at: idx)
-            src.pendingFacts = items
-            src.updatedAt = now
-            try src.update(db)
-            return removed
         }
     }
 }

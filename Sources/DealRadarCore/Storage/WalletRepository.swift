@@ -263,17 +263,6 @@ public final class WalletRepository: Sendable {
 
     /// A personal receipt is evidence, never an explicit request to resume a stopped plan.
     @discardableResult
-    public func recordOfficialEnrollment(
-        offerId: String, periodKey: String, subjectHoldingId: String? = nil,
-        sourceId: String, now: String = ISO8601Timestamp.string()
-    ) throws -> ParticipationRecord {
-        try db.write { db in
-            try Self.applyEnrollment(offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId,
-                                     sourceId: sourceId, slot: nil, now: now, in: db)
-        }
-    }
-
-    @discardableResult
     static func applyEnrollment(
         offerId: String, periodKey: String, subjectHoldingId: String?, sourceId: String,
         slot: String?, now: String, in db: Database
@@ -309,17 +298,24 @@ public final class WalletRepository: Sendable {
                   !identity.slotKey.isEmpty else {
                 throw WriteConflict.inactive
             }
-            let periods = try ParticipationRecord.filter(Column("offer_id") == offer.id).fetchAll(db)
+            let quota = offer.planningRules?.periodQuota
+            let quotaIndex: CalendarPlanner.QuotaIndex
+            if let quota {
+                let scopePeriods = try ParticipationRecord
+                    .filter(Column("offer_id") == offer.id && Column("subject_holding_id") == rec.subjectHoldingId)
+                    .fetchAll(db)
+                quotaIndex = CalendarPlanner.QuotaIndex(
+                    participations: scopePeriods,
+                    periodsByOfferID: [offer.id: quota.period]
+                )
+            } else {
+                quotaIndex = CalendarPlanner.QuotaIndex(participations: [], periodsByOfferID: [:])
+            }
             let slotDay = CivilDate(isoString: String(identity.slotKey.prefix(10)))
             if (identity.kind == .timedDrop || identity.kind == .enrollmentWindow || identity.kind == .campaignDeadline),
-               let quota = offer.planningRules?.periodQuota,
+               let quota,
                status != .notEnrolled {
-                guard !CalendarPlanner.isQuotaExhausted(
-                    for: rec,
-                    quota: quota,
-                    on: slotDay,
-                    participations: periods
-                ) else {
+                guard !quotaIndex.isExhausted(for: rec, quota: quota, on: slotDay) else {
                     throw WriteConflict.inactive
                 }
             }
@@ -342,9 +338,9 @@ public final class WalletRepository: Sendable {
                 throw WriteConflict.stale(identity.stateKey)
             }
             let slots = CalendarPlanner.expandTrackedOccurrences(
-                offers: [offer], participations: periods, holdings: try HoldingRecord.filter(Column("active") == true).fetchAll(db),
+                offers: [offer], participations: [rec], holdings: try HoldingRecord.filter(Column("active") == true).fetchAll(db),
                 profile: try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID) ?? UserProfileRecord(),
-                from: max(start, instant), to: end, includeInactiveStates: true
+                from: max(start, instant), to: end, includeInactiveStates: true, quotaIndex: quotaIndex
             )
             guard let slot = slots.first(where: { $0.identity == identity }),
                   (slot.exactTime.map { $0 >= instant } ?? (dayEnd > instant)),
@@ -429,21 +425,27 @@ public final class WalletRepository: Sendable {
         now: String = ISO8601Timestamp.string()
     ) throws -> ParticipationRecord {
         try db.write { db in
-            guard let offer = try OfferRecord.fetchOne(db, key: offerId), !useActionId.isEmpty else { throw WriteConflict.inactive }
+            let trimmedAction = useActionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let offer = try OfferRecord.fetchOne(db, key: offerId), !trimmedAction.isEmpty else {
+                throw WriteConflict.inactive
+            }
+            let parsedInput = ParticipationRecord.parseQuotaUse(trimmedAction)
             let quota = offer.planningRules?.periodQuota?.period
-            var day = occurredOn
+            var day = occurredOn ?? parsedInput.occurredOn
             if day == nil && (quota == .daily || quota == .weekly) {
                 day = ISO8601Timestamp.civilDate(from: now, timeZoneIdentifier: CalendarPlanner.governingTimeZone(for: offer).identifier)
                 guard day != nil else { throw WriteConflict.invalidQuantity }
             }
-            if let day, let bounds = CalendarPlanner.periodBounds(for: periodKey), day < bounds.start || day > bounds.end {
-                throw WriteConflict.stale("quota_period")
+            if let day {
+                guard ParticipationRecord.isValidCalendarDate(day) else { throw WriteConflict.invalidQuantity }
+                if let bounds = CalendarPlanner.periodBounds(for: periodKey), day < bounds.start || day > bounds.end {
+                    throw WriteConflict.stale("quota_period")
+                }
             }
-            let storedID = day.map { ParticipationRecord.datedQuotaUseID(useActionId, on: $0) } ?? useActionId
+            let storedID = ParticipationRecord.QuotaUse(actionId: parsedInput.actionId, occurredOn: day).encoded
             return try Self.upsertParticipation(offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId,
                                                 now: now, in: db) { rec in
                 guard rec.trackingEnabled else { throw WriteConflict.inactive }
-                guard !rec.quotaUseIds.contains(where: { $0 == useActionId || ($0.dropFirst(10) == "::" + useActionId) }) else { return }
                 rec.quotaUseIds.append(storedID)
             }
         }
@@ -469,35 +471,18 @@ public final class WalletRepository: Sendable {
                   base.userFieldTimestamps["tracking_enabled"] == rec.userFieldTimestamps["tracking_enabled"] else {
                 throw WriteConflict.stale("progress")
             }
-            rec.logs = SyncMergeRules.mergeProgressLogs(rec.logs, [snapshot])
-            if let sid = snapshot.sourceId {
-                rec.sourceIds = Array(Set(rec.sourceIds + [sid])).sorted()
-            }
+            rec.appendProgress(snapshot)
         }
     }
 
     @discardableResult
-    public func recordOfficialProgress(
-        offerId: String,
-        periodKey: String,
-        subjectHoldingId: String? = nil,
-        snapshot: ProgressSnapshot,
-        now: String = ISO8601Timestamp.string()
+    static func applyOfficialProgress(
+        offerId: String, periodKey: String, subjectHoldingId: String? = nil,
+        snapshot: ProgressSnapshot, now: String, in db: Database
     ) throws -> ParticipationRecord {
-        guard snapshot.origin == .official, snapshot.deletedAt == nil else {
-            throw WriteConflict.invalidQuantity
-        }
-        return try upsertParticipation(
-            offerId: offerId,
-            periodKey: periodKey,
-            subjectHoldingId: subjectHoldingId,
-            now: now
-        ) { rec in
-            rec.logs = SyncMergeRules.mergeProgressLogs(rec.logs, [snapshot])
-            if let sid = snapshot.sourceId {
-                rec.sourceIds = Array(Set(rec.sourceIds + [sid])).sorted()
-            }
-        }
+        guard snapshot.origin == .official, snapshot.deletedAt == nil else { throw WriteConflict.invalidQuantity }
+        return try upsertParticipation(offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId,
+                                       now: now, in: db) { $0.appendProgress(snapshot) }
     }
 
     @discardableResult
@@ -685,8 +670,11 @@ public final class WalletRepository: Sendable {
             var meta = existing.rewardMetadata
             let incMeta = incoming.rewardMetadata
             if meta.rewardKind == nil { meta.rewardKind = incMeta.rewardKind }
-            if meta.amountMinorUnits == nil { meta.amountMinorUnits = incMeta.amountMinorUnits }
-            if meta.amountUnit == nil { meta.amountUnit = incMeta.amountUnit }
+            if meta.amountMinorUnits == nil && meta.amountUnit == nil,
+               let minor = incMeta.amountMinorUnits, let unit = incMeta.amountUnit {
+                meta.amountMinorUnits = minor
+                meta.amountUnit = unit
+            }
             if meta.estimatedPayoutDate == nil { meta.estimatedPayoutDate = incMeta.estimatedPayoutDate }
             if let incBy = incMeta.fulfilledByIds, !incBy.isEmpty {
                 meta.fulfilledByIds = Array(Set((meta.fulfilledByIds ?? []) + incBy)).sorted()
@@ -741,270 +729,176 @@ public final class WalletRepository: Sendable {
         return lhs == rhs
     }
 
-    /// Closes prior `claimable` / `promised` reward stages when a subsequent stage for the exact same
-    /// `(linkedOfferId, periodKey)` and compatible participation/reward arrives (and handles out-of-order
-    /// arrival of an earlier stage after delivery). Ambiguous multi-candidate matches stay open conservatively.
+    /// Re-evaluate only the affected campaign periods. An automatic closure is reversible;
+    /// personal decisions and links outside the scope are not. Never infer a stage from an ID.
     private static func reconcileRewardLifecycle(
-        for persisted: inout [EntitlementRecord],
-        in db: Database,
-        now: String
+        for persisted: inout [EntitlementRecord], in db: Database, now: String
     ) throws {
-        var indexById: [String: Int] = [:]
-        for idx in persisted.indices {
-            indexById[persisted[idx].id] = idx
-        }
+        struct Scope: Hashable { let offer: String; let period: String }
+        let scopes = Set(persisted.compactMap { row -> Scope? in
+            guard row.deletedAt == nil, row.family == .voucherInstance || row.family == .recurringClaimRight,
+                  let offer = nonEmpty(row.linkedOfferId), let period = nonEmpty(row.periodKey) else { return nil }
+            return Scope(offer: offer, period: period)
+        })
+        var changed: [String: EntitlementRecord] = [:]
+        for scope in scopes {
+            let rows = try EntitlementRecord.filter(
+                Column("deleted_at") == nil && Column("linked_offer_id") == scope.offer
+                    && Column("period_key") == scope.period
+                    && [WalletFamily.voucherInstance.rawValue, WalletFamily.recurringClaimRight.rawValue].contains(Column("family"))
+            ).fetchAll(db)
+            var metadata: [String: RewardMetadata] = [:]
+            let evidence = rows.map { row in
+                let meta = row.rewardMetadata
+                metadata[row.id] = meta
+                return Reward(row, metadata: meta)
+            }.sorted { ($0.time, $0.id) < ($1.time, $1.id) }
+            let adjustable = Set(evidence.filter { item in
+                item.canClose && (metadata[item.id]?.fulfilledByIds ?? []).allSatisfy { metadata[$0] != nil }
+            }.map(\.id))
+            guard !adjustable.isEmpty else { continue }
 
-        struct ScopeKey: Hashable {
-            let offerId: String
-            let periodKey: String
-        }
-        var grouped: [ScopeKey: [EntitlementRecord]] = [:]
-        for rec in persisted where rec.deletedAt == nil {
-            guard rec.family == .voucherInstance || rec.family == .recurringClaimRight,
-                  let offerId = nonEmpty(rec.linkedOfferId),
-                  let periodKey = nonEmpty(rec.periodKey) else {
-                continue
+            var closedBy: [String: [String]] = [:]
+            var fulfills: [String: [String]] = [:]
+            var reserved = Set<String>()
+            for (id, meta) in metadata {
+                if !adjustable.contains(id) { reserved.formUnion(meta.fulfilledByIds ?? []) }
+                let fixed = (meta.fulfillsIds ?? []).filter { !adjustable.contains($0) }
+                if !fixed.isEmpty { fulfills[id] = fixed }
             }
-            grouped[ScopeKey(offerId: offerId, periodKey: periodKey), default: []].append(rec)
-        }
 
-        for (scope, scopeRecords) in grouped {
-            var allScopeRows = try EntitlementRecord
-                .filter(
-                    Column("deleted_at") == nil
-                        && Column("linked_offer_id") == scope.offerId
-                        && Column("period_key") == scope.periodKey
-                        && [WalletFamily.voucherInstance.rawValue, WalletFamily.recurringClaimRight.rawValue].contains(Column("family"))
-                )
-                .fetchAll(db)
-
-            func saveUpdated(_ rec: EntitlementRecord) throws {
-                try rec.update(db)
-                if let rowIdx = allScopeRows.firstIndex(where: { $0.id == rec.id }) {
-                    allScopeRows[rowIdx] = rec
+            // A promise may fulfill a claim and itself be fulfilled by a delivery. A delivery
+            // consumed by a promise cannot also settle a second, unrelated claim.
+            func allocate(from stage: EntitlementState, to prior: EntitlementState) {
+                let rights = evidence.filter { $0.stage == prior && adjustable.contains($0.id) && closedBy[$0.id] == nil }
+                guard !rights.isEmpty else { return }
+                let available = evidence.filter { $0.stage == stage && fulfills[$0.id] == nil && !reserved.contains($0.id) }
+                let batches = Dictionary(grouping: available, by: \.batch).values.sorted {
+                    ($0[0].time, $0[0].id) < ($1[0].time, $1[0].id)
                 }
-                if let resIdx = indexById[rec.id] {
-                    persisted[resIdx] = rec
-                }
-            }
-
-            func linkFulfillment(prior: inout EntitlementRecord, by fulfillingBatch: [EntitlementRecord]) throws {
-                prior.state = .fulfilled
-                var priorMeta = prior.rewardMetadata
-                priorMeta.fulfilledByIds = Array(Set((priorMeta.fulfilledByIds ?? []) + fulfillingBatch.map(\.id))).sorted()
-                prior.rewardMetadata = priorMeta
-                prior.systemUpdatedAt = now
-                prior.syncDirty = true
-                prior.localRevision += 1
-                try saveUpdated(prior)
-
-                for item in fulfillingBatch {
-                    guard var later = allScopeRows.first(where: { $0.id == item.id }) else { continue }
-                    var laterMeta = later.rewardMetadata
-                    laterMeta.fulfillsIds = Array(Set((laterMeta.fulfillsIds ?? []) + [prior.id])).sorted()
-                    later.rewardMetadata = laterMeta
-                    later.systemUpdatedAt = now
-                    later.syncDirty = true
-                    later.localRevision += 1
-                    try saveUpdated(later)
-                }
-            }
-
-            // 1. Forward closure: promised closes claimable; delivered (available/credited) closes promised & claimable.
-            struct BatchGroupKey: Hashable {
-                let stage: String
-                let batchID: String
-                let participationId: String?
-                let rewardKind: RewardKind?
-            }
-            var forwardBatches: [BatchGroupKey: [EntitlementRecord]] = [:]
-            for rec in scopeRecords where rec.state == .promised || rec.state == .available || rec.state == .credited {
-                let key = BatchGroupKey(
-                    stage: rec.state == .promised ? "promised" : "delivered",
-                    batchID: nonEmpty(rec.issuanceBatchId) ?? rec.id,
-                    participationId: nonEmpty(rec.linkedParticipationId),
-                    rewardKind: inferredRewardKind(for: rec)
-                )
-                forwardBatches[key, default: []].append(rec)
-            }
-
-            for (batchKey, rawBatch) in forwardBatches {
-                let batchIds = Set(rawBatch.map(\.id))
-                let priorStates: [EntitlementState] = batchKey.stage == "promised" ? [.claimable] : [.promised, .claimable]
-                for priorState in priorStates {
-                    let candidates = filterLifecycleCandidates(
-                        from: allScopeRows,
-                        targetState: priorState,
-                        excluding: batchIds,
-                        participationId: batchKey.participationId,
-                        rewardKind: batchKey.rewardKind
-                    )
-                    for var prior in selectUnambiguousStageMatches(candidates: candidates, for: rawBatch) {
-                        try linkFulfillment(prior: &prior, by: rawBatch)
+                // Prefer exact participation before considering an earlier, unscoped receipt.
+                for fallback in [false, true] {
+                    for batch in batches {
+                        let items = batch.filter { fulfills[$0.id] == nil }
+                        guard let first = items.first, !fallback || first.batch.participation != nil else { continue }
+                        let candidates = rights.filter { right in
+                            guard closedBy[right.id] == nil, first.canFulfill(right) else { return false }
+                            if !fallback { return first.batch.participation == right.batch.participation }
+                            guard right.batch.participation == nil else { return false }
+                            return !available.contains { other in
+                                other.batch.participation != nil && other.batch.participation != first.batch.participation
+                                    && fulfills[other.id] == nil && other.canFulfill(right)
+                            }
+                        }
+                        for (right, deliveries) in Reward.match(items, to: candidates) {
+                            closedBy[right.id] = deliveries.map(\.id).sorted()
+                            for item in deliveries { fulfills[item.id] = [right.id] }
+                        }
                     }
                 }
             }
+            allocate(from: .promised, to: .claimable)
+            allocate(from: .available, to: .promised)
+            allocate(from: .available, to: .claimable)
 
-            // 2. Out-of-order reverse closure: an earlier claimable/promised arriving after a matching later stage.
-            for rec in scopeRecords where rec.state == .claimable || rec.state == .promised {
-                guard var current = allScopeRows.first(where: { $0.id == rec.id }),
-                      current.state == .claimable || current.state == .promised,
-                      current.userFieldTimestamps["state"] == nil else {
-                    continue
+            for var row in rows {
+                guard var meta = metadata[row.id] else { continue }
+                let oldState = row.state
+                if adjustable.contains(row.id) {
+                    let original = meta.fulfilledFrom ?? row.state
+                    meta.fulfilledByIds = closedBy[row.id]
+                    meta.fulfilledFrom = closedBy[row.id] == nil ? nil : original
+                    row.state = meta.fulfilledFrom == nil ? original : .fulfilled
                 }
-                let laterStates: Set<EntitlementState> = current.state == .claimable
-                    ? [.promised, .available, .used, .credited]
-                    : [.available, .used, .credited]
-                let currentClock = FieldClock.key(current.createdAt)
-                let currentPart = nonEmpty(current.linkedParticipationId)
-                let currentKind = inferredRewardKind(for: current)
-
-                let laterCandidates = allScopeRows.filter { cand in
-                    cand.id != current.id
-                        && cand.deletedAt == nil
-                        && laterStates.contains(cand.state)
-                        && FieldClock.key(cand.createdAt) >= currentClock
-                        && (currentPart != nil ? (nonEmpty(cand.linkedParticipationId) == nil || nonEmpty(cand.linkedParticipationId) == currentPart) : nonEmpty(cand.linkedParticipationId) == nil)
-                        && rewardKindCompatible(inferredRewardKind(for: cand), currentKind)
-                }
-                guard !laterCandidates.isEmpty else { continue }
-
-                var groupedLater: [String: [EntitlementRecord]] = [:]
-                for cand in laterCandidates {
-                    let key = nonEmpty(cand.issuanceBatchId) ?? cand.id
-                    groupedLater[key, default: []].append(cand)
-                }
-                let matchingBatches = groupedLater.values.filter { batch in
-                    !selectUnambiguousStageMatches(candidates: [current], for: batch).isEmpty
-                }
-                guard matchingBatches.count == 1, let fulfillingBatch = matchingBatches.first else {
-                    continue
-                }
-                try linkFulfillment(prior: &current, by: fulfillingBatch)
+                meta.fulfillsIds = fulfills[row.id]
+                guard row.state != oldState || meta != metadata[row.id] else { continue }
+                row.rewardMetadata = meta
+                row.systemUpdatedAt = FieldClock.latest(row.systemUpdatedAt, now)
+                row.syncDirty = true
+                row.localRevision += 1
+                try row.update(db)
+                changed[row.id] = row
             }
+        }
+        for i in persisted.indices {
+            if let row = changed[persisted[i].id] { persisted[i] = row }
         }
     }
 
-    private static func filterLifecycleCandidates(
-        from allScopeRows: [EntitlementRecord],
-        targetState: EntitlementState,
-        excluding excludedIds: Set<String>,
-        participationId: String?,
-        rewardKind: RewardKind?
-    ) -> [EntitlementRecord] {
-        let base = allScopeRows.filter { cand in
-            cand.deletedAt == nil
-                && cand.state == targetState
-                && !excludedIds.contains(cand.id)
-                && cand.userFieldTimestamps["state"] == nil
-                && rewardKindCompatible(inferredRewardKind(for: cand), rewardKind)
+    /// Small, decoded view of the evidence needed to match rewards; no display strings.
+    private struct Reward {
+        struct Batch: Hashable {
+            let id: String
+            let participation: String?
+            let holdings: Set<String>
+            let kind: RewardKind?
         }
-        guard !base.isEmpty else { return [] }
+        let id: String
+        let time: String
+        let batch: Batch
+        let stage: EntitlementState
+        let amount: ScaledQuantity?
+        let canClose: Bool
 
-        if let participationId {
-            let exact = base.filter { nonEmpty($0.linkedParticipationId) == participationId }
-            return exact.isEmpty ? base.filter { nonEmpty($0.linkedParticipationId) == nil } : exact
-        }
-        return base.filter { nonEmpty($0.linkedParticipationId) == nil }
-    }
-
-    private static func rewardKindCompatible(_ lhs: RewardKind?, _ rhs: RewardKind?) -> Bool {
-        guard let lhs, let rhs else { return true }
-        return lhs == rhs
-    }
-
-    private static func inferredRewardKind(for record: EntitlementRecord) -> RewardKind? {
-        if record.state == .credited || record.rewardMetadata.rewardKind == .cashCredit {
-            return .cashCredit
-        }
-        if let explicit = record.rewardMetadata.rewardKind { return explicit }
-        if record.family == .voucherInstance && record.credentialCode != nil { return .voucher }
-        return nil
-    }
-
-    private static func inferredAmount(for record: EntitlementRecord) -> (minorUnits: Int64, unit: MeasureUnit)? {
-        if let minor = record.rewardMetadata.amountMinorUnits, let unit = record.rewardMetadata.amountUnit {
-            return (minor, unit)
-        }
-        let s = record.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return nil }
-        let parsers: [(prefix: String, suffix: String, unit: MeasureUnit)] = [
-            ("HK$", "", .hkd), ("¥", "", .cny), ("$", "", .usd),
-            ("", "次", .count), ("", "点", .points), ("", "里程", .miles), ("", "%", .percent),
-        ]
-        for p in parsers {
-            let rawNum: String?
-            if !p.prefix.isEmpty, s.hasPrefix(p.prefix) {
-                rawNum = String(s.dropFirst(p.prefix.count))
-            } else if !p.suffix.isEmpty, s.hasSuffix(p.suffix) {
-                rawNum = String(s.dropLast(p.suffix.count))
-            } else {
-                rawNum = nil
+        init(_ row: EntitlementRecord, metadata: RewardMetadata) {
+            id = row.id
+            time = FieldClock.key(row.createdAt)
+            let kind = row.state == .credited ? .cashCredit : metadata.rewardKind ?? (row.credentialCode == nil ? nil : .voucher)
+            batch = Batch(id: nonEmpty(row.issuanceBatchId) ?? row.id, participation: nonEmpty(row.linkedParticipationId),
+                          holdings: Set(row.linkedHoldingIds), kind: kind)
+            switch row.state {
+            case .used, .credited: stage = .available // Delivered, not necessarily redeemable.
+            case .fulfilled: stage = metadata.fulfilledFrom ?? .fulfilled
+            default: stage = row.state
             }
-            if let num = rawNum?.replacingOccurrences(of: ",", with: ""),
-               let dec = Decimal(string: num), dec >= 0 {
-                return (ScaledQuantity(decimal: dec, unit: p.unit).minorUnits, p.unit)
+            canClose = (stage == .promised || stage == .claimable) && row.userFieldTimestamps["state"] == nil
+            if let value = metadata.amountMinorUnits, value >= 0, let unit = metadata.amountUnit {
+                amount = ScaledQuantity(minorUnits: value, unit: unit)
+            } else { amount = nil }
+        }
+
+        func canFulfill(_ right: Reward) -> Bool {
+            time >= right.time && (batch.kind == nil || right.batch.kind == nil || batch.kind == right.batch.kind)
+                && (right.batch.holdings.isEmpty || !batch.holdings.isDisjoint(with: right.batch.holdings))
+        }
+
+        static func match(_ items: [Reward], to rights: [Reward]) -> [(Reward, [Reward])] {
+            guard !rights.isEmpty else { return [] }
+            // Slots from one issuance are interchangeable. Separate matching notices are ambiguous.
+            func unique(_ candidates: [Reward]) -> Reward? {
+                guard let first = candidates.first, candidates.allSatisfy({ $0.batch == first.batch }) else { return nil }
+                return first
             }
-        }
-        return nil
-    }
-
-    private static func selectUnambiguousStageMatches(
-        candidates: [EntitlementRecord],
-        for batch: [EntitlementRecord]
-    ) -> [EntitlementRecord] {
-        guard !candidates.isEmpty, !batch.isEmpty else { return [] }
-
-        let batchAmounts = batch.compactMap { inferredAmount(for: $0) }
-        let batchSingleAmount: (minorUnits: Int64, unit: MeasureUnit)?
-        let batchTotalAmount: (minorUnits: Int64, unit: MeasureUnit)?
-        if batchAmounts.count == batch.count,
-           let firstUnit = batchAmounts.first?.unit,
-           batchAmounts.allSatisfy({ $0.unit == firstUnit }) {
-            let distinctMinors = Set(batchAmounts.map(\.minorUnits))
-            batchSingleAmount = distinctMinors.count == 1 ? (batchAmounts[0].minorUnits, firstUnit) : nil
-            batchTotalAmount = batch.count > 1 ? (batchAmounts.reduce(Int64(0)) { $0 + $1.minorUnits }, firstUnit) : nil
-        } else {
-            batchSingleAmount = nil
-            batchTotalAmount = nil
-        }
-
-        let exactMatches = candidates.filter { cand in
-            guard let candAmt = inferredAmount(for: cand) else { return false }
-            if let single = batchSingleAmount, candAmt.unit == single.unit && candAmt.minorUnits == single.minorUnits {
-                return true
+            // A split award can settle ONE right, only when there is no competing per-item match.
+            if items.count > 1, let unit = items.first?.amount?.unit {
+                var total: Int64 = 0
+                var comparable = true
+                for item in items {
+                    guard let value = item.amount, value.unit == unit,
+                          value.minorUnits <= Int64.max - total else { comparable = false; break }
+                    total += value.minorUnits
+                }
+                if comparable {
+                    let split = rights.filter { $0.amount == ScaledQuantity(minorUnits: total, unit: unit) }
+                    if !split.isEmpty {
+                        guard let right = unique(split), !rights.contains(where: { candidate in
+                            items.contains { $0.amount == candidate.amount }
+                        }) else { return [] }
+                        return [(right, items)]
+                    }
+                }
             }
-            if let total = batchTotalAmount, candAmt.unit == total.unit && candAmt.minorUnits == total.minorUnits {
-                return true
+            var remaining = rights
+            var matches: [(Reward, [Reward])] = []
+            for item in items.filter({ $0.amount != nil }) + items.filter({ $0.amount == nil }) {
+                let exact = remaining.filter { $0.amount == item.amount }
+                let pool = item.amount == nil || remaining.allSatisfy({ $0.amount == nil }) ? remaining : exact
+                guard let right = unique(pool) else { continue }
+                matches.append((right, [item]))
+                remaining.removeAll { $0.id == right.id }
             }
-            return false
+            return matches
         }
-
-        let matched: [EntitlementRecord]
-        if !exactMatches.isEmpty {
-            matched = exactMatches
-        } else if candidates.count == 1 {
-            let only = candidates[0]
-            let onlyAmt = inferredAmount(for: only)
-            matched = (onlyAmt == nil || (batchSingleAmount == nil && batchTotalAmount == nil)) ? [only] : []
-        } else {
-            matched = []
-        }
-
-        guard !matched.isEmpty else { return [] }
-        if matched.count == 1 { return matched }
-
-        // Multiple matches are only unambiguous when they are slots of the exact same issuance batch (e.g. quantity=2 promise).
-        let batchIDs = Set(matched.compactMap { nonEmpty($0.issuanceBatchId) })
-        if batchIDs.count == 1 && matched.allSatisfy({ nonEmpty($0.issuanceBatchId) != nil }) {
-            let sorted = matched.sorted {
-                let l = FieldClock.key($0.createdAt), r = FieldClock.key($1.createdAt)
-                if l != r { return l < r }
-                return $0.id < $1.id
-            }
-            return Array(sorted.prefix(batch.count))
-        }
-        return []
     }
 
     @discardableResult

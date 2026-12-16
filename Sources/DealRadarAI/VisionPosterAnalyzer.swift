@@ -8,12 +8,12 @@ import Vision
 public struct PosterImageMaterial: Equatable, Sendable {
     public let assetHash: String
     public let filename: String
-    public let imageData: Data
+    public let pngData: Data
 
     public init(assetHash: String, filename: String, imageData: Data) {
         self.assetHash = assetHash
         self.filename = filename
-        self.imageData = imageData
+        self.pngData = VisionPosterAnalyzer.pngEncodedImageData(from: imageData)
     }
 }
 
@@ -96,22 +96,27 @@ public enum VisionPosterAnalyzer {
             return lhs.bbox[0] < rhs.bbox[0]
         }
 
-        return sorted.enumerated().map { idx, item in
+        let rawRegions = sorted.map { item in
             VisionCodeRegion(
-                id: "QR\(idx + 1)",
+                id: "",
                 kind: "qr",
                 payload: item.payload,
                 bbox: item.bbox,
                 assetHash: assetHash
             )
         }
+        return VisionCodeRegion.merging([], with: rawRegions)
+    }
+
+    public static func isPNGData(_ data: Data) -> Bool {
+        let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        return data.count >= pngSignature.count && data.prefix(pngSignature.count).elementsEqual(pngSignature)
     }
 
     /// Encodes decodable non-PNG raster images (JPEG/HEIC/WebP) into PNG bytes for multimodal `data:image/png`
     /// requests while preserving already-PNG data and non-raster test fixtures untouched.
     public static func pngEncodedImageData(from rawData: Data) -> Data {
-        let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-        if rawData.count >= pngSignature.count && rawData.prefix(pngSignature.count).elementsEqual(pngSignature) {
+        if isPNGData(rawData) {
             return rawData
         }
         guard let cgSource = CGImageSourceCreateWithData(rawData as CFData, nil),
@@ -128,9 +133,10 @@ public enum VisionPosterAnalyzer {
     }
 
     /// Calls VLM to attribute Vision-detected `QR#` regions using visual layout & captions only
-    /// (literal decoded URL strings are deliberately withheld from the VLM).
+    /// (literal decoded URL strings are deliberately withheld from the VLM), reusing the poster's
+    /// already-encoded PNG bytes from the current processing run.
     public static func attributePosterCodes(
-        imagePNGData: Data,
+        poster: PosterImageMaterial,
         visionCodes: [VisionCodeRegion],
         transport: any AIInferenceTransport
     ) async throws -> PosterVisualAttributionResult {
@@ -146,11 +152,10 @@ public enum VisionPosterAnalyzer {
 
         请提取海报优惠，并逐一判断每个码（按编号 QR#）的 purpose、ownerOffer 和 isPrimaryAction。
         """
-        let normalizedImage = pngEncodedImageData(from: imagePNGData)
         let req = AIChatRequest(
             systemPrompt: systemPrompt,
             userContent: .multimodalImageAndText(
-                imageBase64PNG: normalizedImage.base64EncodedString(),
+                imageBase64PNG: poster.pngData.base64EncodedString(),
                 text: text
             ),
             jsonSchema: schemaJSON,

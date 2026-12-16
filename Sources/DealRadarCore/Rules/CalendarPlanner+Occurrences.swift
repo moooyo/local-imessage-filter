@@ -144,6 +144,31 @@ extension CalendarPlanner {
         localTimeZone: TimeZone = .current,
         includeInactiveStates: Bool = false
     ) -> [TrackedOccurrence] {
+        let quotaIndex = makeQuotaIndex(offers: offers, participations: participations)
+        return expandTrackedOccurrences(
+            offers: offers,
+            participations: participations,
+            holdings: holdings,
+            profile: profile,
+            from: startDate,
+            to: endDate,
+            localTimeZone: localTimeZone,
+            includeInactiveStates: includeInactiveStates,
+            quotaIndex: quotaIndex
+        )
+    }
+
+    static func expandTrackedOccurrences(
+        offers: [OfferRecord],
+        participations: [ParticipationRecord],
+        holdings: [HoldingRecord] = [],
+        profile: UserProfileRecord = UserProfileRecord(),
+        from startDate: Date,
+        to endDate: Date,
+        localTimeZone: TimeZone = .current,
+        includeInactiveStates: Bool = false,
+        quotaIndex: QuotaIndex
+    ) -> [TrackedOccurrence] {
         let offerByID = Dictionary(
             uniqueKeysWithValues: offers.filter { $0.deletedAt == nil }.map { ($0.id, $0) }
         )
@@ -187,11 +212,10 @@ extension CalendarPlanner {
                     slotKey: slot.slotKey
                 )
                 let recordedState = part.occurrenceState(for: identity)?.status ?? enrollmentFallback
-                let slotQuotaExhausted = isQuotaExhausted(
+                let slotQuotaExhausted = quotaIndex.isExhausted(
                     for: part,
                     quota: planning?.periodQuota,
-                    on: slot.localDate,
-                    participations: participations
+                    on: slot.localDate
                 )
                 let occState: EnrollmentState
                 if recordedState != .notEnrolled {
@@ -251,11 +275,10 @@ extension CalendarPlanner {
                         kind: .timedDrop,
                         slotKey: OccurrenceIdentity.timedSlotKey(opening.civil, hour: opening.hour, minute: opening.minute)
                     )
-                    let openingQuotaExhausted = isQuotaExhausted(
+                    let openingQuotaExhausted = quotaIndex.isExhausted(
                         for: part,
                         quota: planning?.periodQuota,
-                        on: opening.civil,
-                        participations: participations
+                        on: opening.civil
                     )
                     let recordedState = part.occurrenceState(for: identity)?.status
                     let occState: EnrollmentState
@@ -306,63 +329,62 @@ extension CalendarPlanner {
         case daily(CivilDate)
     }
 
-    /// Counts distinct confirmed quota uses matching the reset bucket for `(participation, quota.period, occurrenceDate)`
-    /// within the same `(offerId, subjectHoldingId)` scope.
-    /// When an undated use belongs to a participation whose `periodKey` is coarser than `quota.period` (e.g., an undated
-    /// use on `"2026-12"` under a `.weekly` or `.daily` quota), it is NOT misattributed to every sub-period.
-    static func quotaUseCount(
-        for participation: ParticipationRecord,
-        quota: PeriodQuota,
-        on occurrenceDate: CivilDate? = nil,
-        participations: [ParticipationRecord]
-    ) -> Int {
-        let targetBucket: QuotaBucket?
-        if let occurrenceDate {
-            targetBucket = quotaBucket(for: occurrenceDate, period: quota.period)
-        } else {
-            targetBucket = quotaBucket(forPeriodKey: participation.periodKey, period: quota.period)
-        }
-        guard let targetBucket else { return 0 }
+    /// Decode each participation once per expansion. Opaque IDs count only if the participation
+    /// fits entirely within a single quota bucket; a month alone cannot identify a particular week.
+    struct QuotaIndex: Sendable {
+        private struct Key: Hashable {
+            let offer: String
+            let holding: String?
+            let bucket: QuotaBucket
 
-        var seenPartIDs: Set<String> = []
-        var candidates: [ParticipationRecord] = []
-        if seenPartIDs.insert(participation.id).inserted {
-            candidates.append(participation)
-        }
-        for other in participations {
-            guard other.offerId == participation.offerId,
-                  other.subjectHoldingId == participation.subjectHoldingId,
-                  seenPartIDs.insert(other.id).inserted else {
-                continue
+            init(_ part: ParticipationRecord, _ bucket: QuotaBucket) {
+                offer = part.offerId
+                holding = part.subjectHoldingId
+                self.bucket = bucket
             }
-            candidates.append(other)
         }
 
-        var usedIDs: Set<String> = []
-        for candidate in candidates {
-            for useID in candidate.quotaUseIds {
-                if quotaBucket(forUseID: useID, in: candidate, period: quota.period) == targetBucket {
-                    usedIDs.insert(useID)
+        private let counts: [Key: Int]
+
+        init(participations: [ParticipationRecord], periodsByOfferID: [String: QuotaPeriod]) {
+            var actions: [Key: Set<String>] = [:]
+            if !periodsByOfferID.isEmpty {
+                for part in participations where part.quotaUseIdsJSON != "[]" {
+                    guard let period = periodsByOfferID[part.offerId] else { continue }
+                    lazy var fallback = quotaBucket(forPeriodKey: part.periodKey, period: period)
+                    for use in ParticipationRecord.resolvedQuotaUses(from: part.quotaUseIds) {
+                        let bucket = use.occurredOn.map { quotaBucket(for: $0, period: period) } ?? fallback
+                        if let bucket { actions[Key(part, bucket), default: []].insert(use.actionId) }
+                    }
                 }
             }
+            counts = actions.mapValues(\.count)
         }
-        return usedIDs.count
+
+        func count(for part: ParticipationRecord, quota: PeriodQuota, on day: CivilDate? = nil) -> Int {
+            let bucket = day.map { quotaBucket(for: $0, period: quota.period) }
+                ?? quotaBucket(forPeriodKey: part.periodKey, period: quota.period)
+            guard let bucket else { return 0 }
+            return counts[Key(part, bucket), default: 0]
+        }
+
+        func isExhausted(for part: ParticipationRecord, quota: PeriodQuota?, on day: CivilDate? = nil) -> Bool {
+            guard let quota else { return false }
+            return count(for: part, quota: quota, on: day) >= max(0, quota.count)
+        }
     }
 
-    /// Returns `true` when `quota` is confirmed exhausted for `(participation, occurrenceDate)` across all relevant `participations`.
-    static func isQuotaExhausted(
-        for participation: ParticipationRecord,
-        quota: PeriodQuota?,
-        on occurrenceDate: CivilDate? = nil,
+    static func makeQuotaIndex(
+        offers: [OfferRecord],
         participations: [ParticipationRecord]
-    ) -> Bool {
-        guard let quota else { return false }
-        return quotaUseCount(
-            for: participation,
-            quota: quota,
-            on: occurrenceDate,
-            participations: participations
-        ) >= max(0, quota.count)
+    ) -> QuotaIndex {
+        var periodsByOfferID: [String: QuotaPeriod] = [:]
+        for offer in offers where offer.deletedAt == nil {
+            if let period = offer.planningRules?.periodQuota?.period {
+                periodsByOfferID[offer.id] = period
+            }
+        }
+        return QuotaIndex(participations: participations, periodsByOfferID: periodsByOfferID)
     }
 
     private static func quotaBucket(for date: CivilDate, period: QuotaPeriod) -> QuotaBucket {
@@ -391,18 +413,6 @@ extension CalendarPlanner {
         return startBucket == endBucket ? startBucket : nil
     }
 
-    private static func quotaBucket(
-        forUseID useID: String,
-        in participation: ParticipationRecord,
-        period: QuotaPeriod
-    ) -> QuotaBucket? {
-        if period == .total { return .total }
-        if let explicitDate = extractQuotaUseDate(from: useID) {
-            return quotaBucket(for: explicitDate, period: period)
-        }
-        return quotaBucket(forPeriodKey: participation.periodKey, period: period)
-    }
-
     private static func isoWeek(of date: CivilDate) -> (year: Int, week: Int) {
         var cal = Calendar(identifier: .iso8601)
         cal.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -411,13 +421,6 @@ extension CalendarPlanner {
         }
         let comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: dt)
         return (comps.yearForWeekOfYear ?? date.year, comps.weekOfYear ?? 1)
-    }
-
-    /// Only interpret the structured prefix written by datedQuotaUseID; action IDs are opaque.
-    static func extractQuotaUseDate(from useID: String) -> CivilDate? {
-        guard useID.dropFirst(10).hasPrefix("::"), let day = CivilDate(isoString: String(useID.prefix(10))),
-              let bounds = monthBounds(year: day.year, month: day.month), day <= bounds.end else { return nil }
-        return day
     }
 
     private static func dateComponents(of date: Date, in timeZone: TimeZone) -> (civil: CivilDate, hour: Int, minute: Int) {

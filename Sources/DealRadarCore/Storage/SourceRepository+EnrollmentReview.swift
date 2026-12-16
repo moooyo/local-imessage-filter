@@ -25,7 +25,7 @@ extension SourceRepository {
                   pending.fact.category == .enrollment, pending.candidateOfferIds.contains(offer.id),
                   let current = try OfferRecord.fetchOne(db, key: offer.id), current.canStillAbsorb(matched: offer),
                   current.planningJSON == offer.planningJSON,
-                  case .confirmEnrollment = EvidenceGuard.validateFact(pending.fact, source: source, targetOffer: current)
+                  case .confirmEnrollment = EvidenceGuard.validateFact(pending.fact, source: source, match: .selected(current.id))
             else { throw WriteConflict.stale("receipt") }
             let explicit = pending.fact.period?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !periodKey.isEmpty, explicit.isEmpty || explicit == periodKey,

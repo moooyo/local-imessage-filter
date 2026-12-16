@@ -29,7 +29,7 @@ struct ReceiptDisambiguationAndStopLossTests {
             progressKind: .achieved,
             period: "2026-12"
         )
-        if case .rejected = EvidenceGuard.validateFact(futureAchievement, source: source, matchedOfferIds: ["offer-1"]) {
+        if case .rejected = EvidenceGuard.validateFact(futureAchievement, source: source, match: .selected("offer-1")) {
             // expected
         } else {
             Issue.record("expectedFuture achievement must be rejected and never marked achieved")
@@ -47,7 +47,7 @@ struct ReceiptDisambiguationAndStopLossTests {
             progressKind: .achieved,
             period: "2026-12"
         )
-        if case .rejected = EvidenceGuard.validateFact(futureProgressAchieved, source: source, matchedOfferIds: ["offer-1"]) {
+        if case .rejected = EvidenceGuard.validateFact(futureProgressAchieved, source: source, match: .selected("offer-1")) {
             // expected
         } else {
             Issue.record("expectedFuture progress with achieved kind must be rejected")
@@ -65,14 +65,14 @@ struct ReceiptDisambiguationAndStopLossTests {
             progressKind: .total,
             period: "2026-12"
         )
-        if case .rejected = EvidenceGuard.validateFact(futureProgressTotal, source: source, matchedOfferIds: ["offer-1"]) {
+        if case .rejected = EvidenceGuard.validateFact(futureProgressTotal, source: source, match: .selected("offer-1")) {
             // expected
         } else {
             Issue.record("expectedFuture progress must be rejected")
         }
 
         // expectedFuture + multi-offer ambiguity -> rejected before pending routing
-        if case .rejected = EvidenceGuard.validateFact(futureAchievement, source: source, matchedOfferIds: ["offer-1", "offer-2"]) {
+        if case .rejected = EvidenceGuard.validateFact(futureAchievement, source: source, match: .unresolved(["offer-1", "offer-2"])) {
             // expected
         } else {
             Issue.record("expectedFuture achievement must be rejected before pending fact routing")
@@ -87,7 +87,7 @@ struct ReceiptDisambiguationAndStopLossTests {
             summary: "预计下周开放领取",
             period: "2026-12"
         )
-        if case .rejected = EvidenceGuard.validateFact(futureClaim, source: source, matchedOfferIds: ["offer-1"]) {
+        if case .rejected = EvidenceGuard.validateFact(futureClaim, source: source, match: .selected("offer-1")) {
             // expected
         } else {
             Issue.record("expectedFuture claimUnlocked must be rejected")
@@ -106,7 +106,7 @@ struct ReceiptDisambiguationAndStopLossTests {
             unit: .cny,
             period: "2026-12"
         )
-        if case .grantEntitlements(let records) = EvidenceGuard.validateFact(promisedAward, source: source, matchedOfferIds: ["offer-1"]) {
+        if case .grantEntitlements(let records) = EvidenceGuard.validateFact(promisedAward, source: source, match: .selected("offer-1")) {
             #expect(records.count == 2)
             #expect(records.allSatisfy { $0.state == .promised })
         } else {
@@ -123,7 +123,7 @@ struct ReceiptDisambiguationAndStopLossTests {
             progressKind: .achieved,
             period: "2026-12"
         )
-        if case .recordProgress(_, _, let snap) = EvidenceGuard.validateFact(confirmedAchievement, source: source, matchedOfferIds: ["offer-1"]) {
+        if case .recordProgress(let snap) = EvidenceGuard.validateFact(confirmedAchievement, source: source, match: .selected("offer-1")) {
             #expect(snap.isAchieved == true)
         } else {
             Issue.record("confirmed achievement must record achieved progress snapshot")
@@ -159,7 +159,7 @@ struct ReceiptDisambiguationAndStopLossTests {
             return
         }
         #expect(pendingUsage.id != pendingCkpt.id)
-        #expect(pendingUsage.id == EvidenceGuard.stableFactKey(sourceId: source.id, anchor: "B1", item: usage))
+        #expect(pendingUsage.id == EvidenceGuard.ResolvedFact(usage, source: source).key)
         #expect(targetedEntry.originKey == pendingUsage.id)
         #expect(pendingUsage.candidateOfferIds.isEmpty)
         #expect(pendingUsage.candidateEntitlementIds == ["pool-a", "pool-b"])

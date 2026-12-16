@@ -528,4 +528,257 @@ struct DiscoveryBusinessCorrectnessTests {
         _ = try repo.softDeleteOffer(offerId: "new", now: "2026-12-02T10:00:00.900Z")
         #expect(try repo.fetchTrashOffers().map(\.id) == ["new", "old", "offset"])
     }
+
+    @Test("Preview matches commit without writing and reports multi-card updates against locked fields")
+    func previewDiscoveryMatchesCommitWithoutWritingAndReportsMultiCardLocks() throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let repo = OfferRepository(container: db)
+        let sources = SourceRepository(container: db)
+
+        let s1 = try sources.captureSource(makeSource("src-init", kind: .messages, receivedAt: t0))
+        let offerID = try repo.commitDiscovery(
+            [.init(
+                card: .init(
+                    issuer: "招行",
+                    title: "咖啡日",
+                    benefit: "满20减10",
+                    category: .directDiscount,
+                    audience: .all,
+                    deadline: "2026-12-15"
+                ),
+                target: nil,
+                fit: nil
+            )],
+            source: s1,
+            entries: [],
+            attachments: [],
+            now: t0
+        ).created[0]
+
+        let initial = try #require(try repo.fetchOffer(id: offerID))
+        let locked = try repo.updateOfferFields(
+            offerId: offerID,
+            patch: .init(deadline: "2026-12-25"),
+            basedOn: initial,
+            now: t0
+        )
+
+        let s2 = try sources.captureSource(makeSource("src-amend-multi", kind: .messages, receivedAt: t1))
+        let plans: [OfferRepository.DiscoveryPlan] = [
+            .init(
+                card: .init(
+                    issuer: "招行",
+                    title: "咖啡日",
+                    benefit: "满20减15",
+                    category: .directDiscount,
+                    audience: .all,
+                    deadline: "2027-01-01"
+                ),
+                target: locked,
+                fit: nil
+            ),
+            .init(
+                card: .init(
+                    issuer: "招行",
+                    title: "咖啡日",
+                    benefit: "满20减20",
+                    category: .directDiscount,
+                    audience: .all,
+                    deadline: "2027-01-15",
+                    path: "掌上生活App"
+                ),
+                target: locked,
+                fit: nil
+            ),
+        ]
+
+        let resultCountBefore = try db.writer.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM discovery_results") }
+        let preview = try repo.previewDiscovery(plans, source: s2, entries: [], attachments: [], now: t1)
+        #expect(preview.count == 1)
+        let change = try #require(preview.first)
+        #expect(change.previous == locked)
+        #expect(change.requiresConfirmation)
+        #expect(change.proposed.benefit == "满20减15")
+        #expect(change.proposed.path == "掌上生活App")
+        #expect(change.proposed.deadline == "2026-12-25")
+        #expect(change.termChanges.contains(.init(field: "benefit", previous: "满20减10", proposed: "满20减15", blockedByUserLock: false)))
+        #expect(change.termChanges.contains(.init(field: "path", previous: nil, proposed: "掌上生活App", blockedByUserLock: false)))
+        #expect(change.termChanges.contains(.init(field: "deadline", previous: "2026-12-25", proposed: "2027-01-01", blockedByUserLock: true)))
+
+        // Preview must not write offers, source status, or discovery_results
+        #expect(try repo.fetchOffer(id: offerID) == locked)
+        let sourceAfterPreview = try db.writer.read { try SourceRecord.fetchOne($0, key: s2.id) }
+        #expect(sourceAfterPreview?.discoverStatus == .pending)
+        let resultCountAfterPreview = try db.writer.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM discovery_results") }
+        #expect(resultCountAfterPreview == resultCountBefore)
+
+        // Commit produces the exact same OfferRecord as preview
+        let committed = try repo.commitDiscovery(plans, source: s2, entries: [], attachments: [], now: t1)
+        #expect(committed.merged == [offerID])
+        let persisted = try #require(try repo.fetchOffer(id: offerID))
+        #expect(persisted == change.proposed)
+        let sourceAfterCommit = try db.writer.read { try SourceRecord.fetchOne($0, key: s2.id) }
+        #expect(sourceAfterCommit?.discoverStatus == .done)
+    }
+
+    @Test("Manual merge resolves user_notes solely via resolution.userNotes and enforces explicit split priority")
+    func mergeOffersRequiresDedicatedNotesChoiceAndPrioritizesExplicitSplit() throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let repo = OfferRepository(container: db)
+
+        // 1. fieldChoices["user_notes"] must not resolve a user_notes conflict
+        let rawA = try repo.insertOffer(OfferRecord(id: "notes-a", issuer: "招行", title: "A", benefit: "10", category: .directDiscount, publishedAt: t0))
+        let rawB = try repo.insertOffer(OfferRecord(id: "notes-b", issuer: "招行", title: "B", benefit: "10", category: .directDiscount, publishedAt: t1))
+        let a = try repo.updateUserNotes(offerId: rawA.id, notes: "Target note", basedOn: rawA, now: t0)
+        let b = try repo.updateUserNotes(offerId: rawB.id, notes: "Absorbed note", basedOn: rawB, now: t1)
+
+        #expect(throws: OfferRepositoryError.mergePersonalFieldConflict([
+            OfferMergeConflict(field: "user_notes", targetValue: "Target note", absorbedValue: "Absorbed note")
+        ])) {
+            try repo.mergeOffers(
+                sourceOfferId: b.id,
+                into: a.id,
+                resolution: .init(fieldChoices: ["user_notes": .keepTarget]),
+                now: t2
+            )
+        }
+        #expect(try repo.fetchOffer(id: a.id)?.userNotes == "Target note")
+        #expect(try repo.fetchOffer(id: b.id)?.userNotes == "Absorbed note")
+
+        // Dedicated userNotes choices: keepTarget, keepAbsorbed, combine, custom
+        let keepTargetMerged = try repo.mergeOffers(
+            sourceOfferId: b.id,
+            into: a.id,
+            resolution: .init(userNotes: .keepTarget),
+            now: t2
+        )
+        #expect(keepTargetMerged.userNotes == "Target note")
+        #expect(keepTargetMerged.userFieldTimestamps["user_notes"] == t2)
+
+        let rawC = try repo.insertOffer(OfferRecord(id: "notes-c", issuer: "招行", title: "C", benefit: "10", category: .directDiscount, publishedAt: t0))
+        let rawD = try repo.insertOffer(OfferRecord(id: "notes-d", issuer: "招行", title: "D", benefit: "10", category: .directDiscount, publishedAt: t1))
+        _ = try repo.updateUserNotes(offerId: rawC.id, notes: "C note", basedOn: rawC, now: t0)
+        _ = try repo.updateUserNotes(offerId: rawD.id, notes: "D note", basedOn: rawD, now: t1)
+        let keepAbsorbedMerged = try repo.mergeOffers(
+            sourceOfferId: rawD.id,
+            into: rawC.id,
+            resolution: .init(userNotes: .keepAbsorbed),
+            now: t2
+        )
+        #expect(keepAbsorbedMerged.userNotes == "D note")
+        #expect(keepAbsorbedMerged.userFieldTimestamps["user_notes"] == t2)
+
+        let rawE = try repo.insertOffer(OfferRecord(id: "notes-e", issuer: "招行", title: "E", benefit: "10", category: .directDiscount, publishedAt: t0))
+        let rawF = try repo.insertOffer(OfferRecord(id: "notes-f", issuer: "招行", title: "F", benefit: "10", category: .directDiscount, publishedAt: t1))
+        _ = try repo.updateUserNotes(offerId: rawE.id, notes: "E note", basedOn: rawE, now: t0)
+        _ = try repo.updateUserNotes(offerId: rawF.id, notes: "F note", basedOn: rawF, now: t1)
+        let customMerged = try repo.mergeOffers(
+            sourceOfferId: rawF.id,
+            into: rawE.id,
+            resolution: .init(userNotes: .custom("Custom merged note")),
+            now: t2
+        )
+        #expect(customMerged.userNotes == "Custom merged note")
+        #expect(customMerged.userFieldTimestamps["user_notes"] == t2)
+
+        // 2. Explicit split blocks merge BEFORE personal field conflict reporting
+        let splitSourceOffer = try repo.insertOffer(OfferRecord(
+            id: "split-parent",
+            issuer: "招行",
+            title: "Parent",
+            benefit: "10",
+            category: .directDiscount,
+            evidence: [
+                OfferEvidence(sourceId: "s-1", kind: .official, note: "ev1", observedAt: t0),
+                OfferEvidence(sourceId: "s-2", kind: .official, note: "ev2", observedAt: t1),
+            ],
+            sourceIds: ["s-1", "s-2"],
+            publishedAt: t0
+        ))
+        let (remaining, splitOff) = try repo.splitEvidence(from: splitSourceOffer.id, sourceIds: ["s-2"], now: t1)
+        _ = try repo.updateUserNotes(offerId: remaining.id, notes: "Remaining note", basedOn: remaining, now: t1)
+        _ = try repo.updateUserNotes(offerId: splitOff.id, notes: "Split note", basedOn: splitOff, now: t1)
+        _ = try repo.setFitOverride(offerId: remaining.id, override: .eligible, now: t1)
+        _ = try repo.setFitOverride(offerId: splitOff.id, override: .ineligible, now: t1)
+
+        #expect(throws: OfferRepositoryError.mergeBlockedByExplicitSplit) {
+            try repo.mergeOffers(sourceOfferId: splitOff.id, into: remaining.id, now: t2)
+        }
+        #expect(try repo.fetchOffer(id: remaining.id)?.userNotes == "Remaining note")
+        #expect(try repo.fetchOffer(id: splitOff.id)?.userNotes == "Split note")
+    }
+
+    @Test("Manual merge reconciles planning, favorite, dismissal, and stopped tracking without losing stop intent")
+    func mergeOffersReconcilesPlanningFavoriteDismissalAndStoppedTracking() throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let repo = OfferRepository(container: db)
+        let wallet = WalletRepository(container: db)
+
+        let rawA = try repo.insertOffer(OfferRecord(id: "dec-a", issuer: "建行", title: "Plan A", benefit: "10", category: .taskCampaign, publishedAt: t0))
+        let rawB = try repo.insertOffer(OfferRecord(id: "dec-b", issuer: "建行", title: "Plan B", benefit: "10", category: .taskCampaign, publishedAt: t1))
+
+        let planA = OfferPlanningRules(enrollmentMode: .manual, enrollmentDeadline: "2026-12-20")
+        let planB = OfferPlanningRules(enrollmentMode: .manual, enrollmentDeadline: "2026-12-28")
+        _ = try repo.updateOfferFields(offerId: rawA.id, patch: .init(planningRules: .some(planA)), basedOn: rawA, now: t0)
+        _ = try repo.updateOfferFields(offerId: rawB.id, patch: .init(planningRules: .some(planB)), basedOn: rawB, now: t1)
+        _ = try repo.setFavorite(offerId: rawA.id, isFavorite: true, now: t0)
+        _ = try repo.setFavorite(offerId: rawB.id, isFavorite: false, now: t1)
+        _ = try repo.setDismissed(offerId: rawA.id, dismissed: false, now: t0)
+        _ = try repo.setDismissed(offerId: rawB.id, dismissed: true, now: t1)
+
+        // Target explicitly stopped tracking; absorbed is actively tracked with a participation
+        _ = try wallet.enableTrackingAndReminders(offerId: rawA.id, periodKey: "2026-12", reminderLevel: .off, now: t0)
+        try wallet.stopTracking(offerId: rawA.id, now: t1)
+        _ = try wallet.enableTrackingAndReminders(offerId: rawB.id, periodKey: "2026-12", reminderLevel: .mustGrab, now: t1)
+
+        let savedA = try #require(try repo.fetchOffer(id: rawA.id))
+        let savedB = try #require(try repo.fetchOffer(id: rawB.id))
+
+        #expect(throws: OfferRepositoryError.mergePersonalFieldConflict([
+            OfferMergeConflict(field: "is_dismissed", targetValue: "false", absorbedValue: "true"),
+            OfferMergeConflict(field: "is_favorite", targetValue: "true", absorbedValue: "false"),
+            OfferMergeConflict(field: "planning_json", targetValue: savedA.planningJSON, absorbedValue: savedB.planningJSON),
+            OfferMergeConflict(field: "tracked_at", targetValue: nil, absorbedValue: savedB.trackedAt),
+        ])) {
+            try repo.mergeOffers(sourceOfferId: rawB.id, into: rawA.id, now: t2)
+        }
+        // Both rows remain untouched on unresolved conflict
+        #expect(try repo.fetchOffer(id: rawA.id) != nil)
+        #expect(try repo.fetchOffer(id: rawB.id) != nil)
+
+        let merged = try repo.mergeOffers(
+            sourceOfferId: rawB.id,
+            into: rawA.id,
+            resolution: .init(fieldChoices: [
+                "is_dismissed": .keepTarget,
+                "is_favorite": .keepAbsorbed,
+                "planning_json": .keepAbsorbed,
+                "tracked_at": .keepTarget,
+            ]),
+            now: t2
+        )
+        #expect(merged.isDismissed == false)
+        #expect(merged.isFavorite == false)
+        #expect(merged.planningRules == planB)
+        #expect(merged.trackedAt == nil)
+        #expect(merged.userFieldTimestamps["is_dismissed"] == t2)
+        #expect(merged.userFieldTimestamps["is_favorite"] == t2)
+        #expect(merged.userFieldTimestamps["planning_json"] == t2)
+        #expect(merged.userFieldTimestamps["tracked_at"] == t2)
+
+        let mergedParts = try wallet.fetchParticipations(offerId: rawA.id)
+        #expect(mergedParts.count == 1)
+        #expect(mergedParts[0].trackingEnabled == false)
+        #expect(mergedParts[0].reminderLevel == .off)
+
+        // Stopped tracking on absorbed offer must not be wiped out by default untracked target
+        let defaultUntracked = try repo.insertOffer(OfferRecord(id: "stop-target", issuer: "工行", title: "Default", benefit: "10", category: .taskCampaign, publishedAt: t0))
+        let stoppedSource = try repo.insertOffer(OfferRecord(id: "stop-source", issuer: "工行", title: "Stopped", benefit: "10", category: .taskCampaign, publishedAt: t0))
+        _ = try wallet.enableTrackingAndReminders(offerId: stoppedSource.id, periodKey: "2026-12", reminderLevel: .off, now: t0)
+        try wallet.stopTracking(offerId: stoppedSource.id, now: t1)
+
+        let preservedStop = try repo.mergeOffers(sourceOfferId: stoppedSource.id, into: defaultUntracked.id, now: t2)
+        #expect(preservedStop.trackedAt == nil)
+        #expect(preservedStop.userFieldTimestamps["tracked_at"] != nil)
+    }
 }

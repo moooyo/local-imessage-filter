@@ -84,11 +84,10 @@ public enum DiscoverCodec {
             posterAttachment: \(index + 1)/\(total) (\(poster.filename))
             请结合上述文本与附带海报图片内容，提取所有明确正收益的独立优惠。若文本为空，请直接从海报图片中提取优惠。
             """
-            let normalizedImage = VisionPosterAnalyzer.pngEncodedImageData(from: poster.imageData)
             let req = AIChatRequest(
                 systemPrompt: systemPrompt,
                 userContent: .multimodalImageAndText(
-                    imageBase64PNG: normalizedImage.base64EncodedString(),
+                    imageBase64PNG: poster.pngData.base64EncodedString(),
                     text: imageText
                 ),
                 jsonSchema: schemaJSON,

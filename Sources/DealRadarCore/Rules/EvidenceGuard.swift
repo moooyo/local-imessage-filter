@@ -5,8 +5,8 @@ import Foundation
 
 public enum GuardedFactDecision: Equatable, Sendable {
     case appendCommunityEvidence(OfferEvidence)
-    case confirmEnrollment(offerId: String, periodKey: String?, originKey: String, sourceId: String)
-    case recordProgress(offerId: String, periodKey: String?, snapshot: ProgressSnapshot)
+    case confirmEnrollment
+    case recordProgress(ProgressSnapshot)
     case grantEntitlements(records: [EntitlementRecord])
     case appendEntitlementLog(entitlementIssuer: String, canonicalIssuer: String, entry: EntitlementLogEntry)
     case appendTargetedEntitlementLog(entitlementId: String, entry: EntitlementLogEntry)
@@ -41,10 +41,71 @@ public enum EvidenceGuard {
         pattern: "(?:(?:已(?:经)?(?:成功|完成|自动|为您|帮您)?(?:成功|完成)?|已完成|本次(?:已)?)(?:核销|扣减|扣除|使用|消耗)|已(?:从|在|于)[^，,。；;！!？?\\n]{1,16}(?:扣减|扣除|核销|使用)|(?:核销|扣减|扣除|使用)(?:成功|完成))"
     )
 
-    /// Builds a deterministic, array-index-independent origin/pending key for a fact emitted from `(sourceId, anchor)`.
-    public static func stableFactKey(sourceId: String, anchor: String, item: FactReadItem) -> String {
-        let cleanAnchor = anchor.trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(sourceId):\(cleanAnchor):\(item.category.rawValue):\(factFingerprint(item))"
+    /// An abstention is not a selection, even if there was only one candidate.
+    public enum OfferMatch {
+        case selected(String)
+        case unresolved([String])
+    }
+
+    public static func stableFactKey(for item: FactReadItem, source: SourceRecord) -> String {
+        ResolvedFact(item, source: source).key
+    }
+
+    /// Interpret the source once, before checking either the local decision or its ledger effect.
+    struct ResolvedFact {
+        let source: SourceRecord
+        let item: FactReadItem
+        let anchor: String
+        let block: SourceBlock?
+        let campaign: String
+        let period: String?
+        let amount: ScaledQuantity?
+        let cutoff: CivilDate?
+        let expiry: String?
+        let progress: ProgressKind?
+        let reward: RewardKind?
+        let code: String?
+        let payout: (officialDeadline: String?, estimatedDate: String?)
+        let key: String
+
+        init(_ item: FactReadItem, source: SourceRecord) {
+            self.source = source
+            self.item = item
+            let anchor = item.src.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.anchor = anchor
+            block = source.evidenceBlocks.first { $0.id == anchor }
+            let text = block?.text ?? source.rawText
+            let trimmed = item.credentialCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+            code = trimmed.flatMap { $0.isEmpty ? nil : $0 }
+            progress = [.progress, .achievement].contains(item.category) ? resolveProgressKind(for: item, blockText: text) : nil
+            reward = [.awardPromised, .claimUnlocked, .awardDelivered].contains(item.category)
+                ? resolveRewardKind(for: item, code: code, blockText: text) : nil
+            payout = item.category == .awardPromised ? resolvePromisedPayoutDates(for: item, blockText: text) : (nil, nil)
+            campaign = item.campaignName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            period = item.period.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
+            amount = if let value = item.amount, value.isFinite, let unit = item.unit {
+                ScaledQuantity(double: abs(value), unit: unit)
+            } else { nil }
+            cutoff = progress == nil ? nil : clampFutureCutoff(rawCutoff: item.cutoffDate,
+                receivedDate: ISO8601Timestamp.civilDate(from: source.receivedAt, timeZoneIdentifier: source.sourceTimezone))
+            expiry = item.category == .awardPromised || reward == .cashCredit && item.category == .awardDelivered
+                ? nil : normalizedDateString(item.expiresAt)
+
+            // Identity depends on resolved evidence, never on free-form wording or a proposed match.
+            let quantity = max(item.quantity ?? 1, 1)
+            let amountKey = amount.map { "\($0.minorUnits):\($0.unit.rawValue)" } ?? ""
+            let payoutKey = payout.officialDeadline ?? payout.estimatedDate ?? ""
+            let parts: [String] = [
+                IssuerRegistry.canonicalKey(for: item.issuer), item.category.rawValue,
+                item.category == .awardPromised ? "promised" : item.polarity.rawValue,
+                normalizeMatchText(campaign), period ?? "",
+                amountKey, progress?.rawValue ?? "", cutoff?.isoString ?? "", code ?? "", expiry ?? "", payoutKey,
+                reward?.rawValue ?? "", item.cardLast4?.filter(\.isNumber) ?? "", quantity > 1 ? String(quantity) : ""
+            ]
+            let digest = SHA256.hash(data: Data(CoreJSON.encode(parts).utf8))
+            let fingerprint = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+            key = "\(source.id):\(anchor):\(item.category.rawValue):\(fingerprint)"
+        }
     }
 
     /// Conservatively resolves active allowance-pool candidates for a `.usage` or `.balanceCheckpoint` fact.
@@ -199,7 +260,7 @@ public enum EvidenceGuard {
         }
         return .queueAmbiguousPendingFact(
             PendingFactItem(
-                id: entry.originKey ?? stableFactKey(sourceId: source.id, anchor: anchor, item: item),
+                id: entry.originKey ?? ResolvedFact(item, source: source).key,
                 fact: item,
                 candidateEntitlementIds: matched.map(\.id),
                 createdAt: source.receivedAt
@@ -213,14 +274,18 @@ public enum EvidenceGuard {
     public static func validateFact(
         _ item: FactReadItem,
         source: SourceRecord,
-        matchedOfferIds: [String] = [],
-        targetOffer: OfferRecord? = nil,
+        match: OfferMatch = .unresolved([]),
         candidateEntitlements: [EntitlementRecord]? = nil,
         holdings: [HoldingRecord] = []
     ) -> GuardedFactDecision {
-        // 1. Anchor integrity check: src must match a host-assigned block or QR anchor on `source`.
-        let anchor = item.src.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matchedBlock = source.evidenceBlocks.first(where: { $0.id == anchor })
+        validate(ResolvedFact(item, source: source), match: match, candidateEntitlements: candidateEntitlements, holdings: holdings)
+    }
+
+    static func validate(
+        _ fact: ResolvedFact, match: OfferMatch,
+        candidateEntitlements: [EntitlementRecord]? = nil, holdings: [HoldingRecord] = []
+    ) -> GuardedFactDecision {
+        let item = fact.item, source = fact.source, anchor = fact.anchor, matchedBlock = fact.block
         guard !anchor.isEmpty,
               matchedBlock != nil || source.visionCodes.contains(where: { $0.id == anchor }) else {
             return .rejected(reason: "invalid_anchor:\(anchor)")
@@ -266,67 +331,50 @@ public enum EvidenceGuard {
             return .rejected(reason: "service_reservation_not_usage")
         }
 
-        let stableKey = stableFactKey(sourceId: source.id, anchor: anchor, item: item)
+        let stableKey = fact.key
+        let campaign = fact.campaign
+        let selected: String?
+        switch match {
+        case .selected(let id): selected = id
+        case .unresolved(let ids):
+            // A confirmed, unnamed grant exists independently of any promotional candidate.
+            if !ids.isEmpty, !campaign.isEmpty, !item.category.isPoolReceipt,
+               item.polarity == .confirmed || item.category == .awardPromised {
+                return .queueAmbiguousPendingFact(.init(id: stableKey, fact: item,
+                    candidateOfferIds: Set(ids).sorted(), createdAt: source.receivedAt))
+            }
+            selected = nil
+        }
 
         // 6. Campaign-bound mutations: enrollment, progress, achievement require explicit `campaignName != nil` and confirmed polarity.
         switch item.category {
         case .enrollment, .progress, .achievement:
-            let cleanCampaign = item.campaignName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !cleanCampaign.isEmpty else {
+            guard !campaign.isEmpty else {
                 return .rejected(reason: "missing_explicit_campaign_name")
             }
             guard item.polarity == .confirmed else {
                 return .rejected(reason: "\(item.category.rawValue)_not_confirmed")
             }
-            let sortedOfferIds = Array(Set(matchedOfferIds)).sorted()
-            if sortedOfferIds.count > 1 {
-                return .queueAmbiguousPendingFact(
-                    PendingFactItem(
-                        id: stableKey,
-                        fact: item,
-                        candidateOfferIds: sortedOfferIds,
-                        createdAt: source.receivedAt
-                    )
-                )
-            }
-            guard let offerId = sortedOfferIds.first ?? targetOffer?.id else {
+            guard selected != nil else {
                 return .rejected(reason: "no_matched_campaign_offer")
             }
 
-            let sourceDate = ISO8601Timestamp.civilDate(from: source.receivedAt, timeZoneIdentifier: source.sourceTimezone)
-            let clampedCutoff = clampFutureCutoff(rawCutoff: item.cutoffDate, receivedDate: sourceDate)
-            // Delivery time is not the business period. Only CampaignScope can infer it from stored rows.
-            let resolvedPeriod = item.period.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .flatMap { $0.isEmpty ? nil : $0 }
-
             if item.category == .enrollment {
-                return .confirmEnrollment(offerId: offerId, periodKey: resolvedPeriod, originKey: stableKey, sourceId: source.id)
+                return .confirmEnrollment
             }
 
-            let scaledValue: ScaledQuantity?
-            if let amount = item.amount, amount.isFinite, let unit = item.unit {
-                scaledValue = ScaledQuantity(double: abs(amount), unit: unit)
-            } else {
-                scaledValue = nil
-            }
-
-            let resolvedProgressKind = resolveProgressKind(for: item, blockText: blockText)
-            let isGap = resolvedProgressKind == .remainingGap
-            let isAchieved = item.polarity == .confirmed && (item.category == .achievement || resolvedProgressKind == .achieved)
             let snapshot = ProgressSnapshot(
                 originKey: stableKey,
                 label: item.summary,
-                value: scaledValue,
-                progressKind: resolvedProgressKind,
-                isRemainingGap: isGap,
-                isAchieved: isAchieved,
-                cutoffDate: clampedCutoff,
+                value: fact.amount,
+                progressKind: fact.progress ?? .total,
+                cutoffDate: fact.cutoff,
                 origin: .official,
                 sourceId: source.id,
                 sourceBlock: anchor,
                 createdAt: source.receivedAt
             )
-            return .recordProgress(offerId: offerId, periodKey: resolvedPeriod, snapshot: snapshot)
+            return .recordProgress(snapshot)
 
         case .awardPromised, .claimUnlocked, .awardDelivered:
             // Payout stage separation:
@@ -336,112 +384,46 @@ public enum EvidenceGuard {
             if (item.category == .awardDelivered || item.category == .claimUnlocked) && item.polarity != .confirmed {
                 return .rejected(reason: "\(item.category.rawValue)_requires_confirmed_polarity")
             }
-            let sortedOfferIds = Array(Set(matchedOfferIds)).sorted()
-            if sortedOfferIds.count > 1 {
-                return .queueAmbiguousPendingFact(
-                    PendingFactItem(
-                        id: stableKey,
-                        fact: item,
-                        candidateOfferIds: sortedOfferIds,
-                        createdAt: source.receivedAt
-                    )
-                )
-            }
-            let linkedOfferId = sortedOfferIds.first ?? targetOffer?.id
-
-            let trimmedCode = item.credentialCode?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let code = trimmedCode.flatMap { $0.isEmpty ? nil : $0 }
+            let code = fact.code
             if item.rewardKind == .cashCredit && code != nil {
                 return .rejected(reason: "ambiguous_cash_credit_with_credential_code")
             }
 
-            let resolvedRewardKind = resolveRewardKind(for: item, code: code, blockText: blockText)
-            let isCashCredit = resolvedRewardKind == .cashCredit
-
-            let targetState: EntitlementState
+            let cash = fact.reward == .cashCredit
+            let state: EntitlementState
             let family: WalletFamily
-            let resolvedExpiresAt: String?
-            let resolvedPayoutDeadline: String?
-            let estimatedPayoutDate: String?
-
             switch item.category {
             case .awardPromised:
-                targetState = .promised
-                family = isCashCredit ? .recurringClaimRight : .voucherInstance
-                resolvedExpiresAt = nil
-                let payoutDates = resolvePromisedPayoutDates(for: item, blockText: blockText)
-                resolvedPayoutDeadline = payoutDates.officialDeadline
-                estimatedPayoutDate = payoutDates.estimatedDate
+                state = .promised
+                family = cash ? .recurringClaimRight : .voucherInstance
             case .claimUnlocked:
-                targetState = .claimable
+                state = .claimable
                 family = .recurringClaimRight
-                resolvedExpiresAt = normalizedDateString(item.expiresAt)
-                resolvedPayoutDeadline = nil
-                estimatedPayoutDate = nil
             default:
-                if isCashCredit {
-                    targetState = .credited
-                    family = .recurringClaimRight
-                    resolvedExpiresAt = nil
-                } else {
-                    targetState = .available
-                    family = .voucherInstance
-                    resolvedExpiresAt = normalizedDateString(item.expiresAt)
-                }
-                resolvedPayoutDeadline = nil
-                estimatedPayoutDate = nil
+                state = cash ? .credited : .available
+                family = cash ? .recurringClaimRight : .voucherInstance
             }
-
-            let batchId = "\(source.id):\(anchor)"
-            let count = isCashCredit ? 1 : max(1, item.quantity ?? 1)
-            let scaledAmount: ScaledQuantity? = if let amount = item.amount, amount.isFinite, let unit = item.unit {
-                ScaledQuantity(double: abs(amount), unit: unit)
-            } else {
-                nil
-            }
-            let valueDisplay = scaledAmount?.formattedString ?? item.summary
-
-            let cleanCampaign = item.campaignName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let title = (cleanCampaign?.isEmpty == false ? cleanCampaign! : item.summary)
-            let cleanPeriod = item.period?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let periodKey = cleanPeriod.flatMap { $0.isEmpty ? nil : $0 }
-
-            let stageTag = item.category.rawValue
-            let originKeys: [String]
-            if let code, item.category == .awardDelivered, !isCashCredit {
-                originKeys = ["\(source.id):\(anchor):grant:\(stageTag):\(code)"]
-            } else {
-                let fingerprint = factFingerprint(
-                    item,
-                    resolvedRewardKind: resolvedRewardKind,
-                    resolvedPayoutDeadline: resolvedPayoutDeadline
-                )
-                originKeys = (0..<count).map { "\(source.id):\(anchor):grant:\(stageTag):\(fingerprint):\($0)" }
-            }
-
+            let effectiveCode = state == .available ? code : nil
+            let count = cash || effectiveCode != nil ? 1 : max(1, item.quantity ?? 1)
             let rewardMetadata = RewardMetadata(
-                rewardKind: resolvedRewardKind,
-                amountMinorUnits: scaledAmount?.minorUnits,
-                amountUnit: scaledAmount?.unit,
-                estimatedPayoutDate: estimatedPayoutDate
+                rewardKind: fact.reward, amountMinorUnits: fact.amount?.minorUnits,
+                amountUnit: fact.amount?.unit, estimatedPayoutDate: fact.payout.estimatedDate
             )
-            let effectiveCode = (item.category == .awardDelivered && !isCashCredit) ? code : nil
-
-            let records = originKeys.map { originKey in
+            let records = (0..<count).map { index in
                 EntitlementRecord(
-                    originKey: originKey,
+                    originKey: "\(stableKey):\(index)",
                     family: family,
                     issuer: item.issuer,
-                    title: title,
-                    valueDisplay: valueDisplay,
+                    title: campaign.isEmpty ? item.summary : campaign,
+                    valueDisplay: fact.amount?.formattedString ?? item.summary,
                     credentialCode: effectiveCode,
-                    linkedOfferId: linkedOfferId,
-                    periodKey: periodKey,
-                    issuanceBatchId: batchId,
-                    expiresAt: resolvedExpiresAt,
-                    expectedPayoutDeadline: resolvedPayoutDeadline,
+                    linkedOfferId: selected,
+                    periodKey: fact.period,
+                    issuanceBatchId: "\(source.id):\(anchor)",
+                    expiresAt: fact.expiry,
+                    expectedPayoutDeadline: fact.payout.officialDeadline,
                     rewardMetadata: rewardMetadata.isEmpty ? nil : rewardMetadata,
-                    state: targetState,
+                    state: state,
                     sourceIds: [source.id],
                     createdAt: source.receivedAt,
                     systemUpdatedAt: source.receivedAt
@@ -587,7 +569,7 @@ public enum EvidenceGuard {
         if let explicit = item.progressKind {
             return explicit
         }
-        let text = "\(blockText) \(item.summary)"
+        let text = blockText
         if ["还差", "距达标", "距离达标", "尚差"].contains(where: { text.contains($0) }) {
             return .remainingGap
         }
@@ -606,7 +588,7 @@ public enum EvidenceGuard {
         if let explicit = item.rewardKind {
             return explicit
         }
-        let combined = "\(blockText) \(item.summary)".lowercased()
+        let combined = blockText.lowercased()
         if voucherRewardIndicators.contains(where: { combined.contains($0) }) {
             return .voucher
         }
@@ -626,7 +608,7 @@ public enum EvidenceGuard {
             return (nil, nil)
         }
 
-        let combined = "\(blockText)\n\(item.summary)"
+        let combined = blockText
         let clauseSeparators = CharacterSet(charactersIn: "，,。；;！!？?\n\r")
         let clauses = combined.components(separatedBy: clauseSeparators)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -665,47 +647,6 @@ public enum EvidenceGuard {
             return trimmed
         }
         return nil
-    }
-
-    private static func factFingerprint(
-        _ item: FactReadItem,
-        resolvedRewardKind: RewardKind? = nil,
-        resolvedPayoutDeadline: String? = nil
-    ) -> String {
-        let issuerKey = IssuerRegistry.canonicalKey(for: item.issuer)
-        let amountKey: String
-        if let amount = item.amount, amount.isFinite, let unit = item.unit {
-            amountKey = "\(ScaledQuantity(double: abs(amount), unit: unit).minorUnits):\(unit.rawValue)"
-        } else {
-            amountKey = ""
-        }
-        let polarityKey = item.category == .awardPromised ? "promised" : item.polarity.rawValue
-        let normalizedQty = (item.quantity ?? 1) <= 1 ? "" : String(item.quantity!)
-        let expiresKey = item.category == .awardPromised ? "" : (normalizedDateString(item.expiresAt) ?? item.expiresAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
-        let rawPayout = resolvedPayoutDeadline ?? item.payoutDeadline ?? (item.category == .awardPromised ? item.expiresAt : nil)
-        let payoutKey = normalizedDateString(rawPayout) ?? rawPayout?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let rewardKindKey = (resolvedRewardKind ?? item.rewardKind)?.rawValue ?? ""
-
-        // Deliberately exclude free-form `summary` so rewording the same source anchor stays idempotent.
-        let parts: [String] = [
-            issuerKey,
-            item.category.rawValue,
-            polarityKey,
-            normalizeMatchText(item.campaignName ?? ""),
-            item.period?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-            amountKey,
-            item.progressKind?.rawValue ?? "",
-            item.cutoffDate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-            item.credentialCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-            expiresKey,
-            payoutKey,
-            rewardKindKey,
-            item.cardLast4?.filter(\.isNumber) ?? "",
-            normalizedQty,
-        ]
-        let payload = CoreJSON.encode(parts)
-        let digest = SHA256.hash(data: Data(payload.utf8))
-        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func hasConfirmedUsageEvidence(in text: String) -> Bool {

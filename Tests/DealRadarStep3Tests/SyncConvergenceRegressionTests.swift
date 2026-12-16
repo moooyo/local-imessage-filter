@@ -129,9 +129,7 @@ struct SyncConvergenceRegressionTests {
         ])
 
         // Mac receives official enrollment receipt at t2; offline iPhone taps Track later at t3.
-        _ = try macWallet.recordOfficialEnrollment(
-            offerId: offer.id, periodKey: "2026-12", sourceId: "sms-official-enroll-12", now: t2
-        )
+        _ = try seedEnrollment(macDB, offer, sourceId: "sms-official-enroll-12", now: t2)
         _ = try phoneWallet.enableTrackingAndReminders(
             offerId: offer.id, periodKey: "2026-12", reminderLevel: .off, now: t3
         )
@@ -178,7 +176,7 @@ struct SyncConvergenceRegressionTests {
 
         // Phone explicitly marks notEnrolled (user lock) at t1; Mac records official enrollment at t2 > t1.
         _ = try phoneWallet.confirmEnrollment(offerId: offer.id, periodKey: "2026-12", state: .notEnrolled, now: t1)
-        _ = try macWallet.recordOfficialEnrollment(offerId: offer.id, periodKey: "2026-12", sourceId: "sms-late", now: t2)
+        _ = try seedEnrollment(macDB, offer, sourceId: "sms-late", now: t2)
 
         try twoWaySync(macSync: macSync, phoneSync: phoneSync, now: tSync)
 
@@ -220,7 +218,7 @@ struct SyncConvergenceRegressionTests {
         _ = try phoneSync.applyCloudKitBatch(CloudKitInboundBatch(offers: [stoppedOffer], participations: [stoppedPart]), now: t1)
 
         // Mac gets late official enrollment on the stopped campaign at t2; offline Phone explicitly rejoins at t3.
-        _ = try macWallet.recordOfficialEnrollment(offerId: offer.id, periodKey: "2026-12", sourceId: "sms-rejoin", now: t2)
+        _ = try seedEnrollment(macDB, offer, sourceId: "sms-rejoin", now: t2)
         _ = try phoneWallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-12", reminderLevel: .normal, now: t3)
 
         let phoneParent = CloudKitInboundBatch(offers: [try #require(try phoneOffers.fetchOffer(id: offer.id))])
@@ -267,7 +265,7 @@ struct SyncConvergenceRegressionTests {
             evidence: [OfferEvidence(sourceId: "src-B", kind: .community, note: "群友转发", observedAt: t0)],
             sourceIds: ["src-B"], publishedAt: t0, createdAt: t0, aiUpdatedAt: t0
         ))
-        let partB = try macWallet.recordOfficialEnrollment(offerId: offerB.id, periodKey: "2026-12", sourceId: "src-B", now: t0)
+        let partB = try seedEnrollment(macDB, offerB, sourceId: "src-B", now: t0)
         let entOrigin = "grant:ccb:lounge:reg11"
         let savedEnt = try #require(try macWallet.grantEntitlements([EntitlementRecord(
             originKey: entOrigin,
@@ -818,4 +816,254 @@ struct SyncConvergenceRegressionTests {
             #expect(pending == [ref.filename], "Case \(testCase) must NOT clear pending_asset_uploads")
         }
     }
+
+    @Test("#26: Successful upload and verified conflict share one exact-filename queue write and guard ACK identity")
+    func attachmentSuccessAndConflictClearExactFilenamesInSingleQueueWrite() async throws {
+        let localRoot = FileManager.default.temporaryDirectory.appendingPathComponent("reg26-single-local-\(UUID().uuidString)", isDirectory: true)
+        let peerRoot = FileManager.default.temporaryDirectory.appendingPathComponent("reg26-single-peer-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: localRoot)
+            try? FileManager.default.removeItem(at: peerRoot)
+        }
+        let localStore = try AttachmentStore(libraryRoot: localRoot)
+        let peerStore = try AttachmentStore(libraryRoot: peerRoot)
+        let db = try DatabaseContainer(inMemory: true)
+        let offers = OfferRepository(container: db)
+        let engine = CloudKitSyncEngine(databaseContainer: db, attachmentStore: localStore)
+
+        let sharedBytes = Data("same-bytes-two-extensions".utf8)
+        let savedPngRef = try localStore.store(data: sharedBytes, ext: "png", role: .manualPhoto)
+        let savedJpgRef = try localStore.store(data: sharedBytes, ext: "jpg", role: .manualPhoto)
+        let conflictBytes = Data("already-on-server-immutable-bytes".utf8)
+        let conflictRef = try localStore.store(data: conflictBytes, ext: "png", role: .manualPhoto)
+        let peerConflictRef = try peerStore.store(data: conflictBytes, ext: "png", role: .manualPhoto)
+
+        _ = try offers.insertOffer(OfferRecord(
+            id: "offer-single-write",
+            issuer: "中国银行",
+            title: "附件精确队列清理",
+            benefit: "立减15元",
+            category: .directDiscount,
+            attachments: [savedPngRef, conflictRef],
+            publishedAt: t0,
+            createdAt: t0,
+            aiUpdatedAt: t0
+        ))
+        // Seed a second queued filename sharing the same sha256 prefix with a different extension.
+        try await db.writer.write { db in
+            try LocalKVStore.writeCodable(
+                [savedPngRef.filename, savedJpgRef.filename, conflictRef.filename],
+                key: LocalKVKey.pendingAssetUploads,
+                in: db,
+                now: t0
+            )
+        }
+
+        let savedRID = CKRecord.ID(recordName: "att:\(savedPngRef.sha256)", zoneID: CloudKitRecordCodec.zoneID)
+        let conflictRID = CKRecord.ID(recordName: "att:\(conflictRef.sha256)", zoneID: CloudKitRecordCodec.zoneID)
+        let savedPngRec = try #require(engine.buildCKRecord(for: savedRID))
+        let conflictRec = try #require(engine.buildCKRecord(for: conflictRID))
+
+        // Forged saved ACKs with mismatched ext or mismatched recordID must be rejected
+        // without consuming the real in-flight upload or clearing pending_asset_uploads.
+        let wrongExtAck = CloudKitRecordCodec.encodeAttachment(
+            sha256: savedPngRef.sha256, ext: "jpg", fileURL: localStore.fileURL(for: savedJpgRef)
+        )
+        _ = try engine.applySentZoneChanges(savedRecords: [wrongExtAck], deletedRecordIDs: [], failedRecordSaves: [], now: t0)
+        #expect(engine.recentFailures.contains { $0.stage == "ack_upload" && $0.recordID == savedRID.recordName })
+
+        let wrongIDAck = CKRecord(recordType: CloudKitRecordCodec.RecordType.attachment, recordID: conflictRID)
+        wrongIDAck["sha256"] = savedPngRef.sha256 as CKRecordValue
+        wrongIDAck["ext"] = "png" as CKRecordValue
+        _ = try engine.applySentZoneChanges(savedRecords: [wrongIDAck], deletedRecordIDs: [], failedRecordSaves: [], now: t0)
+        #expect(engine.recentFailures.contains { $0.stage == "ack_upload" && $0.recordID == conflictRID.recordName })
+
+        let pendingBeforeBatch = try await db.writer.read { db in
+            try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
+        }
+        #expect(pendingBeforeBatch == [savedPngRef.filename, savedJpgRef.filename, conflictRef.filename])
+
+        // Install SQLite triggers to count writes to pending_asset_uploads during the mixed batch.
+        try await db.writer.write { db in
+            try db.execute(sql: """
+                CREATE TABLE test_kv_writes (id INTEGER PRIMARY KEY AUTOINCREMENT);
+                CREATE TRIGGER tr_kv_ins AFTER INSERT ON local_kv WHEN NEW.key = 'pending_asset_uploads'
+                BEGIN INSERT INTO test_kv_writes(id) VALUES (NULL); END;
+                CREATE TRIGGER tr_kv_upd AFTER UPDATE ON local_kv WHEN NEW.key = 'pending_asset_uploads'
+                BEGIN INSERT INTO test_kv_writes(id) VALUES (NULL); END;
+            """)
+        }
+
+        let peerServerRec = CloudKitRecordCodec.encodeAttachment(
+            sha256: peerConflictRef.sha256, ext: peerConflictRef.ext, fileURL: peerStore.fileURL(for: peerConflictRef)
+        )
+        let conflictErr = CKError(_nsError: NSError(
+            domain: CKErrorDomain,
+            code: CKError.Code.serverRecordChanged.rawValue,
+            userInfo: [CKRecordChangedErrorServerRecordKey: peerServerRec]
+        ))
+
+        try await engine.runSyncCycle(
+            enqueue: {},
+            send: {
+                let retries = try engine.applySentZoneChanges(
+                    savedRecords: [savedPngRec],
+                    deletedRecordIDs: [],
+                    failedRecordSaves: [(conflictRec, conflictErr)],
+                    now: t1
+                )
+                #expect(retries.isEmpty)
+            },
+            fetch: {}
+        )
+
+        let writeCount = try await db.writer.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM test_kv_writes") ?? 0
+        }
+        #expect(writeCount == 1)
+
+        let remainingAfterBatch = try await db.writer.read { db in
+            try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
+        }
+        #expect(remainingAfterBatch == [savedJpgRef.filename])
+
+        // Duplicate ACK after removal is rejected and does not write the queue again.
+        _ = try engine.applySentZoneChanges(savedRecords: [savedPngRec], deletedRecordIDs: [], failedRecordSaves: [], now: t2)
+        #expect(engine.recentFailures.contains { $0.stage == "ack_upload" && $0.recordID == savedRID.recordName })
+        let writeCountAfterDup = try await db.writer.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM test_kv_writes") ?? 0
+        }
+        #expect(writeCountAfterDup == 1)
+    }
+
+    @Test("#26: Missing-zone pause prevents clearing attachment queue regardless of error order", arguments: [true, false])
+    func missingZonePauseDoesNotClearAttachmentQueue(zoneErrorFirst: Bool) throws {
+        let localRoot = FileManager.default.temporaryDirectory.appendingPathComponent("reg26-pause-local-\(UUID().uuidString)", isDirectory: true)
+        let peerRoot = FileManager.default.temporaryDirectory.appendingPathComponent("reg26-pause-peer-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: localRoot)
+            try? FileManager.default.removeItem(at: peerRoot)
+        }
+        let localStore = try AttachmentStore(libraryRoot: localRoot)
+        let peerStore = try AttachmentStore(libraryRoot: peerRoot)
+        let db = try DatabaseContainer(inMemory: true)
+        let offers = OfferRepository(container: db)
+        let engine = CloudKitSyncEngine(databaseContainer: db, attachmentStore: localStore)
+
+        let savedRef = try localStore.store(data: Data("pause-saved-bytes".utf8), ext: "png", role: .manualPhoto)
+        let conflictBytes = Data("pause-conflict-bytes".utf8)
+        let conflictRef = try localStore.store(data: conflictBytes, ext: "png", role: .manualPhoto)
+        let peerConflictRef = try peerStore.store(data: conflictBytes, ext: "png", role: .manualPhoto)
+
+        let offer = try offers.insertOffer(OfferRecord(
+            id: "offer-pause-att",
+            issuer: "招商银行",
+            title: "云区丢失暂停附件测试",
+            benefit: "返20",
+            category: .directDiscount,
+            attachments: [savedRef, conflictRef],
+            publishedAt: t0,
+            createdAt: t0,
+            aiUpdatedAt: t0
+        ))
+
+        let offerRec = try #require(engine.buildCKRecord(for: CKRecord.ID(recordName: offer.id, zoneID: CloudKitRecordCodec.zoneID)))
+        let savedRec = try #require(engine.buildCKRecord(for: CKRecord.ID(recordName: "att:\(savedRef.sha256)", zoneID: CloudKitRecordCodec.zoneID)))
+        let conflictRec = try #require(engine.buildCKRecord(for: CKRecord.ID(recordName: "att:\(conflictRef.sha256)", zoneID: CloudKitRecordCodec.zoneID)))
+
+        let peerServerRec = CloudKitRecordCodec.encodeAttachment(
+            sha256: peerConflictRef.sha256, ext: peerConflictRef.ext, fileURL: peerStore.fileURL(for: peerConflictRef)
+        )
+        let conflictErr = CKError(_nsError: NSError(
+            domain: CKErrorDomain,
+            code: CKError.Code.serverRecordChanged.rawValue,
+            userInfo: [CKRecordChangedErrorServerRecordKey: peerServerRec]
+        ))
+        let zoneMissingErr = CKError(_nsError: NSError(domain: CKErrorDomain, code: CKError.Code.zoneNotFound.rawValue))
+
+        let failedSaves: [(record: CKRecord, error: CKError)] = zoneErrorFirst
+            ? [(offerRec, zoneMissingErr), (conflictRec, conflictErr)]
+            : [(conflictRec, conflictErr), (offerRec, zoneMissingErr)]
+
+        let retries = try engine.applySentZoneChanges(
+            savedRecords: [savedRec],
+            deletedRecordIDs: [],
+            failedRecordSaves: failedSaves,
+            now: t1
+        )
+        #expect(retries.isEmpty)
+
+        let pause = try #require(try engine.persistedPauseState())
+        #expect(pause.reason == .remoteZoneNotFound)
+        #expect(engine.status == .paused(pause))
+
+        let pending = try db.writer.read { db in
+            try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
+        }
+        #expect(Set(pending) == [savedRef.filename, conflictRef.filename])
+    }
+
+    @Test("#26: Transient attachment save failure keeps queue intact, rejects stale ACK, and clears on retry")
+    func transientAttachmentFailureRetriesAndClearsExactFilename() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reg26-retry-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try AttachmentStore(libraryRoot: root)
+        let db = try DatabaseContainer(inMemory: true)
+        let offers = OfferRepository(container: db)
+        let engine = CloudKitSyncEngine(databaseContainer: db, attachmentStore: store)
+
+        let ref = try store.store(data: Data("retry-photo-bytes".utf8), ext: "png", role: .manualPhoto)
+        _ = try offers.insertOffer(OfferRecord(
+            id: "offer-retry-att",
+            issuer: "工商银行",
+            title: "附件重试测试",
+            benefit: "返10",
+            category: .directDiscount,
+            attachments: [ref],
+            publishedAt: t0,
+            createdAt: t0,
+            aiUpdatedAt: t0
+        ))
+
+        let rid = CKRecord.ID(recordName: "att:\(ref.sha256)", zoneID: CloudKitRecordCodec.zoneID)
+        let firstAttempt = try #require(engine.buildCKRecord(for: rid))
+        let networkErr = CKError(_nsError: NSError(domain: CKErrorDomain, code: CKError.Code.networkFailure.rawValue))
+
+        _ = try engine.applySentZoneChanges(
+            savedRecords: [],
+            deletedRecordIDs: [],
+            failedRecordSaves: [(firstAttempt, networkErr)],
+            now: t1
+        )
+        #expect(engine.recentFailures.contains { $0.stage == "save_record" && $0.recordID == rid.recordName })
+
+        // Delayed ACK for the failed attempt must be rejected because in-flight tracking was popped on failure.
+        _ = try engine.applySentZoneChanges(savedRecords: [firstAttempt], deletedRecordIDs: [], failedRecordSaves: [], now: t2)
+        #expect(engine.recentFailures.contains { $0.stage == "ack_upload" && $0.recordID == rid.recordName })
+        let pendingBeforeRetry = try db.writer.read { db in
+            try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
+        }
+        #expect(pendingBeforeRetry == [ref.filename])
+
+        // Re-build and succeed on retry -> clears exact filename.
+        let retryAttempt = try #require(engine.buildCKRecord(for: rid))
+        _ = try engine.applySentZoneChanges(savedRecords: [retryAttempt], deletedRecordIDs: [], failedRecordSaves: [], now: t3)
+        let pendingAfterRetry = try db.writer.read { db in
+            try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
+        }
+        #expect(pendingAfterRetry.isEmpty)
+    }
+}
+
+private func seedEnrollment(_ db: DatabaseContainer, _ offer: OfferRecord, sourceId: String, now: String) throws -> ParticipationRecord {
+    let sources = SourceRepository(container: db)
+    let msg = try sources.captureSource(.init(id: sourceId, kind: .messages, streamKey: "test", receivedAt: now,
+        discoverStatus: .done, rawText: offer.title + " enrollment confirmed"))
+    let fact = FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: offer.issuer,
+                            campaignName: offer.title, summary: msg.rawText, period: "2026-12")
+    _ = try sources.commitFacts([.init(fact: fact, target: offer)], source: msg, now: now)
+    guard let row = try WalletRepository(container: db).fetchParticipation(offerId: offer.id, periodKey: "2026-12") else {
+        throw WriteConflict.inactive
+    }
+    return row
 }

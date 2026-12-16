@@ -182,7 +182,7 @@ public final class PipelineOrchestrator: Sendable {
                         match = candidates.first { $0.id == matchedID }
                     }
                     var fit: FitPredicate?
-                    if priority != .backfill || !isOfferExpired(match ?? created, relativeTo: now) {
+                    if priority != .backfill || !OfferVisibility.hasEnded(match ?? created, now: now) {
                         let terms = "\(created.issuer) \(created.title) \(created.benefit) \(created.path ?? "") \(source.rawText)"
                         fit = try? await queue.enqueue(priority: priority) { [transport] in
                             try await FactAndExtractCodec.extractFit(termsText: terms, transport: transport)
@@ -320,61 +320,38 @@ public final class PipelineOrchestrator: Sendable {
             return PosterMaterialCollection(attributedEntries: [], posterOffers: [])
         }
 
-        var usedIDs = Set(source.visionCodes.map(\.id))
-        var nextQRIndex = max(
-            source.visionCodes.count + 1,
-            source.visionCodes.compactMap { region -> Int? in
-                guard region.id.hasPrefix("QR"), let n = Int(region.id.dropFirst(2)) else { return nil }
-                return n + 1
-            }.max() ?? 1
-        )
-
+        let allowUnanchoredFallback = attachments.count == 1 && loadedPosters.count == 1
+        var allVisionCodes = source.visionCodes
         var attributed: [AttributedPosterEntry] = []
         var posterOffers: [String] = []
         var seenPosterOffers: Set<String> = []
         for poster in loadedPosters {
-            var mutableCodes = source.visionCodes.filter { region in
-                Self.visionCode(
-                    region,
-                    belongsTo: poster,
-                    totalAttachments: attachments.count,
-                    totalLoadedPosters: loadedPosters.count
+            var codesForPoster = allVisionCodes.filter {
+                $0.belongsToAsset(
+                    hash: poster.assetHash,
+                    filename: poster.filename,
+                    allowUnanchoredFallback: allowUnanchoredFallback
                 )
             }
 
             // Fallback Vision scan for images materialized via direct retry or manual import without pre-scanned codes.
-            if mutableCodes.isEmpty,
-               let detected = try? VisionPosterAnalyzer.detectSquareQRCodes(in: poster.imageData, assetHash: poster.assetHash),
+            if codesForPoster.isEmpty,
+               let detected = try? VisionPosterAnalyzer.detectSquareQRCodes(in: poster.pngData, assetHash: poster.assetHash),
                !detected.isEmpty {
-                mutableCodes = detected.map { region in
-                    let assignedID: String
-                    if !usedIDs.contains(region.id) {
-                        assignedID = region.id
-                    } else {
-                        while usedIDs.contains("QR\(nextQRIndex)") { nextQRIndex += 1 }
-                        assignedID = "QR\(nextQRIndex)"
-                        nextQRIndex += 1
-                    }
-                    usedIDs.insert(assignedID)
-                    return VisionCodeRegion(
-                        id: assignedID,
-                        kind: region.kind,
-                        payload: region.payload,
-                        bbox: region.bbox,
-                        assetHash: poster.assetHash
-                    )
-                }
+                let beforeCount = allVisionCodes.count
+                allVisionCodes = VisionCodeRegion.merging(allVisionCodes, with: detected)
+                codesForPoster = Array(allVisionCodes.dropFirst(beforeCount))
             }
 
-            guard !mutableCodes.isEmpty else { continue }
-            let codesForPoster = mutableCodes
+            guard !codesForPoster.isEmpty else { continue }
+            let scopedCodes = codesForPoster
 
             let attr: PosterVisualAttributionResult
             do {
                 attr = try await queue.enqueue(priority: priority) { [transport] in
                     try await VisionPosterAnalyzer.attributePosterCodes(
-                        imagePNGData: poster.imageData,
-                        visionCodes: codesForPoster,
+                        poster: poster,
+                        visionCodes: scopedCodes,
                         transport: transport
                     )
                 }
@@ -391,7 +368,7 @@ public final class PipelineOrchestrator: Sendable {
             }
 
             var scopedSource = source
-            scopedSource.visionCodes = codesForPoster
+            scopedSource.visionCodes = scopedCodes
             for qr in attr.qrEntries {
                 if case .accepted(let entry) = EvidenceGuard.validatePosterCode(qr, source: scopedSource) {
                     attributed.append(AttributedPosterEntry(ownerOffer: qr.ownerOffer, entry: entry))
@@ -399,20 +376,6 @@ public final class PipelineOrchestrator: Sendable {
             }
         }
         return PosterMaterialCollection(attributedEntries: attributed, posterOffers: posterOffers)
-    }
-
-    private static func visionCode(
-        _ region: VisionCodeRegion,
-        belongsTo poster: PosterImageMaterial,
-        totalAttachments: Int,
-        totalLoadedPosters: Int
-    ) -> Bool {
-        if let hash = region.assetHash?.trimmingCharacters(in: .whitespacesAndNewlines), !hash.isEmpty {
-            return poster.assetHash.caseInsensitiveCompare(hash) == .orderedSame
-                || poster.filename.caseInsensitiveCompare(hash) == .orderedSame
-        }
-        // Without an explicit assetHash, ownership is only unambiguous when there is strictly one attachment.
-        return totalAttachments == 1 && totalLoadedPosters == 1
     }
 
     /// Resolves a poster QR's `ownerOffer` label to a single `DiscoverCard` index.
@@ -527,12 +490,4 @@ public final class PipelineOrchestrator: Sendable {
         return .init(fact: fact, unresolved: pool)
     }
 
-    private func isOfferExpired(_ offer: OfferRecord, relativeTo now: Date) -> Bool {
-        guard let dl = offer.deadline, dl != "长期",
-              let civil = CivilDate(isoString: dl),
-              let dlDate = civil.date(hour: 23, minute: 59) else {
-            return false
-        }
-        return dlDate < now
-    }
 }

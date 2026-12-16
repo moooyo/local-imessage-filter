@@ -176,6 +176,8 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
     public var amountUnit: MeasureUnit?
     /// Non-authoritative estimated payout date (never schedules D+1/D+8 overdue checks).
     public var estimatedPayoutDate: String?
+    /// Only an automatic settlement records its previous state so a new receipt can reopen it.
+    var fulfilledFrom: EntitlementState?
     /// IDs of later-stage entitlements that closed/fulfilled this claimable or promised stage.
     public var fulfilledByIds: [String]?
     /// IDs of prior claimable/promised entitlements closed/fulfilled by this entitlement.
@@ -202,6 +204,7 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
             && amountMinorUnits == nil
             && amountUnit == nil
             && estimatedPayoutDate == nil
+            && fulfilledFrom == nil
             && (fulfilledByIds ?? []).isEmpty
             && (fulfillsIds ?? []).isEmpty
     }
