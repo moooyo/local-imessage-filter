@@ -67,6 +67,19 @@ public struct OccurrenceState: Codable, Hashable, Sendable {
     }
 }
 
+/// Distinguishes a personal reminder bound to a specific tracked occurrence from an
+/// independent campaign/period memo that should survive individual occurrence completion.
+public enum PersonalReminderTarget: Codable, Hashable, Sendable {
+    /// Bound to a concrete occurrence (`OccurrenceIdentity.stateKey`, e.g. `"enrollment:2026-12-20@10:00"`).
+    case occurrence(stateKey: String)
+    /// Independent personal memo for the participation period, preserved across occurrence completion.
+    case independentMemo
+
+    public static func occurrence(_ identity: OccurrenceIdentity) -> PersonalReminderTarget {
+        .occurrence(stateKey: identity.stateKey)
+    }
+}
+
 /// Optional offline personal reminder instant stored in `participations.personal_reminders_json` (C3).
 /// Keeps saved value (`fireAt`) distinct from `enabled`, separate from official offer terms.
 public struct PersonalReminderTime: Codable, Hashable, Sendable {
@@ -75,6 +88,7 @@ public struct PersonalReminderTime: Codable, Hashable, Sendable {
     public var timeZone: String
     public var enabled: Bool
     public var label: String?
+    public var target: PersonalReminderTarget?
     public var updatedAt: String
     public var deletedAt: String?
 
@@ -84,6 +98,7 @@ public struct PersonalReminderTime: Codable, Hashable, Sendable {
         timeZone: String = "Asia/Shanghai",
         enabled: Bool = true,
         label: String? = nil,
+        target: PersonalReminderTarget? = nil,
         updatedAt: String = ISO8601Timestamp.string(),
         deletedAt: String? = nil
     ) {
@@ -92,6 +107,7 @@ public struct PersonalReminderTime: Codable, Hashable, Sendable {
         self.timeZone = timeZone
         self.enabled = enabled
         self.label = label
+        self.target = target
         self.updatedAt = updatedAt
         self.deletedAt = deletedAt
     }

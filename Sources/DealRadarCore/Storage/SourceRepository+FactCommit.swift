@@ -43,44 +43,143 @@ extension SourceRepository {
             }
             var applied = 0, queued = 0
             for plan in plans where plan.fact.category.isPoolReceipt {
-                switch try ReceiptConfirmationService.ingestEntitlementReceipt(plan.fact, sourceId: current.id, now: now, in: db) {
+                switch try ReceiptConfirmationService.ingestEntitlementReceipt(plan.fact, sourceId: current.id, now: now, undoScope: undoScope, in: db) {
                 case .applied: applied += 1
                 case .queuedPending: queued += 1
                 case .alreadyHandled, .rejected: break
                 }
             }
-            // The pool service can change the shared pending list inside this transaction.
-            if plans.contains(where: { $0.fact.category.isPoolReceipt }) {
-                guard let updated = try SourceRecord.fetchOne(db, key: source.id) else { throw WriteConflict.inactive }
-                current = updated
-            }
-            var seen = current.appliedFactIds
-            let dismissed = Set(current.dismissedFactIds)
-            var pending = current.pendingFacts
+            // Enrollment first: a receipt-only campaign can own progress and rewards in the same batch.
+            let candidates = plans.filter { !$0.fact.category.isPoolReceipt }
+            let ordered = candidates.filter { $0.fact.category == .enrollment } + candidates.filter { $0.fact.category != .enrollment }
+            var batchOwners: [String: Set<String>] = [:]
             var grants: [EntitlementRecord] = []
-            for plan in plans where !plan.fact.category.isPoolReceipt {
-                let evidence = EvidenceGuard.ResolvedFact(plan.fact, source: current)
+            var grantFacts: [String] = []
+            var touched = Set<String>()
+            for plan in ordered {
+                var evidence = EvidenceGuard.ResolvedFact(plan.fact, source: current)
+                let previous = try ReceiptFact.previous(evidence, in: db)
+                let campaign = evidence.campaign
+                let ownerKey = IssuerRegistry.canonicalKey(for: plan.fact.issuer) + ":" + campaign.lowercased()
+                if let previous {
+                    evidence.key = previous.id
+                    if touched.contains(previous.id) { continue }
+                    if previous.decision == .applied {
+                        if previous.category == .enrollment, let owner = previous.offerID {
+                            batchOwners[ownerKey, default: []].insert(owner)
+                        }
+                        if plan.target == nil || plan.target?.id == previous.offerID {
+                            try previous.enrich(evidence, now: now, in: db)
+                        }
+                        continue
+                    }
+                    guard previous.decision == .pending else { continue }
+                }
                 let key = evidence.key
-                guard !seen.contains(key), !dismissed.contains(key) else { continue }
-                let result = try Self.applyCampaignFact(plan, evidence: evidence, now: now, in: db)
-                switch result {
-                case .ignored: continue
-                case .pending(let review):
-                    pending.removeAll { $0.id == key }
-                    pending.append(review)
+                guard touched.insert(key).inserted else { continue }
+                var record = ReceiptFact(source: current, review: .init(id: key, fact: plan.fact, createdAt: current.receivedAt))
+                record.version = (previous?.version ?? 0) + 1
+                record.entitlementIDs = previous?.entitlementIDs ?? []
+                record.evidenceOffset = evidence.offset ?? previous?.evidenceOffset
+                var target = try plan.target.flatMap { try OfferRecord.fetchOne(db, key: $0.id) }
+                let ids = plan.unresolved.map(\.id)
+                if target == nil, ids.isEmpty, !campaign.isEmpty, let owners = batchOwners[ownerKey],
+                   owners.count == 1, let owner = owners.first {
+                    target = try OfferRecord.fetchOne(db, key: owner)
+                }
+                let seed = target == nil && ids.isEmpty && [.enrollment, .progress, .achievement].contains(plan.fact.category)
+                    && !campaign.isEmpty
+                    && !plan.fact.issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let stubID = seed ? DeterministicUUID.make(name: "receipt-offer:" + ownerKey) : nil
+                let match: EvidenceGuard.OfferMatch = (target?.id ?? stubID).map { .selected($0) } ?? .unresolved(ids)
+                let decision = EvidenceGuard.validate(evidence, match: match)
+                if case .rejected = decision { continue }
+                if let stubID {
+                    switch decision {
+                    case .confirmEnrollment, .recordProgress:
+                        target = try Self.receiptOffer(id: stubID, evidence: evidence, now: now, in: db)
+                        guard target?.deletedAt == nil else { continue }
+                    default: continue
+                    }
+                }
+                if case .queueAmbiguousPendingFact(let pending) = decision {
+                    record.review = pending
+                } else if case .appendCommunityEvidence(let note) = decision {
+                    guard var offer = target, !offer.splitFromSourceIds.contains(current.id) else { continue }
+                    offer.evidence = SyncMergeRules.mergeEvidence(offer.evidence, [note])
+                    offer.sourceIds = Set(offer.sourceIds + [current.id]).sorted()
+                    offer.syncDirty = true
+                    offer.localRevision += 1
+                    try offer.update(db)
+                    record.offerID = offer.id
+                    record.decision = .applied
+                } else if let offer = target {
+                    guard !offer.splitFromSourceIds.contains(current.id) else { throw WriteConflict.stale("match") }
+                    let scope = try CampaignScope(evidence, offer: offer, in: db)
+                    record.offerID = offer.id
+                    if let period = scope.period, !scope.needsReview {
+                        record.periodKey = period
+                        record.holdingID = scope.holdingID
+                        record.slot = scope.slot
+                        record.participationID = scope.participation?.id
+                        switch decision {
+                        case .confirmEnrollment:
+                            let row = try WalletRepository.applyEnrollment(offerId: offer.id, periodKey: period,
+                                subjectHoldingId: scope.holdingID, sourceId: current.id, slot: scope.slot, now: now, in: db)
+                            record.participationID = row.id
+                            batchOwners[ownerKey, default: []].insert(offer.id)
+                        case .recordProgress(let snapshot):
+                            let row = try WalletRepository.applyOfficialProgress(offerId: offer.id, periodKey: period,
+                                subjectHoldingId: scope.holdingID, snapshot: snapshot, now: now, in: db)
+                            record.participationID = row.id
+                            record.logID = snapshot.id
+                        case .grantEntitlements(var rewards):
+                            record.bind(&rewards)
+                            grants += rewards
+                            grantFacts += Array(repeating: key, count: rewards.count)
+                        default: continue
+                        }
+                        record.decision = .applied
+                        if record.logID != nil || record.category == .enrollment {
+                            try WalletRepository.reconcileRewards(offerId: offer.id, periodKey: period, now: now, in: db)
+                        }
+                    } else {
+                        record.review = .init(id: key, fact: plan.fact, candidateOfferIds: [offer.id],
+                            candidatePeriodKeys: scope.period.map { [$0] } ?? scope.periods, candidateHoldingIds: scope.holdingIDs,
+                            candidateSlots: scope.slots, createdAt: current.receivedAt)
+                    }
+                } else if case .grantEntitlements(let rewards) = decision {
+                    record.periodKey = evidence.period
+                    grants += rewards
+                    grantFacts += Array(repeating: key, count: rewards.count)
+                    record.decision = .applied
+                } else { continue }
+                if record.decision == .pending {
+                    // An independent coded asset is real even when its earning period is unresolved.
+                    // Keep the association pending; confirmation will bind this exact origin, never reissue it.
+                    if plan.fact.category == .awardDelivered, evidence.code != nil, previous?.entitlementIDs.isEmpty != false,
+                       case .grantEntitlements(var independent) = EvidenceGuard.validate(evidence, match: .unresolved([])) {
+                        for i in independent.indices { independent[i].periodKey = nil }
+                        grants += independent
+                        grantFacts += Array(repeating: key, count: independent.count)
+                    }
                     queued += 1
-                case .applied(let rewards):
-                    grants.append(contentsOf: rewards)
-                    pending.removeAll { $0.id == key }
-                    seen.insert(key)
-                    applied += 1
+                } else { applied += 1 }
+                try record.save(db)
+            }
+            if !grants.isEmpty {
+                let saved = try WalletRepository.grantEntitlements(grants, in: db, now: now)
+                guard saved.count == grantFacts.count else { throw WriteConflict.stale("grant_batch") }
+                for (key, group) in Dictionary(grouping: zip(grantFacts, saved), by: { $0.0 }) {
+                    guard var record = try ReceiptFact.fetchOne(db, key: key) else { throw WriteConflict.stale("receipt") }
+                    record.entitlementIDs = group.map { $0.1.id }
+                    if record.decision == .applied, let saved = group.first?.1 {
+                        record.participationID = saved.linkedParticipationId
+                        if saved.linkedHoldingIds.count == 1 { record.holdingID = saved.linkedHoldingIds.first }
+                    }
+                    try record.update(db)
                 }
             }
-            // Preserve issuance batches across separate items (for example two independently coded
-            // 25-unit vouchers fulfilling a single 50-unit right).
-            if !grants.isEmpty { _ = try WalletRepository.grantEntitlements(grants, in: db, now: now) }
-            current.appliedFactIds = seen
-            current.pendingFacts = pending
             current.factStatus = .done
             current.failureReason = nil
             current.updatedAt = now
@@ -89,83 +188,17 @@ extension SourceRepository {
         }
     }
 
-    private enum CampaignEffect {
-        case applied([EntitlementRecord]), ignored, pending(PendingFactItem)
-    }
-
-    private static func applyCampaignFact(
-        _ plan: FactPlan, evidence: EvidenceGuard.ResolvedFact, now: String, in db: Database
-    ) throws -> CampaignEffect {
-        let fact = evidence.item, source = evidence.source, key = evidence.key
-        let campaign = evidence.campaign
-        var target = try plan.target.flatMap { try OfferRecord.fetchOne(db, key: $0.id) }
-        let ids = plan.unresolved.map(\.id)
-        let stubID = DeterministicUUID.make(name: "receipt-offer:" + IssuerRegistry.canonicalKey(for: fact.issuer) + ":" + campaign.lowercased())
-        let canSeed = target == nil && ids.isEmpty && fact.category == .enrollment && !campaign.isEmpty
-            && !fact.issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let match: EvidenceGuard.OfferMatch = if let target { .selected(target.id) }
-            else if canSeed { .selected(stubID) }
-            else { .unresolved(ids) }
-        let decision = EvidenceGuard.validate(evidence, match: match)
-        switch decision {
-        case .rejected, .appendEntitlementLog, .appendTargetedEntitlementLog: return .ignored
-        case .appendCommunityEvidence(let evidence):
-            guard var row = target, !row.splitFromSourceIds.contains(source.id) else { return .ignored }
-            row.evidence = SyncMergeRules.mergeEvidence(row.evidence, [evidence])
-            row.sourceIds = Array(Set(row.sourceIds + [source.id])).sorted()
-            row.syncDirty = true
-            row.localRevision += 1
-            try row.update(db)
-            return .applied([])
-        case .queueAmbiguousPendingFact(let review): return .pending(review)
-        default: break
-        }
-        var stub: OfferRecord?
-        if canSeed {
-            if let existing = try OfferRecord.fetchOne(db, key: stubID) {
-                guard existing.deletedAt == nil else { return .ignored }
-                target = existing
-            } else {
-                let row = OfferRecord(id: stubID, issuer: fact.issuer,
-                    entityKeys: IssuerRegistry.extractEntityKeys(issuer: fact.issuer, title: campaign),
-                    title: campaign, benefit: "", category: .taskCampaign,
-                    evidence: [.init(sourceId: source.id, blockId: fact.src, kind: .personal,
-                                     note: fact.summary, observedAt: source.receivedAt)],
-                    sourceIds: [source.id], publishedAt: source.receivedAt, createdAt: now, aiUpdatedAt: now)
-                target = row
-                stub = row
-            }
-        }
-        guard let target else {
-            // Independent grants may exist without any promotion or enrollment.
-            guard case .grantEntitlements(let grants) = decision else { return .ignored }
-            return .applied(grants)
-        }
-        guard !target.splitFromSourceIds.contains(source.id) else { throw WriteConflict.stale("match") }
-        let scope = try CampaignScope(evidence, offer: target, in: db)
-        if let stub { try stub.insert(db) }
-        guard let period = scope.period, !scope.needsReview else {
-            return .pending(.init(id: key, fact: fact, candidateOfferIds: [target.id],
-                                  candidatePeriodKeys: scope.period.map { [$0] } ?? scope.periods, candidateHoldingIds: scope.holdingIDs,
-                                  candidateSlots: scope.slots, createdAt: source.receivedAt))
-        }
-        switch decision {
-        case .confirmEnrollment:
-            try WalletRepository.applyEnrollment(offerId: target.id, periodKey: period, subjectHoldingId: scope.holdingID,
-                                                  sourceId: source.id, slot: scope.slot, now: now, in: db)
-        case .recordProgress(let snapshot):
-            try WalletRepository.applyOfficialProgress(offerId: target.id, periodKey: period, subjectHoldingId: scope.holdingID,
-                                                        snapshot: snapshot, now: now, in: db)
-        case .grantEntitlements(var grants):
-            for i in grants.indices {
-                grants[i].periodKey = period
-                grants[i].linkedParticipationId = scope.participation?.id
-                if let card = scope.holdingID { grants[i].linkedHoldingIds = [card] }
-            }
-            return .applied(grants)
-        default: return .ignored
-        }
-        return .applied([])
+    private static func receiptOffer(id: String, evidence: EvidenceGuard.ResolvedFact, now: String, in db: Database) throws -> OfferRecord {
+        if let row = try OfferRecord.fetchOne(db, key: id) { return row }
+        let source = evidence.source, fact = evidence.item
+        let row = OfferRecord(id: id, issuer: fact.issuer,
+            entityKeys: IssuerRegistry.extractEntityKeys(issuer: fact.issuer, title: evidence.campaign),
+            title: evidence.campaign, benefit: "", category: .taskCampaign,
+            evidence: [.init(sourceId: source.id, blockId: evidence.anchor, kind: .personal,
+                             note: fact.summary, observedAt: source.receivedAt)],
+            sourceIds: [source.id], publishedAt: source.receivedAt, createdAt: now, aiUpdatedAt: now)
+        try row.insert(db)
+        return row
     }
 }
 
@@ -183,7 +216,13 @@ struct CampaignScope {
     init(_ evidence: EvidenceGuard.ResolvedFact, offer: OfferRecord, in db: Database) throws {
         let fact = evidence.item, source = evidence.source
         let rows = try ParticipationRecord.filter(Column("offer_id") == offer.id).fetchAll(db)
-        periods = Set(rows.map(\.periodKey)).sorted()
+        var periodSet = Set(rows.map(\.periodKey))
+        if evidence.period == nil, [.awardPromised, .awardDelivered].contains(fact.category) {
+            let unsettled = try EntitlementRecord.filter(Column("linked_offer_id") == offer.id && Column("deleted_at") == nil
+                && [EntitlementState.claimable.rawValue, EntitlementState.promised.rawValue].contains(Column("state"))).fetchAll(db)
+            periodSet.formUnion(unsettled.compactMap(\.periodKey))
+        }
+        periods = periodSet.sorted()
         if let explicit = evidence.period {
             period = explicit
         } else if let day = ISO8601Timestamp.civilDate(from: source.receivedAt, timeZoneIdentifier: source.sourceTimezone) {
@@ -205,8 +244,8 @@ struct CampaignScope {
                 $0.kind == .card && $0.last4?.filter(\.isNumber) == digits &&
                 ($0.canonicalInstitution == IssuerRegistry.canonicalName(for: fact.issuer) || holdingIDs.contains($0.id))
             }
-            if holdingIDs.isEmpty { holdingIDs = cards.map(\.id).sorted() }
-            guard digits.count == 4, cards.count == 1, holdingIDs.contains(cards[0].id) else { needsReview = true; return }
+            holdingIDs = cards.map(\.id).sorted()
+            guard digits.count == 4, cards.count == 1 else { needsReview = true; return }
             holdingID = cards[0].id
         } else if inPeriod.count > 1 {
             needsReview = true
@@ -218,13 +257,15 @@ struct CampaignScope {
         if let row = participation, row.enrollmentState != .enrolled, row.userFieldTimestamps["enrollment_state"] != nil {
             needsReview = true
         }
-        slots = Self.enrollmentSlots(for: offer, period: period)
+        slots = CalendarPlanner.enrollmentSlots(for: offer, period: period)
         if slots.count == 1, let existing = participation?.occurrenceStates["enrollment:" + slots[0]] {
             if existing.status != .enrolled { needsReview = true }
             return
         }
         guard slots.count > 1 else { return }
-        let block = evidence.block?.text ?? ""
+        let block = evidence.actionText.split(whereSeparator: { "。；;！!?？\n".contains($0) })
+            .filter { $0.contains("报名") || $0.contains("登记") || $0.lowercased().contains("signup") }
+            .joined(separator: " ")
         let matching = slots.filter { key in
             guard let day = CivilDate(isoString: String(key.prefix(10))) else { return false }
             let pattern = "(?<![0-9])(?:\(day.isoString)|0?\(day.month)(?:月0?\(day.day)日|/0?\(day.day)))(?![0-9])"
@@ -236,7 +277,10 @@ struct CampaignScope {
            status != .enrolled { needsReview = true }
     }
 
-    static func enrollmentSlots(for offer: OfferRecord, period: String) -> [String] {
-        CalendarPlanner.resolvedEnrollmentSlots(for: offer, periodKey: period).map(\.slotKey)
+}
+
+extension CalendarPlanner {
+    public static func enrollmentSlots(for offer: OfferRecord, period: String) -> [String] {
+        resolvedEnrollmentSlots(for: offer, periodKey: period).map(\.slotKey)
     }
 }

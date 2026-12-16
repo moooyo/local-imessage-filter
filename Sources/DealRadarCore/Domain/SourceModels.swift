@@ -136,6 +136,7 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
     public var upstreamId: String?
     public var senderId: String?
     public var revision: Int
+    public internal(set) var discoveredRevision: Int = 0
     public var receivedAt: String
     public var sourceTimezone: String
     public var discoverStatus: LaneStatus
@@ -146,9 +147,8 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
     public var blocksJSON: String
     public var visionCodesJSON: String
     public var assetHashesJSON: String
-    public var pendingFactsJSON: String
-    public var dismissedFactIdsJSON: String
-    public var appliedFactIdsJSON: String
+    /// Query projection only. The source row itself never persists receipt decisions.
+    public internal(set) var pendingFacts: [PendingFactItem] = []
     public var createdAt: String
     public var updatedAt: String
 
@@ -159,6 +159,7 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         case upstreamId = "upstream_id"
         case senderId = "sender_id"
         case revision
+        case discoveredRevision = "discovered_revision"
         case receivedAt = "received_at"
         case sourceTimezone = "source_timezone"
         case discoverStatus = "discover_status"
@@ -169,9 +170,6 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         case blocksJSON = "blocks_json"
         case visionCodesJSON = "vision_codes_json"
         case assetHashesJSON = "asset_hashes_json"
-        case pendingFactsJSON = "pending_facts_json"
-        case dismissedFactIdsJSON = "dismissed_fact_ids_json"
-        case appliedFactIdsJSON = "applied_fact_ids_json"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
@@ -194,7 +192,6 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         visionCodes: [VisionCodeRegion] = [],
         assetHashes: [String] = [],
         pendingFacts: [PendingFactItem] = [],
-        dismissedFactIds: [String] = [],
         createdAt: String = ISO8601Timestamp.string(),
         updatedAt: String = ISO8601Timestamp.string()
     ) {
@@ -214,9 +211,7 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         self.blocksJSON = CoreJSON.encode(blocks)
         self.visionCodesJSON = CoreJSON.encode(visionCodes)
         self.assetHashesJSON = CoreJSON.encode(assetHashes)
-        self.pendingFactsJSON = CoreJSON.encode(pendingFacts)
-        self.dismissedFactIdsJSON = CoreJSON.encode(dismissedFactIds)
-        self.appliedFactIdsJSON = "[]"
+        self.pendingFacts = pendingFacts
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -233,11 +228,6 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         return [SourceBlock(id: "B1", author: senderId ?? "issuer", text: rawText)]
     }
 
-    var appliedFactIds: Set<String> {
-        get { Set(CoreJSON.decode([String].self, from: appliedFactIdsJSON, default: [])) }
-        set { appliedFactIdsJSON = CoreJSON.encode(newValue.sorted()) }
-    }
-
     public var visionCodes: [VisionCodeRegion] {
         get { CoreJSON.decode([VisionCodeRegion].self, from: visionCodesJSON, default: []) }
         set { visionCodesJSON = CoreJSON.encode(newValue) }
@@ -246,16 +236,6 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
     public var assetHashes: [String] {
         get { CoreJSON.decode([String].self, from: assetHashesJSON, default: []) }
         set { assetHashesJSON = CoreJSON.encode(newValue) }
-    }
-
-    public var pendingFacts: [PendingFactItem] {
-        get { CoreJSON.decode([PendingFactItem].self, from: pendingFactsJSON, default: []) }
-        set { pendingFactsJSON = CoreJSON.encode(newValue) }
-    }
-
-    public var dismissedFactIds: [String] {
-        get { CoreJSON.decode([String].self, from: dismissedFactIdsJSON, default: []) }
-        set { dismissedFactIdsJSON = CoreJSON.encode(newValue) }
     }
 }
 

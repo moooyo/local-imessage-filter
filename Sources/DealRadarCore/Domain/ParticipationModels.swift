@@ -327,6 +327,18 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         resolvedQuotaUses(from: ids).map(\.encoded).sorted()
     }
 
+    // Ordinary proof links are additive. Only an undo and a later re-attachment need a clock.
+    mutating func setEnrollmentSource(_ id: String, present: Bool, now: String) {
+        var ids = Set(sourceIds)
+        guard ids.contains(id) != present else { return }
+        if present { ids.insert(id) } else { ids.remove(id) }
+        sourceIds = ids.sorted()
+        let key = "enrollment_source:" + id
+        if !present || userFieldTimestamps[key] != nil {
+            userFieldTimestamps[key] = FieldClock.next(now, after: userFieldTimestamps[key])
+        }
+    }
+
     mutating func appendProgress(_ snapshot: ProgressSnapshot) {
         logs = SyncMergeRules.mergeProgressLogs(logs, [snapshot])
         if let id = snapshot.sourceId { sourceIds = Set(sourceIds + [id]).sorted() }

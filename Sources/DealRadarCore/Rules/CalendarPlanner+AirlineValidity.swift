@@ -8,7 +8,9 @@ extension CalendarPlanner {
     /// - Merges same-account, same-local-calendar-date qualifying miles roll-offs, qualifying segments roll-offs,
     ///   and explicit unified qualification evaluation cutoffs into ONE `.qualification` event.
     /// - Suppresses all events on stale expired-login snapshots (`sessionNeedsReauth == true`).
-    /// - Suppresses redeemable expiry events on manually calibrated balances (`redeemableBatchesPendingVerification == true`).
+    /// - Suppresses redeemable expiry events on manually calibrated or balance-contradicted snapshots
+    ///   (`redeemableBatchesPendingVerification == true` or `hasDisprovedRedeemableExpiryBatches == true`)
+    ///   while keeping qualifying events strictly separate and unaffected.
     /// - Never invents dates from missing validity fields or conflates `tierExpiresAt` with a qualification cutoff.
     public static func planAirlineValidityEvents(
         entitlements: [EntitlementRecord],
@@ -32,7 +34,7 @@ extension CalendarPlanner {
             }
 
             // 1) Redeemable expiry batches (strictly separate from qualifying; optional batchID separates same-day batches)
-            if !meta.redeemableBatchesPendingVerification {
+            if !meta.redeemableBatchesPendingVerification && !ent.hasDisprovedRedeemableExpiryBatches {
                 var redeemGroups: [AirlineEventIdentity: (miles: Int64, buckets: [EntitlementBucket])] = [:]
                 for bucket in ent.buckets where bucket.kind == .redeemableExpiry {
                     guard bucket.quantity.minorUnits > 0, let expDate = bucket.expiresAt else { continue }

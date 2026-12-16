@@ -486,4 +486,88 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
     public func isFieldProtected(_ fieldKey: String) -> Bool {
         userFieldTimestamps[fieldKey] != nil
     }
+
+    // MARK: - Canonical Tracking Clocks (Stored in Synced `user_field_ts_json`)
+
+    static let trackingJoinedTSKey = "tracking_joined_at"
+    static let trackingStoppedTSKey = "tracking_stopped_at"
+    static let autoTrackedTSKey = "auto_tracked_at"
+    static let autoTrackClearedTSKey = "auto_track_cleared_at"
+
+    /// Current meaning of `userFieldTimestamps["tracked_at"]`: explicit user tracking decision
+    /// (explicit join when `trackedAt != nil`, explicit stop when `trackedAt == nil`, including
+    /// resolutions written by `OfferRepository.mergeOffers`). Automatic tracking and its undo
+    /// never write `"tracked_at"`.
+    var effectiveTrackingJoinedAt: String? {
+        let ts = userFieldTimestamps
+        let explicitJoin = trackedAt != nil ? ts["tracked_at"] : nil
+        return FieldClock.latest(ts[Self.trackingJoinedTSKey], explicitJoin)
+    }
+
+    var effectiveTrackingStoppedAt: String? {
+        let ts = userFieldTimestamps
+        let explicitStop = trackedAt == nil ? ts["tracked_at"] : nil
+        return FieldClock.latest(ts[Self.trackingStoppedTSKey], explicitStop)
+    }
+
+    var effectiveAutoTrackedAt: String? {
+        let ts = userFieldTimestamps
+        if let autoAt = ts[Self.autoTrackedTSKey] { return autoAt }
+        if effectiveTrackingJoinedAt == nil, effectiveTrackingStoppedAt == nil {
+            return trackedAt
+        }
+        return nil
+    }
+
+    var autoTrackClearedAt: String? {
+        userFieldTimestamps[Self.autoTrackClearedTSKey]
+    }
+
+    /// Derives `trackedAt` and `userFieldTimestamps["tracked_at"]` purely from the four
+    /// monotonic tracking clocks: explicit stop, explicit join, automatic tracking, and
+    /// automatic-tracking undo. Ties between explicit stop and explicit join resolve to stop.
+    mutating func applyCanonicalTrackingState(
+        joinedAt: String?,
+        stoppedAt: String?,
+        autoTrackedAt: String?,
+        autoTrackClearedAt: String?
+    ) {
+        var ts = userFieldTimestamps
+        if let joinedAt {
+            ts[Self.trackingJoinedTSKey] = joinedAt
+        } else {
+            ts.removeValue(forKey: Self.trackingJoinedTSKey)
+        }
+        if let stoppedAt {
+            ts[Self.trackingStoppedTSKey] = stoppedAt
+        } else {
+            ts.removeValue(forKey: Self.trackingStoppedTSKey)
+        }
+        if let autoTrackedAt {
+            ts[Self.autoTrackedTSKey] = autoTrackedAt
+        } else {
+            ts.removeValue(forKey: Self.autoTrackedTSKey)
+        }
+        if let autoTrackClearedAt {
+            ts[Self.autoTrackClearedTSKey] = autoTrackClearedAt
+        } else {
+            ts.removeValue(forKey: Self.autoTrackClearedTSKey)
+        }
+
+        if let stoppedAt, joinedAt == nil || FieldClock.key(stoppedAt) >= FieldClock.key(joinedAt) {
+            trackedAt = nil
+            ts["tracked_at"] = stoppedAt
+        } else if let joinedAt {
+            trackedAt = joinedAt
+            ts["tracked_at"] = joinedAt
+        } else if let autoTrackedAt,
+                  autoTrackClearedAt == nil || FieldClock.key(autoTrackedAt) > FieldClock.key(autoTrackClearedAt) {
+            trackedAt = autoTrackedAt
+            ts.removeValue(forKey: "tracked_at")
+        } else {
+            trackedAt = nil
+            ts.removeValue(forKey: "tracked_at")
+        }
+        userFieldTimestamps = ts
+    }
 }

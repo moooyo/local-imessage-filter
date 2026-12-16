@@ -34,7 +34,7 @@ public struct SourceProcessingOutcome: Sendable {
 /// 2. Decoupled `HardCandidateFilter` + `Match` -> flat evidence absorption (`OfferRepository.mergeOffers`).
 /// 3. Automatic `Extract(Fit)` (skipping already-expired offers during backfill), `VisionPosterAnalyzer` (`QR#`),
 ///    and dual-guarded `LinkMetadataAdapter` OpenGraph preview enrichment.
-/// 4. Unified high-recall `FactGate(off) -> 17-field FactRead(b512)` -> `EvidenceGuard` -> Repositories / `pending_facts_json`.
+/// 4. Unified high-recall `FactGate(off) -> 18-field FactRead(b512)` -> `EvidenceGuard` -> Repositories / `receipt_facts`.
 /// 5. Explicit on-demand Mac actions: `preFillPlanning` (Track) and `generateSummary` (AI Summarize).
 public final class PipelineOrchestrator: Sendable {
     private let offerRepo: OfferRepository
@@ -201,7 +201,7 @@ public final class PipelineOrchestrator: Sendable {
             }
         }
 
-        // Lane 2: Unified high-recall FactGate(off) -> 17-field FactRead(b512) -> EvidenceGuard
+        // Lane 2: Unified high-recall FactGate(off) -> 18-field FactRead(b512) -> EvidenceGuard
         var factsApplied = 0
         var pendingQueued = 0
         if source.factStatus == .pending {

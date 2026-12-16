@@ -181,9 +181,6 @@ extension CalendarPlanner {
             guard !isCampaignExplicitlyStopped(offer) else { continue }
 
             let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
-            if fitStatus == .ineligible && part.enrollmentState != .enrolled {
-                continue
-            }
             let planning = offer.planningRules
             let effectiveEnrollmentMode = planning?.enrollmentMode ?? .unknown
             let pBounds = periodBounds(for: part.periodKey)
@@ -212,6 +209,10 @@ extension CalendarPlanner {
                     slotKey: slot.slotKey
                 )
                 let recordedState = part.occurrenceState(for: identity)?.status ?? enrollmentFallback
+                // Ineligible offers never project unconfirmed opportunities, while preserving confirmed personal records.
+                if fitStatus == .ineligible && recordedState != .enrolled {
+                    continue
+                }
                 let slotQuotaExhausted = quotaIndex.isExhausted(
                     for: part,
                     quota: planning?.periodQuota,
@@ -275,12 +276,16 @@ extension CalendarPlanner {
                         kind: .timedDrop,
                         slotKey: OccurrenceIdentity.timedSlotKey(opening.civil, hour: opening.hour, minute: opening.minute)
                     )
+                    let recordedState = part.occurrenceState(for: identity)?.status
+                    // Ineligible offers never project unconfirmed drops, while preserving confirmed personal records.
+                    if fitStatus == .ineligible && recordedState != .enrolled {
+                        continue
+                    }
                     let openingQuotaExhausted = quotaIndex.isExhausted(
                         for: part,
                         quota: planning?.periodQuota,
                         on: opening.civil
                     )
-                    let recordedState = part.occurrenceState(for: identity)?.status
                     let occState: EnrollmentState
                     if let recordedState, recordedState != .notEnrolled {
                         occState = recordedState
@@ -403,6 +408,13 @@ extension CalendarPlanner {
         case .daily:
             return .daily(date)
         }
+    }
+
+    /// Returns `true` when `periodKey` does not fit within a single quota bucket for `period`
+    /// (for example, monthly caps tracked under a quarterly, yearly, cross-month week, or custom period key),
+    /// meaning quota uses require an explicit calendar date to be counted.
+    static func requiresExplicitQuotaDate(forPeriodKey periodKey: String, period: QuotaPeriod) -> Bool {
+        quotaBucket(forPeriodKey: periodKey, period: period) == nil
     }
 
     private static func quotaBucket(forPeriodKey periodKey: String, period: QuotaPeriod) -> QuotaBucket? {

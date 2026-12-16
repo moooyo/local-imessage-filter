@@ -169,10 +169,10 @@ public enum PendingActionPlanner {
 
         var byIdentity: [ActionEventIdentity: PendingActionItem] = [:]
 
-        // MARK: Section 1 — Needs Confirmation (Mac Only: sources.pending_facts_json)
+        // MARK: Section 1 — Needs Confirmation (Mac Only: receipt_facts)
         if device == .mac {
             for source in sourcesWithPendingFacts {
-                for pendingFact in source.pendingFacts {
+                for pendingFact in source.pendingFacts where pendingFact.fact.category != .progress {
                     let identity = ActionEventIdentity.pendingFactConfirmation(
                         sourceID: source.id,
                         pendingFactID: pendingFact.id

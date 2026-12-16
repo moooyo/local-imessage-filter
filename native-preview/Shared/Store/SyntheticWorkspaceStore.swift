@@ -201,7 +201,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         }
         for source in pendingSources {
             for item in source.pendingFacts where !item.isAmbiguousEntitlementPoolReceipt && !item.candidateOfferIds.isEmpty {
-                result.append(project(item, source: source, target: .enrollmentCandidates(offerIds: item.candidateOfferIds)))
+                result.append(project(item, source: source, target: .campaignCandidates(offerIds: item.candidateOfferIds)))
             }
         }
         return result
@@ -356,21 +356,31 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             } catch { throw mapCoreError(error, defaultMessage: "这条回执已处理。") }
             message = "已忽略该回执"
 
-        case .bindOffer(let offerId):
+        case .bindOffer(let offerId, let chosenPeriod, let chosenHolding, let slot):
             guard pending.candidateOfferIds.contains(offerId),
                   let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
                 throw WorkspaceWriteError.recordNotFound("所选活动不可用。")
             }
-            guard let periodKey = pending.fact.period else {
+            guard let periodKey = chosenPeriod ?? pending.fact.period, !periodKey.isEmpty else {
                 throw WorkspaceWriteError.staleState("请先核对回执期次。")
             }
             let matches = participations.filter { $0.offerId == offerId && $0.periodKey == periodKey }
-            guard matches.count <= 1 else { throw WorkspaceWriteError.staleState("请先核对回执对应的卡片。") }
-            let existing = matches.first
+            guard chosenHolding != nil || matches.count <= 1 else {
+                throw WorkspaceWriteError.staleState("请先核对回执对应的卡片。")
+            }
+            let existing = matches.first { chosenHolding == nil || $0.subjectHoldingId == chosenHolding }
+            let holdingID = chosenHolding ?? existing?.subjectHoldingId
             do {
+                if pending.fact.category != .enrollment {
+                    _ = try sourceRepo.confirmPendingCampaignFact(sourceId: source.id, pending: pending, offer: offer,
+                        periodKey: periodKey, holdingID: holdingID, basedOn: existing, now: now)
+                    reload()
+                    activeToast = WorkspaceToast(message: "已将回执归属到「\(offer.title)」")
+                    return nil
+                }
                 let undo = try sourceRepo.confirmPendingEnrollment(
                     sourceId: source.id, pending: pending, offer: offer, periodKey: periodKey,
-                    holdingID: existing?.subjectHoldingId, basedOn: existing, now: now
+                    holdingID: holdingID, slot: slot, basedOn: existing, now: now
                 )
                 effect = .boundOffer(undo)
             } catch { throw mapCoreError(error, defaultMessage: "回执归属失败。") }

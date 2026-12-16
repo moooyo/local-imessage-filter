@@ -3,7 +3,7 @@ import Foundation
 
 /// Unified Fact & Purpose-Specific Extraction Codecs:
 /// - Recall-first `FactGate` (`thinking: off`, `{"hasFact": bool}`)
-/// - 17-field `FactRead` (`thinking_budget: 512` + `off` fallback, splitting `issuer` & nullable `campaignName`)
+/// - 18-field `FactRead` (`thinking_budget: 512` + `off` fallback, splitting `issuer` & nullable `campaignName`)
 /// - `Extract(Fit)` flat-DNF `FitPredicate` (`thinking: off`, `strict json_schema`)
 /// - `Extract(Planning)` opt-in `OfferPlanningRules` suggestion (`thinking_budget: 512` + `off` fallback)
 public enum FactAndExtractCodec {
@@ -73,8 +73,9 @@ public enum FactAndExtractCodec {
 
     public static let factReadPrompt = """
     你负责从授权素材中提取「个人参与/权益事实」或「微信群社区反馈」。
-    仅输出 JSON 数组（无相关事实时返回 []）。每条对象必须包含以下 17 个字段（原文未明确提及则填 null，绝不编造）：
+    仅输出 JSON 数组（无相关事实时返回 []）。每条对象必须包含以下 18 个字段（原文未明确提及则填 null，绝不编造）：
     - "src": 输入中的块编号（如 "B1"）
+    - "evidenceQuote": 从该块逐字摘录只证明本次动作的最短完整分句，保留对应日期和金额；同一块有多笔时分别摘录，不要改写，不要拼入广告；无法定位填 null
     - "category": 仅限 ["enrollment", "achievement", "progress", "award_promised", "claim_unlocked", "award_delivered", "usage", "balance_checkpoint", "community_report"] 之一
     - "polarity": 仅限 ["confirmed", "negated_or_failed", "expected_future", "attributed_other"] 之一
     - "issuer": 机构/银行/品牌名称（必填）
@@ -123,9 +124,10 @@ public enum FactAndExtractCodec {
           "period":         {"type": ["string", "null"]},
           "cardLast4":      {"type": ["string", "null"]},
           "rewardKind":     {"type": ["string", "null"], "enum": ["voucher", "cash_credit", null]},
-          "payoutDeadline": {"type": ["string", "null"]}
+          "payoutDeadline": {"type": ["string", "null"]},
+          "evidenceQuote":  {"type": ["string", "null"]}
         },
-        "required": ["src", "category", "polarity", "issuer", "campaignName", "summary", "quantity", "amount", "unit", "progressKind", "cutoffDate", "credentialCode", "expiresAt", "period", "cardLast4", "rewardKind", "payoutDeadline"],
+        "required": ["src", "category", "polarity", "issuer", "campaignName", "summary", "quantity", "amount", "unit", "progressKind", "cutoffDate", "credentialCode", "expiresAt", "period", "cardLast4", "rewardKind", "payoutDeadline", "evidenceQuote"],
         "additionalProperties": false
       }
     }

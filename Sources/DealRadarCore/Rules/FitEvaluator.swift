@@ -7,7 +7,7 @@ public enum FitEvaluator {
         offer: OfferRecord, holdings: [HoldingRecord], catalogInitialized: Bool
     ) -> FitStatus {
         if let override = offer.fitOverride { return override == .eligible ? .eligible : .ineligible }
-        guard let predicate = offer.fitPredicate else { return .pending }
+        guard let predicate = OfferVisibility.effectiveFitPredicate(for: offer) else { return .pending }
         let result = evaluate(predicate: predicate, holdings: holdings, catalogInitialized: catalogInitialized)
         if result == .eligible && (offer.audience == .invited || offer.audience == .newCustomer) { return .pending }
         return result

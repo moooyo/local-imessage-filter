@@ -10,6 +10,9 @@ public struct PendingPanelView: View {
     let onClose: (() -> Void)?
 
     @State private var errorMessage: String?
+    @State private var periods: [String: String] = [:]
+    @State private var holdings: [String: String] = [:]
+    @State private var slots: [String: String] = [:]
 
     public init(
         store: SyntheticWorkspaceStore,
@@ -116,6 +119,10 @@ public struct PendingPanelView: View {
         }
     }
 
+    private func selection(_ entries: Binding<[String: String]>, for id: String) -> Binding<String> {
+        Binding(get: { entries.wrappedValue[id] ?? "" }, set: { entries.wrappedValue[id] = $0 })
+    }
+
     @ViewBuilder
     private func receiptActionButtons(for receipt: SyntheticPendingReceipt) -> some View {
         switch receipt.targetKind {
@@ -138,18 +145,51 @@ public struct PendingPanelView: View {
                 .controlSize(.small)
             }
 
-        case .enrollmentCandidates(let offerIds):
+        case .campaignCandidates(let offerIds):
+            let item = receipt.pendingFact
+            let cards = store.holdings.filter { card in
+                card.kind == .card && (item.candidateHoldingIds.contains(card.id) ||
+                    card.canonicalInstitution == IssuerRegistry.canonicalName(for: item.fact.issuer)) &&
+                    (item.fact.cardLast4 == nil || card.last4 == item.fact.cardLast4)
+            }
             VStack(alignment: .leading, spacing: 6) {
+                if item.fact.period == nil {
+                    TextField("回执期次，例如 2026-12", text: selection($periods, for: receipt.id))
+                    if !item.candidatePeriodKeys.isEmpty {
+                        Text("已有期次：" + item.candidatePeriodKeys.joined(separator: "、")).font(.caption)
+                    }
+                }
+                if !cards.isEmpty {
+                    Picker("关联卡片", selection: selection($holdings, for: receipt.id)) {
+                        Text("未指定").tag("")
+                        ForEach(cards, id: \.id) { card in
+                            Text(card.name + " " + (card.last4 ?? "")).tag(card.id)
+                        }
+                    }
+                }
                 ForEach(offerIds, id: \.self) { offerId in
                     if let detail = store.offerDetail(offerId: offerId) {
+                        let period = item.fact.period ?? periods[receipt.id] ?? ""
+                        let slotKey = receipt.id + ":" + offerId + ":" + period
+                        let choices = item.fact.category == .enrollment && !period.isEmpty
+                            ? CalendarPlanner.enrollmentSlots(for: detail.offer, period: period) : []
+                        if choices.count > 1 {
+                            Picker("\(detail.offer.title) · 报名场次", selection: selection($slots, for: slotKey)) {
+                                Text("选择场次").tag("")
+                                ForEach(choices, id: \.self) { Text($0).tag($0) }
+                            }
+                        }
                         Button {
-                            confirm(receiptId: receipt.id, choice: .bindOffer(offerId: offerId))
+                            let card = holdings[receipt.id].flatMap { $0.isEmpty ? nil : $0 }
+                            let slot = slots[slotKey].flatMap { $0.isEmpty ? nil : $0 }
+                            confirm(receiptId: receipt.id, choice: .bindOffer(offerId: offerId,
+                                period: item.fact.period ?? periods[receipt.id], holdingID: card, slot: slot))
                         } label: {
                             HStack {
                                 Image(systemName: "checkmark.circle")
                                 Text("归属：\(detail.offer.title)")
                                 Spacer()
-                                Text(detail.periodDisplay)
+                                Text(item.fact.period ?? periods[receipt.id] ?? "核对期次")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

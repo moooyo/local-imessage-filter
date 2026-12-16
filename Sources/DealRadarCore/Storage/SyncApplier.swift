@@ -57,7 +57,6 @@ public enum SyncMergeRules {
         // Pure user-owned metadata fields
         merged.userNotes = pickUserOnly("user_notes", local.userNotes, remote.userNotes)
         merged.isDismissed = pickUserOnly("is_dismissed", local.isDismissed, remote.isDismissed)
-        merged.trackedAt = pickUserOnly("tracked_at", local.trackedAt, remote.trackedAt)
         merged.isFavorite = pickUserOnly("is_favorite", local.isFavorite, remote.isFavorite)
         merged.deletedAt = pickUserOnly("deleted_at", local.deletedAt, remote.deletedAt)
 
@@ -80,6 +79,12 @@ public enum SyncMergeRules {
         merged.createdAt = FieldClock.earliest(local.createdAt, remote.createdAt)
         merged.aiUpdatedAt = FieldClock.latest(local.aiUpdatedAt, remote.aiUpdatedAt)
         merged.userFieldTimestamps = mergedTS
+        merged.applyCanonicalTrackingState(
+            joinedAt: FieldClock.latest(local.effectiveTrackingJoinedAt, remote.effectiveTrackingJoinedAt),
+            stoppedAt: FieldClock.latest(local.effectiveTrackingStoppedAt, remote.effectiveTrackingStoppedAt),
+            autoTrackedAt: FieldClock.latest(local.effectiveAutoTrackedAt, remote.effectiveAutoTrackedAt),
+            autoTrackClearedAt: FieldClock.latest(local.autoTrackClearedAt, remote.autoTrackClearedAt)
+        )
         merged.ckSystemFields = remote.ckSystemFields ?? local.ckSystemFields
         return merged
     }
@@ -111,12 +116,16 @@ public enum SyncMergeRules {
             )
         }
         if localTS["tracking_enabled"] != nil || remoteTS["tracking_enabled"] != nil {
-            merged.trackingEnabled = FieldClock.pick(
-                local.trackingEnabled,
-                remote.trackingEnabled,
-                at: localTS["tracking_enabled"],
-                remoteTS["tracking_enabled"]
-            )
+            let leftKey = FieldClock.key(localTS["tracking_enabled"])
+            let rightKey = FieldClock.key(remoteTS["tracking_enabled"])
+            if leftKey != rightKey {
+                merged.trackingEnabled = rightKey > leftKey ? remote.trackingEnabled : local.trackingEnabled
+            } else {
+                // On an exact timestamp tie, stop (false) wins over join (true).
+                merged.trackingEnabled = local.trackingEnabled && remote.trackingEnabled
+            }
+        } else if mergedTS["auto_tracked_at"] != nil || mergedTS["auto_track_cleared_at"] != nil {
+            merged.trackingEnabled = FieldClock.key(mergedTS["auto_tracked_at"]) > FieldClock.key(mergedTS["auto_track_cleared_at"])
         } else {
             merged.trackingEnabled = local.trackingEnabled || remote.trackingEnabled
         }
@@ -137,7 +146,15 @@ public enum SyncMergeRules {
         merged.personalReminders = reminders.values.sorted { $0.id < $1.id }
         merged.quotaUseIds = local.quotaUseIds + remote.quotaUseIds
         merged.logs = mergeProgressLogs(local.logs, remote.logs)
-        merged.sourceIds = Array(Set(local.sourceIds + remote.sourceIds)).sorted()
+        let left = Set(local.sourceIds), right = Set(remote.sourceIds)
+        let progressSources = Set(merged.logs.compactMap(\.sourceId))
+        merged.sourceIds = left.union(right).filter { id in
+            let key = "enrollment_source:" + id
+            guard mergedTS[key] != nil, !progressSources.contains(id) else { return true }
+            let l = FieldClock.key(localTS[key]), r = FieldClock.key(remoteTS[key])
+            if l == r { return left.contains(id) && right.contains(id) }
+            return l > r ? left.contains(id) : right.contains(id)
+        }.sorted()
         merged.createdAt = FieldClock.earliest(local.createdAt, remote.createdAt)
         merged.aiUpdatedAt = FieldClock.latest(local.aiUpdatedAt, remote.aiUpdatedAt)
         merged.userFieldTimestamps = mergedTS
@@ -182,6 +199,14 @@ public enum SyncMergeRules {
             if FieldClock.key(l) == FieldClock.key(r) { return left.contains(id) && right.contains(id) }
             return FieldClock.key(l) > FieldClock.key(r) ? left.contains(id) : right.contains(id)
         }.sorted()
+        mergeAllowancePoolEligibility(
+            local: local,
+            remote: remote,
+            localTS: localTS,
+            remoteTS: remoteTS,
+            mergedTS: mergedTS,
+            into: &merged
+        )
         merged.ledger = mergeEntitlementLogs(local.ledger, remote.ledger)
         merged.reconcileVoucherState()
         WalletRepository.reconcileAirlineCalibrationMetadata(&merged)
@@ -198,6 +223,47 @@ public enum SyncMergeRules {
         return merged
     }
 
+    private static func mergeAllowancePoolEligibility(
+        local: EntitlementRecord,
+        remote: EntitlementRecord,
+        localTS: [String: String],
+        remoteTS: [String: String],
+        mergedTS: [String: String],
+        into merged: inout EntitlementRecord
+    ) {
+        guard merged.family == .allowancePool else { return }
+        let key = "allowance_eligibility"
+        let resolved: AllowancePoolEligibility?
+        if !merged.linkedHoldingIds.isEmpty {
+            resolved = .limitedToLinkedHoldings
+        } else if localTS[key] != nil || remoteTS[key] != nil {
+            resolved = FieldClock.pick(
+                local.allowancePoolEligibility,
+                remote.allowancePoolEligibility,
+                at: localTS[key],
+                remoteTS[key]
+            )
+        } else if local.allowancePoolEligibility == .limitedToLinkedHoldings
+            || remote.allowancePoolEligibility == .limitedToLinkedHoldings
+            || mergedTS.keys.contains(where: { $0.hasPrefix("link:") }) {
+            resolved = .limitedToLinkedHoldings
+        } else if local.rewardMetadata.allowanceEligibility != nil || remote.rewardMetadata.allowanceEligibility != nil {
+            resolved = FieldClock.pick(
+                local.rewardMetadata.allowanceEligibility,
+                remote.rewardMetadata.allowanceEligibility,
+                at: local.systemUpdatedAt,
+                remote.systemUpdatedAt
+            )
+        } else {
+            resolved = nil
+        }
+        var meta = merged.rewardMetadata
+        if meta.allowanceEligibility != resolved {
+            meta.allowanceEligibility = resolved
+            merged.rewardMetadata = meta
+        }
+    }
+
     /// The official snapshot, batch verification and manual calibration have separate clocks.
     /// A phone calibration must not promote the phone's stale status or qualifying figures.
     private static func mergeAirline(_ local: EntitlementRecord, _ remote: EntitlementRecord, into result: inout EntitlementRecord) {
@@ -207,8 +273,9 @@ public enum SyncMergeRules {
         var metadata = FieldClock.pick(a, b, at: left, right)
         metadata.calibratedAt = FieldClock.latest(a.calibratedAt, b.calibratedAt)
         metadata.redeemableVerifiedAt = FieldClock.latest(a.redeemableVerifiedAt, b.redeemableVerifiedAt)
-        if let calibrated = metadata.calibratedAt {
-            metadata.redeemableBatchesPendingVerification = FieldClock.key(calibrated) >= FieldClock.key(metadata.redeemableVerifiedAt)
+        metadata.redeemableInvalidatedAt = FieldClock.latest(a.redeemableInvalidatedAt, b.redeemableInvalidatedAt)
+        if let invalidated = FieldClock.latest(metadata.calibratedAt, metadata.redeemableInvalidatedAt) {
+            metadata.redeemableBatchesPendingVerification = FieldClock.key(invalidated) >= FieldClock.key(metadata.redeemableVerifiedAt)
         }
         result.airlineMetadata = metadata
         result.bucketsJSON = FieldClock.pick(local.bucketsJSON, remote.bucketsJSON, at: left, right)
@@ -476,9 +543,9 @@ public final class SyncApplier: Sendable {
             }
 
             let campaigns = Set(batch.offers.map(\.id) + batch.participations.map(\.offerId))
-            for id in campaigns {
+            for id in campaigns.sorted() {
                 if let parent = try OfferRecord.fetchOne(db, key: id) {
-                    try WalletRepository.applyStopIfNeeded(parent, in: db)
+                    try WalletRepository.reconcileCampaignTracking(parent, in: db)
                 }
             }
 
@@ -592,15 +659,15 @@ public final class SyncApplier: Sendable {
                 output = .holding(try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, now: now, merge: SyncMergeRules.mergeHolding, orphanDeletes: &orphanDeletes))
             case .offer(let rec):
                 let parent = try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, now: now, merge: SyncMergeRules.mergeOffer, orphanDeletes: &orphanDeletes)
-                try WalletRepository.applyStopIfNeeded(parent, in: db)
-                output = .offer(parent)
+                try WalletRepository.reconcileCampaignTracking(parent, in: db)
+                output = .offer(try OfferRecord.fetchOne(db, key: parent.id) ?? parent)
             case .participation(let rec):
                 let part = try mergeAndPersist(
                     rec, mode: .serverRecordChanged, in: db, now: now, merge: SyncMergeRules.mergeParticipation,
                     fallbackMatch: Self.matchParticipationScope, orphanDeletes: &orphanDeletes
                 )
                 if let parent = try OfferRecord.fetchOne(db, key: part.offerId) {
-                    try WalletRepository.applyStopIfNeeded(parent, in: db)
+                    try WalletRepository.reconcileCampaignTracking(parent, in: db)
                 }
                 output = .participation(try ParticipationRecord.fetchOne(db, key: part.id) ?? part)
             case .entitlement(let rec):
@@ -857,7 +924,12 @@ public final class SyncApplier: Sendable {
                 }
                 try fallback.match.delete(db)
                 try merged.insert(db)
+                if Record.databaseTableName == EntitlementRecord.databaseTableName {
+                    try ReceiptFact.replaceEntitlementID(fallback.match.id, with: merged.id, in: db)
+                }
                 if Record.databaseTableName == ParticipationRecord.databaseTableName {
+                    try db.execute(sql: "UPDATE receipt_facts SET participation_id = ?, version = version + 1 WHERE participation_id = ?",
+                                   arguments: [merged.id, fallback.match.id])
                     try db.execute(
                         sql: """
                             UPDATE entitlements

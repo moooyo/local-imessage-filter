@@ -1,7 +1,7 @@
 import Foundation
 import GRDB
 
-/// Private GRDB SQLite container (WAL mode, five synced and three local tables, no App Group).
+/// Private GRDB SQLite container (WAL mode, five synced and four local tables, no App Group).
 /// Supports both on-disk `DatabasePool` for production apps and in-memory `DatabaseQueue` for fast unit tests.
 public final class DatabaseContainer: Sendable {
     public let writer: any DatabaseWriter
@@ -51,7 +51,7 @@ public final class DatabaseContainer: Sendable {
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
-        migrator.registerMigration("v1_source_results") { db in
+        migrator.registerMigration("v1_receipt_facts") { db in
             try db.execute(sql: """
                 -- 1. [Mac local] Authorized inputs, host-assigned B#/QR# anchors, revisioning, bounded attachment retries & dual-lane status
                 CREATE TABLE sources (
@@ -61,6 +61,7 @@ public final class DatabaseContainer: Sendable {
                     upstream_id               TEXT,
                     sender_id                 TEXT,
                     revision                  INTEGER NOT NULL DEFAULT 1,
+                    discovered_revision       INTEGER NOT NULL DEFAULT 0,
                     received_at               TEXT NOT NULL,
                     source_timezone           TEXT NOT NULL,
                     discover_status           TEXT NOT NULL DEFAULT 'pending',
@@ -71,9 +72,6 @@ public final class DatabaseContainer: Sendable {
                     blocks_json               TEXT NOT NULL DEFAULT '[]',
                     vision_codes_json         TEXT NOT NULL DEFAULT '[]',
                     asset_hashes_json         TEXT NOT NULL DEFAULT '[]',
-                    pending_facts_json        TEXT NOT NULL DEFAULT '[]',
-                    dismissed_fact_ids_json   TEXT NOT NULL DEFAULT '[]',
-                    applied_fact_ids_json     TEXT NOT NULL DEFAULT '[]',
                     created_at                TEXT NOT NULL,
                     updated_at                TEXT NOT NULL,
                     UNIQUE(stream_key, upstream_id)
@@ -81,9 +79,30 @@ public final class DatabaseContainer: Sendable {
                 CREATE INDEX idx_sources_pending
                     ON sources(received_at DESC)
                     WHERE discover_status = 'pending' OR fact_status = 'pending';
-                CREATE INDEX idx_sources_pending_facts
-                    ON sources(received_at DESC)
-                    WHERE pending_facts_json != '[]';
+                -- Mac-local current decisions, not a replay journal. Effect IDs refer to synchronized objects.
+                CREATE TABLE receipt_facts (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    source_revision INTEGER NOT NULL,
+                    anchor TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    evidence_offset INTEGER,
+                    decision TEXT NOT NULL CHECK(decision IN ('pending','applied','dismissed','retired')),
+                    version INTEGER NOT NULL,
+                    review_json TEXT NOT NULL,
+                    offer_id TEXT,
+                    period_key TEXT,
+                    holding_id TEXT,
+                    slot TEXT,
+                    participation_id TEXT,
+                    log_id TEXT,
+                    entitlement_ids TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE INDEX idx_facts_source ON receipt_facts(source_id, anchor, category);
+                CREATE INDEX idx_facts_pending ON receipt_facts(source_id) WHERE decision = 'pending';
+                CREATE INDEX idx_facts_offer ON receipt_facts(offer_id, period_key);
+                CREATE INDEX idx_facts_part ON receipt_facts(participation_id);
+                CREATE INDEX idx_facts_log ON receipt_facts(log_id);
 
                 -- 2. [Synced] Discoverable offers (flat evidence absorption, split AI fit vs. user planning, synced attachments, per-field timestamps)
                 CREATE TABLE offers (

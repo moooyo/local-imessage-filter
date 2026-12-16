@@ -499,7 +499,7 @@ struct EventIdentityAndPlanningTests {
         #expect(macPending.items(in: .expiringWallet).first?.isMuted == true)
         #expect(macPending.items(in: .trackedDeadlinesAndDrops).first?.remindersEnabled == false)
 
-        // iPhone Pending Actions: 2 items (Mac-only pending_facts_json excluded!)
+        // iPhone Pending Actions: 2 items (Mac-only receipt decisions excluded!)
         let iosPending = PendingActionPlanner.plan(
             offers: [trackedOffer, ineligibleOffer],
             participations: [trackedPart, ineligiblePart],
