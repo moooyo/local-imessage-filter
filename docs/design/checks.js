@@ -8,7 +8,7 @@ const find = (d, s) => $(s, rootFor(d));
 const target = (d, a) => find(d, `[data-action="${a}"]`);
 function tap(d, ...actions) {
   for (const a of actions) {
-    const el = target(d, a);
+    const el = $(`[data-action="${a}"]`, find(d, ".overlay") || rootFor(d));
     assert(el, `Missing ${a} on ${d.phone ? "iPhone" : "Mac"} ${d.space} ${d.selected} ${d.sheet}`);
     el.click();
   }
@@ -275,6 +275,181 @@ m("space:1", "select:trip", "progress", "moreQty", "saveProgress", "progress", "
 enter(mac, "cut", "17");
 m("saveProgress");
 assert(db.quant === 3 && db.cutoff === 18, "old progress cannot replace the latest snapshot");
+// Test both real entry points; opening the details action is not a silent mutation.
+for (const click of [m, p]) {
+  reset();
+  const device = click === m ? mac : phone;
+  click("space:2", "select:couponA:classic", "markUsed:couponA");
+  assert(
+    device.sheet === "markUsed" && text(device).includes("9514") && !db.used.length,
+    "confirm the exact voucher",
+  );
+  click("panelBack", "markUsed:couponA", "used:couponA");
+  assert(benefit("couponA").status === 4 && benefit("couponB").status === 1, "direct voucher use");
+  click("undo");
+  assert(!db.used.length, "direct use is reversible");
+}
+reset();
+m("space:2", "select:couponA:classic", "markUsed:couponA");
+p("space:2", "select:couponA:classic", "credential:couponA", "used:couponA");
+assert(!mac.sheet && db.used.length === 1, "peer invalidates the other use path");
+reset();
+m("space:2", "select:couponA:classic", "credential:couponA", "used:couponA");
+p("space:2", "select:couponB:classic", "credential:couponB", "used:couponB");
+m("undo");
+assert(db.used.length === 1 && db.used[0] === "couponB", "undo A preserves B");
+p("undo");
+assert(!db.used.length, "peer can independently undo B");
+reset();
+m("space:1", "select:market", "skip:now");
+p("space:1", "select:market", "skip:next");
+m("undo");
+assert(
+  db.skipped.length === 1 && db.skipped[0] === "next" && pending(mac).some((e) => e[4].endsWith(":now")),
+  "undo one occurrence",
+);
+assert(reminderLevel("market") === "开", "current slot reminder active again");
+reset();
+m("space:1", "select:market", "skip:next");
+p("space:1", "select:market", "skip:now");
+m("undo");
+assert(
+  db.skipped.length === 1 && db.skipped[0] === "now" && reminderLevel("market") === "必抢",
+  "reverse independent undo restores the remaining drop",
+);
+reset();
+m("select:winterDining", "track:winterDining");
+p("select:winterDining", "confirm:winterDining", "joined");
+m("undo");
+assert(
+  isTrack("winterDining") && db.confirmed.includes("winterDining") && trackList(mac).includes("winterDining"),
+  "peer enrollment retains tracking",
+);
+reset();
+p("space:1", "select:market");
+m("offerMenu:market", "delete:market", "deleteYes");
+assert(
+  !target(phone, "skip:next") &&
+    !target(phone, "confirm:market") &&
+    text(phone, ".article").includes("回收站"),
+  "deleted activity becomes read-only",
+);
+act(phone, "skip:next");
+act(phone, "confirm:market");
+assert(!db.skipped.length && !phone.sheet, "late tap cannot mutate deleted occurrence");
+p("trash", "restore:market");
+assert(target(phone, "skip:next"), "restored record available again");
+reset();
+m("space:2", "select:pool:classic", "calibrate:pool");
+const calibrationPanel = find(mac, ".overlay");
+p("space:2", "select:pool:air", "use", "deduct");
+assert(find(mac, ".overlay.retained") === calibrationPanel, "peer update retains the open calibration panel");
+m("calibrated");
+assert(
+  db.pool === 3 && field(mac, "balance") === "3.5" && find(mac, ".revisionNotice"),
+  "stale calibration held",
+);
+m("reloadForm");
+assert(field(mac, "balance") === "3" && !find(mac, ".revisionNotice"), "load updated balance");
+reset();
+m("space:2", "card:classic");
+enter(mac, "region", "苏州");
+p("space:2", "card:classic");
+enter(phone, "tail", "7788");
+p("cardSave");
+m("cardSave");
+assert(db.cards.classic[2] === "7788" && db.cards.classic[4] === "苏州", "card saves only edited fields");
+m("undo");
+assert(db.cards.classic[2] === "7788" && db.cards.classic[4] === "上海", "undo card field not card tuple");
+reset();
+m("space:2", "card:classic");
+p("space:2", "card:classic");
+enter(mac, "tail", "2121");
+enter(phone, "tail", "3456");
+p("cardSave");
+m("cardSave");
+assert(
+  db.cards.classic[2] === "3456" && field(mac, "tail") === "2121" && find(mac, ".revisionNotice"),
+  "conflicting edits require review",
+);
+m("keepForm");
+assert(db.cards.classic[2] === "3456", "review does not commit");
+m("cardSave");
+assert(db.cards.classic[2] === "2121", "explicit correction");
+reset();
+m("space:1", "select:trip", "progress", "moreQty");
+p("space:1", "select:trip", "progress", "moreQty", "moreQty", "saveProgress");
+m("saveProgress");
+assert(db.quant === 4 && mac.qty === 3 && find(mac, ".revisionNotice"), "stale counter held");
+m("keepForm");
+p("progress", "moreQty", "saveProgress");
+m("saveProgress");
+assert(db.quant === 5 && find(mac, ".revisionNotice"), "newer change invalidates review");
+m("reloadForm");
+assert(mac.qty === 5 && !find(mac, ".revisionNotice"), "reload latest progress");
+p("trackMenu:trip", "stop:trip", "stopYes");
+act(mac, "saveProgress");
+assert(!mac.sheet && db.quant === 5, "stop invalidates pending progress");
+reset("offline");
+m("space:2", "select:couponA:classic", "credential:couponA", "used:couponA");
+p(
+  "space:2",
+  "select:couponB:classic",
+  "credential:couponB",
+  "used:couponB",
+  "back",
+  "settings",
+  "sync",
+  "reconnect",
+);
+assert(
+  !phone.offline && db.used.length === 2 && db.used.includes("couponA") && db.used.includes("couponB"),
+  "offline different vouchers",
+);
+reset("offline");
+for (const click of [p, m]) {
+  click("add", "draft:1");
+  enter(click === p ? phone : mac, "title", click === p ? "Mobile" : "Desktop");
+  click("create");
+}
+const createdIds = [phone.selected, mac.selected];
+p("back", "settings", "sync", "reconnect");
+assert(
+  !phone.offline &&
+    createdIds.every((id) => db.order.includes(id) && db.tracked.includes(id)) &&
+    new Set(db.tracked).size === db.tracked.length,
+  "offline distinct tracking records",
+);
+reset("offline");
+m("space:2", "card:classic");
+p("space:2", "card:classic");
+enter(mac, "region", "杭州");
+enter(phone, "tail", "7755");
+m("cardSave");
+p("cardSave", "settings", "sync", "reconnect");
+assert(
+  !phone.offline && db.cards.classic[2] === "7755" && db.cards.classic[4] === "杭州",
+  "offline different fields",
+);
+reset("offline");
+m("space:2", "card:classic");
+p("space:2", "card:classic");
+enter(mac, "tail", "9911");
+enter(phone, "tail", "7755");
+m("cardSave");
+p("cardSave", "settings", "sync", "reconnect");
+assert(
+  phone.offline && db.cards.classic[2] === "9911" && detached.local.cards.classic[2] === "7755",
+  "real conflict leaves each copy intact",
+);
+reset();
+layout = 3;
+render();
+m("select:dining", "track:dining");
+assert(find(mac, ".toast"), "toast visible on source");
+m("back");
+assert(!find(mac, ".toast"), "route clears temporary notice");
+layout = 0;
 // One actionable qualifying change per account/day, not one per unit or reminder.
 reset("rolling");
 const upcoming = airlinePending(mac);
@@ -308,6 +483,44 @@ assert(
     text(mac, ".vList").includes("考核截止"),
   "redemption and cutoff coexist",
 );
+for (const [d, kind] of [
+  [mac, "redeem"],
+  [phone, "qualification"],
+]) {
+  tap(d, "close", "pending", "validity:ca:2026-12-23:" + kind);
+  const day = find(d, ".vDateGroup.focus");
+  assert(
+    $$(".vEvent", day).length === 2 &&
+      $$(".vEvent.focus", day).length === 1 &&
+      $(".vEvent[aria-current=true]", day)?.dataset.airKind === kind,
+    "same-day event target " + kind,
+  );
+  tap(d, "metric:1");
+  assert(!find(d, ".vEvent.focus") && !d.airKind, "switching scope clears event focus");
+}
+reset("rolling");
+p("close", "pending", "validity:ca:2026-12-23:qualification");
+assert($$("#phone .vEvent.focus").length === 2, "combined qualification highlights both units");
+p("close", "space:2", "walletMode:1");
+const qualificationRow = target(phone, "select:session:");
+assert(
+  $("strong", qualificationRow).textContent.includes("定级") &&
+    qualificationRow.textContent.includes("800") &&
+    qualificationRow.textContent.includes("1.5"),
+  "expiry summary labels both qualification units",
+);
+p("space:1", "trackMode:1");
+for (const [date, label] of [
+  [18, "本场报名"],
+  [20, "预计发放"],
+  [25, "下场开抢"],
+]) {
+  const day = target(phone, "day:" + date);
+  assert(
+    day.textContent.replace(/\s/g, "").includes(label) && day.getAttribute("aria-label").includes(label),
+    "visible and accessible calendar action " + date,
+  );
+}
 reset("cycle");
 m("metric:1");
 assert(!text(mac, ".vFine").includes("考核截止"), "scope-specific explanation");

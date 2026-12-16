@@ -17,6 +17,7 @@ function reveal(d) {
   }
 }
 function go(d, n, id = "", org = "", part = "") {
+  dismissNotice(d);
   const last = {
     ...d,
     sheet: d.sheet === "search" ? "search" : "",
@@ -308,7 +309,53 @@ function perform(d, command) {
     notify(d, "记录已更新，请重新查看");
     return;
   }
+  if (
+    ["select", "event", "past", "back", "scope", "trackMode", "walletMode", "day", "today", "month"].includes(
+      a,
+    )
+  )
+    dismissNotice(d);
+  if (["saveProgress", "cardSave", "calibrated"].includes(a)) {
+    const required = { saveProgress: "progress", cardSave: "card", calibrated: "calibrate" }[a];
+    if (d.sheet !== required || !d.formBase) return;
+    if (reviewForm(d)) {
+      $(".revisionNotice", root)?.scrollIntoView({ block: "nearest" });
+      return;
+    }
+  }
   switch (a) {
+    case "reloadForm":
+    case "keepForm": {
+      if (!d.formBase || !reviewForm(d)) return;
+      const latest = formSnapshot(d.sheet, id);
+      if (a === "reloadForm") {
+        if (d.sheet === "calibrate") $("#balance", root).value = latest.balance;
+        if (d.sheet === "progress") {
+          d.qty = latest.qty;
+          $("#qty", root).textContent = d.qty + " 笔";
+          $("#cut", root).value = latest.cut;
+        }
+        if (d.sheet === "card")
+          for (const k of ["tail", "region"])
+            if (latest[k] !== d.formBase[k]) $("#" + k, root).value = latest[k];
+      }
+      d.formBase = latest;
+      $(".revisionNotice", root)?.remove();
+      $(".savebar .primary", root)?.focus();
+      return;
+    }
+    case "markUsed": {
+      const coupon = benefit(v);
+      if (!d.sheet && d.space === 2 && d.selected === v && coupon?.status === 1 && coupon.code)
+        return sheet(d, "markUsed", v);
+      return;
+    }
+    case "confirm":
+      if (canEnroll(v)) return sheet(d, "confirm", v);
+      return notify(d, "当前场次已变化，无法确认报名");
+    case "progress":
+      if (d.space === 1 && live("trip") && isTrack("trip")) return sheet(d, "progress", "trip");
+      return;
     case "draft": {
       sheet(d, "draft", v);
       if (d.org && +v > 2) $("#issuer", root).value = d.org;
@@ -321,6 +368,7 @@ function perform(d, command) {
       if (!db.cards[key]) return sheet(d, "manage");
       d.metric = 0;
       d.airDate = z || "";
+      d.airKind = part || "";
       d.airKey = key;
       return sheet(d, a, key);
     }
@@ -511,6 +559,7 @@ function perform(d, command) {
     case "resume": {
       const offer = ["now", "next"].includes(v) ? "market" : v;
       if (
+        !live(offer) ||
         !isTrack(offer) ||
         (v !== "next" && db.confirmed.includes(offer)) ||
         (a === "skip") === db.skipped.includes(v)
@@ -520,13 +569,7 @@ function perform(d, command) {
         d,
         () => {
           db.skipped = toggle(db.skipped, v);
-          if (v === "next" && a === "skip" && db.rem.market === "必抢") db.rem.market = "开";
-          if (
-            a === "skip" &&
-            (offer !== "market" ||
-              (db.skipped.includes("next") &&
-                (db.confirmed.includes("market") || db.skipped.includes("now"))))
-          ) {
+          if (a === "skip" && offer !== "market") {
             db.rem[offer] = "关";
             delete db.personal[offer];
           }
@@ -645,7 +688,12 @@ function perform(d, command) {
       );
       return;
     case "used":
-      if (d.sheet === "credential" && id === v && benefit(v)?.status === 1 && !db.used.includes(v))
+      if (
+        ["credential", "markUsed"].includes(d.sheet) &&
+        id === v &&
+        benefit(v)?.status === 1 &&
+        !db.used.includes(v)
+      )
         change(
           d,
           () => {
@@ -709,8 +757,8 @@ function perform(d, command) {
       change(
         d,
         () => {
-          db.cards[id][2] = t;
-          db.cards[id][4] = region;
+          if (t !== d.formBase.tail) db.cards[id][2] = t;
+          if (region !== d.formBase.region) db.cards[id][4] = region;
         },
         "资料已保存，权益保留",
       );
@@ -929,7 +977,6 @@ function perform(d, command) {
       $(".sheet", root)?.classList.toggle("tall", d.tall);
       return;
     default:
-      if (a === "metric") d.airDate = "";
       if (airlineAction(d, a, v, z)) {
         const selected = $('.memberPanel [aria-pressed="true"],.memberPanel .vFull', root);
         const focus = a === "airPick" ? $('.airAccounts [aria-selected="true"]', root) : selected;

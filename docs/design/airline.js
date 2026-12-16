@@ -193,6 +193,8 @@ function airGroupRows(rows, filter = 0) {
   return dates;
 }
 
+const airEventKind = (ev) => (ev.kind === "redeemable" ? "redeem" : "qualification");
+
 function airEventNote(datesMap) {
   const kinds = new Set();
   for (const list of datesMap.values()) for (const ev of list) kinds.add(ev.kind);
@@ -223,7 +225,7 @@ function airTimeCaption(d, acc) {
   return `${d.phone ? "来自 Mac" : "官方刷新"} · ${acc.officialAt}`;
 }
 
-function airRenderTimeline(acc, filter = 0, focusDate = "") {
+function airRenderTimeline(acc, filter = 0, focusDate = "", focusKind = "") {
   const dates = airGroupRows(acc.rows, filter);
   let year = "",
     body = "";
@@ -234,10 +236,12 @@ function airRenderTimeline(acc, filter = 0, focusDate = "") {
     }
     const near = acc.stale ? "" : airNearLabel(date);
     body += `<div class="vDateGroup${focusDate === date ? " focus" : ""}" data-air-date="${date}"><div class="vDay">${airDateLabel(date)}${near ? `<small class="airNear">${near}</small>` : ""}</div><div class="vEvents">${events
-      .map(
-        (ev) =>
-          `<div class="vEvent"><div>${ev.title}<small>${ev.sub}</small></div>${ev.n === null ? "" : `<b>${airQty(ev.i, ev.n)}</b>`}</div>`,
-      )
+      .map((ev) => {
+        const kind = airEventKind(ev);
+        const focused = focusDate === date && (!focusKind || kind === focusKind);
+        const sr = focused ? '<span class="airSrOnly">当前定位待办 · </span>' : "";
+        return `<div class="vEvent${focused ? " focus" : ""}" data-air-kind="${kind}"${focused ? ' aria-current="true"' : ""}><div>${sr}${ev.title}<small>${ev.sub}</small></div>${ev.n === null ? "" : `<b>${airQty(ev.i, ev.n)}</b>`}</div>`;
+      })
       .join("")}</div></div>`;
   }
   return { body, missing: airMissingMessage(acc, filter), note: airEventNote(dates), dates };
@@ -280,15 +284,20 @@ function airEvents(acc) {
     }
     if (!qualifying.length) continue;
     const cycle = qualifying.some((row) => row.kind === "qualifying-cycle");
-    const value = qualifying
-      .filter((row) => row.n !== null)
-      .map((row) => airQty(row.i, row.n))
-      .join("、");
+    const batches = qualifying.filter((row) => row.n !== null);
+    const value = batches.map((row) => airQty(row.i, row.n)).join("、");
     const title = cycle ? "本期考核截止" : "定级变化";
     const detail = [cycle ? "本期考核截止" : "", value ? `定级 ${value} 不再计入` : ""]
       .filter(Boolean)
       .join(" · ");
-    result.push({ date, kind: "qualification", title, value: value || title, detail });
+    result.push({
+      date,
+      kind: "qualification",
+      title,
+      value: value || title,
+      detail,
+      count: batches.length,
+    });
   }
   return result;
 }
@@ -305,6 +314,21 @@ function airlineBenefits() {
           : `${acc.tier} · 官方余额`;
       const when = acc.stale ? "登录失效 · 快照批次待核实" : first || "暂无已核实日期";
       const sameDay = next && second?.date === next.date;
+      // Keep the right-side expiry summary explicitly labeled as qualification and short enough for large-text iPhone.
+      const expiryValue = !next
+        ? ""
+        : next.kind === "redeem"
+          ? `${next.value}将到期`
+          : next.count > 1
+            ? `定级 ${next.count} 项`
+            : next.count === 1
+              ? `定级 ${next.value}`
+              : "定级考核";
+      const expiryDesc = sameDay
+        ? `同日另有${second.title}`
+        : next?.kind === "qualification" && next.count
+          ? `${next.detail} · 可兑换余额 ${acc.balances[0]} 里`
+          : `可兑换余额 ${acc.balances[0]} 里 · ${acc.tier}`;
       return {
         id: acc.benefitId,
         bank: acc.bank,
@@ -316,8 +340,8 @@ function airlineBenefits() {
         rank: next ? airDaysUntil(next.date) : 650,
         desc: label,
         when,
-        expiryValue: !next ? "" : next.kind === "redeem" ? `${next.value}将到期` : next.value,
-        expiryDesc: sameDay ? `同日另有${second.title}` : `可兑换余额 ${acc.balances[0]} 里 · ${acc.tier}`,
+        expiryValue,
+        expiryDesc,
         expiryWhen: next ? `${airShortDate(next.date)} ${next.title}` : "",
       };
     });
@@ -339,7 +363,7 @@ function airlinePending() {
         acc.bank,
         `${acc.shortName} · ${label}`,
         `${airShortDate(e.date)} · ${detail} · ${reminder}`,
-        `validity:${acc.key}:${e.date}`,
+        `validity:${acc.key}:${e.date}:${e.kind}`,
         "查看",
       ]);
     }
@@ -462,7 +486,7 @@ function airSummaryHtml(acc) {
 
 function airValidityHtml(d, acc) {
   const filter = Number(d.metric) || 0;
-  const { body, missing, note } = airRenderTimeline(acc, filter, d.airDate || "");
+  const { body, missing, note } = airRenderTimeline(acc, filter, d.airDate || "", d.airKind || "");
   const plan = filter === 0 ? airReminderSummary(acc, d.airDate || "") : "";
   return (
     `<div class="vTypes">${segment("metric", ["全部", ...AIR_UNITS], filter)}</div>` +
@@ -509,7 +533,10 @@ function showAirPanel(d) {
   const key = airResolveKey(d);
   const acc = airAllAccounts()[key];
   const detail = d.sheet === "validity";
-  if (detail && d.airDate && !airGroupRows(acc.rows, Number(d.metric) || 0).has(d.airDate)) d.metric = 0;
+  if (detail && d.airDate) {
+    const events = airGroupRows(acc.rows, Number(d.metric) || 0).get(d.airDate);
+    if (!events || (d.airKind && !events.some((ev) => airEventKind(ev) === d.airKind))) d.metric = 0;
+  }
 
   const bankAccounts = airAccountsForBank(acc.bank);
   const label = detail ? "到期明细" : "会员账户";
@@ -572,16 +599,20 @@ function airlineAction(d, a, v, z) {
     case "openMetric":
       d.metric = Number(v) || 0;
       d.airDate = "";
+      d.airKind = "";
       d.sheet = "validity";
       showAirPanel(d);
       return true;
     case "metric":
       d.metric = Number(v) || 0;
+      d.airDate = "";
+      d.airKind = "";
       showAirPanel(d);
       return true;
     case "backToAccount":
       d.sheet = "memberPeek";
       d.airDate = "";
+      d.airKind = "";
       showAirPanel(d);
       return true;
     case "airPick":
@@ -589,6 +620,7 @@ function airlineAction(d, a, v, z) {
         d.airKey = v;
         d.target = v;
         d.airDate = "";
+        d.airKind = "";
         showAirPanel(d);
       }
       return true;

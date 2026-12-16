@@ -461,6 +461,14 @@ function sheetData(d) {
         "grantYes",
         "确认到账",
       );
+    case "markUsed":
+      return form(
+        "确认标记已用？",
+        `<h3>${esc(ent.name)} · ${esc(ent.value)}</h3>` +
+          helpText(`仅标记尾号 ${esc(ent.code.slice(-4))} 的这张券，不影响同批其他券。`),
+        "used:" + id,
+        "确认已用",
+      );
     case "credential":
       return [
         "查看券码",
@@ -696,6 +704,7 @@ function showSheet(d) {
     `<div class="overlay ${pop ? "popover" : ""}"><section role="dialog" aria-label="${esc(title)}" class="sheet ${d.sheet} ${d.tall ? "tall" : ""}">${d.phone ? button("tall", "<span></span>", "grab", "展开或收起面板") : ""}<div class="sheethead">${d.panels.length ? tool("left", "panelBack", "返回上一级", 16) : ""}<h2 class="grow">${title}</h2>${tool("close", "close", "关闭", 16)}</div><div class="scroll sheetbody">${body}</div></section></div>`,
   );
   $(".overlay", root).dataset.target = d.target;
+  reviewForm(d);
   focusPanel(d, retained);
   if (d.sheet === "use") previewDebit(d);
 }

@@ -6,6 +6,7 @@ const DEMO_NOW_LABEL = "2026-12-18 10:05";
 const DEMO_MIN_PERSONAL = "2026-12-18T10:06";
 
 const phases = ["待报名", "进行中", "待领取", "待发放", "历史"];
+const CAL_WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
 
 const isStopped = (id) => (db.stopped || []).includes(id);
 
@@ -325,6 +326,30 @@ function calendarEventSub(e) {
   return `${label} · ${x.period}`;
 }
 
+// Break 4-char CJK event labels into balanced 2-line cells on iPhone instead of truncating to cryptic 2-char prefixes.
+function phoneCalendarLabel(label) {
+  if (label.length <= 3) return label;
+  if (/^\p{Script=Han}{4}$/u.test(label)) return `${label.slice(0, 2)}\n${label.slice(2)}`;
+  const monthSplit = label.match(/^(\d{1,2}\s*月)(.+)$/);
+  if (monthSplit) return `${monthSplit[1]}\n${monthSplit[2]}`;
+  return label;
+}
+
+function calendarDayAriaLabel(year, month, day, isToday, dayEvents) {
+  const weekday = CAL_WEEKDAYS[new Date(year, month - 1, day).getDay()];
+  const parts = [`${year} 年 ${month} 月 ${day} 日`, weekday];
+  if (isToday) parts.push("今天");
+  if (!dayEvents.length) {
+    parts.push("无安排");
+  } else {
+    const summary = dayEvents
+      .map(([, id, label]) => `${offers[id].name} ${label}${label === "预计发放" ? "（仅供参考）" : ""}`)
+      .join("；");
+    parts.push(`${dayEvents.length} 项安排：${summary}`);
+  }
+  return parts.join("，");
+}
+
 function calendar(d) {
   const { year, month, days, lead, isCurrent } = calendarMonth(d.month || 0);
   const activeDay = Math.min(Math.max(1, d.day || 1), days);
@@ -336,28 +361,45 @@ function calendar(d) {
 
   const cells = Array.from({ length: days }, (_, j) => {
     const n = j + 1;
+    const isToday = isCurrent && n === DEMO_DAY;
+    const isActive = n === activeDay;
     const dayEvents = events.filter((t) => t[0] === n);
     const first = dayEvents[0];
     let badge = "";
     if (first) {
-      const isInfo = first[2] === "预计发放";
+      const isInfo = dayEvents.every((ev) => ev[2] === "预计发放");
       const text =
         dayEvents.length > 1
           ? d.phone
             ? `${dayEvents.length} 项`
             : `${first[2]} +${dayEvents.length - 1}`
           : d.phone
-            ? isInfo
-              ? "预计"
-              : first[2].slice(0, 2)
+            ? phoneCalendarLabel(first[2])
             : first[2];
-      badge = `<span class="${isInfo ? "infoDay" : ""}">${text}</span>`;
+      badge = `<span class="${isInfo ? "infoDay" : ""}">${esc(text)}</span>`;
     }
-    const cls = `${n === activeDay ? "chosen " : ""}${isCurrent && n === DEMO_DAY ? "today" : ""}`;
-    return button("day:" + n, `<b>${n}</b>${badge}`, cls);
+    const cls = `${isActive ? "chosen " : ""}${isToday ? "today" : ""}`;
+    const aria = esc(calendarDayAriaLabel(year, month, n, isToday, dayEvents));
+    return `<button data-action="day:${n}" class="${cls}" aria-label="${aria}" title="${aria}" aria-pressed="${isActive}"${isToday ? ' aria-current="date"' : ""}><b>${n}</b>${badge}</button>`;
   }).join("");
 
-  return `<div class="calendar"><div class="between calHead"><div class="calNavGroup">${button("month:-1", icon("left", 15), "calNav", "上个月")}<b class="calMonthLabel">${year} 年 ${month} 月</b>${button("month:1", icon("right", 15), "calNav", "下个月")}</div>${button("today", "今天", "text")}</div>${filterNote}<div class="month">${[..."一二三四五六日"].map((w) => `<small>${w}</small>`).join("")}${"<span></span>".repeat(lead)}${cells}</div>${heading(`${month} 月 ${activeDay} 日${isCurrent && activeDay === DEMO_DAY ? " · 今天" : ""}`)}${selected.map((e) => menu("event:" + e[1] + ":" + e[3], logo(offers[e[1]].bank), esc(offers[e[1]].name), calendarEventSub(e))).join("") || `<p class="dim">${d.filter?.length ? "当前状态筛选下，这天没有安排。" : "这天没有安排。"}</p>`}</div>`;
+  const agenda =
+    selected
+      .map((e) => {
+        const x = offers[e[1]];
+        const sub = calendarEventSub(e);
+        const aria = `${month} 月 ${activeDay} 日，${orgName(x)}，${x.name}，${sub}`;
+        return button(
+          "event:" + e[1] + ":" + e[3],
+          `<span class="leading">${logo(x.bank)}</span><span class="grow"><b>${esc(x.name)}</b><small>${sub}</small></span>${icon("right", 14)}`,
+          "menurow",
+          esc(aria),
+        );
+      })
+      .join("") ||
+    `<p class="dim">${d.filter?.length ? "当前状态筛选下，这天没有安排。" : "这天没有安排。"}</p>`;
+
+  return `<div class="calendar"><div class="between calHead"><div class="calNavGroup">${button("month:-1", icon("left", 15), "calNav", "上个月")}<b class="calMonthLabel">${year} 年 ${month} 月</b>${button("month:1", icon("right", 15), "calNav", "下个月")}</div>${button("today", "今天", "text")}</div>${filterNote}<div class="month" role="group" aria-label="${year} 年 ${month} 月日历">${[..."一二三四五六日"].map((w) => `<small aria-hidden="true">${w}</small>`).join("")}${"<span></span>".repeat(lead)}${cells}</div>${heading(`${month} 月 ${activeDay} 日${isCurrent && activeDay === DEMO_DAY ? " · 今天" : ""}`)}${agenda}</div>`;
 }
 
 function periodBlock(d, key, t, state, html) {
@@ -485,8 +527,8 @@ function trackDetail(d, id) {
         ? action("direct:2:claim", "查看权益")
         : action(
             "reminder:" + id,
-            icon("bell", 17) + "提醒 · " + (db.rem[id] || "关"),
-            db.rem[id] && db.rem[id] !== "关" ? "primary" : "neutral",
+            icon("bell", 17) + "提醒 · " + reminderLevel(id),
+            reminderLevel(id) !== "关" ? "primary" : "neutral",
           ));
 
   return sectionBody(
@@ -502,7 +544,7 @@ function reminderSheet(d, id) {
   const stopped = isStopped(id);
   const fit = fitOf(id);
   const joined = db.confirmed.includes(id);
-  const level = db.rem[id] || "关";
+  const level = reminderLevel(id);
   const levels = id === "market" && !db.skipped.includes("next") ? ["关", "开", "必抢"] : ["关", "开"];
 
   if (stopped) {
