@@ -201,7 +201,7 @@ public enum SyncMergeRules {
         merged.storedCode = pickUserOrSys("credential_code", local.storedCode, remote.storedCode)
         merged.entryURL = pickUserOrSys("entry_url", local.entryURL, remote.entryURL)
         merged.expectedPayoutDeadline = pickUserOrSys("expected_payout_deadline", local.expectedPayoutDeadline, remote.expectedPayoutDeadline)
-        merged.expiresAt = pickUserOrSys("expires_at", local.expiresAt, remote.expiresAt)
+        merged.storedExpiry = pickUserOrSys("expires_at", local.storedExpiry, remote.storedExpiry)
         merged.state = pickUserOrSys("state", local.state, remote.state)
         merged.muted = pickUserOrSys("muted", local.muted, remote.muted)
         merged.deletedAt = pickUserOrSys("deleted_at", local.deletedAt, remote.deletedAt)
@@ -216,7 +216,7 @@ public enum SyncMergeRules {
         if merged.family == .voucherInstance {
             let group = RewardMetadata.VoucherGroup.merge(local.rewardMetadata.voucherGroup, remote.rewardMetadata.voucherGroup)
             if let group { merged.rewardMetadata.voucherGroup = group }
-            merged.projectedGroup = RewardMetadata.VoucherGroup.merge(local.projectedGroup, remote.projectedGroup)
+            merged.voucherView = nil
         }
 
         // Set unions

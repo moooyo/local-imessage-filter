@@ -420,8 +420,29 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         return token
     }
 
-    public func hasParticipation(offerId: String, periodKey: String) -> Bool {
-        participations.contains { $0.offerId == offerId && $0.periodKey == periodKey }
+    func candidateCards(for item: PendingFactItem) -> [HoldingRecord] {
+        let issuer = IssuerRegistry.canonicalName(for: item.fact.issuer)
+        let suffix = item.fact.cardLast4?.filter(\.isNumber)
+        return holdings.filter { card in
+            card.kind == .card && (item.candidateHoldingIds.contains(card.id) || card.canonicalInstitution == issuer)
+                && (suffix == nil || (suffix?.count == 4 && card.last4?.filter(\.isNumber) == suffix))
+        }
+    }
+
+    /// Use the same card scope for the cycle picker and the confirmation snapshot.
+    func receiptScope(offerId: String, periodKey: String, holdingID: String?, for item: PendingFactItem)
+        -> (existing: ParticipationRecord?, needsCard: Bool) {
+        let matches = participations.filter { $0.offerId == offerId && $0.periodKey == periodKey }
+        let cards = candidateCards(for: item)
+        if let holdingID {
+            guard cards.contains(where: { $0.id == holdingID }) else { return (nil, true) }
+            return (matches.first { $0.subjectHoldingId == holdingID }, false)
+        }
+        guard item.fact.cardLast4 == nil, matches.count <= 1 else { return (nil, true) }
+        if let bound = matches.first?.subjectHoldingId, cards.count != 1 || cards.first?.id != bound {
+            return (nil, true)
+        }
+        return (matches.first, false)
     }
 
     /// Mac-only campaign receipt confirmation that can atomically persist a newly verified signup cycle.
@@ -452,11 +473,11 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             throw WorkspaceWriteError.staleState("请先核对回执期次。")
         }
 
-        let matches = participations.filter { $0.offerId == offerId && $0.periodKey == periodKey }
-        guard chosenHolding != nil || matches.count <= 1 else {
-            throw WorkspaceWriteError.staleState("请先核对回执对应的卡片。")
-        }
-        let existing = matches.first { chosenHolding == nil || $0.subjectHoldingId == chosenHolding }
+        holdings = try walletRepo.fetchHoldings()
+        participations = try walletRepo.fetchParticipations()
+        let scope = receiptScope(offerId: offerId, periodKey: periodKey, holdingID: chosenHolding, for: pending)
+        guard !scope.needsCard else { throw WorkspaceWriteError.staleState("请先核对回执对应的卡片。") }
+        let existing = scope.existing
         let holdingID = chosenHolding ?? existing?.subjectHoldingId
         let effect: ReceiptAppliedEffect
 
@@ -482,6 +503,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             }
             throw WorkspaceWriteError.staleState("回执期次与活动报名周期或截止日期不符。")
         } catch {
+            reload()
             throw mapCoreError(error, defaultMessage: "回执归属失败。")
         }
 

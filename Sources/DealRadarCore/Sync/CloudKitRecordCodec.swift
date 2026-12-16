@@ -281,7 +281,7 @@ public enum CloudKitRecordCodec {
         r["period_key"] = ent.periodKey as CKRecordValue?
         r["issuance_batch_id"] = ent.issuanceBatchId as CKRecordValue?
         r["expected_payout_deadline"] = ent.expectedPayoutDeadline as CKRecordValue?
-        r["expires_at"] = ent.expiresAt as CKRecordValue?
+        r["expires_at"] = ent.storedExpiry as CKRecordValue?
         r["buckets_json"] = ent.bucketsJSON as CKRecordValue
         r["metadata_json"] = ent.metadataJSON as CKRecordValue
         r["logs_json"] = ent.logsJSON as CKRecordValue

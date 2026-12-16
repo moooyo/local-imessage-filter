@@ -277,7 +277,7 @@ public struct WalletDetailView: View {
                 .font(.subheadline.weight(.semibold))
 
             if let pairing = detail.entitlement.rewardMetadata.pairing {
-                Text("券码待核对 · 使用记录和到期提醒不变")
+                Text(pairing.hasExpiryEvidence ? "券码待核对 · 码上期限尚未对应到单券" : "券码待核对 · 使用记录和到期提醒不变")
                     .font(.subheadline.weight(.semibold))
                 Text(detail.entitlement.state == .used ? "请核对哪一个码已使用。" : "请核对哪一个码属于这张未使用的券。")
                     .font(.caption).foregroundStyle(.secondary)

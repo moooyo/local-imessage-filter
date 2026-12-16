@@ -199,22 +199,21 @@ public struct PendingPanelView: View {
 
         case .campaignCandidates(let offerIds):
             let item = receipt.pendingFact
-            let cards = store.holdings.filter { card in
-                card.kind == .card && (item.candidateHoldingIds.contains(card.id) ||
-                    card.canonicalInstitution == IssuerRegistry.canonicalName(for: item.fact.issuer)) &&
-                    (item.fact.cardLast4 == nil || card.last4?.filter(\.isNumber) == item.fact.cardLast4?.filter(\.isNumber))
+            let cards = store.candidateCards(for: item)
+            let selectedHolding = holdings[receipt.id].flatMap { id in
+                cards.contains(where: { $0.id == id }) ? id : nil
             }
             let canBind = !item.conflictsWithSelection && item.candidateEntitlementIds.isEmpty
             let candidateDetails = (canBind ? offerIds : []).compactMap { store.offerDetail(offerId: $0) }
             let candidateStates: [CandidatePeriodChoice] = candidateDetails.map { detail in
                 let cycleKey = receipt.id + ":" + detail.id
                 let manualPeriod = periods[receipt.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let existingMatch = !manualPeriod.isEmpty && store.hasParticipation(offerId: detail.id, periodKey: manualPeriod)
+                let scope = store.receiptScope(offerId: detail.id, periodKey: manualPeriod, holdingID: selectedHolding, for: item)
                 let state = CalendarPlanner.resolveReceiptPeriod(
                     modelPeriod: item.fact.period,
                     manualInput: periods[receipt.id],
-                    for: detail.offer, selectedCycle: cycles[cycleKey],
-                    hasExistingParticipation: existingMatch,
+                    for: detail.offer, selectedCycle: scope.existing == nil ? cycles[cycleKey] : nil,
+                    hasExistingParticipation: scope.existing != nil,
                     category: item.fact.category
                 )
                 return CandidatePeriodChoice(detail: detail, cycleKey: cycleKey, state: state)
@@ -282,11 +281,12 @@ public struct PendingPanelView: View {
                     let cycleKey = candidate.cycleKey
                     let state = candidate.state
                     let offerId = detail.id
-                    let selectedCycle = cycles[cycleKey]
+                    let selectedCycle = state.needsCycleVerification ? cycles[cycleKey] : nil
                     let period = state.effectivePeriod ?? ""
                     let slotKey = receipt.id + ":" + offerId + ":" + period
                     let choices = item.fact.category == .enrollment && !period.isEmpty
                         ? CalendarPlanner.enrollmentSlots(for: detail.offer, period: period) : []
+                    let needsCard = store.receiptScope(offerId: offerId, periodKey: period, holdingID: selectedHolding, for: item).needsCard
                     if state.needsCycleVerification {
                         Text("活动频率不一定是报名周期，请先核实报名规则。")
                             .font(.caption)
@@ -309,16 +309,15 @@ public struct PendingPanelView: View {
                         }
                     }
                     Button {
-                        let card = holdings[receipt.id].flatMap { $0.isEmpty ? nil : $0 }
                         let slot = slots[slotKey].flatMap { $0.isEmpty ? nil : $0 }
                         confirm(receiptId: receipt.id, choice: .bindOffer(offerId: offerId,
-                            period: state.effectivePeriod, holdingID: card, slot: slot, verifiedCycle: selectedCycle))
+                            period: state.effectivePeriod, holdingID: selectedHolding, slot: slot, verifiedCycle: selectedCycle))
                     } label: {
                         HStack {
                             Image(systemName: "checkmark.circle")
                             Text("归属：\(detail.offer.title)")
                             Spacer()
-                            Text(state.needsCycleVerification && selectedCycle == nil
+                            Text(needsCard ? "先选卡片" : state.needsCycleVerification && selectedCycle == nil
                                 ? "先核实周期"
                                 : (state.effectivePeriod ?? "核对期次"))
                                 .font(.caption)
@@ -327,7 +326,7 @@ public struct PendingPanelView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(!state.isValid)
+                    .disabled(!state.isValid || needsCard)
                 }
                 Button(item.conflictsWithSelection ? "保留原选择，忽略冲突" : "忽略这条回执") {
                     confirm(receiptId: receipt.id, choice: .ignore)

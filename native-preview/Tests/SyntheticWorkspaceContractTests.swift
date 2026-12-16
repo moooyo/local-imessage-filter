@@ -892,4 +892,46 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertEqual(try walletRepo.fetchParticipations().map(\.periodKey), ["2026-12"])
         XCTAssertTrue(store.pendingReceipts().isEmpty)
     }
+
+    func testEnrollmentCycleUsesSelectedCardInPreviewAndConfirmation() throws {
+        let now = "2026-12-10T01:00:00Z", bank = "招商银行", period = "2026-12"
+        for suffix in ["1234", "6789", nil] {
+            let db = try DatabaseContainer(inMemory: true)
+            let offers = OfferRepository(container: db), wallet = WalletRepository(container: db)
+            let sources = SourceRepository(container: db)
+            let offer = try offers.insertOffer(.init(id: "o", issuer: bank, title: "好礼", benefit: "消费礼",
+                category: .taskCampaign, cadence: "每月有礼", deadline: "2026-12-31", publishedAt: now))
+            for id in ["1234", "6789"] {
+                try wallet.saveHolding(.init(id: id, kind: .card, institution: bank, name: id, last4: id))
+            }
+            _ = try wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: period, subjectHoldingId: "1234", now: now)
+            let src = try sources.captureSource(.init(id: "s", kind: .messages, streamKey: "x", receivedAt: now,
+                discoverStatus: .done, rawText: "好礼活动" + (suffix.map { "尾号" + $0 } ?? "") + "已报名成功"))
+            let fact = FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: bank,
+                campaignName: offer.title, summary: "报名成功", cardLast4: suffix)
+            _ = try sources.commitFacts([.init(fact: fact, unresolved: [offer])], source: src, now: now)
+            let store = SyntheticWorkspaceStore(capabilities: .mac, container: db)
+            let receipt = try XCTUnwrap(store.pendingReceipts().first)
+            func scope(_ card: String?) -> (existing: ParticipationRecord?, needsCard: Bool) {
+                store.receiptScope(offerId: offer.id, periodKey: period, holdingID: card, for: receipt.pendingFact)
+            }
+            XCTAssertTrue(scope(nil).needsCard)
+            XCTAssertEqual(scope("1234").existing != nil, suffix != "6789")
+            XCTAssertNil(scope("6789").existing)
+            let card = suffix ?? "6789", same = card == "1234"
+            let state = CalendarPlanner.resolveReceiptPeriod(modelPeriod: nil, manualInput: period, for: offer,
+                hasExistingParticipation: scope(card).existing != nil)
+            XCTAssertEqual(state.needsCycleVerification, !same)
+            XCTAssertEqual(state.isValid, same)
+            if !same {
+                XCTAssertThrowsError(try store.confirmReceipt(receiptId: receipt.id,
+                    choice: .bindOffer(offerId: offer.id, period: period, holdingID: card)))
+                XCTAssertFalse(try wallet.fetchParticipations().contains { $0.enrollmentState == .enrolled })
+            }
+            _ = try store.confirmReceipt(receiptId: receipt.id, choice: .bindOffer(offerId: offer.id, period: period,
+                holdingID: card, verifiedCycle: same ? nil : .monthly))
+            XCTAssertEqual(try offers.fetchOffer(id: offer.id)?.planningRules?.enrollmentCycle, same ? nil : .monthly)
+            XCTAssertEqual(try wallet.fetchParticipations().filter { $0.enrollmentState == .enrolled }.map(\.subjectHoldingId), [card])
+        }
+    }
 }

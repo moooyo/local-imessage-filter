@@ -274,7 +274,13 @@ struct ReceiptObservationTests {
         #expect(after.first { $0.id == first.id }?.credentialCode == "AAA")
         let saved = try #require(after.first { $0.isRedeemableVoucher })
         #expect(saved.credentialCode == "BBB")
-        let synced = SyncMergeRules.mergeEntitlement(local: saved, remote: available)
+        let merged = after.map { row in
+            SyncMergeRules.mergeEntitlement(local: row, remote: units.first { $0.id == row.id }!)
+        }
+        #expect(merged.allSatisfy { $0.credentialCode == nil && $0.rewardMetadata.pairing == nil })
+        let peer = try DatabaseContainer(inMemory: true)
+        try SyncApplier(container: peer).applyCloudKitBatch(.init(entitlements: merged))
+        let synced = try #require(try WalletRepository(container: peer).fetchEntitlement(id: saved.id))
         #expect(synced.credentialCode == "BBB" && synced.rewardMetadata.pairing == nil)
     }
 

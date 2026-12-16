@@ -78,6 +78,7 @@ extension SourceRepository {
             if let id = record.entitlementIDs.first {
                 guard let row = try EntitlementRecord.fetchOne(db, key: id), row.deletedAt == nil,
                       row.storedCode == nil, row.family == .voucherInstance else { throw WriteConflict.stale("credential") }
+                guard try WalletRepository.resolved(row, in: db).voucherView == nil else { throw WriteConflict.stale("credential") }
                 provisional = row
                 candidates = [row] + (try WalletRepository.lateCredentialMatch(applying: grants[0], to: row, in: db).candidates)
             } else {
@@ -143,6 +144,7 @@ extension SourceRepository {
                     for (id, grant) in zip(record.entitlementIDs, grants) {
                         guard var asset = try EntitlementRecord.fetchOne(db, key: id), asset.deletedAt == nil,
                               asset.linkedOfferId == nil || asset.linkedOfferId == current.id else { throw WriteConflict.stale("receipt") }
+                        if grant.storedCode != nil { asset = try WalletRepository.resolved(asset, in: db) }
                         guard case .none = try WalletRepository.lateCredentialMatch(applying: grant, to: asset, in: db)
                         else { throw WriteConflict.stale("credential") }
                         if let holdingID, asset.linkedHoldingIds.isEmpty {
