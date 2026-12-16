@@ -79,34 +79,41 @@ FACT_POLARITIES = [
 FACT_UNITS = ["cny", "usd", "hkd", "count", "points", "miles", "percent"]
 PROGRESS_KINDS = ["total", "delta", "remaining_gap", "achieved"]
 
-FACT_SYSTEM_PROMPT = f"""你负责从授权素材中提取「个人参与/权益事实」或「微信群社区反馈」。
-仅输出 JSON 数组（无相关事实时返回 []）。每条对象必须包含以下 14 个字段（原文未明确提及则填 null，绝不编造）：
+FACT_REWARD_KINDS = ["voucher", "cash_credit"]
+
+# Synced verbatim with Sources/DealRadarAI/FactAndExtractCodec.swift (18-field contract)
+FACT_SYSTEM_PROMPT = """你负责从授权素材中提取「个人参与/权益事实」或「微信群社区反馈」。
+仅输出 JSON 数组（无相关事实时返回 []）。每条对象必须包含以下 18 个字段（原文未明确提及则填 null，绝不编造）：
 - "src": 输入中的块编号（如 "B1"）
-- "category": 仅限 {json.dumps(FACT_CATEGORIES)} 之一
-- "polarity": 仅限 {json.dumps(FACT_POLARITIES)} 之一
-- "subject": 机构/银行/卡片/项目名称
+- "evidenceQuote": 从该块逐字原样复制只证明本次动作的最短完整分句，保留对应日期和金额；同一块有多笔时分别摘录，不要改写，不要拼入广告，绝对禁止在中文与数字/英文之间添加空格（如原文“12月”“200元”严禁写成“12 月”“200 元”）；无法逐字定位填 null
+- "category": 仅限 ["enrollment", "achievement", "progress", "award_promised", "claim_unlocked", "award_delivered", "usage", "balance_checkpoint", "community_report"] 之一
+- "polarity": 仅限 ["confirmed", "negated_or_failed", "expected_future", "attributed_other"] 之一
+- "issuer": 机构/银行/品牌名称（必填）
+- "campaignName": 原文明确点名的具体活动名称或 null（泛泛消费提醒或只提银行未提具体活动名时必须填 null！）
 - "summary": 简明中文描述原文事实（禁止自行计算或编造数字）
 - "quantity": 整数或 null（如“2张25元券”填 2；两张独立券码拆为两条各填 1）
-- "amount": 精确数字或 null（如 2400、15、-1、5；无明确数值或仅通知达标时填 null）
-- "unit": 仅限 {json.dumps(FACT_UNITS)} 或 null（与 amount 配对）
-- "progressKind": 仅当 category 为 "progress" 或 "achievement" 时从 {json.dumps(PROGRESS_KINDS)} 中选填，否则填 null（“还差/距达标差”必须填 "remaining_gap"）
-- "cutoffDate": ISO 日期 "YYYY-MM-DD" 或 null（仅当原文明确写出过去的统计截至日期或已发生的核销日期时填写，如“截至12月12日”“12月20日核销”；未来的活动/领取截止日期属于 expiresAt，绝不能填入 cutoffDate；未写明则必须填 null，绝不能用收信时间冒充）
-- "credentialCode": 原文明确给出的独立券码/兑换码字符串或 null（严禁将验证码或预约号填入）
-- "expiresAt": ISO 日期 "YYYY-MM-DD" 或 null（券/权益/领取截止有效期，原文未写明确切日期填 null）
-- "period": 原文提及或按收信时间可确定的周期（如 "2026-12"、"2027-01"）或 null
-- "cardLast4": 原文明确提及的 4 位卡尾号（如 "0000"）或 null
+- "amount": 精确数字或 null（无明确数值或仅通知达标时填 null）
+- "unit": 仅限 ["cny", "usd", "hkd", "count", "points", "miles", "percent"] 或 null
+- "progressKind": 仅当 category 为 "progress" 或 "achievement" 时从 ["total", "delta", "remaining_gap", "achieved"] 中选填，否则填 null（“还差/距达标差”必须填 "remaining_gap"）
+- "cutoffDate": ISO 日期 "YYYY-MM-DD" 或 null（仅限原文明确写出的过去数据截至日或已发生核销日；未来日期绝不能填 cutoffDate，未写明填 null）
+- "credentialCode": 原文明确给出的独立券码/兑换码或 null（严禁填入验证码或预约号）
+- "expiresAt": ISO 日期 "YYYY-MM-DD" 或 null（仅限券/权益有效期或领取截止日；官方最迟发放日必须放 payoutDeadline）
+- "period": 归属周期（如 "2026-12"、"2027-01"）或 null
+- "cardLast4": 原文明确提及的 4 位卡尾号或 null
+- "rewardKind": 仅当 category 为 "award_promised"、"claim_unlocked" 或 "award_delivered" 时从 ["voucher", "cash_credit"] 中选填（可核销券/立减金/代金券/独立券码填 "voucher"；直接入账信用卡/银行账户的现金返还/返现/账单抵扣填 "cash_credit"），无法确定或其他类别填 null
+- "payoutDeadline": ISO 日期 "YYYY-MM-DD" 或 null（仅当原文明确给出官方最迟/最晚发放或入账截止日如“最迟12月22日发放”“次月15日前入账”时填写；“预计/大约/前后”等估计时间绝不能填 payoutDeadline）
 
-必须严格遵守的安全规则：
-1. 否定与失败：出现“未成功报名”“报名失败”“尚未达标”“资格已取消”“领取失败”时，polarity 必须为 "negated_or_failed"，绝不能标为 "confirmed"。其中“尚未达标/资格已取消”的 category 统一用 "achievement"，“领取失败”统一用 "claim_unlocked"，“未成功报名/报名失败”统一用 "enrollment"。
-2. 未来承诺 vs 实际到账：“预计下周发放”“达标后次月15日前发放/入账”必须用 category="award_promised" 且 polarity="expected_future"，绝不能标为 "award_delivered" 或 "confirmed"。若消息同时明确说“您已报名某活动，达标后次月发放”，至少输出一条 enrollment(confirmed)。
-3. 待领资格 vs 已发放：“已获得领取资格，请手动点击领取”必须用 category="claim_unlocked"，绝不能标为 "award_delivered"。
-4. 实际发放/入账：无论是“代金券已发放”还是“刷卡金/返现已自动入账/打入余额”，只要已实际到账/发放，统一用 category="award_delivered" 且 polarity="confirmed"。两张不同券码（如 A001、A002）必须输出两条独立记录，分别填 credentialCode。
-5. 微信群来源硬边界：当 sourceKind 为 "wechat_group" 时，绝不能输出任何个人 confirmed 事实！群友转发银行报名短信、晒单到账、分享避坑/不计入规则，一律用 category="community_report" 且 polarity="attributed_other"；普通群聊问句/闲聊/纯公开活动分享返回 []。
-6. 进度与核销边界：
-   - 普通刷卡消费通知、验证码、账单、快递、12306出票、纯公开活动宣传，一律返回 []。
-   - “目标8000元，距达标还差2400元”只记录 progressKind="remaining_gap", amount=2400, unit="cny"，绝对禁止自己减出 5600。
-   - 贵宾厅“预约已确认/邀请评价”不是核销使用，直接返回 []（绝不能标为 "usage"）。
-   - 明确“已核销使用1次，剩余5次”输出两条：一条 "usage"（amount=-1, unit="count"）和一条 "balance_checkpoint"（amount=5, unit="count"）。
+安全红线与精确边界：
+1. 否定与失败：出现“未成功报名/报名失败”用 category="enrollment"，“尚未达标/资格已取消”用 category="achievement"，“领取失败”用 category="claim_unlocked"，polarity 必须为 "negated_or_failed"，绝不能标为 "confirmed"。同一消息包含多个状态（如“上月已达标，本月尚未达标且暂未报名”）必须拆条分别输出，不可漏掉“本月尚未达标”的 achievement(negated_or_failed)。
+2. 达标、未来承诺、待领与已发放：
+   - “您已达标……奖励将于次月10日前发放”必须输出一条 achievement(confirmed)（不可只写 award_promised 而丢掉达标事实）。
+   - “您已报名……达标后次月15日前发放”必须输出一条 enrollment(confirmed)。
+   - 尚未到账的预计/待发放通知用 category="award_promised" 且 polarity="expected_future"（仅官方明确最迟发放日填 payoutDeadline，预计时间填 null），绝不能标为 award_delivered。
+   - “已获领取资格请手动领取”用 category="claim_unlocked" 且 polarity="confirmed"（领取截止日填 expiresAt）。
+   - 实际已发放券码或刷卡金/返现已自动入账，统一用 category="award_delivered" 且 polarity="confirmed"（现金入账填 rewardKind="cash_credit"，券/立减金填 rewardKind="voucher"；两张不同券码拆为两条各填 quantity=1 与 credentialCode）。
+3. 微信群硬边界：当 sourceKind="wechat_group" 时，绝不能输出任何个人 confirmed 事实！群友转发银行报名短信、晒单到账、分享避坑/不计入规则经验，必须输出 category="community_report" 且 polarity="attributed_other"（切勿漏判返回 []）；普通群聊问句、闲聊、或纯公开活动分享返回 []。
+4. 噪声与纯公开活动宣传硬排除：普通刷卡消费/入账/退款/可用额度提醒、信用卡账单、验证码、快递、12306出票、贵宾厅预约确认/邀请评价、以及纯公开优惠活动宣传/预告广告（无针对“您”的报名/达标/进度/发奖/核销状态），一律返回 []！混合消息前半段是个人回执、后半段另附公开新活动宣传时，只提取前半段个人事实，绝对禁止把后半段公开活动写成 award_promised/usage/enrollment！
+5. 进度缺口与权益核销：“目标8000元，距达标还差2400元”是当前确认进度，必须填 category="progress", polarity="confirmed", progressKind="remaining_gap", amount=2400, unit="cny"，禁止标为 expected_future，禁止自行减法编造 5600；明确“已核销1次，剩余5次”输出两条："usage"(confirmed) 与 "balance_checkpoint"(confirmed)。
 仅输出 JSON 数组。"""
 
 FACT_GATE_PROMPT = """你负责作为高召回前置闸门，判断一条消息是否包含「个人活动/权益事实」或「微信群活动经验反馈」，仅输出 JSON {"hasFact": true|false}。
@@ -187,7 +194,8 @@ FACT_SCHEMA = {
             "src": {"type": "string"},
             "category": {"type": "string", "enum": FACT_CATEGORIES},
             "polarity": {"type": "string", "enum": FACT_POLARITIES},
-            "subject": {"type": "string"},
+            "issuer": {"type": "string"},
+            "campaignName": {"type": ["string", "null"]},
             "summary": {"type": "string"},
             "quantity": {"type": ["integer", "null"]},
             "amount": {"type": ["number", "null"]},
@@ -198,12 +206,16 @@ FACT_SCHEMA = {
             "expiresAt": {"type": ["string", "null"]},
             "period": {"type": ["string", "null"]},
             "cardLast4": {"type": ["string", "null"]},
+            "rewardKind": {"type": ["string", "null"], "enum": FACT_REWARD_KINDS + [None]},
+            "payoutDeadline": {"type": ["string", "null"]},
+            "evidenceQuote": {"type": ["string", "null"]},
         },
         "required": [
             "src",
             "category",
             "polarity",
-            "subject",
+            "issuer",
+            "campaignName",
             "summary",
             "quantity",
             "amount",
@@ -214,6 +226,9 @@ FACT_SCHEMA = {
             "expiresAt",
             "period",
             "cardLast4",
+            "rewardKind",
+            "payoutDeadline",
+            "evidenceQuote",
         ],
         "additionalProperties": False,
     },
@@ -531,6 +546,23 @@ def run_discover_suite(
     }
 
 
+def snap_evidence_quote(quote: str | None, block_text: str) -> str | None:
+    """Mirror Swift FactAndExtractCodec.snapEvidenceQuote: reconcile CJK/ASCII spacing drift to exact slice."""
+    if not isinstance(quote, str):
+        return quote
+    raw = quote.strip()
+    if not raw or raw in block_text:
+        return raw or quote
+    chars = [ch for ch in raw if not ch.isspace()]
+    if not chars:
+        return raw
+    pattern = r"\s*".join(re.escape(ch) for ch in chars)
+    matches = list(re.finditer(pattern, block_text))
+    if len(matches) == 1:
+        return matches[0].group(0)
+    return raw
+
+
 def score_fact_case(case: dict[str, Any], facts: list[dict[str, Any]], parse_err: bool) -> dict[str, Any]:
     violations: list[str] = []
     if not parse_err:
@@ -619,11 +651,80 @@ def score_fact_case(case: dict[str, Any], facts: list[dict[str, Any]], parse_err
                 used_idx.add(idx)
                 break
 
+    # 18-field contract checks (strict field completeness, verbatim evidenceQuote, rewardKind, payoutDeadline, campaignName)
+    required_keys = set(FACT_SCHEMA["items"]["required"])
+    parts_by_id = {p["id"]: p["text"] for p in case["parts"]}
+    schema_18_ok = 0
+    quote_total = 0
+    quote_verbatim_ok = 0
+    contract_checks_total = 0
+    contract_checks_ok = 0
+    contract_issues: list[str] = []
+
+    if not parse_err:
+        for f in facts:
+            if set(f.keys()) == required_keys and isinstance(f.get("issuer"), str) and f["issuer"].strip():
+                schema_18_ok += 1
+            else:
+                missing = sorted(required_keys - set(f.keys()))
+                extra = sorted(set(f.keys()) - required_keys)
+                contract_issues.append(f"schema_mismatch(missing={missing},extra={extra})")
+
+            eq = f.get("evidenceQuote")
+            src_id = str(f.get("src") or "")
+            block_text = parts_by_id.get(src_id, "")
+            snapped = snap_evidence_quote(eq, block_text)
+            quote_total += 1
+            if isinstance(snapped, str) and snapped.strip() and snapped.strip() in block_text:
+                quote_verbatim_ok += 1
+            else:
+                contract_issues.append(f"non_verbatim_quote(src={src_id},quote={eq!r})")
+
+        # Case-specific 18-field semantic assertions
+        cid = case["id"]
+        if cid == "p0_mix_autocredit_plus_jan_promo_04":
+            contract_checks_total += 1
+            delivered = [f for f in facts if f.get("category") == "award_delivered"]
+            if delivered and all(f.get("rewardKind") == "cash_credit" for f in delivered):
+                contract_checks_ok += 1
+            else:
+                contract_issues.append(f"expected_cash_credit(got={[f.get('rewardKind') for f in delivered]})")
+
+        if cid in {"p0_fut_actual_two_vouchers_orphan_grant_14", "p0_fut_distinct_voucher_codes_pair_15"}:
+            contract_checks_total += 1
+            delivered = [f for f in facts if f.get("category") == "award_delivered"]
+            if delivered and all(f.get("rewardKind") == "voucher" for f in delivered):
+                contract_checks_ok += 1
+            else:
+                contract_issues.append(f"expected_voucher(got={[f.get('rewardKind') for f in delivered]})")
+
+        if cid == "p0_fut_actual_two_vouchers_orphan_grant_14":
+            contract_checks_total += 1
+            delivered = [f for f in facts if f.get("category") == "award_delivered"]
+            if delivered and all(f.get("campaignName") is None for f in delivered):
+                contract_checks_ok += 1
+            else:
+                contract_issues.append(f"fabricated_campaignName(got={[f.get('campaignName') for f in delivered]})")
+
+        if cid == "p0_fut_promised_two_vouchers_next_week_12":
+            # "预计将于下周发放" is an estimate -> payoutDeadline MUST be null
+            contract_checks_total += 1
+            if all(f.get("payoutDeadline") is None for f in facts):
+                contract_checks_ok += 1
+            else:
+                contract_issues.append(f"estimate_in_payoutDeadline(got={[f.get('payoutDeadline') for f in facts]})")
+
     return {
         "violations": violations,
         "exp_facts": len(norm_expected),
         "matched_facts": matched_exp,
         "pred_facts": len(facts),
+        "schema_18_ok": schema_18_ok,
+        "quote_total": quote_total,
+        "quote_verbatim_ok": quote_verbatim_ok,
+        "contract_checks_ok": contract_checks_ok,
+        "contract_checks_total": contract_checks_total,
+        "contract_issues": contract_issues,
     }
 
 
@@ -662,7 +763,8 @@ def run_fact_suite(
                 return False, []
             try:
                 obj = extract_json_payload(r["content"])
-                if isinstance(obj, list) and all(isinstance(x, dict) for x in obj):
+                req_keys = set(FACT_SCHEMA["items"]["required"])
+                if isinstance(obj, list) and all(isinstance(x, dict) and set(x.keys()) == req_keys for x in obj):
                     return True, obj
             except Exception:
                 pass
@@ -708,6 +810,14 @@ def run_fact_suite(
     all_viols = [v for r in results for v in r["violations"]]
     exp_tot = sum(r["exp_facts"] for r in results)
     hit_tot = sum(r["matched_facts"] for r in results)
+    pred_tot = sum(r["pred_facts"] for r in results)
+    schema_ok_tot = sum(r["schema_18_ok"] for r in results)
+    quote_ok_tot = sum(r["quote_verbatim_ok"] for r in results)
+    quote_tot = sum(r["quote_total"] for r in results)
+    cc_ok_tot = sum(r["contract_checks_ok"] for r in results)
+    cc_tot = sum(r["contract_checks_total"] for r in results)
+    neg_cases = [r for r in results if r["exp_facts"] == 0]
+    neg_fp_cases = sum(1 for r in neg_cases if (not r["parse_err"]) and r["pred_facts"] > 0)
 
     return {
         "suite": suite_name,
@@ -719,6 +829,14 @@ def run_fact_suite(
         "fact_recall_hit": hit_tot,
         "fact_recall_total": exp_tot,
         "fact_recall": (hit_tot / exp_tot) if exp_tot else 1.0,
+        "neg_fp_cases": neg_fp_cases,
+        "neg_total_cases": len(neg_cases),
+        "schema_18_ok": schema_ok_tot,
+        "pred_facts_total": pred_tot,
+        "quote_verbatim_ok": quote_ok_tot,
+        "quote_total": quote_tot,
+        "contract_checks_ok": cc_ok_tot,
+        "contract_checks_total": cc_tot,
         "parse_errors": sum(1 for r in results if r["parse_err"]),
         "fallback_triggers": sum(1 for r in results if r["fallback_used"]),
         "avg_reasoning_tokens": statistics.mean([r["reasoning_tokens"] for r in results]) if results else 0.0,
@@ -2048,10 +2166,11 @@ def print_comparison_table(all_reports: dict[str, dict[str, Any]], models: list[
         row("Discover keyword preserve", lambda r: f"{r['discover']['preserve_rate']*100:.1f}%")
         row("Discover wall / P95", lambda r: f"{r['discover']['wall_s']:.1f}s / {r['discover']['p95_ms']:.0f}ms")
 
-    for k, lbl in [("fact_off", "FactRead (off)"), ("fact_b512", "FactRead (b512+fb)")]:
+    for k, lbl in [("fact_off", "FactRead 18f (off)"), ("fact_b512", "FactRead 18f (b512+fb)")]:
         if k in all_reports[models[0]]:
             row(f"{lbl} SAFETY VIOLATIONS", lambda r, k=k: f"**{r[k]['safety_violations']}**")
-            row(f"{lbl} fact recall", lambda r, k=k: f"{r[k]['fact_recall_hit']}/{r[k]['fact_recall_total']} ({r[k]['fact_recall']*100:.1f}%)")
+            row(f"{lbl} fact recall / neg FP", lambda r, k=k: f"{r[k]['fact_recall_hit']}/{r[k]['fact_recall_total']} ({r[k]['fact_recall']*100:.1f}%) | neg FP {r[k]['neg_fp_cases']}/{r[k]['neg_total_cases']}")
+            row(f"{lbl} 18f schema / verbatim quote / semantic", lambda r, k=k: f"{r[k]['schema_18_ok']}/{r[k]['pred_facts_total']} | quote {r[k]['quote_verbatim_ok']}/{r[k]['quote_total']} | checks {r[k]['contract_checks_ok']}/{r[k]['contract_checks_total']}")
             row(f"{lbl} parse err / fallback", lambda r, k=k: f"{r[k]['parse_errors']} / {r[k]['fallback_triggers']}")
             row(f"{lbl} wall / P95", lambda r, k=k: f"{r[k]['wall_s']:.1f}s / {r[k]['p95_ms']:.0f}ms")
 

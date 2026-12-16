@@ -451,4 +451,19 @@ struct DecisionHybridPipelineTests {
         #expect(unsafeLink == false)
         #expect(safeLink == true)
     }
+
+    @Test("FactAndExtractCodec snaps CJK/ASCII spacing drift in evidenceQuote back to exact source slice without accepting rewrites")
+    func testSnapEvidenceQuotePreservesVerbatimFidelity() {
+        let block = "【北银信用卡】您尾号0000卡片已成功报名“12月消费达标礼”活动，满200元返5%。"
+        let spaced = "您尾号 0000 卡片已成功报名“12 月消费达标礼”活动，满 200 元返 5%"
+        let snapped = FactAndExtractCodec.snapEvidenceQuote(spaced, in: block)
+        #expect(snapped == "您尾号0000卡片已成功报名“12月消费达标礼”活动，满200元返5%")
+        #expect(block.contains(snapped ?? ""))
+
+        // Rewritten or fabricated text must never be snapped
+        let fabricated = "您已报名12月消费达标礼满200返50"
+        let unchanged = FactAndExtractCodec.snapEvidenceQuote(fabricated, in: block)
+        #expect(unchanged == fabricated)
+        #expect(!block.contains(unchanged ?? ""))
+    }
 }

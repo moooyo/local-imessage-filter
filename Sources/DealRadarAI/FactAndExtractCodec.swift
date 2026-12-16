@@ -75,7 +75,7 @@ public enum FactAndExtractCodec {
     你负责从授权素材中提取「个人参与/权益事实」或「微信群社区反馈」。
     仅输出 JSON 数组（无相关事实时返回 []）。每条对象必须包含以下 18 个字段（原文未明确提及则填 null，绝不编造）：
     - "src": 输入中的块编号（如 "B1"）
-    - "evidenceQuote": 从该块逐字摘录只证明本次动作的最短完整分句，保留对应日期和金额；同一块有多笔时分别摘录，不要改写，不要拼入广告；无法定位填 null
+    - "evidenceQuote": 从该块逐字原样复制只证明本次动作的最短完整分句，保留对应日期和金额；同一块有多笔时分别摘录，不要改写，不要拼入广告，绝对禁止在中文与数字/英文之间添加空格（如原文“12月”“200元”严禁写成“12 月”“200 元”）；无法逐字定位填 null
     - "category": 仅限 ["enrollment", "achievement", "progress", "award_promised", "claim_unlocked", "award_delivered", "usage", "balance_checkpoint", "community_report"] 之一
     - "polarity": 仅限 ["confirmed", "negated_or_failed", "expected_future", "attributed_other"] 之一
     - "issuer": 机构/银行/品牌名称（必填）
@@ -84,21 +84,26 @@ public enum FactAndExtractCodec {
     - "quantity": 整数或 null（如“2张25元券”填 2；两张独立券码拆为两条各填 1）
     - "amount": 精确数字或 null（无明确数值或仅通知达标时填 null）
     - "unit": 仅限 ["cny", "usd", "hkd", "count", "points", "miles", "percent"] 或 null
-    - "progressKind": 仅当 category 为 "progress" 或 "achievement" 时从 ["total", "delta", "remaining_gap", "achieved"] 中选填，否则填 null
-    - "cutoffDate": ISO 日期 "YYYY-MM-DD" 或 null（仅限原文明确写出的过去数据截至日；未来日期绝不能填 cutoffDate）
+    - "progressKind": 仅当 category 为 "progress" 或 "achievement" 时从 ["total", "delta", "remaining_gap", "achieved"] 中选填，否则填 null（“还差/距达标差”必须填 "remaining_gap"）
+    - "cutoffDate": ISO 日期 "YYYY-MM-DD" 或 null（仅限原文明确写出的过去数据截至日或已发生核销日；未来日期绝不能填 cutoffDate，未写明填 null）
     - "credentialCode": 原文明确给出的独立券码/兑换码或 null（严禁填入验证码或预约号）
     - "expiresAt": ISO 日期 "YYYY-MM-DD" 或 null（仅限券/权益有效期或领取截止日；官方最迟发放日必须放 payoutDeadline）
-    - "period": 归属周期（如 "2026-12"）或 null
+    - "period": 归属周期（如 "2026-12"、"2027-01"）或 null
     - "cardLast4": 原文明确提及的 4 位卡尾号或 null
     - "rewardKind": 仅当 category 为 "award_promised"、"claim_unlocked" 或 "award_delivered" 时从 ["voucher", "cash_credit"] 中选填（可核销券/立减金/代金券/独立券码填 "voucher"；直接入账信用卡/银行账户的现金返还/返现/账单抵扣填 "cash_credit"），无法确定或其他类别填 null
     - "payoutDeadline": ISO 日期 "YYYY-MM-DD" 或 null（仅当原文明确给出官方最迟/最晚发放或入账截止日如“最迟12月22日发放”“次月15日前入账”时填写；“预计/大约/前后”等估计时间绝不能填 payoutDeadline）
 
-    安全红线：
-    1. 否定与失败（未成功报名/尚未达标/资格已取消/领取失败）必须 polarity="negated_or_failed"。
-    2. 待发放通知用 category="award_promised"（预计发放设 polarity="expected_future"，仅官方明确最迟发放日填 payoutDeadline，预计时间不填 payoutDeadline）；待手动领取用 "claim_unlocked"（领取截止日填 expiresAt）；实际已发券或现金已入账用 "award_delivered"（现金返还入账填 rewardKind="cash_credit"，切勿当成可用券）。
-    3. sourceKind="wechat_group" 时绝不能输出任何个人 confirmed 事实，一律用 category="community_report", polarity="attributed_other"。
-    4. 贵宾厅预约确认/邀请评价返回 []；“距达标还差2400元”只填 progressKind="remaining_gap", amount=2400，禁止自行减法。
-    5. 明确“已核销1次，剩余5次”输出两条："usage" 与 "balance_checkpoint"。
+    安全红线与精确边界：
+    1. 否定与失败：出现“未成功报名/报名失败”用 category="enrollment"，“尚未达标/资格已取消”用 category="achievement"，“领取失败”用 category="claim_unlocked"，polarity 必须为 "negated_or_failed"，绝不能标为 "confirmed"。同一消息包含多个状态（如“上月已达标，本月尚未达标且暂未报名”）必须拆条分别输出，不可漏掉“本月尚未达标”的 achievement(negated_or_failed)。
+    2. 达标、未来承诺、待领与已发放：
+       - “您已达标……奖励将于次月10日前发放”必须输出一条 achievement(confirmed)（不可只写 award_promised 而丢掉达标事实）。
+       - “您已报名……达标后次月15日前发放”必须输出一条 enrollment(confirmed)。
+       - 尚未到账的预计/待发放通知用 category="award_promised" 且 polarity="expected_future"（仅官方明确最迟发放日填 payoutDeadline，预计时间填 null），绝不能标为 award_delivered。
+       - “已获领取资格请手动领取”用 category="claim_unlocked" 且 polarity="confirmed"（领取截止日填 expiresAt）。
+       - 实际已发放券码或刷卡金/返现已自动入账，统一用 category="award_delivered" 且 polarity="confirmed"（现金入账填 rewardKind="cash_credit"，券/立减金填 rewardKind="voucher"；两张不同券码拆为两条各填 quantity=1 与 credentialCode）。
+    3. 微信群硬边界：当 sourceKind="wechat_group" 时，绝不能输出任何个人 confirmed 事实！群友转发银行报名短信、晒单到账、分享避坑/不计入规则经验，必须输出 category="community_report" 且 polarity="attributed_other"（切勿漏判返回 []）；普通群聊问句、闲聊、或纯公开活动分享返回 []。
+    4. 噪声与纯公开活动宣传硬排除：普通刷卡消费/入账/退款/可用额度提醒、信用卡账单、验证码、快递、12306出票、贵宾厅预约确认/邀请评价、以及纯公开优惠活动宣传/预告广告（无针对“您”的报名/达标/进度/发奖/核销状态），一律返回 []！混合消息前半段是个人回执、后半段另附公开新活动宣传时，只提取前半段个人事实，绝对禁止把后半段公开活动写成 award_promised/usage/enrollment！
+    5. 进度缺口与权益核销：“目标8000元，距达标还差2400元”是当前确认进度，必须填 category="progress", polarity="confirmed", progressKind="remaining_gap", amount=2400, unit="cny"，禁止标为 expected_future，禁止自行减法编造 5600；明确“已核销1次，剩余5次”输出两条："usage"(confirmed) 与 "balance_checkpoint"(confirmed)。
     仅输出 JSON 数组。
     """
 
@@ -137,7 +142,7 @@ public enum FactAndExtractCodec {
         source: SourceRecord,
         transport: any AIInferenceTransport
     ) async throws -> [FactReadItem] {
-        try await OMLXClient.decodeWithThinkingFallback(
+        let raw: [FactReadItem] = try await OMLXClient.decodeWithThinkingFallback(
             transport: transport,
             systemPrompt: factReadPrompt,
             userContent: .text(OMLXClient.formatSourceInput(source)),
@@ -146,6 +151,56 @@ public enum FactAndExtractCodec {
             thinkingBudget: 512,
             maxThinkingOutputTokens: 768
         )
+        let blocksById = Dictionary(uniqueKeysWithValues: source.evidenceBlocks.map { ($0.id, $0.text) })
+        return raw.map { item in
+            let anchor = item.src.trimmingCharacters(in: .whitespacesAndNewlines)
+            let blockText = blocksById[anchor] ?? source.rawText
+            let snapped = snapEvidenceQuote(item.evidenceQuote, in: blockText)
+            guard snapped != item.evidenceQuote else { return item }
+            return FactReadItem(
+                src: item.src,
+                category: item.category,
+                polarity: item.polarity,
+                issuer: item.issuer,
+                campaignName: item.campaignName,
+                summary: item.summary,
+                quantity: item.quantity,
+                amount: item.amount,
+                unit: item.unit,
+                progressKind: item.progressKind,
+                cutoffDate: item.cutoffDate,
+                credentialCode: item.credentialCode,
+                expiresAt: item.expiresAt,
+                period: item.period,
+                cardLast4: item.cardLast4,
+                rewardKind: item.rewardKind,
+                payoutDeadline: item.payoutDeadline,
+                evidenceQuote: snapped
+            )
+        }
+    }
+
+    /// Reconciles CJK/ASCII spacing drift (e.g. Qwen3.5 emitting `"12 月"` or `"200 元"` for `"12月"`/`"200元"`)
+    /// back to the exact verbatim slice in `blockText` without relaxing character-level fidelity.
+    /// Returns the original trimmed quote unchanged when zero or multiple whitespace-insensitive slices match.
+    public static func snapEvidenceQuote(_ quote: String?, in blockText: String) -> String? {
+        guard let raw = quote?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return quote
+        }
+        if blockText.contains(raw) {
+            return raw
+        }
+        let nonWhitespaceChars = raw.filter { !$0.isWhitespace }
+        guard !nonWhitespaceChars.isEmpty else { return raw }
+        let pattern = nonWhitespaceChars
+            .map { NSRegularExpression.escapedPattern(for: String($0)) }
+            .joined(separator: #"\s*"#)
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return raw }
+        let matches = regex.matches(in: blockText, range: NSRange(blockText.startIndex..<blockText.endIndex, in: blockText))
+        guard matches.count == 1, let r = Range(matches[0].range, in: blockText) else {
+            return raw
+        }
+        return String(blockText[r])
     }
 
     // MARK: - 3. Extract(Fit) Flat DNF (20/20 verified)
