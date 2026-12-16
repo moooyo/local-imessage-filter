@@ -47,8 +47,21 @@ public final class PipelineOrchestrator: Sendable {
     private let attachmentStore: AttachmentStore
     private let linkAdapter: LinkMetadataAdapter
     private let transport: any AIInferenceTransport
-    private let decisionTransport: (any AIDecisionTransport)?
+    private let explicitDecisionTransport: (any AIDecisionTransport)?
     private let queue: InferenceQueue
+
+    /// Resolves the active Decision API transport dynamically per call so switching `OMLXClient.config`
+    /// to or from a remote OpenAI-compatible backfill endpoint (`decisionModel == nil`) never fails with
+    /// `decisionModelUnconfigured` or stays stuck on a stale init-time snapshot.
+    private var activeDecisionTransport: (any AIDecisionTransport)? {
+        if let explicitDecisionTransport {
+            return explicitDecisionTransport
+        }
+        if let client = transport as? OMLXClient, client.config.decisionModel != nil {
+            return client
+        }
+        return nil
+    }
 
     public init(
         offerRepository: OfferRepository,
@@ -64,13 +77,7 @@ public final class PipelineOrchestrator: Sendable {
         self.attachmentStore = attachmentStore
         self.linkAdapter = linkMetadataAdapter
         self.transport = transport
-        if let decisionTransport {
-            self.decisionTransport = decisionTransport
-        } else if let client = transport as? OMLXClient, client.config.decisionModel != nil {
-            self.decisionTransport = client
-        } else {
-            self.decisionTransport = nil
-        }
+        self.explicitDecisionTransport = decisionTransport
         self.queue = queue
     }
 
@@ -87,6 +94,8 @@ public final class PipelineOrchestrator: Sendable {
 
         let hasTextMaterial = !source.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || source.evidenceBlocks.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+        let decisionTransport = activeDecisionTransport
 
         // Pre-gate: single-forward `JointGate` (`hasOffer` + `hasFact`) when local Decision API is active on text sources.
         var jointGate: JointGateDecision?
@@ -533,6 +542,7 @@ public final class PipelineOrchestrator: Sendable {
             let matchCands = pool.map {
                 MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
             }
+            let decisionTransport = activeDecisionTransport
             let chosen = try await queue.enqueue(priority: priority) { [transport, decisionTransport] in
                 try await MatchCodec.match(
                     targetKind: fact.category.rawValue,

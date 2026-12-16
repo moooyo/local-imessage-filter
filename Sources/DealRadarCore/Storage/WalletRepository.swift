@@ -16,16 +16,35 @@ public final class WalletRepository: Sendable {
         self.db = container.writer
     }
 
-    struct NotificationSnapshot: Sendable {
-        let offers: [OfferRecord]
-        let participations: [ParticipationRecord]
-        let entitlements: [EntitlementRecord]
-        let holdings: [HoldingRecord]
-        let profile: UserProfileRecord
+    /// Consistent multi-table SQLite read snapshot for workspace views, pending actions, and notifications.
+    public struct WorkspaceSnapshot: Sendable {
+        public let offers: [OfferRecord]
+        public let participations: [ParticipationRecord]
+        public let entitlements: [EntitlementRecord]
+        public let holdings: [HoldingRecord]
+        public let profile: UserProfileRecord
+        public let sourcesWithPendingFacts: [SourceRecord]
+
+        public init(
+            offers: [OfferRecord],
+            participations: [ParticipationRecord],
+            entitlements: [EntitlementRecord],
+            holdings: [HoldingRecord],
+            profile: UserProfileRecord,
+            sourcesWithPendingFacts: [SourceRecord] = []
+        ) {
+            self.offers = offers
+            self.participations = participations
+            self.entitlements = entitlements
+            self.holdings = holdings
+            self.profile = profile
+            self.sourcesWithPendingFacts = sourcesWithPendingFacts
+        }
     }
 
-    /// Reads all 5 tables inside a single consistent SQLite snapshot for notification reconciliation.
-    func fetchNotificationSnapshot() throws -> NotificationSnapshot {
+    /// Reads all active workspace tables (and optionally pending receipt sources) inside a single
+    /// consistent SQLite read transaction to avoid cross-table tearing across UI projections.
+    public func fetchWorkspaceSnapshot(includePendingSources: Bool = true) throws -> WorkspaceSnapshot {
         try db.read { db in
             let offers = try OfferRecord
                 .filter(Column("deleted_at") == nil)
@@ -44,14 +63,20 @@ public final class WalletRepository: Sendable {
                 .order(Column("canonical_institution"), Column("name"))
                 .fetchAll(db)
             let profile = try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID) ?? UserProfileRecord()
-            return NotificationSnapshot(
+            let pendingSources = includePendingSources ? try ReceiptFact.pendingSources(in: db) : []
+            return WorkspaceSnapshot(
                 offers: offers,
                 participations: participations,
                 entitlements: entitlements,
                 holdings: holdings,
-                profile: profile
+                profile: profile,
+                sourcesWithPendingFacts: pendingSources
             )
         }
+    }
+
+    func fetchNotificationSnapshot() throws -> WorkspaceSnapshot {
+        try fetchWorkspaceSnapshot(includePendingSources: false)
     }
 
     // MARK: - UserProfile

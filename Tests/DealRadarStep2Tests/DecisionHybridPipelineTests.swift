@@ -466,4 +466,102 @@ struct DecisionHybridPipelineTests {
         #expect(unchanged == fabricated)
         #expect(!block.contains(unchanged ?? ""))
     }
+
+    @Test("PipelineOrchestrator resolves OMLXClient decisionModel dynamically when switching to a remote backfill endpoint")
+    func testDynamicRemoteBackfillConfigSkipsDecisionAPI() async throws {
+        final class DynamicConfigStubURLProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var requestedPaths: [String] = []
+            static let lock = NSLock()
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let path = request.url?.path ?? ""
+                Self.lock.withLock { Self.requestedPaths.append(path) }
+                let json: String
+                if path.hasSuffix("/chat/completions") {
+                    let bodyData: Data = {
+                        if let b = request.httpBody { return b }
+                        guard let stream = request.httpBodyStream else { return Data() }
+                        stream.open()
+                        defer { stream.close() }
+                        var out = Data()
+                        var buf = [UInt8](repeating: 0, count: 4096)
+                        while stream.hasBytesAvailable {
+                            let n = stream.read(&buf, maxLength: buf.count)
+                            if n <= 0 { break }
+                            out.append(buf, count: n)
+                        }
+                        return out
+                    }()
+                    let bodyStr = String(data: bodyData, encoding: .utf8) ?? ""
+                    let content = bodyStr.contains("fact_gate") ? #"{"hasFact":false}"# : "[]"
+                    json = """
+                    {"choices":[{"message":{"content":\(CoreJSON.encode(content))},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}
+                    """
+                } else {
+                    json = #"{"error":"decisions should not be called when decisionModel is nil"}"#
+                }
+                let statusCode = path.hasSuffix("/chat/completions") ? 200 : 500
+                let resp = HTTPURLResponse(url: request.url!, statusCode: statusCode, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(json.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        DynamicConfigStubURLProtocol.lock.withLock { DynamicConfigStubURLProtocol.requestedPaths = [] }
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [DynamicConfigStubURLProtocol.self]
+        let session = URLSession(configuration: sessionConfig)
+
+        // Start with local hybrid oMLX config (`decisionModel != nil`)
+        let client = OMLXClient(
+            config: AIEndpointConfig(
+                baseURL: URL(string: "http://127.0.0.1:8000/v1")!,
+                model: "Qwen3.5-4B-8bit",
+                decisionModel: "d3-flash-oQ4e"
+            ),
+            session: session,
+            maxRetries: 0
+        )
+
+        let stack = try makeTestStack()
+        defer { try? FileManager.default.removeItem(at: stack.tempDir) }
+        let orchestrator = PipelineOrchestrator(
+            offerRepository: stack.offerRepo,
+            sourceRepository: stack.sourceRepo,
+            attachmentStore: stack.attachments,
+            transport: client
+        )
+
+        // Dynamically switch to a remote OpenAI-compatible backfill API without `/v1/decisions`
+        client.config = AIEndpointConfig(
+            baseURL: URL(string: "https://remote-backfill.invalid/v1")!,
+            model: "fast-remote-model",
+            decisionModel: nil,
+            apiKey: "test-key"
+        )
+
+        let src = try stack.sourceRepo.captureSource(SourceRecord(
+            id: "src-dynamic-backfill",
+            kind: .messages,
+            streamKey: "messages:chat",
+            upstreamId: "dyn-1",
+            receivedAt: "2026-12-17T10:00:00Z",
+            rawText: "【测试】您的验证码是123456"
+        ))
+
+        let outcome = try await orchestrator.processSource(src, priority: .backfill)
+        #expect(outcome.discoveredOfferIds.isEmpty)
+        #expect(outcome.factsApplied == 0)
+
+        let paths = DynamicConfigStubURLProtocol.lock.withLock { DynamicConfigStubURLProtocol.requestedPaths }
+        #expect(!paths.isEmpty)
+        #expect(paths.allSatisfy { $0.hasSuffix("/chat/completions") })
+        #expect(!paths.contains { $0.hasSuffix("/decisions") })
+    }
 }
