@@ -36,10 +36,10 @@ struct LeanKernelTests {
                                   rawText: "报名成功", blocks: [.init(id: "B1", author: "Bank", text: "报名成功")])
         let fact = FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招行",
                                 campaignName: "Coffee", summary: "报名成功", period: "2026-12")
-        guard case .confirmEnrollment(let id, let period, _, let sid) = EvidenceGuard.validateFact(
-            fact, source: source, matchedOfferIds: [first.id], targetOffer: decoded
-        ) else { Issue.record("Dismissal blocked personal evidence"); return }
-        let recorded = try wallet.recordOfficialEnrollment(offerId: id, periodKey: #require(period), sourceId: sid)
+        let sources = SourceRepository(container: db)
+        let msg = try sources.captureSource(source)
+        _ = try sources.commitFacts([.init(fact: fact, target: decoded)], source: msg, now: t1)
+        let recorded = try #require(try wallet.fetchParticipation(offerId: first.id, periodKey: "2026-12"))
         #expect(recorded.enrollmentState == .enrolled)
         try repo.setDismissed(offerId: first.id, dismissed: false, now: t2)
         try sync.applyCloudKitBatch(.init(offers: [decoded]))

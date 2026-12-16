@@ -204,6 +204,7 @@ extension CalendarPlanner {
         // MARK: Triggers 2 & 3 — Opt-In Tracked Occurrences (Enrollment Deadlines & Timed Drops)
         // Expand slightly past horizonEnd (by 8 days) so 7d/1d leads or pre-quiet drops whose fireDate falls inside horizon are captured.
         let expansionEnd = horizonEnd.addingTimeInterval(8 * 86_400)
+        let quotaIndex = makeQuotaIndex(offers: offers, participations: participations)
         let occurrences = expandTrackedOccurrences(
             offers: offers,
             participations: participations,
@@ -212,7 +213,8 @@ extension CalendarPlanner {
             from: now,
             to: expansionEnd,
             localTimeZone: localTimeZone,
-            includeInactiveStates: false
+            includeInactiveStates: false,
+            quotaIndex: quotaIndex
         )
 
         let offerByID = Dictionary(
@@ -358,11 +360,10 @@ extension CalendarPlanner {
                         continue
                     }
                     let fireCivil = civilDate(of: finalFire, in: govTZ)
-                    if isQuotaExhausted(
+                    if quotaIndex.isExhausted(
                         for: part,
                         quota: offer.planningRules?.periodQuota,
-                        on: fireCivil,
-                        participations: participations
+                        on: fireCivil
                     ) {
                         continue
                     }

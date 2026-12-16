@@ -575,9 +575,11 @@ struct PlanningAndNotificationRegressionTests {
         let decPart = ParticipationRecord(offerId: totalOffer.id, periodKey: "2026-12", trackingEnabled: true, reminderLevel: .normal, quotaUseIds: ["total-use-2"])
         let otherCardPart = ParticipationRecord(offerId: totalOffer.id, periodKey: "2026-11", subjectHoldingId: "card-2", trackingEnabled: true, quotaUseIds: ["other-card-use"])
 
-        #expect(CalendarPlanner.quotaUseCount(for: decPart, quota: PeriodQuota(count: 2, period: .total), participations: [novPart, decPart, otherCardPart]) == 2)
-        #expect(CalendarPlanner.isQuotaExhausted(for: decPart, quota: PeriodQuota(count: 2, period: .total), participations: [novPart, decPart, otherCardPart]))
-        #expect(!CalendarPlanner.isQuotaExhausted(for: otherCardPart, quota: PeriodQuota(count: 2, period: .total), participations: [novPart, decPart, otherCardPart]))
+        let index = CalendarPlanner.makeQuotaIndex(offers: [totalOffer], participations: [novPart, decPart, otherCardPart])
+        let cap = PeriodQuota(count: 2, period: .total)
+        #expect(index.count(for: decPart, quota: cap) == 2)
+        #expect(index.isExhausted(for: decPart, quota: cap))
+        #expect(!index.isExhausted(for: otherCardPart, quota: cap))
 
         let totalOcc = CalendarPlanner.expandTrackedOccurrences(
             offers: [totalOffer], participations: [novPart, decPart],
@@ -591,10 +593,10 @@ struct PlanningAndNotificationRegressionTests {
         let sepPart = ParticipationRecord(offerId: "o-q", periodKey: "2026-09", quotaUseIds: ["u-q3"])
         let priorYearPart = ParticipationRecord(offerId: "o-q", periodKey: "2025-12", quotaUseIds: ["u-2025"])
         let allQ = [octPart, decQPart, sepPart, priorYearPart]
-        #expect(CalendarPlanner.quotaUseCount(for: decQPart, quota: PeriodQuota(count: 2, period: .quarterly), participations: allQ) == 2)
-        #expect(CalendarPlanner.quotaUseCount(for: decQPart, quota: PeriodQuota(count: 3, period: .yearly), participations: allQ) == 3)
-        #expect(CalendarPlanner.quotaUseCount(for: decQPart, quota: PeriodQuota(count: 4, period: .total), participations: allQ) == 4)
-        #expect(CalendarPlanner.quotaUseCount(for: decQPart, quota: PeriodQuota(count: 2, period: .monthly), participations: allQ) == 1)
+        #expect(quotaUseCount(for: decQPart, quota: PeriodQuota(count: 2, period: .quarterly), participations: allQ) == 2)
+        #expect(quotaUseCount(for: decQPart, quota: PeriodQuota(count: 3, period: .yearly), participations: allQ) == 3)
+        #expect(quotaUseCount(for: decQPart, quota: PeriodQuota(count: 4, period: .total), participations: allQ) == 4)
+        #expect(quotaUseCount(for: decQPart, quota: PeriodQuota(count: 2, period: .monthly), participations: allQ) == 1)
     }
 
     // MARK: - Group 21: Cross-Timezone Date-Only Enrollment Deadline & Quiet-Hour Revalidation
@@ -837,7 +839,7 @@ struct PlanningAndNotificationRegressionTests {
         )
         let dailyPart = ParticipationRecord(
             offerId: dailyOffer.id, periodKey: "2026-12", trackingEnabled: true,
-            quotaUseIds: [ParticipationRecord.datedQuotaUseID("win-1", on: CivilDate(year: 2026, month: 12, day: 11))]
+            quotaUseIds: [ParticipationRecord.QuotaUse(actionId: "win-1", occurredOn: CivilDate(year: 2026, month: 12, day: 11)).encoded]
         )
         let dailyOcc = CalendarPlanner.expandTrackedOccurrences(
             offers: [dailyOffer], participations: [dailyPart],

@@ -109,17 +109,20 @@ struct ProgressAndTrackingPolicyTests {
         let wallet = WalletRepository(container: db)
         let offer = try offerRepo.insertOffer(makeOffer())
 
+        func apply(_ snapshot: ProgressSnapshot, _ period: String, at time: String) throws -> ParticipationRecord {
+            try db.writer.write { db in
+                try WalletRepository.applyOfficialProgress(offerId: offer.id, periodKey: period,
+                                                          snapshot: snapshot, now: time, in: db)
+            }
+        }
         for disallowed in [LogOrigin.manualMac, .manualIphone, .screenshot] {
             let snap = ProgressSnapshot(label: "bad", origin: disallowed, createdAt: t0)
             #expect(throws: WriteConflict.invalidQuantity) {
-                try wallet.recordOfficialProgress(offerId: offer.id, periodKey: "2026-12", snapshot: snap, now: t0)
+                try apply(snap, "2026-12", at: t0)
             }
         }
         #expect(throws: WriteConflict.invalidQuantity) {
-            try wallet.recordOfficialProgress(
-                offerId: offer.id, periodKey: "2026-12",
-                snapshot: ProgressSnapshot(label: "del", origin: .official, createdAt: t0, deletedAt: t0), now: t0
-            )
+            try apply(.init(label: "del", origin: .official, createdAt: t0, deletedAt: t0), "2026-12", at: t0)
         }
 
         let enrolled = try wallet.confirmEnrollment(offerId: offer.id, periodKey: "2026-12", now: t0)
@@ -136,18 +139,18 @@ struct ProgressAndTrackingPolicyTests {
             sourceBlock: "B1",
             createdAt: t2
         )
-        let recorded = try wallet.recordOfficialProgress(offerId: offer.id, periodKey: "2026-12", snapshot: officialSnap, now: t2)
+        let recorded = try apply(officialSnap, "2026-12", at: t2)
         #expect(!recorded.trackingEnabled)
         #expect(recorded.enrollmentState == .enrolled)
         #expect(recorded.aiUpdatedAt == enrolled.aiUpdatedAt)
         #expect(recorded.logs.count == 1 && recorded.sourceIds == ["sms-1"])
 
         // Idempotent replay produces no revision bump.
-        let replayed = try wallet.recordOfficialProgress(offerId: offer.id, periodKey: "2026-12", snapshot: officialSnap, now: t3)
+        let replayed = try apply(officialSnap, "2026-12", at: t3)
         #expect(replayed.localRevision == recorded.localRevision)
 
         // Late official progress for another period also stays untracked.
-        let otherPeriod = try wallet.recordOfficialProgress(offerId: offer.id, periodKey: "2026-11", snapshot: officialSnap, now: t3)
+        let otherPeriod = try apply(officialSnap, "2026-11", at: t3)
         #expect(!otherPeriod.trackingEnabled)
         #expect(otherPeriod.enrollmentState == .notEnrolled)
     }
@@ -163,10 +166,10 @@ struct ProgressAndTrackingPolicyTests {
         )
         let undatedOfficial = ProgressSnapshot(
             id: "off-undated", label: "还差 ¥600", value: ScaledQuantity(minorUnits: 60_000, unit: .cny),
-            isRemainingGap: true, cutoffDate: nil, origin: .official, createdAt: "2026-12-16T09:00:00Z"
+            progressKind: .remainingGap, cutoffDate: nil, origin: .official, createdAt: "2026-12-16T09:00:00Z"
         )
         let newerOfficial = ProgressSnapshot(
-            id: "off-new", label: "已达标", isAchieved: true,
+            id: "off-new", label: "已达标", progressKind: .achieved,
             cutoffDate: CivilDate(year: 2026, month: 12, day: 16), origin: .official, createdAt: "2026-12-16T12:00:00Z"
         )
 
@@ -272,23 +275,15 @@ struct ProgressAndTrackingPolicyTests {
             campaignName: "12月消费达标礼", summary: "已消费 ¥2,500", amount: 2500, unit: .cny,
             cutoffDate: "2026-12-16", period: "2026-12"
         )
-        guard case .confirmEnrollment(let eid, let ePeriod, _, let esid) = EvidenceGuard.validateFact(
-            lateEnrollFact, source: lateSource, matchedOfferIds: [offer.id], targetOffer: stoppedOffer
-        ) else {
-            Issue.record("Late enrollment fact should not be blocked by EvidenceGuard")
-            return
-        }
-        guard case .recordProgress(let pid, let pPeriod, let pSnap) = EvidenceGuard.validateFact(
-            lateProgressFact, source: lateSource, matchedOfferIds: [offer.id], targetOffer: stoppedOffer
-        ) else {
-            Issue.record("Late progress fact should not be blocked by EvidenceGuard")
-            return
-        }
-        let afterLateEnroll = try macWallet.recordOfficialEnrollment(offerId: eid, periodKey: #require(ePeriod), sourceId: esid, now: t3)
-        let afterLateProgress = try macWallet.recordOfficialProgress(offerId: pid, periodKey: #require(pPeriod), snapshot: pSnap, now: t3)
-        #expect(!afterLateEnroll.trackingEnabled && afterLateEnroll.enrollmentState == .enrolled)
+        let sources = SourceRepository(container: mac)
+        let message = try sources.captureSource(lateSource)
+        let saved = try sources.commitFacts([.init(fact: lateEnrollFact, target: stoppedOffer),
+                                             .init(fact: lateProgressFact, target: stoppedOffer)], source: message, now: t3)
+        #expect(saved.applied == 2)
+        let afterLateProgress = try #require(try macWallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
+        #expect(afterLateProgress.enrollmentState == .enrolled)
         #expect(!afterLateProgress.trackingEnabled && afterLateProgress.logs.count == 2)
-        #expect(BalanceCalculator.headlineProgressSnapshot(from: afterLateProgress.logs)?.id == pSnap.id)
+        #expect(BalanceCalculator.headlineProgressSnapshot(from: afterLateProgress.logs)?.originKey == EvidenceGuard.stableFactKey(for: lateProgressFact, source: message))
 
         // Sync stopped state to phone, then explicitly rejoin on Mac and deliver parent/child in either order.
         let stoppedBatch = CloudKitInboundBatch(offers: [stoppedOffer], participations: [afterLateProgress])

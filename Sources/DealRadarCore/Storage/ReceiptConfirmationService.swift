@@ -29,6 +29,13 @@ public enum ReceiptConfirmationError: Error, Equatable, Sendable {
     case logEntryNotFound(entitlementId: String, logEntryId: String)
 }
 
+public struct CampaignDismissalUndo: Hashable, Sendable {
+    fileprivate let scope: UUID
+    fileprivate let sourceId: String
+    fileprivate let revision: Int
+    fileprivate let pending: PendingFactItem
+}
+
 public struct PendingEntitlementReceipt: Equatable, Hashable, Sendable {
     public let sourceId: String
     public let sourceReceivedAt: String
@@ -104,13 +111,15 @@ public enum ReceiptIngestOutcome: Equatable, Sendable {
 /// Executes atomic allowance-pool receipt ingestion, explicit Mac confirmation, dismissal, and targeted undo.
 ///
 /// Every command runs inside a single GRDB write transaction using one stable receipt identity
-/// (`EvidenceGuard.stableFactKey`) across both ambiguous pending facts and targeted log entries so
+/// (`EvidenceGuard.ResolvedFact.key`) across both ambiguous pending facts and targeted log entries so
 /// concurrent pool availability changes, retries, and post-undo replays never duplicate or resurrect debits.
 public final class ReceiptConfirmationService: Sendable {
     private let db: any DatabaseWriter
+    private let undoScope: UUID
 
     public init(container: DatabaseContainer) {
         self.db = container.writer
+        self.undoScope = container.undoScope
     }
 
     /// Returns all pending ambiguous allowance-pool receipts ordered deterministically by `(received_at DESC, id ASC)`.
@@ -198,7 +207,7 @@ public final class ReceiptConfirmationService: Sendable {
         }
 
         let anchor = validatedEntry.sourceBlock ?? fact.src.trimmingCharacters(in: .whitespacesAndNewlines)
-        let receiptKey = validatedEntry.originKey ?? EvidenceGuard.stableFactKey(sourceId: source.id, anchor: anchor, item: fact)
+        let receiptKey = validatedEntry.originKey ?? EvidenceGuard.ResolvedFact(fact, source: source).key
 
         if let prior = try Self.findPriorEffect(for: receiptKey, in: db) {
             if !prior.isTombstoned, Self.removePendingItem(id: receiptKey, from: &source, now: now) {
@@ -404,29 +413,59 @@ public final class ReceiptConfirmationService: Sendable {
         }
     }
 
-    /// Atomically dismisses a pending ambiguous receipt from `sources.pending_facts_json`
-    /// and records its stable key in `sources.dismissed_fact_ids_json` without mutating any entitlement.
     @discardableResult
     public func dismissEntitlementReceipt(
         sourceId: String, pendingFactId: String, now: String = ISO8601Timestamp.string()
     ) throws -> PendingFactItem {
+        try dismiss(sourceId: sourceId, id: pendingFactId, campaign: nil, now: now).pending
+    }
+
+    @discardableResult
+    public func dismissCampaignFact(
+        sourceId: String, pending: PendingFactItem, now: String = ISO8601Timestamp.string()
+    ) throws -> CampaignDismissalUndo {
+        guard !pending.isAmbiguousEntitlementPoolReceipt, pending.candidateEntitlementIds.isEmpty,
+              pending.fact.category != .communityReport else {
+            throw ReceiptConfirmationError.unsupportedFactCategory(pending.fact.category)
+        }
+        let reviewed = try dismiss(sourceId: sourceId, id: pending.id, campaign: pending, now: now)
+        return CampaignDismissalUndo(scope: undoScope, sourceId: sourceId, revision: reviewed.revision, pending: pending)
+    }
+
+    // Both queues persist the decision on the source. Neither path applies a business effect.
+    private func dismiss(
+        sourceId: String, id: String, campaign: PendingFactItem?, now: String
+    ) throws -> (pending: PendingFactItem, revision: Int) {
         try db.write { db in
             guard var source = try SourceRecord.fetchOne(db, key: sourceId) else {
                 throw ReceiptConfirmationError.sourceNotFound(sourceId)
             }
             var items = source.pendingFacts
-            guard let idx = items.firstIndex(where: { $0.id == pendingFactId }) else {
-                throw ReceiptConfirmationError.pendingFactNotFound(sourceId: sourceId, pendingFactId: pendingFactId)
+            guard let idx = items.firstIndex(where: { $0.id == id }) else {
+                throw ReceiptConfirmationError.pendingFactNotFound(sourceId: sourceId, pendingFactId: id)
             }
-            guard items[idx].isAmbiguousEntitlementPoolReceipt else {
-                throw ReceiptConfirmationError.unsupportedFactCategory(items[idx].fact.category)
+            let item = items.remove(at: idx)
+            guard item.isAmbiguousEntitlementPoolReceipt == (campaign == nil) else {
+                throw ReceiptConfirmationError.unsupportedFactCategory(item.fact.category)
             }
-            let removed = items.remove(at: idx)
+            if let campaign, item != campaign { throw WriteConflict.stale("receipt") }
             source.pendingFacts = items
-            source.dismissedFactIds = Array(Set(source.dismissedFactIds + [pendingFactId])).sorted()
+            source.dismissedFactIds = Set(source.dismissedFactIds + [id]).sorted()
             source.updatedAt = now
             try source.update(db)
-            return removed
+            return (item, source.revision)
+        }
+    }
+
+    public func undoCampaignDismissal(_ undo: CampaignDismissalUndo, now: String = ISO8601Timestamp.string()) throws {
+        try db.write { db in
+            let id = undo.pending.id
+            guard undo.scope == undoScope, var source = try SourceRecord.fetchOne(db, key: undo.sourceId),
+                  source.revision == undo.revision, !source.appliedFactIds.contains(id),
+                  !source.pendingFacts.contains(where: { $0.id == id }),
+                  Self.removeDismissedId(id, from: &source, now: now) else { throw WriteConflict.stale("receipt") }
+            source.pendingFacts.append(undo.pending)
+            try source.update(db)
         }
     }
 

@@ -50,21 +50,25 @@ struct RewardLifecycleAndProgressTests {
         // 1. Reworded progress & uncoded voucher on the same (sourceId, anchor) produce identical origin keys.
         let p1 = FactReadItem(src: "B1", category: .progress, polarity: .confirmed, issuer: "招行", campaignName: "Coffee", summary: "Coffee 新增消费 500 元", amount: 500, unit: .cny, progressKind: .delta, period: "2026-12")
         let p2 = FactReadItem(src: "B1", category: .progress, polarity: .confirmed, issuer: "招行", campaignName: "Coffee", summary: "Coffee 本次累计新增 500 元", amount: 500, unit: .cny, progressKind: .delta, period: "2026-12")
-        guard case .recordProgress(_, _, let snap1) = EvidenceGuard.validateFact(p1, source: source, matchedOfferIds: ["offer-a"]),
-              case .recordProgress(_, _, let snap2) = EvidenceGuard.validateFact(p2, source: source, matchedOfferIds: ["offer-a"]) else {
+        guard case .recordProgress(let snap1) = EvidenceGuard.validateFact(p1, source: source, match: .selected("offer-a")),
+              case .recordProgress(let snap2) = EvidenceGuard.validateFact(p2, source: source, match: .selected("offer-a")) else {
             Issue.record("Expected progress decisions")
             return
         }
         #expect(snap1.originKey == snap2.originKey)
         #expect(snap1.id == snap2.id)
-        _ = try wallet.recordOfficialProgress(offerId: "offer-a", periodKey: "2026-12", snapshot: snap1, now: t1)
-        let part = try wallet.recordOfficialProgress(offerId: "offer-a", periodKey: "2026-12", snapshot: snap2, now: t1)
+        let sources = SourceRepository(container: db)
+        let msg = try sources.captureSource(source)
+        let campaign = try #require(try offerRepo.fetchOffer(id: "offer-a"))
+        _ = try sources.commitFacts([.init(fact: p1, target: campaign), .init(fact: p2, target: campaign)],
+                                     source: msg, now: t1)
+        let part = try #require(try wallet.fetchParticipation(offerId: campaign.id, periodKey: "2026-12"))
         #expect(part.logs.count == 1)
 
         let v1 = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "招行", campaignName: "Coffee", summary: "Coffee 已到账一张10元券", quantity: 1, amount: 10, unit: .cny, period: "2026-12")
         let v2 = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "招行", campaignName: "Coffee", summary: "Coffee 发放10元代金券", quantity: nil, amount: 10, unit: .cny, period: "2026-12")
-        guard case .grantEntitlements(let g1) = EvidenceGuard.validateFact(v1, source: source, matchedOfferIds: ["offer-a"]),
-              case .grantEntitlements(let g2) = EvidenceGuard.validateFact(v2, source: source, matchedOfferIds: ["offer-a"]) else {
+        guard case .grantEntitlements(let g1) = EvidenceGuard.validateFact(v1, source: source, match: .selected("offer-a")),
+              case .grantEntitlements(let g2) = EvidenceGuard.validateFact(v2, source: source, match: .selected("offer-a")) else {
             Issue.record("Expected voucher grants")
             return
         }
@@ -77,8 +81,8 @@ struct RewardLifecycleAndProgressTests {
         let codeSrc = makeSource(id: "s-codes", text: "Coffee 已发放两张券 SYN-1 和 SYN-2")
         let c1 = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "招行", campaignName: "Coffee", summary: "券1", amount: 10, unit: .cny, credentialCode: "SYN-1", period: "2026-12")
         let c2 = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "招行", campaignName: "Coffee", summary: "券2", amount: 10, unit: .cny, credentialCode: "SYN-2", period: "2026-12")
-        guard case .grantEntitlements(let cg1) = EvidenceGuard.validateFact(c1, source: codeSrc, matchedOfferIds: ["offer-a"]),
-              case .grantEntitlements(let cg2) = EvidenceGuard.validateFact(c2, source: codeSrc, matchedOfferIds: ["offer-a"]) else {
+        guard case .grantEntitlements(let cg1) = EvidenceGuard.validateFact(c1, source: codeSrc, match: .selected("offer-a")),
+              case .grantEntitlements(let cg2) = EvidenceGuard.validateFact(c2, source: codeSrc, match: .selected("offer-a")) else {
             Issue.record("Expected distinct coded grants")
             return
         }
@@ -90,7 +94,7 @@ struct RewardLifecycleAndProgressTests {
         _ = try wallet.recordEntitlementUse(entitlementId: granted1[0].id, entry: usedEntry, now: t1)
 
         let repeatSrc = makeSource(id: "s-codes-repeat", text: "提醒：您的Coffee券码 SYN-1 已发放", receivedAt: t2)
-        guard case .grantEntitlements(let repeatGrant) = EvidenceGuard.validateFact(c1, source: repeatSrc, matchedOfferIds: ["offer-a"]) else {
+        guard case .grantEntitlements(let repeatGrant) = EvidenceGuard.validateFact(c1, source: repeatSrc, match: .selected("offer-a")) else {
             Issue.record("Expected repeat coded grant")
             return
         }
@@ -104,7 +108,7 @@ struct RewardLifecycleAndProgressTests {
         // 3. Same code on a conflicting offer is NOT silently merged (conservative handling).
         let conflictSrc = makeSource(id: "s-conflict", text: "Cinema 券码 SYN-2")
         let conflictFact = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "招行", campaignName: "Cinema", summary: "Cinema券", amount: 10, unit: .cny, credentialCode: "SYN-2", period: "2026-12")
-        guard case .grantEntitlements(let conflictGrant) = EvidenceGuard.validateFact(conflictFact, source: conflictSrc, matchedOfferIds: ["offer-b"]) else {
+        guard case .grantEntitlements(let conflictGrant) = EvidenceGuard.validateFact(conflictFact, source: conflictSrc, match: .selected("offer-b")) else {
             Issue.record("Expected conflict grant")
             return
         }
@@ -126,7 +130,7 @@ struct RewardLifecycleAndProgressTests {
             issuer: "招行", campaignName: "Coffee", summary: "Coffee 现金返还10元，最迟12月22日入账",
             amount: 10, unit: .cny, period: "2026-12", rewardKind: .cashCredit, payoutDeadline: "2026-12-22"
         )
-        guard case .grantEntitlements(let promised) = EvidenceGuard.validateFact(promiseFact, source: promiseSrc, matchedOfferIds: ["offer-a"]) else {
+        guard case .grantEntitlements(let promised) = EvidenceGuard.validateFact(promiseFact, source: promiseSrc, match: .selected("offer-a")) else {
             Issue.record("Expected promised cash credit")
             return
         }
@@ -139,7 +143,7 @@ struct RewardLifecycleAndProgressTests {
             issuer: "招行", campaignName: "Coffee", summary: "Coffee 现金返还10元，已入信用卡账户",
             amount: 10, unit: .cny, period: "2026-12"
         )
-        guard case .grantEntitlements(let credited) = EvidenceGuard.validateFact(creditFact, source: creditSrc, matchedOfferIds: ["offer-a"]) else {
+        guard case .grantEntitlements(let credited) = EvidenceGuard.validateFact(creditFact, source: creditSrc, match: .selected("offer-a")) else {
             Issue.record("Expected cash credit record")
             return
         }
@@ -171,7 +175,7 @@ struct RewardLifecycleAndProgressTests {
             issuer: "招行", campaignName: "Coffee", summary: "返现",
             amount: 10, unit: .cny, credentialCode: "BAD-CODE", period: "2026-12", rewardKind: .cashCredit
         )
-        if case .rejected(let reason) = EvidenceGuard.validateFact(contradictory, source: creditSrc, matchedOfferIds: ["offer-a"]) {
+        if case .rejected(let reason) = EvidenceGuard.validateFact(contradictory, source: creditSrc, match: .selected("offer-a")) {
             #expect(reason == "ambiguous_cash_credit_with_credential_code")
         } else {
             Issue.record("Contradictory cash credit with credential code must be rejected")
@@ -191,7 +195,7 @@ struct RewardLifecycleAndProgressTests {
         // 1. Claimable -> Promised (legacy expiresAt with explicit "最迟") -> Delivered.
         let claimSrc = makeSource(id: "s0", text: "Coffee 10元券可领取")
         let claimFact = FactReadItem(src: "B1", category: .claimUnlocked, polarity: .confirmed, issuer: "招行", campaignName: "Coffee", summary: "Coffee 10元券可领取", amount: 10, unit: .cny, expiresAt: "2026-12-24", period: "2026-12")
-        guard case .grantEntitlements(let claimRecs) = EvidenceGuard.validateFact(claimFact, source: claimSrc, matchedOfferIds: ["offer-a"]) else {
+        guard case .grantEntitlements(let claimRecs) = EvidenceGuard.validateFact(claimFact, source: claimSrc, match: .selected("offer-a")) else {
             Issue.record("Expected claimable grant"); return
         }
         let savedClaim = try wallet.grantEntitlements(claimRecs, now: t1)
@@ -218,7 +222,7 @@ struct RewardLifecycleAndProgressTests {
 
         let promiseSrc = makeSource(id: "s1", text: "Coffee 10元券已领，最迟12月22日发放")
         let promiseFact = FactReadItem(src: "B1", category: .awardPromised, polarity: .expectedFuture, issuer: "招行", campaignName: "Coffee", summary: "Coffee 10元券已领，最迟12月22日发放", amount: 10, unit: .cny, expiresAt: "2026-12-22", period: "2026-12")
-        guard case .grantEntitlements(let promiseRecs) = EvidenceGuard.validateFact(promiseFact, source: promiseSrc, matchedOfferIds: ["offer-a"]) else {
+        guard case .grantEntitlements(let promiseRecs) = EvidenceGuard.validateFact(promiseFact, source: promiseSrc, match: .selected("offer-a")) else {
             Issue.record("Expected promised grant"); return
         }
         #expect(promiseRecs[0].expectedPayoutDeadline == "2026-12-22")
@@ -235,7 +239,7 @@ struct RewardLifecycleAndProgressTests {
 
         let deliverSrc = makeSource(id: "s2", text: "Coffee 10元券已发放", receivedAt: t2)
         let deliverFact = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "招行", campaignName: "Coffee", summary: "Coffee 10元券已发放", amount: 10, unit: .cny, credentialCode: "DEMO-1", expiresAt: "2027-01-20", period: "2026-12")
-        guard case .grantEntitlements(let deliverRecs) = EvidenceGuard.validateFact(deliverFact, source: deliverSrc, matchedOfferIds: ["offer-a"]) else {
+        guard case .grantEntitlements(let deliverRecs) = EvidenceGuard.validateFact(deliverFact, source: deliverSrc, match: .selected("offer-a")) else {
             Issue.record("Expected delivered grant"); return
         }
         _ = try wallet.grantEntitlements(deliverRecs, now: t2)
@@ -253,8 +257,8 @@ struct RewardLifecycleAndProgressTests {
         let batchSrc = makeSource(id: "s-two25", text: "Coffee 已发放两张25元券", receivedAt: t2)
         let b1 = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "招行", campaignName: "Coffee", summary: "25元券A", amount: 25, unit: .cny, credentialCode: "V25-A", period: "2026-12")
         let b2 = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "招行", campaignName: "Coffee", summary: "25元券B", amount: 25, unit: .cny, credentialCode: "V25-B", period: "2026-12")
-        guard case .grantEntitlements(let bg1) = EvidenceGuard.validateFact(b1, source: batchSrc, matchedOfferIds: ["offer-a"]),
-              case .grantEntitlements(let bg2) = EvidenceGuard.validateFact(b2, source: batchSrc, matchedOfferIds: ["offer-a"]) else {
+        guard case .grantEntitlements(let bg1) = EvidenceGuard.validateFact(b1, source: batchSrc, match: .selected("offer-a")),
+              case .grantEntitlements(let bg2) = EvidenceGuard.validateFact(b2, source: batchSrc, match: .selected("offer-a")) else {
             Issue.record("Expected batch grants"); return
         }
         let savedTwo = try wallet.grantEntitlements(bg1 + bg2, now: t2)
@@ -268,7 +272,7 @@ struct RewardLifecycleAndProgressTests {
             issuer: "招行", campaignName: "Coffee", summary: "预计12月22日发放",
             amount: 10, unit: .cny, period: "2026-12", payoutDeadline: "2026-12-22"
         )
-        guard case .grantEntitlements(let estRecs) = EvidenceGuard.validateFact(estFact, source: estSrc, matchedOfferIds: ["offer-a"]) else {
+        guard case .grantEntitlements(let estRecs) = EvidenceGuard.validateFact(estFact, source: estSrc, match: .selected("offer-a")) else {
             Issue.record("Expected estimated promised grant"); return
         }
         #expect(estRecs[0].expectedPayoutDeadline == nil)
@@ -299,14 +303,28 @@ struct RewardLifecycleAndProgressTests {
         #expect(try wallet.fetchEntitlement(id: cCard1.id)?.state == .fulfilled)
         #expect(try wallet.fetchEntitlement(id: cCard2.id)?.state == .claimable)
 
-        // Out-of-order: claimable arriving after an already-delivered award closes immediately.
+        // A second indistinguishable notification does not create another unit of payout capacity.
         let lateClaim = EntitlementRecord(
             originKey: "card1-late-claim", family: .recurringClaimRight, issuer: "招行", title: "Coffee",
             valueDisplay: "¥20", linkedOfferId: "offer-a", linkedParticipationId: "part-1111",
             periodKey: "2027-01", state: .claimable, createdAt: t1, systemUpdatedAt: t1
         )
         let savedLate = try wallet.grantEntitlements([lateClaim], now: t2)
-        #expect(savedLate[0].state == .fulfilled)
+        #expect(savedLate[0].state == .claimable)
+        #expect(try wallet.fetchEntitlement(id: cCard1.id)?.state == .claimable)
+        #expect(try wallet.fetchEntitlement(id: dCard1.id)?.rewardMetadata.fulfillsIds == nil)
+
+        // A unique late claim still closes when the matching period has its own delivery.
+        let delivery = EntitlementRecord(originKey: "feb-delivery", family: .voucherInstance,
+            issuer: "招行", title: "Coffee", valueDisplay: "¥20", credentialCode: "FEB-V",
+            linkedOfferId: "offer-a", linkedParticipationId: "feb-1111", periodKey: "2027-02",
+            state: .available, createdAt: t2)
+        _ = try wallet.grantEntitlements([delivery], now: t2)
+        let feb = EntitlementRecord(originKey: "feb-claim", family: .recurringClaimRight,
+            issuer: "招行", title: "Coffee", valueDisplay: "¥20", linkedOfferId: "offer-a",
+            linkedParticipationId: "feb-1111", periodKey: "2027-02", state: .claimable, createdAt: t1)
+        let closed = try #require(try wallet.grantEntitlements([feb], now: t2).first)
+        #expect(closed.state == .fulfilled && closed.rewardMetadata.fulfilledByIds == [delivery.id])
     }
 
     @Test("Progress keeps cumulative totals, comparable deltas, incomparable deltas, remaining gaps, and achievements distinct")

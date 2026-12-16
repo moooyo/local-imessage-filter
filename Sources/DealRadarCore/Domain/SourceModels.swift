@@ -29,6 +29,71 @@ public struct VisionCodeRegion: Codable, Hashable, Sendable {
         self.bbox = bbox
         self.assetHash = assetHash
     }
+
+    /// Merges `incoming` QR regions into `existing`, deduplicating identical detections per asset and
+    /// allocating collision-free `QR#` identifiers within a source.
+    public static func merging(
+        _ existing: [VisionCodeRegion],
+        with incoming: [VisionCodeRegion]
+    ) -> [VisionCodeRegion] {
+        var merged = existing
+        var usedIDs = Set(existing.map(\.id))
+        var nextIndex = (existing.compactMap { region -> Int? in
+            guard region.id.hasPrefix("QR") else { return nil }
+            return Int(region.id.dropFirst(2))
+        }.max() ?? 0) + 1
+
+        for code in incoming {
+            let incomingHash = normalizedAssetKey(code.assetHash)
+            let duplicate = merged.contains { current in
+                current.kind == code.kind
+                    && current.payload == code.payload
+                    && current.bbox == code.bbox
+                    && normalizedAssetKey(current.assetHash) == incomingHash
+            }
+            if duplicate { continue }
+
+            let trimmedID = code.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalID: String
+            if !trimmedID.isEmpty && !usedIDs.contains(trimmedID) {
+                finalID = trimmedID
+            } else {
+                while usedIDs.contains("QR\(nextIndex)") { nextIndex += 1 }
+                finalID = "QR\(nextIndex)"
+                nextIndex += 1
+            }
+            usedIDs.insert(finalID)
+            merged.append(
+                VisionCodeRegion(
+                    id: finalID,
+                    kind: code.kind,
+                    payload: code.payload,
+                    bbox: code.bbox,
+                    assetHash: code.assetHash
+                )
+            )
+        }
+        return merged
+    }
+
+    /// Returns whether this QR region unambiguously belongs to the poster identified by `(hash, filename)`.
+    public func belongsToAsset(
+        hash: String,
+        filename: String,
+        allowUnanchoredFallback: Bool
+    ) -> Bool {
+        if let key = Self.normalizedAssetKey(assetHash) {
+            return key == hash.lowercased() || key == filename.lowercased()
+        }
+        return allowUnanchoredFallback
+    }
+
+    private static func normalizedAssetKey(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed.lowercased()
+    }
 }
 
 public struct PendingFactItem: Codable, Hashable, Sendable {

@@ -8,9 +8,15 @@ extension SourceRepository {
         let target: OfferRecord?
         let unresolved: [OfferRecord]
 
-        public init(fact: FactReadItem, target: OfferRecord? = nil, unresolved: [OfferRecord] = []) {
+        public init(fact: FactReadItem, target: OfferRecord) {
             self.fact = fact
             self.target = target
+            self.unresolved = []
+        }
+
+        public init(fact: FactReadItem, unresolved: [OfferRecord] = []) {
+            self.fact = fact
+            self.target = nil
             self.unresolved = unresolved
         }
     }
@@ -49,13 +55,14 @@ extension SourceRepository {
                 current = updated
             }
             var seen = current.appliedFactIds
+            let dismissed = Set(current.dismissedFactIds)
             var pending = current.pendingFacts
             var grants: [EntitlementRecord] = []
             for plan in plans where !plan.fact.category.isPoolReceipt {
-                let fact = plan.fact
-                let key = EvidenceGuard.stableFactKey(sourceId: current.id, anchor: fact.src, item: fact)
-                guard !seen.contains(key), !current.dismissedFactIds.contains(key) else { continue }
-                let result = try Self.applyCampaignFact(plan, source: current, key: key, now: now, in: db)
+                let evidence = EvidenceGuard.ResolvedFact(plan.fact, source: current)
+                let key = evidence.key
+                guard !seen.contains(key), !dismissed.contains(key) else { continue }
+                let result = try Self.applyCampaignFact(plan, evidence: evidence, now: now, in: db)
                 switch result {
                 case .ignored: continue
                 case .pending(let review):
@@ -87,17 +94,19 @@ extension SourceRepository {
     }
 
     private static func applyCampaignFact(
-        _ plan: FactPlan, source: SourceRecord, key: String, now: String, in db: Database
+        _ plan: FactPlan, evidence: EvidenceGuard.ResolvedFact, now: String, in db: Database
     ) throws -> CampaignEffect {
-        let fact = plan.fact
-        let campaign = fact.campaignName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fact = evidence.item, source = evidence.source, key = evidence.key
+        let campaign = evidence.campaign
         var target = try plan.target.flatMap { try OfferRecord.fetchOne(db, key: $0.id) }
-        let ids = plan.unresolved.map(\.id).sorted()
+        let ids = plan.unresolved.map(\.id)
         let stubID = DeterministicUUID.make(name: "receipt-offer:" + IssuerRegistry.canonicalKey(for: fact.issuer) + ":" + campaign.lowercased())
         let canSeed = target == nil && ids.isEmpty && fact.category == .enrollment && !campaign.isEmpty
             && !fact.issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let matched = target.map { [$0.id] } ?? (canSeed ? [stubID] : ids)
-        let decision = EvidenceGuard.validateFact(fact, source: source, matchedOfferIds: matched, targetOffer: target)
+        let match: EvidenceGuard.OfferMatch = if let target { .selected(target.id) }
+            else if canSeed { .selected(stubID) }
+            else { .unresolved(ids) }
+        let decision = EvidenceGuard.validate(evidence, match: match)
         switch decision {
         case .rejected, .appendEntitlementLog, .appendTargetedEntitlementLog: return .ignored
         case .appendCommunityEvidence(let evidence):
@@ -110,9 +119,6 @@ extension SourceRepository {
             return .applied([])
         case .queueAmbiguousPendingFact(let review): return .pending(review)
         default: break
-        }
-        if !ids.isEmpty, target == nil, !campaign.isEmpty {
-            return .pending(.init(id: key, fact: fact, candidateOfferIds: ids, createdAt: source.receivedAt))
         }
         var stub: OfferRecord?
         if canSeed {
@@ -136,7 +142,7 @@ extension SourceRepository {
             return .applied(grants)
         }
         guard !target.splitFromSourceIds.contains(source.id) else { throw WriteConflict.stale("match") }
-        let scope = try CampaignScope(fact: fact, source: source, offer: target, in: db)
+        let scope = try CampaignScope(evidence, offer: target, in: db)
         if let stub { try stub.insert(db) }
         guard let period = scope.period, !scope.needsReview else {
             return .pending(.init(id: key, fact: fact, candidateOfferIds: [target.id],
@@ -147,12 +153,9 @@ extension SourceRepository {
         case .confirmEnrollment:
             try WalletRepository.applyEnrollment(offerId: target.id, periodKey: period, subjectHoldingId: scope.holdingID,
                                                   sourceId: source.id, slot: scope.slot, now: now, in: db)
-        case .recordProgress(_, _, let snapshot):
-            try WalletRepository.upsertParticipation(offerId: target.id, periodKey: period, subjectHoldingId: scope.holdingID,
-                                                     now: now, in: db) { row in
-                row.logs = SyncMergeRules.mergeProgressLogs(row.logs, [snapshot])
-                row.sourceIds = Array(Set(row.sourceIds + [source.id])).sorted()
-            }
+        case .recordProgress(let snapshot):
+            try WalletRepository.applyOfficialProgress(offerId: target.id, periodKey: period, subjectHoldingId: scope.holdingID,
+                                                        snapshot: snapshot, now: now, in: db)
         case .grantEntitlements(var grants):
             for i in grants.indices {
                 grants[i].periodKey = period
@@ -177,11 +180,11 @@ struct CampaignScope {
     var slots: [String] = []
     var needsReview = false
 
-    init(fact: FactReadItem, source: SourceRecord, offer: OfferRecord, in db: Database) throws {
+    init(_ evidence: EvidenceGuard.ResolvedFact, offer: OfferRecord, in db: Database) throws {
+        let fact = evidence.item, source = evidence.source
         let rows = try ParticipationRecord.filter(Column("offer_id") == offer.id).fetchAll(db)
         periods = Set(rows.map(\.periodKey)).sorted()
-        let explicit = fact.period?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !explicit.isEmpty {
+        if let explicit = evidence.period {
             period = explicit
         } else if let day = ISO8601Timestamp.civilDate(from: source.receivedAt, timeZoneIdentifier: source.sourceTimezone) {
             // Never invent a new month from a delivery timestamp. Only an existing single
@@ -221,7 +224,7 @@ struct CampaignScope {
             return
         }
         guard slots.count > 1 else { return }
-        let block = source.evidenceBlocks.first { $0.id == fact.src }?.text ?? ""
+        let block = evidence.block?.text ?? ""
         let matching = slots.filter { key in
             guard let day = CivilDate(isoString: String(key.prefix(10))) else { return false }
             let pattern = "(?<![0-9])(?:\(day.isoString)|0?\(day.month)(?:月0?\(day.day)日|/0?\(day.day)))(?![0-9])"

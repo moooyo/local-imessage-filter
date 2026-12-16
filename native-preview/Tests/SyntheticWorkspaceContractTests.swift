@@ -182,6 +182,21 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertEqual(macStore.offerDetail(offerId: SyntheticWorkspaceFixtures.OfferID.winterDining)?.isTracked, false)
     }
 
+    func testIgnoringCampaignCanOnlyRestoreTheReviewedReceiptInItsOwnWorkspace() throws {
+        let store = SyntheticWorkspaceStore(capabilities: .mac)
+        let peer = SyntheticWorkspaceStore(capabilities: .mac)
+        let id = SyntheticWorkspaceFixtures.ReceiptID.winterEnrollment
+        let undo = try XCTUnwrap(store.confirmReceipt(receiptId: id, choice: .ignore))
+        let otherUndo = try XCTUnwrap(peer.confirmReceipt(receiptId: id, choice: .ignore))
+        XCTAssertEqual(store.pendingReceipts().count, 1)
+        XCTAssertFalse(peer.performUndo(undo))
+        XCTAssertEqual(peer.pendingReceipts().count, 1)
+        XCTAssertTrue(store.performUndo(undo))
+        XCTAssertEqual(store.pendingReceipts().count, 2)
+        XCTAssertFalse(store.performUndo(undo))
+        XCTAssertTrue(peer.performUndo(otherUndo))
+    }
+
     func testWalletTargetedUndoPreservesIndependentPeerActions() throws {
         let store = SyntheticWorkspaceStore(capabilities: .iphone)
         let voucherA = SyntheticWorkspaceFixtures.EntitlementID.coffeeVoucherA

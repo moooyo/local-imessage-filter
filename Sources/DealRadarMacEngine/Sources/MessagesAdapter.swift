@@ -1,13 +1,7 @@
-import CoreGraphics
 import DealRadarAI
 import DealRadarCore
 import Foundation
-import ImageIO
 import SQLite3
-import UniformTypeIdentifiers
-#if canImport(AppKit)
-import AppKit
-#endif
 
 public enum MessagesPermissionStatus: Equatable, Sendable {
     case authorized
@@ -234,12 +228,9 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
                         let (ref, data) = try ingestImageAttachmentWithData(atPath: path, sourceId: src.id)
                         if !existingHashes.contains(ref.filename) && !newHashes.contains(ref.filename) {
                             newHashes.append(ref.filename)
-                            appendDetectedQRCodes(
-                                in: data,
-                                assetHash: ref.sha256,
-                                into: &newVisionCodes,
-                                existingCodeCount: src.visionCodes.count
-                            )
+                            if let detected = try? VisionPosterAnalyzer.detectSquareQRCodes(in: data, assetHash: ref.sha256) {
+                                newVisionCodes.append(contentsOf: detected)
+                            }
                         }
                     } catch {
                         anyMissing = true
@@ -333,12 +324,9 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
                     let (ref, data) = try ingestImageAttachmentWithData(atPath: path, sourceId: sourceID)
                     if !assetHashes.contains(ref.filename) {
                         assetHashes.append(ref.filename)
-                        appendDetectedQRCodes(
-                            in: data,
-                            assetHash: ref.sha256,
-                            into: &visionCodes,
-                            existingCodeCount: 0
-                        )
+                        if let detected = try? VisionPosterAnalyzer.detectSquareQRCodes(in: data, assetHash: ref.sha256) {
+                            visionCodes = VisionCodeRegion.merging(visionCodes, with: detected)
+                        }
                     }
                 } catch {
                     missingAttachment = true
@@ -370,39 +358,13 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         return try sourceRepo.captureSource(source, cursorKey: cursorKey, cursorValue: cursorValue)
     }
 
-    private func appendDetectedQRCodes(
-        in data: Data,
-        assetHash: String,
-        into visionCodes: inout [VisionCodeRegion],
-        existingCodeCount: Int
-    ) {
-        guard let codes = try? VisionPosterAnalyzer.detectSquareQRCodes(in: data, assetHash: assetHash) else {
-            return
-        }
-        let baseIndex = existingCodeCount + visionCodes.count
-        for (i, code) in codes.enumerated() {
-            visionCodes.append(
-                VisionCodeRegion(
-                    id: "QR\(baseIndex + i + 1)",
-                    kind: code.kind,
-                    payload: code.payload,
-                    bbox: code.bbox,
-                    assetHash: assetHash
-                )
-            )
-        }
-    }
-
-    private func ingestImageAttachment(atPath path: String, sourceId: String) throws -> AttachmentRef {
-        try ingestImageAttachmentWithData(atPath: path, sourceId: sourceId).0
-    }
-
     private func ingestImageAttachmentWithData(atPath path: String, sourceId: String) throws -> (AttachmentRef, Data) {
         let url = URL(fileURLWithPath: path)
         let rawData = try Data(contentsOf: url)
         let ext = url.pathExtension.lowercased()
         if ext == "heic" || ext == "heif" {
-            if let png = convertImageToPNG(rawData) {
+            let png = VisionPosterAnalyzer.pngEncodedImageData(from: rawData)
+            if VisionPosterAnalyzer.isPNGData(png) {
                 let ref = try attachmentStore.store(data: png, ext: "png", role: .poster, sourceId: sourceId)
                 return (ref, png)
             }
@@ -410,20 +372,6 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         let finalExt = ext.isEmpty ? "png" : ext
         let ref = try attachmentStore.store(data: rawData, ext: finalExt, role: .poster, sourceId: sourceId)
         return (ref, rawData)
-    }
-
-    private func convertImageToPNG(_ data: Data) -> Data? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-            return nil
-        }
-        let out = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
-            return nil
-        }
-        CGImageDestinationAddImage(dest, cgImage, nil)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return out as Data
     }
 
     private func fetchInboundRows(sql: String, cursor: Int64, limit: Int, trackMin: Bool = false) throws -> ([RawMessageRow], Int64) {

@@ -37,13 +37,10 @@ public enum OfferVisibility {
         }
     }
 
-    private static func hasEnded(_ offer: OfferRecord, now: Date) -> Bool {
-        guard let raw = offer.deadline, let deadline = CalendarPlanner.parseDeadline(raw) else { return false }
-        switch deadline {
-        case .timed(let date): return date <= now
-        case .dateOnly(let day):
-            return day < CalendarPlanner.civilDate(of: now, in: CalendarPlanner.governingTimeZone(for: offer))
-        }
+    /// Single campaign-cutoff predicate shared by discovery/favorites visibility and backfill fit-extraction gating.
+    public static func hasEnded(_ offer: OfferRecord, now: Date = Date()) -> Bool {
+        guard let cutoff = CalendarPlanner.offerValidityCutoff(for: offer) else { return false }
+        return now >= cutoff
     }
 
     static func normalizeProviderKeys(_ rawKeys: [String]) -> [String] {

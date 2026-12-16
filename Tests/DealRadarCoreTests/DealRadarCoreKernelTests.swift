@@ -18,7 +18,7 @@ struct DealRadarCoreKernelTests {
         let offerId = "offer-dec-challenge"
 
         let campaign = OfferRecord(id: offerId, issuer: "Sample", title: "Enrollment", benefit: "10", category: .taskCampaign)
-        try OfferRepository(container: macDB).insertOffer(campaign)
+        let storedCampaign = try OfferRepository(container: macDB).insertOffer(campaign)
         try OfferRepository(container: iosDB).insertOffer(campaign)
 
         // Offline iPhone enrolls & logs manual progress
@@ -37,13 +37,7 @@ struct DealRadarCoreKernelTests {
         )
 
         // Mac simultaneously receives official SMS enrollment & progress
-        let macPart = try macWallet.recordOfficialEnrollment(
-            offerId: offerId,
-            periodKey: "2026-12",
-            subjectHoldingId: nil,
-            sourceId: "src-sms-1",
-            now: "2026-12-10T09:02:00Z"
-        )
+        let macPart = try seedEnrollment(macDB, storedCampaign, sourceId: "src-sms-1", now: "2026-12-10T09:02:00Z")
         _ = try macWallet.recordPeriodQuotaUse(
             offerId: offerId,
             periodKey: "2026-12",
@@ -380,7 +374,7 @@ struct DealRadarCoreKernelTests {
         let undatedOfficial = ProgressSnapshot(
             label: "距达标还差 ¥600",
             value: ScaledQuantity(minorUnits: 60_000, unit: .cny),
-            isRemainingGap: true,
+            progressKind: .remainingGap,
             cutoffDate: nil,
             origin: .official,
             createdAt: "2026-12-16T09:00:00Z" // Undated!
@@ -393,7 +387,7 @@ struct DealRadarCoreKernelTests {
         let newerOfficial = ProgressSnapshot(
             label: "已达标",
             value: nil,
-            isAchieved: true,
+            progressKind: .achieved,
             cutoffDate: CivilDate(year: 2026, month: 12, day: 16),
             origin: .official,
             createdAt: "2026-12-16T12:00:00Z"
@@ -429,8 +423,8 @@ struct DealRadarCoreKernelTests {
         let f1 = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "星海银行", campaignName: "12月消费达标礼", summary: "25元代金券", quantity: 1, amount: 25, unit: .cny, credentialCode: "CODE-A", expiresAt: "2027-02-28", period: "2026-12")
         let f2 = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "星海银行", campaignName: "12月消费达标礼", summary: "25元代金券", quantity: 1, amount: 25, unit: .cny, credentialCode: "CODE-B", expiresAt: "2027-02-28", period: "2026-12")
 
-        guard case .grantEntitlements(let r1) = EvidenceGuard.validateFact(f1, source: src, matchedOfferIds: [offer.id]),
-              case .grantEntitlements(let r2) = EvidenceGuard.validateFact(f2, source: src, matchedOfferIds: [offer.id]) else {
+        guard case .grantEntitlements(let r1) = EvidenceGuard.validateFact(f1, source: src, match: .selected(offer.id)),
+              case .grantEntitlements(let r2) = EvidenceGuard.validateFact(f2, source: src, match: .selected(offer.id)) else {
             Issue.record("Expected two voucher grants")
             return
         }
@@ -480,7 +474,7 @@ struct DealRadarCoreKernelTests {
             blocks: [SourceBlock(id: "B1", author: "member_a", text: "我刚报名成功了")]
         )
         let personalInGroup = FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招行", campaignName: "十元风暴", summary: "报名成功")
-        if case .rejected(let reason) = EvidenceGuard.validateFact(personalInGroup, source: groupSource, matchedOfferIds: ["o1"]) {
+        if case .rejected(let reason) = EvidenceGuard.validateFact(personalInGroup, source: groupSource, match: .selected("o1")) {
             #expect(reason == "wx_group_personal_mutation_blocked")
         } else {
             Issue.record("wx_group personal mutation must be rejected")
@@ -500,7 +494,7 @@ struct DealRadarCoreKernelTests {
 
         // Missing campaignName -> rejected
         let vagueProgress = FactReadItem(src: "B1", category: .progress, polarity: .confirmed, issuer: "招行", campaignName: nil, summary: "本月消费3000元", amount: 3000, unit: .cny)
-        if case .rejected(let r) = EvidenceGuard.validateFact(vagueProgress, source: smsSource, matchedOfferIds: ["o1"]) {
+        if case .rejected(let r) = EvidenceGuard.validateFact(vagueProgress, source: smsSource, match: .selected("o1")) {
             #expect(r == "missing_explicit_campaign_name")
         } else {
             Issue.record("Missing campaignName must be rejected")
@@ -508,7 +502,7 @@ struct DealRadarCoreKernelTests {
 
         // Ambiguous >= 2 matched offers -> routed to PendingFactItem (R3/D5)
         let ambiguous = FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招行", campaignName: "消费礼", summary: "已报名")
-        if case .queueAmbiguousPendingFact(let pending) = EvidenceGuard.validateFact(ambiguous, source: smsSource, matchedOfferIds: ["o1", "o2"]) {
+        if case .queueAmbiguousPendingFact(let pending) = EvidenceGuard.validateFact(ambiguous, source: smsSource, match: .unresolved(["o1", "o2"])) {
             #expect(pending.candidateOfferIds == ["o1", "o2"])
         } else {
             Issue.record("Ambiguous multi-candidate receipt must route to pending_facts")
@@ -524,7 +518,7 @@ struct DealRadarCoreKernelTests {
 
         // Negation -> rejected
         let negated = FactReadItem(src: "B1", category: .enrollment, polarity: .negatedOrFailed, issuer: "招行", campaignName: "十元风暴", summary: "未成功报名")
-        if case .rejected(let r) = EvidenceGuard.validateFact(negated, source: smsSource, matchedOfferIds: ["o1"]) {
+        if case .rejected(let r) = EvidenceGuard.validateFact(negated, source: smsSource, match: .selected("o1")) {
             #expect(r == "negated_or_failed_no_positive_mutation")
         } else {
             Issue.record("Negated fact must be rejected")
@@ -704,16 +698,17 @@ struct DealRadarCoreKernelTests {
         _ = try srcRepo.updateAttachmentRetry(sourceId: "s-retry", stillMissing: true)
         #expect(try srcRepo.listAttachmentRetrySources().isEmpty)
 
-        // Pending fact queue & resolve
-        let pendingItem = PendingFactItem(
-            id: "pf-1",
-            fact: FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招行", campaignName: "消费礼", summary: "已报名"),
-            candidateOfferIds: ["o1", "o2"]
-        )
-        _ = try srcRepo.queueCampaignFact(sourceId: "s-retry", item: pendingItem)
-        #expect(try srcRepo.fetchSourcesWithPendingFacts().count == 1)
-        let removed = try srcRepo.removeCampaignFact(sourceId: "s-retry", pendingFactId: "pf-1")
-        #expect(removed.id == "pf-1")
+        // A real pending fact can be dismissed and restored, but not against a newer source revision.
+        let updated = try #require(try srcRepo.fetchPendingSources().first)
+        let target = try OfferRepository(container: db).insertOffer(.init(
+            id: "o1", issuer: "招行", title: "消费礼", benefit: "10", category: .taskCampaign))
+        let fact = FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed,
+                                issuer: "招行", campaignName: "消费礼", summary: "已报名")
+        _ = try srcRepo.commitFacts([.init(fact: fact, unresolved: [target])], source: updated)
+        let pending = try #require(try srcRepo.fetchSourcesWithPendingFacts().first?.pendingFacts.first)
+        let undo = try srcRepo.receipts.dismissCampaignFact(sourceId: updated.id, pending: pending)
+        _ = try srcRepo.updateAttachmentRetry(sourceId: updated.id, materializedHashes: ["later.png"])
+        #expect(throws: WriteConflict.stale("receipt")) { try srcRepo.receipts.undoCampaignDismissal(undo) }
         #expect(try srcRepo.fetchSourcesWithPendingFacts().isEmpty)
     }
 }

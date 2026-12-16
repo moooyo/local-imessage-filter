@@ -9,28 +9,8 @@ public struct ProgressSummary: Equatable, Sendable {
     public let effectiveTotal: ScaledQuantity?
     public let latestRemainingGap: ProgressSnapshot?
     public let latestAchievement: ProgressSnapshot?
-    public let isAchieved: Bool
+    public var isAchieved: Bool { latestAchievement != nil }
     public let headline: ProgressSnapshot?
-
-    public init(
-        latestTotal: ProgressSnapshot?,
-        appliedDeltas: [ProgressSnapshot],
-        incomparableDeltas: [ProgressSnapshot],
-        effectiveTotal: ScaledQuantity?,
-        latestRemainingGap: ProgressSnapshot?,
-        latestAchievement: ProgressSnapshot?,
-        isAchieved: Bool,
-        headline: ProgressSnapshot?
-    ) {
-        self.latestTotal = latestTotal
-        self.appliedDeltas = appliedDeltas
-        self.incomparableDeltas = incomparableDeltas
-        self.effectiveTotal = effectiveTotal
-        self.latestRemainingGap = latestRemainingGap
-        self.latestAchievement = latestAchievement
-        self.isAchieved = isAchieved
-        self.headline = headline
-    }
 }
 
 /// Deterministic progress snapshot headline selection and signed-sum entitlement balance calculation.
@@ -48,29 +28,11 @@ public enum BalanceCalculator {
     ///   or baseline-less deltas are preserved in `incomparableDeltas` and never treated as cumulative totals.
     public static func progressSummary(from logs: [ProgressSnapshot]) -> ProgressSummary {
         let active = SyncMergeRules.mergeProgressLogs(logs, []).filter { $0.deletedAt == nil }
-        guard !active.isEmpty else {
-            return ProgressSummary(
-                latestTotal: nil,
-                appliedDeltas: [],
-                incomparableDeltas: [],
-                effectiveTotal: nil,
-                latestRemainingGap: nil,
-                latestAchievement: nil,
-                isAchieved: false,
-                headline: nil
-            )
-        }
-
-        let totals = active.filter { $0.progressKind == .total }
-        let deltas = active.filter { $0.progressKind == .delta }
-        let gaps = active.filter { $0.progressKind == .remainingGap }
-        let achievements = active.filter { $0.progressKind == .achieved }
-        let nonDeltas = active.filter { $0.progressKind != .delta }
-
-        let latestTotal = selectLatestSnapshot(from: totals)
-        let latestRemainingGap = selectLatestSnapshot(from: gaps)
-        let latestAchievement = selectLatestSnapshot(from: achievements)
-        let achieved = active.contains { $0.isAchieved || $0.progressKind == .achieved }
+        let byKind = Dictionary(grouping: active, by: \.progressKind)
+        let deltas = byKind[.delta] ?? []
+        let latestTotal = selectLatestSnapshot(from: byKind[.total] ?? [])
+        let latestRemainingGap = selectLatestSnapshot(from: byKind[.remainingGap] ?? [])
+        let latestAchievement = selectLatestSnapshot(from: byKind[.achieved] ?? [])
 
         var appliedDeltas: [ProgressSnapshot] = []
         var incomparableDeltas: [ProgressSnapshot] = []
@@ -117,7 +79,8 @@ public enum BalanceCalculator {
         // Non-delta observations (totals, remaining gaps, achievements) compete by cutoffDate / user dominance;
         // incremental deltas never displace a non-delta snapshot and never pose as cumulative totals.
         let headline: ProgressSnapshot?
-        if let bestNonDelta = selectLatestSnapshot(from: nonDeltas) {
+        let leaders = [latestTotal, latestRemainingGap, latestAchievement].compactMap { $0 }
+        if let bestNonDelta = selectLatestSnapshot(from: leaders) {
             if bestNonDelta.progressKind == .total, !appliedDeltas.isEmpty, let effectiveTotal {
                 let latestCutoff = ([bestNonDelta.cutoffDate] + appliedDeltas.map(\.cutoffDate))
                     .compactMap { $0 }
@@ -128,8 +91,6 @@ public enum BalanceCalculator {
                     label: "累计 \(effectiveTotal.formattedString)",
                     value: effectiveTotal,
                     progressKind: .total,
-                    isRemainingGap: false,
-                    isAchieved: bestNonDelta.isAchieved,
                     cutoffDate: latestCutoff,
                     origin: bestNonDelta.origin,
                     sourceId: bestNonDelta.sourceId,
@@ -142,7 +103,7 @@ public enum BalanceCalculator {
             }
         } else {
             // Only deltas exist: preserve `.delta` progressKind so callers never mistake it for a cumulative total.
-            headline = selectLatestSnapshot(from: deltas)
+            headline = orderedDeltas.last
         }
 
         return ProgressSummary(
@@ -152,7 +113,6 @@ public enum BalanceCalculator {
             effectiveTotal: effectiveTotal,
             latestRemainingGap: latestRemainingGap,
             latestAchievement: latestAchievement,
-            isAchieved: achieved,
             headline: headline
         )
     }
@@ -166,7 +126,7 @@ public enum BalanceCalculator {
     }
 
     public static func isGoalAchieved(from logs: [ProgressSnapshot]) -> Bool {
-        logs.contains { $0.deletedAt == nil && ($0.isAchieved || $0.progressKind == .achieved) }
+        progressSummary(from: logs).isAchieved
     }
 
     private static func effectiveProgressDay(for snapshot: ProgressSnapshot) -> CivilDate? {

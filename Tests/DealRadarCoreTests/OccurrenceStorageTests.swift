@@ -87,7 +87,7 @@ struct OccurrenceStorageTests {
         #expect(stopped.enrollmentState == .enrolled && !stopped.trackingEnabled)
         #expect(stopped.personalReminders.first?.deletedAt == t2)
         #expect(throws: WriteConflict.inactive) { try wallet.savePersonalReminder(reminder, basedOn: base) }
-        let late = try wallet.recordOfficialEnrollment(offerId: offer.id, periodKey: base.periodKey, sourceId: "late")
+        let late = try seedEnrollment(db, offer, sourceId: "late", now: t2)
         #expect(!late.trackingEnabled && late.sourceIds.contains("late"))
     }
 

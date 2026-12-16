@@ -43,16 +43,12 @@ public enum SyntheticWorkspaceFixtures {
     }
 
     public enum ReceiptID {
-        public static let sharedPoolUsage = EvidenceGuard.stableFactKey(
-            sourceId: SourceID.sharedPoolUsage,
-            anchor: "B1",
-            item: sharedPoolFact
-        )
-        public static let winterEnrollment = EvidenceGuard.stableFactKey(
-            sourceId: SourceID.winterEnrollment,
-            anchor: "B1",
-            item: winterEnrollmentFact
-        )
+        private static func key(_ id: String, _ fact: FactReadItem) -> String {
+            EvidenceGuard.stableFactKey(for: fact, source: .init(id: id, kind: .messages,
+                streamKey: "synthetic:messages", rawText: fact.summary))
+        }
+        public static let sharedPoolUsage = key(SourceID.sharedPoolUsage, sharedPoolFact)
+        public static let winterEnrollment = key(SourceID.winterEnrollment, winterEnrollmentFact)
     }
 
     public struct OfferDisplayMeta: Hashable, Sendable {
@@ -112,7 +108,7 @@ public enum SyntheticWorkspaceFixtures {
         for offer in makeOffers() {
             try offerRepo.insertOffer(offer)
         }
-        try seedParticipations(into: walletRepo)
+        try seedParticipations(into: walletRepo, offers: offerRepo, sources: sourceRepo)
         try walletRepo.grantEntitlements(makeEntitlements(), now: "2026-12-01T00:00:00Z")
         for source in makePendingReceiptSources() {
             try sourceRepo.captureSource(source, now: source.receivedAt)
@@ -533,7 +529,17 @@ public enum SyntheticWorkspaceFixtures {
 
     // MARK: - Participations
 
-    private static func seedParticipations(into walletRepo: WalletRepository) throws {
+    private static func seedParticipations(into walletRepo: WalletRepository, offers: OfferRepository, sources: SourceRepository) throws {
+        func progress(_ id: String, _ kind: DealRadarCore.ProgressKind, _ label: String, at time: String) throws {
+            guard let offer = try offers.fetchOffer(id: id) else { throw WriteConflict.inactive }
+            let message = try sources.captureSource(.init(id: "progress-" + id, kind: .messages,
+                streamKey: "synthetic:messages", receivedAt: time, discoverStatus: .done, rawText: label), now: time)
+            let fact = FactReadItem(src: "B1", category: .progress, polarity: .confirmed, issuer: offer.issuer,
+                campaignName: offer.title, summary: label, amount: kind == .total ? 1 : nil, unit: kind == .total ? .count : nil,
+                progressKind: kind, cutoffDate: String(time.prefix(10)), period: "2026-12")
+            _ = try sources.commitFacts([.init(fact: fact, target: offer)], source: message, now: time)
+        }
+
         // Seed oldest -> newest so `offer.trackedAt` reflects newest-added first: [market, trip, coffee].
         try walletRepo.enableTrackingAndReminders(
             offerId: OfferID.coffee,
@@ -549,20 +555,7 @@ public enum SyntheticWorkspaceFixtures {
             state: .enrolled,
             now: "2026-12-15T03:01:00Z"
         )
-        try walletRepo.recordOfficialProgress(
-            offerId: OfferID.coffee,
-            periodKey: "2026-12",
-            subjectHoldingId: HoldingID.ccbDragon,
-            snapshot: ProgressSnapshot(
-                id: "prog-coffee-achieved",
-                label: "已达标 · 待领取 ¥25 咖啡券",
-                isAchieved: true,
-                cutoffDate: CivilDate(year: 2026, month: 12, day: 17),
-                origin: .official,
-                createdAt: "2026-12-17T09:00:00Z"
-            ),
-            now: "2026-12-17T09:00:00Z"
-        )
+        try progress(OfferID.coffee, .achieved, "已达标 · 待领取 ¥25 咖啡券", at: "2026-12-17T09:00:00Z")
 
         try walletRepo.enableTrackingAndReminders(
             offerId: OfferID.trip,
@@ -578,20 +571,10 @@ public enum SyntheticWorkspaceFixtures {
             state: .enrolled,
             now: "2026-12-17T04:01:00Z"
         )
-        let tripAfterOfficial = try walletRepo.recordOfficialProgress(
-            offerId: OfferID.trip,
-            periodKey: "2026-12",
-            subjectHoldingId: HoldingID.cmbClassic,
-            snapshot: ProgressSnapshot(
-                id: "prog-trip-official-1",
-                label: "官方进度 · 已完成 1 / 5 笔",
-                value: ScaledQuantity(minorUnits: 100, unit: .count),
-                cutoffDate: CivilDate(year: 2026, month: 12, day: 12),
-                origin: .official,
-                createdAt: "2026-12-12T10:00:00Z"
-            ),
-            now: "2026-12-12T10:00:00Z"
-        )
+        try progress(OfferID.trip, .total, "官方进度 · 已完成 1 / 5 笔", at: "2026-12-12T10:00:00Z")
+        guard let tripAfterOfficial = try walletRepo.fetchParticipation(
+            offerId: OfferID.trip, periodKey: "2026-12", subjectHoldingId: HoldingID.cmbClassic
+        ) else { throw WriteConflict.inactive }
         try walletRepo.recordManualProgress(
             ProgressSnapshot(
                 id: "prog-trip-manual-2",
