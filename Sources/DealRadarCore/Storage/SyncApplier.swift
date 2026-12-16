@@ -70,8 +70,9 @@ public enum SyncMergeRules {
         func retained(_ id: String?) -> Bool { id.map { !removed.contains($0) } ?? true }
         let entries = (local.entries + remote.entries).filter { retained($0.sourceId) }
         merged.entries = EntryNormalizer.mergeAndSort(entries.sorted { CoreJSON.encode($0) < CoreJSON.encode($1) })
-        merged.attachments = mergeAttachments(local.attachments.filter { retained($0.sourceId) },
-                                              remote.attachments.filter { retained($0.sourceId) })
+        merged.attachments = mergeAttachments(local.attachments, remote.attachments).compactMap {
+            $0.attributed(to: $0.sourceIDs.subtracting(removed))
+        }
         merged.evidence = mergeEvidence(local.evidence, remote.evidence).filter { retained($0.sourceId) }
 
         merged.publishedAt = min(local.publishedAt, remote.publishedAt)
@@ -136,9 +137,12 @@ public enum SyncMergeRules {
         merged.muted = pickUserOrSys("muted", local.muted, remote.muted)
         merged.deletedAt = pickUserOrSys("deleted_at", local.deletedAt, remote.deletedAt)
 
-        // Airline API system-owned fields
-        merged.bucketsJSON = FieldClock.pick(local.bucketsJSON, remote.bucketsJSON, at: local.systemUpdatedAt, remote.systemUpdatedAt)
-        merged.metadataJSON = FieldClock.pick(local.metadataJSON, remote.metadataJSON, at: local.systemUpdatedAt, remote.systemUpdatedAt)
+        if local.family == .pointsMilesAccount {
+            mergeAirline(local, remote, into: &merged)
+        } else {
+            merged.bucketsJSON = FieldClock.pick(local.bucketsJSON, remote.bucketsJSON, at: local.systemUpdatedAt, remote.systemUpdatedAt)
+            merged.metadataJSON = FieldClock.pick(local.metadataJSON, remote.metadataJSON, at: local.systemUpdatedAt, remote.systemUpdatedAt)
+        }
 
         // Set unions
         merged.attachments = mergeAttachments(local.attachments, remote.attachments)
@@ -150,11 +154,8 @@ public enum SyncMergeRules {
             if FieldClock.key(l) == FieldClock.key(r) { return left.contains(id) && right.contains(id) }
             return FieldClock.key(l) > FieldClock.key(r) ? left.contains(id) : right.contains(id)
         }.sorted()
-        merged.logs = mergeEntitlementLogs(local.logs, remote.logs)
-        if merged.family == .voucherInstance, merged.state == .available,
-           merged.logs.contains(where: { $0.kind == .use && $0.deletedAt == nil }) {
-            merged.state = .used
-        }
+        merged.ledger = mergeEntitlementLogs(local.ledger, remote.ledger)
+        merged.reconcileVoucherState()
         merged.sourceIds = Array(Set(local.sourceIds + remote.sourceIds)).sorted()
 
         merged.linkedOfferId = FieldClock.pick(local.linkedOfferId, remote.linkedOfferId, at: local.systemUpdatedAt, remote.systemUpdatedAt)
@@ -166,6 +167,23 @@ public enum SyncMergeRules {
         merged.userFieldTimestamps = mergedTS
         merged.ckSystemFields = remote.ckSystemFields ?? local.ckSystemFields
         return merged
+    }
+
+    /// The official snapshot, batch verification and manual calibration have separate clocks.
+    /// A phone calibration must not promote the phone's stale status or qualifying figures.
+    private static func mergeAirline(_ local: EntitlementRecord, _ remote: EntitlementRecord, into result: inout EntitlementRecord) {
+        let a = local.airlineMetadata, b = remote.airlineMetadata
+        let left = a.observationAt ?? a.lastRefreshedAt
+        let right = b.observationAt ?? b.lastRefreshedAt
+        var metadata = FieldClock.pick(a, b, at: left, right)
+        metadata.calibratedAt = FieldClock.pick(a.calibratedAt, b.calibratedAt, at: a.calibratedAt, b.calibratedAt)
+        metadata.redeemableVerifiedAt = FieldClock.pick(a.redeemableVerifiedAt, b.redeemableVerifiedAt,
+                                                       at: a.redeemableVerifiedAt, b.redeemableVerifiedAt)
+        if let calibrated = metadata.calibratedAt {
+            metadata.redeemableBatchesPendingVerification = FieldClock.key(calibrated) >= FieldClock.key(metadata.redeemableVerifiedAt)
+        }
+        result.airlineMetadata = metadata
+        result.bucketsJSON = FieldClock.pick(local.bucketsJSON, remote.bucketsJSON, at: left, right)
     }
 
     public static func mergeHolding(local: HoldingRecord, remote: HoldingRecord) -> HoldingRecord {
@@ -243,18 +261,21 @@ public enum SyncMergeRules {
                 byKey[key] = item
             }
         }
-        return byKey.values.sorted {
-            if $0.effectiveAt != $1.effectiveAt { return $0.effectiveAt < $1.effectiveAt }
-            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
-            return $0.id < $1.id
-        }
+        return byKey.values.sorted(by: EntitlementLogEntry.chronological)
     }
 
     public static func mergeAttachments(_ a: [AttachmentRef], _ b: [AttachmentRef]) -> [AttachmentRef] {
         var byHash: [String: AttachmentRef] = [:]
         for item in a + b {
             if let old = byHash[item.sha256] {
-                byHash[item.sha256] = FieldClock.pick(old, item, at: old.caption == nil ? nil : "caption", item.caption == nil ? nil : "caption")
+                let sources = old.sourceIDs.union(item.sourceIDs)
+                let first = old.attributed(to: sources) ?? old
+                let second = item.attributed(to: sources) ?? item
+                if (old.caption == nil) != (item.caption == nil) {
+                    byHash[item.sha256] = old.caption == nil ? second : first
+                } else {
+                    byHash[item.sha256] = FieldClock.pick(first, second, at: nil, nil)
+                }
             } else {
                 byHash[item.sha256] = item
             }
@@ -423,6 +444,13 @@ public final class SyncApplier: Sendable {
                 appliedModifications += 1
             }
 
+            let campaigns = Set(batch.offers.map(\.id) + batch.participations.map(\.offerId))
+            for id in campaigns {
+                if let parent = try OfferRecord.fetchOne(db, key: id) {
+                    try WalletRepository.applyStopIfNeeded(parent, in: db)
+                }
+            }
+
             // Remote deletions: preserve dirty local rows with durable conflicts and blocked upload.
             var existingConflicts = try loadRemoteDeleteConflicts(in: db)
             var conflictIndexByKey: [String: Int] = [:]
@@ -468,6 +496,9 @@ public final class SyncApplier: Sendable {
                         continue
                     }
 
+                    if tableName == HoldingRecord.databaseTableName {
+                        try WalletRepository.unlinkDeletedHolding(del.recordID, in: db, now: now)
+                    }
                     if tableName == UserProfileRecord.databaseTableName && del.recordID == UserProfileRecord.defaultID {
                         try db.execute(
                             sql: "UPDATE user_profile SET ck_system_fields = NULL WHERE id = ?",
@@ -527,16 +558,18 @@ public final class SyncApplier: Sendable {
             case .holding(let rec):
                 output = .holding(try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, merge: SyncMergeRules.mergeHolding, orphanDeletes: &orphanDeletes))
             case .offer(let rec):
-                output = .offer(try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, merge: SyncMergeRules.mergeOffer, orphanDeletes: &orphanDeletes))
+                let parent = try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, merge: SyncMergeRules.mergeOffer, orphanDeletes: &orphanDeletes)
+                try WalletRepository.applyStopIfNeeded(parent, in: db)
+                output = .offer(parent)
             case .participation(let rec):
-                output = .participation(try mergeAndPersist(
-                    rec,
-                    mode: .serverRecordChanged,
-                    in: db,
-                    merge: SyncMergeRules.mergeParticipation,
-                    fallbackMatch: Self.matchParticipationScope,
-                    orphanDeletes: &orphanDeletes
-                ))
+                let part = try mergeAndPersist(
+                    rec, mode: .serverRecordChanged, in: db, merge: SyncMergeRules.mergeParticipation,
+                    fallbackMatch: Self.matchParticipationScope, orphanDeletes: &orphanDeletes
+                )
+                if let parent = try OfferRecord.fetchOne(db, key: part.offerId) {
+                    try WalletRepository.applyStopIfNeeded(parent, in: db)
+                }
+                output = .participation(try ParticipationRecord.fetchOne(db, key: part.id) ?? part)
             case .entitlement(let rec):
                 output = .entitlement(try mergeAndPersist(
                     rec,

@@ -52,7 +52,9 @@ public enum BalanceCalculator {
         case (nil, _?):
             return false
         default:
-            if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+            let lhsCreated = FieldClock.key(lhs.createdAt)
+            let rhsCreated = FieldClock.key(rhs.createdAt)
+            if lhsCreated != rhsCreated { return lhsCreated > rhsCreated }
             if lhs.isManualOverride != rhs.isManualOverride { return lhs.isManualOverride }
             return lhs.id > rhs.id
         }
@@ -61,18 +63,14 @@ public enum BalanceCalculator {
     // MARK: - Entitlement Balances (entitlements.logs_json)
 
     /// Computes remaining balance from an entitlement's embedded `logs_json` using signed `scale = 2` arithmetic:
-    /// 1. Filter out soft-deleted entries (`deletedAt != nil`) and sort ascending by `(effectiveAt, createdAt, id)`.
+    /// 1. Filter out soft-deleted entries (`deletedAt != nil`) and sort ascending by chronological `(effectiveAt, createdAt, id)`.
     /// 2. Pick the latest `balanceCheckpoint` or `calibration` entry as baseline (if any).
     /// 3. Same-source dominance: ignore any `use` or `grant` sharing the baseline's non-nil `sourceId`.
     /// 4. Add signed `deltaMinorUnits` of all strictly subsequent `grant` / `use` entries from other sources.
     public static func remainingBalance(from logs: [EntitlementLogEntry]) -> ScaledQuantity? {
         let active = logs
             .filter { $0.deletedAt == nil }
-            .sorted { lhs, rhs in
-                if lhs.effectiveAt != rhs.effectiveAt { return lhs.effectiveAt < rhs.effectiveAt }
-                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
-                return lhs.id < rhs.id
-            }
+            .sorted(by: EntitlementLogEntry.chronological)
         guard !active.isEmpty else { return nil }
 
         if let baselineIdx = active.lastIndex(where: { $0.kind == .balanceCheckpoint || $0.kind == .calibration }) {

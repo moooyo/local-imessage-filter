@@ -72,6 +72,14 @@ public struct EntitlementLogEntry: Codable, Hashable, Sendable {
         self.deletedAt = deletedAt
     }
 
+    static func chronological(_ a: Self, _ b: Self) -> Bool {
+        let left = FieldClock.key(a.effectiveAt), right = FieldClock.key(b.effectiveAt)
+        if left != right { return left < right }
+        let created = FieldClock.key(a.createdAt), other = FieldClock.key(b.createdAt)
+        if created != other { return created < other }
+        return a.id < b.id
+    }
+
     public var mergeKey: String {
         originKey ?? id
     }
@@ -121,6 +129,10 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
     public var qualifyingSegments: ScaledQuantity?
     public var lastRefreshedAt: String?
     public var sessionNeedsReauth: Bool
+    // An official observation may change validity without changing the last successful reading.
+    public var observationAt: String?
+    public var redeemableVerifiedAt: String?
+    public var calibratedAt: String?
     /// Explicit unified qualification evaluation cutoff (never auto-zeros progress; distinct from tier expiry).
     public var qualifyingEvaluationCutoff: CivilDate?
     /// Elite membership tier expiration date (strictly distinct from qualification evaluation cutoff).
@@ -316,9 +328,38 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         set { metadataJSON = CoreJSON.encode(newValue) }
     }
 
-    public var logs: [EntitlementLogEntry] {
+    // Preserve both replicas' action IDs so each undo targets only its own observation.
+    // A single voucher has one economic effect even if both devices observed its use.
+    var ledger: [EntitlementLogEntry] {
         get { CoreJSON.decode([EntitlementLogEntry].self, from: logsJSON, default: []) }
         set { logsJSON = CoreJSON.encode(newValue) }
+    }
+
+    public var logs: [EntitlementLogEntry] {
+        get {
+            let entries = ledger
+            guard family == .voucherInstance else { return entries }
+            var consumed = false
+            return entries.filter { entry in
+                guard entry.kind == .use, entry.deletedAt == nil else { return true }
+                defer { consumed = true }
+                return !consumed
+            }
+        }
+        set {
+            if family == .voucherInstance {
+                ledger = SyncMergeRules.mergeEntitlementLogs(ledger, newValue)
+            } else {
+                ledger = newValue
+            }
+        }
+    }
+
+    mutating func reconcileVoucherState() {
+        guard family == .voucherInstance, state == .used || state == .available else { return }
+        let uses = ledger.filter { $0.kind == .use }
+        guard !uses.isEmpty else { return }
+        state = uses.contains { $0.deletedAt == nil } ? .used : .available
     }
 
     public var sourceIds: [String] {

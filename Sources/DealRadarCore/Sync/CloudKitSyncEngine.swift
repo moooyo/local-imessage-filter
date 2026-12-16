@@ -91,7 +91,11 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
     public static let defaultContainerIdentifier = "iCloud.com.dealradar.sync"
     public static let syncPauseStateKVKey = "ck_sync_pause_state"
 
+    // The server echoes this opaque per-attempt field. Record IDs alone cannot
+    // distinguish an older duplicate callback from a newer write of identical values.
+    private static let attemptField = "write_attempt"
     private struct InFlightSave: Sendable {
+        let attempt: String
         let tableName: String
         let recordType: String
         let revision: Int64
@@ -224,7 +228,12 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
             syncEngine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: CloudKitRecordCodec.zoneID))])
         }
         try enqueueAllDirtyRecordsAndDeletes()
-        updateStatus(.idle(lastSyncedAt: nil))
+        let blocked = try syncApplier.fetchRemoteDeleteConflicts()
+        if blocked.isEmpty {
+            updateStatus(.idle(lastSyncedAt: nil))
+        } else {
+            updateStatus(.error(CloudKitSyncError.remoteDeleteConflicts(blocked).localizedDescription))
+        }
     }
 
     public func stop() {
@@ -391,8 +400,9 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
                 updateStatus(.error(err.localizedDescription))
                 throw err
             }
-            if !conflicts.isEmpty {
-                let err = CloudKitSyncError.remoteDeleteConflicts(conflicts)
+            let blocked = try syncApplier.fetchRemoteDeleteConflicts()
+            if !blocked.isEmpty || !conflicts.isEmpty {
+                let err = CloudKitSyncError.remoteDeleteConflicts(blocked.isEmpty ? conflicts : blocked)
                 updateStatus(.error(err.localizedDescription))
                 throw err
             }
@@ -535,7 +545,7 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
                 } else {
                     failures.append(CloudKitSyncFailure(stage: "ack_upload", recordType: saved.recordType, recordID: saved.recordID.recordName, message: "Rejected untracked attachment ack"))
                 }
-            } else if let info = popInFlightSave(for: saved.recordID, recordType: saved.recordType) {
+            } else if let info = popInFlightSave(for: saved) {
                 acks.append(SyncedRecordAck(
                     tableName: info.tableName,
                     id: saved.recordID.recordName,
@@ -579,7 +589,7 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
 
         var retryChanges: [CKSyncEngine.PendingRecordZoneChange] = []
         for (record, err) in failedRecordSaves {
-            _ = popInFlightSave(for: record.recordID, recordType: record.recordType)
+            _ = popInFlightSave(for: record)
             if try pauseIfZoneMissing(err, now: now) {
                 paused = true
             } else if err.code == .serverRecordChanged {
@@ -645,7 +655,6 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
             let name = recordID.recordName
 
             if name.hasPrefix("att:") {
-                guard let attachmentStore else { return nil }
                 let sha = String(name.dropFirst(4)).lowercased()
                 let pending = try container.writer.read { db in
                     try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
@@ -653,8 +662,14 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
                 guard let fname = pending.first(where: { $0.lowercased().hasPrefix("\(sha).") }) else { return nil }
                 let parts = fname.split(separator: ".", maxSplits: 1)
                 let ext = parts.count == 2 ? String(parts[1]) : "png"
+                guard let attachmentStore,
+                      FileManager.default.isReadableFile(atPath: attachmentStore.fileURL(sha256: sha, ext: ext).path) else {
+                    recordOutcome(failures: [.init(stage: "asset_unavailable", recordType: CloudKitRecordCodec.RecordType.attachment,
+                                                    recordID: name, message: "Queued attachment is unavailable locally; retry after restoring the file")],
+                                  conflicts: [])
+                    return nil
+                }
                 let url = attachmentStore.fileURL(sha256: sha, ext: ext)
-                guard FileManager.default.fileExists(atPath: url.path) else { return nil }
                 let record = CloudKitRecordCodec.encodeAttachment(sha256: sha, ext: ext, fileURL: url)
                 try CloudKitRecordCodec.checkPayloadBudget(record)
                 lock.withLock { _ = self.inFlightAssetUploads.insert(sha) }
@@ -703,10 +718,12 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
             }
 
             guard let built else { return nil }
+            let attempt = UUID().uuidString
+            built.record[Self.attemptField] = attempt as CKRecordValue
             try CloudKitRecordCodec.checkPayloadBudget(built.record)
             lock.withLock {
                 self.inFlightSaves[recordID, default: []].append(
-                    InFlightSave(tableName: built.tableName, recordType: built.record.recordType, revision: built.revision)
+                    InFlightSave(attempt: attempt, tableName: built.tableName, recordType: built.record.recordType, revision: built.revision)
                 )
             }
             return built.record
@@ -787,14 +804,16 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
         return (encoded, resolution.orphanDeletes)
     }
 
-    private func popInFlightSave(for recordID: CKRecord.ID, recordType: String) -> InFlightSave? {
-        lock.withLock {
+    private func popInFlightSave(for record: CKRecord) -> InFlightSave? {
+        let recordID = record.recordID, recordType = record.recordType
+        return lock.withLock {
             if recordType == CloudKitRecordCodec.RecordType.attachment {
                 self.inFlightAssetUploads.remove(String(recordID.recordName.dropFirst(4)).lowercased())
                 return nil
             }
-            guard var attempts = self.inFlightSaves[recordID],
-                  let idx = attempts.firstIndex(where: { $0.recordType == recordType }) else {
+            guard let attempt = record[Self.attemptField] as? String,
+                  var attempts = self.inFlightSaves[recordID],
+                  let idx = attempts.firstIndex(where: { $0.recordType == recordType && $0.attempt == attempt }) else {
                 return nil
             }
             let matched = attempts.remove(at: idx)

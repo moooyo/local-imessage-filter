@@ -16,10 +16,15 @@ enum FieldClock {
         return ISO8601Timestamp.string(from: prior.addingTimeInterval(0.001))
     }
 
-    // Wire stamps are UTC, with either second or millisecond precision.
+    // The common UTC wire forms need no date formatter. Normalize offset inputs as instants.
     static func key(_ stamp: String?) -> String {
         guard let stamp else { return "" }
-        return stamp.utf8.count == 20 && stamp.hasSuffix("Z") ? String(stamp.dropLast()) + ".000Z" : stamp
+        if stamp.hasSuffix("Z") {
+            if stamp.utf8.count == 20 { return String(stamp.dropLast()) + ".000Z" }
+            if stamp.utf8.count == 24 { return stamp }
+        }
+        guard let instant = ISO8601Timestamp.date(from: stamp) else { return stamp }
+        return ISO8601Timestamp.string(from: instant)
     }
 
     static func pick<T: Encodable & Equatable>(_ a: T, _ b: T, at left: String?, _ right: String?) -> T {

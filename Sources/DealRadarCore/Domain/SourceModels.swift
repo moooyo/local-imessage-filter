@@ -73,6 +73,7 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
     public var visionCodesJSON: String
     public var assetHashesJSON: String
     public var pendingFactsJSON: String
+    public var dismissedFactIdsJSON: String
     public var createdAt: String
     public var updatedAt: String
 
@@ -94,6 +95,7 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         case visionCodesJSON = "vision_codes_json"
         case assetHashesJSON = "asset_hashes_json"
         case pendingFactsJSON = "pending_facts_json"
+        case dismissedFactIdsJSON = "dismissed_fact_ids_json"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
@@ -116,6 +118,7 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         visionCodes: [VisionCodeRegion] = [],
         assetHashes: [String] = [],
         pendingFacts: [PendingFactItem] = [],
+        dismissedFactIds: [String] = [],
         createdAt: String = ISO8601Timestamp.string(),
         updatedAt: String = ISO8601Timestamp.string()
     ) {
@@ -136,6 +139,7 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         self.visionCodesJSON = CoreJSON.encode(visionCodes)
         self.assetHashesJSON = CoreJSON.encode(assetHashes)
         self.pendingFactsJSON = CoreJSON.encode(pendingFacts)
+        self.dismissedFactIdsJSON = CoreJSON.encode(dismissedFactIds)
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -158,6 +162,11 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
     public var pendingFacts: [PendingFactItem] {
         get { CoreJSON.decode([PendingFactItem].self, from: pendingFactsJSON, default: []) }
         set { pendingFactsJSON = CoreJSON.encode(newValue) }
+    }
+
+    public var dismissedFactIds: [String] {
+        get { CoreJSON.decode([String].self, from: dismissedFactIdsJSON, default: []) }
+        set { dismissedFactIdsJSON = CoreJSON.encode(newValue) }
     }
 }
 

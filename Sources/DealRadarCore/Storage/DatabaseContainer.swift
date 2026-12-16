@@ -1,7 +1,7 @@
 import Foundation
 import GRDB
 
-/// Private GRDB SQLite container (WAL mode, 7 tables, 6 indexes, no App Group).
+/// Private GRDB SQLite container (WAL mode, five synced and three local tables, no App Group).
 /// Supports both on-disk `DatabasePool` for production apps and in-memory `DatabaseQueue` for fast unit tests.
 public final class DatabaseContainer: Sendable {
     public let writer: any DatabaseWriter
@@ -54,11 +54,11 @@ public final class DatabaseContainer: Sendable {
         try writer.backup(to: dest)
     }
 
-    // MARK: - v1 Clean-Slate 7-Table Schema
+    // MARK: - v1 Clean-Slate Schema
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
-        migrator.registerMigration("v1_clean_7_tables") { db in
+        migrator.registerMigration("v1_source_results") { db in
             try db.execute(sql: """
                 -- 1. [Mac local] Authorized inputs, host-assigned B#/QR# anchors, revisioning, bounded attachment retries & dual-lane status
                 CREATE TABLE sources (
@@ -79,6 +79,7 @@ public final class DatabaseContainer: Sendable {
                     vision_codes_json         TEXT NOT NULL DEFAULT '[]',
                     asset_hashes_json         TEXT NOT NULL DEFAULT '[]',
                     pending_facts_json        TEXT NOT NULL DEFAULT '[]',
+                    dismissed_fact_ids_json   TEXT NOT NULL DEFAULT '[]',
                     created_at                TEXT NOT NULL,
                     updated_at                TEXT NOT NULL,
                     UNIQUE(stream_key, upstream_id)
@@ -128,6 +129,15 @@ public final class DatabaseContainer: Sendable {
                 );
                 CREATE INDEX idx_offers_feed ON offers(deleted_at, category, published_at DESC);
                 CREATE INDEX idx_offers_issuer ON offers(deleted_at, canonical_issuer);
+
+                -- Local ownership of individual discovery outputs, not a synced deletion journal.
+                -- A null owner retires this exact result for the lifetime of its source.
+                CREATE TABLE discovery_results (
+                    result_id TEXT PRIMARY KEY NOT NULL,
+                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    offer_id TEXT REFERENCES offers(id) ON DELETE SET NULL
+                );
+                CREATE INDEX idx_discovery_owner ON discovery_results(offer_id, source_id);
 
                 -- 3. [Synced] Personal catalog (cards, accounts, memberships & regions)
                 CREATE TABLE holdings (
@@ -278,6 +288,16 @@ public struct PendingCKDelete: Codable, Hashable, Sendable {
 }
 
 public enum LocalKVStore {
+    static func queueAssets(_ refs: [AttachmentRef], in db: Database, now: String) throws {
+        guard !refs.isEmpty else { return }
+        let existing = try readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
+        var seen = Set(existing)
+        let additions = refs.map(\.filename).filter { seen.insert($0).inserted }
+        if !additions.isEmpty {
+            try writeCodable(existing + additions, key: LocalKVKey.pendingAssetUploads, in: db, now: now)
+        }
+    }
+
     public static func appendPendingCKDeletes(_ deletes: [PendingCKDelete], in db: Database, now: String = ISO8601Timestamp.string()) throws {
         guard !deletes.isEmpty else { return }
         var existing = try readCodable([PendingCKDelete].self, key: LocalKVKey.pendingCKDeletes, in: db) ?? []

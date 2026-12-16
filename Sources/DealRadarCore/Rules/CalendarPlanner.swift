@@ -193,8 +193,7 @@ public enum CalendarPlanner {
 
         for ent in entitlements {
             guard seenEntitlementIDs.insert(ent.id).inserted else { continue }
-            guard ent.deletedAt == nil, ent.family == .pointsMilesAccount else { continue }
-            guard ent.state == .available || ent.state == .claimable else { continue }
+            guard isActiveExpirableEntitlement(ent), isAirlineValidityAccount(ent) else { continue }
 
             let meta = ent.airlineMetadata
             guard !meta.sessionNeedsReauth else { continue }
@@ -359,77 +358,101 @@ public enum CalendarPlanner {
             let pBounds = periodBounds(for: part.periodKey)
             let offerValidity = offer.deadline.flatMap(parseDeadline)
             let remindersEnabled = (part.reminderLevel != .off)
+            let govTZ = planning?.dropSchedule.flatMap { TimeZone(identifier: $0.timezone) }
+                ?? TimeZone(identifier: "Asia/Shanghai")!
 
             // 1. Enrollment window (independent from timed drops; never created for .auto or .none)
-            var deadlines = planning?.additionalEnrollmentDeadlines ?? []
-            if let first = planning?.enrollmentDeadline { deadlines.append(first) }
-            if deadlines.isEmpty, let deadline = offer.deadline { deadlines.append(deadline) }
+            var rawDeadlines = planning?.additionalEnrollmentDeadlines ?? []
+            if let first = planning?.enrollmentDeadline { rawDeadlines.append(first) }
+            if rawDeadlines.isEmpty, let deadline = offer.deadline { rawDeadlines.append(deadline) }
             if planning?.enrollmentMode == .auto || planning?.enrollmentMode == EnrollmentMode.none {
-                deadlines.removeAll()
+                rawDeadlines.removeAll()
             }
-            var emitted: Set<String> = []
-            for deadlineStr in deadlines {
+
+            // Filter by period bounds & offer validity and deduplicate before determining whether
+            // this period has multiple independent enrollment windows.
+            var seenSlotKeys: Set<String> = []
+            var validSlots: [(civil: CivilDate, exact: Date?, slotKey: String, tzID: String)] = []
+            for deadlineStr in rawDeadlines {
                 guard let parsed = parseDeadline(deadlineStr) else { continue }
-                let enrollmentSlot: (civil: CivilDate, exact: Date?, slotKey: String, tzID: String)?
+                let slot: (civil: CivilDate, exact: Date?, slotKey: String, tzID: String)
                 switch parsed {
-                case .dateOnly(let civil) where civil >= startCivil && civil <= endCivil:
-                    enrollmentSlot = (civil, nil, OccurrenceIdentity.dateSlotKey(civil), localTimeZone.identifier)
-                case .timed(let instant) where instant >= startDate && instant <= endDate:
+                case .dateOnly(let civil):
+                    slot = (civil, nil, OccurrenceIdentity.dateSlotKey(civil), localTimeZone.identifier)
+                case .timed(let instant):
                     // A timed slot has the same key on both devices, even when the viewer travels.
-                    let govTZ = planning?.dropSchedule.flatMap { TimeZone(identifier: $0.timezone) }
-                        ?? TimeZone(identifier: "Asia/Shanghai")!
                     let parts = dateComponents(of: instant, in: govTZ)
-                    enrollmentSlot = (
+                    slot = (
                         parts.civil,
                         instant,
                         OccurrenceIdentity.timedSlotKey(parts.civil, hour: parts.hour, minute: parts.minute),
                         govTZ.identifier
                     )
-                default:
-                    enrollmentSlot = nil
                 }
 
-                if let slot = enrollmentSlot {
-                    if let pBounds, slot.civil < pBounds.start || slot.civil > pBounds.end { continue }
-                    if case .dateOnly(let last) = offerValidity, slot.civil > last { continue }
-                    if case .timed(let last) = offerValidity, let exact = slot.exact, exact > last { continue }
-                    guard emitted.insert(slot.slotKey).inserted else { continue }
-                    let identity = OccurrenceIdentity(
-                        participationID: part.id,
-                        offerID: offer.id,
-                        periodKey: part.periodKey,
-                        kind: .enrollmentWindow,
-                        slotKey: slot.slotKey
-                    )
-                    let fallback: EnrollmentState = deadlines.count > 1 ? .notEnrolled : part.enrollmentState
-                    let occState = part.occurrenceState(for: identity)?.status ?? fallback
-                    if includeInactiveStates || (occState != .skipped && occState != .enrolled) {
-                        results.append(
-                            TrackedOccurrence(
-                                identity: identity,
-                                offerID: offer.id,
-                                participationID: part.id,
-                                periodKey: part.periodKey,
-                                issuer: offer.issuer,
-                                offerTitle: offer.title,
-                                localDate: slot.civil,
-                                exactTime: slot.exact,
-                                governingTimeZoneID: slot.tzID,
-                                effectiveState: occState,
-                                isMustGrabEligible: false,
-                                remindersEnabled: remindersEnabled,
-                                reminderLevel: part.reminderLevel,
-                                requiresFitVerification: requiresFitVerification,
-                                label: requiresFitVerification ? "核对报名截止" : "报名截止"
-                            )
-                        )
+                if let pBounds, slot.civil < pBounds.start || slot.civil > pBounds.end { continue }
+                if let offerValidity {
+                    switch offerValidity {
+                    case .dateOnly(let last):
+                        if slot.civil > last { continue }
+                    case .timed(let last):
+                        if let exact = slot.exact {
+                            if exact > last { continue }
+                        } else if slot.civil > civilDate(of: last, in: govTZ) {
+                            continue
+                        }
                     }
+                }
+                guard seenSlotKeys.insert(slot.slotKey).inserted else { continue }
+                validSlots.append(slot)
+            }
+
+            let enrollmentFallback: EnrollmentState = validSlots.count > 1 ? .notEnrolled : part.enrollmentState
+            for slot in validSlots {
+                if let exact = slot.exact {
+                    guard exact >= startDate && exact <= endDate else { continue }
+                } else {
+                    if case .timed(let last) = offerValidity, last < startDate { continue }
+                    guard slot.civil >= startCivil && slot.civil <= endCivil else { continue }
+                }
+                let identity = OccurrenceIdentity(
+                    participationID: part.id,
+                    offerID: offer.id,
+                    periodKey: part.periodKey,
+                    kind: .enrollmentWindow,
+                    slotKey: slot.slotKey
+                )
+                let occState = part.occurrenceState(for: identity)?.status ?? enrollmentFallback
+                if includeInactiveStates || (occState != .skipped && occState != .enrolled && occState != .stopped) {
+                    results.append(
+                        TrackedOccurrence(
+                            identity: identity,
+                            offerID: offer.id,
+                            participationID: part.id,
+                            periodKey: part.periodKey,
+                            issuer: offer.issuer,
+                            offerTitle: offer.title,
+                            localDate: slot.civil,
+                            exactTime: slot.exact,
+                            governingTimeZoneID: slot.tzID,
+                            effectiveState: occState,
+                            isMustGrabEligible: false,
+                            remindersEnabled: remindersEnabled,
+                            reminderLevel: part.reminderLevel,
+                            requiresFitVerification: requiresFitVerification,
+                            label: requiresFitVerification ? "核对报名截止" : "报名截止"
+                        )
+                    )
                 }
             }
 
             // 2. Timed drops (strictly bounded by period, offer validity, confirmed quota, and per-occurrence state)
             if let drop = planning?.dropSchedule {
-                let quotaExhausted = planning?.periodQuota.map { part.quotaUseIds.count >= $0.count } ?? false
+                let quotaExhausted = isQuotaExhausted(
+                    for: part,
+                    quota: planning?.periodQuota,
+                    participations: participations
+                )
                 if !quotaExhausted || includeInactiveStates {
                     let openings = expandDropOpenings(
                         drop,
@@ -446,10 +469,16 @@ public enum CalendarPlanner {
                             kind: .timedDrop,
                             slotKey: OccurrenceIdentity.timedSlotKey(opening.civil, hour: opening.hour, minute: opening.minute)
                         )
-                        let occState: EnrollmentState = quotaExhausted
-                            ? .skipped
-                            : (part.occurrenceState(for: identity)?.status ?? .notEnrolled)
-                        if includeInactiveStates || (occState != .skipped && occState != .enrolled) {
+                        let recordedState = part.occurrenceState(for: identity)?.status
+                        let occState: EnrollmentState
+                        if let recordedState, recordedState != .notEnrolled {
+                            occState = recordedState
+                        } else if quotaExhausted {
+                            occState = .skipped
+                        } else {
+                            occState = recordedState ?? .notEnrolled
+                        }
+                        if includeInactiveStates || (occState != .skipped && occState != .enrolled && occState != .stopped) {
                             results.append(
                                 TrackedOccurrence(
                                     identity: identity,
@@ -496,7 +525,10 @@ public enum CalendarPlanner {
         for ent in entitlements {
             guard seenIDs.insert(ent.id).inserted, ent.deletedAt == nil else { continue }
 
-            if (ent.state == .available || ent.state == .claimable),
+            // Airline / points-miles accounts project validity exclusively through `planAirlineValidityEvents`
+            // from verified expiry batches and qualification cutoffs, never from account-level `expiresAt`.
+            if isActiveExpirableEntitlement(ent),
+               !isAirlineValidityAccount(ent),
                let expStr = ent.expiresAt,
                let parsed = parseDeadline(expStr) {
                 if let bal = BalanceCalculator.remainingBalance(from: ent.logs), bal.minorUnits <= 0 {
@@ -586,10 +618,15 @@ public enum CalendarPlanner {
         to endCivil: CivilDate,
         localTimeZone: TimeZone = .current
     ) -> [CalendarEvent] {
-        guard let startInstant = startCivil.date(in: localTimeZone.identifier, hour: 0, minute: 0),
-              let endInstant = endCivil.addingDays(1).date(in: localTimeZone.identifier, hour: 0, minute: 0)?.addingTimeInterval(-1) else {
+        guard startCivil <= endCivil,
+              let rawStart = startCivil.date(in: localTimeZone.identifier, hour: 0, minute: 0),
+              let rawEnd = endCivil.addingDays(1).date(in: localTimeZone.identifier, hour: 0, minute: 0) else {
             return []
         }
+        // Pad the UTC search window by 2 days on both sides so occurrences whose governing calendar date
+        // lies in [startCivil, endCivil] are never clipped by cross-timezone offsets.
+        let startInstant = rawStart.addingTimeInterval(-2 * 86_400)
+        let endInstant = rawEnd.addingTimeInterval(2 * 86_400)
 
         var events: [CalendarEvent] = []
 
@@ -605,7 +642,7 @@ public enum CalendarPlanner {
             includeInactiveStates: true
         )
         for occ in occurrences where occ.localDate >= startCivil && occ.localDate <= endCivil {
-            guard occ.effectiveState != .skipped else { continue }
+            guard occ.effectiveState != .skipped && occ.effectiveState != .stopped else { continue }
             events.append(
                 CalendarEvent(
                     identity: .trackedOccurrence(occ.identity),
@@ -755,7 +792,7 @@ public enum CalendarPlanner {
                         case .timed(let deadline):
                             rawFire = deadline.addingTimeInterval(TimeInterval(daysAfter) * 86_400)
                         }
-                        guard let fire = rawFire, fire > now, fire <= horizonEnd else { continue }
+                        guard let fire = rawFire else { continue }
                         guard let finalFire = adjustOrdinaryReminderForQuietHours(
                             fireDate: fire,
                             deadline: nil,
@@ -924,11 +961,23 @@ public enum CalendarPlanner {
                 guard let offer = offerByID[part.offerId] else { continue }
                 guard !isCampaignExplicitlyStopped(offer) else { continue }
 
+                let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
+                if fitStatus == .ineligible && part.enrollmentState != .enrolled {
+                    continue
+                }
+
                 let existingRuleFires = ruleFireDatesByParticipation[part.id] ?? []
-                for pr in part.personalReminders where pr.isActive {
+                var emittedPersonalFires: [Date] = []
+                let activePersonalReminders = part.personalReminders
+                    .filter(\.isActive)
+                    .sorted { lhs, rhs in
+                        let left = FieldClock.key(lhs.fireAt), right = FieldClock.key(rhs.fireAt)
+                        if left != right { return left < right }
+                        return lhs.id < rhs.id
+                    }
+                for pr in activePersonalReminders {
                     guard let rawFire = ISO8601Timestamp.date(from: pr.fireAt),
-                          PersonalReminderTime.isValidFutureInstant(fireDate: rawFire, now: now, timeZoneIdentifier: pr.timeZone),
-                          rawFire <= horizonEnd else {
+                          TimeZone(identifier: pr.timeZone) != nil else {
                         continue
                     }
                     let occID = OccurrenceIdentity(
@@ -941,18 +990,25 @@ public enum CalendarPlanner {
                     if let st = part.occurrenceState(for: occID)?.status, st == .skipped || st == .enrolled {
                         continue
                     }
-                    // Deduplicate cleanly when a Mac rule-based reminder already covers this instant (within 10 minutes)
-                    if existingRuleFires.contains(where: { abs($0.timeIntervalSince(rawFire)) <= 600 }) {
-                        continue
-                    }
                     guard let finalFire = adjustOrdinaryReminderForQuietHours(
                         fireDate: rawFire,
                         deadline: nil,
                         profile: profile,
                         localTimeZone: localTimeZone
-                    ), finalFire > now, finalFire <= horizonEnd else {
+                    ),
+                    PersonalReminderTime.isValidFutureInstant(fireDate: finalFire, now: now, timeZoneIdentifier: pr.timeZone),
+                    finalFire <= horizonEnd else {
                         continue
                     }
+                    // Deduplicate against final (post-quiet-hour) rule fire times within 10 minutes
+                    // and against colliding deferred personal reminders on the same participation.
+                    if existingRuleFires.contains(where: { abs($0.timeIntervalSince(finalFire)) <= 600 }) {
+                        continue
+                    }
+                    if emittedPersonalFires.contains(where: { $0 == finalFire }) {
+                        continue
+                    }
+                    emittedPersonalFires.append(finalFire)
                     reminders.append(
                         ScheduledReminder(
                             stableID: "\(occID.stableID):at",
@@ -1011,7 +1067,91 @@ public enum CalendarPlanner {
         }
     }
 
-    // MARK: - Internal Helpers (Shared with PendingActionPlanner)
+    // MARK: - Internal Helpers (Shared with PendingActionPlanner & WalletRepository)
+
+    static func isAirlineValidityAccount(_ entitlement: EntitlementRecord) -> Bool {
+        entitlement.family == .pointsMilesAccount
+    }
+
+    static func isActiveExpirableEntitlement(_ entitlement: EntitlementRecord) -> Bool {
+        entitlement.deletedAt == nil && (entitlement.state == .available || entitlement.state == .claimable)
+    }
+
+    /// Counts distinct confirmed quota uses across all participations relevant to `quota.period`
+    /// within the same `(offerId, subjectHoldingId)` scope as `participation`.
+    static func quotaUseCount(
+        for participation: ParticipationRecord,
+        quota: PeriodQuota,
+        participations: [ParticipationRecord]
+    ) -> Int {
+        var usedIDs = Set(participation.quotaUseIds)
+        for other in participations where other.id != participation.id {
+            guard other.offerId == participation.offerId,
+                  other.subjectHoldingId == participation.subjectHoldingId,
+                  isParticipation(other, inQuotaScopeOf: participation, period: quota.period) else {
+                continue
+            }
+            usedIDs.formUnion(other.quotaUseIds)
+        }
+        return usedIDs.count
+    }
+
+    /// Returns `true` when `quota` is exhausted for `participation` across all relevant `participations`.
+    static func isQuotaExhausted(
+        for participation: ParticipationRecord,
+        quota: PeriodQuota?,
+        participations: [ParticipationRecord]
+    ) -> Bool {
+        guard let quota else { return false }
+        return quotaUseCount(for: participation, quota: quota, participations: participations) >= max(0, quota.count)
+    }
+
+    private static func isParticipation(
+        _ other: ParticipationRecord,
+        inQuotaScopeOf target: ParticipationRecord,
+        period: QuotaPeriod
+    ) -> Bool {
+        switch period {
+        case .total:
+            return true
+        case .yearly:
+            guard let targetBounds = periodBounds(for: target.periodKey),
+                  let otherBounds = periodBounds(for: other.periodKey),
+                  targetBounds.start.year == targetBounds.end.year,
+                  otherBounds.start.year == otherBounds.end.year else {
+                return other.periodKey == target.periodKey
+            }
+            return otherBounds.start.year == targetBounds.start.year
+        case .quarterly:
+            guard let targetBounds = periodBounds(for: target.periodKey),
+                  let otherBounds = periodBounds(for: other.periodKey),
+                  targetBounds.start.year == targetBounds.end.year,
+                  otherBounds.start.year == otherBounds.end.year else {
+                return other.periodKey == target.periodKey
+            }
+            let targetStartQ = (targetBounds.start.month - 1) / 3
+            let targetEndQ = (targetBounds.end.month - 1) / 3
+            let otherStartQ = (otherBounds.start.month - 1) / 3
+            let otherEndQ = (otherBounds.end.month - 1) / 3
+            guard targetStartQ == targetEndQ, otherStartQ == otherEndQ else {
+                return other.periodKey == target.periodKey
+            }
+            return otherBounds.start.year == targetBounds.start.year && otherStartQ == targetStartQ
+        case .monthly:
+            guard let targetBounds = periodBounds(for: target.periodKey),
+                  let otherBounds = periodBounds(for: other.periodKey),
+                  targetBounds.start.year == targetBounds.end.year,
+                  targetBounds.start.month == targetBounds.end.month,
+                  otherBounds.start.year == otherBounds.end.year,
+                  otherBounds.start.month == otherBounds.end.month else {
+                return other.periodKey == target.periodKey
+            }
+            return otherBounds.start.year == targetBounds.start.year
+                && otherBounds.start.month == targetBounds.start.month
+        case .weekly, .daily:
+            return other.periodKey == target.periodKey
+        }
+    }
 
     /// Returns `true` when the user explicitly stopped tracking the campaign (`trackedAt` cleared
     /// with a recorded `user_field_ts_json["tracked_at"]` timestamp). Direct test fixtures with an
@@ -1130,8 +1270,7 @@ public enum CalendarPlanner {
 
         for (label, daysBefore) in dayLeads {
             let reminderDate = localDate.addingDays(-daysBefore)
-            guard let rawFire = reminderDate.date(in: localTimeZone.identifier, hour: daytimeHour, minute: 0),
-                  rawFire > now, rawFire <= horizonEnd else {
+            guard let rawFire = reminderDate.date(in: localTimeZone.identifier, hour: daytimeHour, minute: 0) else {
                 continue
             }
             guard let finalFire = adjustOrdinaryReminderForQuietHours(
@@ -1184,7 +1323,6 @@ public enum CalendarPlanner {
         var out: [ScheduledReminder] = []
         for (label, offset) in leads {
             let rawFire = deadline.addingTimeInterval(-offset)
-            guard rawFire > now && rawFire <= horizonEnd else { continue }
             let finalFire: Date?
             if isMustGrab {
                 finalFire = rawFire
@@ -1298,8 +1436,8 @@ public enum CalendarPlanner {
     /// - `must_grab` runs on schedule even during quiet hours.
     /// - Ordinary timed drops outside quiet hours run on schedule.
     /// - Ordinary timed drops inside quiet hours defer to `quietEnd` if still before `opening`;
-    ///   otherwise schedule ONCE before quiet hours start (`quietStart - 10m`, or `quietStart - 1m` if still before `quietStart`);
-    ///   if quiet hours have already started (`now >= quietStart`), skip silently.
+    ///   otherwise schedule ONCE before quiet hours start (`quietStart - 10m`);
+    ///   if that pre-quiet moment has already passed, skip silently.
     private static func adjustTimedDropForQuietHours(
         rawFireDate: Date,
         opening: Date,
@@ -1323,19 +1461,10 @@ public enum CalendarPlanner {
             return window.end
         }
 
-        // 2) Cannot defer in time: notify ONCE before quiet hours if known in advance; skip silently if already past!
-        guard now < window.start else {
-            return nil
-        }
-        let idealPreQuiet = window.start.addingTimeInterval(-600) // 10 minutes before quiet hours start
-        if idealPreQuiet > now {
-            return idealPreQuiet
-        }
-        let fallbackPreQuiet = window.start.addingTimeInterval(-60) // 1 minute before quiet hours start
-        if fallbackPreQuiet > now {
-            return fallbackPreQuiet
-        }
-        return nil
+        // 2) Cannot defer in time: notify ONCE at the deterministic pre-quiet instant (`quietStart - 10m`)
+        // when still in the future; skip silently once that pre-quiet moment has passed.
+        let preQuietFire = window.start.addingTimeInterval(-600)
+        return preQuietFire > now ? preQuietFire : nil
     }
 
     // MARK: - Drop Opening Expansion (Strict No-Fabrication & Period/Validity Bounding)
@@ -1363,7 +1492,7 @@ public enum CalendarPlanner {
         var results: [DropOpening] = []
 
         func isWithinBounds(civil: CivilDate, instant: Date) -> Bool {
-            guard instant > start && instant <= end else { return false }
+            guard instant >= start && instant <= end else { return false }
             if let pBounds = periodBounds {
                 guard civil >= pBounds.start && civil <= pBounds.end else { return false }
             }
