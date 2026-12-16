@@ -609,7 +609,7 @@ struct RewardLifecycleAllocationTests {
         _ = try wallet.grantEntitlements([lateClaimForUsed], now: t2)
         let reloadedUsed = try #require(try wallet.fetchEntitlement(id: "used-v"))
         #expect(reloadedUsed.state == .used)
-        #expect(reloadedUsed.userFieldTimestamps["state"] != nil)
+        #expect(reloadedUsed.isFieldLocked("state"))
         #expect(try wallet.fetchEntitlement(id: "late-for-used")?.state == .fulfilled)
 
         // 4. User-locked .claimable is never auto-closed; user-locked .fulfilled preserves link and consumes fulfiller capacity.
@@ -618,7 +618,7 @@ struct RewardLifecycleAllocationTests {
             valueDisplay: "¥30", linkedOfferId: offer.id, periodKey: "2027-04",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 3000, amountUnit: .cny),
             state: .claimable, createdAt: t0,
-            userFieldTs: ["state": t0]
+            lockedFields: ["state"]
         )
         let deliverForLocked = EntitlementRecord(
             id: "deliver-locked", family: .voucherInstance, issuer: "招行", title: "Coffee",
@@ -641,7 +641,7 @@ struct RewardLifecycleAllocationTests {
             valueDisplay: "¥40", linkedOfferId: offer.id, periodKey: "2027-05",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 4000, amountUnit: .cny, fulfilledByIds: ["deliver-cap"]),
             state: .fulfilled, createdAt: t0,
-            userFieldTs: ["state": t1]
+            lockedFields: ["state"]
         )
         let extraClaim = EntitlementRecord(
             id: "extra-claim", family: .recurringClaimRight, issuer: "招行", title: "Coffee",

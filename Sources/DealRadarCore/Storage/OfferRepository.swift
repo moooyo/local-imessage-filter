@@ -481,13 +481,11 @@ public final class OfferRepository: Sendable {
             func apply<T: Equatable>(_ value: T?, _ key: String, _ path: WritableKeyPath<OfferRecord, T>) throws {
                 guard let value else { return }
                 if base.id != offer.id || base[keyPath: path] != offer[keyPath: path]
-                    || base.userFieldTimestamps[key] != ts[key]
-                    || base.userFieldTimestamps["unlock:" + key] != ts["unlock:" + key] {
+                    || base.userFieldTimestamps[key] != ts[key] {
                     throw WriteConflict.stale(key)
                 }
                 offer[keyPath: path] = value
-                let unlock = ts.removeValue(forKey: "unlock:" + key)
-                ts[key] = FieldClock.next(now, after: ts[key] ?? unlock)
+                ts[key] = FieldClock.next(now, after: ts[key])
             }
             let previousIssuer = offer.issuer
             try apply(patch.issuer, "issuer", \.issuer)
@@ -533,8 +531,7 @@ public final class OfferRepository: Sendable {
                 throw WriteConflict.stale(fieldKey)
             }
             guard ["issuer", "provider_keys_json", "title", "benefit", "category", "audience", "cadence", "deadline", "path", "planning_json"].contains(fieldKey),
-                  let lock = ts.removeValue(forKey: fieldKey) else { return offer }
-            ts["unlock:" + fieldKey] = FieldClock.next(now, after: lock)
+                  ts.removeValue(forKey: fieldKey) != nil else { return offer }
             offer.userFieldTimestamps = ts
             try offer.update(db)
             return offer
@@ -542,14 +539,16 @@ public final class OfferRepository: Sendable {
     }
 
     private func editUserField(
-        _ id: String, key: String, now: String, edit: (inout OfferRecord) throws -> Void
+        _ id: String, key: String?, now: String, edit: (inout OfferRecord) throws -> Void
     ) throws -> OfferRecord {
         try db.write { db in
             var offer = try Self.activeOffer(id, in: db)
             try edit(&offer)
-            var stamps = offer.userFieldTimestamps
-            stamps[key] = FieldClock.next(now, after: stamps[key])
-            offer.userFieldTimestamps = stamps
+            if let key {
+                var stamps = offer.userFieldTimestamps
+                stamps[key] = FieldClock.next(now, after: stamps[key])
+                offer.userFieldTimestamps = stamps
+            }
             try offer.update(db)
             return offer
         }
@@ -557,7 +556,7 @@ public final class OfferRepository: Sendable {
 
     @discardableResult
     public func updateUserNotes(offerId: String, notes: String?, basedOn base: OfferRecord, now: String = ISO8601Timestamp.string()) throws -> OfferRecord {
-        try editUserField(offerId, key: "user_notes", now: now) { offer in
+        try editUserField(offerId, key: nil, now: now) { offer in
             guard base.id == offer.id, base.userNotes == offer.userNotes else { throw WriteConflict.stale("user_notes") }
             offer.userNotes = notes
         }
@@ -580,7 +579,7 @@ public final class OfferRepository: Sendable {
 
     @discardableResult
     public func setFitOverride(offerId: String, override: FitOverride?, now: String = ISO8601Timestamp.string()) throws -> OfferRecord {
-        try editUserField(offerId, key: "fit_override", now: now) { $0.fitOverride = override }
+        try editUserField(offerId, key: nil, now: now) { $0.fitOverride = override }
     }
 
     @discardableResult
@@ -801,46 +800,49 @@ public final class OfferRepository: Sendable {
             _ path: WritableKeyPath<OfferRecord, T>,
             display: (OfferRecord) -> String?
         ) {
-            let unlockKey = "unlock:" + key
             switch (target.isFieldProtected(key), absorbed.isFieldProtected(key)) {
             case (true, true):
-                mergedTS.removeValue(forKey: unlockKey)
                 if target[keyPath: path] == absorbed[keyPath: path] {
                     keepLatestStamp(key)
                 } else {
                     resolveConflict(key, path, display: display)
                 }
             case (true, false):
-                mergedTS.removeValue(forKey: unlockKey)
                 mergedTS[key] = aTS[key]
             case (false, true):
-                mergedTS.removeValue(forKey: unlockKey)
                 target[keyPath: path] = absorbed[keyPath: path]
                 mergedTS[key] = advanceStamp(key)
             case (false, false):
-                keepLatestStamp(unlockKey)
+                break
             }
         }
 
         func reconcileOptionalDecision<T: Equatable>(
             _ key: String,
             _ path: WritableKeyPath<OfferRecord, T?>,
-            stampTargetOnlyWhenTimestamped: Bool = false,
+            trackLock: Bool = false,
             display: (OfferRecord) -> String?
         ) {
             let aVal = target[keyPath: path]
             let bVal = absorbed[keyPath: path]
             if aVal == bVal {
-                keepLatestStamp(key)
+                if trackLock { keepLatestStamp(key) }
             } else if aVal != nil && bVal == nil {
-                if !stampTargetOnlyWhenTimestamped || aTS[key] != nil || bTS[key] != nil {
+                if trackLock && (aTS[key] != nil || bTS[key] != nil) {
                     mergedTS[key] = advanceStamp(key)
                 }
             } else if aVal == nil && bVal != nil {
                 target[keyPath: path] = bVal
-                mergedTS[key] = advanceStamp(key)
+                if trackLock { mergedTS[key] = advanceStamp(key) }
+            } else if let picked = resolution?.fieldChoices[key] {
+                if picked == .keepAbsorbed { target[keyPath: path] = bVal }
+                if trackLock { mergedTS[key] = advanceStamp(key) }
             } else {
-                resolveConflict(key, path, display: display)
+                conflicts.append(OfferMergeConflict(
+                    field: key,
+                    targetValue: display(target),
+                    absorbedValue: display(absorbed)
+                ))
             }
         }
 
@@ -867,7 +869,7 @@ public final class OfferRepository: Sendable {
         reconcileLockedField("cadence", \.cadence) { $0.cadence }
         reconcileLockedField("path", \.path) { $0.path }
 
-        reconcileOptionalDecision("planning_json", \.planningRules, stampTargetOnlyWhenTimestamped: true) { $0.planningJSON }
+        reconcileOptionalDecision("planning_json", \.planningRules, trackLock: true) { $0.planningJSON }
 
         // Personal notes: distinct non-empty notes across two offers require explicit resolution via `resolution.userNotes`.
         let aTrim = target.userNotes?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -875,12 +877,11 @@ public final class OfferRepository: Sendable {
         let aHasNote = (aTrim?.isEmpty == false)
         let bHasNote = (bTrim?.isEmpty == false)
         if !aHasNote && !bHasNote {
-            keepLatestStamp("user_notes")
+            // Both empty.
         } else if !aHasNote && bHasNote {
             target.userNotes = absorbed.userNotes
-            mergedTS["user_notes"] = advanceStamp("user_notes")
         } else if !bHasNote || aTrim == bTrim {
-            mergedTS["user_notes"] = advanceStamp("user_notes")
+            // Keep target note.
         } else if let notesChoice = resolution?.userNotes {
             switch notesChoice {
             case .keepTarget: break
@@ -888,7 +889,6 @@ public final class OfferRepository: Sendable {
             case .combine(let separator): target.userNotes = "\(aTrim!)\(separator)\(bTrim!)"
             case .custom(let custom): target.userNotes = custom
             }
-            mergedTS["user_notes"] = advanceStamp("user_notes")
         } else {
             conflicts.append(OfferMergeConflict(
                 field: "user_notes",
@@ -1733,13 +1733,9 @@ public final class OfferRepository: Sendable {
         try db.write { db in
             var offer = try Self.activeOffer(offerId, in: db)
             offer.deletedAt = now
-            var ts = offer.userFieldTimestamps
-            let stamp = FieldClock.next(now, after: ts["deleted_at"])
-            ts["deleted_at"] = stamp
-            offer.userFieldTimestamps = ts
             try offer.update(db)
             return OfferDeletionUndo(offerID: offerId, expiresAt: Date().addingTimeInterval(undoTTLSeconds),
-                                     deletionStamp: stamp, scope: undoScope)
+                                     deletionStamp: now, scope: undoScope)
         }
     }
 
@@ -1758,14 +1754,11 @@ public final class OfferRepository: Sendable {
             guard var offer = try OfferRecord.fetchOne(db, key: offerId) else {
                 throw OfferRepositoryError.offerNotFound(offerId)
             }
-            if let expectedDeletion, expectedDeletion != offer.userFieldTimestamps["deleted_at"] {
+            if let expectedDeletion, expectedDeletion != offer.deletedAt {
                 throw WriteConflict.stale("deleted_at")
             }
             guard offer.deletedAt != nil else { throw WriteConflict.inactive }
             offer.deletedAt = nil
-            var ts = offer.userFieldTimestamps
-            ts["deleted_at"] = FieldClock.next(now, after: ts["deleted_at"])
-            offer.userFieldTimestamps = ts
             try offer.update(db)
             return offer
         }
@@ -1810,7 +1803,7 @@ extension OfferRecord {
         let current = userFieldTimestamps, previous = base.userFieldTimestamps
         // A lock can change the proposed result without changing the text being reviewed.
         guard ["title", "benefit", "deadline", "cadence", "path", "audience", "category", "provider_keys_json"].allSatisfy({
-            current[$0] == previous[$0] && current["unlock:" + $0] == previous["unlock:" + $0]
+            current[$0] == previous[$0]
         }) else { return false }
         return deletedAt == nil && base.deletedAt == nil && issuer == base.issuer && title == base.title
             && benefit == base.benefit && category == base.category && audience == base.audience

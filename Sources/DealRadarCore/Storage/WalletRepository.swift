@@ -163,21 +163,16 @@ public final class WalletRepository: Sendable {
     ) throws {
         var members = Set(item.linkedHoldingIds)
         guard linked || members.contains(holdingId) else { return }
-        if linked { members.insert(holdingId) } else { members.remove(holdingId) }
-        let key = "link:" + holdingId
+        if linked {
+            members.insert(holdingId)
+            item.unlinkedHoldingIds.removeAll { $0 == holdingId }
+        } else {
+            members.remove(holdingId)
+            item.unlinkedHoldingIds.append(holdingId)
+        }
         item.linkedHoldingIds = members.sorted()
-        item.userFieldTimestamps[key] = FieldClock.next(now, after: item.userFieldTimestamps[key])
         if item.family == .allowancePool {
             item.allowancePoolEligibility = .limitedToLinkedHoldings
-            if linked {
-                item.userFieldTimestamps["allowance_eligibility"] = FieldClock.next(
-                    now,
-                    after: FieldClock.latest(
-                        item.userFieldTimestamps["allowance_eligibility"],
-                        item.userFieldTimestamps[key]
-                    )
-                )
-            }
         }
         try item.update(db)
     }
@@ -1085,7 +1080,7 @@ public final class WalletRepository: Sendable {
         to existing: EntitlementRecord,
         in db: Database
     ) throws -> CredentialMatch {
-        guard existing.userFieldTimestamps["credential_code"] == nil,
+        guard !existing.isFieldLocked("credential_code"),
               nonEmpty(existing.credentialCode) == nil,
               let code = nonEmpty(incoming.credentialCode) else {
             return .none
@@ -1102,10 +1097,9 @@ public final class WalletRepository: Sendable {
         if target.linkedParticipationId == nil { target.linkedParticipationId = nonEmpty(incoming.linkedParticipationId) }
         if target.periodKey == nil { target.periodKey = nonEmpty(incoming.periodKey) }
         if target.linkedHoldingIds.isEmpty, !incoming.linkedHoldingIds.isEmpty {
-            let hasHistoricalLinks = target.userFieldTimestamps.keys.contains { $0.hasPrefix("link:") }
+            let hasHistoricalLinks = !target.unlinkedHoldingIds.isEmpty
             let poolScopeLocked = target.family == .allowancePool
-                && (target.userFieldTimestamps["allowance_eligibility"] != nil
-                    || target.rewardMetadata.allowanceEligibility != nil)
+                && target.rewardMetadata.allowanceEligibility != nil
             if !hasHistoricalLinks && !poolScopeLocked {
                 let unblocked = incoming.linkedHoldingIds.compactMap(nonEmpty)
                 if !unblocked.isEmpty {
@@ -1121,7 +1115,7 @@ public final class WalletRepository: Sendable {
                let minor = incMeta.amountMinorUnits, let unit = incMeta.amountUnit {
                 meta.amountMinorUnits = minor
                 meta.amountUnit = unit
-                if target.userFieldTimestamps["value_display"] == nil {
+                if !target.isFieldLocked("value_display") {
                     target.valueDisplay = ScaledQuantity(minorUnits: minor, unit: unit).formattedString
                 }
             }
@@ -1259,13 +1253,13 @@ public final class WalletRepository: Sendable {
                     expiriesByCode: [code: [expiry]]
                 )
             }
-        } else if existing.userFieldTimestamps["expires_at"] == nil, existing.storedExpiry == nil {
+        } else if !existing.isFieldLocked("expires_at"), existing.storedExpiry == nil {
             existing.storedExpiry = incoming.storedExpiry
         }
-        if existing.userFieldTimestamps["expected_payout_deadline"] == nil, existing.expectedPayoutDeadline == nil {
+        if !existing.isFieldLocked("expected_payout_deadline"), existing.expectedPayoutDeadline == nil {
             existing.expectedPayoutDeadline = incoming.expectedPayoutDeadline
         }
-        if existing.voucherView == nil, existing.userFieldTimestamps["credential_code"] == nil, existing.storedCode == nil {
+        if existing.voucherView == nil, !existing.isFieldLocked("credential_code"), existing.storedCode == nil {
             existing.storedCode = incoming.storedCode
         }
         fillMissingScopeFields(&existing, from: incoming)
@@ -1396,10 +1390,7 @@ public final class WalletRepository: Sendable {
             return [normalized]
         }
         // Preserve historical issuance holding scope after a holding is unlinked or deleted.
-        return Set(record.userFieldTimestamps.keys.compactMap { key -> String? in
-            guard key.hasPrefix("link:") else { return nil }
-            return nonEmpty(String(key.dropFirst("link:".count)))
-        })
+        return Set(record.unlinkedHoldingIds.compactMap(nonEmpty))
     }
 
     private static func holdingsCompatible(_ lhs: Set<String>, _ rhs: Set<String>) -> Bool {
@@ -1470,7 +1461,7 @@ public final class WalletRepository: Sendable {
                     guard existingParticipationIds.allSatisfy({ $0 == sole.id }) else { continue }
                     if let subject = nonEmpty(sole.subjectHoldingId) {
                         guard existingRowHoldings.allSatisfy({ $0 == subject }),
-                              rows[i].userFieldTimestamps["link:" + subject] == nil else {
+                              !rows[i].unlinkedHoldingIds.contains(subject) else {
                             continue
                         }
                     }
@@ -1481,7 +1472,7 @@ public final class WalletRepository: Sendable {
                 guard let target else { continue }
                 rows[i].linkedParticipationId = target.id
                 if rowHoldings.isEmpty, let subject = nonEmpty(target.subjectHoldingId),
-                   rows[i].userFieldTimestamps["link:" + subject] == nil {
+                   !rows[i].unlinkedHoldingIds.contains(subject) {
                     rows[i].linkedHoldingIds = [subject]
                 }
                 reboundIds.insert(rows[i].id)
@@ -1618,7 +1609,7 @@ public final class WalletRepository: Sendable {
             case .fulfilled: stage = metadata.fulfilledFrom ?? .fulfilled
             default: stage = row.state
             }
-            canClose = (stage == .promised || stage == .claimable) && row.userFieldTimestamps["state"] == nil
+            canClose = (stage == .promised || stage == .claimable) && !row.isFieldLocked("state")
             let amount = WalletRepository.structuredAmount(metadata)
             self.amount = amount
             self.tier = Tier(
@@ -1719,7 +1710,6 @@ public final class WalletRepository: Sendable {
                 try Self.shrinkVoucherGroup(removing: rec.id, from: group, in: db)
             }
             rec.deletedAt = now
-            rec.userFieldTimestamps["deleted_at"] = FieldClock.next(now, after: rec.userFieldTimestamps["deleted_at"])
             try rec.update(db)
             return rec
         }
@@ -1734,7 +1724,6 @@ public final class WalletRepository: Sendable {
             }
             guard rec.deletedAt != nil else { throw WriteConflict.inactive }
             rec.deletedAt = nil
-            rec.userFieldTimestamps["deleted_at"] = FieldClock.next(now, after: rec.userFieldTimestamps["deleted_at"])
             if rec.family == .voucherInstance, let savedGroup = rec.rewardMetadata.voucherGroup,
                let batch = rec.issuanceBatchId {
                 let activeSiblings = try EntitlementRecord
@@ -1845,7 +1834,7 @@ public final class WalletRepository: Sendable {
             }
             if rec.family == .voucherInstance {
                 rec.state = .used
-                rec.userFieldTimestamps["state"] = FieldClock.next(now, after: rec.userFieldTimestamps["state"])
+                rec.lockedFields.insert("state")
             } else if rec.family == .pointsMilesAccount {
                 Self.reconcileAirlineCalibrationMetadata(&rec)
             }
@@ -1969,7 +1958,7 @@ public final class WalletRepository: Sendable {
             let previous = rec.state
             rec.reconcileVoucherState()
             if rec.state != previous {
-                rec.userFieldTimestamps["state"] = FieldClock.next(now, after: rec.userFieldTimestamps["state"])
+                rec.lockedFields.insert("state")
             }
             if rec.family == .pointsMilesAccount {
                 Self.reconcileAirlineCalibrationMetadata(&rec)
@@ -2063,18 +2052,11 @@ public final class WalletRepository: Sendable {
                   rec.family == .allowancePool else {
                 throw WriteConflict.inactive
             }
-            var latestStamp = rec.userFieldTimestamps["allowance_eligibility"]
             if eligibility == .unrestricted {
-                for holdingId in rec.linkedHoldingIds {
-                    let linkKey = "link:" + holdingId
-                    let stamp = FieldClock.next(now, after: rec.userFieldTimestamps[linkKey])
-                    rec.userFieldTimestamps[linkKey] = stamp
-                    latestStamp = FieldClock.latest(latestStamp, stamp)
-                }
+                rec.unlinkedHoldingIds.append(contentsOf: rec.linkedHoldingIds)
                 rec.linkedHoldingIds = []
             }
             rec.allowancePoolEligibility = eligibility
-            rec.userFieldTimestamps["allowance_eligibility"] = FieldClock.next(now, after: latestStamp)
             try rec.update(db)
             return rec
         }
@@ -2092,9 +2074,6 @@ public final class WalletRepository: Sendable {
             }
             guard rec.deletedAt == nil else { throw WriteConflict.inactive }
             rec.muted = muted
-            var ts = rec.userFieldTimestamps
-            ts["muted"] = FieldClock.next(now, after: ts["muted"])
-            rec.userFieldTimestamps = ts
             try rec.update(db)
             return try Self.resolved(rec, in: db)
         }

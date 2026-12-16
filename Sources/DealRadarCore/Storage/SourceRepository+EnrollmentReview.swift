@@ -87,19 +87,19 @@ extension SourceRepository {
             guard var asset = candidates.first(where: { $0.id == voucher.id }), asset.deletedAt == nil,
                   asset.state == voucher.state, asset.credentialCode == voucher.credentialCode,
                   asset.expiresAt == voucher.expiresAt, asset.logsJSON == voucher.logsJSON,
-                  asset.metadataJSON == voucher.metadataJSON, asset.userFieldTsJSON == voucher.userFieldTsJSON
+                  asset.metadataJSON == voucher.metadataJSON, asset.lockedFieldsJSON == voucher.lockedFieldsJSON,
+                  asset.unlinkedHoldingIdsJSON == voucher.unlinkedHoldingIdsJSON
             else { throw WriteConflict.stale("credential") }
             if var extra = provisional, extra.id != asset.id {
                 // Only an untouched, independently created placeholder can be folded away.
                 // Never discard an intervening use, edit or another receipt's ownership.
                 guard try extra.canFoldReceiptPlaceholder(for: record, in: db) else { throw WriteConflict.stale("credential") }
                 extra.deletedAt = now
-                extra.userFieldTimestamps["deleted_at"] = now
                 try extra.update(db)
             }
             if provisional?.id == asset.id {
                 asset.credentialCode = grants[0].credentialCode
-                asset.userFieldTimestamps["credential_code"] = FieldClock.next(now, after: asset.userFieldTimestamps["credential_code"])
+                asset.lockedFields.insert("credential_code")
             }
             try WalletRepository.mergeGrantedEntitlement(&asset, from: grants[0], in: db, now: now)
             record.entitlementIDs = [asset.id]
@@ -149,8 +149,7 @@ extension SourceRepository {
                         else { throw WriteConflict.stale("credential") }
                         if let holdingID, asset.linkedHoldingIds.isEmpty {
                             asset.linkedHoldingIds = [holdingID]
-                            let field = "link:" + holdingID
-                            asset.userFieldTimestamps[field] = FieldClock.next(now, after: asset.userFieldTimestamps[field])
+                            asset.unlinkedHoldingIds.removeAll { $0 == holdingID }
                         }
                         try WalletRepository.mergeGrantedEntitlement(&asset, from: grant, in: db, now: now)
                     }
@@ -178,7 +177,6 @@ extension SourceRepository {
               var current = try OfferRecord.fetchOne(db, key: offer.id), current.canStillAbsorb(matched: offer),
               current.planningJSON == offer.planningJSON,
               current.userFieldTimestamps["planning_json"] == offer.userFieldTimestamps["planning_json"],
-              current.userFieldTimestamps["unlock:planning_json"] == offer.userFieldTimestamps["unlock:planning_json"],
               !current.splitFromSourceIds.contains(sourceID)
         else { throw WriteConflict.stale("receipt") }
         let evidence = EvidenceGuard.ResolvedFact(pending.fact, source: source)
@@ -201,8 +199,7 @@ extension SourceRepository {
                 rules.enrollmentCycle = verifiedEnrollmentCycle
                 current.planningRules = rules
                 var ts = current.userFieldTimestamps
-                let unlock = ts.removeValue(forKey: "unlock:planning_json")
-                ts["planning_json"] = FieldClock.next(now, after: ts["planning_json"] ?? unlock)
+                ts["planning_json"] = FieldClock.next(now, after: ts["planning_json"])
                 current.userFieldTimestamps = ts
                 shouldPersistCycle = true
             }
