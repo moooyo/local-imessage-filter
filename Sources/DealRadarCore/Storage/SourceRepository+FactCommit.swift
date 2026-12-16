@@ -34,7 +34,7 @@ extension SourceRepository {
                   current.rawText == source.rawText, current.kind == source.kind else { throw WriteConflict.stale("source") }
             if current.factStatus == .done { return (0, 0) }
             guard current.factStatus == .pending else { throw WriteConflict.stale("facts") }
-            // Validate all matches before modifying any of them. Favorites and delivery ACKs are independent.
+            // Validate all matches before modifying any of them. Independent personal toggles (e.g. favorites) are allowed.
             var matched: [String: OfferRecord] = [:]
             for plan in plans {
                 for base in plan.unresolved + [plan.target].compactMap({ $0 }) {

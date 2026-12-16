@@ -124,10 +124,28 @@ public enum AirlineMileageCatalog {
 /// Deterministic JSONP unwrapping, expiry-date parsing, and generic JSON-blob fallback helpers
 /// used exclusively by Mac official airline API replay adapters (never SMS).
 public enum AirlineJSONParser {
-    public static func isoCalendar() -> Calendar {
+    private static let shanghaiCalendar: Calendar = {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)!
         return cal
+    }()
+
+    private static let jsonpPrefixRegex = try! NSRegularExpression(pattern: #"^[A-Za-z_$][A-Za-z0-9_$.]*$"#)
+    private static let ymdDateRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})(?:[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"#),
+        try! NSRegularExpression(pattern: #"^(\d{4})年(\d{1,2})月(\d{1,2})[日号]?(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?$"#),
+    ]
+    private static let ymDateRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"^(\d{4})[-/\.](\d{1,2})$"#),
+        try! NSRegularExpression(pattern: #"^(\d{4})年(\d{1,2})月$"#),
+    ]
+    private static let tierNameRegex = try! NSRegularExpression(
+        pattern: #"(卡|金|银|白金|普|vip|gold|silver|platinum)"#,
+        options: [.caseInsensitive]
+    )
+
+    public static func isoCalendar() -> Calendar {
+        shanghaiCalendar
     }
 
     public static func unwrapJSONP(_ raw: String) -> String {
@@ -140,7 +158,7 @@ public enum AirlineJSONParser {
         }
         let prefix = trimmed[..<openIdx].trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prefix.isEmpty,
-              prefix.range(of: #"^[A-Za-z_$][A-Za-z0-9_$.]*$"#, options: .regularExpression) != nil else {
+              jsonpPrefixRegex.firstMatch(in: prefix, range: NSRange(prefix.startIndex..<prefix.endIndex, in: prefix)) != nil else {
             return trimmed
         }
         let inner = trimmed[trimmed.index(after: openIdx)..<closeIdx].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -224,12 +242,9 @@ public enum AirlineJSONParser {
            let interval = cal.dateInterval(of: .month, for: first) {
             return interval.end.addingTimeInterval(-1)
         }
-        for p in [
-            #"^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})(?:[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"#,
-            #"^(\d{4})年(\d{1,2})月(\d{1,2})[日号]?(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?$"#,
-        ] {
-            if let regex = try? NSRegularExpression(pattern: p),
-               let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+        let trimmedRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        for regex in ymdDateRegexes {
+            if let m = regex.firstMatch(in: trimmed, range: trimmedRange),
                let yR = Range(m.range(at: 1), in: trimmed),
                let mR = Range(m.range(at: 2), in: trimmed),
                let dR = Range(m.range(at: 3), in: trimmed),
@@ -239,9 +254,8 @@ public enum AirlineJSONParser {
                 return dt
             }
         }
-        for p in [#"^(\d{4})[-/\.](\d{1,2})$"#, #"^(\d{4})年(\d{1,2})月$"#] {
-            if let regex = try? NSRegularExpression(pattern: p),
-               let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+        for regex in ymDateRegexes {
+            if let m = regex.firstMatch(in: trimmed, range: trimmedRange),
                let yR = Range(m.range(at: 1), in: trimmed),
                let mR = Range(m.range(at: 2), in: trimmed),
                let y = Int(trimmed[yR]), let mo = Int(trimmed[mR]),
@@ -280,16 +294,7 @@ public enum AirlineJSONParser {
     }
 
     private static func numberValue(from value: Any) -> Double? {
-        if let n = value as? NSNumber {
-            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
-            return n.doubleValue
-        }
-        if let d = value as? Double { return d }
-        if let i = value as? Int { return Double(i) }
-        if let s = value as? String {
-            return Double(s.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        return nil
+        AirlineAdapterParsingHelpers.number(from: value)
     }
 
     private static func extractFromJSONObject(
@@ -364,7 +369,7 @@ public enum AirlineJSONParser {
                     if let n = numberValue(from: v), n >= 0, n <= 5000 { qualifyingSegments = n }
                 } else if (lk.contains("tier") || lk.contains("level") || lk.contains("grade") || lk.contains("cardtype")) && tierName == nil {
                     if let s = v as? String, !s.isEmpty, s.count <= 16,
-                       s.range(of: #"(卡|金|银|白金|普|vip|gold|silver|platinum)"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                       tierNameRegex.firstMatch(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s)) != nil {
                         tierName = s
                     }
                 } else if (lk.contains("cardno") || lk.contains("memberno") || lk.contains("membernumber") || lk.contains("ffpno") || lk.contains("ffpcardno")) && memberMasked == nil {
@@ -375,7 +380,7 @@ public enum AirlineJSONParser {
                 }
             }
             if let d = rowDate, let m = rowMiles, m > 0, !isSummaryBalanceObject {
-                batches = mergeBatches(batches, [ParsedMileageExpiryBatch(expireDate: d, milesAmount: m, note: "官网接口抓取")])
+                batches = AirlineAdapterParsingHelpers.mergeBatches(batches + [ParsedMileageExpiryBatch(expireDate: d, milesAmount: m, note: "官网接口抓取")])
             }
             for (_, v) in dict {
                 extractFromJSONObject(v, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberMasked: &memberMasked, referenceDate: referenceDate)
@@ -385,20 +390,5 @@ public enum AirlineJSONParser {
                 extractFromJSONObject(item, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberMasked: &memberMasked, referenceDate: referenceDate)
             }
         }
-    }
-
-    private static func mergeBatches(_ lhs: [ParsedMileageExpiryBatch], _ rhs: [ParsedMileageExpiryBatch]) -> [ParsedMileageExpiryBatch] {
-        let cal = isoCalendar()
-        var byDay: [String: ParsedMileageExpiryBatch] = [:]
-        for b in lhs + rhs {
-            let c = cal.dateComponents([.year, .month, .day], from: b.expireDate)
-            let k = String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
-            if let cur = byDay[k] {
-                if b.milesAmount > cur.milesAmount { byDay[k] = b }
-            } else {
-                byDay[k] = b
-            }
-        }
-        return byDay.values.sorted { $0.expireDate < $1.expireDate }
     }
 }

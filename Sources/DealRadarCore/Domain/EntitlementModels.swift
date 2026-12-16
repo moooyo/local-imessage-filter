@@ -138,8 +138,6 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
     public var qualifyingSegments: ScaledQuantity?
     public var lastRefreshedAt: String?
     public var sessionNeedsReauth: Bool
-    // An official observation may change validity without changing the last successful reading.
-    public var observationAt: String?
     public var redeemableVerifiedAt: String?
     /// Timestamp of the latest balance observation that invalidated previously verified redeemable batches.
     public var redeemableInvalidatedAt: String?
@@ -299,7 +297,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var canonicalIssuer: String
     public var title: String
     public var valueDisplay: String
-    // Read projections are never persisted as a second credential or sent to CloudKit.
+    // Read projections are never persisted as a second credential.
     var storedCode: String?
     // A single unit's projected group view.
     struct VoucherView: Hashable, Sendable {
@@ -516,6 +514,10 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     /// Total positive redeemable-expiry mileage across `.redeemableExpiry` buckets (`scale = 2`).
     /// Strictly excludes qualifying miles/segments roll-offs and evaluation cutoffs.
     public var totalPositiveRedeemableExpiryMinorUnits: Int64 {
+        positiveRedeemableExpiryMinorUnits(in: buckets)
+    }
+
+    private func positiveRedeemableExpiryMinorUnits(in buckets: [EntitlementBucket]) -> Int64 {
         guard family == .pointsMilesAccount else { return 0 }
         return buckets.reduce(Int64(0)) { partial, bucket in
             guard bucket.kind == .redeemableExpiry,
@@ -532,8 +534,12 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     /// (zero/negative balance, or balance strictly lower than total expiring redeemable miles).
     /// A missing ledger measurement (`remainingBalance == nil`) is never treated as zero.
     public var hasDisprovedRedeemableExpiryBatches: Bool {
+        hasDisprovedRedeemableExpiryBatches(using: buckets)
+    }
+
+    func hasDisprovedRedeemableExpiryBatches(using buckets: [EntitlementBucket]) -> Bool {
         guard family == .pointsMilesAccount else { return false }
-        let expiringMinorUnits = totalPositiveRedeemableExpiryMinorUnits
+        let expiringMinorUnits = positiveRedeemableExpiryMinorUnits(in: buckets)
         guard expiringMinorUnits > 0 else { return false }
         guard let balance = BalanceCalculator.remainingBalance(from: logs), balance.unit == .miles else {
             return false
@@ -615,8 +621,8 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         deletedAt == nil && family == .voucherInstance && state == .available && !isCashCredit
     }
 
-    // Preserve both replicas' action IDs so each undo targets only its own observation.
-    // A single voucher has one economic effect even if both devices observed its use.
+    // Preserve individual action IDs so each undo targets only its own observation;
+    // a single voucher exposes at most one active `.use` entry in `logs`.
     var ledger: [EntitlementLogEntry] {
         get { CoreJSON.decode([EntitlementLogEntry].self, from: logsJSON, default: []) }
         set { logsJSON = CoreJSON.encode(newValue) }

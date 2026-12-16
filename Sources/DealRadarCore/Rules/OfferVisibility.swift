@@ -22,7 +22,8 @@ public enum OfferVisibility {
     static func includes(
         _ offer: OfferRecord, scope: OfferScope, holdings: [HoldingRecord],
         catalogInitialized: Bool, includeIneligible: Bool = false,
-        providerKeys: Set<String>?, now: Date
+        providerKeys: Set<String>?, now: Date,
+        evaluatedFit: FitStatus? = nil
     ) -> Bool {
         guard offer.deletedAt == nil else { return false }
         guard offer.isDismissed == (scope == .dismissed) else { return false }
@@ -31,9 +32,11 @@ public enum OfferVisibility {
         case .favorites: return offer.isFavorite && !hasEnded(offer, now: now)
         case .discovery:
             guard !hasEnded(offer, now: now), isAssociated(offer, holdings: holdings, providerKeys: providerKeys) else { return false }
-            return includeIneligible || FitEvaluator.evaluate(
+            if includeIneligible { return true }
+            let fit = evaluatedFit ?? FitEvaluator.evaluate(
                 offer: offer, holdings: holdings, catalogInitialized: catalogInitialized
-            ) != .ineligible
+            )
+            return fit != .ineligible
         }
     }
 

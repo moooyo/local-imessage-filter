@@ -66,6 +66,22 @@ extension CalendarPlanner {
         periodKey: String
     ) -> [ResolvedEnrollmentSlot] {
         let planning = offer.planningRules
+        return resolvedEnrollmentSlots(
+            for: offer,
+            planning: planning,
+            governingTimeZone: governingTimeZone(for: planning),
+            periodBounds: periodBounds(for: periodKey),
+            offerValidity: offer.deadline.flatMap(parseDeadline)
+        )
+    }
+
+    private static func resolvedEnrollmentSlots(
+        for offer: OfferRecord,
+        planning: OfferPlanningRules?,
+        governingTimeZone govTZ: TimeZone,
+        periodBounds pBounds: (start: CivilDate, end: CivilDate)?,
+        offerValidity: ParsedDeadline?
+    ) -> [ResolvedEnrollmentSlot] {
         let effectiveMode = planning?.enrollmentMode ?? .unknown
         if effectiveMode == .auto || effectiveMode == EnrollmentMode.none {
             return []
@@ -76,10 +92,6 @@ extension CalendarPlanner {
         if let extra = planning?.additionalEnrollmentDeadlines { rawDeadlines.append(contentsOf: extra) }
         if rawDeadlines.isEmpty, let deadline = offer.deadline { rawDeadlines.append(deadline) }
         guard !rawDeadlines.isEmpty else { return [] }
-
-        let govTZ = governingTimeZone(for: offer)
-        let pBounds = periodBounds(for: periodKey)
-        let offerValidity = offer.deadline.flatMap(parseDeadline)
 
         var seenSlotKeys: Set<String> = []
         var validSlots: [ResolvedEnrollmentSlot] = []
@@ -95,7 +107,7 @@ extension CalendarPlanner {
                     governingTimeZoneID: govTZ.identifier
                 )
             case .timed(let instant):
-                // A timed slot has the same key on both devices, even when the viewer travels.
+                // A timed slot keeps a stable key in the offer's governing time zone even when the viewer travels.
                 let parts = dateComponents(of: instant, in: govTZ)
                 slot = ResolvedEnrollmentSlot(
                     localDate: parts.civil,
@@ -185,13 +197,20 @@ extension CalendarPlanner {
             let effectiveEnrollmentMode = planning?.enrollmentMode ?? .unknown
             let pBounds = periodBounds(for: part.periodKey)
             let offerValidity = offer.deadline.flatMap(parseDeadline)
-            let govTZ = governingTimeZone(for: offer)
+            let govTZ = governingTimeZone(for: planning)
             let govStartCivil = civilDate(of: startDate, in: govTZ)
             let govEndCivil = civilDate(of: endDate, in: govTZ)
+            let occurrenceStates = part.occurrenceStates
 
             // 1. Enrollment windows (independent from timed drops; never created for .auto or .none;
             // evaluated in the offer's governing time zone and bounded by confirmed period quota).
-            let validSlots = resolvedEnrollmentSlots(for: offer, periodKey: part.periodKey)
+            let validSlots = resolvedEnrollmentSlots(
+                for: offer,
+                planning: planning,
+                governingTimeZone: govTZ,
+                periodBounds: pBounds,
+                offerValidity: offerValidity
+            )
             let enrollmentFallback: EnrollmentState = validSlots.count > 1 ? .notEnrolled : part.enrollmentState
 
             for slot in validSlots {
@@ -208,7 +227,7 @@ extension CalendarPlanner {
                     kind: .enrollmentWindow,
                     slotKey: slot.slotKey
                 )
-                let recordedState = part.occurrenceState(for: identity)?.status ?? enrollmentFallback
+                let recordedState = occurrenceStates[identity.stateKey]?.status ?? enrollmentFallback
                 // Ineligible offers never project unconfirmed opportunities, while preserving confirmed personal records.
                 if fitStatus == .ineligible && recordedState != .enrolled {
                     continue
@@ -276,7 +295,7 @@ extension CalendarPlanner {
                         kind: .timedDrop,
                         slotKey: OccurrenceIdentity.timedSlotKey(opening.civil, hour: opening.hour, minute: opening.minute)
                     )
-                    let recordedState = part.occurrenceState(for: identity)?.status
+                    let recordedState = occurrenceStates[identity.stateKey]?.status
                     // Ineligible offers never project unconfirmed drops, while preserving confirmed personal records.
                     if fitStatus == .ineligible && recordedState != .enrolled {
                         continue
@@ -426,8 +445,7 @@ extension CalendarPlanner {
     }
 
     private static func isoWeek(of date: CivilDate) -> (year: Int, week: Int) {
-        var cal = Calendar(identifier: .iso8601)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let cal = ISO8601Timestamp.utcISO8601Calendar
         guard let dt = cal.date(from: DateComponents(year: date.year, month: date.month, day: date.day, hour: 12)) else {
             return (date.year, 1)
         }
@@ -436,8 +454,7 @@ extension CalendarPlanner {
     }
 
     private static func dateComponents(of date: Date, in timeZone: TimeZone) -> (civil: CivilDate, hour: Int, minute: Int) {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = timeZone
+        let cal = ISO8601Timestamp.gregorianCalendar(for: timeZone)
         let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: date)
         let civil = CivilDate(year: comps.year ?? 1970, month: comps.month ?? 1, day: comps.day ?? 1)
         return (civil, comps.hour ?? 0, comps.minute ?? 0)
@@ -460,11 +477,8 @@ extension CalendarPlanner {
         periodBounds: (start: CivilDate, end: CivilDate)?,
         offerValidity: ParsedDeadline?
     ) -> [DropOpening] {
-        guard let tz = TimeZone(identifier: drop.timezone) ?? TimeZone(identifier: "Asia/Shanghai") else {
-            return []
-        }
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = tz
+        let tz = TimeZone(identifier: drop.timezone) ?? ISO8601Timestamp.shanghaiTimeZone
+        let cal = ISO8601Timestamp.gregorianCalendar(for: tz)
         var results: [DropOpening] = []
 
         func isWithinBounds(civil: CivilDate, instant: Date) -> Bool {

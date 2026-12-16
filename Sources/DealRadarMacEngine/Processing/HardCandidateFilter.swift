@@ -74,16 +74,16 @@ public enum HardCandidateFilter {
         let targetRegion = target.region ?? inferExplicitRegion(from: "\(target.title) \(target.text)")
 
         // Stage 1: Deterministic entity-set pool + hard exclusions
-        let stage1 = allOffers.filter { cand in
-            guard cand.deletedAt == nil else { return false }
-            guard !target.excludeOfferIds.contains(cand.id) else { return false }
+        let stage1: [(offer: OfferRecord, publishedDate: Date?)] = allOffers.compactMap { cand in
+            guard cand.deletedAt == nil else { return nil }
+            guard !target.excludeOfferIds.contains(cand.id) else { return nil }
 
             // Explicit user split exclusions
             if let sid = target.sourceId, cand.splitFromSourceIds.contains(sid) {
-                return false
+                return nil
             }
             if !target.excludeOfferIds.isDisjoint(with: Set(cand.splitFromIds)) {
-                return false
+                return nil
             }
 
             // Entity-keys intersection: always recall current issuer/visible fields and provider keys,
@@ -98,42 +98,43 @@ public enum HardCandidateFilter {
             // from a bank that the user explicitly corrected away.
             if mode == .factAttribution, cand.isFieldProtected("issuer"),
                let bank = IssuerRegistry.matchKnownIssuer(rawIssuer: target.issuer), bank.domain == .bank,
-               !providers.contains(bank.key) { return false }
-            guard !targetKeys.isDisjoint(with: providers.union(cand.entityKeys)) else { return false }
+               !providers.contains(bank.key) { return nil }
+            guard !targetKeys.isDisjoint(with: providers.union(cand.entityKeys)) else { return nil }
 
             // Debit vs. credit conflict when both sides explicitly specify card type
             if let tType = targetCardType,
                let cType = inferOfferCardType(cand),
                tType != cType {
-                return false
+                return nil
             }
 
             // Incompatible regional branches when both sides explicitly name a city/province
             if let tReg = targetRegion,
                let cReg = inferExplicitRegion(from: "\(cand.title) \(cand.path ?? "")"),
                tReg != cReg {
-                return false
+                return nil
             }
 
             // Time window check (known long-term validity, overlapping deadline, or recent 60d / 120d)
-            if isLongTermDeadline(cand.deadline) {
-                return true
+            let candPub = ISO8601Timestamp.date(from: cand.publishedAt)
+            if CalendarPlanner.isLongTermDeadline(cand.deadline) {
+                return (cand, candPub)
             }
-            if let candPub = ISO8601Timestamp.date(from: cand.publishedAt) {
+            if let candPub {
                 let deltaDays = abs(targetDate.timeIntervalSince(candPub)) / 86_400.0
-                if deltaDays <= windowDays { return true }
+                if deltaDays <= windowDays { return (cand, candPub) }
             }
             if let dl = cand.deadline,
                let dlDate = CivilDate(isoString: dl)?.date(hour: 23, minute: 59),
                targetDate <= dlDate.addingTimeInterval(35 * 86_400) {
-                return true
+                return (cand, candPub)
             }
-            return false
+            return nil
         }
 
         // Stage 2: Small-pool full pass-through (<= 8 => 100% recall)
         if stage1.count <= maxMatchCandidates {
-            return stage1.sorted { $0.publishedAt > $1.publishedAt }
+            return stage1.map(\.offer).sorted { $0.publishedAt > $1.publishedAt }
         }
 
         // Large-pool 5-signal ranking -> Top 8
@@ -141,7 +142,8 @@ public enum HardCandidateFilter {
         let targetNums = extractNumericFingerprints("\(target.title) \(target.text)")
         let targetGrams = extractCJK2GramsAndTokens("\(target.title) \(target.text)")
 
-        let scored: [(offer: OfferRecord, score: Double)] = stage1.map { cand in
+        let scored: [(offer: OfferRecord, score: Double)] = stage1.map { entry in
+            let cand = entry.offer
             var score = 0.0
 
             // Signal 1: Exact normalized URL / passphrase match (+100)
@@ -174,7 +176,7 @@ public enum HardCandidateFilter {
             }
 
             // Signal 5: Time / deadline proximity (+0...10)
-            if let cPub = ISO8601Timestamp.date(from: cand.publishedAt) {
+            if let cPub = entry.publishedDate {
                 let days = abs(targetDate.timeIntervalSince(cPub)) / 86_400.0
                 score += max(0.0, 10.0 * (1.0 - min(days, windowDays) / windowDays))
             }
@@ -260,14 +262,6 @@ public enum HardCandidateFilter {
             if types.count == 1 { return types.first }
         }
         return inferCardType(from: "\(offer.title) \(offer.benefit) \(offer.path ?? "")")
-    }
-
-    private static func isLongTermDeadline(_ deadline: String?) -> Bool {
-        guard let deadline else { return false }
-        let trimmed = deadline.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        let lowered = trimmed.lowercased()
-        return trimmed == "长期" || trimmed == "长期有效" || lowered == "long-term" || lowered == "ongoing"
     }
 
     private static func inferExplicitRegion(from text: String) -> String? {

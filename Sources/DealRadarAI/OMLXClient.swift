@@ -297,46 +297,8 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
             }
         }
 
-        let payload = try JSONSerialization.data(withJSONObject: body)
-        var urlReq = URLRequest(url: endpoint)
-        urlReq.httpMethod = "POST"
-        urlReq.timeoutInterval = cfg.timeoutSeconds
-        urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let key = cfg.apiKey, !key.isEmpty {
-            urlReq.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        }
-        urlReq.httpBody = payload
-
-        var lastError: Error?
-        for attempt in 0...maxRetries {
-            do {
-                let (data, resp) = try await session.data(for: urlReq)
-                guard let http = resp as? HTTPURLResponse else {
-                    throw OMLXClientError.networkError("non_http_response")
-                }
-                if !(200..<300).contains(http.statusCode) {
-                    let snippet = String(data: data.prefix(512), encoding: .utf8) ?? ""
-                    let err = OMLXClientError.httpError(statusCode: http.statusCode, body: snippet)
-                    if (http.statusCode == 429 || http.statusCode >= 500), attempt < maxRetries {
-                        lastError = err
-                        try await Task.sleep(for: .milliseconds(350 * (attempt + 1)))
-                        continue
-                    }
-                    throw err
-                }
-                return try parseChatCompletion(data)
-            } catch let err as OMLXClientError {
-                throw err
-            } catch {
-                lastError = OMLXClientError.networkError(error.localizedDescription)
-                if attempt < maxRetries {
-                    try? await Task.sleep(for: .milliseconds(350 * (attempt + 1)))
-                    continue
-                }
-                throw lastError!
-            }
-        }
-        throw lastError ?? OMLXClientError.networkError("unknown_failure")
+        let data = try await postJSON(to: endpoint, body: body, config: cfg)
+        return try parseChatCompletion(data)
     }
 
     public func decide(_ request: AIDecisionRequest) async throws -> AIDecisionResponse {
@@ -350,6 +312,11 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
             "input": request.input,
             "questions": request.questions.map { $0.jsonObject() },
         ]
+        let data = try await postJSON(to: endpoint, body: body, config: cfg)
+        return try parseDecisionResponse(data)
+    }
+
+    private func postJSON(to endpoint: URL, body: [String: Any], config cfg: AIEndpointConfig) async throws -> Data {
         let payload = try JSONSerialization.data(withJSONObject: body)
         var urlReq = URLRequest(url: endpoint)
         urlReq.httpMethod = "POST"
@@ -377,7 +344,7 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
                     }
                     throw err
                 }
-                return try parseDecisionResponse(data)
+                return data
             } catch let err as OMLXClientError {
                 throw err
             } catch {
@@ -461,16 +428,29 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
         return AIChatResponse(content: content, finishReason: finishReason, promptTokens: ptok, completionTokens: ctok)
     }
 
+    private static let thinkBlockRegex = try! NSRegularExpression(
+        pattern: #"<think>.*?</think>"#,
+        options: [.dotMatchesLineSeparators]
+    )
+    private static let codeFenceRegex = try! NSRegularExpression(
+        pattern: #"```(?:json)?\s*(.*?)```"#,
+        options: [.dotMatchesLineSeparators]
+    )
+
+    /// Removes `<think>...</think>` reasoning blocks emitted by local reasoning models.
+    public static func stripThinkingBlocks(_ raw: String) -> String {
+        thinkBlockRegex.stringByReplacingMatches(
+            in: raw,
+            range: NSRange(raw.startIndex..<raw.endIndex, in: raw),
+            withTemplate: ""
+        )
+    }
+
     /// Strips `<think>...</think>` blocks and markdown code fences before decoding JSON payloads.
     public static func extractJSONData(from rawContent: String) throws -> Data {
-        var s = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let thinkRegex = try? NSRegularExpression(pattern: #"<think>.*?</think>"#, options: [.dotMatchesLineSeparators]) {
-            let range = NSRange(s.startIndex..<s.endIndex, in: s)
-            s = thinkRegex.stringByReplacingMatches(in: s, range: range, withTemplate: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let fenceRegex = try? NSRegularExpression(pattern: #"```(?:json)?\s*(.*?)```"#, options: [.dotMatchesLineSeparators]),
-           let match = fenceRegex.firstMatch(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s)),
+        var s = stripThinkingBlocks(rawContent.trimmingCharacters(in: .whitespacesAndNewlines))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let match = codeFenceRegex.firstMatch(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s)),
            match.numberOfRanges >= 2,
            let r = Range(match.range(at: 1), in: s) {
             s = String(s[r]).trimmingCharacters(in: .whitespacesAndNewlines)

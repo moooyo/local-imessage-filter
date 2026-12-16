@@ -762,8 +762,7 @@ extension CalendarPlanner {
         let start = profile.quietStartHour
         let end = profile.quietEndHour
         guard start != end else { return false }
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = localTimeZone
+        let cal = ISO8601Timestamp.gregorianCalendar(for: localTimeZone)
         let hour = cal.component(.hour, from: date)
         if start > end {
             return hour >= start || hour < end
@@ -777,8 +776,7 @@ extension CalendarPlanner {
         let endH = profile.quietEndHour
         guard startH != endH else { return nil }
 
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = localTimeZone
+        let cal = ISO8601Timestamp.gregorianCalendar(for: localTimeZone)
         let hour = cal.component(.hour, from: date)
 
         let startDay: Date

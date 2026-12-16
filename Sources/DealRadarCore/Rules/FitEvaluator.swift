@@ -54,12 +54,18 @@ public enum FitEvaluator {
         return true
     }
 
+    private static let exclusionAffixRegex = try! NSRegularExpression(
+        pattern: #"^(?:不含|不包括|不适用|排除)|(?:除外|不参与|不适用)$"#
+    )
+
     private static func exclusionStatus(_ card: HoldingRecord, rules: [String]) -> FitStatus {
         var result = FitStatus.eligible
         for rule in rules {
-            let excluded = rule.replacingOccurrences(of: #"^(?:不含|不包括|不适用|排除)|(?:除外|不参与|不适用)$"#,
-                                                     with: "", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let excluded = exclusionAffixRegex.stringByReplacingMatches(
+                in: rule,
+                range: NSRange(rule.startIndex..<rule.endIndex, in: rule),
+                withTemplate: ""
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !excluded.isEmpty else { result = .pending; continue }
             if card.name.localizedCaseInsensitiveContains(excluded) { return .ineligible }
             if excluded == "信用卡" || excluded == "借记卡" {

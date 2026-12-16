@@ -7,6 +7,8 @@ import AppKit
 /// Pure CoreImage QR code renderer kept in `DealRadarCore` so SwiftUI views
 /// never need to import `DealRadarAI` or Vision OCR just to display a scannable link QR code.
 public enum QRCodeRenderer {
+    private static let ciContext = CIContext()
+
     /// Generates a sharp scannable QR code `CGImage`.
     public static func generateCGImage(from text: String, dimension: CGFloat = 180) -> CGImage? {
         guard let data = text.data(using: .utf8),
@@ -18,8 +20,7 @@ public enum QRCodeRenderer {
         guard let output = filter.outputImage else { return nil }
         let scale = max(1, dimension / max(output.extent.width, 1))
         let transformed = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let context = CIContext()
-        return context.createCGImage(transformed, from: transformed.extent)
+        return ciContext.createCGImage(transformed, from: transformed.extent)
     }
 
     #if canImport(AppKit)
