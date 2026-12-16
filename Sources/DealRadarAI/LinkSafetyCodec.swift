@@ -1,9 +1,20 @@
 import DealRadarCore
 import Foundation
 
-/// Stage-2 local AI one-time / personal-link safety gate (`thinking: off`, fail-closed).
+/// Stage-2 local AI one-time / personal-link safety gate (fail-closed).
 /// Runs strictly AFTER Swift's deterministic personal-token/SSRF URL guard before any OpenGraph fetch.
+/// Prefers oMLX Decision API (`POST /v1/decisions` on `d3-flash-oQ4e`, Apache-2.0) when available, falling back
+/// to strict Chat JSON (`thinking: off`) on remote OpenAI-compatible backfill endpoints.
 public enum LinkSafetyCodec {
+    public static let defaultDecisionBlockThreshold: Double = 0.50
+
+    public static let decisionInstructions = """
+    在后台抓取网页 OpenGraph 预览前，判断待评估链接是否属于「一次性链接、个人专属链接、或会触发操作的链接」。\
+    宁可误拦绝不放行：一次性/打开失效/限时激活链接、直接触发报名/领券/领奖/兑换/核销/助力/邀请的行动链接、\
+    个人专属账单/进度/特邀入口、短信退订链接，均填 true；\
+    面向公众可重复访问的活动规则/详情介绍/FAQ/适用门店/权益手册/官网公告页（即使带 actId/city/lang/utm_source 参数），填 false。
+    """
+
     public static let systemPrompt = """
     你负责在后台抓取网页 OpenGraph 标题/缩略图预览之前，判断一个外部链接是否属于「一次性链接、个人专属链接、或会触发操作的链接」。
     仅输出 JSON 对象 {"isOneTimeOrPersonal": true|false}。
@@ -35,13 +46,15 @@ public enum LinkSafetyCodec {
     """.utf8)
 
     /// Returns `true` when the link is safe to fetch for OpenGraph preview (`isOneTimeOrPersonal == false`).
-    /// Fails closed (`false`) on any transport or JSON decode failure.
+    /// Fails closed (`false`) on any transport, refusal, or JSON decode failure.
     public static func isSafeForOpenGraphPreview(
         url: String,
         surroundingText: String,
         sourceKind: SourceKind,
         sender: String,
-        transport: any AIInferenceTransport
+        transport: any AIInferenceTransport,
+        decisionTransport: (any AIDecisionTransport)? = nil,
+        blockThreshold: Double = defaultDecisionBlockThreshold
     ) async -> Bool {
         let userPrompt = """
         sourceKind: \(sourceKind == .wxGroup ? "wechat_group" : sourceKind.rawValue)
@@ -49,6 +62,25 @@ public enum LinkSafetyCodec {
         待评估链接: \(url)
         完整消息正文: \(surroundingText)
         """
+
+        if let decisionTransport {
+            let req = AIDecisionRequest(
+                input: userPrompt,
+                questions: [
+                    .predicate(name: "isOneTimeOrPersonal", instructions: decisionInstructions),
+                ]
+            )
+            do {
+                let resp = try await decisionTransport.decide(req)
+                guard case .predicate(_, let pUnsafe) = resp.answers["isOneTimeOrPersonal"] else {
+                    return false
+                }
+                return pUnsafe < blockThreshold
+            } catch {
+                return false
+            }
+        }
+
         let req = AIChatRequest(
             systemPrompt: systemPrompt,
             userContent: .text(userPrompt),
