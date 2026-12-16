@@ -371,7 +371,6 @@ public enum EnrollmentState: String, Codable, Hashable, CaseIterable, Sendable {
     case notEnrolled = "not_enrolled"
     case enrolled
     case skipped
-    case stopped
 }
 
 public enum ReminderLevel: String, Codable, Hashable, CaseIterable, Sendable {

@@ -304,7 +304,7 @@ extension CalendarPlanner {
             )
             for part in participations {
                 guard part.trackingEnabled else { continue }
-                guard part.enrollmentState != .stopped && part.enrollmentState != .skipped else { continue }
+                guard part.enrollmentState != .skipped else { continue }
                 guard let offer = offerByID[part.offerId] else { continue }
                 guard !isCampaignExplicitlyStopped(offer) else { continue }
 

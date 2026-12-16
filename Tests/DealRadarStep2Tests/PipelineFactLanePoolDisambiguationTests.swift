@@ -2,6 +2,8 @@ import DealRadarAI
 import DealRadarCore
 import DealRadarMacEngine
 import Foundation
+import GRDB
+import Synchronization
 import Testing
 
 private final class ScriptedFactTransport: AIInferenceTransport, @unchecked Sendable {
@@ -167,14 +169,11 @@ struct PipelineFactLanePoolDisambiguationTests {
             )
         )
         let tracked = try walletRepo.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-12")
-        _ = try walletRepo.recordProgressSnapshot(
-            offerId: offer.id,
-            periodKey: "2026-12",
-            snapshot: ProgressSnapshot(
+        _ = try walletRepo.recordManualProgress(
+            ProgressSnapshot(
                 label: "已消费 ¥2,400",
                 value: ScaledQuantity(minorUnits: 240_000, unit: .cny),
                 cutoffDate: CivilDate(year: 2026, month: 12, day: 14),
-                isManualOverride: true,
                 origin: .manualIphone,
                 createdAt: "2026-12-14T10:00:00Z"
             ),
@@ -316,7 +315,18 @@ struct PipelineFactLanePoolDisambiguationTests {
 
         // Retry after marking factStatus back to .pending -> succeeds once & debits ONLY pool-transfer!
         try sourceRepo.markSourceLaneStatus(sourceId: src.id, factStatus: .pending)
+        let scannedOffers = Mutex(false)
+        try await db.writer.write { db in
+            db.trace { event in
+                let sql = String(describing: event).lowercased().replacingOccurrences(of: "\"", with: "")
+                if sql.contains("from offers") { scannedOffers.withLock { $0 = true } }
+            }
+        }
         let retryOutcome = try await orchestrator.processSource(src, priority: .live)
+        #expect(!scannedOffers.withLock { $0 })
+        _ = try offerRepo.fetchActiveOffers()
+        #expect(scannedOffers.withLock { $0 }, "Control: the trace must observe a real offer query")
+        try await db.writer.write { $0.trace(options: []) }
         #expect(retryOutcome.factsApplied == 1)
         #expect(retryOutcome.pendingFactsQueued == 0)
         #expect(BalanceCalculator.remainingBalance(from: try #require(try walletRepo.fetchEntitlement(id: "pool-transfer")).logs)?.minorUnits == 100)

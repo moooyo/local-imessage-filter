@@ -57,7 +57,7 @@ struct LeanKernelTests {
         var excluded = offer("excluded")
         excluded.fitOverride = .ineligible
         var provider = offer("provider", issuer: "Store")
-        provider.entityKeys = ["alipay"]
+        provider.providerKeys = ["alipay"]
         let index = LocalSearchEngine(offers: [provider, offer("bank"), offer("member", issuer: "国泰航空"),
                                                 offer("unlinked", issuer: "工行"), excluded])
         let normal = index.search(query: "", scope: .discovery, holdings: holdings, catalogInitialized: true)

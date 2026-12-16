@@ -571,7 +571,7 @@ struct PlanningAndNotificationRegressionTests {
             ),
             trackedAt: "2026-11-01T00:00:00Z"
         )
-        let novPart = ParticipationRecord(offerId: totalOffer.id, periodKey: "2026-11", enrollmentState: .stopped, trackingEnabled: false, quotaUseIds: ["total-use-1"])
+        let novPart = ParticipationRecord(offerId: totalOffer.id, periodKey: "2026-11", enrollmentState: .enrolled, trackingEnabled: false, quotaUseIds: ["total-use-1"])
         let decPart = ParticipationRecord(offerId: totalOffer.id, periodKey: "2026-12", trackingEnabled: true, reminderLevel: .normal, quotaUseIds: ["total-use-2"])
         let otherCardPart = ParticipationRecord(offerId: totalOffer.id, periodKey: "2026-11", subjectHoldingId: "card-2", trackingEnabled: true, quotaUseIds: ["other-card-use"])
 

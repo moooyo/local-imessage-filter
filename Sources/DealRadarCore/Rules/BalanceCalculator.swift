@@ -6,57 +6,49 @@ public enum BalanceCalculator {
 
     /// Selects the active headline `ProgressSnapshot` from `logs` (ignoring soft-deleted entries).
     /// Rules:
-    /// - Latest snapshot by `cutoffDate` (falling back to `createdAt`) normally wins.
-    /// - An older official `cutoffDate` or an undated official snapshot (`cutoffDate == nil`)
-    ///   NEVER displaces a newer `isManualOverride` snapshot (though undated notes stay in the timeline).
+    /// - Effective day is `cutoffDate`, falling back to `createdAt`'s civil date for user-confirmed origins
+    ///   (`.manualMac`, `.manualIphone`, `.screenshot`).
+    /// - Undated or older/same-day official snapshots never displace a user-confirmed snapshot.
     public static func headlineProgressSnapshot(from logs: [ProgressSnapshot]) -> ProgressSnapshot? {
-        let active = logs.filter { $0.deletedAt == nil }
-        guard !active.isEmpty else { return nil }
-
-        let sorted = active.sorted(by: compareSnapshotsDescending)
-        let latestManual = sorted.first(where: { $0.isManualOverride })
-
-        for candidate in sorted {
-            if let manual = latestManual, !candidate.isManualOverride {
-                // Undated official snapshot never displaces a manual override.
-                guard let officialCutoff = candidate.cutoffDate else {
-                    continue
-                }
-                if let manualCutoff = manual.cutoffDate {
-                    if officialCutoff <= manualCutoff {
-                        continue
-                    }
-                } else {
-                    // Manual override had no explicit cutoffDate -> compare against manual's creation civil date.
-                    if let manualDay = ISO8601Timestamp.civilDate(from: manual.createdAt),
-                       officialCutoff <= manualDay {
-                        continue
-                    }
-                }
+        var best: (snapshot: ProgressSnapshot, day: CivilDate?, createdKey: String)?
+        for snapshot in logs where snapshot.deletedAt == nil {
+            let candidate = (
+                snapshot: snapshot,
+                day: snapshot.cutoffDate ?? (snapshot.origin.isUserConfirmed ? ISO8601Timestamp.civilDate(from: snapshot.createdAt) : nil),
+                createdKey: FieldClock.key(snapshot.createdAt)
+            )
+            if let current = best {
+                if compareProgressAscending(current, candidate) { best = candidate }
+            } else {
+                best = candidate
             }
-            return candidate
         }
-        return latestManual ?? sorted.first
+        return best?.snapshot
     }
 
     public static func isGoalAchieved(from logs: [ProgressSnapshot]) -> Bool {
         logs.contains { $0.deletedAt == nil && $0.isAchieved }
     }
 
-    private static func compareSnapshotsDescending(_ lhs: ProgressSnapshot, _ rhs: ProgressSnapshot) -> Bool {
-        switch (lhs.cutoffDate, rhs.cutoffDate) {
+    private static func compareProgressAscending(
+        _ lhs: (snapshot: ProgressSnapshot, day: CivilDate?, createdKey: String),
+        _ rhs: (snapshot: ProgressSnapshot, day: CivilDate?, createdKey: String)
+    ) -> Bool {
+        switch (lhs.day, rhs.day) {
         case let (l?, r?) where l != r:
-            return l > r
-        case (_?, nil):
-            return true
+            return l < r
         case (nil, _?):
+            return true
+        case (_?, nil):
             return false
         default:
-            let lhsCreated = FieldClock.key(lhs.createdAt)
-            let rhsCreated = FieldClock.key(rhs.createdAt)
-            if lhsCreated != rhsCreated { return lhsCreated > rhsCreated }
-            if lhs.isManualOverride != rhs.isManualOverride { return lhs.isManualOverride }
-            return lhs.id > rhs.id
+            if lhs.snapshot.origin.isUserConfirmed != rhs.snapshot.origin.isUserConfirmed {
+                return rhs.snapshot.origin.isUserConfirmed
+            }
+            if lhs.createdKey != rhs.createdKey {
+                return lhs.createdKey < rhs.createdKey
+            }
+            return lhs.snapshot.id < rhs.snapshot.id
         }
     }
 

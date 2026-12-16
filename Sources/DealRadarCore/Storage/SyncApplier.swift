@@ -23,8 +23,9 @@ public enum SyncMergeRules {
         func pickUserOrAI<T: Encodable & Equatable>(_ key: String, _ lv: T, _ rv: T) -> T {
             if mergedTS[key] != nil { return FieldClock.pick(lv, rv, at: localTS[key], remoteTS[key]) }
             // An older protected copy must not supply a value after the lock was released.
-            if localTS[key] != nil { return rv }
-            if remoteTS[key] != nil { return lv }
+            if (localTS[key] != nil) != (remoteTS[key] != nil) {
+                return localTS[key] != nil ? rv : lv
+            }
             let marker = "unlock:" + key
             if FieldClock.key(localTS[marker]) != FieldClock.key(remoteTS[marker]) {
                 return FieldClock.pick(lv, rv, at: localTS[marker], remoteTS[marker])
@@ -46,6 +47,7 @@ public enum SyncMergeRules {
         merged.cadence = pickUserOrAI("cadence", local.cadence, remote.cadence)
         merged.deadline = pickUserOrAI("deadline", local.deadline, remote.deadline)
         merged.path = pickUserOrAI("path", local.path, remote.path)
+        merged.providerKeysJSON = pickUserOrAI("provider_keys_json", local.providerKeysJSON, remote.providerKeysJSON)
 
         // Split AI fit_json vs. user-owned fit_override & planning_json
         merged.fitJSON = FieldClock.pick(local.fitJSON, remote.fitJSON, at: local.aiUpdatedAt, remote.aiUpdatedAt)
@@ -67,17 +69,16 @@ public enum SyncMergeRules {
         let removed = Set(local.splitFromSourceIds + remote.splitFromSourceIds)
         merged.splitFromSourceIds = removed.sorted()
         merged.sourceIds = Set(local.sourceIds + remote.sourceIds).subtracting(removed).sorted()
-        func retained(_ id: String?) -> Bool { id.map { !removed.contains($0) } ?? true }
-        let entries = (local.entries + remote.entries).filter { retained($0.sourceId) }
-        merged.entries = EntryNormalizer.mergeAndSort(entries.sorted { CoreJSON.encode($0) < CoreJSON.encode($1) })
+        let entries = (local.entries + remote.entries).compactMap { $0.removingSources(removed) }
+        merged.entries = EntryNormalizer.mergeAndSort(entries)
         merged.attachments = mergeAttachments(local.attachments, remote.attachments).compactMap {
             $0.attributed(to: $0.sourceIDs.subtracting(removed))
         }
-        merged.evidence = mergeEvidence(local.evidence, remote.evidence).filter { retained($0.sourceId) }
+        merged.evidence = mergeEvidence(local.evidence, remote.evidence).filter { !removed.contains($0.sourceId) }
 
-        merged.publishedAt = min(local.publishedAt, remote.publishedAt)
-        merged.createdAt = min(local.createdAt, remote.createdAt)
-        merged.aiUpdatedAt = max(local.aiUpdatedAt, remote.aiUpdatedAt)
+        merged.publishedAt = FieldClock.earliest(local.publishedAt, remote.publishedAt)
+        merged.createdAt = FieldClock.earliest(local.createdAt, remote.createdAt)
+        merged.aiUpdatedAt = FieldClock.latest(local.aiUpdatedAt, remote.aiUpdatedAt)
         merged.userFieldTimestamps = mergedTS
         merged.ckSystemFields = remote.ckSystemFields ?? local.ckSystemFields
         return merged
@@ -100,7 +101,7 @@ public enum SyncMergeRules {
         for item in local.personalReminders + remote.personalReminders {
             if let old = reminders[item.id] {
                 var value = FieldClock.pick(old, item, at: old.updatedAt, item.updatedAt)
-                value.deletedAt = [old.deletedAt, item.deletedAt].compactMap { $0 }.max()
+                value.deletedAt = FieldClock.latest(old.deletedAt, item.deletedAt)
                 reminders[item.id] = value
             } else {
                 reminders[item.id] = item
@@ -110,8 +111,8 @@ public enum SyncMergeRules {
         merged.quotaUseIds = Array(Set(local.quotaUseIds + remote.quotaUseIds)).sorted()
         merged.logs = mergeProgressLogs(local.logs, remote.logs)
         merged.sourceIds = Array(Set(local.sourceIds + remote.sourceIds)).sorted()
-        merged.createdAt = min(local.createdAt, remote.createdAt)
-        merged.aiUpdatedAt = max(local.aiUpdatedAt, remote.aiUpdatedAt)
+        merged.createdAt = FieldClock.earliest(local.createdAt, remote.createdAt)
+        merged.aiUpdatedAt = FieldClock.latest(local.aiUpdatedAt, remote.aiUpdatedAt)
         merged.userFieldTimestamps = mergedTS
         merged.ckSystemFields = remote.ckSystemFields ?? local.ckSystemFields
         return merged
@@ -162,8 +163,8 @@ public enum SyncMergeRules {
         merged.linkedParticipationId = FieldClock.pick(local.linkedParticipationId, remote.linkedParticipationId, at: local.systemUpdatedAt, remote.systemUpdatedAt)
         merged.periodKey = FieldClock.pick(local.periodKey, remote.periodKey, at: local.systemUpdatedAt, remote.systemUpdatedAt)
         merged.issuanceBatchId = FieldClock.pick(local.issuanceBatchId, remote.issuanceBatchId, at: local.systemUpdatedAt, remote.systemUpdatedAt)
-        merged.createdAt = min(local.createdAt, remote.createdAt)
-        merged.systemUpdatedAt = max(local.systemUpdatedAt, remote.systemUpdatedAt)
+        merged.createdAt = FieldClock.earliest(local.createdAt, remote.createdAt)
+        merged.systemUpdatedAt = FieldClock.latest(local.systemUpdatedAt, remote.systemUpdatedAt)
         merged.userFieldTimestamps = mergedTS
         merged.ckSystemFields = remote.ckSystemFields ?? local.ckSystemFields
         return merged
@@ -173,12 +174,11 @@ public enum SyncMergeRules {
     /// A phone calibration must not promote the phone's stale status or qualifying figures.
     private static func mergeAirline(_ local: EntitlementRecord, _ remote: EntitlementRecord, into result: inout EntitlementRecord) {
         let a = local.airlineMetadata, b = remote.airlineMetadata
-        let left = a.observationAt ?? a.lastRefreshedAt
-        let right = b.observationAt ?? b.lastRefreshedAt
+        let left = FieldClock.latest(a.observationAt, a.lastRefreshedAt)
+        let right = FieldClock.latest(b.observationAt, b.lastRefreshedAt)
         var metadata = FieldClock.pick(a, b, at: left, right)
-        metadata.calibratedAt = FieldClock.pick(a.calibratedAt, b.calibratedAt, at: a.calibratedAt, b.calibratedAt)
-        metadata.redeemableVerifiedAt = FieldClock.pick(a.redeemableVerifiedAt, b.redeemableVerifiedAt,
-                                                       at: a.redeemableVerifiedAt, b.redeemableVerifiedAt)
+        metadata.calibratedAt = FieldClock.latest(a.calibratedAt, b.calibratedAt)
+        metadata.redeemableVerifiedAt = FieldClock.latest(a.redeemableVerifiedAt, b.redeemableVerifiedAt)
         if let calibrated = metadata.calibratedAt {
             metadata.redeemableBatchesPendingVerification = FieldClock.key(calibrated) >= FieldClock.key(metadata.redeemableVerifiedAt)
         }
@@ -204,8 +204,8 @@ public enum SyncMergeRules {
         merged.metadataJSON = pick("metadata_json", local.metadataJSON, remote.metadataJSON)
         merged.active = pick("active", local.active, remote.active)
         merged.userFieldTimestamps = mergeTimestamps(left, right)
-        merged.updatedAt = max(local.updatedAt, remote.updatedAt)
-        merged.createdAt = min(local.createdAt, remote.createdAt)
+        merged.updatedAt = FieldClock.latest(local.updatedAt, remote.updatedAt)
+        merged.createdAt = FieldClock.earliest(local.createdAt, remote.createdAt)
         merged.ckSystemFields = remote.ckSystemFields ?? local.ckSystemFields
         return merged
     }
@@ -223,7 +223,7 @@ public enum SyncMergeRules {
         merged.daytimeReminderHour = pick("daytime_reminder_hour", local.daytimeReminderHour, remote.daytimeReminderHour)
         merged.quietEndHour = pick("quiet_end_hour", local.quietEndHour, remote.quietEndHour)
         merged.userFieldTimestamps = mergedTS
-        merged.updatedAt = max(local.updatedAt, remote.updatedAt)
+        merged.updatedAt = FieldClock.latest(local.updatedAt, remote.updatedAt)
         merged.ckSystemFields = remote.ckSystemFields ?? local.ckSystemFields
         return merged
     }
@@ -236,14 +236,15 @@ public enum SyncMergeRules {
             let key = item.mergeKey
             if let existing = byKey[key] {
                 var value = FieldClock.pick(existing, item, at: existing.createdAt, item.createdAt)
-                value.deletedAt = [existing.deletedAt, item.deletedAt].compactMap { $0 }.max()
+                value.deletedAt = FieldClock.latest(existing.deletedAt, item.deletedAt)
                 byKey[key] = value
             } else {
                 byKey[key] = item
             }
         }
         return byKey.values.sorted {
-            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+            let left = FieldClock.key($0.createdAt), right = FieldClock.key($1.createdAt)
+            if left != right { return left < right }
             return $0.id < $1.id
         }
     }
@@ -254,7 +255,7 @@ public enum SyncMergeRules {
             let key = item.mergeKey
             if let existing = byKey[key] {
                 var value = FieldClock.pick(existing, item, at: existing.createdAt, item.createdAt)
-                value.deletedAt = [existing.deletedAt, item.deletedAt].compactMap { $0 }.max()
+                value.deletedAt = FieldClock.latest(existing.deletedAt, item.deletedAt)
                 byKey[key] = value
             } else {
                 byKey[key] = item
@@ -302,7 +303,7 @@ public enum SyncMergeRules {
         var out = a
         for (k, v) in b {
             if let cur = out[k] {
-                out[k] = FieldClock.pick(cur, v, at: cur, v)
+                out[k] = FieldClock.latest(cur, v)
             } else {
                 out[k] = v
             }

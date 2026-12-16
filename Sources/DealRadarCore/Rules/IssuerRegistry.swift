@@ -281,8 +281,16 @@ public enum IssuerRegistry {
         return Array(Set([known.canonicalName, known.key] + known.aliases))
     }
 
-    /// Extracts normalized bank, payment-platform, airline, and co-brand merchant keys
-    /// for decoupled Stage-1 deduplication & fact-attribution recall (`entity_keys_json`).
+    // Index the fixed vocabulary once. Short ASCII codes are valid for exact issuer
+    // lookup but too ambiguous to match as substrings in an offer or message.
+    private static let textAliases = allIssuers.map { issuer in
+        let aliases = ([issuer.canonicalName] + issuer.aliases)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { $0.count >= 4 || ($0.count >= 2 && !$0.allSatisfy(\.isASCII)) }
+        return (key: issuer.key, aliases: Set(aliases))
+    }
+
+    /// Extract normalized keys from the supplied terms, independently of historical recall.
     public static func extractEntityKeys(issuer: String, title: String = "", text: String = "") -> [String] {
         var keys = Set<String>()
         let primaryKey = canonicalKey(for: issuer)
@@ -291,21 +299,8 @@ public enum IssuerRegistry {
         }
 
         let haystack = "\(issuer) \(title) \(text)".lowercased()
-        let ambiguousASCII: Set<String> = ["jd", "ana", "bob", "abc", "boc", "ccb", "cib", "ceb", "cgb", "pab", "hxb", "scb", "cmb"]
-        for entry in allIssuers {
-            let candidates = [entry.canonicalName] + entry.aliases
-            for rawAlias in candidates {
-                let alias = rawAlias.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                guard alias.count >= 2 else { continue }
-                let hasNonASCII = alias.unicodeScalars.contains { !$0.isASCII }
-                if !hasNonASCII && (alias.count < 4 || ambiguousASCII.contains(alias)) {
-                    continue
-                }
-                if haystack.contains(alias) {
-                    keys.insert(entry.key)
-                    break
-                }
-            }
+        for entry in textAliases where !keys.contains(entry.key) && entry.aliases.contains(where: { haystack.contains($0) }) {
+            keys.insert(entry.key)
         }
         return keys.sorted()
     }

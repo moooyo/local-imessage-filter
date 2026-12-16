@@ -45,7 +45,7 @@ extension CalendarPlanner {
 
         for part in participations {
             guard part.trackingEnabled else { continue }
-            guard part.enrollmentState != .stopped && part.enrollmentState != .skipped else { continue }
+            guard part.enrollmentState != .skipped else { continue }
             guard let offer = offerByID[part.offerId] else { continue }
             guard !isCampaignExplicitlyStopped(offer) else { continue }
 
@@ -122,7 +122,7 @@ extension CalendarPlanner {
                     slotKey: slot.slotKey
                 )
                 let occState = part.occurrenceState(for: identity)?.status ?? enrollmentFallback
-                if includeInactiveStates || (occState != .skipped && occState != .enrolled && occState != .stopped) {
+                if includeInactiveStates || (occState != .skipped && occState != .enrolled) {
                     results.append(
                         TrackedOccurrence(
                             identity: identity,
@@ -172,7 +172,7 @@ extension CalendarPlanner {
                         } else {
                             occState = recordedState ?? .notEnrolled
                         }
-                        if includeInactiveStates || (occState != .skipped && occState != .enrolled && occState != .stopped) {
+                        if includeInactiveStates || (occState != .skipped && occState != .enrolled) {
                             results.append(
                                 TrackedOccurrence(
                                     identity: identity,

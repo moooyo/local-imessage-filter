@@ -41,7 +41,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
         let pinyinInitials: String
         let titleLower: String
         let issuerLower: String
-        let entityKeySet: Set<String>
+        let providerKeys: Set<String>
     }
 
     private let lock = NSLock()
@@ -70,14 +70,20 @@ public final class LocalSearchEngine: @unchecked Sendable {
     ) -> [SearchHit] {
         let snapshot = lock.withLock { self.index }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let queryTerms = tokenizeQuery(trimmed)
+        let queryTerms = tokenizeQuery(trimmed).map { (text: $0, providerKey: IssuerRegistry.canonicalKey(for: $0)) }
 
         var hits: [SearchHit] = []
         for entry in snapshot {
             let offer = entry.offer
 
-            guard OfferVisibility.includes(offer, scope: scope, holdings: holdings, catalogInitialized: catalogInitialized,
-                                           includeIneligible: includeIneligible) else { continue }
+            guard OfferVisibility.includes(
+                offer,
+                scope: scope,
+                holdings: holdings,
+                catalogInitialized: catalogInitialized,
+                includeIneligible: includeIneligible,
+                providerKeys: entry.providerKeys
+            ) else { continue }
             if !matchesTokenFilters(
                 entry: entry,
                 tokens: tokens,
@@ -95,7 +101,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
             var totalScore = 0.0
             var matchedAll = true
             for term in queryTerms {
-                let termScore = scoreTerm(term, against: entry)
+                let termScore = scoreTerm(term.text, providerKey: term.providerKey, against: entry)
                 if termScore <= 0 {
                     matchedAll = false
                     break
@@ -146,11 +152,20 @@ public final class LocalSearchEngine: @unchecked Sendable {
     }
 
     private func buildEntry(for offer: OfferRecord) -> IndexedOffer {
-        let aliasStrings = IssuerRegistry.aliases(for: offer.canonicalIssuer).joined(separator: " ")
+        let currentCanonicalIssuer = IssuerRegistry.canonicalName(for: offer.issuer)
+        let providerKeys = OfferVisibility.providerKeys(for: offer)
+        let aliasStrings = IssuerRegistry.aliases(for: currentCanonicalIssuer).joined(separator: " ")
+        let providerNames = providerKeys
+            .compactMap { IssuerRegistry.matchKnownIssuer(rawIssuer: $0)?.canonicalName }
+            .sorted()
+            .joined(separator: " ")
+        let paymentChannel = offer.planningRules?.paymentChannel ?? ""
         let rawBlob = [
             offer.issuer,
-            offer.canonicalIssuer,
+            currentCanonicalIssuer,
             aliasStrings,
+            providerNames,
+            paymentChannel,
             offer.title,
             offer.benefit,
             offer.cadence ?? "",
@@ -160,9 +175,11 @@ public final class LocalSearchEngine: @unchecked Sendable {
         ].joined(separator: " ")
 
         let simplified = Self.toSimplifiedLower(rawBlob)
-        let titleSimple = Self.toSimplifiedLower("\(offer.issuer) \(offer.canonicalIssuer) \(offer.title)")
-        let issuerSimple = Self.toSimplifiedLower("\(offer.issuer) \(offer.canonicalIssuer) \(aliasStrings)")
-        let py = Self.toPinyin("\(offer.issuer) \(offer.canonicalIssuer) \(aliasStrings) \(offer.title) \(offer.benefit)")
+        let titleSimple = Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer) \(offer.title)")
+        let issuerSimple = Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer) \(aliasStrings)")
+        let py = Self.toPinyin(
+            "\(offer.issuer) \(currentCanonicalIssuer) \(aliasStrings) \(providerNames) \(paymentChannel) \(offer.title) \(offer.benefit)"
+        )
 
         return IndexedOffer(
             offer: offer,
@@ -171,7 +188,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
             pinyinInitials: py.initials,
             titleLower: titleSimple,
             issuerLower: issuerSimple,
-            entityKeySet: OfferVisibility.providerKeys(for: offer)
+            providerKeys: providerKeys
         )
     }
 
@@ -204,7 +221,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
         return terms
     }
 
-    private func scoreTerm(_ term: String, against entry: IndexedOffer) -> Double {
+    private func scoreTerm(_ term: String, providerKey: String, against entry: IndexedOffer) -> Double {
         var best = 0.0
 
         // 1. Direct substring match (title / issuer / full text)
@@ -216,20 +233,9 @@ public final class LocalSearchEngine: @unchecked Sendable {
             best = max(best, 15.0)
         }
 
-        // 2. IssuerRegistry canonical / alias expansion (e.g., "cmb" -> "招商银行" / "掌上生活")
-        let expandedAliases = IssuerRegistry.aliases(for: term)
-        if !expandedAliases.isEmpty {
-            let key = IssuerRegistry.canonicalKey(for: term)
-            if entry.entityKeySet.contains(key) {
-                best = max(best, 28.0)
-            }
-            for alias in expandedAliases {
-                let norm = Self.toSimplifiedLower(alias)
-                if entry.issuerLower.contains(norm) || entry.simplifiedLower.contains(norm) {
-                    best = max(best, 24.0)
-                    break
-                }
-            }
+        // 2. Unified indexed provider key match (covers issuer aliases, payment channels, fit banks, and explicit keys)
+        if !providerKey.isEmpty && entry.providerKeys.contains(providerKey) {
+            best = max(best, 28.0)
         }
 
         // 3. Domain synonym expansion (e.g., "贵宾厅" <-> "龙腾", "加油" <-> "中石化")
@@ -268,9 +274,8 @@ public final class LocalSearchEngine: @unchecked Sendable {
         for token in tokens {
             switch token {
             case .issuer(let raw):
-                let canon = IssuerRegistry.canonicalName(for: raw)
                 let key = IssuerRegistry.canonicalKey(for: raw)
-                if offer.canonicalIssuer != canon && !entry.entityKeySet.contains(key) {
+                if key.isEmpty || !entry.providerKeys.contains(key) {
                     return false
                 }
             case .category(let cat):

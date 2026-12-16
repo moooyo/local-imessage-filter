@@ -59,6 +59,8 @@ public enum FactCategory: String, Codable, Hashable, CaseIterable, Sendable {
     case usage
     case balanceCheckpoint = "balance_checkpoint"
     case communityReport = "community_report"
+
+    public var isPoolReceipt: Bool { self == .usage || self == .balanceCheckpoint }
 }
 
 public enum FactPolarity: String, Codable, Hashable, CaseIterable, Sendable {

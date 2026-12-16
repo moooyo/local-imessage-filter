@@ -94,7 +94,7 @@ struct DealRadarStep3Tests {
 
         let part = ParticipationRecord(
             offerId: offer.id, periodKey: "2026-12", enrollmentState: .enrolled, trackingEnabled: true, reminderLevel: .mustGrab,
-            quotaUseIds: ["q1"], logs: [ProgressSnapshot(id: "p1", label: "¥2,400", value: ScaledQuantity(minorUnits: 240_000, unit: .cny), isManualOverride: true, origin: .manualIphone)]
+            quotaUseIds: ["q1"], logs: [ProgressSnapshot(id: "p1", label: "¥2,400", value: ScaledQuantity(minorUnits: 240_000, unit: .cny), origin: .manualIphone)]
         )
         let decodedPart = try #require(CloudKitRecordCodec.decodeParticipation(from: CloudKitRecordCodec.encode(part)))
         #expect(decodedPart.id == part.id)
@@ -157,7 +157,7 @@ struct DealRadarStep3Tests {
         // Offline iPhone edits user_notes, deadline & attaches a manual photo
         _ = try iosOffers.updateOfferFields(offerId: "o-conflict", patch: OfferFieldPatch(deadline: .some("2026-12-31")), basedOn: base, now: "2026-12-10T10:00:00Z")
         _ = try iosOffers.updateUserNotes(offerId: "o-conflict", notes: "iPhone离线备注", basedOn: base, now: "2026-12-10T10:00:00Z")
-        _ = try iosOffers.attachMedia(offerId: "o-conflict", attachment: AttachmentRef(sha256: "phonephoto1", ext: "jpg", role: .manualPhoto), queueRemoteUpload: true)
+        _ = try iosOffers.attachMedia(offerId: "o-conflict", attachment: AttachmentRef(sha256: "phonephoto1", ext: "jpg", role: .manualPhoto))
 
         // Mac edits title, favorites, runs AI Fit enrichment & attaches poster
         _ = try macOffers.updateOfferFields(offerId: "o-conflict", patch: OfferFieldPatch(title: "Mac修订标题"), basedOn: base, now: "2026-12-10T10:05:00Z")

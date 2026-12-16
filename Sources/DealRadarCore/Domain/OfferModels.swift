@@ -35,36 +35,64 @@ public enum QRPurpose: String, Codable, Hashable, CaseIterable, Sendable {
 }
 
 public struct OfferEntry: Codable, Hashable, Sendable {
-    public let label: String
+    struct SourceAttribution: Codable, Hashable, Sendable {
+        let sourceId: String?
+        let label: String
+        let purpose: QRPurpose
+        let fromPoster: Bool
+        let previewTitle: String?
+        let previewDescription: String?
+        let previewImageHash: String?
+    }
+
     public let kind: EntryKind
     public let value: String
-    public let purpose: QRPurpose
-    public let fromPoster: Bool
-    public let sourceId: String?
-    public let previewTitle: String?
-    public let previewDescription: String?
-    public let previewImageHash: String?
+    // Keep the primary contribution once. A derived display row is never a new source on replay.
+    private let primary: SourceAttribution
+    private let others: [SourceAttribution]?
+    var attributions: [SourceAttribution] { [primary] + (others ?? []) }
+
+    public var purpose: QRPurpose { primary.purpose }
+    public var sourceId: String? { primary.sourceId }
+    public var sourceIDs: Set<String> { Set(attributions.compactMap(\.sourceId)) }
+    public var fromPoster: Bool { primary.fromPoster || others?.contains(where: \.fromPoster) == true }
+    public var label: String { primary.label.isEmpty ? others?.first { !$0.label.isEmpty }?.label ?? "" : primary.label }
+    public var previewTitle: String? { preview(\.previewTitle) }
+    public var previewDescription: String? { preview(\.previewDescription) }
+    public var previewImageHash: String? { preview(\.previewImageHash) }
+
+    private func preview(_ path: KeyPath<SourceAttribution, String?>) -> String? {
+        if let value = primary[keyPath: path], !value.isEmpty { return value }
+        return others?.lazy.compactMap { $0[keyPath: path] }.first { !$0.isEmpty }
+    }
 
     public init(
-        label: String,
-        kind: EntryKind,
-        value: String,
-        purpose: QRPurpose,
-        fromPoster: Bool = false,
-        sourceId: String? = nil,
-        previewTitle: String? = nil,
-        previewDescription: String? = nil,
-        previewImageHash: String? = nil
+        label: String, kind: EntryKind, value: String, purpose: QRPurpose,
+        fromPoster: Bool = false, sourceId: String? = nil, previewTitle: String? = nil,
+        previewDescription: String? = nil, previewImageHash: String? = nil
     ) {
-        self.label = label
         self.kind = kind
         self.value = value
-        self.purpose = purpose
-        self.fromPoster = fromPoster
-        self.sourceId = sourceId
-        self.previewTitle = previewTitle
-        self.previewDescription = previewDescription
-        self.previewImageHash = previewImageHash
+        primary = SourceAttribution(sourceId: sourceId, label: label, purpose: purpose, fromPoster: fromPoster,
+                                    previewTitle: previewTitle, previewDescription: previewDescription, previewImageHash: previewImageHash)
+        others = nil
+    }
+
+    init?(kind: EntryKind, value: String, ranked: [SourceAttribution]) {
+        guard let first = ranked.first else { return nil }
+        self.kind = kind
+        self.value = value
+        primary = first
+        others = ranked.count > 1 ? Array(ranked.dropFirst()) : nil
+    }
+
+    func keepingSources(_ ids: Set<String>) -> OfferEntry? {
+        Self(kind: kind, value: value, ranked: attributions.filter { $0.sourceId.map(ids.contains) ?? false })
+    }
+
+    func removingSources(_ ids: Set<String>) -> OfferEntry? {
+        guard !ids.isEmpty else { return self }
+        return Self(kind: kind, value: value, ranked: attributions.filter { !($0.sourceId.map(ids.contains) ?? false) })
     }
 }
 
@@ -254,6 +282,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
     public var issuer: String
     public var canonicalIssuer: String
     public var entityKeysJSON: String
+    public var providerKeysJSON: String
     public var title: String
     public var benefit: String
     public var category: OfferCategory
@@ -293,6 +322,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         case issuer
         case canonicalIssuer = "canonical_issuer"
         case entityKeysJSON = "entity_keys_json"
+        case providerKeysJSON = "provider_keys_json"
         case title
         case benefit
         case category
@@ -329,6 +359,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         issuer: String,
         canonicalIssuer: String? = nil,
         entityKeys: [String] = [],
+        providerKeys: [String] = [],
         title: String,
         benefit: String,
         category: OfferCategory,
@@ -363,6 +394,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         self.issuer = issuer
         self.canonicalIssuer = canonicalIssuer ?? IssuerRegistry.canonicalName(for: issuer)
         self.entityKeysJSON = CoreJSON.encode(entityKeys)
+        self.providerKeysJSON = providerKeys.isEmpty ? "[]" : CoreJSON.encode(OfferVisibility.normalizeProviderKeys(providerKeys))
         self.title = title
         self.benefit = benefit
         self.category = category
@@ -399,6 +431,11 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
     public var entityKeys: [String] {
         get { CoreJSON.decode([String].self, from: entityKeysJSON, default: []) }
         set { entityKeysJSON = CoreJSON.encode(Array(Set(newValue)).sorted()) }
+    }
+
+    public var providerKeys: [String] {
+        get { CoreJSON.decode([String].self, from: providerKeysJSON, default: []) }
+        set { providerKeysJSON = newValue.isEmpty ? "[]" : CoreJSON.encode(OfferVisibility.normalizeProviderKeys(newValue)) }
     }
 
     public var fitPredicate: FitPredicate? {

@@ -472,12 +472,14 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
     private func reload() {
         holdings = (try? walletRepo.fetchHoldings(activeOnly: true)) ?? []
         profile = (try? walletRepo.fetchUserProfile()) ?? UserProfileRecord(catalogInitialized: true)
-        offers = (try? offerRepo.fetchActiveOffers()) ?? []
+        if let current = try? offerRepo.fetchActiveOffers(), current != offers {
+            offers = current
+            searchEngine.rebuild(with: current)
+        }
         participations = (try? walletRepo.fetchParticipations()) ?? []
         entitlements = (try? walletRepo.fetchActiveEntitlements()) ?? []
         pendingSources = (try? sourceRepo.fetchSourcesWithPendingFacts()) ?? []
         pendingEntitlementReceipts = (try? sourceRepo.receipts.fetchPendingEntitlementReceipts()) ?? []
-        searchEngine.rebuild(with: offers)
     }
 
     private func recordManualUse(

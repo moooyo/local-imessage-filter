@@ -96,6 +96,11 @@ public enum LogOrigin: String, Codable, Hashable, CaseIterable, Sendable {
     case manualIphone = "manual_iphone"
     case official
     case screenshot
+
+    /// Direct user entry or user-confirmed screenshot import.
+    public var isUserConfirmed: Bool {
+        self != .official
+    }
 }
 
 public struct ProgressSnapshot: Codable, Hashable, Sendable {
@@ -106,7 +111,6 @@ public struct ProgressSnapshot: Codable, Hashable, Sendable {
     public let isRemainingGap: Bool
     public let isAchieved: Bool
     public let cutoffDate: CivilDate?
-    public let isManualOverride: Bool
     public let origin: LogOrigin
     public let sourceId: String?
     public let sourceBlock: String?
@@ -121,7 +125,6 @@ public struct ProgressSnapshot: Codable, Hashable, Sendable {
         isRemainingGap: Bool = false,
         isAchieved: Bool = false,
         cutoffDate: CivilDate? = nil,
-        isManualOverride: Bool = false,
         origin: LogOrigin,
         sourceId: String? = nil,
         sourceBlock: String? = nil,
@@ -141,7 +144,6 @@ public struct ProgressSnapshot: Codable, Hashable, Sendable {
         self.isRemainingGap = isRemainingGap
         self.isAchieved = isAchieved
         self.cutoffDate = cutoffDate
-        self.isManualOverride = isManualOverride
         self.origin = origin
         self.sourceId = sourceId
         self.sourceBlock = sourceBlock

@@ -6,6 +6,7 @@ import GRDB
 public final class DatabaseContainer: Sendable {
     public let writer: any DatabaseWriter
     public let databaseURL: URL?
+    let undoScope = UUID()
 
     public init(databaseURL: URL) throws {
         let dir = databaseURL.deletingLastPathComponent()
@@ -89,6 +90,7 @@ public final class DatabaseContainer: Sendable {
                     issuer                     TEXT NOT NULL,
                     canonical_issuer           TEXT NOT NULL,
                     entity_keys_json           TEXT NOT NULL DEFAULT '[]',
+                    provider_keys_json         TEXT NOT NULL DEFAULT '[]',
                     title                      TEXT NOT NULL,
                     benefit                    TEXT NOT NULL,
                     category                   TEXT NOT NULL,

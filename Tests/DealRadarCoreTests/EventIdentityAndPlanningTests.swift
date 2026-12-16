@@ -734,7 +734,7 @@ struct EventIdentityAndPlanningTests {
         #expect(prReminders[0].stableID == "occ:\(offlinePart.id):personal:pr-1:at")
 
         // Stopping tracking clears unexecuted personal reminders
-        offlinePart.enrollmentState = .stopped
+        offlinePart.trackingEnabled = false
         offlinePart.clearUnexecutedPersonalReminders(after: dec10, now: "2026-12-10T02:00:00Z")
         let afterStop = CalendarPlanner.planReminders(
             offers: [offlineOffer], participations: [offlinePart], entitlements: [],
