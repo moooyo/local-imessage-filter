@@ -29,19 +29,25 @@ public struct SourceProcessingOutcome: Sendable {
     }
 }
 
-/// Coordinates the full Mac AI recognition pipeline over an immutable `sources` revision:
-/// 1. Same-source `Discover -> FactGate/FactRead` ordering (FactRead waits for same-source Discover commit).
-/// 2. Decoupled `HardCandidateFilter` + `Match` -> flat evidence absorption (`OfferRepository.mergeOffers`).
-/// 3. Automatic `Extract(Fit)` (skipping already-expired offers during backfill), `VisionPosterAnalyzer` (`QR#`),
-///    and dual-guarded `LinkMetadataAdapter` OpenGraph preview enrichment.
-/// 4. Unified high-recall `FactGate(off) -> 18-field FactRead(b512)` -> `EvidenceGuard` -> Repositories / `receipt_facts`.
-/// 5. Explicit on-demand Mac actions: `preFillPlanning` (Track) and `generateSummary` (AI Summarize).
+/// Coordinates the Mac AI recognition pipeline over an immutable `sources` revision:
+/// 1. When a local oMLX decision transport (`d3-flash-oQ4e`, Apache-2.0) is active on textual sources, runs
+///    `JointGateCodec` (`hasOffer` + `hasFact`) to gate out pure noise before invoking `Qwen3.5-4B-8bit` extraction.
+///    (Sources carrying poster attachments always enter `Discover` so visual-only offers are never missed.)
+/// 2. Same-source `Discover -> FactRead` ordering (FactRead waits for same-source Discover commit).
+/// 3. Decoupled `HardCandidateFilter` + calibrated `Match` (`d3-flash-oQ4e` Decision API `p >= 0.50`, or Chat enum fallback)
+///    -> flat evidence absorption (`OfferRepository.mergeOffers`).
+/// 4. Automatic `Extract(Fit)` (skipping already-expired offers during backfill), `VisionPosterAnalyzer` (`QR#`),
+///    and dual-guarded `LinkMetadataAdapter` OpenGraph preview enrichment (`d3-flash-oQ4e` Decision API or Chat fallback).
+/// 5. Unified high-recall Fact lane (`JointGate` or Chat `FactGate` -> 18-field `FactRead(b512)`) -> `EvidenceGuard`
+///    -> Repositories / `receipt_facts`.
+/// 6. Explicit on-demand Mac actions: `preFillPlanning` (Track) and `generateSummary` (AI Summarize).
 public final class PipelineOrchestrator: Sendable {
     private let offerRepo: OfferRepository
     private let sourceRepo: SourceRepository
     private let attachmentStore: AttachmentStore
     private let linkAdapter: LinkMetadataAdapter
     private let transport: any AIInferenceTransport
+    private let decisionTransport: (any AIDecisionTransport)?
     private let queue: InferenceQueue
 
     public init(
@@ -50,6 +56,7 @@ public final class PipelineOrchestrator: Sendable {
         attachmentStore: AttachmentStore,
         linkMetadataAdapter: LinkMetadataAdapter = LinkMetadataAdapter(),
         transport: any AIInferenceTransport,
+        decisionTransport: (any AIDecisionTransport)? = nil,
         queue: InferenceQueue = InferenceQueue(maxConcurrency: 2)
     ) {
         self.offerRepo = offerRepository
@@ -57,10 +64,17 @@ public final class PipelineOrchestrator: Sendable {
         self.attachmentStore = attachmentStore
         self.linkAdapter = linkMetadataAdapter
         self.transport = transport
+        if let decisionTransport {
+            self.decisionTransport = decisionTransport
+        } else if let client = transport as? OMLXClient, client.config.decisionModel != nil {
+            self.decisionTransport = client
+        } else {
+            self.decisionTransport = nil
+        }
         self.queue = queue
     }
 
-    // MARK: - Full Same-Source Pipeline (Discover -> Match/Enrich -> FactGate/FactRead)
+    // MARK: - Full Same-Source Pipeline (JointGate -> Discover -> Match/Enrich -> FactRead)
 
     @discardableResult
     public func processSource(
@@ -71,12 +85,42 @@ public final class PipelineOrchestrator: Sendable {
         var discoveredIDs: [String] = []
         var mergedIDs: [String] = []
 
+        let hasTextMaterial = !source.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || source.evidenceBlocks.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+        // Pre-gate: single-forward `JointGate` (`hasOffer` + `hasFact`) when local Decision API is active on text sources.
+        var jointGate: JointGateDecision?
+        if let decisionTransport,
+           hasTextMaterial,
+           (source.discoverStatus == .pending || source.factStatus == .pending) {
+            do {
+                jointGate = try await queue.enqueue(priority: priority) {
+                    try await JointGateCodec.evaluate(source: source, decisionTransport: decisionTransport)
+                }
+            } catch {
+                if source.discoverStatus == .pending {
+                    try sourceRepo.markSourceLaneStatus(
+                        sourceId: source.id,
+                        discoverStatus: .failed,
+                        failureReason: String(describing: error),
+                        expectedRevision: source.revision
+                    )
+                } else if source.factStatus == .pending {
+                    try sourceRepo.markSourceLaneStatus(
+                        sourceId: source.id,
+                        factStatus: .failed,
+                        failureReason: String(describing: error),
+                        expectedRevision: source.revision
+                    )
+                }
+                throw error
+            }
+        }
+
         // Lane 1: Discover (commits BEFORE same-source FactRead runs so mixed "receipt + new offer" resolves cleanly!)
         if source.discoverStatus == .pending {
             do {
                 let (posterAttachments, loadedPosters, missingAttachmentNames) = loadPosterAttachments(for: source)
-                let hasTextMaterial = !source.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || source.evidenceBlocks.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 if !hasTextMaterial {
                     if loadedPosters.isEmpty && source.attachmentRetryAttempts > 0 {
                         throw PipelineDiscoveryError.missingPosterMaterial("pending_attachment_download")
@@ -88,112 +132,123 @@ public final class PipelineOrchestrator: Sendable {
                     }
                 }
 
-                let cards = try await queue.enqueue(priority: priority) { [transport] in
-                    try await DiscoverCodec.discover(
-                        source: source,
-                        posterImages: loadedPosters,
-                        transport: transport
+                // Pure-text noise gated out by JointGate bypasses 4B Discover completely;
+                // sources with poster attachments always enter Discover so visual offers are never dropped.
+                if loadedPosters.isEmpty, let gate = jointGate, !gate.hasOffer {
+                    try Task.checkCancellation()
+                    (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
+                        [], source: source, entries: [], attachments: posterAttachments
                     )
-                }
-
-                // Extract URL entries from source text and scope Vision-verified poster QR codes per offer
-                let textURLs = IssuerRegistry.extractOrderedURLs(from: source.rawText)
-                var textEntries: [OfferEntry] = []
-                for url in textURLs {
-                    let preview = await linkAdapter.fetchPreviewIfSafe(
-                        url: url,
-                        surroundingText: source.rawText,
-                        sourceKind: source.kind,
-                        sender: source.senderId ?? source.streamKey,
-                        transport: transport
-                    )
-                    textEntries.append(
-                        OfferEntry(
-                            label: preview?.title ?? "活动链接",
-                            kind: .url,
-                            value: EntryNormalizer.normalizeURL(url),
-                            purpose: .lookup,
-                            fromPoster: false,
-                            sourceId: source.id,
-                            previewTitle: preview?.title,
-                            previewDescription: preview?.description
+                } else {
+                    let cards = try await queue.enqueue(priority: priority) { [transport] in
+                        try await DiscoverCodec.discover(
+                            source: source,
+                            posterImages: loadedPosters,
+                            transport: transport
                         )
-                    )
-                }
-                let sharedTextEntries = EntryNormalizer.mergeAndSort(textEntries)
-
-                let posterCollection = await collectPosterMaterials(
-                    for: source,
-                    attachments: posterAttachments,
-                    loadedPosters: loadedPosters,
-                    priority: priority
-                )
-                if cards.isEmpty && !posterCollection.posterOffers.isEmpty {
-                    throw PipelineDiscoveryError.incompletePosterDiscovery(offers: posterCollection.posterOffers)
-                }
-
-                var posterEntriesByCard: [[OfferEntry]] = Array(repeating: [], count: cards.count)
-                if !cards.isEmpty {
-                    for item in posterCollection.attributedEntries {
-                        if let ownerIndex = Self.resolvePosterOwnerIndex(ownerOffer: item.ownerOffer, cards: cards) {
-                            posterEntriesByCard[ownerIndex].append(item.entry)
-                        }
                     }
-                }
 
-                let existingOffers = cards.isEmpty ? [] : try offerRepo.fetchActiveOffers()
-                var plans: [OfferRepository.DiscoveryPlan] = []
-                for (idx, card) in cards.enumerated() {
-                    let cardEntries = EntryNormalizer.mergeAndSort(posterEntriesByCard[idx] + sharedTextEntries)
-                    let created = offerRepo.discoveryDraft(
-                        card, source: source, entries: cardEntries, attachments: posterAttachments
-                    )
-                    let target = CandidateTarget(
-                        issuer: created.issuer,
-                        title: created.title,
-                        text: "\(created.benefit) \(created.path ?? "") \(source.rawText)",
-                        category: created.category,
-                        deadline: created.deadline,
-                        urls: created.entries.filter { $0.kind == .url }.map(\.value),
-                        receivedAt: source.receivedAt,
-                        sourceId: source.id,
-                        excludeOfferIds: [created.id]
-                    )
-                    let candidates = HardCandidateFilter.selectCandidates(
-                        for: target,
-                        from: existingOffers,
-                        mode: .offerDedup
-                    )
-                    var match: OfferRecord?
-                    if !candidates.isEmpty {
-                        let matchCandidates = candidates.map {
-                            MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
-                        }
-                        let matchedID = try await queue.enqueue(priority: priority) { [transport] in
-                            try await MatchCodec.match(
-                                targetKind: "discover_offer",
-                                sourceKind: source.kind,
-                                receivedAt: source.receivedAt,
-                                targetText: HardCandidateFilter.formatMatchSummary(for: created),
-                                candidates: matchCandidates,
-                                transport: transport
+                    // Extract URL entries from source text and scope Vision-verified poster QR codes per offer
+                    let textURLs = IssuerRegistry.extractOrderedURLs(from: source.rawText)
+                    var textEntries: [OfferEntry] = []
+                    for url in textURLs {
+                        let preview = await linkAdapter.fetchPreviewIfSafe(
+                            url: url,
+                            surroundingText: source.rawText,
+                            sourceKind: source.kind,
+                            sender: source.senderId ?? source.streamKey,
+                            transport: transport,
+                            decisionTransport: decisionTransport
+                        )
+                        textEntries.append(
+                            OfferEntry(
+                                label: preview?.title ?? "活动链接",
+                                kind: .url,
+                                value: EntryNormalizer.normalizeURL(url),
+                                purpose: .lookup,
+                                fromPoster: false,
+                                sourceId: source.id,
+                                previewTitle: preview?.title,
+                                previewDescription: preview?.description
                             )
-                        }
-                        match = candidates.first { $0.id == matchedID }
+                        )
                     }
-                    var fit: FitPredicate?
-                    if priority != .backfill || !OfferVisibility.hasEnded(match ?? created, now: now) {
-                        let terms = "\(created.issuer) \(created.title) \(created.benefit) \(created.path ?? "") \(source.rawText)"
-                        fit = try? await queue.enqueue(priority: priority) { [transport] in
-                            try await FactAndExtractCodec.extractFit(termsText: terms, transport: transport)
+                    let sharedTextEntries = EntryNormalizer.mergeAndSort(textEntries)
+
+                    let posterCollection = await collectPosterMaterials(
+                        for: source,
+                        attachments: posterAttachments,
+                        loadedPosters: loadedPosters,
+                        priority: priority
+                    )
+                    if cards.isEmpty && !posterCollection.posterOffers.isEmpty {
+                        throw PipelineDiscoveryError.incompletePosterDiscovery(offers: posterCollection.posterOffers)
+                    }
+
+                    var posterEntriesByCard: [[OfferEntry]] = Array(repeating: [], count: cards.count)
+                    if !cards.isEmpty {
+                        for item in posterCollection.attributedEntries {
+                            if let ownerIndex = Self.resolvePosterOwnerIndex(ownerOffer: item.ownerOffer, cards: cards) {
+                                posterEntriesByCard[ownerIndex].append(item.entry)
+                            }
                         }
                     }
-                    plans.append(.init(card: card, target: match, fit: fit, scopedEntries: cardEntries))
+
+                    let existingOffers = cards.isEmpty ? [] : try offerRepo.fetchActiveOffers()
+                    var plans: [OfferRepository.DiscoveryPlan] = []
+                    for (idx, card) in cards.enumerated() {
+                        let cardEntries = EntryNormalizer.mergeAndSort(posterEntriesByCard[idx] + sharedTextEntries)
+                        let created = offerRepo.discoveryDraft(
+                            card, source: source, entries: cardEntries, attachments: posterAttachments
+                        )
+                        let target = CandidateTarget(
+                            issuer: created.issuer,
+                            title: created.title,
+                            text: "\(created.benefit) \(created.path ?? "") \(source.rawText)",
+                            category: created.category,
+                            deadline: created.deadline,
+                            urls: created.entries.filter { $0.kind == .url }.map(\.value),
+                            receivedAt: source.receivedAt,
+                            sourceId: source.id,
+                            excludeOfferIds: [created.id]
+                        )
+                        let candidates = HardCandidateFilter.selectCandidates(
+                            for: target,
+                            from: existingOffers,
+                            mode: .offerDedup
+                        )
+                        var match: OfferRecord?
+                        if !candidates.isEmpty {
+                            let matchCandidates = candidates.map {
+                                MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
+                            }
+                            let matchedID = try await queue.enqueue(priority: priority) { [transport, decisionTransport] in
+                                try await MatchCodec.match(
+                                    targetKind: "discover_offer",
+                                    sourceKind: source.kind,
+                                    receivedAt: source.receivedAt,
+                                    targetText: HardCandidateFilter.formatMatchSummary(for: created),
+                                    candidates: matchCandidates,
+                                    transport: transport,
+                                    decisionTransport: decisionTransport
+                                )
+                            }
+                            match = candidates.first { $0.id == matchedID }
+                        }
+                        var fit: FitPredicate?
+                        if priority != .backfill || !OfferVisibility.hasEnded(match ?? created, now: now) {
+                            let terms = "\(created.issuer) \(created.title) \(created.benefit) \(created.path ?? "") \(source.rawText)"
+                            fit = try? await queue.enqueue(priority: priority) { [transport] in
+                                try await FactAndExtractCodec.extractFit(termsText: terms, transport: transport)
+                            }
+                        }
+                        plans.append(.init(card: card, target: match, fit: fit, scopedEntries: cardEntries))
+                    }
+                    try Task.checkCancellation()
+                    (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
+                        plans, source: source, entries: sharedTextEntries, attachments: posterAttachments
+                    )
                 }
-                try Task.checkCancellation()
-                (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
-                    plans, source: source, entries: sharedTextEntries, attachments: posterAttachments
-                )
             } catch {
                 try sourceRepo.markSourceLaneStatus(sourceId: source.id, discoverStatus: .failed,
                                                     failureReason: String(describing: error), expectedRevision: source.revision)
@@ -201,13 +256,18 @@ public final class PipelineOrchestrator: Sendable {
             }
         }
 
-        // Lane 2: Unified high-recall FactGate(off) -> 18-field FactRead(b512) -> EvidenceGuard
+        // Lane 2: Unified high-recall FactGate (reusing JointGate when active) -> 18-field FactRead(b512) -> EvidenceGuard
         var factsApplied = 0
         var pendingQueued = 0
         if source.factStatus == .pending {
             do {
-                let hasFact = try await queue.enqueue(priority: priority) { [transport] in
-                    try await FactAndExtractCodec.runFactGate(source: source, transport: transport)
+                let hasFact: Bool
+                if let gate = jointGate {
+                    hasFact = gate.hasFact
+                } else {
+                    hasFact = try await queue.enqueue(priority: priority) { [transport] in
+                        try await FactAndExtractCodec.runFactGate(source: source, transport: transport)
+                    }
                 }
                 var plans: [SourceRepository.FactPlan] = []
                 if hasFact {
@@ -473,14 +533,15 @@ public final class PipelineOrchestrator: Sendable {
             let matchCands = pool.map {
                 MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
             }
-            let chosen = try await queue.enqueue(priority: priority) { [transport] in
+            let chosen = try await queue.enqueue(priority: priority) { [transport, decisionTransport] in
                 try await MatchCodec.match(
                     targetKind: fact.category.rawValue,
                     sourceKind: source.kind,
                     receivedAt: source.receivedAt,
                     targetText: "\(fact.issuer) \(fact.campaignName ?? "") \(fact.summary)",
                     candidates: matchCands,
-                    transport: transport
+                    transport: transport,
+                    decisionTransport: decisionTransport
                 )
             }
             if let chosen, let match = pool.first(where: { $0.id == chosen }) {

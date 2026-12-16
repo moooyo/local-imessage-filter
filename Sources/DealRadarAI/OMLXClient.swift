@@ -6,6 +6,9 @@ import Foundation
 public struct AIEndpointConfig: Equatable, Hashable, Sendable {
     public let baseURL: URL
     public let model: String
+    /// Optional dedicated local oMLX decision model (`POST /v1/decisions`, e.g. `d3-flash-oQ4e`).
+    /// Set to `nil` for remote OpenAI-compatible backfill endpoints that do not expose `/v1/decisions`.
+    public let decisionModel: String?
     public let apiKey: String?
     public let concurrency: Int
     public let timeoutSeconds: TimeInterval
@@ -13,12 +16,15 @@ public struct AIEndpointConfig: Equatable, Hashable, Sendable {
     public init(
         baseURL: URL = URL(string: "http://127.0.0.1:8000/v1")!,
         model: String = "Qwen3.5-4B-8bit",
+        decisionModel: String? = "d3-flash-oQ4e",
         apiKey: String? = nil,
         concurrency: Int = 2,
         timeoutSeconds: TimeInterval = 120
     ) {
         self.baseURL = baseURL
         self.model = model
+        let trimmedDecision = decisionModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.decisionModel = (trimmedDecision?.isEmpty == false) ? trimmedDecision : nil
         self.apiKey = apiKey
         self.concurrency = max(1, concurrency)
         self.timeoutSeconds = timeoutSeconds
@@ -104,6 +110,7 @@ public enum OMLXClientError: Error, Equatable, Sendable {
     case networkError(String)
     case truncatedResponse(finishReason: String?)
     case decodeFailed(String)
+    case decisionModelUnconfigured
 }
 
 public protocol AIInferenceTransport: Sendable {
@@ -111,9 +118,98 @@ public protocol AIInferenceTransport: Sendable {
     func send(_ request: AIChatRequest) async throws -> AIChatResponse
 }
 
-// MARK: - OMLXClient (Local oMLX + Optional One-Time Backfill Remote OpenAI-Compatible Override)
+// MARK: - Decision API Request / Response & Transport Protocol (`POST /v1/decisions`)
 
-public final class OMLXClient: AIInferenceTransport, @unchecked Sendable {
+public struct AIDecisionChoiceOption: Equatable, Hashable, Sendable {
+    public let value: String
+    public let description: String?
+
+    public init(value: String, description: String? = nil) {
+        self.value = value
+        self.description = description
+    }
+
+    func jsonObject() -> [String: Any] {
+        var obj: [String: Any] = ["value": value]
+        if let description, !description.isEmpty {
+            obj["description"] = description
+        }
+        return obj
+    }
+}
+
+public enum AIDecisionQuestion: Equatable, Sendable {
+    case predicate(name: String, instructions: String)
+    case choice(name: String, instructions: String, choices: [AIDecisionChoiceOption])
+
+    public var name: String {
+        switch self {
+        case .predicate(let name, _), .choice(let name, _, _):
+            return name
+        }
+    }
+
+    func jsonObject() -> [String: Any] {
+        switch self {
+        case .predicate(let name, let instructions):
+            return [
+                "name": name,
+                "type": "predicate",
+                "instructions": instructions,
+            ]
+        case .choice(let name, let instructions, let choices):
+            return [
+                "name": name,
+                "type": "choice",
+                "instructions": instructions,
+                "choices": choices.map { $0.jsonObject() },
+            ]
+        }
+    }
+}
+
+public struct AIDecisionRequest: Equatable, Sendable {
+    public let input: String
+    public let questions: [AIDecisionQuestion]
+
+    public init(input: String, questions: [AIDecisionQuestion]) {
+        self.input = input
+        self.questions = questions
+    }
+}
+
+public enum AIDecisionAnswer: Equatable, Sendable {
+    case predicate(name: String, probability: Double)
+    case choice(name: String, choice: String, confidence: Double, probabilities: [String: Double])
+    case refusal(name: String)
+
+    public var name: String {
+        switch self {
+        case .predicate(let name, _),
+             .choice(let name, _, _, _),
+             .refusal(let name):
+            return name
+        }
+    }
+}
+
+public struct AIDecisionResponse: Equatable, Sendable {
+    public let answers: [String: AIDecisionAnswer]
+    public let inputTokens: Int
+
+    public init(answers: [String: AIDecisionAnswer], inputTokens: Int = 0) {
+        self.answers = answers
+        self.inputTokens = inputTokens
+    }
+}
+
+public protocol AIDecisionTransport: Sendable {
+    func decide(_ request: AIDecisionRequest) async throws -> AIDecisionResponse
+}
+
+// MARK: - OMLXClient (Local oMLX Hybrid LLM + Decision + Optional One-Time Backfill Remote Override)
+
+public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var _config: AIEndpointConfig
     private let session: URLSession
@@ -154,10 +250,15 @@ public final class OMLXClient: AIInferenceTransport, @unchecked Sendable {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let list = obj["data"] as? [[String: Any]] {
                 let ids = list.compactMap { $0["id"] as? String }
-                if ids.isEmpty || ids.contains(cfg.model) {
-                    return .ready(loadedModels: ids)
+                if !ids.isEmpty {
+                    if !ids.contains(cfg.model) {
+                        return .modelMissing(expected: cfg.model, loadedModels: ids)
+                    }
+                    if let decModel = cfg.decisionModel, !ids.contains(decModel) {
+                        return .modelMissing(expected: decModel, loadedModels: ids)
+                    }
                 }
-                return .modelMissing(expected: cfg.model, loadedModels: ids)
+                return .ready(loadedModels: ids)
             }
             return .ready(loadedModels: [])
         } catch {
@@ -238,7 +339,112 @@ public final class OMLXClient: AIInferenceTransport, @unchecked Sendable {
         throw lastError ?? OMLXClientError.networkError("unknown_failure")
     }
 
+    public func decide(_ request: AIDecisionRequest) async throws -> AIDecisionResponse {
+        let cfg = config
+        guard let decisionModel = cfg.decisionModel, !decisionModel.isEmpty else {
+            throw OMLXClientError.decisionModelUnconfigured
+        }
+        let endpoint = cfg.baseURL.appendingPathComponent("decisions")
+        let body: [String: Any] = [
+            "model": decisionModel,
+            "input": request.input,
+            "questions": request.questions.map { $0.jsonObject() },
+        ]
+        let payload = try JSONSerialization.data(withJSONObject: body)
+        var urlReq = URLRequest(url: endpoint)
+        urlReq.httpMethod = "POST"
+        urlReq.timeoutInterval = cfg.timeoutSeconds
+        urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let key = cfg.apiKey, !key.isEmpty {
+            urlReq.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        urlReq.httpBody = payload
+
+        var lastError: Error?
+        for attempt in 0...maxRetries {
+            do {
+                let (data, resp) = try await session.data(for: urlReq)
+                guard let http = resp as? HTTPURLResponse else {
+                    throw OMLXClientError.networkError("non_http_response")
+                }
+                if !(200..<300).contains(http.statusCode) {
+                    let snippet = String(data: data.prefix(512), encoding: .utf8) ?? ""
+                    let err = OMLXClientError.httpError(statusCode: http.statusCode, body: snippet)
+                    if (http.statusCode == 429 || http.statusCode >= 500), attempt < maxRetries {
+                        lastError = err
+                        try await Task.sleep(for: .milliseconds(350 * (attempt + 1)))
+                        continue
+                    }
+                    throw err
+                }
+                return try parseDecisionResponse(data)
+            } catch let err as OMLXClientError {
+                throw err
+            } catch {
+                lastError = OMLXClientError.networkError(error.localizedDescription)
+                if attempt < maxRetries {
+                    try? await Task.sleep(for: .milliseconds(350 * (attempt + 1)))
+                    continue
+                }
+                throw lastError!
+            }
+        }
+        throw lastError ?? OMLXClientError.networkError("unknown_failure")
+    }
+
     // MARK: - Response Parsing & <think> / Code-Fence Stripping
+
+    private func parseDecisionResponse(_ data: Data) throws -> AIDecisionResponse {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawAnswers = root["answers"] as? [[String: Any]] else {
+            throw OMLXClientError.decodeFailed("missing_decision_answers")
+        }
+        var mapped: [String: AIDecisionAnswer] = [:]
+        for item in rawAnswers {
+            guard let name = item["name"] as? String,
+                  let type = item["type"] as? String else {
+                throw OMLXClientError.decodeFailed("invalid_decision_answer_entry")
+            }
+            switch type {
+            case "predicate":
+                guard let prob = (item["probability"] as? NSNumber)?.doubleValue else {
+                    throw OMLXClientError.decodeFailed("missing_predicate_probability:\(name)")
+                }
+                mapped[name] = .predicate(name: name, probability: prob)
+            case "choice":
+                guard let rawChoice = item["choice"] else {
+                    throw OMLXClientError.decodeFailed("missing_choice_value:\(name)")
+                }
+                let choiceValue: String
+                if let s = rawChoice as? String {
+                    choiceValue = s
+                } else if let b = rawChoice as? Bool {
+                    choiceValue = b ? "true" : "false"
+                } else {
+                    choiceValue = String(describing: rawChoice)
+                }
+                let confidence = (item["confidence"] as? NSNumber)?.doubleValue ?? 0.0
+                var probs: [String: Double] = [:]
+                if let rawProbs = item["probabilities"] as? [[String: Any]] {
+                    for p in rawProbs {
+                        if let prob = (p["probability"] as? NSNumber)?.doubleValue,
+                           let val = p["value"] {
+                            let key = (val as? String) ?? ((val as? Bool).map { $0 ? "true" : "false" } ?? String(describing: val))
+                            probs[key] = prob
+                        }
+                    }
+                }
+                mapped[name] = .choice(name: name, choice: choiceValue, confidence: confidence, probabilities: probs)
+            case "refusal":
+                mapped[name] = .refusal(name: name)
+            default:
+                throw OMLXClientError.decodeFailed("unsupported_decision_answer_type:\(type)")
+            }
+        }
+        let usage = root["usage"] as? [String: Any]
+        let inputTokens = usage?["input_tokens"] as? Int ?? 0
+        return AIDecisionResponse(answers: mapped, inputTokens: inputTokens)
+    }
 
     private func parseChatCompletion(_ data: Data) throws -> AIChatResponse {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],

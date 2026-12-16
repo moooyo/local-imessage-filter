@@ -109,7 +109,8 @@ public final class LinkMetadataAdapter: Sendable {
         surroundingText: String,
         sourceKind: SourceKind,
         sender: String,
-        transport: any AIInferenceTransport
+        transport: any AIInferenceTransport,
+        decisionTransport: (any AIDecisionTransport)? = nil
     ) async -> OpenGraphPreview? {
         // Stage 1: zero-network deterministic check
         guard Self.evaluateDeterministicURLGuard(rawURL) == .allowed else {
@@ -122,7 +123,8 @@ public final class LinkMetadataAdapter: Sendable {
             surroundingText: surroundingText,
             sourceKind: sourceKind,
             sender: sender,
-            transport: transport
+            transport: transport,
+            decisionTransport: decisionTransport
         )
         guard aiSafe, let url = URL(string: rawURL) else {
             return nil

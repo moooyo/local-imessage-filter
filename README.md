@@ -17,7 +17,7 @@ Open [the interactive design prototype](docs/design/index.html) locally in a bro
 
 ## Development baseline
 
-Target macOS 26+ with Xcode 26+ and Swift 6.2+. Ongoing recognition uses local oMLX with `Qwen3.5-4B-8bit` (with an optional temporary remote OpenAI-compatible HTTP endpoint for the one-time initial full history scan). Automatic Messages monitoring requires Full Disk Access on the Mac; manual use does not.
+Target macOS 26+ with Xcode 26+ and Swift 6.2+. Ongoing recognition uses local oMLX in a compact hybrid setup: `d3-flash-oQ4e` (`/v1/decisions`) for gating, candidate matching, and link safety paired with `Qwen3.5-4B-8bit` for open-ended extraction, poster vision, and summaries (with an optional temporary remote OpenAI-compatible HTTP endpoint for the one-time initial full history scan). Automatic Messages monitoring requires Full Disk Access on the Mac; manual use does not.
 
 [Package.swift](Package.swift) currently exports three library products:
 

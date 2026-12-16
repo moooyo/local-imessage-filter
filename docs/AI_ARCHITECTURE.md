@@ -1,8 +1,12 @@
 # Rewards Filter — AI Recognition Pipeline
 
-**v1 Target Specification · 2026-12-16** · [Application Architecture](ARCHITECTURE.md) · [Product Requirements](PRD.md)
+**v1 Target Specification · 2026-12-17** · [Application Architecture](ARCHITECTURE.md) · [Product Requirements](PRD.md)
 
-This specification defines the Mac-side AI inference boundary (`DealRadarAI`) and its handoff into `DealRadarMacEngine` and `DealRadarCore`. Ongoing live recognition runs strictly on **one externally managed resident local `Qwen3.5-4B-8bit` model** served through oMLX (`127.0.0.1`). For the **one-time initial full history scan** only, the user may optionally configure a fast remote OpenAI-compatible HTTP endpoint running the exact same prompts, schemas, and deterministic guardrails before switching back to local oMLX. The [application](ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh) owns identities, evidence retention, deterministic validation (`EvidenceGuard`), local persistence (domain repositories), search, planning, and notifications.
+This specification defines the Mac-side AI inference boundary (`DealRadarAI`) and its handoff into `DealRadarMacEngine` and `DealRadarCore`. Ongoing live recognition runs on a **two-model local oMLX hybrid stack** served on `127.0.0.1` (each model strictly under 10 GB):
+- **`d3-flash-oQ4e`** (~5.31 GB, Apache-2.0, `POST /v1/decisions`): zero-decode non-causal decision engine for `JointGate` (`hasOffer` + `hasFact`), calibrated `Match` (`p >= 0.50`, 15/15 abstention, 0 wrong links), and fail-closed `LinkSafety` (24/24 exact).
+- **`Qwen3.5-4B-8bit`** (~4.93 GB, `POST /v1/chat/completions`): open-ended structured extraction, vision, and prose engine for `Discover`, 18-field `FactRead`, `Extract(Fit)` (DNF), `VisionPosterAnalyzer` (`QR#`), on-demand `Extract(Planning)`, and on-demand `Summarize`.
+
+For the **one-time initial full history scan** only, the user may optionally configure a fast remote OpenAI-compatible HTTP endpoint (`decisionModel = nil`) which transparently falls back to the Chat codecs (`Discover`, `FactGate`, `Match`, `LinkSafety`) while running the exact same schemas and deterministic guardrails (`EvidenceGuard`) before switching back to local oMLX. The [application](ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh) owns identities, evidence retention, deterministic validation (`EvidenceGuard`), local persistence (domain repositories), search, planning, and notifications.
 
 > **Baseline vs. Target Status (2026-12-16):** The Step 2 SwiftPM codecs (`DealRadarAI`) and orchestration baseline (`DealRadarMacEngine`) are implemented and verified against `EvalFixtures/ai_pipeline/` via `scripts/eval_ai_pipeline_4b.py`. Downstream host-enforcement refinements marked **(Target)** below—such as routing ambiguous multi-pool bank debits and cross-month periods to `receipt_facts`, preserving `ProgressSnapshot.progressKind`, decoupling one-tap Tracking from on-demand `Extract(Planning)`, and wiring date-range batch reanalysis UI—are alignment deltas scheduled ahead of Step 4 app delivery.
 
@@ -12,31 +16,34 @@ This specification defines the Mac-side AI inference boundary (`DealRadarAI`) an
 
 The pipeline defines **five focused capabilities** scheduled over immutable source revisions (`sources.revision`). `Discover` and `Fact` run as strictly separate prompt lanes (empirical 4B benchmarks confirm single-task prompting maximizes both offer precision and fact recall):
 
-| Capability | Purpose | Trigger | Output Contract |
-|---|---|---|---|
-| **Discover** | Identify distinct net-positive offers and emit ready-to-render list cards | Automatic on authorized sources (and on-demand reanalysis) | Array of flat 8-field UI cards (`[]` if none) |
-| **Match** | Decide whether one item belongs to a known record | Automatic when `HardCandidateFilter` returns plausible candidates | Strict per-request enum `{"match": "A" \| ... \| "NONE"}` |
-| **Extract** | Read explicit personal/community facts (`FactGate` → `FactRead`), evaluate card eligibility (`Fit`), pre-fill reminders (`Planning`), or attribute square poster QR codes (`Visual`) | `FactGate`/`FactRead`, `Fit`, and `Visual` automatic on relevant inputs; **`Planning` on-demand when user opts into reminders or edits a tracked schedule on Mac** (never blocking one-tap Track) | 18-field typed `FactRead` items (`issuer` + nullable `campaignName`), flat DNF `FitPredicate`, editable schedule suggestion, or `QR#` attributions |
-| **LinkSafety** | Classify whether an extracted URL is a one-time, personalized, or action-triggering link before OpenGraph preview fetch (retained in v1, A9.2) | Automatic on non-action URLs that already passed Swift's deterministic personal-token/SSRF URL guard | Strict `{"isOneTimeOrPersonal": bool}` (fails closed to raw link) |
-| **Summarize** | Generate an optional read-only Markdown summary of an offer's accumulated raw evidence | **Explicit user tap ("AI Summarize") on Mac only** | Read-only Markdown prose (`offers.ai_summary_markdown`), never modifying `user_notes` or raw evidence |
+| Capability | Engine & Endpoint | Purpose | Trigger | Output Contract |
+|---|---|---|---|---|
+| **JointGate** | `d3-flash-oQ4e` (`/v1/decisions`; omitted on Chat-only remote backfill) | High-recall pre-gate predicting `hasOffer` + `hasFact` before invoking 4B extraction | Automatic on textual sources (poster-bearing sources always enter `Discover`) | Two calibrated `predicate` probabilities (`hasOffer`, `hasFact`, default threshold `0.50`; `.refusal` fails open) |
+| **Discover** | `Qwen3.5-4B-8bit` (`/v1/chat/completions`) | Identify distinct net-positive offers and emit ready-to-render list cards | Automatic when `JointGate.hasOffer == true`, source carries poster attachments, or on Chat-only remote backfill / reanalysis | Array of flat 8-field UI cards (`[]` if none) |
+| **Match** | `d3-flash-oQ4e` (`/v1/decisions`; Chat enum fallback when `decisionModel == nil`) | Decide whether one item belongs to a known record | Automatic when `HardCandidateFilter` returns plausible candidates | Calibrated `choice` over `A..H` + `"NONE"` (`p >= 0.50`, else abstain / route to `receipt_facts`; 15/15 abstention, 0 wrong links) |
+| **Extract** | `Qwen3.5-4B-8bit` (`/v1/chat/completions`) | Read explicit personal/community facts (`FactRead`), evaluate card eligibility (`Fit`), pre-fill reminders (`Planning`), or attribute square poster QR codes (`Visual`) | `FactRead` when `JointGate.hasFact == true` (or Chat `FactGate` fallback); `Fit` and `Visual` automatic on relevant inputs; **`Planning` on-demand when user opts into reminders or edits a tracked schedule on Mac** | 18-field typed `FactRead` items (`issuer` + nullable `campaignName`), flat DNF `FitPredicate`, editable schedule suggestion, or `QR#` attributions |
+| **LinkSafety** | `d3-flash-oQ4e` (`/v1/decisions`; Chat fallback when `decisionModel == nil`) | Classify whether an extracted URL is a one-time, personalized, or action-triggering link before OpenGraph preview fetch (retained in v1, A9.2) | Automatic on non-action URLs that already passed Swift's deterministic personal-token/SSRF URL guard | Calibrated `predicate` (`isOneTimeOrPersonal < 0.50` required; fails closed to raw link on refusal/error; 24/24 exact) |
+| **Summarize** | `Qwen3.5-4B-8bit` (`/v1/chat/completions`) | Generate an optional read-only Markdown summary of an offer's accumulated raw evidence | **Explicit user tap ("AI Summarize") on Mac only** | Read-only Markdown prose (`offers.ai_summary_markdown`), never modifying `user_notes` or raw evidence |
 
 *(Natural-language text correction **A5**, Mac AI Q&A **A6**, system `CoreSpotlight` indexing, and circular WeChat Mini-Program code auto-cropping `MP#` are deferred to v1.1. Single-item and date-range batch reanalysis **D3** are retained in v1.)*
 
 ```text
 Authorized immutable source revision (sources row: revision, discover_status, fact_status)
-  ├─ Discover lane (single-task: thinking off, strict 8-field schema)
+  ├─ [Textual source + local Decision API] JointGate (d3-flash-oQ4e /v1/decisions: hasOffer + hasFact)
+  │    └─► Pure noise (hasOffer=false, hasFact=false, no poster) ─► 0 LLM calls, commit both lanes done (0/75 SMS FP)
+  ├─ Discover lane (runs if hasOffer=true, poster attached, or Chat-only remote backfill; thinking off, 8-field schema)
   │    └─► Transient discovery drafts (no database writes during inference)
-  │          ├─► IssuerRegistry(entity_keys) + HardCandidateFilter(offerDedup) ─► Match (off) ─► proposed absorption
+  │          ├─► IssuerRegistry(entity_keys) + HardCandidateFilter(offerDedup) ─► Match (d3-flash-oQ4e p>=0.50 / Chat fallback) ─► proposed absorption
   │          ├─► Extract(Fit DNF -> 适用/待定/不适用 + matched cards/reason) & Visual(QR#)
-  │          ├─► LinkMetadataAdapter: Swift token/SSRF guard ─► LinkSafety(off) ─► OpenGraph preview (or raw link fallback)
+  │          ├─► LinkMetadataAdapter: Swift token/SSRF guard ─► LinkSafety (d3-flash-oQ4e / Chat fallback) ─► OpenGraph preview (or raw link)
   │          ├─► OfferRepository.commitDiscovery: one transaction for drafts, absorption and lane completion
   │          ├─► [User opts into reminders / edits schedule on Mac] ─► Extract(Planning) pre-fill ─► confirm
   │          └─► [User taps "AI Summarize" on Mac]                  ─► Summarize (read-only Markdown)
-  └─ Fact lane (unified for live & backfill: high-recall FactGate(off) -> FactRead(b512))
-       └─► Explicit-campaign (campaignName != nil) / wallet / usage filter ─► Match (if campaign-bound)
+  └─ Fact lane (reuses JointGate.hasFact, or Chat FactGate on remote backfill -> 18-field FactRead(b512))
+       └─► Explicit-campaign (campaignName != nil) / wallet / usage filter ─► Match (d3-flash-oQ4e p>=0.50 / Chat fallback)
              └─► EvidenceGuard (unique offer/period/pool, category sign, originKey idempotency, no airline SMS, future cutoff clamp)
                    ├─ unambiguous ─► Repositories
-                   └─ ambiguous (offer, period, or bank pool) ─► receipt_facts (Mac Pending Actions popover)
+                   └─ ambiguous (offer, period, low-confidence match, or bank pool) ─► receipt_facts (Mac Pending Actions popover)
 ```
 
 `Discover` and `Fact` are tracked independently on `sources` (`discover_status`, `fact_status`) so a failure in one lane never rolls back the other. For any single `sources` row, `FactRead`'s `Match` and persistence wait for same-source `Discover` to commit so mixed "enrollment receipt + new offer" messages resolve against the newly discovered offer without racing.
@@ -127,7 +134,7 @@ Matching runs on demand when plausible candidates exist, using a **dedup/attribu
 2. **Stage 2 — Small-pool full pass / Large-pool 5-signal Top-8:**
    - When the Stage 1 pool has **≤ 8 candidates** (~90% of single-issuer pools in a personal library), send **all candidates** directly to `MatchCodec` (100% recall).
    - When > 8 candidates exist, rank by 5 independent signals and take Top 8: exact normalized URL/passphrase (+100), shared numeric fingerprints (`5000`, `200`, `25`, `5%`, +25), same `category` (+15), `NLTokenizer` + CJK 2-gram overlap (+0–30), and deadline/publication proximity (+10).
-3. **Stage 3 — Strict enum selection (`MatchCodec`):** Present one target item with supporting evidence and labeled candidate summaries (`A`, `B`, ...), requiring an explicit per-request enum with `"NONE"` abstention (`thinking: off`, `strict json_schema`):
+3. **Stage 3 — Calibrated Decision choice (`MatchCodec`):** Present one target item with supporting evidence and labeled candidate summaries (`A`, `B`, ...) plus explicit `"NONE"` abstention. Under steady-state local oMLX, `MatchCodec` invokes `d3-flash-oQ4e` (Apache-2.0) via `POST /v1/decisions` (`type: "choice"`) and enforces a **calibrated probability gate (`topProb >= 0.50`)**—any `"NONE"`, `.refusal`, or below-threshold choice abstains (and routes personal receipts to `receipt_facts` for Mac confirmation), achieving **34/36 exact**, **15/15 abstention**, **11/12 3-way reorder stability**, and **0 wrong links** on the 36-trial benchmark. When running against a Chat-only remote backfill API (`decisionModel == nil`), `MatchCodec` falls back transparently to strict Chat JSON enum (`thinking: off`, `strict json_schema`):
 
 ```json
 {
@@ -279,12 +286,16 @@ Offer detail views explain structured rules first, collapse original official te
 
 ## 7. Execution Policy
 
-- **Steady-state local model:** Ongoing live Mac inference runs on one externally managed resident **`Qwen3.5-4B-8bit`** instance (~6.5 GB RSS) served by local oMLX (`127.0.0.1`). `OMLXClient` checks `/v1/models` to verify the expected model ID is loaded; when oMLX is unavailable, sources continue capturing into `sources(pending)` without error and the Operations Center / menu bar surfaces a clear status notice.
-- **Optional one-time initial backfill fast API:** Because the initial full history scan covers all available authorized history without a fixed lookback, `OMLXClient` supports an optional temporary remote OpenAI-compatible HTTP endpoint (`baseURL`, Keychain `apiKey`, `model`, concurrency `4–16`) used exclusively for the one-time full backfill. It executes the exact same prompts, schemas, and `EvidenceGuard` checks, and automatically hands off to local oMLX once initial backfill finishes.
-- **Thinking-depth lanes:**
-  - **Fast lane (`thinking: off` + `strict json_schema`, `temperature: 0`):** `Discover`, unified high-recall `FactGate`, `Match`, `LinkSafety`, `VisualPoster` (`QR#`), and `Extract(Fit)` (flat DNF).
-  - **High-stakes lane (`thinking_budget: 512`, omitting `response_format` so oMLX keeps `<think>` active):** 18-field `FactRead` and user-triggered `Extract(Planning)`. `OMLXClient` strips `<think>...</think>` blocks and markdown code fences before JSON decoding, and automatically retries via `off + strict json_schema` on decode failure.
-  - **Prose lane:** User-triggered `SummarizeCodec` Markdown summary without `strict json_schema`.
+- **Steady-state local hybrid stack (each model < 10 GB, ~10.61 GB co-resident RSS):** Ongoing live Mac inference runs on two co-resident local oMLX (`127.0.0.1`) models with no runtime model swapping:
+  - **`d3-flash-oQ4e`** (~5.31 GB, Apache-2.0, `POST /v1/decisions`): zero-decode non-causal decision model handling `JointGate` (`hasOffer` + `hasFact`), probability-gated `Match` (`p >= 0.50`, 0 wrong links), and fail-closed `LinkSafety` (24/24 exact).
+  - **`Qwen3.5-4B-8bit`** (~4.93 GB, `POST /v1/chat/completions`): open-ended extraction, vision, and prose model handling `Discover`, 18-field `FactRead`, `Extract(Fit)` (DNF), `VisionPosterAnalyzer` (`QR#`), on-demand `Extract(Planning)`, and on-demand `Summarize`.
+  `OMLXClient` checks `/v1/models` to verify both configured model IDs are available; when oMLX is unavailable, sources continue capturing into `sources(pending)` without error and the Operations Center / menu bar surfaces a clear status notice.
+- **Optional one-time initial backfill fast API:** Because the initial full history scan covers all available authorized history without a fixed lookback, `OMLXClient` supports an optional temporary remote OpenAI-compatible HTTP endpoint (`baseURL`, Keychain `apiKey`, `model`, `decisionModel: nil`, concurrency `4–16`) used exclusively for the one-time full backfill. With `decisionModel == nil`, `PipelineOrchestrator` automatically falls back to Chat-only `Discover`, `FactGate`, `Match`, and `LinkSafety` while preserving the exact same schemas and `EvidenceGuard` checks, and hands off to the local oMLX hybrid stack once initial backfill finishes.
+- **Inference lanes:**
+  - **Decision lane (`d3-flash-oQ4e`, `POST /v1/decisions`, zero decoding):** `JointGate` (`hasOffer` + `hasFact`, `.refusal` fails open), `Match` (`choice` with `p >= 0.50` gate), and `LinkSafety` (`predicate` with `< 0.50` safe allow, fail-closed).
+  - **Fast Chat lane (`Qwen3.5-4B-8bit`, `thinking: off` + `strict json_schema`, `temperature: 0`):** `Discover`, `VisualPoster` (`QR#`), `Extract(Fit)` (flat DNF), plus Chat fallback for `FactGate`/`Match`/`LinkSafety` when `decisionModel == nil`.
+  - **High-stakes Chat lane (`Qwen3.5-4B-8bit`, `thinking_budget: 512`, omitting `response_format` so oMLX keeps `<think>` active):** 18-field `FactRead` and user-triggered `Extract(Planning)`. `OMLXClient` strips `<think>...</think>` blocks and markdown code fences before JSON decoding, and automatically retries via `off + strict json_schema` on decode failure.
+  - **Prose lane (`Qwen3.5-4B-8bit`):** User-triggered `SummarizeCodec` Markdown summary without `strict json_schema`.
 - **`InferenceQueue`:** Simple `actor` queue with fixed concurrency **2** on local oMLX (or configurable concurrency `4–16` during the one-time fast backfill API run). Live incoming items and interactive Mac actions ("AI Summarize", opt-in schedule pre-fill, and targeted reanalysis) jump ahead of historical backfill (skipping `Fit` extraction for already-expired offers). Transient HTTP errors retry briefly (1–2×) and leave `sources` rows `pending` to resume naturally on wake or restart. Inference never runs inside a GRDB write transaction.
 - **Single-item & date-range batch reanalysis (D3, target UI):** Users can trigger reanalysis on a single source/offer or across a selected date range (e.g., after prompt, rule, or model updates). Reanalysis re-runs the same codecs over immutable `sources` rows, previews the actual projected offer changes (`OfferRepository.previewDiscovery`, sharing owner resolution and absorption rules with commit), requires user confirmation before applying overwrites, and strictly respects `user_field_ts_json` field locks, explicit splits (`split_from_ids_json`, `split_from_source_ids_json`), deterministic `originKey` idempotency, and fixed `published_at`.
 - **Operations vs. offline debugging (A10):** Production Mac UI exposes operational task status, pause/resume/cancel, retries, error localization, and necessary operational logs in the Mac Operations Center—never an in-app per-inference raw prompt/output inspector. Prompt/model evaluation runs strictly offline via `scripts/eval_ai_pipeline_4b.py` and private evaluation archives kept outside Git.
@@ -305,15 +316,18 @@ All AI codecs are verified offline against deterministic fixtures in `EvalFixtur
 | **Visual Poster (`QR#`)** | Follow/support/referral/app-download code traps; reversed layout order; ambiguous bare code between two offers; multi-tier single offer. |
 | **LinkSafety** | Personal-token URLs (`?token=`, `?openid=`, `?uid=`, `?sig=`, high-entropy short tokens) blocked deterministically before AI; one-time claim/coupon/unsubscribe links rejected by `LinkSafetyCodec`; clean public campaign info URLs allowed for OpenGraph preview; decode/network failures fall back cleanly to raw link. |
 
-### Recorded `Qwen3.5-4B-8bit` Baseline (`EvalFixtures/ai_pipeline/`)
+### Recorded Local Hybrid Baseline (`d3-flash-oQ4e` + `Qwen3.5-4B-8bit`, `EvalFixtures/ai_pipeline/`)
 
-| Suite | Mode | Observed Result | Latency / Concurrency |
+Empirical head-to-head evaluation on Apple M5 Pro + oMLX 0.8.5 (2026-12-17, single-model ≤ 10 GB budget; `d3-flash-oQ4e` 5.31 GB Apache-2.0 + `Qwen3.5-4B-8bit` 4.93 GB = **10.61 GB co-resident**):
+
+| Suite | Engine & Mode | Observed Result | Latency / Concurrency |
 |---|---|---|---|
-| **Discover (35 P0 cases)** | Pure `off` + strict 8-field schema (ZH) | **35/35 exact count** (14/14 recall, 0/21 FP, 0 parse errors) | 28.7 s total (`@4x`) |
-| **FactGate (35 P0 + 120 noise)** | Pure `off` + `{"hasFact": bool}` (ZH, recall-first) | **19/19 P0 recall (100%)**, **0/16 P0 neg FP**, **0/120 noise FP** (83% KV cache) | 7.5 s P0 (`@4x`), ~178 ms/msg (`@8x`) |
-| **FactRead (historical 35 P0, 15 fields; not a 18-field evaluation)** | `b512` + `off` fallback | **21/22 recall (95.5%)**, **0 safety violations**, exact `amount/unit/progressKind/credentialCode/expiresAt/cardLast4` | Concurrency 2 |
-| **Match (36 reorder trials)** | `off` + strict `"NONE"` enum (ZH) | **21/21 positive**, **11/15 abstention** (4 residual links eliminated by `HardCandidateFilter`) | 5× faster than `b256` |
-| **Extract(Fit) (20 DNF cases)** | Pure `off` + strict flat-DNF schema (ZH) + Kleene 3-valued eval | **20/20 exact**, **0 false kills (`适用`→`不适用`)**, **0 false accepts**, **0 parse errors** | 21.0 s total (`@4x`) |
-| **LinkSafety (24 cases)** | Stage-1 deterministic token/SSRF/wx-db guard + Stage-2 `off` `{"isOneTimeOrPersonal": bool}` (ZH) | **24/24 exact** (**8/8** det blocks, **9/9** AI one-time/personal blocks, **7/7** safe allows), **0 unsafe leaks**, **0 false blocks** | 4.4 s total (`@4x`, P50 919 ms) |
-| **SMS Noise Discover (120 msgs)** | Pure `Discover(off)` | **0/120 false positives** (84% KV cache) | ~171–422 ms/msg (`@8x`) |
-| **Visual QR Posters (8 posters, 11 QRs)** | Native Vision `QR#` + VLM (`off`, URL hints hidden) | **8/8 offer counts**, **11/11 purpose & primary-action accuracy**, **0 wrong primary actions** | 22.7 s (`@2x`) |
+| **JointGate (35 P0 + 120 noise)** | `d3-flash-oQ4e` `/v1/decisions` (`hasOffer` + `hasFact`) | **14/14 Offer recall (100%)**, **19/19 Fact recall (100%, 0/16 P0 FP)**, **0/75 SMS noise FP** (15/120 group-chat grab-failure escalations to `FactRead`) | 18.0 s P0, 531 ms/msg (`@4x`) |
+| **Match (36 reorder trials)** | `d3-flash-oQ4e` `/v1/decisions` (`choice`, `p >= 0.50` gate) | **34/36 exact** (**19/21 pos**, **15/15 abstain**, **0 wrong links**, **11/12 3-way reorder stability** vs. 4B Chat 32/36 & 4 wrong links) | 14.0 s total (`@4x`) |
+| **LinkSafety (24 cases)** | Stage-1 deterministic guard + `d3-flash-oQ4e` `/v1/decisions` (`predicate`) | **24/24 exact** (**8/8** det blocks, **9/9** AI unsafe blocks, **7/7** safe allows), **0 unsafe leaks**, **0 false blocks** | **3.3 s total** (`@4x`, P50 804 ms) |
+| **Discover (35 P0 cases)** | `Qwen3.5-4B-8bit` pure `off` + strict 8-field schema (ZH) | **35/35 exact count** (14/14 recall, 0/21 FP, 0 parse errors) | 27.4 s total (`@4x`) |
+| **FactRead (historical 35 P0, 15 fields; not an 18-field evaluation)** | `Qwen3.5-4B-8bit` `b512` + `off` fallback | **21/22 recall (95.5%)**, **0 safety violations**, exact `amount/unit/progressKind/credentialCode/expiresAt/cardLast4` | Concurrency 2 |
+| **Extract(Fit) (20 DNF cases)** | `Qwen3.5-4B-8bit` pure `off` + strict flat-DNF schema (ZH) + Kleene 3-valued eval | **20/20 exact**, **0 false kills (`适用`→`不适用`)**, **0 false accepts**, **0 parse errors** | 21.0 s total (`@4x`) |
+| **Visual QR Posters (8 posters, 11 QRs)** | Native Vision `QR#` + `Qwen3.5-4B-8bit` VLM (`off`, URL hints hidden) | **8/8 offer counts**, **11/11 purpose & primary-action accuracy**, **0 wrong primary actions** (`d3-flash-oQ4e` also reached 11/11 owner/purpose/primary, kept on 4B VLM for 2.5× faster latency) | 15.4 s (`@2x`) |
+
+*(Other evaluated Decision options: `d1-2B-MLX-8bit` (2.11 GB, LFM Open v1.0) achieved 4× faster noise throughput at 96 ms/msg with 0/120 FP and 35/36 Match under `p >= 0.65`, retained locally for future tuning; `clef-flash-oQ4e` (6.23 GB) trailed on Chinese Match at 27/36 native with 9 wrong links; running `Qwen3.5-4B-8bit` through `/v1/decisions` chat logits capture degraded Match to 16/36 with 20 wrong links.)*
