@@ -287,43 +287,20 @@ small,
     0 1px 4px #17263919,
     0 0 0 0.5px var(--line);
 }
-.large .device {
-  font-size: 16px;
+body.night .segment {
+  background: #ffffff14;
 }
-.large
-  .device
-  :is(
-    .desc,
-    .change,
-    .meta,
-    .subtle,
-    .text,
-    .fine,
-    small,
-    .statuses,
-    .fact,
-    .kv,
-    .helptext,
-    .sheet p,
-    .period p,
-    .nav
-  ) {
-  font-size: 15.5px;
+body.night .segment .on {
+  background: color-mix(in srgb, var(--paper) 64%, #ffffff2e);
+  box-shadow:
+    0 1px 4px #0006,
+    inset 0 0 0 1px #ffffff2e;
 }
-.large .device :is(.benefit, .heading, .menurow b, .orgname) {
-  font-size: 18px;
+body.night.opaque .segment .on {
+  box-shadow: inset 0 0 0 1.5px var(--accent);
 }
-.large .device :is(.tag, .scope, .tagline) {
-  font-size: 13px;
-}
-.large .device .article h1 {
-  font-size: 29px;
-}
-.large .device .fact {
-  grid-template-columns: 90px 1fr 14px;
-}
-.large .device .tag {
-  white-space: normal;
+body.night .chips .active {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 .device[hidden],
 .shell[hidden] {
@@ -429,7 +406,8 @@ small,
 .selector svg {
   position: absolute;
   right: 11px;
-  top: 12px;
+  top: 50%;
+  transform: translateY(-50%);
   pointer-events: none;
 }
 #stage {
@@ -769,7 +747,8 @@ small,
   color: var(--dim);
   margin: 14px 11px 5px;
 }
-.listing > .heading:first-child {
+.listing > .heading:first-child,
+.listing > .arrival + .heading {
   margin-top: 1px;
 }
 .item {
@@ -880,11 +859,13 @@ small,
 }
 .arrival {
   position: sticky;
-  top: 2px;
-  text-align: center;
+  top: 6px;
+  display: flex;
+  justify-content: center;
+  margin: 2px 0 8px;
   z-index: 2;
   pointer-events: none;
-  height: 0;
+  overflow-anchor: none;
 }
 .arrival .primary {
   pointer-events: auto;
@@ -1019,7 +1000,7 @@ small,
 .fact,
 .kv {
   display: grid;
-  grid-template-columns: 84px minmax(0, 1fr) 14px;
+  grid-template-columns: minmax(5.5em, max-content) minmax(0, 1fr) 14px;
   align-items: baseline;
   width: 100%;
   text-align: left;
@@ -1047,7 +1028,7 @@ small,
   color: var(--dim);
 }
 .kv {
-  grid-template-columns: 95px minmax(0, 1fr);
+  grid-template-columns: minmax(6em, max-content) minmax(0, 1fr);
 }
 .kv > span:last-child {
   text-align: right;
@@ -1141,11 +1122,21 @@ small,
 }
 .compact .macbar {
   padding-inline: 17px;
+  gap: 8px;
 }
-.compact .item {
+.compact .macbar .searchField {
+  width: 152px;
+}
+.compact .macbar .lightbtn {
+  padding: 7px 8px;
+}
+.compact .mac .item {
   padding: 16px 17px;
 }
-.compact .item .benefit {
+.compact .mac .item.offer {
+  padding-block: 12px;
+}
+.compact .mac .item .benefit {
   font-size: 18px;
 }
 /* Tracking, calendar and the unified Wallet */
@@ -1407,16 +1398,18 @@ small,
   border-radius: 2px;
 }
 .phonebar {
-  height: 50px;
+  min-height: 50px;
   flex: none;
   padding: 0 18px;
   gap: 7px;
 }
 .phonebar .icon {
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
 }
 .phonebar .back {
+  min-width: 44px;
+  min-height: 44px;
   padding: 10px 15px 10px 10px;
   gap: 4px;
   font-size: 15px;
@@ -1429,27 +1422,47 @@ small,
   top: -1px;
 }
 .phoneHeading {
-  margin: 13px 20px 8px;
+  margin: 13px 10px 8px 20px;
 }
 .phoneHeading h1 {
   font-size: 33px;
   letter-spacing: -1px;
   font-weight: 720;
 }
+.phone .phoneHeading .text {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 10px;
+  margin: -6px 0;
+}
+.phone .orgswitch {
+  padding: 2px 17px 8px;
+}
 .phone .listtools {
-  padding: 2px 17px 12px;
+  padding: 2px 11px 10px 17px;
   gap: 6px;
 }
 .phone .listtools .segment {
   background: var(--line);
 }
 .phone .segment button {
-  min-height: 33px;
-  padding: 6px 15px;
+  min-height: 38px;
+  padding: 6px 14px;
   font-size: 14px;
 }
 .phone .listtools .subtle {
   font-size: 14px;
+  min-height: 44px;
+  padding: 6px 8px;
+}
+.phone .listtools .icon {
+  width: 44px;
+  height: 44px;
+}
+.phone .listtools .text {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 10px;
 }
 .phone .listing {
   padding: 0 14px 122px;
@@ -1458,8 +1471,14 @@ small,
   font-size: 13.5px;
   margin: 14px 6px 7px;
 }
-.phone .listing > .heading:first-child {
+.phone .listing > .heading:first-child,
+.phone .listing > .arrival + .heading {
   margin-top: 3px;
+}
+.phone .arrival .primary {
+  min-height: 44px;
+  padding: 9px 18px;
+  font-size: 13px;
 }
 .phone .item {
   background: var(--paper);
@@ -1552,15 +1571,41 @@ small,
   font-size: 14px;
 }
 .phone .identity .icon {
-  height: 38px;
-  width: 38px;
+  height: 44px;
+  width: 44px;
   background: var(--paper);
 }
 .phone .matchbox {
   margin-top: 17px;
+  padding: 14px 10px 14px 16px;
+}
+.phone .article .text,
+.phone .sheet .text {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 8px 6px;
+}
+.phone .matchbox .text {
+  margin: -6px 0;
+}
+.phone .tracklink {
+  margin-top: 2px;
+}
+.phone .disclosed .text {
+  margin: 2px 0 -4px;
+  padding: 8px 6px 8px 0;
+  justify-content: flex-start;
+}
+.phone .bottomlink {
+  margin: 8px 0 0;
+  padding: 8px 6px 8px 0;
+  justify-content: flex-start;
 }
 .phone .article .heading {
-  margin: 20px 3px 9px;
+  margin: 20px 0 9px 3px;
+}
+.phone .article .heading .text {
+  margin: -8px 0;
 }
 .phone .factlinks,
 .phone .period {
@@ -1570,9 +1615,9 @@ small,
 }
 .phone .article .fact {
   font-size: 14px;
-  grid-template-columns: 73px minmax(0, 1fr) 14px;
+  grid-template-columns: minmax(5.5em, max-content) minmax(0, 1fr) 14px;
   padding: 13px 0;
-  gap: 6px;
+  gap: 8px;
 }
 .phone .article .period {
   padding: 15px;
@@ -1606,6 +1651,12 @@ small,
 }
 .phone .previous {
   font-size: 12px;
+  min-height: 40px;
+  padding: 8px 11px;
+}
+.phone .trackrow .secondary {
+  min-height: 40px;
+  padding: 7px 14px;
 }
 .phone .chips {
   flex-wrap: nowrap;
@@ -1617,10 +1668,17 @@ small,
 }
 .phone .chips button {
   font-size: 13px;
-  padding: 7px 10px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 8px 12px;
 }
 .phone .chips .active {
   background: var(--tint);
+}
+.phone .calendar .between button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 10px;
 }
 .phone .month button {
   min-height: 45px;
@@ -1638,7 +1696,18 @@ small,
 }
 .phone .cardhead {
   background: transparent;
-  padding: 5px 4px;
+  padding: 2px 0 2px 4px;
+  min-height: 44px;
+}
+.phone .cardtitle {
+  min-height: 44px;
+  align-items: center;
+  padding: 4px 0;
+}
+.phone .cardhead .text {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 10px;
 }
 .phone .cardtitle b {
   font-size: 15px;
@@ -1707,9 +1776,20 @@ small,
 }
 .phone .warning {
   margin: 7px 15px 2px;
-  padding: 8px 11px;
+  padding: 2px 4px 2px 11px;
+  min-height: 44px;
   border-radius: 14px;
   font-size: 12px;
+  gap: 2px;
+}
+.phone .warning .icon {
+  width: 44px;
+  height: 44px;
+}
+.phone .warning .text {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 10px;
 }
 
 /* Transient detail, sheets, forms and the review guide */
@@ -1722,6 +1802,9 @@ small,
   background: #111b343d;
   backdrop-filter: blur(5px);
   animation: fade 0.14s ease-out;
+}
+body.night .overlay {
+  background: #04070e78;
 }
 @keyframes fade {
   from {
@@ -1738,13 +1821,17 @@ small,
     0 22px 54px #07152e32,
     0 2px 6px #07152e14;
   max-height: 90%;
-  width: 445px;
+  width: min(445px, calc(100% - 32px));
   overflow: hidden;
   display: flex;
   flex-direction: column;
   animation: slide 0.17s ease-out;
   position: relative;
   border: 1px solid var(--rim);
+}
+.overlay.retained,
+.overlay.retained .sheet {
+  animation: none;
 }
 @keyframes slide {
   from {
@@ -1758,31 +1845,41 @@ small,
 }
 .mac .overlay.popover {
   place-items: start end;
-  padding: 59px 18px 0;
+  padding: 68px 18px 18px;
   backdrop-filter: none;
   background: #0e18300e;
 }
+body.night .mac .overlay.popover {
+  background: #04070e2a;
+}
 .mac .popover .sheet {
-  width: 384px;
+  width: min(384px, calc(100% - 36px));
   background: var(--glass);
   backdrop-filter: blur(36px) saturate(170%);
-  max-height: 95%;
+  max-height: 100%;
   box-shadow:
     0 16px 42px #081c3533,
     inset 0 0 0 1px var(--line);
 }
 .mac .popover .sheet.pending {
-  width: 418px;
+  width: min(418px, calc(100% - 36px));
 }
 .mac .sheet.search {
-  width: 520px;
+  width: min(520px, calc(100% - 36px));
 }
 .sheethead {
-  padding: 15px 19px 12px 23px;
+  padding: 15px 19px 12px 21px;
   gap: 10px;
   flex: none;
 }
+.sheethead > .flex {
+  min-width: 0;
+  flex: 1;
+}
 .sheethead h2 {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 18px;
   letter-spacing: -0.35px;
 }
@@ -1821,7 +1918,7 @@ small,
 }
 .sheetbody .kv {
   font-size: 13px;
-  grid-template-columns: 92px minmax(0, 1fr);
+  grid-template-columns: minmax(6em, max-content) minmax(0, 1fr);
 }
 .stack {
   overflow: hidden;
@@ -2039,14 +2136,14 @@ blockquote {
   padding: 4px 18px 26px;
 }
 .phone .sheethead {
-  padding: 4px 16px 10px 20px;
+  padding: 0 12px 10px 20px;
 }
 .phone .sheethead h2 {
   font-size: 19px;
 }
 .phone .sheethead .icon {
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
 }
 .phone .sheet .menurow {
   padding: 15px 13px;
@@ -2069,12 +2166,20 @@ blockquote {
   flex: none;
   touch-action: none;
 }
+.phone .grab {
+  height: 44px;
+  align-items: center;
+}
 .grab span {
   background: var(--dim);
   opacity: 0.42;
   width: 39px;
   border-radius: 8px;
   height: 5px;
+}
+.phone .stepper .icon {
+  width: 44px;
+  height: 44px;
 }
 .phone .sheet .input input,
 .phone .sheet textarea,
@@ -2097,18 +2202,37 @@ blockquote {
   width: 275px;
 }
 .phone .sheet.credential {
+  color-scheme: light;
   --paper: #fff;
   --ink: #19202e;
   --dim: #596378;
   --accent: #155fbc;
+  --solid: #086ad9;
   --page: #f3f5f7;
+  --hover: #20355612;
+  --line: #1828441f;
+  --rim: #18284418;
+  --tint: #e5f0ff;
   color: var(--ink);
   background: var(--paper);
+}
+body.opaque .phone .sheet.credential {
+  --dim: var(--ink);
+  --line: color-mix(in srgb, var(--ink) 40%, transparent);
+  --rim: var(--line);
+}
+.phone .sheet.credential .sheethead .icon {
+  background: var(--page);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+.phone .sheet.credential .sheethead .icon:hover {
+  background: color-mix(in srgb, var(--ink) 12%, var(--paper));
 }
 .phone .credential .sheetbody {
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: safe center;
 }
 .phone .credential .sheetbody h3 {
   font-size: 22px;
@@ -2122,7 +2246,9 @@ blockquote {
   gap: 10px;
   z-index: 20;
   width: max-content;
-  max-width: 94%;
+  max-width: calc(100% - 20px);
+  flex-wrap: wrap;
+  justify-content: center;
   font-size: 13px;
   font-weight: 550;
   line-height: 1.5;
@@ -2139,12 +2265,19 @@ blockquote {
 }
 .phone .toast {
   bottom: 100px;
-  gap: 7px;
-  padding: 9px 14px;
+  gap: 4px;
+  padding: 4px 6px 4px 14px;
+  min-height: 44px;
 }
 .phone .toast,
 .phone .toast .text {
   font-size: 12px;
+}
+.phone .toast .text {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 8px 10px;
+  margin: -4px 0;
 }
 .toast ~ .overlay {
   z-index: 21;
@@ -2288,7 +2421,9 @@ blockquote {
   body {
     --glass: var(--paper) !important;
   }
-  .overlay {
+  .overlay,
+  .glass,
+  .mac .popover .sheet {
     backdrop-filter: none !important;
   }
 }
@@ -2367,6 +2502,11 @@ blockquote {
   border-radius: 19px;
   background: var(--page);
 }
+.phone .filterset button {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 9px 14px;
+}
 .filterset .active {
   color: var(--accent);
   background: var(--tint);
@@ -2377,6 +2517,7 @@ blockquote {
   bottom: -24px;
   background: var(--paper);
   padding: 13px 0;
+  border-top: 1px solid var(--line);
 }
 .phone .filters .savebar {
   bottom: -26px;
@@ -2386,8 +2527,193 @@ blockquote {
   overflow: auto;
 }
 .phone .tokens {
-  max-height: 73px;
+  max-height: 92px;
+}
+.phone .token {
+  min-height: 38px;
+  padding: 6px 10px;
 }
 .mac .macbar .counter {
   top: 0;
+}
+
+/* Large text mode: kept after device-specific rules so scaling applies uniformly */
+.large .device {
+  font-size: 16px;
+}
+.large
+  .device
+  :is(
+    .desc,
+    .change,
+    .meta,
+    .subtle,
+    .text,
+    .fine,
+    small,
+    .dim,
+    .statuses,
+    .fact,
+    .kv,
+    .helptext,
+    .sheet p,
+    .sheetbody p,
+    .article p,
+    .matchbox p,
+    .disclosed p,
+    .period p,
+    .eyebrow,
+    .deadline,
+    .callout,
+    .earnt,
+    .previous,
+    .warning,
+    .warning .text,
+    .toast,
+    .toast .text,
+    .nav,
+    .grouplabel,
+    .health,
+    .expand,
+    .sheet .input,
+    blockquote
+  ) {
+  font-size: 15.5px;
+}
+.large .phone .item .desc,
+.large .phone .item .statuses,
+.large .phone .meta,
+.large .phone .previous,
+.large .phone .warning,
+.large .phone .warning .text,
+.large .phone .toast,
+.large .phone .toast .text,
+.large .phone .article .fact,
+.large .phone .sheet .menurow small,
+.large .phone .sheet .menurow .blueText,
+.large .device .sheetbody .helptext,
+.large .device .sheetbody .kv,
+.large .device .article .fine,
+.large .device .sheet .fine,
+.large .device .article .change,
+.large .device .matchbox .text,
+.large .device .listtools .subtle,
+.large .device .listtools small,
+.large .device .cardtitle small,
+.large .device .walletrow .desc,
+.large .device .menurow small,
+.large .device .menurow .blueText {
+  font-size: 15px;
+}
+.large
+  .device
+  :is(
+    .chips button,
+    .token,
+    .filterset button,
+    .segment button,
+    .arrival .primary,
+    .primary,
+    .secondary,
+    .neutral,
+    .actionbar button,
+    .swipeactions button
+  ),
+.large
+  .phone
+  :is(
+    .chips button,
+    .token,
+    .filterset button,
+    .segment button,
+    .arrival .primary,
+    .actionbar button,
+    .sheet .primary,
+    .sheet .secondary,
+    .sheet .neutral,
+    .period button
+  ) {
+  font-size: 15px;
+}
+.large .device :is(.tag, .scope, .tagline) {
+  font-size: 14px;
+  padding: 4px 8px;
+  white-space: normal;
+}
+.large
+  .device
+  :is(.benefit, .heading, .menurow b, .orgname, .cardtitle b, .walletrow .between, .trackrow .between),
+.large .phone :is(.benefit, .identity .orgname, .cardtitle b, .walletrow .between, .sheet .menurow b) {
+  font-size: 18px;
+}
+.large .device .listing > .heading,
+.large .phone .listing > .heading {
+  font-size: 15px;
+}
+.large .device .sheethead h2,
+.large .phone .sheethead h2 {
+  font-size: 20px;
+}
+.large .device .article h1 {
+  font-size: 28px;
+}
+.large .phone .article h1 {
+  font-size: 26px;
+}
+.large .device .tabs button {
+  font-size: 13px;
+}
+.large .device .counter {
+  font-size: 12px;
+  min-width: 19px;
+  height: 19px;
+}
+.large .device .month small {
+  font-size: 14px;
+}
+.large .device .month button,
+.large .phone .month button {
+  font-size: 15.5px;
+  min-height: 72px;
+}
+.large .phone .month button {
+  min-height: 56px;
+}
+.large .device .month button span,
+.large .phone .month button span {
+  font-size: 12.5px;
+  line-height: 1.25;
+}
+.large .device .fact {
+  grid-template-columns: minmax(5.6em, max-content) minmax(0, 1fr) 14px;
+}
+.large .phone .article .fact,
+.large .compact .mac .article .fact {
+  grid-template-columns: minmax(0, 1fr) 14px;
+  row-gap: 3px;
+  align-items: center;
+}
+.large .phone .article .fact > span:first-child,
+.large .compact .mac .article .fact > span:first-child {
+  grid-column: 1;
+  font-size: 14px;
+  line-height: 1.35;
+}
+.large .phone .article .fact > span:nth-child(2),
+.large .compact .mac .article .fact > span:nth-child(2) {
+  grid-column: 1;
+}
+.large .phone .article .fact > svg,
+.large .compact .mac .article .fact > svg {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
+}
+.large .device .kv,
+.large .device .sheetbody .kv {
+  grid-template-columns: minmax(5.6em, max-content) minmax(0, 1fr);
+}
+.large .device .tokens,
+.large .phone .tokens {
+  max-height: 108px;
 }
