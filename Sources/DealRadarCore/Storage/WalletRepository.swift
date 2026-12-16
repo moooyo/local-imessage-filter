@@ -30,7 +30,6 @@ public final class WalletRepository: Sendable {
     @discardableResult
     public func updateUserProfile(
         catalogInitialized: Bool? = nil,
-        interestRules: [InterestRule]? = nil,
         primaryReminderDevice: PrimaryReminderDevice? = nil,
         quietStartHour: Int? = nil,
         quietEndHour: Int? = nil,
@@ -45,10 +44,6 @@ public final class WalletRepository: Sendable {
             if let v = catalogInitialized {
                 profile.catalogInitialized = v
                 ts["catalog_initialized"] = FieldClock.next(now, after: ts["catalog_initialized"])
-            }
-            if let v = interestRules {
-                profile.interestRules = v
-                ts["interest_rules_json"] = FieldClock.next(now, after: ts["interest_rules_json"])
             }
             if let v = primaryReminderDevice {
                 profile.primaryReminderDevice = v
@@ -252,42 +247,37 @@ public final class WalletRepository: Sendable {
 
     @discardableResult
     public func confirmEnrollment(
-        offerId: String,
-        periodKey: String,
-        subjectHoldingId: String? = nil,
-        state: EnrollmentState = .enrolled,
-        isUserAction: Bool = true,
-        sourceId: String? = nil,
-        now: String = ISO8601Timestamp.string()
+        offerId: String, periodKey: String, subjectHoldingId: String? = nil,
+        state: EnrollmentState = .enrolled, now: String = ISO8601Timestamp.string()
     ) throws -> ParticipationRecord {
-        try upsertParticipation(
-            offerId: offerId,
-            periodKey: periodKey,
-            subjectHoldingId: subjectHoldingId,
-            now: now
-        ) { rec in
-            if let sourceId {
-                rec.sourceIds = Array(Set(rec.sourceIds + [sourceId])).sorted()
+        try upsertParticipation(offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId, now: now) { rec in
+            var ts = rec.userFieldTimestamps
+            guard state != .stopped, rec.trackingEnabled || ts["tracking_enabled"] == nil else {
+                throw WriteConflict.inactive
             }
-            let explicitlyStopped = !rec.trackingEnabled && rec.userFieldTimestamps["tracking_enabled"] != nil
-            if explicitlyStopped && isUserAction { throw WriteConflict.inactive }
-            if state == .enrolled && !rec.trackingEnabled && !explicitlyStopped && rec.enrollmentState != .stopped && rec.enrollmentState != .skipped {
+            if state == .enrolled && !rec.trackingEnabled {
                 rec.trackingEnabled = true
-                if isUserAction { rec.userFieldTimestamps["tracking_enabled"] = FieldClock.next(now, after: rec.userFieldTimestamps["tracking_enabled"]) }
+                ts["tracking_enabled"] = FieldClock.next(now, after: ts["tracking_enabled"])
             }
-            if isUserAction {
-                guard state != .stopped else { throw WriteConflict.inactive }
-                rec.enrollmentState = state
-                var ts = rec.userFieldTimestamps
-                ts["enrollment_state"] = FieldClock.next(now, after: ts["enrollment_state"])
-                rec.userFieldTimestamps = ts
-            } else {
-                // AI official receipt never overrides an explicitly stopped/skipped user state
-                if rec.enrollmentState != .stopped && rec.enrollmentState != .skipped {
-                    rec.enrollmentState = state
-                }
-                rec.aiUpdatedAt = now
+            rec.enrollmentState = state
+            ts["enrollment_state"] = FieldClock.next(now, after: ts["enrollment_state"])
+            rec.userFieldTimestamps = ts
+        }
+    }
+
+    /// A personal receipt is evidence, never an explicit request to resume a stopped plan.
+    @discardableResult
+    public func recordOfficialEnrollment(
+        offerId: String, periodKey: String, subjectHoldingId: String? = nil,
+        sourceId: String, now: String = ISO8601Timestamp.string()
+    ) throws -> ParticipationRecord {
+        try upsertParticipation(offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId, now: now) { rec in
+            rec.sourceIds = Array(Set(rec.sourceIds + [sourceId])).sorted()
+            if rec.enrollmentState != .stopped && rec.enrollmentState != .skipped {
+                rec.enrollmentState = .enrolled
+                if rec.userFieldTimestamps["tracking_enabled"] == nil { rec.trackingEnabled = true }
             }
+            rec.aiUpdatedAt = now
         }
     }
 
@@ -582,13 +572,13 @@ public final class WalletRepository: Sendable {
     public func recordEntitlementUse(
         entitlementId: String,
         entry: EntitlementLogEntry,
-        isUserAction: Bool = true,
         now: String = ISO8601Timestamp.string()
     ) throws -> EntitlementRecord {
         try db.write { db in
             guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId) else {
                 throw WalletRepositoryError.entitlementNotFound(entitlementId)
             }
+            guard entry.origin == .manualMac || entry.origin == .manualIphone else { throw WriteConflict.invalidQuantity }
             if rec.ledger.contains(where: { $0.mergeKey == entry.mergeKey }) { return rec }
             guard rec.deletedAt == nil, rec.state == .available else { throw WriteConflict.inactive }
             guard entry.kind == .use, entry.deltaMinorUnits < 0, entry.deltaMinorUnits != .min, entry.deletedAt == nil else {
@@ -597,7 +587,7 @@ public final class WalletRepository: Sendable {
             if rec.family == .voucherInstance, entry.unit != .count || entry.deltaMinorUnits != -100 {
                 throw WriteConflict.invalidQuantity
             }
-            if isUserAction, rec.family == .allowancePool {
+            if rec.family == .allowancePool {
                 guard let balance = BalanceCalculator.remainingBalance(from: rec.logs),
                       balance.unit == entry.unit, balance.minorUnits >= -entry.deltaMinorUnits else {
                     throw WriteConflict.invalidQuantity
@@ -609,14 +599,7 @@ public final class WalletRepository: Sendable {
             }
             if rec.family == .voucherInstance {
                 rec.state = .used
-                if isUserAction {
-                    var ts = rec.userFieldTimestamps
-                    ts["state"] = FieldClock.next(now, after: ts["state"])
-                    rec.userFieldTimestamps = ts
-                }
-            }
-            if !isUserAction {
-                rec.systemUpdatedAt = now
+                rec.userFieldTimestamps["state"] = FieldClock.next(now, after: rec.userFieldTimestamps["state"])
             }
             rec.syncDirty = true
             rec.localRevision += 1
@@ -678,8 +661,7 @@ public final class WalletRepository: Sendable {
     public func recordBalanceCheckpoint(
         entitlementId: String,
         checkpoint: EntitlementLogEntry,
-        isUserCalibration: Bool = false,
-        basedOn base: EntitlementRecord? = nil,
+        basedOn base: EntitlementRecord,
         now: String = ISO8601Timestamp.string()
     ) throws -> EntitlementRecord {
         try db.write { db in
@@ -687,22 +669,21 @@ public final class WalletRepository: Sendable {
                 throw WalletRepositoryError.entitlementNotFound(entitlementId)
             }
             guard rec.deletedAt == nil else { throw WriteConflict.inactive }
-            guard checkpoint.kind == .calibration || checkpoint.kind == .balanceCheckpoint,
+            guard checkpoint.kind == .calibration,
+                  checkpoint.origin == .manualMac || checkpoint.origin == .manualIphone,
                   checkpoint.deltaMinorUnits >= 0, checkpoint.deletedAt == nil else { throw WriteConflict.invalidQuantity }
             if rec.logs.contains(where: { $0.mergeKey == checkpoint.mergeKey }) { return rec }
-            if isUserCalibration || checkpoint.kind == .calibration || checkpoint.origin == .manualMac || checkpoint.origin == .manualIphone {
-                guard let base, base.id == rec.id, base.logs == rec.logs, base.buckets == rec.buckets else {
-                    throw WriteConflict.stale("balance")
-                }
-                guard BalanceCalculator.remainingBalance(from: rec.logs).map({ $0.unit == checkpoint.unit }) ?? true else {
-                    throw WriteConflict.invalidQuantity
-                }
+            guard base.id == rec.id, base.logs == rec.logs, base.buckets == rec.buckets else {
+                throw WriteConflict.stale("balance")
+            }
+            if let balance = BalanceCalculator.remainingBalance(from: rec.logs), balance.unit != checkpoint.unit {
+                throw WriteConflict.invalidQuantity
             }
             rec.logs = SyncMergeRules.mergeEntitlementLogs(rec.logs, [checkpoint])
             if let sid = checkpoint.sourceId {
                 rec.sourceIds = Array(Set(rec.sourceIds + [sid])).sorted()
             }
-            if (isUserCalibration || checkpoint.kind == .calibration) && rec.family == .pointsMilesAccount {
+            if rec.family == .pointsMilesAccount {
                 rec.airlineMetadata.calibratedAt = FieldClock.next(now, after: rec.airlineMetadata.calibratedAt)
                 rec.airlineMetadata.redeemableBatchesPendingVerification = true
             }

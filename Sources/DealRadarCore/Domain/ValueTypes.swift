@@ -356,12 +356,6 @@ public enum CardType: String, Codable, Hashable, CaseIterable, Sendable {
     case debit
 }
 
-public enum FollowOverride: String, Codable, Hashable, CaseIterable, Sendable {
-    case following
-    case notFollowed = "not_followed"
-    case ignored
-}
-
 public enum FitOverride: String, Codable, Hashable, CaseIterable, Sendable {
     case eligible
     case ineligible

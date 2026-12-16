@@ -1,19 +1,19 @@
 # Rewards Filter Native UI Integration Preview (`native-preview/`)
 
-Isolated SwiftUI Mac and iPhone preview shells wired to a shared, stable read/write contract (`RewardsWorkspaceContract`) using `DealRadarCore` domain types and strictly synthetic in-memory fixtures.
+Isolated SwiftUI Mac and iPhone preview shells wired to a shared, stable read/write contract (`RewardsWorkspaceContract`) backed by real `DealRadarCore` commands running against a strictly synthetic, disposable `DatabaseContainer(inMemory: true)`.
 
 ## Scope
 
-- **Discovery-first three spaces** (`发现` / `跟踪` / `卡包`) on both macOS (`NavigationSplitView`) and iOS (`TabView` + per-tab `NavigationStack`).
-- **Working tracked actions**: instant Track toggle (defaulting reminders off, newest-added first) and in-place manual occurrence confirmation (`记录本期报名`) keyed by `DealRadarCore.OccurrenceIdentity` (`stableID`, `kind`, `slotKey`) with stale-state protection and `ActionEventIdentity` pending IDs.
-- **Mac-only synthetic receipt confirmation**: resolves both a shared-pool usage receipt (`−0.5 点` onto the two-card shared lounge pool) and an ambiguous enrollment receipt (`冬日加赠 · 餐饮挑战 / 出行挑战`) inside Mac's Pending popover; excluded from iPhone's Pending badge and actions.
-- **Unified Wallet & targeted undo**: repeats shared pools under every linked card while counting once via `BalanceCalculator.deduplicatedTotalBalance`, keeps empty cards inline, groups unlinked entitlements under `独立权益`, and supports field-/entry-scoped undo (soft-deleting only the specific `EntitlementLogEntry.id` or reverting only the targeted voucher without clobbering peer actions).
+- **Discovery-first three spaces** (`发现` / `跟踪` / `卡包`) on both macOS (`NavigationSplitView`) and iOS (`TabView` + per-tab `NavigationStack`), filtering and searching via `OfferVisibility` and `LocalSearchEngine`.
+- **Working tracked actions**: instant Track toggle (`WalletRepository.enableTrackingAndReminders` / `stopTracking`, defaulting reminders off, newest-added first via `trackedAt`) and in-place manual occurrence confirmation (`记录本期报名`) via `WalletRepository.changeOccurrence` keyed by `DealRadarCore.OccurrenceIdentity` (`stableID`, `kind`, `slotKey`) with stale-state protection and `ActionEventIdentity` pending IDs.
+- **Mac-only synthetic receipt confirmation**: resolves shared-pool usage receipts (`−0.5 点` onto the two-card shared lounge pool) via real `SourceRepository.receipts` (`ReceiptConfirmationService`), and ambiguous enrollment receipts (`冬日加赠 · 餐饮挑战 / 出行挑战`) via `WalletRepository.recordOfficialEnrollment` + `SourceRepository.removeCampaignFact`; excluded from iPhone's Pending badge and actions.
+- **Unified Wallet & targeted undo**: repeats shared pools under every linked card while counting once via `BalanceCalculator.deduplicatedTotalBalance`, keeps empty cards inline, groups unlinked entitlements under `独立权益`, and executes deductions, voucher usage, and targeted undo through `WalletRepository.recordEntitlementUse` and `softDeleteEntitlementLog` without clobbering peer actions.
 
 ## Non-Goals & Limitations
 
-- Strictly synthetic, in-memory data only; no GRDB persistence, CloudKit sync, local AI inference, SMS/WeChat ingestion, Keychain, or network calls.
+- Strictly synthetic, in-memory SQLite (`DatabaseContainer(inMemory: true)`) only; never touches the user's on-disk library, CloudKit sync, local AI inference, SMS/WeChat ingestion, Keychain, or network endpoints.
 - Code signing and device deployment are intentionally disabled (`CODE_SIGNING_ALLOWED=NO`).
-- The XcodeGen project depends on the local `DealRadarCore` product only. Both apps use `CalendarPlanner` for occurrence identity and `PendingActionPlanner` for dated actions. The preview writes stay in a synthetic, disposable store.
+- The XcodeGen project depends on the local `DealRadarCore` product only. `SyntheticWorkspaceStore` stays a thin UI adapter and read projection over real `DealRadarCore` repositories, `OfferVisibility`, `LocalSearchEngine`, `CalendarPlanner`, and `PendingActionPlanner`, never a second business-rules kernel.
 
 ## Local Validation Commands
 

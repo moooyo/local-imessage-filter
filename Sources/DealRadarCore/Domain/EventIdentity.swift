@@ -175,6 +175,15 @@ public struct AirlineEventIdentity: Codable, Hashable, Sendable {
 
 // MARK: - Unified Cross-Surface Action Event Identity
 
+public enum ReminderTriggerKind: String, Codable, Hashable, Sendable {
+    case walletExpiry = "wallet_expiry"
+    case airlineValidity = "airline_validity"
+    case trackedDeadline = "tracked_deadline"
+    case timedDrop = "timed_drop"
+    case overduePayoutCheck = "overdue_payout_check"
+    case personalReminder = "personal_reminder"
+}
+
 /// Canonical identity for every actionable or schedulable event across
 /// Tracking, Calendar, Pending Actions, and Notifications.
 public enum ActionEventIdentity: Codable, Hashable, Sendable {
@@ -212,5 +221,40 @@ public enum ActionEventIdentity: Codable, Hashable, Sendable {
         case .pendingFactConfirmation(let sourceID, _):
             return sourceID
         }
+    }
+
+    var reminderTriggerKind: ReminderTriggerKind? {
+        switch self {
+        case .trackedOccurrence(let occ):
+            switch occ.kind {
+            case .enrollmentWindow, .campaignDeadline: .trackedDeadline
+            case .timedDrop: .timedDrop
+            case .personalReminder: .personalReminder
+            }
+        case .walletExpiry: .walletExpiry
+        case .airlineValidity: .airlineValidity
+        case .overduePayoutCheck: .overduePayoutCheck
+        case .pendingFactConfirmation: nil
+        }
+    }
+
+    var periodKey: String? {
+        if case .trackedOccurrence(let occ) = self { return occ.periodKey }
+        return nil
+    }
+
+    var occurrenceStateKey: String? {
+        if case .trackedOccurrence(let occ) = self { return occ.stateKey }
+        return nil
+    }
+
+    var airlineLocalDate: CivilDate? {
+        if case .airlineValidity(let airline) = self { return airline.localDate }
+        return nil
+    }
+
+    var airlineEventKind: AirlineEventKind? {
+        if case .airlineValidity(let airline) = self { return airline.kind }
+        return nil
     }
 }

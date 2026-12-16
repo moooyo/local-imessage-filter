@@ -5,51 +5,19 @@ import Foundation
 /// Single verified projection of an airline validity event under Decision D.
 public struct AirlineValidityEvent: Equatable, Hashable, Sendable {
     public let identity: AirlineEventIdentity
-    public let entitlementID: String
+    public var entitlementID: String { identity.entitlementID }
     public let issuer: String
     public let accountTitle: String
     public let programName: String?
-    public let localDate: CivilDate
+    public var localDate: CivilDate { identity.localDate }
     public let timeZoneIdentifier: String
-    public let kind: AirlineEventKind
+    public var kind: AirlineEventKind { identity.kind }
     public let isMuted: Bool
     public let redeemableMiles: ScaledQuantity?
     public let qualifyingMilesRolloff: ScaledQuantity?
     public let qualifyingSegmentsRolloff: ScaledQuantity?
     public let hasEvaluationCutoff: Bool
     public let sourceBuckets: [EntitlementBucket]
-
-    public init(
-        identity: AirlineEventIdentity,
-        entitlementID: String,
-        issuer: String,
-        accountTitle: String,
-        programName: String? = nil,
-        localDate: CivilDate,
-        timeZoneIdentifier: String = "Asia/Shanghai",
-        kind: AirlineEventKind,
-        isMuted: Bool = false,
-        redeemableMiles: ScaledQuantity? = nil,
-        qualifyingMilesRolloff: ScaledQuantity? = nil,
-        qualifyingSegmentsRolloff: ScaledQuantity? = nil,
-        hasEvaluationCutoff: Bool = false,
-        sourceBuckets: [EntitlementBucket] = []
-    ) {
-        self.identity = identity
-        self.entitlementID = entitlementID
-        self.issuer = issuer
-        self.accountTitle = accountTitle
-        self.programName = programName
-        self.localDate = localDate
-        self.timeZoneIdentifier = timeZoneIdentifier
-        self.kind = kind
-        self.isMuted = isMuted
-        self.redeemableMiles = redeemableMiles
-        self.qualifyingMilesRolloff = qualifyingMilesRolloff
-        self.qualifyingSegmentsRolloff = qualifyingSegmentsRolloff
-        self.hasEvaluationCutoff = hasEvaluationCutoff
-        self.sourceBuckets = sourceBuckets
-    }
 
     public var title: String {
         switch kind {
@@ -102,7 +70,7 @@ public enum PendingActionSection: Int, Codable, Hashable, Comparable, CaseIterab
 public struct PendingActionItem: Equatable, Hashable, Sendable {
     public let identity: ActionEventIdentity
     public let section: PendingActionSection
-    public let targetRecordID: String
+    public var targetRecordID: String { identity.targetRecordID }
     public let title: String
     public let detail: String
     public let localDate: CivilDate
@@ -112,34 +80,6 @@ public struct PendingActionItem: Equatable, Hashable, Sendable {
     public let remindersEnabled: Bool
     public let requiresFitVerification: Bool
     public let airlineEvent: AirlineValidityEvent?
-
-    public init(
-        identity: ActionEventIdentity,
-        section: PendingActionSection,
-        targetRecordID: String,
-        title: String,
-        detail: String,
-        localDate: CivilDate,
-        exactTime: Date? = nil,
-        governingTimeZoneID: String = "Asia/Shanghai",
-        isMuted: Bool = false,
-        remindersEnabled: Bool = false,
-        requiresFitVerification: Bool = false,
-        airlineEvent: AirlineValidityEvent? = nil
-    ) {
-        self.identity = identity
-        self.section = section
-        self.targetRecordID = targetRecordID
-        self.title = title
-        self.detail = detail
-        self.localDate = localDate
-        self.exactTime = exactTime
-        self.governingTimeZoneID = governingTimeZoneID
-        self.isMuted = isMuted
-        self.remindersEnabled = remindersEnabled
-        self.requiresFitVerification = requiresFitVerification
-        self.airlineEvent = airlineEvent
-    }
 }
 
 public struct PendingActionSummary: Equatable, Sendable {
@@ -162,7 +102,7 @@ public struct PendingActionSummary: Equatable, Sendable {
 
 public struct CalendarEvent: Equatable, Hashable, Sendable {
     public let identity: ActionEventIdentity
-    public let targetRecordID: String
+    public var targetRecordID: String { identity.targetRecordID }
     public let localDate: CivilDate
     public let exactTime: Date?
     public let governingTimeZoneID: String
@@ -173,34 +113,6 @@ public struct CalendarEvent: Equatable, Hashable, Sendable {
     public let airlineEvent: AirlineValidityEvent?
     public let isMuted: Bool
     public let remindersEnabled: Bool
-
-    public init(
-        identity: ActionEventIdentity,
-        targetRecordID: String,
-        localDate: CivilDate,
-        exactTime: Date? = nil,
-        governingTimeZoneID: String = "Asia/Shanghai",
-        title: String,
-        subtitle: String,
-        periodKey: String? = nil,
-        occurrenceState: EnrollmentState? = nil,
-        airlineEvent: AirlineValidityEvent? = nil,
-        isMuted: Bool = false,
-        remindersEnabled: Bool = false
-    ) {
-        self.identity = identity
-        self.targetRecordID = targetRecordID
-        self.localDate = localDate
-        self.exactTime = exactTime
-        self.governingTimeZoneID = governingTimeZoneID
-        self.title = title
-        self.subtitle = subtitle
-        self.periodKey = periodKey
-        self.occurrenceState = occurrenceState
-        self.airlineEvent = airlineEvent
-        self.isMuted = isMuted
-        self.remindersEnabled = remindersEnabled
-    }
 }
 
 /// Derives the 7-day Pending Actions summary and entry badge directly from business records (C10, S20).
@@ -243,7 +155,6 @@ public enum PendingActionPlanner {
                     byIdentity[identity] = PendingActionItem(
                         identity: identity,
                         section: .needsConfirmation,
-                        targetRecordID: source.id,
                         title: title,
                         detail: pendingFact.fact.summary,
                         localDate: obsDate,
@@ -274,7 +185,6 @@ public enum PendingActionPlanner {
                 byIdentity[walletEvent.identity] = PendingActionItem(
                     identity: walletEvent.identity,
                     section: .expiringWallet,
-                    targetRecordID: walletEvent.entitlementID,
                     title: walletEvent.displayTitle,
                     detail: isClaimable ? "待领取权益即将截止" : "卡包权益即将到期",
                     localDate: walletEvent.localDate,
@@ -309,7 +219,6 @@ public enum PendingActionPlanner {
             byIdentity[identity] = PendingActionItem(
                 identity: identity,
                 section: .expiringWallet,
-                targetRecordID: air.entitlementID,
                 title: air.title,
                 detail: air.detailSummary,
                 localDate: air.localDate,
@@ -350,7 +259,6 @@ public enum PendingActionPlanner {
             byIdentity[identity] = PendingActionItem(
                 identity: identity,
                 section: .trackedDeadlinesAndDrops,
-                targetRecordID: occ.offerID,
                 title: "\(occ.issuer) · \(occ.offerTitle)",
                 detail: occ.label,
                 localDate: occ.localDate,

@@ -46,14 +46,6 @@ public final class DatabaseContainer: Sendable {
         try defaultLibraryRoot().appendingPathComponent("library.sqlite")
     }
 
-    /// Runs GRDB's online WAL-safe backup into `destinationURL`.
-    public func backup(to destinationURL: URL) throws {
-        let dir = destinationURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dest = try DatabaseQueue(path: destinationURL.path)
-        try writer.backup(to: dest)
-    }
-
     // MARK: - v1 Clean-Slate Schema
 
     public static var migrator: DatabaseMigrator {
@@ -115,7 +107,7 @@ public final class DatabaseContainer: Sendable {
                     split_from_ids_json        TEXT NOT NULL DEFAULT '[]',
                     split_from_source_ids_json TEXT NOT NULL DEFAULT '[]',
                     source_ids_json            TEXT NOT NULL DEFAULT '[]',
-                    follow_override            TEXT,
+                    is_dismissed               INTEGER NOT NULL DEFAULT 0,
                     is_favorite                INTEGER NOT NULL DEFAULT 0,
                     tracked_at                 TEXT,
                     published_at               TEXT NOT NULL,
@@ -224,7 +216,6 @@ public final class DatabaseContainer: Sendable {
                 CREATE TABLE user_profile (
                     id                      TEXT PRIMARY KEY,
                     catalog_initialized     INTEGER NOT NULL DEFAULT 0,
-                    interest_rules_json     TEXT NOT NULL DEFAULT '[]',
                     primary_reminder_device TEXT NOT NULL DEFAULT 'auto',
                     quiet_start_hour        INTEGER NOT NULL DEFAULT 23,
                     quiet_end_hour          INTEGER NOT NULL DEFAULT 8,
@@ -249,9 +240,9 @@ public final class DatabaseContainer: Sendable {
             try db.execute(
                 sql: """
                     INSERT OR IGNORE INTO user_profile (
-                        id, catalog_initialized, interest_rules_json, primary_reminder_device,
+                        id, catalog_initialized, primary_reminder_device,
                         quiet_start_hour, quiet_end_hour, sync_dirty, local_revision, user_field_ts_json, updated_at
-                    ) VALUES ('default', 0, '[]', 'auto', 23, 8, 0, 0, '{}', ?)
+                    ) VALUES ('default', 0, 'auto', 23, 8, 0, 0, '{}', ?)
                 """,
                 arguments: [now]
             )

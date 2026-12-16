@@ -495,7 +495,6 @@ struct ReceiptDisambiguationAndStopLossTests {
                 origin: .manualIphone,
                 createdAt: "2026-12-15T10:03:10Z"
             ),
-            isUserAction: true,
             now: "2026-12-15T10:03:10Z"
         )
 

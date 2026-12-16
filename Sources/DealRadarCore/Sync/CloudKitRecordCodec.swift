@@ -96,7 +96,7 @@ public enum CloudKitRecordCodec {
         r["split_from_ids_json"] = offer.splitFromIdsJSON as CKRecordValue
         r["split_from_source_ids_json"] = offer.splitFromSourceIdsJSON as CKRecordValue
         r["source_ids_json"] = offer.sourceIdsJSON as CKRecordValue
-        r["follow_override"] = offer.followOverride?.rawValue as CKRecordValue?
+        r["is_dismissed"] = (offer.isDismissed ? 1 : 0) as CKRecordValue
         r["is_favorite"] = (offer.isFavorite ? 1 : 0) as CKRecordValue
         r["tracked_at"] = offer.trackedAt as CKRecordValue?
         r["published_at"] = offer.publishedAt as CKRecordValue
@@ -132,7 +132,7 @@ public enum CloudKitRecordCodec {
             fitOverride: (r["fit_override"] as? String).flatMap(FitOverride.init(rawValue:)),
             userNotes: r["user_notes"] as? String,
             aiSummaryMarkdown: r["ai_summary_markdown"] as? String,
-            followOverride: (r["follow_override"] as? String).flatMap(FollowOverride.init(rawValue:)),
+            isDismissed: (r["is_dismissed"] as? NSNumber)?.boolValue ?? false,
             isFavorite: ((r["is_favorite"] as? Int64) ?? (r["is_favorite"] as? Int).map(Int64.init) ?? 0) != 0,
             trackedAt: r["tracked_at"] as? String,
             publishedAt: (r["published_at"] as? String) ?? now,
@@ -343,7 +343,6 @@ public enum CloudKitRecordCodec {
     public static func encode(_ profile: UserProfileRecord, zoneID: CKRecordZone.ID = CloudKitRecordCodec.zoneID) -> CKRecord {
         let r = makeBaseRecord(recordType: RecordType.userProfile, recordName: profile.id, systemFields: profile.ckSystemFields, zoneID: zoneID)
         r["catalog_initialized"] = (profile.catalogInitialized ? 1 : 0) as CKRecordValue
-        r["interest_rules_json"] = profile.interestRulesJSON as CKRecordValue
         r["primary_reminder_device"] = profile.primaryReminderDevice.rawValue as CKRecordValue
         r["quiet_start_hour"] = profile.quietStartHour as CKRecordValue
         r["daytime_reminder_hour"] = profile.daytimeReminderHour as CKRecordValue
@@ -368,7 +367,6 @@ public enum CloudKitRecordCodec {
             localRevision: 0,
             updatedAt: (r["updated_at"] as? String) ?? now
         )
-        rec.interestRulesJSON = (r["interest_rules_json"] as? String) ?? "[]"
         rec.userFieldTsJSON = (r["user_field_ts_json"] as? String) ?? "{}"
         return rec
     }

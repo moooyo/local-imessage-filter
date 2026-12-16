@@ -223,6 +223,7 @@ public final class OfferRepository: @unchecked Sendable {
                     text: "\(rec.benefit) \(rec.path ?? "")"
                 )
             }
+            rec.evidence = SyncMergeRules.mergeEvidence(rec.evidence, [])
             rec.entries = EntryNormalizer.mergeAndSort(rec.entries)
             rec.attachments = deduplicateAttachments(rec.attachments)
             rec.syncDirty = true
@@ -273,7 +274,7 @@ public final class OfferRepository: @unchecked Sendable {
                 offer.attachments = deduplicateAttachments(offer.attachments + newAttachments)
             }
             if !newEvidence.isEmpty {
-                offer.evidence = mergeEvidence(offer.evidence, newEvidence)
+                offer.evidence = SyncMergeRules.mergeEvidence(offer.evidence, newEvidence)
                 let srcIds = offer.sourceIds + newEvidence.map(\.sourceId)
                 offer.sourceIds = Array(Set(srcIds)).sorted()
             }
@@ -407,14 +408,15 @@ public final class OfferRepository: @unchecked Sendable {
     }
 
     @discardableResult
-    public func setFollowOverride(offerId: String, override: FollowOverride?, now: String = ISO8601Timestamp.string()) throws -> OfferRecord {
+    public func setDismissed(offerId: String, dismissed: Bool, now: String = ISO8601Timestamp.string()) throws -> OfferRecord {
         try db.write { db in
             guard var offer = try OfferRecord.fetchOne(db, key: offerId) else {
                 throw OfferRepositoryError.offerNotFound(offerId)
             }
-            offer.followOverride = override
+            guard offer.deletedAt == nil else { throw WriteConflict.inactive }
+            offer.isDismissed = dismissed
             var ts = offer.userFieldTimestamps
-            ts["follow_override"] = FieldClock.next(now, after: ts["follow_override"])
+            ts["is_dismissed"] = FieldClock.next(now, after: ts["is_dismissed"])
             offer.userFieldTimestamps = ts
             offer.syncDirty = true
             offer.localRevision += 1
@@ -513,7 +515,7 @@ public final class OfferRepository: @unchecked Sendable {
             target.trackedAt = reconciled.trackedAt
             target.isFavorite = reconciled.isFavorite
             target.userNotes = reconciled.userNotes
-            target.followOverride = reconciled.followOverride
+            target.isDismissed = reconciled.isDismissed
             target.fitOverride = reconciled.fitOverride
             target.planningJSON = reconciled.planningJSON
             target.userFieldTimestamps = reconciled.userFieldTimestamps
@@ -611,7 +613,7 @@ public final class OfferRepository: @unchecked Sendable {
         let preferAbsorbed = absorbedHasOfficial && !targetHasOfficial
 
         // 1. Absorb arrays via deterministic set union
-        target.evidence = mergeEvidence(target.evidence, absorbed.evidence)
+        target.evidence = SyncMergeRules.mergeEvidence(target.evidence, absorbed.evidence)
         target.entries = EntryNormalizer.mergeAndSort(target.entries + absorbed.entries)
         target.attachments = deduplicateAttachments(target.attachments + absorbed.attachments)
         target.sourceIds = Array(Set(target.sourceIds + absorbed.sourceIds)).sorted()
@@ -833,18 +835,6 @@ public final class OfferRepository: @unchecked Sendable {
 
     private func deduplicateAttachments(_ list: [AttachmentRef]) -> [AttachmentRef] {
         SyncMergeRules.mergeAttachments(list, [])
-    }
-
-    private func mergeEvidence(_ existing: [OfferEvidence], _ incoming: [OfferEvidence]) -> [OfferEvidence] {
-        var byKey: [String: OfferEvidence] = [:]
-        var keys: [String] = []
-        for item in existing + incoming {
-            if byKey[item.dedupKey] == nil {
-                keys.append(item.dedupKey)
-            }
-            byKey[item.dedupKey] = item
-        }
-        return keys.compactMap { byKey[$0] }.sorted { $0.observedAt < $1.observedAt }
     }
 }
 

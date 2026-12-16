@@ -38,7 +38,7 @@ struct ReplicaIntegrityTests {
         let id = OccurrenceIdentity(participationID: base.id, offerID: offer.id, periodKey: base.periodKey,
                                     kind: .enrollmentWindow, slotKey: "2026-12-20")
         try mw.stopTracking(offerId: offer.id, now: t1)
-        let official = try pw.confirmEnrollment(offerId: offer.id, periodKey: base.periodKey, isUserAction: false, sourceId: "s", now: t2)
+        let official = try pw.recordOfficialEnrollment(offerId: offer.id, periodKey: base.periodKey, sourceId: "s", now: t2)
         #expect(throws: WriteConflict.stale(id.stateKey)) {
             try pw.changeOccurrence(id, to: .skipped, basedOn: base, now: t3)
         }

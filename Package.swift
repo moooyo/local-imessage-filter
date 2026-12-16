@@ -34,7 +34,7 @@ let package = Package(
             dependencies: ["DealRadarCore"],
             path: "Sources/DealRadarAI"
         ),
-        // Mac-only acquisition, airline API refresh, dedup recall, pipeline orchestrator & backups.
+        // Mac-only acquisition, airline API refresh, dedup recall and pipeline orchestration.
         .target(
             name: "DealRadarMacEngine",
             dependencies: ["DealRadarCore", "DealRadarAI"],
@@ -55,7 +55,7 @@ let package = Package(
         ),
         .testTarget(
             name: "DealRadarStep3Tests",
-            dependencies: ["DealRadarCore", "DealRadarMacEngine"],
+            dependencies: ["DealRadarCore"],
             path: "Tests/DealRadarStep3Tests"
         )
     ]

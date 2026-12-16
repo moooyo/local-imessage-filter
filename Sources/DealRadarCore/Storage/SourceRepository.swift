@@ -18,6 +18,7 @@ public struct ProposedFieldDiff: Equatable, Hashable, Sendable {
 public enum SourceRepositoryError: Error, Equatable, Sendable {
     case sourceNotFound(String)
     case pendingFactNotFound(String)
+    case unsupportedCampaignPendingFact(String)
 }
 
 /// Manages Mac-local `sources` dual-lane queue, atomic stream cursors in `local_kv`,
@@ -175,15 +176,27 @@ public final class SourceRepository: Sendable {
         }
     }
 
+    private static func isCampaignPendingFact(_ item: PendingFactItem) -> Bool {
+        !item.isAmbiguousEntitlementPoolReceipt
+            && item.candidateEntitlementIds.isEmpty
+            && item.fact.category != .communityReport
+    }
+
     @discardableResult
-    public func recordPendingFact(
+    public func queueCampaignFact(
         sourceId: String,
         item: PendingFactItem,
         now: String = ISO8601Timestamp.string()
     ) throws -> SourceRecord {
-        try db.write { db in
+        guard Self.isCampaignPendingFact(item) else {
+            throw SourceRepositoryError.unsupportedCampaignPendingFact(item.id)
+        }
+        return try db.write { db in
             guard var src = try SourceRecord.fetchOne(db, key: sourceId) else {
                 throw SourceRepositoryError.sourceNotFound(sourceId)
+            }
+            if src.dismissedFactIdsJSON != "[]", src.dismissedFactIds.contains(item.id) {
+                throw SourceRepositoryError.unsupportedCampaignPendingFact(item.id)
             }
             var items = src.pendingFacts
             if !items.contains(where: { $0.id == item.id }) {
@@ -197,7 +210,7 @@ public final class SourceRepository: Sendable {
     }
 
     @discardableResult
-    public func removePendingFact(
+    public func removeCampaignFact(
         sourceId: String,
         pendingFactId: String,
         now: String = ISO8601Timestamp.string()
@@ -209,6 +222,9 @@ public final class SourceRepository: Sendable {
             var items = src.pendingFacts
             guard let idx = items.firstIndex(where: { $0.id == pendingFactId }) else {
                 throw SourceRepositoryError.pendingFactNotFound(pendingFactId)
+            }
+            guard Self.isCampaignPendingFact(items[idx]) else {
+                throw SourceRepositoryError.unsupportedCampaignPendingFact(pendingFactId)
             }
             let removed = items.remove(at: idx)
             src.pendingFacts = items
