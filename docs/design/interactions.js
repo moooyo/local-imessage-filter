@@ -1,28 +1,28 @@
 const rootFor = () => $("#mac");
-const field = (d, id) => $("#" + id, rootFor(d))?.value.trim() || "";
+const field = (d, id) => $("#" + id, rootFor())?.value.trim() || "";
 const toggle = (arr, v) => (arr.includes(v) ? arr.filter((t) => t !== v) : [...arr, v]);
 const invalid = (d, msg) => {
-  const body = $(".sheetbody", rootFor(d));
+  const body = $(".sheetbody", rootFor());
   $(".error", body)?.remove();
   body.insertAdjacentHTML("beforeend", `<p class="error">${msg}</p>`);
   body.scrollTop = body.scrollHeight;
 };
-function reveal(d) {
-  let list = $(".listing", rootFor(d)),
-    row = $(".item.selected", rootFor(d));
+function reveal() {
+  const list = $(".listing", rootFor()),
+    row = $(".item.selected", rootFor());
   if (list && row) {
-    let a = row.getBoundingClientRect(),
+    const a = row.getBoundingClientRect(),
       b = list.getBoundingClientRect();
     if (a.bottom > b.bottom || a.top < b.top) list.scrollTop += row.offsetTop - list.offsetTop - 35;
   }
 }
 function go(d, n, id = "", org = "", part = "") {
-  dismissNotice(d);
+  dismissNotice();
   const last = {
     ...d,
     sheet: d.sheet === "search" ? "search" : "",
     panels: [],
-    articleScroll: $(".article", rootFor(d))?.scrollTop || 0,
+    articleScroll: $(".article", rootFor())?.scrollTop || 0,
   };
   Object.assign(d, session(), {
     last,
@@ -30,15 +30,17 @@ function go(d, n, id = "", org = "", part = "") {
     selected: id,
     org,
     part,
-    detail: !!id && narrow(d),
+    detail: !!id && narrow(),
     wallet: d.wallet,
     byOrg: d.byOrg,
     showSide: d.showSide,
     fold: d.fold,
     warning: d.warning,
     airKey: d.airKey,
+    settingsTab: d.settingsTab,
+    consumedChannel: d.consumedChannel,
   });
-  if (n === 2 && id && [4, 5].includes(benefit(id)?.status)) d.status = benefit(id).status;
+  if (n === 2 && id && [4, 5, 7, 8].includes(benefit(id)?.status)) d.status = benefit(id).status;
   if (n === 0 && id && (offers[id]?.unrelated || hidden(id) || fitOf(id) === 2)) d.detail = true;
   if (n === 1 && id && db.stopped.includes(id) && !hasUnsettled(id)) d.filter = [4];
 }
@@ -49,7 +51,7 @@ function back(d) {
     return;
   }
   if (d.last) {
-    let last = d.last;
+    const last = d.last;
     Object.assign(d, last, { warning: d.warning });
     return;
   }
@@ -61,8 +63,9 @@ function move(d, n, id, part = "") {
   d.last.returnDirect = true;
 }
 function reset(next = "normal") {
-  clearTimeout(notices.get(mac));
-  rootFor(mac).replaceChildren();
+  dismissNotice();
+  for (const k of Object.keys(offers)) if (k.startsWith("manual")) delete offers[k];
+  rootFor().replaceChildren();
   db = initial();
   scenario = next;
   mac = session();
@@ -72,10 +75,12 @@ function reset(next = "normal") {
     mac.sheet = "validity";
     mac.target = "ca";
     mac.airKey = "ca";
+    mac.airFromPeek = true;
   }
   if (next === "setup") mac.sheet = "setup";
   if (next === "quiet") {
     db.receipts = false;
+    db.debitReceipt = false;
     db.airMode = "quiet";
     db.skipped = ["now", "next"];
     db.rem.market = "关";
@@ -92,6 +97,7 @@ function reset(next = "normal") {
     db.tracked = [];
     db.favorites = [];
     db.receipts = false;
+    db.debitReceipt = false;
     db.cards = {};
     db.empty = true;
     db.claim = 2;
@@ -112,9 +118,9 @@ function highlightEvidence(section, offer, index) {
   if (offer.passages?.[index]) {
     quote.replaceChildren(
       ...offer.passages.map((sentence, i) => {
-        const line = document.createElement(index === i ? "mark" : "span");
-        line.textContent = sentence;
-        return line;
+        const lineEl = document.createElement(index === i ? "mark" : "span");
+        lineEl.textContent = sentence;
+        return lineEl;
       }),
     );
     hint.textContent = label + " · 已标出对应原句";
@@ -123,22 +129,32 @@ function highlightEvidence(section, offer, index) {
   }
 }
 function previewDebit(d) {
-  let v = Number(field(d, "useQty")),
+  const v = Number(field(d, "useQty")),
     eligible = v > 0 && v <= db.pool && validPoints(v);
-  let root = rootFor(d);
+  const root = rootFor();
   $("#remainder", root).textContent = eligible
     ? `使用后剩余 ${number(db.pool - v)} 点`
     : "请填写不超过余额的正数，最多两位小数。";
   $('[data-action="deduct"]', root).disabled = !eligible;
+}
+function validSuffix(value, isAccount) {
+  if (!value) return true;
+  return isAccount ? /^[A-Za-z0-9-]{2,16}$/.test(value) : /^\d{4}$/.test(value);
 }
 function create(d, id) {
   const title = field(d, "title"),
     desc = field(d, "desc"),
     tail = field(d, "tail"),
     issuer = field(d, "issuer"),
+    category = field(d, "category") || "直接满减",
     key = "manual" + ++seq;
   if (!title) return invalid(d, "请填写名称。");
-  if (tail && !/^\d{4}$/.test(tail)) return invalid(d, "尾号应为四位数字，或留空。");
+  const isAccount = +id === 4;
+  if (!validSuffix(tail, isAccount))
+    return invalid(
+      d,
+      isAccount ? "会员号 / 账号尾号可留空，或填写 2–16 位字母数字。" : "尾号应为四位数字，或留空。",
+    );
   change(
     d,
     () => {
@@ -147,9 +163,10 @@ function create(d, id) {
         offers[key] = {
           bank: "manual",
           id: key,
+          series: title,
           name: title,
           value: title,
-          type: "手动",
+          type: category,
           period: "本期",
           fit: 1,
           match: "待核实",
@@ -194,9 +211,9 @@ function create(d, id) {
       }
     },
   );
-  if (+id <= 2) reveal(d);
+  if (+id <= 2) reveal();
   if (+id > 2) {
-    let l = $(".listing", rootFor(d));
+    const l = $(".listing", rootFor());
     if (l) l.scrollTop = l.scrollHeight;
   }
 }
@@ -211,18 +228,19 @@ function guide() {
       ["ticket", "独立凭证", "查看示例券码，操作可撤销"],
       ["todo", "近期待办", "行动角标与回执归属"],
       ["globe", "机构全貌", "先看优惠，再查参与和权益"],
-      ["search", "全局搜索", "招行、里程、尚未关联的活动"],
+      ["search", "全局搜索", "招行、龙腾、里程、尚未关联的活动"],
       ["upload", "导入材料", "活动或卡片预览，不读取本机"],
       ["note", "手动新建", "不触发识别，保存在内存示例"],
-      ["gear", "设置与运行", "提醒、来源、运行中心与回收站"],
+      ["gear", "设置与运行", "分栏设置、提醒、来源、导出与回收站"],
       ["layers", "初次使用", "本机数据源配置与扫描引导"],
       ["camera", "原图定位", "放大合成海报与报名码"],
       ["globe", "会员账户", "里程、航段、同日合并提醒"],
+      ["flag", "已消费信息", "短信 / 微信分栏查看并标记错例"],
     ]
       .map(([k, t, u], i) => line("scene:" + i, k, t, u))
       .join(
         "",
-      )}</div><p class="fine">本页不是实际应用。外部入口、导入、AI 与系统通知均为模拟。所有编辑都仅在内存中。支持 ↑ ↓ 浏览、⌘K 全局搜索、右键活动菜单与 Esc 返回。</p>`;
+      )}</div><p class="fine">本页不是实际应用。外部入口、导入、AI 与系统通知均为模拟。所有编辑都仅在内存中。支持 ↑ ↓ 浏览、⌘1/2/3 切换空间、⌘K 全局搜索、⌘, 设置、⌘N 新建、⌘I 导入、⌘Z 撤销、右键菜单与 Esc 返回。</p>`;
   $("#help").showModal();
 }
 function jump(j) {
@@ -265,22 +283,27 @@ function jump(j) {
   }
   if (j === 8) mac.sheet = "import";
   if (j === 9) mac.sheet = "add";
-  if (j === 10) mac.sheet = "health";
+  if (j === 10) {
+    mac.sheet = "settings";
+    mac.settingsTab = "health";
+  }
   if (j === 12) {
     go(mac, 0, "fuel");
     mac.sheet = "poster";
     mac.target = "fuel";
   }
+  if (j === 14) {
+    mac.sheet = "settings";
+    mac.settingsTab = "consumed";
+  }
   render();
 }
-function act(d, command) {
-  return perform(d, command);
-}
+
 function perform(d, command) {
   const [a, v, z, part] = command.split(":"),
     n = Number(v),
     id = d.target,
-    root = rootFor(d);
+    root = rootFor();
   remember();
   if (d.sheet && !validPanel(d)) {
     close(d, true);
@@ -288,16 +311,33 @@ function perform(d, command) {
     return;
   }
   if (
-    ["select", "event", "past", "back", "scope", "trackMode", "walletMode", "day", "today", "month"].includes(
-      a,
-    )
+    [
+      "select",
+      "event",
+      "past",
+      "back",
+      "scope",
+      "trackMode",
+      "walletMode",
+      "day",
+      "today",
+      "month",
+      "reminder",
+    ].includes(a)
   )
-    dismissNotice(d);
+    dismissNotice();
   switch (a) {
     case "markUsed": {
       const coupon = benefit(v);
-      if (!d.sheet && d.space === 2 && d.selected === v && coupon?.status === 1 && coupon.code)
+      if (
+        (!d.sheet || ["credential", "walletItemMenu"].includes(d.sheet)) &&
+        d.space === 2 &&
+        coupon?.status === 1 &&
+        coupon.code
+      ) {
+        d.selected = v;
         return sheet(d, "markUsed", v);
+      }
       return;
     }
     case "confirm":
@@ -320,28 +360,37 @@ function perform(d, command) {
       d.airDate = z || "";
       d.airKind = part || "";
       d.airKey = key;
+      d.airFromPeek = a === "validity" && d.sheet === "memberPeek";
       return sheet(d, a, key);
     }
     case "panelBack":
       return close(d);
     case "layout":
       layout = n;
-      if (layout !== 1 && !offers[mac.selected]?.unrelated) mac.detail = false;
+      if (
+        layout !== 1 &&
+        !offers[mac.selected]?.unrelated &&
+        !(mac.space === 0 && offers[mac.selected] && fitOf(mac.selected) === 2)
+      )
+        mac.detail = false;
       break;
     case "night":
       night = !night;
       studio();
       fit();
+      if (isAccountPanel(mac.sheet)) showAirPanel(mac);
       return;
     case "contrast":
       contrast = !contrast;
       studio();
       fit();
+      if (isAccountPanel(mac.sheet)) showAirPanel(mac);
       return;
     case "size":
       larger = !larger;
       studio();
       fit();
+      if (isAccountPanel(mac.sheet)) showAirPanel(mac);
       return;
     case "guide":
       guide();
@@ -372,13 +421,12 @@ function perform(d, command) {
     case "institution":
       go(d, 0, "", v);
       break;
-    case "orgspace":
-      {
-        const last = d.last;
-        go(d, n, "", d.org);
-        d.last = last;
-      }
+    case "orgspace": {
+      const last = d.last;
+      go(d, n, "", d.org);
+      d.last = last;
       break;
+    }
     case "direct":
       if (
         (n === 0 && !live(z)) ||
@@ -403,20 +451,27 @@ function perform(d, command) {
       if (d.space === 1 && v === "trip" && d.filter.includes(3) && !d.filter.includes(1)) {
         d.selected = v;
         d.part = "old";
-        d.detail = narrow(d);
+        d.detail = narrow();
+        d.last = null;
         break;
       }
       d.selected = v;
-      d.source = z || "";
+      if (d.space === 2 && d.wallet) {
+        d.airEvent = z || "";
+        d.source = "";
+      } else {
+        d.source = z || "";
+        d.airEvent = "";
+      }
       d.part = "";
-      d.detail = narrow(d);
-      if (d.last) d.last.returnDirect = false;
+      d.detail = narrow();
+      d.last = null;
       break;
     case "clearFilters":
       d.facets = {};
       d.fit = d.status = 0;
       d.filter = [];
-      d.query = d.bank = "";
+      d.query = "";
       d.expanded = false;
       break;
     case "dismissWarning":
@@ -428,7 +483,6 @@ function perform(d, command) {
       d.scroll = 0;
       d.selected = "cinema";
       break;
-    case "star":
     case "save": {
       if (!offers[v]) return;
       const was = db.favorites.includes(v);
@@ -448,7 +502,7 @@ function perform(d, command) {
       change(
         d,
         () => {
-          let key = a === "hide" ? "hidden" : "trash";
+          const key = a === "hide" ? "hidden" : "trash";
           if (!db[key].includes(item)) db[key].push(item);
           if (!d.space && d.selected === item) d.detail = false;
         },
@@ -456,14 +510,129 @@ function perform(d, command) {
       );
       return;
     }
-    case "restore": {
-      const key = d.sheet === "trash" ? "trash" : "hidden";
+    case "ignoreSeriesYes": {
+      const seriesName = offers[id]?.series || offers[id]?.name;
+      if (!seriesName) return;
       change(
         d,
         () => {
-          db[key] = db[key].filter((k) => k !== v);
+          if (!db.ignoredSeries.includes(seriesName)) db.ignoredSeries.push(seriesName);
+          if (!d.space && offers[d.selected]?.series === seriesName) d.detail = false;
+        },
+        `已永久忽略系列「${seriesName}」`,
+      );
+      return;
+    }
+    case "restoreSeries": {
+      const name = db.ignoredSeries[n];
+      if (!name) return;
+      change(
+        d,
+        () => {
+          db.ignoredSeries = db.ignoredSeries.filter((_, i) => i !== n);
+        },
+        `已恢复系列「${name}」`,
+        null,
+        true,
+      );
+      return;
+    }
+    case "restoreHidden": {
+      change(
+        d,
+        () => {
+          db.hidden = db.hidden.filter((k) => k !== v);
         },
         "已恢复至原时间位置",
+        null,
+        true,
+      );
+      return;
+    }
+    case "deleteBenefitYes": {
+      change(
+        d,
+        () => {
+          if (!db.trashBenefits.includes(id)) db.trashBenefits.push(id);
+          if (d.space === 2 && d.selected === id) {
+            d.detail = false;
+            d.selected = "";
+          }
+        },
+        "权益已移入回收站",
+      );
+      return;
+    }
+    case "trashToggle": {
+      const key = `${v}:${z}`;
+      d.trashPicked = toggle(d.trashPicked || [], key);
+      showSheet(d);
+      return;
+    }
+    case "restoreTrash": {
+      change(
+        d,
+        () => {
+          if (v === "offer") db.trash = db.trash.filter((k) => k !== z);
+          else db.trashBenefits = db.trashBenefits.filter((k) => k !== z);
+          d.trashPicked = (d.trashPicked || []).filter((t) => t !== `${v}:${z}`);
+        },
+        v === "offer" ? "已恢复活动至原位置" : "已恢复权益至卡包",
+        null,
+        true,
+      );
+      return;
+    }
+    case "restoreBatch": {
+      const picked = [...(d.trashPicked || [])];
+      if (!picked.length) return;
+      change(
+        d,
+        () => {
+          for (const key of picked) {
+            const [kind, itemId] = key.split(":");
+            if (kind === "offer") db.trash = db.trash.filter((k) => k !== itemId);
+            else db.trashBenefits = db.trashBenefits.filter((k) => k !== itemId);
+          }
+          d.trashPicked = [];
+        },
+        `已批量恢复 ${picked.length} 项记录`,
+        null,
+        true,
+      );
+      return;
+    }
+    case "purgeConfirm":
+      return sheet(d, "purgeConfirm", `${v}|${z}`);
+    case "purgeYes": {
+      const [kind, itemId] = id.split("|");
+      change(
+        d,
+        () => {
+          if (kind === "offer") {
+            db.trash = db.trash.filter((k) => k !== itemId);
+            if (!db.purgedOffers.includes(itemId)) db.purgedOffers.push(itemId);
+          } else {
+            db.trashBenefits = db.trashBenefits.filter((k) => k !== itemId);
+            if (!db.purgedBenefits.includes(itemId)) db.purgedBenefits.push(itemId);
+          }
+          d.trashPicked = (d.trashPicked || []).filter((t) => t !== `${kind}:${itemId}`);
+        },
+        "已彻底删除",
+      );
+      return;
+    }
+    case "emptyTrashYes": {
+      change(
+        d,
+        () => {
+          for (const k of db.trash) if (!db.purgedOffers.includes(k)) db.purgedOffers.push(k);
+          for (const k of db.trashBenefits) if (!db.purgedBenefits.includes(k)) db.purgedBenefits.push(k);
+          db.trash = [];
+          db.trashBenefits = [];
+          d.trashPicked = [];
+        },
+        "回收站已清空",
       );
       return;
     }
@@ -482,7 +651,8 @@ function perform(d, command) {
         },
         "已加入跟踪 · 提醒关",
       );
-      $(".toast", root)?.insertAdjacentHTML("beforeend", button("reminder:" + v, "设置提醒", "text"));
+      if (v !== "coffee")
+        $(".toast", root)?.insertAdjacentHTML("beforeend", button("reminder:" + v, "设置提醒", "text"));
       return;
     }
     case "stopYes":
@@ -495,7 +665,7 @@ function perform(d, command) {
           db.rem[id] = "关";
           d.detail = false;
         },
-        "已停止后续跟踪，保留历史",
+        "已停止后续跟踪，清理个人提醒并保留历史",
       );
       return;
     case "joined":
@@ -517,7 +687,6 @@ function perform(d, command) {
           db.skipped = toggle(db.skipped, v);
           if (a === "skip" && offer !== "market") {
             db.rem[offer] = "关";
-            delete db.personal[offer];
           }
         },
         a === "skip" ? "仅跳过这一场" : "本场已恢复",
@@ -530,7 +699,7 @@ function perform(d, command) {
       $("#qty", root).textContent = d.qty + " 笔";
       return;
     case "saveProgress": {
-      let cut = Number(field(d, "cut"));
+      const cut = Number(field(d, "cut"));
       change(
         d,
         () => {
@@ -594,33 +763,33 @@ function perform(d, command) {
       break;
     case "month":
     case "today":
-    case "day":
-      {
-        if (a === "month") {
-          d.month += n;
-          d.day = 1;
-        } else if (a === "today") {
-          d.month = 0;
-          d.day = 18;
-        } else d.day = n;
-        const event = calendarEvents(d).find((e) => e[0] === d.day);
-        d.part = event?.[3] || "";
-        d.selected = event?.[1] || "";
-        d.scroll = 0;
-      }
+    case "day": {
+      if (a === "month") {
+        d.month += n;
+        d.day = 1;
+      } else if (a === "today") {
+        d.month = 0;
+        d.day = 18;
+      } else d.day = n;
+      const event = calendarEvents(d).find((e) => e[0] === d.day);
+      d.part = event?.[3] || "";
+      d.selected = event?.[1] || "";
+      d.scroll = 0;
       break;
+    }
     case "event":
       d.selected = v;
       d.part = z;
-      d.detail = narrow(d);
+      d.detail = narrow();
       break;
     case "past":
       d.selected = "trip";
       d.part = "old";
-      d.detail = narrow(d);
+      d.detail = narrow();
       break;
     case "walletMode":
       d.wallet = n;
+      d.airEvent = "";
       d.scroll = 0;
       break;
     case "fold":
@@ -651,16 +820,28 @@ function perform(d, command) {
       return;
     case "copyCode":
       navigator.clipboard?.writeText(benefit(id).code).then(
-        () => notify(d, "已复制示例券码"),
-        () => notify(d, "请手动复制示例码"),
+        () => notify(d, "已复制示例券码 " + benefit(id).code),
+        () => notify(d, "已复制示例券码 " + benefit(id).code),
       );
+      return;
+    case "copyExport": {
+      const payload = v === "errors" ? errorJsonlPayload() : localExportPayload(d.exportFormat);
+      navigator.clipboard?.writeText(payload).then(
+        () => notify(d, v === "errors" ? "已复制错例 JSONL" : "已复制本地导出内容"),
+        () => notify(d, v === "errors" ? "已复制错例 JSONL" : "已复制本地导出内容"),
+      );
+      return;
+    }
+    case "exportFormat":
+      d.exportFormat = n;
+      showSheet(d);
       return;
     case "preset":
       $("#useQty", root).value = v;
       previewDebit(d);
       return;
     case "deduct": {
-      let qty = Number(field(d, "useQty"));
+      const qty = Number(field(d, "useQty"));
       if (!(qty > 0 && qty <= db.pool) || !validPoints(qty))
         return invalid(d, "请按实际余额填写，最多两位小数。");
       change(
@@ -668,26 +849,32 @@ function perform(d, command) {
         () => {
           db.pool = Math.round((db.pool - qty) * 100) / 100;
           db.ledger.unshift(`12/18 · 手动扣减　−${number(qty)} 点`);
-          if (!db.pool) d.status = 4;
         },
         `共享剩余 ${number(db.pool - qty)} 点`,
       );
       return;
     }
     case "calibrated": {
-      let raw = field(d, "balance"),
+      const raw = field(d, "balance"),
         val = Number(raw);
-      if (id === "pool" && !validPoints(val)) return invalid(d, "余额最多保留两位小数。");
-      if (!raw || !Number.isFinite(val) || val < 0 || val > 1e8 || (id === "miles" && !Number.isInteger(val)))
+      const isPool = id === "pool";
+      if (isPool && !validPoints(val)) return invalid(d, "余额最多保留两位小数。");
+      if (!raw || !Number.isFinite(val) || val < 0 || val > 1e8 || (!isPool && !Number.isInteger(val)))
         return invalid(d, "请输入有效的非负余额。");
       change(
         d,
         () => {
-          db[id] = val;
-          if (id === "pool") {
+          if (isPool) {
+            db.pool = val;
             db.ledger.unshift(`12/18 · 手动校准　${number(val)} 点`);
-            d.status = val ? 0 : 4;
-          } else db.calibrated = true;
+          } else if (id === "miles") {
+            db.miles = val;
+            db.calibrated = true;
+          } else if (id.startsWith("air:")) {
+            const key = id.slice(4);
+            db.airBalances[key] = val;
+            db.airCalibrated[key] = true;
+          }
         },
         "已手动校准",
       );
@@ -697,9 +884,14 @@ function perform(d, command) {
       db.complete = !db.complete;
       return showSheet(d);
     case "cardSave": {
-      let t = field(d, "tail"),
-        region = field(d, "region");
-      if (t && !/^\d{4}$/.test(t)) return invalid(d, "尾号可留空，或填写四位数字。");
+      const t = field(d, "tail"),
+        region = field(d, "region") || "未填写",
+        isAccount = db.cards[id][3].includes("账户");
+      if (!validSuffix(t, isAccount))
+        return invalid(
+          d,
+          isAccount ? "会员号 / 账号尾号可留空，或填写 2–16 位字母数字。" : "尾号可留空，或填写四位数字。",
+        );
       change(
         d,
         () => {
@@ -725,10 +917,17 @@ function perform(d, command) {
       return;
     case "saveEdit":
       if (!field(d, "field")) return invalid(d, "请填写收益。");
-      change(d, () => (db.edits[id] = field(d, "field")), "已修改并锁定");
+      change(
+        d,
+        () => {
+          db.edits[id] = field(d, "field");
+          db.locked[id] = true;
+        },
+        "已修改并锁定",
+      );
       return;
     case "unlock":
-      change(d, () => delete db.edits[id], "已解锁");
+      change(d, () => delete db.locked[id], "已解除锁定（允许后续重新分析更新）");
       return;
     case "bound":
     case "ignoreReceipt":
@@ -744,6 +943,20 @@ function perform(d, command) {
           }
         },
         v ? "已核对回执" : "已忽略这条回执",
+      );
+      return;
+    case "debitPool":
+    case "ignoreDebit":
+      change(
+        d,
+        () => {
+          db.debitReceipt = false;
+          if (v === "pool" && db.pool >= 0.5) {
+            db.pool = Math.round((db.pool - 0.5) * 100) / 100;
+            db.ledger.unshift("12/18 · 回执确认扣减　−0.5 点");
+          }
+        },
+        v === "pool" ? "已确认扣减贵宾厅 0.5 点" : v === "other" ? "已确认归属其他服务池" : "已忽略这条扣减回执",
       );
       return;
     case "importClassic":
@@ -781,8 +994,6 @@ function perform(d, command) {
     case "level": {
       const l = ["关", "开", "必抢"][n];
       db.rem[id] = l;
-      if (l === "关") delete db.personal[id];
-      showSheet(d);
       render();
       return;
     }
@@ -790,13 +1001,83 @@ function perform(d, command) {
       const t = field(d, "personal");
       if (!t || t <= "2026-12-18T10:05")
         return invalid(d, "请选择晚于示例当前时间（12 月 18 日 10:05）的个人时间。");
-      db.personal[id] = t;
-      db.rem[id] = "开";
+      db.personal[id] = { time: t, enabled: true };
       close(d, true);
       render();
-      notify(d, "已保存个人提醒 · 不修改官方时间");
+      notify(d, "已保存个人提醒 · 与官方规则叠加");
       return;
     }
+    case "togglePersonal": {
+      if (!db.personal[v]) return;
+      db.personal[v].enabled = !db.personal[v].enabled;
+      render();
+      notify(d, db.personal[v].enabled ? "已开启个人提醒" : "已暂停个人提醒");
+      return;
+    }
+    case "clearPersonal": {
+      delete db.personal[v];
+      render();
+      notify(d, "已清除个人提醒时间");
+      return;
+    }
+    case "settingsTab":
+      d.settingsTab = v || "health";
+      d.consumedEdit = "";
+      showSheet(d);
+      return;
+    case "consumed":
+      d.settingsTab = "consumed";
+      d.consumedEdit = "";
+      if (d.sheet === "settings") {
+        showSheet(d);
+        return;
+      }
+      return sheet(d, "settings");
+    case "consumedChannel":
+      d.consumedChannel = n === 1 ? "wechat" : "sms";
+      d.consumedEdit = "";
+      showSheet(d);
+      return;
+    case "consumedFilter":
+      d.consumedFilter = v || "all";
+      d.consumedEdit = "";
+      showSheet(d);
+      return;
+    case "flagEdit":
+      d.consumedEdit = d.consumedEdit === v ? "" : v;
+      showSheet(d);
+      return;
+    case "flagCancel":
+      d.consumedEdit = "";
+      showSheet(d);
+      return;
+    case "flagSave": {
+      const category = field(d, "flagCategory") || errorCategories[0];
+      const note = field(d, "flagNote");
+      change(
+        d,
+        () => {
+          db.consumedFlags[v] = { category, note, at: "12/18 10:05" };
+          d.consumedEdit = "";
+        },
+        "已标记消费错例",
+        null,
+        true,
+      );
+      return;
+    }
+    case "flagRemove":
+      change(
+        d,
+        () => {
+          delete db.consumedFlags[v];
+          d.consumedEdit = "";
+        },
+        "已取消错例标记",
+        null,
+        true,
+      );
+      return;
     case "quiet":
       db.quiet = !db.quiet;
       showSheet(d);
@@ -821,13 +1102,19 @@ function perform(d, command) {
       return;
     case "facet":
     case "resetFacets":
-    case "fitFilter": {
-      let top = $(".sheetbody", root)?.scrollTop || 0;
+    case "fitFilter":
+    case "toggleFavFilter": {
+      const top = $(".sheetbody", root)?.scrollTop || 0;
       if (a === "resetFacets") {
         d.facets = {};
         d.fit = 0;
+        d.scope = 0;
+        d.expanded = false;
       } else if (a === "fitFilter") d.fit = n;
-      else {
+      else if (a === "toggleFavFilter") {
+        d.scope = 1 - d.scope;
+        d.expanded = false;
+      } else {
         const picks = toggle(d.facets[v] || [], dimensions[v][1][+z]);
         if (picks.length) d.facets[v] = picks;
         else delete d.facets[v];
@@ -837,16 +1124,8 @@ function perform(d, command) {
       if ($(".sheetbody", root)) $(".sheetbody", root).scrollTop = top;
       return;
     }
-    case "bank":
-      d.bank = v;
-      d.scroll = 0;
-      render();
-      return;
     case "clearFit":
       d.fit = 0;
-      break;
-    case "clearBank":
-      d.bank = "";
       break;
     case "clearQ":
       d.query = "";
@@ -899,36 +1178,75 @@ function perform(d, command) {
       close(d, !d.panels.some((p) => isAccountPanel(p.sheet)));
       return;
     default:
-      if (airlineAction(d, a, v, z)) {
-        const selected = $('.memberPanel [aria-pressed="true"],.memberPanel .vFull', root);
-        const focus = a === "airPick" ? $('.airAccounts [aria-selected="true"]', root) : selected;
-        focus?.focus({ preventScroll: true });
+      if (airlineAction(d, a, v)) {
+        if (lastInputWasKeyboard) {
+          const selected = $('.memberPanel [aria-pressed="true"],.memberPanel .vFull', root);
+          const focus = a === "airPick" ? $('.airAccounts [aria-selected="true"]', root) : selected;
+          focus?.focus({ preventScroll: true });
+        }
         return;
       }
-      return sheet(d, a, v);
+      return sheet(d, a, z ? `${v}:${z}` : v);
   }
   render();
-  if (["direct", "filter", "mode", "event", "space", "past", "order", "scope", "day"].includes(a)) reveal(d);
+  if (
+    [
+      "direct",
+      "filter",
+      "trackMode",
+      "walletMode",
+      "arrive",
+      "event",
+      "space",
+      "past",
+      "order",
+      "scope",
+      "day",
+    ].includes(a)
+  )
+    reveal();
 }
+
+document.addEventListener("pointerdown", () => {
+  lastInputWasKeyboard = false;
+});
+
 document.addEventListener("contextmenu", (e) => {
-  let el = e.target.closest(".offer");
-  if (el) {
+  const offerEl = e.target.closest(".offer");
+  if (offerEl) {
     e.preventDefault();
-    act(mac, "offerMenu:" + el.dataset.offer);
+    return perform(mac, "offerMenu:" + offerEl.dataset.offer);
+  }
+  const trackEl = e.target.closest(".trackrow");
+  if (trackEl?.dataset.track) {
+    e.preventDefault();
+    return perform(mac, "trackMenu:" + trackEl.dataset.track);
+  }
+  const walletEl = e.target.closest(".walletrow");
+  if (walletEl?.dataset.wallet) {
+    e.preventDefault();
+    return perform(mac, "walletItemMenu:" + walletEl.dataset.wallet);
+  }
+  const cardEl = e.target.closest(".cardhead");
+  if (cardEl?.dataset.card) {
+    e.preventDefault();
+    return perform(mac, "card:" + cardEl.dataset.card);
   }
 });
+
 document.addEventListener("click", (e) => {
-  if (e.target.matches(".overlay")) return act(mac, "close");
+  if (e.target.matches(".overlay")) return perform(mac, "close");
   const b = e.target.closest("[data-action]");
   if (!b) return;
   if (b.closest(".device")) b.focus({ preventScroll: true });
-  act(mac, b.dataset.action);
+  perform(mac, b.dataset.action);
 });
+
 document.addEventListener("change", (e) => {
   if (e.target.id !== "scenario") return;
   if (e.target.value === "arrival" && scenario === "normal" && db.newCount) {
     remember();
-    const root = rootFor(mac),
+    const root = rootFor(),
       list = $(".listing", root);
     let anchor = null;
     if (list && list.scrollTop > 0) {
@@ -949,24 +1267,37 @@ document.addEventListener("change", (e) => {
     remember();
   } else reset(e.target.value);
 });
+
 document.addEventListener("input", (e) => {
+  if (e.target.id === "inlineSearch") {
+    mac.query = e.target.value;
+    mac.expanded = false;
+    mac.scroll = 0;
+    render();
+    return;
+  }
   if (e.target.id === "q") {
     mac.term = e.target.value;
-    $("#hits", rootFor(mac)).innerHTML = searchResults(mac, mac.term, mac.global);
+    $("#hits", rootFor()).innerHTML = searchResults(mac, mac.term, mac.global);
   }
   if (e.target.id === "useQty") previewDebit(mac);
 });
+
 document.addEventListener("keydown", (e) => {
+  lastInputWasKeyboard = true;
   if ($("#help").open) return;
   const d = mac;
+  const mod = e.metaKey || e.ctrlKey;
+  const keyLower = e.key.toLowerCase();
+
   if (e.key === "Escape") {
-    if (d.sheet === "validity" && !d.airDate) act(d, "backToAccount");
-    else if (d.sheet) act(d, "panelBack");
-    else if (d.detail || d.org) act(d, "back");
+    if (d.sheet === "validity" && d.airFromPeek) perform(d, "backToAccount");
+    else if (d.sheet) perform(d, "panelBack");
+    else if (d.detail || d.org || d.last) perform(d, "back");
     return;
   }
   if (d.sheet && e.key === "Tab") {
-    const targets = $$(".sheet :is(button,input,select,textarea,summary):not(:disabled)", rootFor(d)).filter(
+    const targets = $$(".sheet :is(button,input,select,textarea,summary):not(:disabled)", rootFor()).filter(
       (x) => x.getClientRects().length,
     );
     if (!targets.length) return;
@@ -975,22 +1306,62 @@ document.addEventListener("keydown", (e) => {
     targets[(i + (e.shiftKey ? -1 : 1) + targets.length) % targets.length].focus();
     return;
   }
-  if (e.target.matches("input,textarea,select")) return;
-  if (e.key === "Enter" && e.target.matches(".item")) e.target.click();
-  if ((e.metaKey || e.ctrlKey) && e.key === "k") {
+  if (mod && keyLower === "k") {
     e.preventDefault();
-    act(d, "search:global");
+    if (d.sheet && d.sheet !== "search") close(d, true);
+    perform(d, "search:global");
     return;
   }
-  if (!d.sheet && !narrow(d) && ["ArrowDown", "ArrowUp"].includes(e.key)) {
+  if (mod && ["1", "2", "3"].includes(e.key)) {
+    e.preventDefault();
+    if (d.sheet) close(d, true);
+    perform(d, "space:" + (Number(e.key) - 1));
+    return;
+  }
+  if (mod && e.key === ",") {
+    e.preventDefault();
+    if (d.sheet && d.sheet !== "settings") close(d, true);
+    perform(d, "settings");
+    return;
+  }
+  if (mod && keyLower === "n") {
+    e.preventDefault();
+    if (d.sheet) close(d, true);
+    perform(d, "add");
+    return;
+  }
+  if (mod && keyLower === "i") {
+    e.preventDefault();
+    if (d.sheet) close(d, true);
+    perform(d, "import");
+    return;
+  }
+  const isEl = e.target instanceof Element;
+  if (d.sheet && e.key === "Enter" && isEl && e.target.matches("input:not(#q):not(#inlineSearch),select")) {
+    const submit = $(".sheet .savebar .primary:not(:disabled)", rootFor());
+    if (submit) {
+      e.preventDefault();
+      submit.click();
+      return;
+    }
+  }
+  if (isEl && e.target.matches("input,textarea,select")) return;
+  if (mod && keyLower === "z" && undoEntry) {
+    e.preventDefault();
+    perform(d, "undo");
+    return;
+  }
+  if (e.key === "Enter" && isEl && e.target.matches(".item")) e.target.click();
+  if (!d.sheet && !narrow() && ["ArrowDown", "ArrowUp"].includes(e.key)) {
     const list = $$(".mac .listing .item");
     if (!list.length) return;
     e.preventDefault();
-    let idx = list.findIndex((row) => row.classList.contains("selected"));
+    const idx = list.findIndex((row) => row.classList.contains("selected"));
     list[Math.max(0, Math.min(list.length - 1, idx + (e.key === "ArrowDown" ? 1 : -1)))].click();
-    reveal(d);
+    reveal();
   }
 });
+
 window.addEventListener("resize", () => {
   if (innerWidth <= 740 && layout !== 1) {
     layout = 1;

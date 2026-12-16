@@ -1,7 +1,8 @@
 // Single-Mac workspace state, field-scoped undo, and modal panel management.
-const notices = new WeakMap();
-const undoEntries = new WeakMap();
-const focusOrigins = new WeakMap();
+let noticeTimer = null;
+let undoEntry = null;
+let focusOrigin = "";
+let lastInputWasKeyboard = false;
 const isAccountPanel = (key) => ["memberPeek", "validity"].includes(key);
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -37,7 +38,11 @@ const recordLists = new Set([
   "favorites",
   "mute",
   "hidden",
+  "ignoredSeries",
   "trash",
+  "trashBenefits",
+  "purgedOffers",
+  "purgedBenefits",
   "custom",
 ]);
 
@@ -91,30 +96,28 @@ function applyChanges(target, edits, reverse = false) {
   return true;
 }
 
-function dismissNotice(d) {
-  clearTimeout(notices.get(d));
-  $(".toast", rootFor(d))?.remove();
-  undoEntries.delete(d);
+function dismissNotice() {
+  clearTimeout(noticeTimer);
+  noticeTimer = null;
+  $(".toast", rootFor())?.remove();
+  undoEntry = null;
 }
 
 function notify(d, text, a = "", caption = "撤销") {
-  const root = rootFor(d);
-  clearTimeout(notices.get(d));
+  const root = rootFor();
+  clearTimeout(noticeTimer);
   $(".toast", root)?.remove();
   root.insertAdjacentHTML(
     "beforeend",
     `<div class="toast glass" role="status">${icon("check", 16)}${esc(text)}${a ? button(a, caption, "text") : ""}</div>`,
   );
-  notices.set(
-    d,
-    setTimeout(() => {
-      $(".toast", root)?.remove();
-      undoEntries.delete(d);
-    }, 6500),
-  );
+  noticeTimer = setTimeout(() => {
+    $(".toast", root)?.remove();
+    undoEntry = null;
+  }, 6500);
 }
 
-function change(d, fn, msg, after) {
+function change(d, fn, msg, after, stayOpen = false) {
   const before = structuredClone(db);
   const view = {
     status: d.status,
@@ -126,20 +129,23 @@ function change(d, fn, msg, after) {
   };
   fn();
   const edits = changes(before, db);
-  const returnToAccount =
-    d.panels.some((panel) => isAccountPanel(panel.sheet)) && ["card", "calibrate"].includes(d.sheet);
-  close(d, !returnToAccount);
+  if (!stayOpen) {
+    const returnToParent =
+      (d.panels.some((panel) => isAccountPanel(panel.sheet)) && ["card", "calibrate"].includes(d.sheet)) ||
+      (d.panels.at(-1)?.sheet === "trash" && d.sheet === "purgeConfirm");
+    close(d, !returnToParent);
+  }
   if (after) after();
   const newlyTracked = db.tracked.filter((id) => !before.tracked.includes(id) && !db.confirmed.includes(id));
-  undoEntries.set(d, { edits, view, newlyTracked });
+  undoEntry = { edits, view, newlyTracked };
   render();
   notify(d, msg, edits.length ? "undo" : "");
 }
 
 function undo(d) {
-  const op = undoEntries.get(d);
+  const op = undoEntry;
   if (!op) return;
-  undoEntries.delete(d);
+  undoEntry = null;
   if (op.newlyTracked.some((id) => db.confirmed.includes(id)))
     return notify(d, "已确认报名，保留跟踪。可在跟踪中停止后续安排。");
   // An award that has since been claimed or consumed must not be withdrawn by an old toast.
@@ -154,7 +160,7 @@ function undo(d) {
 }
 
 function remember() {
-  const l = $(".listing", rootFor(mac));
+  const l = $(".listing", rootFor());
   if (l) mac.scroll = l.scrollTop;
 }
 
@@ -174,6 +180,9 @@ function validPanel(d) {
     case "markUsed":
     case "credential":
       return benefit(id)?.status === 1 && !!benefit(id).code;
+    case "walletItemMenu":
+    case "deleteBenefit":
+      return !!benefit(id);
     case "confirm":
       return canEnroll(id);
     case "claim":
@@ -186,6 +195,8 @@ function validPanel(d) {
       return db.paid && db.transfer === 1;
     case "bind":
       return db.receipts;
+    case "bindDebit":
+      return db.debitReceipt;
     case "stop":
     case "reminder":
       return isTrack(id) && live(id);
@@ -210,23 +221,36 @@ function canEnroll(id) {
 }
 
 function focusPanel(d, retained = false) {
-  const root = rootFor(d),
+  const root = rootFor(),
     overlay = $(".overlay", root);
   if (!overlay) return;
   if (retained) overlay.classList.add("retained");
-  if (root.hidden) return;
-  const input = $("input,textarea", overlay);
-  const first = input || $("button:not([disabled]),select", overlay);
+  if (d.sheet === "search") {
+    const q = $("#q", overlay);
+    if (q) {
+      q.focus({ preventScroll: true });
+      q.setSelectionRange(q.value.length, q.value.length);
+      return;
+    }
+  }
+  // When opened via pointer click, focus the dialog container itself so Tab trap and Esc work
+  // without flashing a blue focus ring on the close button or highlighting datetime-local segments.
+  if (!lastInputWasKeyboard) {
+    const dialog = $(".sheet", overlay);
+    dialog?.focus({ preventScroll: true });
+    return;
+  }
+  const inputEl = $("input:not([type=datetime-local]),textarea", overlay);
+  const first = inputEl || $("button:not([disabled]),select,input", overlay);
   first?.focus({ preventScroll: true });
-  if (input?.id === "q") input.setSelectionRange(input.value.length, input.value.length);
 }
 
 function triggerFor() {
   return document.activeElement?.closest("[data-action]")?.dataset.action || "";
 }
 
-function restoreFocus(d, action) {
-  const root = rootFor(d);
+function restoreFocus(action) {
+  const root = rootFor();
   const target =
     (action && $(`[data-action="${CSS.escape(action)}"]`, root)) ||
     $(".item.selected", root) ||
@@ -242,17 +266,29 @@ function panelState(d) {
     airKey: d.airKey,
     airDate: d.airDate,
     airKind: d.airKind,
+    airFromPeek: d.airFromPeek,
     term: d.term,
     global: d.global,
+    settingsTab: d.settingsTab,
   };
 }
 
 function sheet(d, key, target = "") {
+  // Prevent circular panel stacks (e.g. health <-> sources).
+  const existingIdx = d.panels.findIndex((p) => p.sheet === key && (p.target || "") === (target || ""));
+  if (existingIdx !== -1) {
+    const prior = d.panels[existingIdx];
+    d.panels = d.panels.slice(0, existingIdx);
+    Object.assign(d, prior);
+    showSheet(d);
+    return;
+  }
   if (d.sheet && d.sheet !== key) {
     d.panels.push({ ...panelState(d), trigger: triggerFor() });
-  } else if (!d.sheet) focusOrigins.set(d, triggerFor());
+  } else if (!d.sheet) focusOrigin = triggerFor();
   Object.assign(d, { sheet: key, target });
   if (key === "progress") d.qty = db.quant;
+  if (key === "trash") d.trashPicked = [];
   if (key === "search") {
     d.term = d.query;
     d.global = target === "global";
@@ -266,21 +302,24 @@ function close(d, all = false) {
     Object.assign(d, previous);
     if (!validPanel(d)) return close(d, true);
     showSheet(d);
-    if (trigger) restoreFocus(d, trigger);
+    if (trigger && lastInputWasKeyboard) restoreFocus(trigger);
     return;
   }
   const wasOpen = !!d.sheet;
   d.panels = [];
   d.sheet = "";
   d.target = "";
-  $(".overlay", rootFor(d))?.remove();
-  if (wasOpen) restoreFocus(d, focusOrigins.get(d));
+  d.consumedEdit = "";
+  d.trashPicked = [];
+  d.airFromPeek = false;
+  $(".overlay", rootFor())?.remove();
+  if (wasOpen) restoreFocus(focusOrigin);
 }
 
 const draftPanels = new Set(["draft", "note", "edit", "card", "reprocess", "progress", "use", "calibrate"]);
 
 function renderDevice(d) {
-  const root = rootFor(d),
+  const root = rootFor(),
     prior = $(".overlay", root),
     toast = $(".toast", root);
   const stale = d.sheet && !validPanel(d);
@@ -289,6 +328,8 @@ function renderDevice(d) {
   const reminderDraft = d.sheet === "reminder" ? $("#personal", root)?.value : undefined;
   const active = document.activeElement,
     focused = root.contains(active),
+    inlineFocused = active?.id === "inlineSearch",
+    inlinePos = inlineFocused ? [active.selectionStart, active.selectionEnd] : null,
     trigger = focused ? triggerFor() : "";
   if (stale) close(d, true);
   drawDevice(d);
@@ -308,8 +349,14 @@ function renderDevice(d) {
   }
   if (toast && !stale) root.insertBefore(toast, $(".overlay", root));
   if (stale) notify(d, "记录已更新，原操作已失效");
-  if (focused && active.isConnected) active.focus({ preventScroll: true });
-  else if (focused && !d.sheet) restoreFocus(d, trigger);
+  if (inlineFocused) {
+    const inp = $("#inlineSearch", root);
+    if (inp) {
+      inp.focus({ preventScroll: true });
+      if (inlinePos) inp.setSelectionRange(inlinePos[0], inlinePos[1]);
+    }
+  } else if (focused && active.isConnected) active.focus({ preventScroll: true });
+  else if (focused && !d.sheet) restoreFocus(trigger);
 }
 
 function render() {

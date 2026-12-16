@@ -28,29 +28,17 @@ const primary = (a, t) => action(a, t, "primary");
 const saveBar = (a, t = "保存") =>
   `<div class="savebar">${button("panelBack", "取消", "neutral")}${primary(a, t)}</div>`;
 const navAdd = ["优惠", "跟踪", "权益", "卡片", "账户 / 会籍"];
+
 function searchResults(d, q, global) {
   const result = (space, id, label, desc, k) =>
     menu("direct:" + space + ":" + id, logo(k), esc(label), esc(desc));
   const hits = global
-    ? db.order.filter((id) => !hidden(id) && matches(matchText(offers[id]), q))
+    ? db.order.filter((id) => !hidden(id) && !offers[id]?.expired && !seriesIgnored(id) && matches(matchText(offers[id]), q))
     : discoverList({ ...d, query: q });
   const searchSpace = global ? { org: "", filter: [], status: 0, query: q } : { ...d, query: q };
   const track = trackList(searchSpace),
     items = global
-      ? benefits().filter((x) =>
-          matches(
-            [
-              x.name,
-              x.desc,
-              x.value,
-              issuers[x.bank],
-              aliases[x.bank],
-              x.owners.map(cardName).join(" "),
-              x.type,
-            ].join(" "),
-            q,
-          ),
-        )
+      ? benefits().filter((x) => matches(benefitSearchText(x), q))
       : walletList(searchSpace);
   let html = "";
   if (global || d.space === 0) {
@@ -108,11 +96,12 @@ function searchResults(d, q, global) {
       );
   return html || blank("没有匹配结果", global ? "试试其他关键词。" : "换个关键词或切到全局。");
 }
-function pendingSheet(d) {
-  let all = pending(d);
+
+function pendingSheet() {
+  const all = pending();
   if (!all.length) return blank("现在没有待办", "临近的权益和已跟踪场次会在这里出现。");
   return (
-    ["待确认", "临期权益", "报名与开抢", "进度与资格 · 不计入角标"]
+    ["待确认", "临期权益", "报名与开抢", "进行中进度 · 不计入角标"]
       .map((title, j) => {
         const rows = all.filter((x) => x[0] === j);
         return rows.length
@@ -126,25 +115,13 @@ function pendingSheet(d) {
               )
           : "";
       })
-      .join("") + helpText("角标只计算行动项。关闭提醒或静音，不会移除待办。")
+      .join("") + helpText("角标只计算前三组行动项。关闭提醒或静音，不会移除待办。")
   );
 }
-function settings() {
-  return (
-    stack(
-      line("health", "list", "运行中心", db.paused ? "已暂停" : "采集、识别及任务状态") +
-        line("sources", "note", "数据源与本机模型", "信息、wx-db、oMLX") +
-        line("reprocess", "reset", "重新分析", "单条或按日期范围") +
-        line("notification", "bell", "提醒与免打扰", db.quiet ? "23:00–08:00" : "免打扰已关") +
-        line("manage", "cards", "卡包资料", "卡片、账户、初始录入") +
-        line("hidden", "eye", "不感兴趣", `${db.hidden.length} 条已隐藏`) +
-        line("trash", "trash", "回收站", "保留 30 天") +
-        line("setup", "layers", "首次使用引导", "演示初始化流程"),
-    ) + helpText("设置仅在本次预览中生效。")
-  );
-}
-function health() {
+
+function healthPane(inSettings = false) {
   const status = (title, t, failed = false) => kv(title, tag(t, failed ? "warm" : "positive"));
+  const flagCount = Object.keys(db.consumedFlags).length;
   return (
     "<h3>Mac 运行中心</h3>" +
     status("短信权限", scenario === "permission" ? "未授权" : "已授权", scenario === "permission") +
@@ -163,14 +140,294 @@ function health() {
     ) +
     kv("资料库", "仅本机 SQLite") +
     stack(
-      line("pause", "clock", db.paused ? "继续识别" : "暂停识别", "短信采集不受影响") +
-        line("sources", "gear", "检查权限与模型") +
+      line(
+        inSettings ? "settingsTab:consumed" : "consumed",
+        "flag",
+        "已消费信息 · 错例标记",
+        `短信 / 微信分栏查看 · 已标错例 ${flagCount} 条`,
+      ) +
+        line("pause", "clock", db.paused ? "继续识别" : "暂停识别", "短信采集不受影响") +
+        line(inSettings ? "settingsTab:sources" : "sources", "gear", "检查数据源与本机模型") +
         line("retry", "reset", "重试失败项目") +
         line("reprocess", "calendar", "按日期重新分析"),
     ) +
     helpText("本机示例 · 只展示必要状态与失败原因。")
   );
 }
+
+function sourcesPane() {
+  return (
+    "<h3>数据源与本机模型</h3>" +
+    stack(
+      menu("setup", icon("note"), "短信与 iMessage", "授权后覆盖所有可读取的来信", tag(scenario === "permission" ? "未授权" : "已授权", scenario === "permission" ? "warm" : "positive")) +
+        menu("setup", icon("globe"), "wx-db（微信）", "通过 wx-db API 拉取已选群聊，不直接访问微信", tag("已接入示例", "blue")) +
+        menu("reprocess", icon("layers"), "oMLX · d3-flash-oQ4e + Qwen3.5-4B-8bit", "实时分析仅在 Mac 本地运行", tag(scenario === "model" ? "离线" : "就绪", scenario === "model" ? "warm" : "positive")),
+    ) +
+    stack(line("setup", "layers", "首次使用引导", "演示初始化数据源与扫描流程")) +
+    helpText("外部快速 API 只可用于初次全量全扫。没有授权不会发送资料。")
+  );
+}
+
+function notificationPane() {
+  return (
+    "<h3>提醒与免打扰</h3>" +
+    stack(line("quiet", "moon", "免打扰", db.quiet ? "23:00–08:00 · 已开启" : "已关闭")) +
+    kv("通知方式", "Mac 本地通知") +
+    helpText(
+      "卡包到期提前 7 天和 1 天。定级里程与航段按同账户同日合并，提前 7 天、1 天提醒；兑换到期单独安排。跟踪默认不通知；开启后，截止提前 1 天、1 小时，开抢提前 10 分钟；仅定时抢购可选「必抢」（免打扰期间按时提醒）。个人提醒与官方规则叠加，互不覆盖。纯日期不安排小时提醒。",
+    )
+  );
+}
+
+function managePane() {
+  return (
+    "<h3>卡包与本地导出</h3>" +
+    stack(
+      line(
+        "complete",
+        "check",
+        "初始持卡录入",
+        db.complete ? "已完成 · 点按改为未完成" : "未完成 · 缺少卡片仅表示未知",
+      ) +
+        line("add", "plus", "新增卡片、账户或权益") +
+        line("import", "upload", "从银行截图导入", "核对后再录入") +
+        line("exportData", "download", "导出数据（JSON / Markdown）", "仅本机可读导出，非整库备份"),
+    ) +
+    helpText("持卡信息在卡包中维护。无权益的卡也参与资格判断。")
+  );
+}
+
+function hiddenPane() {
+  const hiddenHtml = db.hidden.length
+    ? stack(
+        db.hidden
+          .map((k) =>
+            menu("restoreHidden:" + k, logo(offers[k].bank), esc(offers[k].name), "", tag("恢复", "blue")),
+          )
+          .join(""),
+      )
+    : helpText("暂无单条隐藏的活动。");
+  const seriesHtml = db.ignoredSeries.length
+    ? stack(
+        db.ignoredSeries
+          .map((name, i) =>
+            menu("restoreSeries:" + i, icon("minus"), esc(name), "已永久忽略该系列后续活动", tag("恢复", "blue")),
+          )
+          .join(""),
+      )
+    : helpText("暂无永久忽略的系列。可在活动菜单选择「永久忽略此系列」。");
+  const trashCount = db.trash.length + db.trashBenefits.length;
+  return (
+    heading("不感兴趣（单条隐藏）", `<small>${db.hidden.length} 条</small>`) +
+    hiddenHtml +
+    heading("已忽略系列", `<small>${db.ignoredSeries.length} 个</small>`) +
+    seriesHtml +
+    heading("回收站 · 30 天") +
+    stack(
+      line(
+        "trash",
+        "trash",
+        "打开回收站",
+        trashCount ? `活动 ${db.trash.length} 条 · 权益 ${db.trashBenefits.length} 条` : "当前为空",
+      ),
+    )
+  );
+}
+
+function consumedFlagCounts() {
+  const flags = Object.keys(db.consumedFlags);
+  let sms = 0,
+    wechat = 0;
+  for (const id of flags) {
+    const msg = consumedMessages.find((m) => m.id === id);
+    if (msg?.channel === "sms") sms++;
+    else if (msg?.channel === "wechat") wechat++;
+  }
+  return { total: sms + wechat, sms, wechat };
+}
+
+function consumedView(d) {
+  const chan = d.consumedChannel === "wechat" ? "wechat" : "sms";
+  const filter = d.consumedFilter || "all";
+  const smsAll = consumedMessages.filter((m) => m.channel === "sms");
+  const wxAll = consumedMessages.filter((m) => m.channel === "wechat");
+  const currentAll = chan === "sms" ? smsAll : wxAll;
+  const counts = consumedFlagCounts();
+  const chanFlagCount = chan === "sms" ? counts.sms : counts.wechat;
+  const visible = currentAll.filter((m) => {
+    if (filter === "flagged") return Boolean(db.consumedFlags[m.id]);
+    if (filter === "all") return true;
+    return m.outcome === filter;
+  });
+
+  const summaryBar = `<div class="consumedSummaryBar"><div><b>已标记错例 ${counts.total} 条</b><small>短信 ${counts.sms} · 微信 ${counts.wechat}</small></div>${action("exportErrors", icon("download", 14) + "导出错例 JSONL", counts.total ? "primary" : "neutral")}</div>`;
+  const channelTabs = segment(
+    "consumedChannel",
+    [`短信 · ${smsAll.length}`, `微信 · ${wxAll.length}`],
+    chan === "wechat" ? 1 : 0,
+  );
+  const channelNote = `<p class="consumedChannelHint">${chan === "sms" ? "来源：macOS 信息（SMS / iMessage）· 本地读取" : "来源：wx-db API（已选微信群 / 聊天）· 与短信严格分栏"}</p>`;
+  const filters = [
+    ["all", "全部"],
+    ["ingested", "已入库"],
+    ["filtered", "已过滤忽略"],
+    ["failed", "识别失败"],
+    ["flagged", `已标记错例 (${chanFlagCount})`],
+  ];
+  const chips = `<div class="chips consumedChips">${filters.map(([k, label]) => button("consumedFilter:" + k, label, filter === k ? "active" : "")).join("")}</div>`;
+
+  const cards = visible.length
+    ? visible
+        .map((m) => {
+          const flag = db.consumedFlags[m.id];
+          const editing = d.consumedEdit === m.id;
+          const editForm = editing
+            ? `<div class="flagForm"><label class="input">错误类型<select id="flagCategory">${errorCategories
+                .map((cat) => `<option value="${esc(cat)}"${flag?.category === cat ? " selected" : ""}>${esc(cat)}</option>`)
+                .join("")}</select></label><label class="input">备注 / 预期结果（用于后续优化 Prompt）<textarea id="flagNote" rows="2" placeholder="说明应如何提取、过滤或归属…">${esc(flag?.note || "")}</textarea></label><div class="inlineactions">${primary("flagSave:" + m.id, "保存错例")}${flag ? button("flagRemove:" + m.id, "取消标记", "text dangerText") : ""}${button("flagCancel", "收起", "neutral")}</div></div>`
+            : "";
+          return `<article class="consumedCard${flag ? " flagged" : ""}" data-msg="${m.id}"><div class="between consumedMeta"><b>${esc(m.sender)}</b><small>${m.at}</small></div><div class="consumedTags">${tag(m.outcomeLabel, m.tone)}${flag ? tag("已标错例 · " + flag.category, "danger") : ""}</div><p class="consumedNote">${esc(m.summary)}</p>${flag?.note ? `<p class="consumedFlagNote">错例备注：${esc(flag.note)}</p>` : ""}<details class="consumedRaw"><summary>查看原始消息 ${icon("right", 13)}</summary><blockquote>${esc(m.text)}</blockquote></details><div class="between consumedActions">${m.link ? button(m.link, "打开关联记录 " + icon("right", 12), "text") : "<span></span>"}${button("flagEdit:" + m.id, icon("flag", 14) + (flag ? "已标错例 · 编辑" : "标记消费错误"), flag ? "secondary" : "neutral")}</div>${editForm}</article>`;
+        })
+        .join("")
+    : blank("当前筛选下没有消息", "切换渠道标签或筛选条件查看其他已消费信息。");
+
+  return summaryBar + channelTabs + channelNote + chips + `<div class="consumedList">${cards}</div>`;
+}
+
+function errorJsonlPayload() {
+  return Object.entries(db.consumedFlags)
+    .map(([id, flag]) => {
+      const msg = consumedMessages.find((m) => m.id === id);
+      if (!msg) return "";
+      return JSON.stringify({
+        id: msg.id,
+        channel: msg.channel,
+        sender: msg.sender,
+        at: msg.at,
+        verdict: msg.outcomeLabel,
+        text: msg.text,
+        error_category: flag.category,
+        note: flag.note || "",
+      });
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+function localExportPayload(format) {
+  const activeOffers = db.order
+    .filter((id) => !hidden(id) && !offers[id]?.expired && !seriesIgnored(id))
+    .map((id) => offers[id]);
+  const activeTracked = trackList({ org: "", filter: [], query: "" }).map((id) => offers[id]);
+  const activeBenefits = benefits();
+  if (format === 1) {
+    return JSON.stringify(
+      {
+        exported_at: "2026-12-18T10:05:00+08:00",
+        scope: "local_readable_export_not_backup",
+        counts: {
+          offers: activeOffers.length,
+          tracking: activeTracked.length,
+          entitlements: activeBenefits.length,
+          cards: Object.keys(db.cards).length,
+        },
+        offers: activeOffers.slice(0, 3).map((x) => ({
+          id: x.id,
+          issuer: issuers[x.bank],
+          category: x.type,
+          value: db.edits[x.id] || x.value,
+          fit: fitNames[fitOf(x.id)],
+          when: x.when,
+        })),
+        entitlements: activeBenefits.slice(0, 3).map((b) => ({
+          id: b.id,
+          name: b.name,
+          value: b.value,
+          status: states[b.status],
+        })),
+      },
+      null,
+      2,
+    );
+  }
+  return [
+    "# Rewards Filter 本地导出摘要（2026-12-18）",
+    "",
+    `> 共 ${activeOffers.length} 条活动 · ${activeTracked.length} 条跟踪 · ${activeBenefits.length} 项权益 · ${Object.keys(db.cards).length} 张卡片/账户`,
+    "",
+    "## 精选优惠",
+    ...activeOffers.slice(0, 4).map((x) => `- **${issuers[x.bank]} · ${x.name}**：${db.edits[x.id] || x.value}（${fitNames[fitOf(x.id)]} · ${x.when}）`),
+    "",
+    "## 当前权益",
+    ...activeBenefits.slice(0, 4).map((b) => `- **${b.name}**：${b.value}（${states[b.status]} · ${b.when}）`),
+  ].join("\n");
+}
+
+function settingsSplitView(d) {
+  const tab = d.settingsTab || "health";
+  const flagCount = Object.keys(db.consumedFlags).length;
+  const tabs = [
+    ["health", "list", "运行与状态", ""],
+    ["consumed", "flag", "已消费信息", flagCount ? String(flagCount) : ""],
+    ["sources", "globe", "数据源与模型", ""],
+    ["notification", "bell", "提醒与免打扰", ""],
+    ["manage", "cards", "卡包与导出", ""],
+    ["hidden", "trash", "隐藏与回收站", ""],
+  ];
+  const pane =
+    tab === "consumed"
+      ? consumedView(d)
+      : tab === "sources"
+        ? sourcesPane()
+        : tab === "notification"
+          ? notificationPane()
+          : tab === "manage"
+            ? managePane()
+            : tab === "hidden"
+              ? hiddenPane()
+              : healthPane(true);
+  return `<div class="settingsLayout"><nav class="settingsNav" aria-label="设置分类">${tabs
+    .map(
+      ([k, ic, label, badge]) =>
+        `<button data-action="settingsTab:${k}" class="settingsTab${tab === k ? " active" : ""}" aria-current="${tab === k ? "page" : "false"}">${icon(ic, 16)}<span class="grow">${label}</span>${badge ? `<span class="tabBadge">${badge}</span>` : ""}</button>`,
+    )
+    .join("")}</nav><div class="settingsPane scroll">${pane}</div></div>`;
+}
+
+function trashSheet(d) {
+  const offerItems = db.trash.filter((k) => offers[k]);
+  const benefitItems = db.trashBenefits
+    .map((k) => allBenefits().find((b) => b.id === k))
+    .filter(Boolean);
+  if (!offerItems.length && !benefitItems.length) {
+    return blank("回收站为空", "已删除的活动与独立权益会在这里保留 30 天。");
+  }
+  const picked = d.trashPicked || [];
+  const row = (kind, id, bank, name, sub) => {
+    const key = `${kind}:${id}`;
+    const on = picked.includes(key);
+    return `<div class="trashRow">${button(
+      `trashToggle:${kind}:${id}`,
+      icon(on ? "check" : "minus", 15),
+      `trashCheck${on ? " on" : ""}`,
+      on ? "取消选择" : "选择此项",
+    )}${logo(bank)}<div class="grow"><b>${esc(name)}</b><small>${esc(sub)} · 30 天内可恢复</small></div><div class="trashBtns">${button(`restoreTrash:${kind}:${id}`, "恢复", "text")}${button(`purgeConfirm:${kind}:${id}`, "彻底删除", "text dangerText")}</div></div>`;
+  };
+  let html = "";
+  if (offerItems.length) {
+    html +=
+      heading("活动", `<small>${offerItems.length} 条</small>`) +
+      stack(offerItems.map((k) => row("offer", k, offers[k].bank, offers[k].name, orgName(offers[k]))).join(""));
+  }
+  if (benefitItems.length) {
+    html +=
+      heading("权益", `<small>${benefitItems.length} 项</small>`) +
+      stack(benefitItems.map((b) => row("benefit", b.id, b.bank, b.name, `${b.type} · ${b.value}`)).join(""));
+  }
+  const batchBar = `<div class="between trashBar"><button data-action="restoreBatch" class="primary"${picked.length ? "" : " disabled"}>批量恢复所选${picked.length ? ` (${picked.length})` : ""}</button>${button("emptyTrashConfirm", "清空回收站", "text dangerText")}</div>`;
+  return html + batchBar + helpText("支持单条恢复、勾选批量恢复或提前彻底删除。超过 30 天自动清理。");
+}
+
 function sheetData(d) {
   const id = d.target,
     x = offers[id],
@@ -182,7 +439,9 @@ function sheetData(d) {
       return [
         "无法打开原记录",
         helpText("原记录已删除或不在当前跟踪中。不会改选其他活动。") +
-          (db.trash.includes(id) ? action("trash", "查看回收站") : action("close", "返回")),
+          (db.trash.includes(id) || db.trashBenefits.includes(id)
+            ? action("trash", "查看回收站")
+            : action("close", "返回")),
       ];
     case "original":
       return [
@@ -192,7 +451,7 @@ function sheetData(d) {
           action("hidden", "管理已隐藏活动"),
       ];
     case "pending":
-      return ["待办汇总", pendingSheet(d)];
+      return ["待办汇总", pendingSheet()];
     case "bind":
       return [
         "核对报名回执",
@@ -207,11 +466,22 @@ function sheetData(d) {
           ) +
           button("ignoreReceipt", "忽略这条回执", "text"),
       ];
+    case "bindDebit":
+      return [
+        "核对核销扣减归属",
+        "<h3>招商银行 · 今天 09:56</h3>" +
+          helpText("“您刚核销出行贵宾权益 0.5 次。” 该行名下有 2 个共享权益池，请确认实际扣减哪一项：") +
+          stack(
+            line("debitPool:pool", "layers", "机场贵宾厅服务", `当前剩余 ${number(db.pool)} 点 · 扣减 0.5 点`) +
+              line("debitPool:other", "ticket", "其他接送机 / 礼宾服务池", "标记已核对，不扣减贵宾厅点数"),
+          ) +
+          button("ignoreDebit", "忽略这条扣减回执", "text"),
+      ];
     case "search":
       return [
         "离线搜索",
         segment("searchScope", [!d.space && d.scope ? "收藏" : screenTitle(d), "全局"], Number(d.global)) +
-          `<div class="searchbox">${icon("search")}<input autofocus id="q" placeholder="试试招行、里程、博物馆" aria-label="搜索关键词" value="${esc(d.term)}"></div>${!d.global ? button("applySearch", "在当前列表中查看", "text") : ""}<div id="hits">${searchResults(d, d.term, d.global)}</div>`,
+          `<div class="searchbox">${icon("search")}<input autofocus id="q" placeholder="试试招行、龙腾、里程、博物馆" aria-label="搜索关键词" value="${esc(d.term)}"></div>${!d.global ? button("applySearch", "在当前列表中查看", "text") : ""}<div id="hits">${searchResults(d, d.term, d.global)}</div>`,
       ];
     case "filters":
       return [
@@ -225,13 +495,23 @@ function sheetData(d) {
                 `<div class="filterset">${vals.map((v, j) => button("facet:" + k + ":" + j, issuers[v] || v, d.facets[k]?.includes(v) ? "active" : "")).join("")}</div>`,
             )
             .join("") +
+          heading("收藏范围") +
+          stack(
+            line(
+              "toggleFavFilter",
+              d.scope ? "check" : "star",
+              "仅看收藏",
+              d.scope ? "已开启 · 隐藏已过期，保留已收藏不适用项" : "当前显示全部发现活动",
+              tag(d.scope ? "已开启" : "关", d.scope ? "blue" : "muted"),
+            ),
+          ) +
           helpText("同组满足任一项，不同组需同时满足。仅应用于本次浏览。") +
           `<div class="savebar">${button("resetFacets", "重置条件", "neutral")}${primary("close", "查看 " + discoverList(d, d.expanded).length + " 项")}</div>`,
       ];
     case "institutions":
     case "sidebar":
       return [
-        "机构直达",
+        d.sheet === "sidebar" ? "导航" : "机构直达",
         (d.sheet === "sidebar"
           ? stack(spaces.map((n, i) => line("space:" + i, spaceIcons[i], n)).join(""))
           : "") +
@@ -241,33 +521,47 @@ function sheetData(d) {
                 heading(title) +
                 stack(keys.map((k) => menu("institution:" + k, logo(k), issuers[k])).join("")),
             )
-            .join(""),
+            .join("") +
+          (d.sheet === "sidebar"
+            ? heading("工作区与运行") +
+              stack(
+                line("settings", "gear", "设置", "运行、数据源、提醒与导出") +
+                  line("consumed", "flag", "已消费信息", `短信 / 微信分栏 · ${Object.keys(db.consumedFlags).length} 条错例`) +
+                  line("health", "list", "运行状态", db.paused ? "识别已暂停" : "短信 · 本地识别正常"),
+              )
+            : ""),
       ];
-    case "more":
+    case "more": {
+      const flagCount = Object.keys(db.consumedFlags).length;
+      const sideHidden = !d.showSide || layout === 1;
       return [
         "更多",
         stack(
-          line("hidden", "eye", "不感兴趣", "查看或恢复已隐藏活动") +
-            line("institutions", "globe", "机构直达") +
-            line("settings", "gear", "设置") +
-            line("health", "list", "运行状态") +
-            line("menubar", "layers", "菜单栏伴随窗口"),
+          line("consumed", "flag", "已消费信息 · 错例标记", `短信 / 微信分栏 · 已标错例 ${flagCount} 条`) +
+            line("hidden", "eye", "不感兴趣与忽略系列", "查看或恢复已隐藏活动与系列") +
+            line("trash", "trash", "回收站", "活动与权益保留 30 天") +
+            line("reprocess", "reset", "重新分析", "按活动或日期范围重算") +
+            line("exportData", "download", "导出 JSON / Markdown", "本地可读导出预览") +
+            line("menubar", "layers", "菜单栏伴随窗口") +
+            (sideHidden ? line("settings", "gear", "设置") : ""),
         ),
       ];
+    }
     case "menubar":
       return [
         "Rewards Filter",
         `<div class="between"><small>关闭主窗口后仍在后台运行</small>${button("pause", db.paused ? "继续" : "暂停", "text")}</div>` +
           stack(
-            line("pending", "todo", "待办汇总", badgeCount(d) + " 项行动") +
+            line("pending", "todo", "待办汇总", badgeCount() + " 项行动") +
               line("import", "upload", "快速导入") +
+              line("consumed", "flag", "已消费信息") +
               line("health", "check", "运行状态") +
               line("close", "mac", "回到工作区"),
           ),
       ];
     case "offerMenu":
       return [
-        esc(x.name),
+        x.name,
         stack(
           line("note:" + id, "edit", "我的笔记") +
             line("edit:" + id, "lock", "修改收益与锁定字段") +
@@ -276,9 +570,43 @@ function sheetData(d) {
             line("merge:" + id, "link", "合并或按来源拆分") +
             line("reprocess:" + id, "reset", "重新分析") +
             line("hide:" + id, "eye", "不感兴趣", "隐藏此活动，保留收藏、跟踪和权益") +
+            line("ignoreSeries:" + id, "minus", "永久忽略此系列", `不再推荐「${esc(x.series || x.name)}」`) +
             line("delete:" + id, "trash", "移入回收站", "30 天内可恢复"),
         ),
       ];
+    case "ignoreSeries":
+      return form(
+        "永久忽略此系列？",
+        `<h3>${esc(x.series || x.name)}</h3>` +
+          helpText("永久忽略此系列后，该系列当前及后续同类活动不再进入发现；与单条「不感兴趣」及「停止跟踪」区分，可在「设置 → 隐藏与回收站」随时恢复。"),
+        "ignoreSeriesYes",
+        "永久忽略系列",
+      );
+    case "walletItemMenu":
+      if (!ent) return ["权益操作", helpText("该权益已不在当前卡包中。")];
+      return [
+        ent.name,
+        stack(
+          (ent.status === 1 && ent.code
+            ? line("credential:" + id, "ticket", "查看券码") + line("markUsed:" + id, "check", "标记已用")
+            : "") +
+            ([1, 2].includes(ent.status) && ent.rank < 100
+              ? line("mute:" + id, "bell", db.mute.includes(id) ? "恢复此项提醒" : "静音此项提醒")
+              : "") +
+            (ent.airKey
+              ? line("memberPeek:" + ent.airKey, "person", "打开会员账户速览")
+              : line("deleteBenefit:" + id, "trash", "移入回收站", "30 天内可恢复，支持批量恢复")),
+        ),
+      ];
+    case "deleteBenefit":
+      if (!ent) return ["移入回收站", helpText("该权益已删除。")];
+      return form(
+        "将权益移入回收站？",
+        `<h3>${esc(ent.name)} · ${esc(ent.value)}</h3>` +
+          helpText("移入回收站后保留 30 天，可在回收站单条或批量恢复，不影响原活动和卡片资料。"),
+        "deleteBenefitYes",
+        "移入回收站",
+      );
     case "summary":
       return [
         "按需总结",
@@ -337,28 +665,37 @@ function sheetData(d) {
       return form(
         "修改收益",
         input("field", "收益与门槛", db.edits[id] || x.value) +
-          (db.edits[id] ? button("unlock", "解锁并恢复示例原值", "text") : "") +
-          helpText("手动修改后锁定本字段。"),
+          (db.locked[id] ? button("unlock", "解除锁定（允许后续重新分析更新）", "text") : "") +
+          helpText("保存后将锁定此字段；解除锁定不会回退已改文字，仅允许后续重新分析更新。"),
         "saveEdit",
         "保存并锁定",
       );
     case "trash":
-    case "hidden": {
-      const trash = d.sheet === "trash",
-        ids = trash ? db.trash : db.hidden;
-      return [
-        trash ? "回收站 · 30 天" : "不感兴趣",
-        ids.length
-          ? stack(
-              ids
-                .map((k) =>
-                  menu("restore:" + k, logo(offers[k].bank), esc(offers[k].name), "", tag("恢复", "blue")),
-                )
-                .join(""),
-            )
-          : blank("没有记录", trash ? "已删除项目会在这里保留 30 天。" : "隐藏的活动可在这里恢复。"),
-      ];
+      return ["回收站 · 30 天", trashSheet(d)];
+    case "purgeConfirm": {
+      const [kind, itemId] = id.split("|");
+      const name =
+        kind === "offer"
+          ? offers[itemId]?.name || itemId
+          : allBenefits().find((b) => b.id === itemId)?.name || itemId;
+      return form(
+        "彻底删除此项？",
+        `<h3>${esc(name)}</h3>` + helpText("提前彻底删除后无法从回收站恢复。"),
+        "purgeYes",
+        "确认彻底删除",
+      );
     }
+    case "emptyTrashConfirm":
+      return form(
+        "清空回收站？",
+        helpText(
+          `将永久清除回收站中的 ${db.trash.length} 条活动与 ${db.trashBenefits.length} 项权益，此操作不可撤销。`,
+        ),
+        "emptyTrashYes",
+        "确认清空",
+      );
+    case "hidden":
+      return ["不感兴趣与忽略系列", hiddenPane()];
     case "delete":
       return form(
         "移入回收站？",
@@ -368,18 +705,20 @@ function sheetData(d) {
       );
     case "trackMenu":
       return [
-        esc(x.name),
+        x.name,
         stack(
           db.stopped.includes(id)
             ? line("track:" + id, "track", "重新加入跟踪", "只安排本期后续场次，默认关闭提醒")
-            : line("reminder:" + id, "bell", "设置提醒") +
-                line("stop:" + id, "close", "停止跟踪", "结束未来安排，不删除已获得权益"),
+            : (id === "coffee"
+                ? line("direct:2:claim", "bell", "在卡包管理领取提醒", "领取资格在卡包独立提醒与静音")
+                : line("reminder:" + id, "bell", "设置提醒")) +
+                line("stop:" + id, "close", "停止跟踪", "结束未来安排，清理个人提醒，不删除已获得权益"),
         ),
       ];
     case "stop":
       return form(
         "停止跟踪？",
-        helpText("不撤销已完成的报名，不删除历史或已到账的权益。"),
+        helpText("不撤销已完成的报名，不删除历史或已到账的权益。未执行的个人提醒将被清理。"),
         "stopYes",
         "停止跟踪",
       );
@@ -452,8 +791,9 @@ function sheetData(d) {
     case "credential":
       return [
         "查看券码",
-        `<div class="coupon"><h3>${ent.name} · ${ent.value}</h3>${id === "couponA" ? `<img class="qr" alt="虚构示例券码" src="${qr}">` : ""}${button("copyCode", ent.code + " " + icon("copy", 16), "code")}<p>虚构示例 · 不可核销</p></div>` +
-          primary("used:" + id, "标记这张已用"),
+        `<div class="coupon"><h3>${esc(ent.name)} · ${esc(ent.value)}</h3>${id === "couponA" ? `<img class="qr" alt="虚构示例券码" src="${qr}">` : ""}<div class="codeText">${esc(ent.code)}</div><p>虚构示例 · 供手机扫码核销</p></div>` +
+          primary("copyCode", icon("copy", 16) + " 复制券码") +
+          `<div class="credentialSub">${action("markUsed:" + id, "标记这张已用", "secondary")}</div>`,
       ];
     case "use":
       return form(
@@ -462,14 +802,26 @@ function sheetData(d) {
         "deduct",
         "确认扣减",
       );
-    case "calibrate":
+    case "calibrate": {
+      const isAir = id.startsWith("air:");
+      const airKey = isAir ? id.slice(4) : id === "miles" ? "cx" : "";
+      const currentVal =
+        id === "pool"
+          ? db.pool
+          : id === "miles"
+            ? db.miles
+            : (db.airBalances?.[airKey] ?? "");
+      const label = id === "pool" ? "实际剩余点数" : "实际剩余可兑换里程";
+      const sub = airKey && airAllAccounts()[airKey] ? `<h3>${esc(airAllAccounts()[airKey].name)}</h3>` : "";
       return form(
         "手动校准",
-        input("balance", "实际剩余" + (id === "pool" ? "点数" : "里程"), db[id], "", "number") +
+        sub +
+          input("balance", label, currentVal, "请输入当前余额", "number") +
           helpText("修正当前余额，不再扣减一次。手动记录不代表官方刷新。"),
         "calibrated",
         "保存余额",
       );
+    }
     case "air":
       return [
         "航司账户",
@@ -486,7 +838,7 @@ function sheetData(d) {
       if (!card) return ["资料不可用", helpText("这项资料尚未录入。") + action("add", "手动新建")];
       return form(
         "资料 · " + issuers[card[0]],
-        `<h3>${esc(card[1])}</h3>${kv("类型", card[3])}${input("tail", card[3].includes("账户") ? "会员号 / 账号尾号（选填）" : "尾号（可选）", card[2])}${input("region", "地区", card[4])}${id === "air" ? button("card:cx", "关联会籍 · 亚洲万里通 ›", "text") : ""}${id === "cx" ? button("card:air", "关联卡片 · 航空联名卡 ›", "text") : ""}` +
+        `<h3>${esc(card[1])}</h3>${kv("类型", card[3])}${input("tail", card[3].includes("账户") ? "会员号 / 账号尾号（选填，支持字母数字）" : "尾号（可选，4 位数字）", card[2])}${input("region", "地区", card[4] === "未填写" ? "" : card[4], "留空则记为「未填写」")}${id === "air" ? button("card:cx", "关联会籍 · 亚洲万里通 ›", "text") : ""}${id === "cx" ? button("card:air", "关联卡片 · 航空联名卡 ›", "text") : ""}` +
           helpText("编辑资料只重算资格，不复制或清空权益。") +
           button("impact:" + id, "查看换卡或停用影响", "text"),
         "cardSave",
@@ -507,19 +859,7 @@ function sheetData(d) {
       ];
     case "walletMenu":
     case "manage":
-      return [
-        "卡包管理",
-        stack(
-          line(
-            "complete",
-            "check",
-            "初始持卡录入",
-            db.complete ? "已完成 · 点按改为未完成" : "未完成 · 缺少卡片仅表示未知",
-          ) +
-            line("add", "plus", "新增卡片、账户或权益") +
-            line("import", "upload", "从银行截图导入", "核对后再录入"),
-        ) + helpText("持卡信息在卡包中维护。无权益的卡也参与资格判断。"),
-      ];
+      return ["卡包管理", managePane()];
     case "add":
       return [
         "新建",
@@ -533,59 +873,89 @@ function sheetData(d) {
       return form(
         "新建" + navAdd[+id],
         input("title", "名称", "", "请输入示例名称") +
-          (+id > 2
-            ? `<label class="input">机构<select id="issuer">${Object.entries(issuers)
-                .filter(([k]) => k !== "other" && k !== "manual")
-                .map(([k, v]) => `<option value="${k}">${v}</option>`)
-                .join("")}</select></label>` +
-              input("tail", +id === 4 ? "会员号 / 账号尾号（选填）" : "尾号（选填）")
-            : input("desc", "说明（选填）", "", "条件、期限或笔记")) +
+          (+id <= 1
+            ? `<label class="input">类别<select id="category">${offerCategories.map((c) => `<option value="${c}">${c}</option>`).join("")}</select></label>` +
+              input("desc", "说明（选填）", "", "条件、期限或笔记")
+            : +id > 2
+              ? `<label class="input">机构<select id="issuer">${Object.entries(issuers)
+                  .filter(([k]) => k !== "other" && k !== "manual")
+                  .map(([k, v]) => `<option value="${k}">${v}</option>`)
+                  .join("")}</select></label>` +
+                input("tail", +id === 4 ? "会员号 / 账号尾号（选填，支持字母数字）" : "尾号（选填，4 位数字）")
+              : input("desc", "说明（选填）", "", "条件、期限或笔记")) +
           helpText("不要输入真实个人信息。只在当前页面内保留。"),
         "create",
         "保存示例",
       );
     case "settings":
-      return ["设置", settings()];
+      return ["设置", settingsSplitView(d)];
     case "health":
-      return ["运行状态", health()];
+      return ["运行状态", healthPane(false)];
     case "notification":
-      return [
-        "提醒与免打扰",
-        stack(line("quiet", "moon", "免打扰", db.quiet ? "23:00–08:00 · 已开启" : "已关闭")) +
-          kv("通知方式", "Mac 本地通知") +
-          helpText(
-            "卡包到期提前 7 天和 1 天。定级里程与航段按同账户同日合并，提前 7 天、1 天提醒；兑换到期单独安排。跟踪默认不通知；开启后，截止提前 1 天、1 小时，开抢提前 10 分钟；仅定时抢购可选「必抢」（免打扰期间按时提醒）。纯日期不安排小时提醒。只有已过官方最晚期限的未发奖励才在次日及首次复查 7 天后复查，确认后取消。",
-          ),
-      ];
+      return ["提醒与免打扰", notificationPane()];
     case "sources":
+      return ["数据源与本机模型", sourcesPane()];
+    case "exportErrors": {
+      const counts = consumedFlagCounts();
+      const payload = errorJsonlPayload();
       return [
-        "来源与本机识别",
-        stack(
-          line("health", "note", "短信与 iMessage", "授权后覆盖所有可读取的来信") +
-            line("health", "globe", "wx-db", "未接入 · 不直接读取微信") +
-            line("health", "layers", "oMLX · d3-flash-oQ4e + Qwen3.5-4B-8bit", "实时分析仅在 Mac 本地运行"),
-        ) + helpText("外部快速 API 只可用于初次全量扫描。没有授权不会发送资料。"),
+        "导出错例 JSONL",
+        kv("错例总数", `${counts.total} 条（短信 ${counts.sms} · 微信 ${counts.wechat}）`) +
+          (payload
+            ? `<pre class="exportPreview">${esc(payload)}</pre>` +
+              primary("copyExport:errors", icon("copy", 15) + " 复制 JSONL")
+            : blank("暂无已标记错例", "在「已消费信息」中为短信或微信消息标记错例后即可导出。")) +
+          helpText("本地离线 JSONL 导出预览，不上传任何云端服务，可用于 Prompt 与门控回归调优。"),
       ];
+    }
+    case "exportData": {
+      const fmt = Number(d.exportFormat) || 0;
+      const payload = localExportPayload(fmt);
+      return [
+        "导出数据（JSON / Markdown）",
+        segment("exportFormat", ["Markdown 摘要", "JSON 结构化"], fmt) +
+          kv(
+            "当前资料统计",
+            `活动 ${db.order.filter((k) => !hidden(k) && !offers[k]?.expired && !seriesIgnored(k)).length} · 跟踪 ${trackList({ org: "", filter: [], query: "" }).length} · 权益 ${benefits().length} · 卡片 ${Object.keys(db.cards).length}`,
+          ) +
+          `<pre class="exportPreview">${esc(payload)}</pre>` +
+          primary("copyExport:data", icon("copy", 15) + (fmt ? " 复制 JSON" : " 复制 Markdown")) +
+          helpText("F5 本地可读导出 · 非整库备份或迁移工具，不连接云端。"),
+      ];
+    }
     case "import":
       return [
         "导入材料",
-        `<div class="dropzone">${icon("upload", 32)}<h3>粘贴或拖入材料</h3><p>文本、链接、图片或 PDF</p></div>` +
+        `<div class="dropzone">${icon("upload", 32)}<h3>粘贴或拖入材料</h3><p>文本、链接或图片 / 截图</p></div>` +
           helpText("演示不读取文件或剪贴板。选择虚构的活动材料或银行截图体验核对流程。") +
           stack(
             line("importOffer", "note", "试用活动海报示例") +
               line("importCards", "cards", "试用银行截图示例"),
           ),
       ];
-    case "importOffer":
+    case "importOffer": {
+      const inTrash = !live("cinema");
+      const isHidden = live("cinema") && hidden("cinema");
+      const exists = db.order.includes("cinema");
+      const resultText = inTrash
+        ? "已在回收站中 · 需先恢复原记录"
+        : isHidden
+          ? "已在不感兴趣中隐藏 · 可先恢复"
+          : exists
+            ? "已存在 · 不重复添加"
+            : "新增 1 条活动";
+      const actionKey = inTrash ? "trash" : isHidden ? "hidden" : "commitImport";
+      const actionLabel = inTrash ? "前往回收站" : isHidden ? "查看已隐藏活动" : "确认导入";
       return form(
         "核对导入",
         `<h3>周末观影礼</h3><p>${offers.cinema.value}</p>` +
           kv("来源", "活动海报 · 示例") +
-          kv("结果", db.order.includes("cinema") ? "已存在 · 不重复添加" : "新增 1 条活动") +
+          kv("结果", resultText) +
           helpText("原始海报将保留。未确认前不写入。"),
-        "commitImport",
-        "确认导入",
+        actionKey,
+        actionLabel,
       );
+    }
     case "importCards":
       return form(
         "核对卡片",
@@ -637,6 +1007,7 @@ function sheetData(d) {
       return ["操作说明", helpText("此处演示界面，不执行外部操作。")];
   }
 }
+
 function showSheet(d) {
   const root = $("#mac");
   const prior = $(".overlay", root);
@@ -653,10 +1024,10 @@ function showSheet(d) {
   }
   prior?.remove();
   const [title, body] = sheetData(d);
-  const pop = ["pending", "menubar", "more", "add", "offerMenu", "trackMenu"].includes(d.sheet);
+  const pop = ["pending", "menubar", "more", "add", "offerMenu", "trackMenu", "walletItemMenu"].includes(d.sheet);
   root.insertAdjacentHTML(
     "beforeend",
-    `<div class="overlay ${pop ? "popover" : ""}"><section role="dialog" aria-label="${esc(title)}" class="sheet ${d.sheet}"><div class="sheethead">${d.panels.length ? tool("left", "panelBack", "返回上一级", 16) : ""}<h2 class="grow">${title}</h2>${tool("close", "close", "关闭", 16)}</div><div class="scroll sheetbody">${body}</div></section></div>`,
+    `<div class="overlay ${pop ? "popover" : ""}"><section role="dialog" tabindex="-1" aria-label="${esc(title)}" class="sheet ${d.sheet}"><div class="sheethead">${d.panels.length ? tool("left", "panelBack", "返回上一级", 16) : ""}<h2 class="grow">${esc(title)}</h2>${tool("close", "close", "关闭", 16)}</div><div class="scroll sheetbody">${body}</div></section></div>`,
   );
   $(".overlay", root).dataset.target = d.target;
   focusPanel(d, retained);

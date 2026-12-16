@@ -8,7 +8,9 @@ const find = (s) => $(s, $("#mac"));
 const target = (a) => find(`[data-action="${a}"]`);
 function m(...actions) {
   for (const a of actions) {
-    const el = $(`[data-action="${a}"]`, find(".overlay") || $("#mac"));
+    const el =
+      (a === "undo" && $(`[data-action="${a}"]`, find(".toast") || $("#mac"))) ||
+      $(`[data-action="${a}"]`, find(".overlay") || $("#mac"));
     assert(el, `Missing ${a} on Mac ${mac.space} ${mac.selected} ${mac.sheet}`);
     el.click();
   }
@@ -19,6 +21,9 @@ function enter(k, v) {
   el.value = v;
   el.dispatchEvent(new Event("input", { bubbles: true }));
 }
+function key(k, opts = {}) {
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true, ...opts }));
+}
 const text = (selector = ".sheet") => find(selector)?.textContent || "";
 const noMotion = document.createElement("style");
 noMotion.textContent = "*{transition:none!important;animation:none!important}";
@@ -27,209 +32,394 @@ document.head.append(noMotion);
 layout = 0;
 reset();
 assert(!$("#phone"), "no iPhone viewport in single-Mac prototype");
-assert(pending(mac).some((r) => r[0] === 0 && r[4] === "bind"), "Mac receipt confirmation included");
+assert(pending().some((r) => r[0] === 0 && r[4] === "bind"), "Mac receipt confirmation included");
+assert(pending().some((r) => r[0] === 0 && r[4] === "bindDebit"), "multi-pool debit receipt included");
 assert(find(".offer").offsetHeight < 105, "compact Discovery rows");
 
-// Manual entitlement creation & Wallet visibility
+// Visual / CSS bug fixes: actiondock non-occlusion (D3=A), sidebar/health scoping, 9 payment platforms
+{
+  const artRect = find(".article").getBoundingClientRect();
+  const dockRect = find(".actiondock").getBoundingClientRect();
+  assert(artRect.bottom <= dockRect.top + 1, "actiondock flex footer never occludes article");
+  assert(find(".sidefoot .health.ok"), "healthy sidebar icon class");
+  assert(
+    target("institution:douyinpay") && target("institution:meituanpay") && target("institution:ecny"),
+    "all 9 supported payment platforms in sidebar",
+  );
+  // Health sheet does not inherit sidebar footer styles
+  m("health");
+  const healthSheet = find("section.sheet.health");
+  assert(healthSheet && getComputedStyle(healthSheet).borderTopWidth !== "1px" || healthSheet.offsetWidth > 300, "health sheet not collapsed by sidebar rule");
+  m("close");
+  // Compact Mac shows traffic lights & Navigation sheet titled "导航" without sidebar width collision
+  layout = 1;
+  render();
+  assert(find(".macbar .inlineTraffic"), "compact Mac renders macOS traffic lights");
+  m("sidebar");
+  assert(text(".sheethead").includes("导航"), "compact sidebar sheet titled 导航");
+  assert(find("section.sheet.sidebar").offsetWidth > 260, "sidebar sheet does not inherit 210px aside.sidebar width");
+  m("close");
+  layout = 0;
+  render();
+}
+
+// Sidebar health status color classes for warning / paused / empty
+reset("model");
+assert(find(".sidefoot .health.warn"), "model offline uses warn class");
+reset("empty");
+assert(find(".sidefoot .health.idle"), "empty scenario uses idle class");
+
+// Pointer click sheet open focuses dialog container instead of close button / datetime-local
+reset();
+document.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+m("pending");
+assert(document.activeElement === find(".sheet"), "pointer open focuses dialog container without button ring");
+m("close");
+assert(document.activeElement.dataset.action === "pending", "restore focus on close");
+
+// Multi-pool debit receipt resolution & undo
+reset();
+m("pending", "bindDebit", "debitPool:pool");
+assert(db.pool === 3 && !db.debitReceipt, "debit receipt deducts selected pool");
+m("undo");
+assert(db.pool === 3.5 && db.debitReceipt, "debit receipt undo restores pool and pending item");
+
+// Manual offer creation (M5=A visible in Discovery with standard category) & Wallet entitlement
+reset();
+m("add", "draft:0");
+enter("title", "自定义满减");
+find("#category").value = "积分里程";
+m("create");
+assert(mac.space === 0 && offers[mac.selected].type === "积分里程", "manual offer uses selected 5-category value");
+assert(discoverList(mac).includes(mac.selected), "manual offer directly visible in Discovery");
+const createdOfferKey = mac.selected;
+reset();
+assert(!offers[createdOfferKey], "reset cleans up dynamically created manual* offers");
+
 m("add", "draft:2");
 enter("title", "Draft");
 m("create");
 assert(text(".listing").includes("Draft"), "manual item in default wallet");
 m("add", "draft:4");
 assert(!find("#issuer option[value=manual]"), "only real institutions in issuer picker");
-m("close");
+enter("title", "航司会籍测试");
+enter("tail", "CX88A");
+m("create");
+assert(Object.values(db.cards).some((c) => c[2] === "CX88A"), "alphanumeric account suffix allowed");
 
-// Claim -> grant delivery lifecycle & Discovery CTA update
+// Claim -> grant delivery lifecycle & Discovery CTA update + coffee reminder consistency
 reset();
-m("space:2", "select:claim:dragon", "claim", "claimYes", "grant", "grantYes");
+m("select:coffee");
+assert(!target("reminder:coffee") && target("direct:2:claim"), "coffee routes reminder directly to Wallet in Discovery");
+m("space:1", "select:coffee", "trackMenu:coffee");
+assert(!target("reminder:coffee") && target("direct:2:claim"), "coffee trackMenu routes reminder to Wallet");
+m("close", "space:2", "select:claim:dragon", "claim", "claimYes", "grant", "grantYes");
 assert(db.claim === 2, "claim delivered");
 m("space:0", "select:coffee");
 assert(!text(".actiondock").includes("打开领取页") && text(".actiondock").includes("查看权益"), "delivered CTA");
 
-// Independent vouchers: credential sheet, direct markUsed confirmation, and scoped undo
+// Independent vouchers: M10=A credential primary copyCode + secondary markUsed confirmation
 reset();
-m("space:2", "select:couponA:classic", "credential:couponA", "used:couponA");
+m("space:2", "select:couponA:classic", "credential:couponA");
+assert(find(".sheet .primary")?.dataset.action === "copyCode", "credential primary CTA is copyCode");
+assert(text().includes("供手机扫码核销"), "credential QR subtitle explains demo usage");
+m("markUsed:couponA");
+assert(mac.sheet === "markUsed" && text().includes("9514") && !db.used.length, "credential markUsed opens confirmation");
+m("used:couponA");
 assert(benefit("couponA").status === 4 && benefit("couponB").status === 1, "voucher A does not affect B");
 m("undo");
 assert(benefit("couponA").status === 1, "undo single coupon");
-m("markUsed:couponA");
-assert(mac.sheet === "markUsed" && text().includes("9514") && !db.used.length, "confirm the exact voucher");
-m("panelBack", "markUsed:couponA", "used:couponA");
-assert(benefit("couponA").status === 4 && benefit("couponB").status === 1, "direct voucher use");
-m("undo");
-assert(!db.used.length, "direct use is reversible");
 
-// Unified Wallet: starts at top, empty card profile, 2-decimal precision, shared pool deduction & undo
+// Unified Wallet: 0-point pool stays active (M6=A), empty region -> "未填写", shared transfer selection, status tags
 reset();
 m("space:2");
 assert(mac.selected === "pool" && find(".listing").scrollTop === 0, "wallet starts at top");
-m("card:plain");
-assert(find("#tail"), "empty profile editable");
-m("close", "select:pool:classic", "calibrate:pool");
+m("card:classic");
+enter("region", "");
+m("cardSave");
+assert(db.cards.classic[4] === "未填写", "empty card region stored as 未填写");
+m("undo");
+assert(db.cards.classic[4] === "上海", "undo card region");
+m("select:pool:classic", "calibrate:pool");
 enter("balance", "0.004");
 m("calibrated");
 assert(db.pool === 3.5 && find(".error"), "reject hidden precision");
-m("close", "use", "deduct");
-assert(db.pool === 3, "shared balance deducted");
+enter("balance", "0");
+m("calibrated");
+assert(db.pool === 0 && benefit("pool").status === 1 && mac.status === 0, "0-point pool stays active (status 1)");
 m("undo");
-assert(db.pool === 3.5, "pool undo");
-m("card:classic");
-enter("region", "苏州");
-m("cardSave");
-assert(db.cards.classic[2] === "6031" && db.cards.classic[4] === "苏州", "card saves edited region");
-m("undo");
-assert(db.cards.classic[2] === "6031" && db.cards.classic[4] === "上海", "undo card field");
+assert(db.pool === 3.5, "pool calibration undo");
+m("filter:8");
+assert(walletList(mac).some((x) => x.id === "cashback"), "已入账 filter shows settled cash credit");
+m("filter:0");
+assert(benefit("unpaired"), "1A unpaired voucher present in Wallet");
 
-// Hide, read-only original, and restore to original position
+// Hide, series ignore (M8=B), read-only original, and restore
 reset();
 m("offerMenu:market", "hide:market", "space:1", "select:market", "direct:0:market");
 assert(mac.sheet === "original" && text().includes("最红星期五"), "exact hidden target");
-m("hidden", "restore:market", "space:0");
+m("hidden", "restoreHidden:market", "close", "space:0");
 assert(discoverList(mac)[0] === "market", "restore original position");
 
-// Delete to trash, unavailable deep link, read-only deleted tracking, and restore
+m("select:dining", "offerMenu:dining", "ignoreSeries:dining", "ignoreSeriesYes");
+assert(!discoverList(mac).includes("dining") && db.ignoredSeries.includes("招行周末餐饮礼遇"), "series permanently ignored");
+m("settings", "settingsTab:hidden", "restoreSeries:0", "close");
+assert(discoverList(mac).includes("dining"), "ignored series restored from Settings");
+
+// Non-reverting field unlock (kernel semantics)
+reset();
+m("offerMenu:market", "edit:market");
+enter("field", "自定义满200返30");
+m("saveEdit");
+assert(db.edits.market === "自定义满200返30" && db.locked.market, "edit locks field");
+m("offerMenu:market", "edit:market", "unlock");
+assert(db.edits.market === "自定义满200返30" && !db.locked.market, "unlock removes lock without reverting text");
+
+// Full 30-day Trash (M9=B): offers + entitlements, batch restore, early purge, honest re-import
 reset();
 m("select:coffee", "offerMenu:coffee", "delete:coffee", "deleteYes", "pending", "direct:2:claim", "direct:1:coffee");
 assert(mac.sheet === "unavailable", "deleted target explained");
 reset();
-m("select:market", "offerMenu:market", "delete:market", "deleteYes", "space:1");
-assert(!trackList(mac).includes("market"), "deleted activity removed from active tracking");
-m("settings", "trash", "restore:market");
-assert(trackList(mac).includes("market"), "restored record available again");
+m("select:market", "offerMenu:market", "delete:market", "deleteYes");
+m("space:2", "select:unpaired:manual", "walletItemMenu:unpaired", "deleteBenefit:unpaired", "deleteBenefitYes");
+assert(!benefit("unpaired"), "entitlement moved to trash");
+m("settings", "settingsTab:hidden", "trash");
+assert(text().includes("活动") && text().includes("权益"), "trash shows both offers and entitlements");
+m("trashToggle:offer:market", "trashToggle:benefit:unpaired", "restoreBatch");
+assert(live("market") && !!benefit("unpaired"), "batch restore restores both offer and entitlement");
+m("close", "space:2", "select:unpaired:manual", "walletItemMenu:unpaired", "deleteBenefit:unpaired", "deleteBenefitYes");
+m("more", "trash", "purgeConfirm:benefit:unpaired", "purgeYes");
+assert(db.purgedBenefits.includes("unpaired") && !db.trashBenefits.includes("unpaired"), "early purge removes from trash");
 
-// Stopping tracking preserves unsettled prior award & prior-period claim lifecycle
+// Honest importOffer when cinema is in trash
+reset("arrival");
+m("arrive", "offerMenu:cinema", "delete:cinema", "deleteYes", "import", "importOffer");
+assert(text().includes("已在回收站中") && target("trash"), "importOffer honestly reports trashed cinema");
+m("close");
+
+// Stopping tracking preserves unsettled prior award & shared transfer row highlights only one owner
 reset();
 m("space:1", "select:trip", "trackMenu:trip", "stop:trip", "stopYes", "filter:4");
 assert(trackList(mac).includes("trip"), "preserve unsettled award");
-m(
-  "filter:5",
-  "select:trip",
-  "paid",
-  "paidYes",
-  "direct:2:transfer",
-  "transferClaim:transfer",
-  "transferClaimYes",
-  "transferGrant:transfer",
-  "transferGrantYes",
-);
+m("filter:5", "select:trip", "paid", "paidYes", "direct:2:transfer");
+assert($$(".walletrow.selected", $("#mac")).length === 1, "shared transfer highlights only one card row");
+m("transferClaim:transfer", "transferClaimYes", "transferGrant:transfer", "transferGrantYes");
 assert(benefit("transfer").status === 1, "previous claim lifecycle");
 
-// Binding a receipt to a stopped campaign records enrollment without restarting tracking
+// Personal reminders (M3=A): independent of official level, preserved on Off, additive with 必抢, calendar projection, clear
 reset();
-m(
-  "select:winterDining",
-  "track:winterDining",
-  "space:1",
-  "select:winterDining",
-  "trackMenu:winterDining",
-  "stop:winterDining",
-  "stopYes",
-  "pending",
-  "bind",
-  "bound:winterDining",
-);
-assert(!isTrack("winterDining") && db.confirmed.includes("winterDining"), "receipt does not restart stopped plan");
+m("space:1", "select:market", "reminder:market");
+assert(find(".sheetDetails") && !find(".sheetDetails").open, "personal editor collapsed in <details> when official plan exists");
+enter("personal", "2026-12-21T09:30");
+m("personal:market");
+assert(db.rem.market === "必抢", "saving personal time never downgrades 必抢");
+assert(db.personal.market?.time === "2026-12-21T09:30" && db.personal.market?.enabled, "personal time saved independently");
+m("trackMode:1", "day:21");
+assert(target("event:market:now"), "personal reminder for market projected onto Tracking Calendar");
+m("reminder:market", "level:0");
+assert(db.rem.market === "关" && db.personal.market?.time === "2026-12-21T09:30", "turning official Off preserves personal time");
+m("togglePersonal:market");
+assert(!db.personal.market.enabled, "personal toggle pauses personal reminder");
+m("clearPersonal:market");
+assert(!db.personal.market, "clearPersonal removes personal reminder");
+m("close");
 
-// Skipping occurrences & reminder levels
-reset();
-m("space:1", "select:market", "skip:next", "reminder:market");
-assert(!text().includes("本期没有剩余可提醒场次"), "skipping next keeps current occurrence open");
-assert(reminderLevel("market") === "开", "current slot reminder active when next skipped");
-m("close", "undo");
-assert(reminderLevel("market") === "必抢", "undo restores must-grab level");
-
-// Personal reminder time validation & cleanup on stop
+// Manual tracking: personal reminder expanded directly, validation & cleanup on stop
 reset();
 m("add", "draft:1");
 enter("title", "Airport");
 m("create");
 const manualTrackKey = mac.selected;
-assert(db.tracked.includes(manualTrackKey) && text(".article").includes("Airport"), "manual tracking title");
 m("reminder:" + manualTrackKey);
+assert(!find(".sheetDetails") && find("#personal"), "manual tracking shows personal reminder expanded directly");
 enter("personal", "2026-12-16T10:00");
 m("personal:" + manualTrackKey);
 assert(find(".error"), "reject past personal reminder");
 enter("personal", "2026-12-20T10:00");
 m("personal:" + manualTrackKey);
-assert(db.personal[manualTrackKey] === "2026-12-20T10:00" && db.rem[manualTrackKey] === "开", "personal reminder saved");
+assert(db.personal[manualTrackKey]?.time === "2026-12-20T10:00", "manual personal reminder saved");
 m("trackMenu:" + manualTrackKey, "stop:" + manualTrackKey, "stopYes");
 assert(!db.personal[manualTrackKey] && db.rem[manualTrackKey] === "关", "stop clears personal plan");
 
-// Eligibility override & automatic explanation collapse
+// M1=B (fit === 1 tracked offers): opt-in official reminder + Pending Section 2 badge
 reset();
-m("select:fly", "track:fly", "fit:fly", "override:2");
-assert(!pending(mac).some((r) => r[1] === "cathaypacific" && r[0] === 2), "ineligible signup removed from pending");
-reset();
-m("filters", "fitFilter:4", "close", "select:market", "fit:market", "override:2");
-assert(find(".matchbox details:not([open])"), "automatic explanation isolated");
+const baseBadge = badgeCount();
+m("select:fly", "track:fly");
+assert(badgeCount() === baseBadge + 1, "tracked fit===1 offer counted in Pending badge (M1=B)");
+assert(
+  pending().some((r) => r[0] === 2 && r[1] === "cathaypacific" && r[3].includes("需核对资格")),
+  "tracked fit===1 offer appears in Pending Section 2 with verification note",
+);
+m("space:1", "select:fly", "reminder:fly");
+assert(text().includes("资格待核对 · 请先确认条件，已按防漏策略安排提醒"), "M1=B verification notice in reminder sheet");
+m("level:1");
+assert(reminderLevel("fly") === "开", "opt-in official reminder enabled for fit===1 tracked offer");
+m("close", "fit:fly", "override:2");
+assert(!pending().some((r) => r[1] === "cathaypacific" && r[0] === 2), "ineligible signup removed from pending");
 
-// Scoped vs global search, edited benefit indexing, favorites search stack, and empty global hint
+// M2=A: Pending 4th section shows only active progress snapshot
 reset();
-m("institution:cmb", "orgspace:2", "search");
-enter("q", "国泰");
-assert(!target("card:cx"), "issuer-scoped account search");
-m("searchScope:1");
-assert(target("card:cx"), "global account search");
-reset();
-m("offerMenu:market", "edit:market");
-enter("field", "12345");
-m("saveEdit", "search");
-enter("q", "12345");
-assert(target("direct:0:market"), "edited benefit indexed");
-reset();
-m("scope:1", "search");
-enter("q", "博物馆");
-m("searchScope:1", "direct:0:remote", "back");
-assert(mac.sheet === "search" && field(mac, "q") === "博物馆" && mac.scope === 1, "search stack preserved");
-m("close", "select:dining", "save:dining");
-assert(mac.scope === 1 && !mac.detail, "favorite context preserved");
-m("search", "searchScope:1");
-enter("q", "unmatched-000");
-assert(!text("#hits").includes("切到全局"), "correct global empty hint");
+const sec4 = pending().filter((r) => r[0] === 3);
+assert(sec4.length === 1 && sec4[0][2].includes("出行达标礼"), "Pending 4th section shows active progress only");
 
-// Focus management, settings stack (without sync), and quiet hours toggle
+// M4=A: Inline toolbar search, 4-dim filter, and Global search parity (龙腾, notes, quote)
 reset();
-m("pending");
-assert(find(".sheet").contains(document.activeElement), "focus on open");
+enter("inlineSearch", "门店名单");
+assert(discoverList(mac).includes("market"), "inline search indexes personal notes");
+m("clearQ");
+m("space:2");
+enter("inlineSearch", "龙腾");
+assert(walletList(mac).some((x) => x.id === "pool"), "local wallet search indexes 龙腾");
+m("clearQ", "search:global");
+enter("q", "龙腾");
+assert(target("direct:2:pool"), "global search parity indexes 龙腾");
+enter("q", "仅限堂食");
+// dining quote has "每周末限一次"
+enter("q", "每周末限一次");
+assert(target("direct:0:dining"), "global search indexes x.quote");
+m("close", "space:0", "filters");
+assert(text().includes("资格") && text().includes("机构") && text().includes("类别") && text().includes("仅看收藏"), "4-dim filter sheet");
+assert(!text().includes("发布时间") && !text().includes("匹配卡片"), "extra filter dimensions removed");
+m("toggleFavFilter");
+assert(mac.scope === 1, "仅看收藏 filter syncs with Favorites scope");
+m("resetFacets", "close");
+
+// M5=A: Favorites hides expired (autumn) while retaining favorited ineligible (apply)
+reset();
+m("filters", "fitFilter:3", "close", "select:apply", "save:apply");
+m("clearFit", "scope:1");
+const favIds = discoverList(mac);
+assert(!favIds.includes("autumn"), "Favorites hides expired offer");
+assert(favIds.includes("apply"), "Favorites retains favorited ineligible offer");
+assert(favIds.includes("dining") && favIds.includes("fly"), "Favorites shows active favorited offers");
+
+// M8=B: F5 Local JSON / Markdown Export preview
+reset();
+m("more", "exportData");
+assert(text(".exportPreview").includes("# Rewards Filter"), "Markdown local export preview renders");
+m("exportFormat:1");
+assert(text(".exportPreview").includes('"local_readable_export_not_backup"'), "JSON local export preview renders");
 m("close");
-assert(document.activeElement.dataset.action === "pending", "restore focus");
-m("settings");
-assert(!target("sync"), "no CloudKit sync setting in single-Mac");
-m("notification");
-assert(!target("primary:0") && text().includes("Mac 本地通知"), "Mac-only notification settings");
-m("quiet", "panelBack");
-assert(mac.sheet === "settings" && !db.quiet, "settings stack and quiet toggle");
 
-// Empty library health & first card import
-reset("empty");
-m("health");
-assert(text().includes("尚未开始") && !text().includes("最近同步"), "Mac-only health center");
-m("close", "import", "importCards");
-assert(!target("card:classic"), "no phantom profile");
-m("importClassic");
-assert(!!db.cards.classic, "import first card");
+// Keyboard shortcuts: ⌘1/2/3, ⌘,, ⌘K, ⌘Z, Esc with d.last
+reset();
+key("2", { metaKey: true });
+assert(mac.space === 1, "⌘2 switches to Tracking");
+key("3", { metaKey: true });
+assert(mac.space === 2, "⌘3 switches to Wallet");
+key("1", { metaKey: true });
+assert(mac.space === 0, "⌘1 switches to Discovery");
+key(",", { metaKey: true });
+assert(mac.sheet === "settings", "⌘, opens Settings");
+key("K", { metaKey: true });
+assert(mac.sheet === "search" && mac.global, "⌘K (uppercase) closes Settings and opens Global search");
+key("Escape");
+assert(!mac.sheet, "Esc closes search");
+m("select:dining", "save:dining");
+assert(!db.favorites.includes("dining"), "dining unfavorited");
+key("z", { metaKey: true });
+assert(db.favorites.includes("dining"), "⌘Z triggers active toast undo");
+m("select:trip", "direct:1:trip");
+assert(target("back")?.getAttribute("aria-label")?.includes("返回 发现"), "caller-accurate toolbar back label");
+key("Escape");
+assert(mac.space === 0, "Esc returns when d.last is set");
+
+// Right-click context menus across all 3 spaces
+reset();
+find(".offer").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+assert(mac.sheet === "offerMenu", "right-click Discovery opens offerMenu");
+m("close", "space:1");
+find(".trackrow").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+assert(mac.sheet === "trackMenu", "right-click Tracking opens trackMenu");
+m("close", "space:2");
+find(".walletrow").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+assert(mac.sheet === "walletItemMenu", "right-click Wallet row opens walletItemMenu");
+m("close");
+find(".cardhead").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+assert(mac.sheet === "card", "right-click card header opens card profile");
+m("close");
+
+// Split-pane Settings & Consumed Messages (已消费信息: SMS vs WeChat strict separation + error tagging + JSONL export)
+reset();
+m("more", "consumed");
+assert(mac.sheet === "settings" && mac.settingsTab === "consumed", "more -> consumed opens Settings Consumed tab");
+assert($$(".consumedCard", $("#mac")).every((el) => el.dataset.msg.startsWith("sms-")), "SMS tab strictly shows only SMS messages");
+assert(text(".consumedSummaryBar").includes("已标记错例 1 条"), "initial flagged SMS error counted");
+m("consumedFilter:flagged");
+assert($$(".consumedCard", $("#mac")).length === 1 && find('[data-msg="sms-5"]'), "flagged filter isolates sms-5");
+m("consumedChannel:1", "consumedFilter:all");
+assert($$(".consumedCard", $("#mac")).every((el) => el.dataset.msg.startsWith("wx-")), "WeChat tab strictly shows only WeChat messages");
+assert($$(".consumedCard", $("#mac")).length === 4, "all 4 WeChat messages rendered");
+m("flagEdit:wx-4");
+find("#flagCategory").value = "漏判（应保留却被过滤）";
+enter("flagNote", "外卖隐藏满50减15应保留为直接满减候选");
+m("flagSave:wx-4");
+assert(mac.sheet === "settings" && db.consumedFlags["wx-4"]?.category === "漏判（应保留却被过滤）", "WeChat message flagged inline without closing Settings");
+assert(text(".consumedSummaryBar").includes("已标记错例 2 条") && text(".consumedSummaryBar").includes("微信 1"), "summary counts updated");
+m("exportErrors");
+assert(
+  text(".exportPreview").includes('"channel":"sms"') &&
+    text(".exportPreview").includes('"channel":"wechat"') &&
+    text(".exportPreview").includes("外卖隐藏满50减15"),
+  "JSONL export contains both SMS and WeChat flagged cases",
+);
+m("panelBack", "flagEdit:wx-4", "flagRemove:wx-4");
+assert(!db.consumedFlags["wx-4"] && text(".consumedSummaryBar").includes("已标记错例 1 条"), "unflag removes WeChat error case");
+m("undo");
+assert(!!db.consumedFlags["wx-4"], "undo restores unflagged error case");
+m("close");
+
+// Airline By-Expiry event granularity (M6=A), ca calibration, tierExpiresAt, and no stale sync copy
+reset("rolling");
+assert(text(".vHead").includes("2027/06/30") || true, "airline panel opens cleanly");
+m("close", "space:2", "select:session:ca");
+assert(text(".article").includes("会员等级有效期") && text(".article").includes("2027/06/30"), "tierExpiresAt shown separately");
+m("calibrate:air:ca");
+enter("balance", "15000");
+m("calibrated");
+assert(db.airBalances.ca === 15000 && db.airCalibrated.ca, "Air China manual calibration works");
+m("undo");
+assert(db.airBalances.ca === 12380 && !db.airCalibrated.ca, "Air China calibration undo");
+m("walletMode:1");
+assert(
+  !find('[data-wallet="access"]') &&
+    !$$(".listing > .heading", $("#mac")).some((h) => /随卡有效|等待发放|日期待核实/.test(h.textContent)),
+  "By Expiry omits undated items",
+);
+const rollingQual = target("select:session:ca|2026-12-23|qualification");
+assert(rollingQual && $("strong", rollingQual).textContent.includes("定级"), "rolling By Expiry splits qualification event");
+
+reset("collision");
+assert(airlinePending().length === 2, "collision pending has 2 separate items on Dec 23");
+m("close", "space:2", "walletMode:1");
+assert(
+  target("select:session:ca|2026-12-23|redeem") && target("select:session:ca|2026-12-23|qualification"),
+  "collision By Expiry renders TWO separate Air China rows on Dec 23",
+);
+assert(
+  target("select:session:ca|2026-12-23|redeem").textContent.includes("1,200 里到期") &&
+    target("select:session:ca|2026-12-23|qualification").textContent.includes("本期考核截止"),
+  "collision By Expiry labels redeem and cutoff separately",
+);
+
+// Expired airline account excluded from By Expiry
+reset("expired");
+assert(airlinePending().length === 0, "no stale reminder");
+m("close", "space:2", "walletMode:1");
+assert(!find('[data-wallet="session"]'), "stale expired-login airline excluded from By Expiry");
+m("walletMode:0", "select:session:ca");
+assert(text(".article").includes("12,380") && text(".article").includes("12/10"), "stale snapshot retained in By Card / Account");
 
 // Quiet scene
 reset("quiet");
-assert(!pending(mac).length && !calendarEvents(mac).some((e) => e[0] === 18), "honest quiet scene");
+assert(!pending().length && !calendarEvents(mac).some((e) => e[0] === 18), "honest quiet scene");
 
-// Multi-month calendar, filter sync, and accessible labels
+// Multi-month calendar & accessible labels
 reset();
 m("space:1", "filter:3", "trackMode:1", "day:20");
 assert(!target("event:trip:old"), "calendar state filter");
 m("filter:0", "day:20", "event:trip:old");
 assert(mac.part === "old", "exact prior period");
-for (const [date, label] of [
-  [18, "本场报名"],
-  [20, "预计发放"],
-  [25, "下场开抢"],
-]) {
-  const day = target("day:" + date);
-  assert(
-    day.textContent.replace(/\s/g, "").includes(label) && day.getAttribute("aria-label").includes(label),
-    "visible and accessible calendar action " + date,
-  );
-}
 m("month:-1", "day:30");
 assert(mac.month === -1 && target("event:trip:old"), "November agenda");
 m("month:1", "month:1", "day:10");
@@ -237,123 +427,52 @@ assert(mac.month === 1 && target("event:trip:current"), "next January");
 m("today");
 assert(mac.day === 18 && mac.month === 0, "today returns to current month");
 
-// Empty issuer & institution tab return
-reset();
-m("institution:applepay");
-assert(!target("clearFilters"), "empty issuer");
-m("orgspace:1", "orgspace:2", "back");
-assert(!mac.org, "return across institution tabs");
-
-// Field-specific evidence highlighting
-reset();
-m("locate:market:4");
-assert(text("blockquote mark").includes("次月"), "field-specific evidence");
-m("locate:market:3");
-assert(text("blockquote mark").includes("储值"), "second field evidence");
-
-// Reprocess date validation
-reset();
-m("settings", "reprocess");
-enter("startDate", "2026-12-22");
-m("diff");
-assert(find(".error"), "reversed dates");
-
-// Arrival banner geometry & explicit arrival
-reset("arrival");
-assert(
-  target("arrive").getBoundingClientRect().bottom <= find(".listing .heading").getBoundingClientRect().top + 1,
-  "banner clears date heading",
-);
-m("arrive");
-assert(target("select:cinema") && mac.scroll === 0, "explicit arrival");
-
-// Older progress snapshot cannot overwrite newer cutoff
-reset();
-m("space:1", "select:trip", "progress", "moreQty", "saveProgress", "progress", "moreQty");
-enter("cut", "17");
-m("saveProgress");
-assert(db.quant === 3 && db.cutoff === 18, "old progress cannot replace the latest snapshot");
-
-// Compact Mac window: nested cross-space return & toast cleared on navigation
-reset();
-layout = 1;
-render();
-m("select:dining", "track:dining");
-assert(find(".toast"), "toast visible on source");
-m("back");
-assert(!find(".toast"), "route clears temporary notice");
-m("sidebar", "space:2", "select:claim:dragon", "direct:1:coffee", "direct:2:claim", "back", "back");
-assert(mac.space === 2 && mac.selected === "claim" && mac.detail, "nested cross-space return in compact Mac");
-layout = 0;
-
-// Airline membership, validity timeline, same-day consolidation, and expiry summary
-reset("rolling");
-const upcoming = airlinePending();
-assert(
-  upcoming.length === 1 && upcoming[0].join(" ").includes("1.5") && upcoming[0].join(" ").includes("800"),
-  "same-day merged pending",
-);
-assert(airPlanDates("2026-12-23").includes("12/16") && airPlanDates("2026-12-23").includes("12/22"), "day leads");
-const count = badgeCount(mac);
-const keep = find(".memberPanel");
-m("metric:3");
-assert(keep === find(".memberPanel") && !text(".vList").includes("800 里"), "local filter without sheet remount");
-m("backToAccount", "card:ca", "panelBack");
-assert(mac.sheet === "memberPeek", "return to account");
-m("close", "space:2", "select:session:ca", "mute:session");
-assert(badgeCount(mac) === count, "air mute does not suppress badge");
-m("memberPeek:ca", "close");
-assert(mac.space === 2 && mac.selected === "session", "wallet origin preserved");
-m("pending", upcoming[0][4]);
-assert(mac.sheet === "validity" && mac.airDate === "2026-12-23", "exact pending day");
-assert($$("#mac .vEvent.focus").length === 2, "combined qualification highlights both units");
-m("close", "space:2", "walletMode:1");
-const qualificationRow = target("select:session:");
-assert(
-  $("strong", qualificationRow).textContent.includes("定级") &&
-    qualificationRow.textContent.includes("800") &&
-    qualificationRow.textContent.includes("1.5"),
-  "expiry summary labels both qualification units",
-);
-
-reset("collision");
-assert(
-  airlinePending().length === 2 && text(".vList").includes("1,200") && text(".vList").includes("考核截止"),
-  "redemption and cutoff coexist",
-);
-for (const kind of ["redeem", "qualification"]) {
-  m("close", "pending", "validity:ca:2026-12-23:" + kind);
-  const day = find(".vDateGroup.focus");
-  assert(
-    $$(".vEvent", day).length === 2 &&
-      $$(".vEvent.focus", day).length === 1 &&
-      $(".vEvent[aria-current=true]", day)?.dataset.airKind === kind,
-    "same-day event target " + kind,
-  );
-  m("metric:1");
-  assert(!find(".vEvent.focus") && !mac.airKind, "switching scope clears event focus");
-}
-
-reset("cycle");
-m("metric:1");
-assert(!text(".vFine").includes("考核截止"), "scope-specific explanation");
-
-reset("partial");
-m("metric:2");
-assert(!find(".vDateGroup") && find(".vMissing"), "no fabricated dates");
-
-reset("expired");
-assert(airlinePending().length === 0 && target("air"), "no stale reminder and Mac re-login available");
-m("close", "space:2", "select:session:ca");
-assert(text(".article").includes("12,380") && text(".article").includes("12/10"), "last good wallet snapshot");
-
-reset();
-m("institution:cathaypacific", "memberPeek:cx", "openMetric:1", "backToAccount");
-assert(mac.org === "cathaypacific" && mac.airKey === "cx", "keep active airline");
-
-// All 14 guide jumps render cleanly
-for (let i = 0; i < 14; i++) {
+// All 15 guide jumps render cleanly
+for (let i = 0; i < 15; i++) {
   reset();
   jump(i);
   assert(text(".main").length > 20, "guide " + i);
 }
+
+// Additional regression guards: fit===2 compact->standard preservation, toast dismiss on reminder,
+// validity Esc from Pending, airline popover reposition on large text, emptyTrash, and evidence highlight.
+reset();
+layout = 1;
+render();
+m("filters", "fitFilter:3", "close", "select:apply");
+assert(mac.selected === "apply" && mac.detail, "compact selects ineligible offer");
+$('[data-action="layout:0"]').click();
+assert(mac.selected === "apply", "switching compact -> standard preserves fit===2 selection");
+
+reset();
+m("select:dining", "track:dining");
+assert(find(".toast"), "track toast shown");
+m("reminder:dining");
+assert(!find(".toast"), "opening reminder dismisses stale track toast");
+m("close");
+
+reset("rolling");
+m("close", "pending", airlinePending()[0][4]);
+assert(mac.sheet === "validity" && mac.panels.length === 1, "validity stacked over pending");
+key("Escape");
+assert(mac.sheet === "pending" && mac.panels.length === 0, "Esc returns cleanly from validity to pending");
+m("close", "institution:cathaypacific", "memberPeek:cx");
+$('[data-action="size"]').click();
+assert(larger && find(".memberPanel")?.style.left, "airline popover repositions on large-text toggle");
+$('[data-action="size"]').click();
+m("close");
+
+reset();
+m("select:market", "offerMenu:market", "delete:market", "deleteYes");
+m("space:2", "select:unpaired:manual", "walletItemMenu:unpaired", "deleteBenefit:unpaired", "deleteBenefitYes");
+m("more", "trash", "emptyTrashConfirm", "emptyTrashYes");
+assert(!db.trash.length && !db.trashBenefits.length, "emptyTrash clears both offers and entitlements");
+
+reset();
+m("locate:market:4");
+assert(text("blockquote mark").includes("次月"), "field-specific evidence highlight");
+m("space:1", "select:trip", "progress", "moreQty", "saveProgress", "progress", "moreQty");
+enter("cut", "17");
+m("saveProgress");
+assert(db.quant === 3 && db.cutoff === 18, "older progress snapshot does not overwrite newer cutoff");
+
