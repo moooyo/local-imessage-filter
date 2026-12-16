@@ -1,5 +1,8 @@
 import DealRadarCore
 import SwiftUI
+#if canImport(AppKit)
+import AppKit
+#endif
 
 /// Compact semantic pill tag pairing text with optional symbol (never color alone).
 public struct SemanticTag: View {
@@ -8,6 +11,7 @@ public struct SemanticTag: View {
         case warning
         case neutral
         case accent
+        case destructive
     }
 
     let text: String
@@ -41,6 +45,7 @@ public struct SemanticTag: View {
         case .warning: return .orange
         case .neutral: return .secondary
         case .accent: return .accentColor
+        case .destructive: return .red
         }
     }
 
@@ -50,6 +55,7 @@ public struct SemanticTag: View {
         case .warning: return Color.orange.opacity(0.15)
         case .neutral: return Color.secondary.opacity(0.12)
         case .accent: return Color.accentColor.opacity(0.14)
+        case .destructive: return Color.red.opacity(0.14)
         }
     }
 }
@@ -74,7 +80,7 @@ public struct FitStatusBadge: View {
     }
 }
 
-/// Visual badge for EntitlementState.
+/// Visual badge for EntitlementState (M6: `.fulfilled` -> `已兑现`).
 public struct EntitlementStateBadge: View {
     let state: EntitlementState
 
@@ -95,22 +101,50 @@ public struct EntitlementStateBadge: View {
         case .expired:
             SemanticTag("已过期", systemImage: "exclamationmark.triangle", tone: .neutral)
         case .fulfilled:
-            SemanticTag("已完成", systemImage: "checkmark.circle", tone: .neutral)
+            SemanticTag("已兑现", systemImage: "checkmark.seal", tone: .neutral)
         case .credited:
             SemanticTag("已入账", systemImage: "checkmark.circle", tone: .positive)
         }
     }
 }
 
-/// Quiet fallback mark for an institution derived from `IssuerRegistry` domain.
+/// Loads real bundled PNG logos from `IssuerLogoResources` with a crisp tinted SF Symbol fallback.
 public struct IssuerMarkView: View {
     let issuer: String
+    let size: CGFloat
 
-    public init(issuer: String) {
+    public init(issuer: String, size: CGFloat = 24) {
         self.issuer = issuer
+        self.size = size
     }
 
     public var body: some View {
+        Group {
+            #if canImport(AppKit)
+            if let url = IssuerLogoResources.imageURL(for: issuer),
+               let nsImage = Self.cachedImage(for: url) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .padding(2)
+                    .frame(width: size, height: size)
+                    .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                    )
+            } else {
+                fallbackBadge
+            }
+            #else
+            fallbackBadge
+            #endif
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var fallbackBadge: some View {
         let known = IssuerRegistry.matchKnownIssuer(rawIssuer: issuer)
         let symbol: String = {
             switch known?.domain {
@@ -121,13 +155,33 @@ public struct IssuerMarkView: View {
             case .merchant, .none: return "tag"
             }
         }()
-        Image(systemName: symbol)
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .frame(width: 24, height: 24)
-            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .accessibilityHidden(true)
+        let tint: Color = {
+            switch known?.domain {
+            case .bank: return .blue
+            case .airline: return .indigo
+            case .payment: return .teal
+            case .cardNetwork: return .orange
+            case .merchant, .none: return .secondary
+            }
+        }()
+        return Image(systemName: symbol)
+            .font(.system(size: size * 0.48, weight: .semibold))
+            .foregroundStyle(tint)
+            .frame(width: size, height: size)
+            .background(tint.opacity(0.14), in: Circle())
     }
+
+    #if canImport(AppKit)
+    @MainActor private static var imageCache: [URL: NSImage] = [:]
+
+    @MainActor
+    private static func cachedImage(for url: URL) -> NSImage? {
+        if let existing = imageCache[url] { return existing }
+        guard let loaded = NSImage(contentsOf: url) else { return nil }
+        imageCache[url] = loaded
+        return loaded
+    }
+    #endif
 }
 
 /// Quiet reading card surface for Chinese text, quantities, and source evidence.
@@ -160,6 +214,15 @@ public struct QuietCard<Content: View>: View {
     }
 }
 
+/// Copies a string to the system pasteboard on macOS.
+@MainActor
+public func copyTextToPasteboard(_ text: String) {
+    #if canImport(AppKit)
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+    #endif
+}
+
 /// Displays a human-readable Chinese label for `ReminderLevel`.
 public func reminderLevelDisplay(_ level: ReminderLevel) -> String {
     switch level {
@@ -190,4 +253,39 @@ public func walletFamilyDisplay(_ family: WalletFamily) -> String {
     case .standingPrivilege: return "常驻礼遇"
     case .recurringClaimRight: return "领取资格"
     }
+}
+
+/// Displays a human-readable Chinese label for `SourceErrorCategory`.
+public func sourceErrorCategoryDisplay(_ category: SourceErrorCategory) -> String {
+    switch category {
+    case .falseNegative: return "漏识别（应入库未入库）"
+    case .falsePositive: return "误识别（不应入库却入库）"
+    case .extractionError: return "字段提取错误"
+    case .mergeOrRoutingError: return "合并 / 机构归属错误"
+    case .receiptOrProgressError: return "回执 / 进度识别错误"
+    case .other: return "其他错误"
+    }
+}
+
+/// Displays a human-readable Chinese label for `SourceConsumptionOutcome`.
+public func sourceOutcomeDisplay(_ outcome: SourceConsumptionOutcome) -> (label: String, tone: SemanticTag.Tone) {
+    switch outcome {
+    case .ingested: return ("已入库", .positive)
+    case .filteredOut: return ("已过滤忽略", .neutral)
+    case .failed: return ("识别失败", .warning)
+    case .pending: return ("待处理", .accent)
+    }
+}
+
+/// Displays a concise Chinese label for an `OfferFieldChange`.
+public func offerFieldChangeLabel(_ change: OfferFieldChange) -> String {
+    let fieldName: String = switch change.field {
+    case "deadline": "截止"
+    case "benefit": "优惠"
+    case "title": "标题"
+    case "cadence": "频次"
+    case "path": "路径"
+    default: change.field
+    }
+    return "\(fieldName) \(change.previous) → \(change.current)"
 }

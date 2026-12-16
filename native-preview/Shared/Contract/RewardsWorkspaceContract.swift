@@ -19,6 +19,14 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
         }
     }
 
+    public var institutionTabTitle: String {
+        switch self {
+        case .discovery: return "优惠"
+        case .tracking: return "跟踪"
+        case .wallet: return "卡片权益"
+        }
+    }
+
     public var systemImage: String {
         switch self {
         case .discovery: return "sparkles"
@@ -27,6 +35,8 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
         }
     }
 }
+
+public typealias WorkspaceSpace = PrimarySpace
 
 /// Two peer scopes inside Discovery.
 public enum DiscoveryScope: String, CaseIterable, Identifiable, Hashable, Sendable {
@@ -43,7 +53,22 @@ public enum DiscoveryScope: String, CaseIterable, Identifiable, Hashable, Sendab
     }
 }
 
-/// Non-exclusive status filters in Tracking.
+/// Sort order for the Discovery list.
+public enum DiscoverySortOrder: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case byTime
+    case byInstitution
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .byTime: return "按时间"
+        case .byInstitution: return "按机构"
+        }
+    }
+}
+
+/// Legacy single-select status filter in Tracking (retained for contract compatibility).
 public enum TrackingStatusFilter: String, CaseIterable, Identifiable, Hashable, Sendable {
     case all
     case needsEnrollment
@@ -59,6 +84,294 @@ public enum TrackingStatusFilter: String, CaseIterable, Identifiable, Hashable, 
         case .inProgress: return "进行中"
         case .claimable: return "待领取"
         }
+    }
+}
+
+/// Multi-select phase filters in Tracking space (M7).
+public enum TrackingPhaseFilter: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case needsEnrollment
+    case inProgress
+    case claimable
+    case promised
+    case history
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .needsEnrollment: return "待报名"
+        case .inProgress: return "进行中"
+        case .claimable: return "待领取"
+        case .promised: return "待发放"
+        case .history: return "历史"
+        }
+    }
+}
+
+/// Display mode for Tracking space (`列表` / `日历`).
+public enum TrackingDisplayMode: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case list
+    case calendar
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .list: return "列表"
+        case .calendar: return "日历"
+        }
+    }
+}
+
+/// Display mode for Unified Wallet (`按卡片 / 账户` / `按到期`).
+public enum WalletDisplayMode: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case byCard
+    case byExpiry
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .byCard: return "按卡片 / 账户"
+        case .byExpiry: return "按到期"
+        }
+    }
+}
+
+/// Eight-state status filter in Unified Wallet (M6).
+public enum WalletStatusFilter: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case current
+    case available
+    case claimable
+    case promised
+    case used
+    case expired
+    case fulfilled
+    case credited
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .current: return "当前"
+        case .available: return "可用"
+        case .claimable: return "待领取"
+        case .promised: return "待发放"
+        case .used: return "已使用"
+        case .expired: return "已过期"
+        case .fulfilled: return "已兑现"
+        case .credited: return "已入账"
+        }
+    }
+
+    public func matches(_ state: EntitlementState) -> Bool {
+        switch self {
+        case .current:
+            return state == .available || state == .claimable || state == .promised
+        case .available: return state == .available
+        case .claimable: return state == .claimable
+        case .promised: return state == .promised
+        case .used: return state == .used
+        case .expired: return state == .expired
+        case .fulfilled: return state == .fulfilled
+        case .credited: return state == .credited
+        }
+    }
+}
+
+/// Split-pane macOS Settings tabs.
+public enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case operations
+    case consumed
+    case sources
+    case notifications
+    case walletExport
+    case hiddenTrash
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .operations: return "运行与状态"
+        case .consumed: return "已消费信息"
+        case .sources: return "数据源与模型"
+        case .notifications: return "提醒与免打扰"
+        case .walletExport: return "卡包与导出"
+        case .hiddenTrash: return "隐藏与回收站"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .operations: return "waveform.path.ecg"
+        case .consumed: return "flag.badge.ellipsis"
+        case .sources: return "cpu"
+        case .notifications: return "bell.badge"
+        case .walletExport: return "creditcard.and.123"
+        case .hiddenTrash: return "trash"
+        }
+    }
+}
+
+/// Operations health summary for the sidebar status bar.
+public enum OperationsHealthStatus: Equatable, Hashable, Sendable {
+    case healthy
+    case paused
+    case warning(failedCount: Int)
+
+    public var label: String {
+        switch self {
+        case .healthy: return "本地识别正常"
+        case .paused: return "识别已暂停"
+        case .warning(let count): return "\(count) 条待处理异常"
+        }
+    }
+}
+
+/// Back-navigation snapshot capturing the previous workspace location.
+public struct NavigationSnapshot: Hashable, Sendable {
+    public let space: PrimarySpace
+    public let institutionKey: String?
+    public let institutionSpace: PrimarySpace
+    public let discoveryScope: DiscoveryScope
+    public let selectedOfferId: String?
+    public let selectedTrackedOfferId: String?
+    public let selectedWalletRowId: String?
+    public let isGlobalSearch: Bool
+    public let title: String
+
+    public init(
+        space: PrimarySpace,
+        institutionKey: String?,
+        institutionSpace: PrimarySpace,
+        discoveryScope: DiscoveryScope,
+        selectedOfferId: String?,
+        selectedTrackedOfferId: String?,
+        selectedWalletRowId: String?,
+        isGlobalSearch: Bool,
+        title: String
+    ) {
+        self.space = space
+        self.institutionKey = institutionKey
+        self.institutionSpace = institutionSpace
+        self.discoveryScope = discoveryScope
+        self.selectedOfferId = selectedOfferId
+        self.selectedTrackedOfferId = selectedTrackedOfferId
+        self.selectedWalletRowId = selectedWalletRowId
+        self.isGlobalSearch = isGlobalSearch
+        self.title = title
+    }
+}
+
+// MARK: - AI Recognition Pipeline Intake Models
+
+public enum AIRecognitionSampleKind: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case text
+    case poster
+    case card
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .text: return "活动文案"
+        case .poster: return "活动海报"
+        case .card: return "银行卡截图"
+        }
+    }
+}
+
+public enum AIRecognitionResultKind: String, Hashable, Sendable {
+    case offer
+    case card
+}
+
+public enum AIRecognitionDedupStatus: Hashable, Sendable {
+    case new
+    case merge(existingOfferId: String, title: String)
+    case inTrash(offerId: String)
+    case dismissed(offerId: String)
+    case existingCard(holdingId: String, name: String)
+}
+
+public struct AIRecognitionResult: Hashable, Sendable {
+    public var steps: [String]
+    public var kind: AIRecognitionResultKind
+    public var dedupStatus: AIRecognitionDedupStatus
+    public var issuerKey: String
+    public var title: String
+    public var benefit: String
+    public var category: OfferCategory
+    public var deadline: String
+    public var conditionSummary: String
+    public var cardName: String
+    public var cardNetwork: CardNetwork
+    public var cardType: CardType
+    public var cardTier: CardTier
+    public var cardLast4: String
+    public var note: String
+    public var rawText: String
+
+    public init(
+        steps: [String],
+        kind: AIRecognitionResultKind,
+        dedupStatus: AIRecognitionDedupStatus,
+        issuerKey: String,
+        title: String = "",
+        benefit: String = "",
+        category: OfferCategory = .directDiscount,
+        deadline: String = "2026-12-31",
+        conditionSummary: String = "",
+        cardName: String = "",
+        cardNetwork: CardNetwork = .unionpay,
+        cardType: CardType = .credit,
+        cardTier: CardTier = .platinum,
+        cardLast4: String = "",
+        note: String = "",
+        rawText: String = ""
+    ) {
+        self.steps = steps
+        self.kind = kind
+        self.dedupStatus = dedupStatus
+        self.issuerKey = issuerKey
+        self.title = title
+        self.benefit = benefit
+        self.category = category
+        self.deadline = deadline
+        self.conditionSummary = conditionSummary
+        self.cardName = cardName
+        self.cardNetwork = cardNetwork
+        self.cardType = cardType
+        self.cardTier = cardTier
+        self.cardLast4 = cardLast4
+        self.note = note
+        self.rawText = rawText
+    }
+}
+
+public struct AIRecognitionDraft: Hashable, Sendable {
+    public var text: String
+    public var imageData: Data?
+    public var imageName: String?
+    public var sampleKind: AIRecognitionSampleKind?
+    public var result: AIRecognitionResult?
+
+    public init(
+        text: String = "",
+        imageData: Data? = nil,
+        imageName: String? = nil,
+        sampleKind: AIRecognitionSampleKind? = nil,
+        result: AIRecognitionResult? = nil
+    ) {
+        self.text = text
+        self.imageData = imageData
+        self.imageName = imageName
+        self.sampleKind = sampleKind
+        self.result = result
+    }
+
+    public var hasInput: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || imageData != nil || imageName != nil
     }
 }
 
@@ -85,6 +398,18 @@ public enum TargetedUndoKind: Hashable, Sendable {
         logEntryId: String
     )
     case receiptConfirmation(ReceiptAppliedEffect)
+    case offerDismissal(offerId: String, previousDismissed: Bool)
+    case seriesIgnore(seriesKey: String)
+    case offerSoftDelete(offerId: String, undo: OfferDeletionUndo)
+    case entitlementSoftDelete(entitlementId: String)
+    case aiCommitOffer(offerId: String, wasNew: Bool)
+    case aiCommitHolding(holdingId: String)
+    case sourceErrorFlag(
+        sourceId: String,
+        hadFlag: Bool,
+        previousCategory: SourceErrorCategory?,
+        previousNote: String?
+    )
 }
 
 /// Captures the exact minimal state delta produced by confirming or ignoring a receipt.
@@ -231,8 +556,43 @@ public struct OfferDetailProjection: Identifiable, Hashable, Sendable {
     public let openOccurrence: OpenOccurrenceSummary?
     public let officialEvidence: [OfferEvidence]
     public let communityEvidence: [OfferEvidence]
+    public let personalReminders: [PersonalReminderTime]
 
     public var id: String { offer.id }
+    public var changeHistory: [OfferFieldChange] { offer.changeHistory }
+    public var lockedFieldKeys: Set<String> { Set(offer.userFieldTimestamps.keys) }
+    public var userNotes: String? { offer.userNotes }
+    public var effectiveSeriesKey: String { offer.effectiveSeriesKey }
+
+    public init(
+        offer: OfferRecord,
+        fitStatus: FitStatus,
+        matchedHoldingsSummary: String,
+        eligibilityExplanation: String,
+        conditionSummary: String,
+        deadlineDisplay: String,
+        periodDisplay: String,
+        isTracked: Bool,
+        reminderLevel: ReminderLevel,
+        openOccurrence: OpenOccurrenceSummary?,
+        officialEvidence: [OfferEvidence],
+        communityEvidence: [OfferEvidence],
+        personalReminders: [PersonalReminderTime] = []
+    ) {
+        self.offer = offer
+        self.fitStatus = fitStatus
+        self.matchedHoldingsSummary = matchedHoldingsSummary
+        self.eligibilityExplanation = eligibilityExplanation
+        self.conditionSummary = conditionSummary
+        self.deadlineDisplay = deadlineDisplay
+        self.periodDisplay = periodDisplay
+        self.isTracked = isTracked
+        self.reminderLevel = reminderLevel
+        self.openOccurrence = openOccurrence
+        self.officialEvidence = officialEvidence
+        self.communityEvidence = communityEvidence
+        self.personalReminders = personalReminders
+    }
 }
 
 public struct PriorPeriodInlineNote: Hashable, Sendable {
@@ -247,11 +607,42 @@ public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
     public let periodLabel: String
     public let statusText: String
     public let statusCategory: TrackingStatusFilter
+    public let phases: Set<TrackingPhaseFilter>
     public let headlineProgress: ProgressSnapshot?
     public let priorPeriodNote: PriorPeriodInlineNote?
     public let openOccurrence: OpenOccurrenceSummary?
 
     public var id: String { offer.id }
+
+    public init(
+        offer: OfferRecord,
+        currentParticipation: ParticipationRecord,
+        periodLabel: String,
+        statusText: String,
+        statusCategory: TrackingStatusFilter,
+        phases: Set<TrackingPhaseFilter>? = nil,
+        headlineProgress: ProgressSnapshot?,
+        priorPeriodNote: PriorPeriodInlineNote?,
+        openOccurrence: OpenOccurrenceSummary?
+    ) {
+        self.offer = offer
+        self.currentParticipation = currentParticipation
+        self.periodLabel = periodLabel
+        self.statusText = statusText
+        self.statusCategory = statusCategory
+        if let phases {
+            self.phases = phases
+        } else {
+            switch statusCategory {
+            case .needsEnrollment: self.phases = [.needsEnrollment]
+            case .claimable: self.phases = [.claimable]
+            case .inProgress, .all: self.phases = [.inProgress]
+            }
+        }
+        self.headlineProgress = headlineProgress
+        self.priorPeriodNote = priorPeriodNote
+        self.openOccurrence = openOccurrence
+    }
 }
 
 public struct WalletEntitlementRow: Identifiable, Hashable, Sendable {
@@ -275,6 +666,55 @@ public struct WalletHoldingGroup: Identifiable, Hashable, Sendable {
     public let title: String
     public let subtitle: String
     public let rows: [WalletEntitlementRow]
+}
+
+/// Strictly dated row for Wallet `按到期` view, splitting verified airline validity events per `(account, date, kind)`.
+public struct WalletExpiryRow: Identifiable, Hashable, Sendable {
+    public enum Source: Hashable, Sendable {
+        case entitlement(EntitlementRecord)
+        case airlineValidity(AirlineValidityEvent)
+    }
+
+    public let id: String
+    public let entitlementID: String
+    public let issuer: String
+    public let title: String
+    public let detail: String
+    public let localDate: CivilDate
+    public let state: EntitlementState?
+    public let isMuted: Bool
+    public let source: Source
+
+    public init(
+        id: String,
+        entitlementID: String,
+        issuer: String,
+        title: String,
+        detail: String,
+        localDate: CivilDate,
+        state: EntitlementState?,
+        isMuted: Bool,
+        source: Source
+    ) {
+        self.id = id
+        self.entitlementID = entitlementID
+        self.issuer = issuer
+        self.title = title
+        self.detail = detail
+        self.localDate = localDate
+        self.state = state
+        self.isMuted = isMuted
+        self.source = source
+    }
+}
+
+public struct AirlineAccountProjection: Identifiable, Hashable, Sendable {
+    public let entitlement: EntitlementRecord
+    public let holding: HoldingRecord?
+    public let redeemableBalance: ScaledQuantity
+    public let validityEvents: [AirlineValidityEvent]
+
+    public var id: String { entitlement.id }
 }
 
 public struct WalletSummaryMetrics: Hashable, Sendable {
@@ -312,27 +752,31 @@ public struct PreviewPendingItem: Identifiable, Hashable, Sendable {
 }
 
 public struct PendingProjection: Hashable, Sendable {
-    /// Action badge count mirrored directly from `PendingActionPlanner.plan(...).badgeCount`.
+    /// Action badge count mirrored directly from `PendingActionPlanner.plan(...).badgeCount` (3 counted sections only).
     public let badgeCount: Int
     public let receipts: [SyntheticPendingReceipt]
     public let deadlineItems: [PreviewPendingItem]
     public let expiryItems: [PreviewPendingItem]
+    /// 4th non-counted section (`进行中进度 · 不计角标`) directly from `PendingActionPlanner.plan(...).items(in: .activeProgress)`.
+    public let progressItems: [PendingActionItem]
 
     public init(
         badgeCount: Int,
         receipts: [SyntheticPendingReceipt],
         deadlineItems: [PreviewPendingItem],
-        expiryItems: [PreviewPendingItem]
+        expiryItems: [PreviewPendingItem],
+        progressItems: [PendingActionItem] = []
     ) {
         self.badgeCount = badgeCount
         self.receipts = receipts
         self.deadlineItems = deadlineItems
         self.expiryItems = expiryItems
+        self.progressItems = progressItems
     }
 
     /// Panel empty state checks displayable entries independently of badge count.
     public var isEmpty: Bool {
-        receipts.isEmpty && deadlineItems.isEmpty && expiryItems.isEmpty
+        receipts.isEmpty && deadlineItems.isEmpty && expiryItems.isEmpty && progressItems.isEmpty
     }
 }
 

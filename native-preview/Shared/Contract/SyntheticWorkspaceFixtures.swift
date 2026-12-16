@@ -2,9 +2,16 @@ import DealRadarCore
 import Foundation
 
 /// Strictly synthetic in-memory fixtures for the native Mac preview shell.
-/// Never reads real databases, SMS/WeChat logs, Keychain, CloudKit, or network endpoints.
+/// Never reads real databases, SMS/WeChat logs, Keychain, or network endpoints.
 public enum SyntheticWorkspaceFixtures {
     public static let referenceDate = CivilDate(year: 2026, month: 12, day: 18)
+
+    public static let sidebarBankKeys = ["cmb", "bocom", "ccb", "icbc"]
+    public static let sidebarPaymentKeys = [
+        "wechatpay", "alipay", "cloudquickpass", "applepay",
+        "alipayhk", "jdpay", "douyinpay", "meituanpay", "ecny",
+    ]
+    public static let sidebarAirlineKeys = ["cathaypacific", "airchina"]
 
     // MARK: - Stable Synthetic IDs
 
@@ -15,6 +22,7 @@ public enum SyntheticWorkspaceFixtures {
         public static let ccbDragon = "holding-ccb-dragon"
         public static let icbcGold = "holding-icbc-gold"
         public static let cathayAccount = "holding-cathay-account"
+        public static let airChinaAccount = "holding-airchina-account"
         public static let wechatAccount = "holding-wechat-account"
     }
 
@@ -27,6 +35,9 @@ public enum SyntheticWorkspaceFixtures {
         public static let apply = "offer-icbc-apply"
         public static let winterDining = "offer-cmb-winter-dining"
         public static let winterTravel = "offer-cmb-winter-travel"
+        public static let ineligibleFavorite = "offer-icbc-fav-ineligible"
+        public static let endedFavorite = "offer-cmb-ended-fav"
+        public static let wechatGrocery = "offer-wechatpay-grocery"
     }
 
     public enum EntitlementID {
@@ -35,12 +46,25 @@ public enum SyntheticWorkspaceFixtures {
         public static let coffeeVoucherA = DeterministicUUID.entitlementID(originKey: "synthetic:ccb:coffee-voucher:a")
         public static let coffeeVoucherB = DeterministicUUID.entitlementID(originKey: "synthetic:ccb:coffee-voucher:b")
         public static let cathayMiles = DeterministicUUID.entitlementID(originKey: "synthetic:cathay:miles")
+        public static let airChinaMiles = DeterministicUUID.entitlementID(originKey: "synthetic:airchina:miles")
         public static let independentCinema = DeterministicUUID.entitlementID(originKey: "synthetic:independent:cinema")
+        public static let tripPromisedAward = DeterministicUUID.entitlementID(originKey: "synthetic:cmb:trip-promised:2026-11")
+        public static let coffeeClaimableRight = DeterministicUUID.entitlementID(originKey: "synthetic:ccb:coffee-claimable:2026-W51")
     }
 
     public enum SourceID {
         public static let sharedPoolUsage = "src-receipt-cmb-shared-pool-usage"
         public static let winterEnrollment = "src-receipt-cmb-winter-enrollment"
+        // Consumed SMS sources
+        public static let smsIngestedBocom = "src-bocom-1"
+        public static let smsFilteredSpend = "src-sms-filtered-spend"
+        public static let smsFlaggedFalseNegative = "src-sms-flagged-fn"
+        public static let smsFailedMMS = "src-sms-failed-mms"
+        // Consumed WeChat sources
+        public static let wxIngestedDining = "src-cmb-dining"
+        public static let wxIngestedCommunity = "src-bocom-comm"
+        public static let wxFilteredChat = "src-wx-filtered-chat"
+        public static let wxFailedPoster = "src-wx-failed-poster"
     }
 
     public enum ReceiptID {
@@ -81,7 +105,7 @@ public enum SyntheticWorkspaceFixtures {
                 OfferID.trip: PriorPeriodInlineNote(
                     periodKey: "2026-11",
                     label: "上期（11 月期）· 2 次接送机资格",
-                    statusText: "待发放 · 预计 12/25 前到账"
+                    statusText: "待发放 · 预计 12/20 到账（最晚 12/25）"
                 )
             ],
             receiptMeta: [
@@ -114,6 +138,7 @@ public enum SyntheticWorkspaceFixtures {
         try seedParticipations(into: walletRepo, offers: offerRepo, sources: sourceRepo)
         try walletRepo.grantEntitlements(makeEntitlements(), now: "2026-12-01T00:00:00Z")
         try seedPendingReceipts(offerRepo: offerRepo, sourceRepo: sourceRepo)
+        try seedConsumedSources(sourceRepo: sourceRepo)
     }
 
     // MARK: - Holdings
@@ -184,6 +209,14 @@ public enum SyntheticWorkspaceFixtures {
                 region: "中国香港"
             ),
             HoldingRecord(
+                id: HoldingID.airChinaAccount,
+                kind: .account,
+                institution: "中国国航",
+                name: "凤凰知音",
+                last4: "3182",
+                region: "中国大陆"
+            ),
+            HoldingRecord(
                 id: HoldingID.wechatAccount,
                 kind: .account,
                 institution: "微信支付",
@@ -231,14 +264,14 @@ public enum SyntheticWorkspaceFixtures {
                 ],
                 evidence: [
                     OfferEvidence(
-                        sourceId: "src-bocom-1",
+                        sourceId: SourceID.smsIngestedBocom,
                         blockId: "B1",
                         kind: .official,
                         note: "活动至 12 月 31 日，每周五 10:00–12:00 需先报名，当日在指定超市首笔线下消费满 200 元返 10%，单次最高 30 元。",
                         observedAt: "2026-12-18T09:20:00Z"
                     ),
                     OfferEvidence(
-                        sourceId: "src-bocom-comm",
+                        sourceId: SourceID.wxIngestedCommunity,
                         blockId: "B2",
                         kind: .community,
                         speaker: "群友反馈",
@@ -246,8 +279,10 @@ public enum SyntheticWorkspaceFixtures {
                         observedAt: "2026-12-18T09:35:00Z"
                     ),
                 ],
+                sourceIds: [SourceID.smsIngestedBocom, SourceID.wxIngestedCommunity],
                 isFavorite: false,
-                publishedAt: "2026-12-18T01:20:00Z"
+                publishedAt: "2026-12-18T01:20:00Z",
+                seriesKey: "bocom::red-friday-supermarket"
             ),
             OfferRecord(
                 id: OfferID.dining,
@@ -282,7 +317,7 @@ public enum SyntheticWorkspaceFixtures {
                 ],
                 evidence: [
                     OfferEvidence(
-                        sourceId: "src-cmb-dining",
+                        sourceId: SourceID.wxIngestedDining,
                         blockId: "B1",
                         kind: .official,
                         note: "本月周末，上海指定餐饮商户使用招行白金主卡单笔实付满 100 元立减 20 元，每周末限 1 次，无需报名。",
@@ -297,8 +332,19 @@ public enum SyntheticWorkspaceFixtures {
                         observedAt: "2026-12-18T01:10:00Z"
                     ),
                 ],
+                sourceIds: [SourceID.wxIngestedDining, "src-cmb-dining-comm"],
                 isFavorite: true,
-                publishedAt: "2026-12-18T00:46:00Z"
+                publishedAt: "2026-12-18T00:46:00Z",
+                seriesKey: "cmb::weekend-dining",
+                changeHistory: [
+                    OfferFieldChange(
+                        field: "deadline",
+                        previous: "12/18",
+                        current: "12/31",
+                        changedAt: "2026-12-17T08:30:00Z",
+                        sourceId: SourceID.wxIngestedDining
+                    )
+                ]
             ),
             OfferRecord(
                 id: OfferID.trip,
@@ -346,7 +392,8 @@ public enum SyntheticWorkspaceFixtures {
                     )
                 ],
                 isFavorite: false,
-                publishedAt: "2026-12-17T03:08:00Z"
+                publishedAt: "2026-12-17T03:08:00Z",
+                seriesKey: "cmb::monthly-trip"
             ),
             OfferRecord(
                 id: OfferID.coffee,
@@ -386,7 +433,8 @@ public enum SyntheticWorkspaceFixtures {
                     )
                 ],
                 isFavorite: false,
-                publishedAt: "2026-12-15T02:10:00Z"
+                publishedAt: "2026-12-15T02:10:00Z",
+                seriesKey: "ccb::winter-coffee"
             ),
             OfferRecord(
                 id: OfferID.fly,
@@ -428,7 +476,38 @@ public enum SyntheticWorkspaceFixtures {
                     )
                 ],
                 isFavorite: true,
-                publishedAt: "2026-12-17T11:35:00Z"
+                publishedAt: "2026-12-17T11:35:00Z",
+                seriesKey: "cathay::winter-bonus"
+            ),
+            OfferRecord(
+                id: OfferID.wechatGrocery,
+                issuer: "微信支付",
+                entityKeys: IssuerRegistry.extractEntityKeys(issuer: "微信支付", title: "周三便利店立减金"),
+                title: "周三便利店立减金",
+                benefit: "满 ¥20 随机减 ¥2–¥10",
+                category: .directDiscount,
+                audience: .all,
+                cadence: "每周三 1 次",
+                deadline: "2026-12-31",
+                path: "微信支付有优惠 → 线下便利店",
+                planningRules: OfferPlanningRules(
+                    enrollmentMode: EnrollmentMode.none,
+                    paymentChannel: "微信支付",
+                    validWeekdays: [3],
+                    periodQuota: PeriodQuota(count: 1, period: .weekly)
+                ),
+                evidence: [
+                    OfferEvidence(
+                        sourceId: "src-wxpay-grocery",
+                        blockId: "B1",
+                        kind: .official,
+                        note: "每周三在指定便利店使用微信支付满 20 元立减 2 至 10 元，单日限 1 次。",
+                        observedAt: "2026-12-16T03:00:00Z"
+                    )
+                ],
+                isFavorite: false,
+                publishedAt: "2026-12-16T03:00:00Z",
+                seriesKey: "wechatpay::wed-grocery"
             ),
             OfferRecord(
                 id: OfferID.winterDining,
@@ -525,6 +604,61 @@ public enum SyntheticWorkspaceFixtures {
                 isFavorite: false,
                 publishedAt: "2026-12-11T06:25:00Z"
             ),
+            // Favorited ineligible offer — hidden in default Discovery, retained in Favorites (M5).
+            OfferRecord(
+                id: OfferID.ineligibleFavorite,
+                issuer: "中国工商银行",
+                entityKeys: IssuerRegistry.extractEntityKeys(issuer: "中国工商银行", title: "新户白金开卡礼"),
+                title: "新户白金开卡礼",
+                benefit: "核卡达标赠 ¥120 立减金",
+                category: .cardApply,
+                audience: .newCustomer,
+                cadence: "新户限 1 次",
+                deadline: "2026-12-31",
+                path: "工银 e 生活 → 白金新户专区",
+                fitPredicate: FitPredicate(
+                    clauses: [
+                        SingleCardClause(bank: "中国工商银行", minTier: .platinum, audience: .newCustomer)
+                    ],
+                    exclusions: ["老客户暂不适用"]
+                ),
+                fitOverride: .ineligible,
+                evidence: [
+                    OfferEvidence(
+                        sourceId: "src-icbc-fav-ineligible",
+                        blockId: "B1",
+                        kind: .official,
+                        note: "仅限从未持有工行信用卡的新户申请白金卡并首刷满 188 元。",
+                        observedAt: "2026-12-14T06:00:00Z"
+                    )
+                ],
+                isFavorite: true,
+                publishedAt: "2026-12-14T06:00:00Z"
+            ),
+            // Ended favorited offer — hidden in both Discovery and Favorites (M5).
+            OfferRecord(
+                id: OfferID.endedFavorite,
+                issuer: "招商银行",
+                entityKeys: IssuerRegistry.extractEntityKeys(issuer: "招商银行", title: "双十二限时满减"),
+                title: "双十二限时满减",
+                benefit: "满 ¥300 减 ¥50",
+                category: .directDiscount,
+                audience: .all,
+                cadence: "限时 1 次",
+                deadline: "2026-12-12",
+                path: "掌上生活 → 双十二主会场",
+                evidence: [
+                    OfferEvidence(
+                        sourceId: "src-cmb-ended",
+                        blockId: "B1",
+                        kind: .official,
+                        note: "2026 年 12 月 12 日当日有效，活动已结束。",
+                        observedAt: "2026-12-10T06:00:00Z"
+                    )
+                ],
+                isFavorite: true,
+                publishedAt: "2026-12-10T06:00:00Z"
+            ),
         ]
     }
 
@@ -602,7 +736,25 @@ public enum SyntheticWorkspaceFixtures {
     // MARK: - Entitlements (Unified Wallet)
 
     private static func makeEntitlements() -> [EntitlementRecord] {
-        [
+        var tripPromised = EntitlementRecord(
+            id: EntitlementID.tripPromisedAward,
+            originKey: "synthetic:cmb:trip-promised:2026-11",
+            family: .voucherInstance,
+            issuer: "招商银行",
+            title: "11 月期 · 2 次接送机资格",
+            valueDisplay: "2 次接送机",
+            linkedHoldingIds: [HoldingID.cmbClassic],
+            linkedOfferId: OfferID.trip,
+            periodKey: "2026-11",
+            expectedPayoutDeadline: "2026-12-25",
+            state: .promised
+        )
+        tripPromised.rewardMetadata = RewardMetadata(
+            rewardKind: .voucher,
+            estimatedPayoutDate: "2026-12-20"
+        )
+
+        return [
             // Shared allowance pool repeated under two linked CMB cards, counted ONCE.
             EntitlementRecord(
                 id: EntitlementID.sharedLoungePool,
@@ -700,7 +852,23 @@ public enum SyntheticWorkspaceFixtures {
                 expiresAt: "2026-12-24",
                 state: .available
             ),
-            // Airline points/miles account keeping redeemable vs qualifying units independent.
+            // Linked claimable right projecting onto Tracking Calendar (`linkedClaimDeadlines`).
+            EntitlementRecord(
+                id: EntitlementID.coffeeClaimableRight,
+                originKey: "synthetic:ccb:coffee-claimable:2026-W51",
+                family: .recurringClaimRight,
+                issuer: "中国建设银行",
+                title: "冬日咖啡礼 · 待领取资格",
+                valueDisplay: "¥25 咖啡券",
+                linkedHoldingIds: [HoldingID.ccbDragon],
+                linkedOfferId: OfferID.coffee,
+                periodKey: "2026-W51",
+                expiresAt: "2026-12-28",
+                state: .claimable
+            ),
+            // Prior-period promised award with informational estimated payout date (Dec 20) on Tracking Calendar.
+            tripPromised,
+            // Airline 1: Cathay Pacific (亚洲万里通) keeping redeemable vs qualifying units independent.
             EntitlementRecord(
                 id: EntitlementID.cathayMiles,
                 originKey: "synthetic:cathay:miles",
@@ -714,8 +882,21 @@ public enum SyntheticWorkspaceFixtures {
                     EntitlementBucket(
                         label: "可兑换里程到期批次",
                         quantity: ScaledQuantity(minorUnits: 120_000, unit: .miles),
-                        expiresAt: CivilDate(year: 2026, month: 12, day: 23)
-                    )
+                        expiresAt: CivilDate(year: 2026, month: 12, day: 23),
+                        kind: .redeemableExpiry
+                    ),
+                    EntitlementBucket(
+                        label: "定级里程滚动失效",
+                        quantity: ScaledQuantity(minorUnits: 160_000, unit: .miles),
+                        expiresAt: CivilDate(year: 2027, month: 1, day: 20),
+                        kind: .qualifyingMilesRolloff
+                    ),
+                    EntitlementBucket(
+                        label: "定级航段滚动失效",
+                        quantity: ScaledQuantity(minorUnits: 200, unit: .count),
+                        expiresAt: CivilDate(year: 2027, month: 1, day: 20),
+                        kind: .qualifyingSegmentsRolloff
+                    ),
                 ],
                 airlineMetadata: AirlineMetadata(
                     programName: "亚洲万里通",
@@ -724,7 +905,8 @@ public enum SyntheticWorkspaceFixtures {
                     qualifyingMiles: ScaledQuantity(minorUnits: 1_850_000, unit: .miles),
                     qualifyingSegments: ScaledQuantity(minorUnits: 1_400, unit: .count),
                     lastRefreshedAt: "2026-12-18T08:00:00Z",
-                    sessionNeedsReauth: false
+                    sessionNeedsReauth: false,
+                    tierExpiresAt: CivilDate(year: 2027, month: 8, day: 31)
                 ),
                 logs: [
                     EntitlementLogEntry(
@@ -735,6 +917,64 @@ public enum SyntheticWorkspaceFixtures {
                         effectiveAt: "2026-12-18T08:00:00Z",
                         origin: .airlineAPI,
                         createdAt: "2026-12-18T08:00:00Z"
+                    )
+                ],
+                state: .available
+            ),
+            // Airline 2: Air China (凤凰知音) with same-day redeemable expiry + merged qualifying miles/segments roll-off & tierExpiresAt.
+            EntitlementRecord(
+                id: EntitlementID.airChinaMiles,
+                originKey: "synthetic:airchina:miles",
+                family: .pointsMilesAccount,
+                issuer: "中国国航",
+                title: "凤凰知音账户",
+                valueDisplay: "12,380 里程",
+                linkedHoldingIds: [HoldingID.airChinaAccount],
+                buckets: [
+                    EntitlementBucket(
+                        label: "2026 年底可兑换里程到期",
+                        quantity: ScaledQuantity(minorUnits: 120_000, unit: .miles),
+                        expiresAt: CivilDate(year: 2026, month: 12, day: 31),
+                        kind: .redeemableExpiry
+                    ),
+                    EntitlementBucket(
+                        label: "同日定级里程滚动失效",
+                        quantity: ScaledQuantity(minorUnits: 80_000, unit: .miles),
+                        expiresAt: CivilDate(year: 2026, month: 12, day: 31),
+                        kind: .qualifyingMilesRolloff
+                    ),
+                    EntitlementBucket(
+                        label: "同日定级航段滚动失效",
+                        quantity: ScaledQuantity(minorUnits: 150, unit: .count),
+                        expiresAt: CivilDate(year: 2026, month: 12, day: 31),
+                        kind: .qualifyingSegmentsRolloff
+                    ),
+                    EntitlementBucket(
+                        label: "次年 Q1 可兑换里程到期",
+                        quantity: ScaledQuantity(minorUnits: 260_000, unit: .miles),
+                        expiresAt: CivilDate(year: 2027, month: 3, day: 31),
+                        kind: .redeemableExpiry
+                    ),
+                ],
+                airlineMetadata: AirlineMetadata(
+                    programName: "凤凰知音",
+                    memberNumber: "3182",
+                    eliteTier: "普卡",
+                    qualifyingMiles: ScaledQuantity(minorUnits: 860_000, unit: .miles),
+                    qualifyingSegments: ScaledQuantity(minorUnits: 950, unit: .count),
+                    lastRefreshedAt: "2026-12-18T08:40:00Z",
+                    sessionNeedsReauth: false,
+                    tierExpiresAt: CivilDate(year: 2027, month: 6, day: 30)
+                ),
+                logs: [
+                    EntitlementLogEntry(
+                        id: "log-airchina-bal",
+                        kind: .balanceCheckpoint,
+                        deltaMinorUnits: 1_238_000,
+                        unit: .miles,
+                        effectiveAt: "2026-12-18T08:40:00Z",
+                        origin: .airlineAPI,
+                        createdAt: "2026-12-18T08:40:00Z"
                     )
                 ],
                 state: .available
@@ -788,6 +1028,7 @@ public enum SyntheticWorkspaceFixtures {
             kind: .messages,
             streamKey: "synthetic:messages",
             upstreamId: "synthetic-pool-receipt-1",
+            senderId: "95555",
             receivedAt: "2026-12-18T01:15:00Z",
             sourceTimezone: "Asia/Shanghai",
             discoverStatus: .done,
@@ -805,6 +1046,7 @@ public enum SyntheticWorkspaceFixtures {
             kind: .messages,
             streamKey: "synthetic:messages",
             upstreamId: "synthetic-enroll-receipt-1",
+            senderId: "95555",
             receivedAt: "2026-12-18T01:42:00Z",
             sourceTimezone: "Asia/Shanghai",
             discoverStatus: .done,
@@ -853,6 +1095,123 @@ public enum SyntheticWorkspaceFixtures {
         )
     }
 
+    // MARK: - Consumed SMS & WeChat Sources (Separated Channels + Pre-Flagged Error Case)
+
+    private static func seedConsumedSources(sourceRepo: SourceRepository) throws {
+        let consumed: [SourceRecord] = [
+            // SMS — Ingested (linked to OfferID.market)
+            SourceRecord(
+                id: SourceID.smsIngestedBocom,
+                kind: .messages,
+                streamKey: "messages:sms",
+                upstreamId: "sms-bocom-101",
+                senderId: "95559 交通银行",
+                receivedAt: "2026-12-18T01:20:00Z",
+                discoverStatus: .done,
+                factStatus: .done,
+                rawText: "【交通银行】最红星期五超市返现：每周五 10:00-12:00 需先在买单吧报名，当日在指定线下超市消费满 200 元返 10%，单次最高 30 元，活动至 12 月 31 日。"
+            ),
+            // SMS — Filtered Out (routine spend notification)
+            SourceRecord(
+                id: SourceID.smsFilteredSpend,
+                kind: .messages,
+                streamKey: "messages:sms",
+                upstreamId: "sms-cmb-102",
+                senderId: "95555 招商银行",
+                receivedAt: "2026-12-18T00:12:00Z",
+                discoverStatus: .done,
+                factStatus: .done,
+                rawText: "【招商银行】您尾号 6031 信用卡 12 月 18 日 08:12 消费人民币 48.00 元，当前可用额度充足，退订回 N。"
+            ),
+            // SMS — Filtered Out + Pre-Flagged as False Negative for offline prompt tuning
+            SourceRecord(
+                id: SourceID.smsFlaggedFalseNegative,
+                kind: .messages,
+                streamKey: "messages:sms",
+                upstreamId: "sms-ccb-103",
+                senderId: "95533 建设银行",
+                receivedAt: "2026-12-17T06:30:00Z",
+                discoverStatus: .done,
+                factStatus: .done,
+                rawText: "【建设银行】龙卡信用卡周六惠享：微信支付绑卡消费满 50 元立减 10 元，每周六限一次，至 12 月 31 日。"
+            ),
+            // SMS — Failed (iCloud MMS poster attachment not yet downloaded)
+            SourceRecord(
+                id: SourceID.smsFailedMMS,
+                kind: .messages,
+                streamKey: "messages:sms",
+                upstreamId: "sms-icbc-104",
+                senderId: "95588 工商银行",
+                receivedAt: "2026-12-17T04:15:00Z",
+                discoverStatus: .failed,
+                factStatus: .done,
+                attachmentRetryAttempts: 1,
+                failureReason: "彩信海报附件暂未从 iCloud 下载完成，将在下次巡检重试。",
+                rawText: "【工商银行】岁末白金礼遇海报（含图片附件）"
+            ),
+            // WeChat Official — Ingested (linked to OfferID.dining)
+            SourceRecord(
+                id: SourceID.wxIngestedDining,
+                kind: .wxOfficial,
+                streamKey: "wxdb:official:cmb",
+                upstreamId: "wx-cmb-201",
+                senderId: "招商银行信用卡（公众号）",
+                receivedAt: "2026-12-18T00:46:00Z",
+                discoverStatus: .done,
+                factStatus: .done,
+                rawText: "本月周末，上海指定餐饮商户使用招行白金主卡单笔实付满 100 元立减 20 元，每周末限 1 次，活动延期至 12 月 31 日。"
+            ),
+            // WeChat Group — Ingested community evidence (linked to OfferID.market)
+            SourceRecord(
+                id: SourceID.wxIngestedCommunity,
+                kind: .wxGroup,
+                streamKey: "wxdb:group:east-cards",
+                upstreamId: "wx-grp-202",
+                senderId: "华东玩卡交流群 · 群友反馈",
+                receivedAt: "2026-12-18T01:35:00Z",
+                discoverStatus: .done,
+                factStatus: .done,
+                rawText: "最红星期五部分门店中午后名额较紧，建议 10 点刚过就先报名锁定，仅供参考。"
+            ),
+            // WeChat Group — Filtered Out (casual chat)
+            SourceRecord(
+                id: SourceID.wxFilteredChat,
+                kind: .wxGroup,
+                streamKey: "wxdb:group:east-cards",
+                upstreamId: "wx-grp-203",
+                senderId: "华东玩卡交流群 · 闲聊",
+                receivedAt: "2026-12-17T03:50:00Z",
+                discoverStatus: .done,
+                factStatus: .done,
+                rawText: "大家今天午饭吃什么，楼下新开的拉面馆怎么样？"
+            ),
+            // WeChat Group — Failed (blurry forwarded poster image)
+            SourceRecord(
+                id: SourceID.wxFailedPoster,
+                kind: .wxGroup,
+                streamKey: "wxdb:group:deals-share",
+                upstreamId: "wx-grp-204",
+                senderId: "优惠线报群 · 转发图片",
+                receivedAt: "2026-12-16T09:10:00Z",
+                discoverStatus: .failed,
+                factStatus: .done,
+                failureReason: "转发图片压缩模糊，局部二维码与细则区域无法清晰解码。",
+                rawText: "[图片] 浦发年末境外返现海报（低分辨率转发图）"
+            ),
+        ]
+
+        for src in consumed {
+            _ = try sourceRepo.captureSource(src, now: src.receivedAt)
+        }
+
+        _ = try sourceRepo.flagSourceError(
+            id: SourceID.smsFlaggedFalseNegative,
+            category: .falseNegative,
+            note: "应识别为建行周六微信立减金活动，不应被 JointGate 过滤忽略。",
+            now: "2026-12-17T08:00:00Z"
+        )
+    }
+
     // MARK: - Offer Display Metadata
 
     private static func makeOfferMeta() -> [String: OfferDisplayMeta] {
@@ -897,6 +1256,14 @@ public enum SyntheticWorkspaceFixtures {
                 matchedHoldingsSummary: "亚洲万里通 · 8816（待核实受邀）",
                 eligibilityExplanation: "已关联亚洲万里通账户，但当前缺少定向邀请依据，因此保持「待定」。"
             ),
+            OfferID.wechatGrocery: OfferDisplayMeta(
+                conditionSummary: "指定便利店 · 微信支付直减",
+                deadlineDisplay: "12/31 截止",
+                periodKey: "2026-12",
+                periodDisplay: "每周三",
+                matchedHoldingsSummary: "微信支付账户",
+                eligibilityExplanation: "已关联微信支付账户，每周三线下消费自动触发立减。"
+            ),
             OfferID.winterDining: OfferDisplayMeta(
                 conditionSummary: "经典白金卡 · 每笔满 ¥100 · 需单独报名",
                 deadlineDisplay: "12/31 截止",
@@ -920,6 +1287,22 @@ public enum SyntheticWorkspaceFixtures {
                 periodDisplay: "本期",
                 matchedHoldingsSummary: "已持有工银金卡 · 5392",
                 eligibilityExplanation: "活动条款明确排除当前已持有本行信用卡的客户。"
+            ),
+            OfferID.ineligibleFavorite: OfferDisplayMeta(
+                conditionSummary: "仅限新户 · 已收藏保留",
+                deadlineDisplay: "12/31 申请截止",
+                periodKey: "2026-12",
+                periodDisplay: "本期",
+                matchedHoldingsSummary: "已持有工银金卡 · 5392",
+                eligibilityExplanation: "当前不适用，但已收藏后仍可在「收藏」范围内随时查看。"
+            ),
+            OfferID.endedFavorite: OfferDisplayMeta(
+                conditionSummary: "双十二当日有效 · 已结束",
+                deadlineDisplay: "12/12 已结束",
+                periodKey: "2026-12",
+                periodDisplay: "已结束",
+                matchedHoldingsSummary: "经典白金卡 · 6031",
+                eligibilityExplanation: "活动已过截止日期，自动从「发现」与「收藏」中隐藏。"
             ),
         ]
     }

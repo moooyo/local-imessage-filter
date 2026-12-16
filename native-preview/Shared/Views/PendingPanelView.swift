@@ -7,6 +7,7 @@ public struct PendingPanelView: View {
     let store: SyntheticWorkspaceStore
     let onSelectOffer: (String) -> Void
     let onSelectEntitlement: (String) -> Void
+    let onSelectTrackedOffer: ((String) -> Void)?
     let onClose: (() -> Void)?
 
     @State private var errorMessage: String?
@@ -19,11 +20,13 @@ public struct PendingPanelView: View {
         store: SyntheticWorkspaceStore,
         onSelectOffer: @escaping (String) -> Void,
         onSelectEntitlement: @escaping (String) -> Void,
+        onSelectTrackedOffer: ((String) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.store = store
         self.onSelectOffer = onSelectOffer
         self.onSelectEntitlement = onSelectEntitlement
+        self.onSelectTrackedOffer = onSelectTrackedOffer
         self.onClose = onClose
     }
 
@@ -63,12 +66,20 @@ public struct PendingPanelView: View {
                         if !projection.receipts.isEmpty {
                             receiptsSection(projection.receipts)
                         }
-                        if !projection.deadlineItems.isEmpty {
-                            pendingItemsSection(title: "即将截止的跟踪活动", items: projection.deadlineItems)
-                        }
                         if !projection.expiryItems.isEmpty {
-                            pendingItemsSection(title: "即将到期的卡包权益", items: projection.expiryItems)
+                            pendingItemsSection(title: "临期权益（未来 7 天）", items: projection.expiryItems)
                         }
+                        if !projection.deadlineItems.isEmpty {
+                            pendingItemsSection(title: "报名与开抢（未来 7 天）", items: projection.deadlineItems)
+                        }
+                        if !projection.progressItems.isEmpty {
+                            activeProgressSection(projection.progressItems)
+                        }
+
+                        Text("角标只计算前三组行动项。关闭提醒或静音，不会移除待办。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 2)
                     }
                     .padding(14)
                 }
@@ -363,6 +374,50 @@ public struct PendingPanelView: View {
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.orange)
                                 .monospacedDigit()
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func activeProgressSection(_ items: [PendingActionItem]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("进行中进度 · 不计角标")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                SemanticTag("\(items.count) 项", tone: .neutral)
+            }
+
+            ForEach(items, id: \.identity.stableID) { item in
+                Button {
+                    if let matchedRow = store.trackedCampaigns(filter: .all).first(where: {
+                        $0.currentParticipation.id == item.targetRecordID
+                    }) {
+                        if let onSelectTrackedOffer {
+                            onSelectTrackedOffer(matchedRow.offer.id)
+                        } else {
+                            onSelectOffer(matchedRow.offer.id)
+                        }
+                    }
+                } label: {
+                    QuietCard {
+                        HStack(alignment: .firstTextBaseline) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text(item.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                            Spacer(minLength: 8)
+                            Text("查看")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
                         }
                     }
                 }
