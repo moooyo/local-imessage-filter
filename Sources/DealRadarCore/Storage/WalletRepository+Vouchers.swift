@@ -1,0 +1,244 @@
+import Foundation
+import GRDB
+
+extension WalletRepository {
+    // MARK: - Single-Mac Atomic Voucher Groups
+
+    /// Projects single-Mac atomic voucher groups replicated across all surviving members.
+    /// Does not mutate persisted `storedCode`/`storedExpiry`, usage logs, or wallet counts.
+    static func projectVoucherGroups(_ rows: [EntitlementRecord]) -> [EntitlementRecord] {
+        let grouped = rows.filter { $0.family == .voucherInstance && $0.deletedAt == nil && $0.metadataJSON.contains("\"voucherGroup\"") }
+        guard !grouped.isEmpty else { return rows }
+        let positions = Dictionary(uniqueKeysWithValues: rows.indices.map { (rows[$0].id, $0) })
+        var bestByMembers: [[String]: (batch: String?, group: RewardMetadata.VoucherGroup)] = [:]
+        for row in grouped {
+            guard let group = row.rewardMetadata.voucherGroup, !group.members.isEmpty,
+                  group.members.contains(row.id) else { continue }
+            if let existing = bestByMembers[group.members] {
+                if group.revision > existing.group.revision {
+                    bestByMembers[group.members] = (row.issuanceBatchId, group)
+                }
+            } else {
+                bestByMembers[group.members] = (row.issuanceBatchId, group)
+            }
+        }
+        var result = rows
+        for (members, entry) in bestByMembers {
+            let group = entry.group
+            let indices = members.compactMap { positions[$0] }
+            guard indices.count == members.count, indices.allSatisfy({
+                rows[$0].issuanceBatchId == entry.batch && rows[$0].storedCode == nil && rows[$0].deletedAt == nil
+            }) else { continue }
+            let remaining = group.remaining
+            for index in indices {
+                let code = group.assignments[rows[index].id]
+                let dates = code.flatMap { group.expiriesByCode?[$0] } ?? []
+                result[index].voucherView = .init(
+                    revision: group.revision,
+                    members: group.members,
+                    code: code,
+                    expiry: dates.count == 1 ? dates.first : nil,
+                    pairing: code == nil ? remaining : nil
+                )
+            }
+        }
+        return result
+    }
+
+    /// Blocks duplicate-SMS resurrection of an explicitly known deleted credential while any
+    /// surviving member of the same issuance/campaign group still exists.
+    static func retiredVoucherGroupHost(for rec: EntitlementRecord, in db: Database) throws -> EntitlementRecord? {
+        guard rec.family == .voucherInstance, let code = nonEmpty(rec.credentialCode) else { return nil }
+        let rows = try EntitlementRecord.fetchAll(db, sql: """
+            SELECT * FROM entitlements
+            WHERE deleted_at IS NULL AND family = ? AND canonical_issuer = ?
+              AND EXISTS (
+                  SELECT 1 FROM json_each(metadata_json, '$.voucherGroup.retiredCodes') WHERE value = ?
+              )
+            """, arguments: [WalletFamily.voucherInstance.rawValue, rec.canonicalIssuer, code])
+        return rows.first { row in
+            if let b1 = nonEmpty(rec.issuanceBatchId), let b2 = nonEmpty(row.issuanceBatchId), b1 == b2 {
+                return true
+            }
+            if let o1 = nonEmpty(rec.linkedOfferId), let o2 = nonEmpty(row.linkedOfferId) {
+                return o1 == o2
+            }
+            return row.linkedOfferId == nil && rec.linkedOfferId == nil
+                && row.title == rec.title && row.valueDisplay == rec.valueDisplay
+        }
+    }
+
+    /// Writes the authoritative voucher group snapshot atomically onto every surviving active member.
+    private static func persistVoucherGroup(_ group: RewardMetadata.VoucherGroup, to rows: [EntitlementRecord], in db: Database) throws {
+        for var row in rows {
+            row.rewardMetadata.voucherGroup = group
+            try row.update(db)
+        }
+    }
+
+    /// Supplements candidate codes and code-specific expiry evidence across all surviving members
+    /// without resurrecting explicitly retired codes.
+    static func supplementVoucherGroup(_ evidence: RewardMetadata.VoucherGroup, in db: Database, now: String) throws {
+        guard !evidence.members.isEmpty else { return }
+        let rows = try EntitlementRecord.fetchAll(db, keys: evidence.members)
+            .filter { $0.deletedAt == nil && $0.family == .voucherInstance && $0.storedCode == nil }
+            .sorted { $0.id < $1.id }
+        guard rows.count == evidence.members.count else { return }
+        let existingGroups = rows.compactMap { $0.rewardMetadata.voucherGroup }
+        var current = existingGroups.max(by: { $0.revision < $1.revision }) ?? .init(members: evidence.members.sorted())
+        guard current.members == evidence.members.sorted() else { return }
+        let before = current
+        for code in evidence.codes {
+            current.observe(code, expiry: nil)
+            for date in evidence.expiriesByCode?[code] ?? [] {
+                current.observe(code, expiry: date)
+            }
+        }
+        for (code, dates) in evidence.expiriesByCode ?? [:] {
+            for date in dates {
+                current.observe(code, expiry: date)
+            }
+        }
+        let allSynced = rows.allSatisfy { $0.rewardMetadata.voucherGroup == current }
+        guard current != before || !allSynced else { return }
+        if current != before {
+            current.revision += 1
+        }
+        try persistVoucherGroup(current, to: rows, in: db)
+    }
+
+    /// Save a complete decision on the same owner for every step, including the final pair.
+    public func pairVoucherCode(_ code: String, basedOn base: EntitlementRecord,
+                                now: String = ISO8601Timestamp.string()) throws {
+        try db.write { db in
+            guard let view = base.voucherView,
+                  let remaining = view.pairing, remaining.codes.contains(code), remaining.entitlementIDs.contains(base.id)
+            else { throw WriteConflict.stale("credential") }
+            let rows = try EntitlementRecord.fetchAll(db, keys: view.members)
+                .sorted { $0.id < $1.id }
+            guard rows.count == view.members.count, rows.allSatisfy({
+                $0.deletedAt == nil && $0.family == .voucherInstance && $0.storedCode == nil && $0.issuanceBatchId == base.issuanceBatchId
+            }), rows.first(where: { $0.id == base.id })?.state == base.state,
+                  var group = rows.compactMap({ $0.rewardMetadata.voucherGroup }).max(by: { $0.revision < $1.revision }),
+                  group.revision == view.revision,
+                  group.members == view.members,
+                  group.remaining == remaining
+            else { throw WriteConflict.stale("credential") }
+            group.assignments[base.id] = code
+            // Only auto-deduce the final 1-to-1 pair during explicit pairing when no unassigned member was deleted (1A).
+            if group.hadUnassignedDeletion != true,
+               let last = group.remaining, last.entitlementIDs.count == 1, last.codes.count == 1 {
+                group.assignments[last.entitlementIDs[0]] = last.codes[0]
+            }
+            group.revision += 1
+            try Self.persistVoucherGroup(group, to: rows, in: db)
+        }
+    }
+
+    /// Moves an entitlement to 30-day trash. For a grouped voucher, atomically updates all
+    /// surviving siblings under 1A rules (retiring an explicitly known assigned code, preserving
+    /// unassigned candidates without auto-pairing).
+    @discardableResult
+    public func softDeleteEntitlement(id: String, now: String = ISO8601Timestamp.string()) throws -> EntitlementRecord {
+        try db.write { db in
+            guard var rec = try EntitlementRecord.fetchOne(db, key: id) else {
+                throw WalletRepositoryError.entitlementNotFound(id)
+            }
+            guard rec.deletedAt == nil else { throw WriteConflict.inactive }
+            if rec.family == .voucherInstance, let group = rec.rewardMetadata.voucherGroup {
+                try Self.shrinkVoucherGroup(removing: rec.id, from: group, in: db)
+            }
+            rec.deletedAt = now
+            try rec.update(db)
+            return rec
+        }
+    }
+
+    /// Restores a soft-deleted entitlement from 30-day trash, rejoining any surviving voucher group.
+    @discardableResult
+    public func restoreEntitlement(id: String, now: String = ISO8601Timestamp.string()) throws -> EntitlementRecord {
+        try db.write { db in
+            guard var rec = try EntitlementRecord.fetchOne(db, key: id) else {
+                throw WalletRepositoryError.entitlementNotFound(id)
+            }
+            guard rec.deletedAt != nil else { throw WriteConflict.inactive }
+            rec.deletedAt = nil
+            if rec.family == .voucherInstance, let savedGroup = rec.rewardMetadata.voucherGroup,
+               let batch = rec.issuanceBatchId {
+                let activeSiblings = try EntitlementRecord
+                    .filter(Column("issuance_batch_id") == batch && Column("deleted_at") == nil && Column("id") != rec.id)
+                    .fetchAll(db)
+                    .filter { $0.family == .voucherInstance && $0.storedCode == nil && $0.rewardMetadata.voucherGroup != nil }
+                if var liveGroup = activeSiblings.compactMap({ $0.rewardMetadata.voucherGroup }).max(by: { $0.revision < $1.revision }) {
+                    liveGroup.members = Set(liveGroup.members + [rec.id]).sorted()
+                    if let priorCode = savedGroup.assignments[rec.id],
+                       liveGroup.retiredCodeSet.contains(priorCode),
+                       !liveGroup.assignments.values.contains(priorCode) {
+                        liveGroup.unretireCode(priorCode)
+                        liveGroup.observe(priorCode, expiry: nil)
+                        for date in savedGroup.expiriesByCode?[priorCode] ?? [] {
+                            liveGroup.observe(priorCode, expiry: date)
+                        }
+                        liveGroup.assignments[rec.id] = priorCode
+                    }
+                    liveGroup.revision += 1
+                    rec.rewardMetadata.voucherGroup = liveGroup
+                    try rec.update(db)
+                    try Self.persistVoucherGroup(liveGroup, to: activeSiblings, in: db)
+                    return try Self.resolved(rec, in: db)
+                } else {
+                    var solo = savedGroup
+                    solo.members = [rec.id]
+                    solo.assignments = solo.assignments.filter { $0.key == rec.id }
+                    solo.revision += 1
+                    rec.rewardMetadata.voucherGroup = solo
+                }
+            }
+            try rec.update(db)
+            return try Self.resolved(rec, in: db)
+        }
+    }
+
+    /// Permanently hard-deletes an entitlement (Q3). Atomically shrinks any surviving voucher group
+    /// under 1A rules; deleting the last member removes the group relation completely.
+    public func purgeEntitlement(id: String, now: String = ISO8601Timestamp.string()) throws {
+        try db.write { db in
+            guard try EntitlementRecord.fetchOne(db, key: id) != nil else {
+                throw WalletRepositoryError.entitlementNotFound(id)
+            }
+            try Self.purgeEntitlement(id: id, in: db, now: now)
+        }
+    }
+
+    static func purgeEntitlement(id: String, in db: Database, now: String) throws {
+        guard let rec = try EntitlementRecord.fetchOne(db, key: id) else { return }
+        if rec.deletedAt == nil, rec.family == .voucherInstance, let group = rec.rewardMetadata.voucherGroup {
+            try shrinkVoucherGroup(removing: rec.id, from: group, in: db)
+        }
+        try ReceiptFact.retire(entitlementID: rec.id, in: db)
+        try rec.delete(db)
+    }
+
+    private static func shrinkVoucherGroup(
+        removing removedID: String,
+        from group: RewardMetadata.VoucherGroup,
+        in db: Database
+    ) throws {
+        let survivorIDs = group.members.filter { $0 != removedID }.sorted()
+        guard !survivorIDs.isEmpty else { return }
+        let survivors = try EntitlementRecord.fetchAll(db, keys: survivorIDs)
+            .filter { $0.deletedAt == nil && $0.family == .voucherInstance && $0.storedCode == nil }
+            .sorted { $0.id < $1.id }
+        guard !survivors.isEmpty else { return }
+        var next = survivors.compactMap { $0.rewardMetadata.voucherGroup }.max(by: { $0.revision < $1.revision }) ?? group
+        next.members = survivors.map(\.id)
+        if let assignedCode = next.assignments.removeValue(forKey: removedID) ?? group.assignments[removedID] {
+            next.retireCode(assignedCode)
+        } else {
+            // Strict 1A: unassigned candidates remain with the surviving group, never auto-paired.
+            next.hadUnassignedDeletion = true
+        }
+        next.revision += 1
+        try persistVoucherGroup(next, to: survivors, in: db)
+    }
+}

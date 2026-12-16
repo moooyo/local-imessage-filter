@@ -18,8 +18,8 @@ public protocol SourceAdapter: Sendable {
     var streamKey: String { get }
 
     /// Polls new live items strictly ahead of the high-water cursor.
-    func pollLive(limit: Int, selectionGeneration: Int64) async throws -> SourcePageResult
+    func pollLive(limit: Int) async throws -> SourcePageResult
 
     /// Steps one resumable page backward through historical backfill toward the oldest available item.
-    func stepBackfill(pageSize: Int, selectionGeneration: Int64) async throws -> SourcePageResult
+    func stepBackfill(pageSize: Int) async throws -> SourcePageResult
 }

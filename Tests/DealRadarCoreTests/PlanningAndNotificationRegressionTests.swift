@@ -254,7 +254,7 @@ struct PlanningAndNotificationRegressionTests {
         let offerRepo = OfferRepository(container: db)
         let walletRepo = WalletRepository(container: db)
         let mock = LevelAwareMockNotificationClient()
-        let reconciler = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mock)
+        let reconciler = NotificationReconciler(walletRepository: walletRepo, client: mock)
 
         // Quiet 23:00-08:00; daytimeReminderHour = 7 also exercises date-only deferral to 08:00.
         _ = try walletRepo.updateUserProfile(quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 7)
@@ -341,7 +341,7 @@ struct PlanningAndNotificationRegressionTests {
         let offerRepo = OfferRepository(container: db)
         let walletRepo = WalletRepository(container: db)
         let mock = LevelAwareMockNotificationClient()
-        let reconciler = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mock)
+        let reconciler = NotificationReconciler(walletRepository: walletRepo, client: mock)
 
         let profile = try walletRepo.updateUserProfile(quietStartHour: 23, quietEndHour: 8)
         let midnightDrop = try offerRepo.insertOffer(OfferRecord(
@@ -434,8 +434,8 @@ struct PlanningAndNotificationRegressionTests {
         let walletRepo = WalletRepository(container: db)
         let mockPhone = LevelAwareMockNotificationClient(reportMustGrabInSnapshot: true)
         let mockLegacyPhone = LevelAwareMockNotificationClient(reportMustGrabInSnapshot: false)
-        let recPhone = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mockPhone)
-        let recLegacy = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mockLegacyPhone)
+        let recPhone = NotificationReconciler(walletRepository: walletRepo, client: mockPhone)
+        let recLegacy = NotificationReconciler(walletRepository: walletRepo, client: mockLegacyPhone)
 
         _ = try walletRepo.updateUserProfile(quietStartHour: 23, quietEndHour: 8)
         let dropOffer = try offerRepo.insertOffer(OfferRecord(
@@ -1005,10 +1005,9 @@ struct PlanningAndNotificationRegressionTests {
     @Test("NotificationReconciler computes minimal stable-ID diffs, removes muted items & preserves unrelated alerts")
     func testNotificationReconcilerDiff() async throws {
         let db = try DatabaseContainer(inMemory: true)
-        let offerRepo = OfferRepository(container: db)
         let walletRepo = WalletRepository(container: db)
         let mockCenter = LevelAwareMockNotificationClient(reportMustGrabInSnapshot: true)
-        let reconciler = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mockCenter)
+        let reconciler = NotificationReconciler(walletRepository: walletRepo, client: mockCenter)
 
         let now = try #require(ISO8601Timestamp.date(from: "2026-12-10T02:00:00Z")) // 10:00 CST
 

@@ -533,8 +533,6 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         public var isTracked: Bool { self == .explicitTracked || self == .autoTracked }
     }
 
-    var campaignTrackingState: CampaignTrackingState { trackingState }
-
     /// Clears automatic tracking without marking the campaign explicitly stopped.
     mutating func clearAutomaticTracking() {
         guard trackingState == .autoTracked else { return }

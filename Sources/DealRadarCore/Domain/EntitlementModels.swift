@@ -200,7 +200,6 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
         var retiredCodes: [String]?
         // Set when an unassigned member is deleted so later pairing never assumes elimination onto remaining codes (1A).
         var hadUnassignedDeletion: Bool?
-        var decidedAt: String?
 
         var retiredCodeSet: Set<String> { Set(retiredCodes ?? []) }
 
@@ -303,7 +302,6 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     struct VoucherView: Hashable, Sendable {
         let revision: Int64
         let members: [String]
-        let decidedAt: String?
         let code: String?
         let expiry: String?
         let pairing: RewardMetadata.VoucherPairing?

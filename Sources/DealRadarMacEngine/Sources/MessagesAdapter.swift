@@ -133,7 +133,7 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         )
     }
 
-    public func pollLive(limit: Int = 100, selectionGeneration: Int64 = 0) async throws -> SourcePageResult {
+    public func pollLive(limit: Int = 100) async throws -> SourcePageResult {
         try initializeCursorsIfNeeded()
         let liveKey = LocalKVKey.streamLiveCursor(streamKey)
         let afterRowID = (try sourceRepo.readCursor(key: liveKey)) ?? 0
@@ -163,7 +163,7 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         return SourcePageResult(capturedSources: captured, rawRowCount: rows.count, reachedEnd: rows.count < limit)
     }
 
-    public func stepBackfill(pageSize: Int = 100, selectionGeneration: Int64 = 0) async throws -> SourcePageResult {
+    public func stepBackfill(pageSize: Int = 100) async throws -> SourcePageResult {
         try initializeCursorsIfNeeded()
         let backfillKey = LocalKVKey.streamBackfillCursor(streamKey)
         guard let floorRowID = try sourceRepo.readCursor(key: backfillKey) else {

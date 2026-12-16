@@ -105,11 +105,7 @@ public enum DiscoverCodec {
     }
 
     private static func decodeValidatedCards(from resp: AIChatResponse) throws -> [DiscoverCard] {
-        guard resp.finishReason == "stop" else {
-            throw OMLXClientError.truncatedResponse(finishReason: resp.finishReason)
-        }
-        let data = try OMLXClient.extractJSONData(from: resp.content)
-        let decoded = try JSONDecoder().decode([DiscoverCard].self, from: data)
+        let decoded = try OMLXClient.decodeJSONResponse([DiscoverCard].self, from: resp)
         // Validate non-blank required fields before publication.
         for card in decoded {
             guard !card.issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
