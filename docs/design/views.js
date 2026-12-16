@@ -20,9 +20,14 @@ function studio() {
     model: "本机模型离线",
     sync: "同步异常",
     setup: "初次设置",
+    rolling: "航司 · 分批到期",
+    cycle: "航司 · 统一考核日",
+    collision: "航司 · 同日到期与考核",
+    partial: "航司 · 缺少明细",
+    expired: "航司 · 登录失效",
   };
   $("#studioFooter").innerHTML =
-    `<div class="studioNotes">${icon("info", 15)}<span>示例数据 · 12/18 10:05</span><span class="wide">两端独立浏览，共享记录</span></div><div class="flex"><label class="selector"><select id="scenario" aria-label="场景">${Object.entries(
+    `<div class="studioNotes">${icon("info", 15)}<span>示例数据 · 12/18 10:05</span><span class="wide">${detached ? "设备独立记录 · 暂未同步" : "两端独立浏览，共享记录"}</span></div><div class="flex"><label class="selector"><select id="scenario" aria-label="场景">${Object.entries(
       scenes,
     )
       .map(([k, t]) => `<option value="${k}" ${scenario === k ? "selected" : ""}>${t}</option>`)
@@ -62,13 +67,13 @@ function taskButton(d) {
   );
 }
 function sidebar(d) {
-  return `<aside class="sidebar"><div class="traffic"><i></i><i></i><i></i>${tool("panel", "sidebar", "收起侧栏", 17)}</div><div class="scroll grow">${spaces.map((t, i) => button("space:" + i, icon(spaceIcons[i], 19) + t, `nav ${d.space === i && !d.org ? "active" : ""}`)).join("")}${groups.map(([name, ...keys], n) => `<section class="navgroup">${button("group:" + n, name + icon(d.fold.includes(n) ? "right" : "down", 13), "grouplabel")}${d.fold.includes(n) ? "" : keys.map((k) => button("institution:" + k, logo(k) + issuers[k], `nav issuer ${d.org === k ? "active" : ""}`)).join("")}</section>`).join("")}</div><div class="sidefoot">${button("settings", icon("gear", 17) + "设置", "nav")}${button("health", icon(["model", "permission", "sync"].includes(scenario) ? "warn" : "check", 15) + (["model", "permission", "sync"].includes(scenario) ? "查看运行异常" : db.paused ? "识别已暂停" : db.sync ? "短信 · 识别 · 同步正常" : "本地模式 · 同步关闭"), "health")}</div></aside>`;
+  return `<aside class="sidebar"><div class="traffic"><i></i><i></i><i></i>${tool("panel", "sidebar", "收起侧栏", 17)}</div><div class="scroll grow">${spaces.map((t, i) => button("space:" + i, icon(spaceIcons[i], 19) + t, `nav ${d.space === i && !d.org ? "active" : ""}`)).join("")}${groups.map(([name, ...keys], n) => `<section class="navgroup">${button("group:" + n, name + icon(d.fold.includes(n) ? "right" : "down", 13), "grouplabel")}${d.fold.includes(n) ? "" : keys.map((k) => button("institution:" + k, logo(k) + issuers[k], `nav issuer ${d.org === k ? "active" : ""}`)).join("")}</section>`).join("")}</div><div class="sidefoot">${button("settings", icon("gear", 17) + "设置", "nav")}${button("health", icon(["model", "permission", "sync"].includes(scenario) ? "warn" : "check", 15) + (["model", "permission", "sync"].includes(scenario) ? "查看运行异常" : db.paused ? "识别已暂停" : scenario === "empty" ? "数据源待配置" : db.sync ? "短信 · 识别 · 同步正常" : "本地模式 · 同步关闭"), "health")}</div></aside>`;
 }
 function macbar(d) {
-  return `<div class="macbar">${!d.showSide || layout === 3 ? tool("panel", "sidebar", "侧栏") : ""}${d.org || d.last || (narrow(d) && d.detail) ? tool("left", "back", "返回") : ""}<h2>${screenTitle(d)}</h2><div class="grow"></div>${button("import", icon("upload", 16) + "导入", "lightbtn")}${button("search", icon("search", 16) + "搜索<kbd>⌘ K</kbd>", "searchField")}<div class="glass cluster">${taskButton(d)}${tool("plus", "add", "手动新建")}${tool("dots", "more", "更多")}</div></div>`;
+  return `<div class="macbar">${!d.showSide || layout === 3 ? tool("panel", "sidebar", "侧栏") : ""}${d.org || d.last || (narrow(d) && d.detail) ? tool("left", "back", "返回") : ""}<h2>${screenTitle(d)}</h2>${accountButton(d)}<div class="grow"></div>${button("import", icon("upload", 16) + "导入", "lightbtn")}${button("search", icon("search", 16) + "搜索<kbd>⌘ K</kbd>", "searchField")}<div class="glass cluster">${taskButton(d)}${tool("plus", "add", "手动新建")}${tool("dots", "more", "更多")}</div></div>`;
 }
 function phonebar(d) {
-  return `<div class="phoneStatus"><b>10:05</b><span class="island"></span><span class="flex">${icon(d.offline ? "offline" : "wifi", 17)}<span class="battery"></span></span></div><div class="phonebar">${d.detail || d.org ? button("back", icon("left", 17) + (d.detail ? screenTitle(d) : "返回"), "back glass") : button("settings", icon("person", 23), "icon glass", "个人与设置")}<div class="grow"></div><div class="glass cluster">${tool("search", "search", "搜索", 20)}${taskButton(d)}${tool("dots", "more", "更多", 20)}</div></div>`;
+  return `<div class="phoneStatus"><b>10:05</b><span class="island"></span><span class="flex">${icon(d.offline ? "offline" : "wifi", 17)}<span class="battery"></span></span></div><div class="phonebar">${d.detail || d.org ? button("back", icon("left", 17) + (d.detail && !d.last?.returnDirect ? screenTitle(d) : "返回"), "back glass") : button("settings", icon("person", 23), "icon glass", "个人与设置")}<div class="grow"></div><div class="glass cluster">${tool("search", "search", "搜索", 20)}${taskButton(d)}${tool("dots", "more", "更多", 20)}</div></div>`;
 }
 function dock(d) {
   return `<div class="dock"><div class="glass tabs">${spaces.map((t, i) => button("space:" + i, icon(spaceIcons[i], 23) + t, d.space === i ? "active" : "")).join("")}</div>${button("add", icon("plus", 25), "glass create", "新建")}</div>`;
@@ -87,9 +92,11 @@ function banner(d) {
   return "";
 }
 function listTools(d) {
-  const orgSwitch = d.org ? segment("orgspace", ["优惠", "跟踪", "卡片权益"], d.space) : "";
+  const orgSwitch = d.org
+    ? segment("orgspace", isAirline(d) ? ["优惠", "跟踪"] : ["优惠", "跟踪", "卡片权益"], d.space)
+    : "";
   const top = d.phone
-    ? `<div class="phoneHeading"><h1>${screenTitle(d)}</h1>${d.org ? "" : button("institutions", icon("globe", 16) + " 机构", "text")}</div>`
+    ? `<div class="phoneHeading"><h1>${screenTitle(d)}</h1>${d.org ? accountButton(d) : button("institutions", icon("globe", 16) + " 机构", "text")}</div>`
     : "";
   let controls = "";
   if (!d.space)
@@ -102,7 +109,7 @@ function listTools(d) {
     controls =
       segment("walletMode", ["按卡片 / 账户", "按到期"], d.wallet) +
       `<div class="grow"></div>${button("walletMenu", "管理", "text")}`;
-  const filters = d.space === 1 && !d.mode ? ["全部", ...phases] : d.space === 2 ? states : [];
+  const filters = d.space === 1 ? ["全部", ...phases] : d.space === 2 ? states : [];
   const chips = filters.length
     ? `<div class="chips">${filters.map((n, i) => button("filter:" + i, n, (d.space === 1 ? (i === 0 ? !d.filter.length : d.filter.includes(i - 1)) : d.status === i) ? "active" : "")).join("")}</div>`
     : "";
@@ -134,11 +141,16 @@ function offerRow(d, id) {
     fit = fitOf(id);
   const mark = (name, label, filled = false) =>
     `<span role="img" title="${label}" aria-label="${label}">${icon(name, 14, filled)}</span>`;
-  const condition = fit === 0
-    ? x.shortCondition || x.cond
-    : `<span class="fitIssue">${fitNames[fit]}</span> · ${db.fit[id] === undefined ? x.match : "手动判断"}`;
-  const due = x.nearDeadline && !db.confirmed.includes(id) &&
-    !(id === "market" && db.skipped.includes("now")) && !(id === "coffee" && db.claim);
+  const condition =
+    fit === 0
+      ? x.shortCondition || x.cond
+      : `<span class="fitIssue">${fitNames[fit]}</span> · ${db.fit[id] === undefined ? x.match : "手动判断"}`;
+  const due =
+    x.nearDeadline &&
+    (fit === 0 || id === "coffee") &&
+    !db.confirmed.includes(id) &&
+    !(id === "market" && db.skipped.includes("now")) &&
+    !(id === "coffee" && db.claim);
   const row = `<div class="item offer ${!narrow(d) && d.selected === id ? "selected" : ""}" data-action="select:${id}" tabindex="0" data-offer="${id}">
     ${logo(x.bank)}<div class="grow">
       <div class="meta">${orgName(x)}<span class="grow"></span>${d.byOrg ? x.date : ""}${saved ? mark("star", "已收藏", true) : ""}${isTrack(id) ? mark("track", "已跟踪") : ""}</div>
@@ -170,60 +182,11 @@ function feed(d) {
       return h + offerRow(d, id);
     })
     .join("");
-  return `${scenario === "arrival" && db.newCount && !d.scope && !d.query && !d.bank && !d.org && facetMatch(offers.cinema, "cinema", d.facets) && [0, 1, 4].includes(d.fit) ? `<div class="arrival">${button("arrive", icon("up", 15) + "1 条新活动", "primary")}</div>` : ""}${more ? button("expand", `发现里另有 ${more} 条匹配 · 展开`, "expand") : ""}${d.expanded ? button("collapseQ", "已扩展到发现 · 返回收藏", "expand") : ""}${html || blank("没有匹配活动", "试试清空筛选，或切换浏览范围。", "clearFilters")}`;
-}
-function trackRow(d, id) {
-  let x = offers[id],
-    p = phase(id),
-    info = x.period,
-    detail = x.when,
-    extra = "",
-    quick = "",
-    next = db.skipped.includes("now"),
-    joined = db.confirmed.includes(id);
-  if (id === "trip") {
-    info = `12 月 · 已记 ${db.quant} / 5 笔`;
-    detail = `截至 12/${db.cutoff} · 12/31 达标截止`;
-    quick = action("progress", "记进度");
-    if (!db.paid || d.filter.includes(4))
-      extra = button(
-        "past",
-        "11 月 · 2 次接送机资格" + (db.paid ? "已到账" : "待发放") + icon("right", 12),
-        "previous",
-      );
-  } else if (id === "market") {
-    info = joined ? "12/18 已报名" : next ? "12/18 已跳过" : "今天 12:00 报名截止";
-    detail = db.skipped.includes("next") ? "下场已跳过" : "下场 12/25 · 10:00 开抢";
-    if (!joined && !next) quick = action("confirm:market", "我已报名");
-  } else if (id === "coffee") {
-    info = ["¥25 咖啡券资格", "已领取，尚未到账", "已确认到账"][db.claim];
-    detail = db.claim ? "12 月期 · 冬日咖啡礼" : "明天 18:00 领取截止";
-  }
-  return `<div class="item trackrow ${!narrow(d) && d.selected === id ? "selected" : ""}" data-action="select:${id}" tabindex="0">${logo(x.bank)}<div class="grow"><div class="meta">${issuers[x.bank]}<div class="grow"></div>${tag(phases[joined && id === "market" ? 1 : p[0]], p[0] === 0 || p[0] === 2 ? "warm" : "blue")}</div><div class="benefit">${x.name}</div><div class="between"><span>${info}</span>${quick}</div><div class="desc">${detail}</div>${extra}</div></div>`;
-}
-function calendar(d) {
-  let events = calendarEvents().filter(
-    (x) => hasOrg(offers[x[1]], d.org) && matches(matchText(offers[x[1]]), d.query),
-  );
-  let selected = events.filter((e) => e[0] === d.day);
-  return `<div class="calendar"><div class="between"><b>2026 年 12 月</b>${button("day:18", "今天", "text")}</div><div class="month">${[..."一二三四五六日"].map((w) => `<small>${w}</small>`).join("")}<span></span>${Array.from(
-    { length: 31 },
-    (_, j) => {
-      let n = j + 1,
-        e = events.find((t) => t[0] === n);
-      return button(
-        "day:" + n,
-        `<b>${n}</b>${e ? `<span class="${e[3] === "old" ? "infoDay" : ""}">${d.phone ? (e[3] === "old" ? "预计" : "办理") : e[2]}</span>` : ""}`,
-        `${n === d.day ? "chosen " : ""}${n === 18 ? "today" : ""}`,
-      );
-    },
-  ).join(
-    "",
-  )}</div>${heading(`12 月 ${d.day} 日`)}${selected.map((e) => menu("event:" + e[1] + ":" + e[3], logo(offers[e[1]].bank), offers[e[1]].name, e[2] + (e[3] === "old" ? " · 11 月期 · 仅供参考" : ""))).join("") || '<p class="dim">这天没有安排。</p>'}</div>`;
+  return `${scenario === "arrival" && (db.newCount || d.deferArrival) && !d.scope && !d.query && !d.bank && !d.org && facetMatch(offers.cinema, "cinema", d.facets) && [0, 1, 4].includes(d.fit) ? `<div class="arrival">${button("arrive", icon("up", 15) + "1 条新活动", "primary")}</div>` : ""}${more ? button("expand", `发现里另有 ${more} 条匹配 · 展开`, "expand") : ""}${d.expanded ? button("collapseQ", "已扩展到发现 · 返回收藏", "expand") : ""}${html || emptyList(d)}`;
 }
 function walletRow(d, x, source) {
-  let miles = x.id === "miles" && d.wallet && !db.calibrated;
-  return `<div class="item walletrow ${!narrow(d) && d.selected === x.id && (d.wallet || x.id !== "pool" || (d.source || "classic") === source) ? "selected" : ""}" data-action="select:${x.id}:${source}" tabindex="0">${d.wallet ? logo(x.bank) : `<span class="symbolBox">${icon({ pool: "layers", miles: "globe", claim: "ticket", session: "globe", access: "cards", member: "person" }[x.id] || "ticket", 18)}</span>`}<div class="grow"><div class="between"><b>${esc(x.name)}</b><strong>${miles ? "1,200 里将到期" : esc(x.value)}</strong></div><div class="desc">${miles ? "账户共 " + x.value : esc(x.desc)}</div><div class="statuses">${tag(x.status === 6 ? "待续签" : states[x.status], x.status === 1 ? "positive" : [2, 6].includes(x.status) ? "warm" : "muted")} ${miles ? "12/31 到期" : x.status === 6 ? "批次未知" : esc(x.when)}${db.mute.includes(x.id) ? " · 已静音" : ""}</div></div></div>`;
+  const byExpiry = d.wallet && x.expiryValue;
+  return `<div class="item walletrow ${!narrow(d) && d.selected === x.id && (d.wallet || x.id !== "pool" || (d.source || "classic") === source) ? "selected" : ""}" data-action="select:${x.id}:${source}" tabindex="0">${d.wallet ? logo(x.bank) : `<span class="symbolBox">${icon({ pool: "layers", miles: "globe", claim: "ticket", session: "globe", access: "cards", member: "person" }[x.id] || "ticket", 18)}</span>`}<div class="grow"><div class="between"><b>${esc(x.name)}</b><strong>${esc(byExpiry ? x.expiryValue : x.value)}</strong></div><div class="desc">${esc(byExpiry ? x.expiryDesc : x.desc)}</div><div class="statuses">${tag(x.status === 6 ? "待续签" : states[x.status], x.status === 1 ? "positive" : [2, 6].includes(x.status) ? "warm" : "muted")} ${esc(byExpiry ? x.expiryWhen : x.when)}${db.mute.includes(x.id) ? " · 已静音" : ""}</div></div></div>`;
 }
 function walletRows(d) {
   let items = walletList(d),
@@ -254,12 +217,12 @@ function walletRows(d) {
   } else {
     for (let id of [...Object.keys(db.cards), "manual"]) {
       let card = db.cards[id],
-        arr = items.filter((x) => x.owners.includes(id));
+        arr = items.filter((x) => (id === "manual" ? !x.owners.length : x.owners.includes(id)));
       if (d.org && card?.[0] !== d.org) continue;
       if (!arr.length && (!card || d.status || !matches(cardName(id) + " " + issuers[card[0]], d.query)))
         continue;
       html += card
-        ? `<div class="cardhead">${button(arr.length ? "fold:" + id : "profile:" + id, logo(card[0]) + `<span class="grow"><b>${esc(cardName(id))}</b><small>${issuers[card[0]]} · ${arr.length ? card[3] : "暂无已记录权益"}</small></span>` + (arr.length ? icon(d.collapsed.includes(id) ? "right" : "down", 13) : ""), "cardtitle")}${button("profile:" + id, "资料", "text")}</div>`
+        ? `<div class="cardhead">${button(arr.length ? "fold:" + id : "card:" + id, logo(card[0]) + `<span class="grow"><b>${esc(cardName(id))}</b><small>${issuers[card[0]]} · ${arr.length ? card[3] : "暂无已记录权益"}</small></span>` + (arr.length ? icon(d.collapsed.includes(id) ? "right" : "down", 13) : ""), "cardtitle")}${button("card:" + id, "资料", "text")}</div>`
         : heading("独立权益");
       if (!d.collapsed.includes(id))
         html += arr
@@ -268,15 +231,48 @@ function walletRows(d) {
           .join("");
     }
   }
-  return html || blank("未找到权益", "调整状态或清除筛选后再试。", "clearFilters");
+  return html || emptyList(d);
 }
-function blank(title, desc, a = "") {
-  return `<div class="blank">${icon("layers", 30)}<h3>${title}</h3><p>${desc}</p>${a ? button(a, a === "clearFilters" ? "清除筛选" : "手动新建", "secondary") : ""}</div>`;
+function firstWalletItem(d, items) {
+  if (d.wallet) return items[0]?.id;
+  for (const id of Object.keys(db.cards)) {
+    if (d.collapsed.includes(id)) continue;
+    const group = items.filter((x) => x.owners.includes(id));
+    if (group.length) {
+      d.source = id;
+      return (group.find((x) => x.id === "pool") || group[0]).id;
+    }
+  }
+  return items.find((x) => !x.owners.length)?.id;
+}
+function emptyList(d) {
+  const filtered =
+    d.query ||
+    (!d.space && (d.fit || d.bank || Object.keys(d.facets).length)) ||
+    (d.space === 1 && d.filter.length) ||
+    (d.space === 2 && d.status);
+  if (filtered) return blank("没有匹配结果", "试试调整搜索范围或筛选条件。", "clearFilters");
+  if (!d.space && d.scope) return blank("暂无收藏", "在活动详情点星标，即可在这里回看。");
+  return blank(
+    (d.org ? screenTitle(d) + " · " : "") + ["暂无相关优惠", "暂无跟踪记录", "暂无卡片或权益"][d.space],
+    d.space === 1 ? "在优惠详情中加入跟踪，或手动记录。" : "有新记录时会显示在这里。",
+    "add",
+  );
+}
+function blank(title, desc, a = "", extra = "") {
+  return `<div class="blank">${icon("layers", 30)}<h3>${title}</h3><p>${desc}</p>${a ? button(a, a === "clearFilters" ? "清除筛选" : "手动新建", "secondary") : ""}${extra}</div>`;
 }
 function list(d) {
   let html =
     scenario === "empty" && !db.changed
-      ? blank("还没有记录", "可以手动新建，或在 Mac 完成数据源设置。", "add")
+      ? d.phone
+        ? blank("还没有记录", "可以手动新建，或在 Mac 完成数据源设置。", "add")
+        : blank(
+            "还没有记录",
+            "从本机设置数据源，或先手动记录。",
+            "add",
+            action("setupNext", "配置来源并开始扫描", "primary"),
+          )
       : d.space === 0
         ? feed(d)
         : d.space === 1
@@ -284,7 +280,7 @@ function list(d) {
             ? calendar(d)
             : trackList(d)
                 .map((id) => trackRow(d, id))
-                .join("") || blank("没有匹配的跟踪", "调整状态筛选或从发现加入活动。", "clearFilters")
+                .join("") || emptyList(d)
           : walletRows(d);
   return `<div class="master">${listTools(d)}<div class="scroll listing">${html}</div></div>`;
 }
@@ -302,12 +298,14 @@ function offerDetail(d, id) {
     fit = fitOf(id),
     st = isTrack(id),
     joined = db.confirmed.includes(id),
-    canConfirm = st && x.manual && !joined && fit === 0 && (id !== "market" || !db.skipped.includes("now"));
+    canConfirm = canEnroll(id);
   const head = recHeader(
     x,
     tool("star", "save:" + id, "收藏", 19, db.favorites.includes(id)) +
       tool("dots", "offerMenu:" + id, "活动操作"),
   );
+  const posterReady = id === "fuel" && !d.offline && scenario !== "scan";
+  const sourceAction = id === "fuel" ? (posterReady ? "poster" : "evidence") : "locate";
   const facts = `<div class="factlinks">${[
     ["适用条件", x.cond],
     ["活动时间", x.term],
@@ -315,16 +313,16 @@ function offerDetail(d, id) {
     ["次数与限制", x.limit],
     ["奖励发放", x.reward],
   ]
-    .map(([k, v]) =>
+    .map(([k, v], index) =>
       button(
-        (id === "fuel" ? "poster:" : "locate:") + id,
+        `${sourceAction}:${id}:${index}`,
         `<span>${k}</span><span>${v}</span>${icon("right", 13)}`,
         "fact",
       ),
     )
     .join("")}</div>`;
   const extras =
-    (id === "fuel"
+    (posterReady
       ? button(
           "poster:fuel",
           `<img src="${poster}" alt=""><span>原始海报 · 报名码<small>点开放大并定位</small></span>${icon("right", 15)}`,
@@ -333,7 +331,7 @@ function offerDetail(d, id) {
       : "") +
     disclosure(
       x.bank === "manual" ? "个人记录原文" : "官方原文",
-      `<small>${x.source} · ${x.change ? "12/16" : x.date}</small><blockquote>${x.quote}</blockquote>${button("evidence:" + id, "定位原文 " + icon("right", 12), "text")}`,
+      `<small>${x.source} · ${x.change ? "12/16" : x.date}</small><blockquote>${x.quote}</blockquote><p class="sourceHint" role="status"></p>${button("evidence:" + id, "查看依据 " + icon("right", 12), "text")}`,
       "source",
     ) +
     (x.community ? disclosure("社区反馈 · 非官方", `<p>${x.community}</p>`, "community") : "") +
@@ -344,15 +342,30 @@ function offerDetail(d, id) {
     ) +
     disclosure(
       "参与入口和材料",
-      `<p>官方入口 · ${x.entry}</p>${button("open:" + id, "打开原链接 " + icon("external", 14), "text")}<p>${scenario === "scan" ? "海报正在加载…" : d.offline ? "原图未缓存，联网后查看。" : id === "fuel" ? "示例海报已缓存。" : "本条为文字来源。"}</p>`,
+      `<p>官方入口 · ${x.entry}</p>${button("open:" + id, "打开原链接 " + icon("external", 14), "text")}<p>${id !== "fuel" ? "本条为文字来源。" : d.offline ? "原图未缓存，联网后查看。" : scenario === "scan" ? "海报正在加载…" : "示例海报已缓存。"}</p>`,
       "materials",
     );
-  const main =
-    fit === 2
-      ? actButton("fit:" + id, "查看判断")
-      : fit === 1
-        ? actButton("evidence:" + id, "核对条件")
-        : actButton("open:" + id, joined ? "查看活动页" : x.entry, true);
+  const handledClaim = id === "coffee" && db.claim > 0;
+  const when = handledClaim
+    ? db.claim === 1
+      ? "已领取 · 等待发放"
+      : db.used.includes("claim")
+        ? "咖啡券已使用"
+        : "咖啡券已到账"
+    : id === "market" && (joined || db.skipped.includes("now"))
+      ? `${joined ? "本场已报名" : "本场已跳过"} · ${db.skipped.includes("next") ? "下场已跳过" : "12/25 10:00 下场开抢"}`
+      : joined && id === "fly"
+        ? "本期已登记"
+        : x.when;
+  const main = handledClaim
+    ? actButton("direct:2:claim", "查看权益")
+    : x.bank === "manual"
+      ? actButton("note:" + id, "编辑笔记")
+      : fit === 2
+        ? actButton("fit:" + id, "查看判断")
+        : fit === 1
+          ? actButton("evidence:" + id, "核对条件")
+          : actButton("open:" + id, joined ? "查看活动页" : x.entry, true);
   let other = canConfirm
     ? action("confirm:" + id, "我已报名")
     : st
@@ -360,92 +373,16 @@ function offerDetail(d, id) {
       : action("track:" + id, "加入跟踪");
   return sectionBody(
     d,
-    `${head}<div class="eyebrow">${x.type}　·　${x.date} ${x.at} 发布 ${db.edits[id] ? tag("已锁定", "muted") : ""}</div><h1>${esc(db.edits[id] || x.value)}</h1><div class="deadline">${icon("clock", 16)} ${x.when} <span>·</span> ${x.pace}</div>${x.change ? `<div class="change">${x.change}</div>` : ""}<section class="matchbox"><div class="flex">${fitPill(fit)}<b class="grow">${db.fit[id] !== undefined ? "手动判断" : x.match}</b>${button("fit:" + id, "调整", "text")}</div><p>${x.why}</p></section>${st ? `<div class="tracklink">${button("direct:1:" + id, icon("track", 16) + (joined ? "本期已报名" : "已跟踪") + icon("right", 12), "text")}${button("reminder:" + id, "提醒 · " + (db.rem[id] || "关"), "text")}</div>` : ""}${heading("活动规则")}${facts}${extras}`,
+    `${head}<div class="eyebrow">${x.type}　·　${x.date} ${x.at} 发布 ${db.edits[id] ? tag("已锁定", "muted") : ""}</div><h1>${esc(db.edits[id] || x.value)}</h1><div class="deadline">${icon("clock", 16)} ${when} <span>·</span> ${x.pace}</div>${x.change ? `<div class="change">${x.change}</div>` : ""}<section class="matchbox"><div class="flex">${fitPill(fit)}<b class="grow">${db.fit[id] !== undefined ? "手动判断" : x.match}</b>${button("fit:" + id, "调整", "text")}</div>${db.fit[id] === undefined ? `<p>${x.why}</p>` : disclosure("原自动判断 · " + fitNames[x.fit], `<p>${x.why}</p>`, "automatic")}</section>${st ? `<div class="tracklink">${button("direct:1:" + id, icon("track", 16) + (joined ? "本期已报名" : "已跟踪") + icon("right", 12), "text")}${button("reminder:" + id, "提醒 · " + (db.rem[id] || "关"), "text")}</div>` : ""}${heading("活动规则")}${facts}${extras}`,
     main + other,
   );
 }
 function actButton(a, t, ext = false) {
   return action(a, t + (ext ? " " + icon("external", 15) : ""), "primary");
 }
-function periodBlock(d, key, t, state, html) {
-  return `<section class="period ${d.part === key ? "focus" : ""}" data-part="${key}"><div class="between"><b>${t}</b>${state}</div>${html}</section>`;
-}
-function trackDetail(d, id) {
-  const x = offers[id];
-  let content = "",
-    status = tag("进行中", "positive");
-  if (id === "market")
-    content = ["now", "next"]
-      .map((k, j) => {
-        let skip = db.skipped.includes(k),
-          done = !j && db.confirmed.includes(id);
-        return periodBlock(
-          d,
-          k,
-          (j ? "12/25" : "12/18") + " 周五场",
-          tag(
-            skip ? "已跳过" : done ? "已报名" : j ? "尚未开放" : "报名中",
-            skip ? "muted" : done ? "positive" : "warm",
-          ),
-          `<p>10:00 开抢 · 12:00 报名截止</p><div class="inlineactions">${skip ? action("resume:" + k, "恢复本场") : done ? "仅确认本场报名，尚未确认达标。" : (j ? "" : actButton("open:" + id, "打开报名页") + action("confirm:" + id, "我已报名")) + button("skip:" + k, "跳过本场", "text")}</div>`,
-        );
-      })
-      .join("");
-  else if (id === "trip")
-    content =
-      periodBlock(
-        d,
-        "current",
-        "12 月期 · 已报名",
-        status,
-        `<h2>${db.quant} / 5 笔</h2><p>截至 12/${db.cutoff} · 每笔满 ¥500 · 12/31 达标截止</p>${db.quant >= 5 ? "<p>个人记录达到目标，等待官方确认。</p>" : ""}${action("progress", "记录进度")}`,
-      ) +
-      periodBlock(
-        d,
-        "old",
-        "11 月期 · 已达标",
-        tag(db.paid ? "已到账" : "待发放", "muted"),
-        `<h3>2 次接送机资格</h3><p>${db.paid ? "已确认发放，可在卡包查看。" : "预计 12/20 发放 · 正常等待，不是最晚承诺日。"}</p>${db.paid ? action("direct:2:transfer", "查看权益") : action("paid", "确认已到账")}`,
-      ) +
-      disclosure("12 月进度记录", db.progressLog.map((s) => `<p>${s}</p>`).join(""), "logs");
-  else if (id === "coffee")
-    content = periodBlock(
-      d,
-      "claim",
-      "12 月期",
-      tag(["待领取", "待发放", "已到账"][db.claim], "blue"),
-      `<p>${benefit("claim").desc}</p>${action("direct:2:claim", "查看卡包记录")}`,
-    );
-  else
-    content = periodBlock(
-      d,
-      "current",
-      x.period,
-      tag(
-        phase(id)
-          .map((n) => phases[n])
-          .join(" · "),
-        "blue",
-      ),
-      `<p>${x.rule}</p><p>${x.when}</p>`,
-    );
-  return sectionBody(
-    d,
-    recHeader(x, tool("dots", "trackMenu:" + id, "跟踪操作")) +
-      `<h1>${x.name}</h1><p>${esc(db.edits[id] || x.value)} · ${x.pace}</p>${content}<p class="fine">${x.limit}</p>`,
-    action("direct:0:" + id, "查看原活动") +
-      (id === "coffee"
-        ? action("direct:2:claim", "查看权益")
-        : action(
-            "reminder:" + id,
-            icon("bell", 17) + "提醒 · " + (db.rem[id] || "关"),
-            db.rem[id] && db.rem[id] !== "关" ? "primary" : "neutral",
-          )),
-  );
-}
 function benefitDetail(d, id) {
+  if (["miles", "session"].includes(id)) return airlineDetail(d, id);
   let x = benefit(id),
-    stale = id === "session",
     actions = "",
     info = "",
     unit = x.type;
@@ -461,23 +398,14 @@ function benefitDetail(d, id) {
       heading("最近变动", button("ledger", "全部流水 " + icon("right", 13), "text")) +
       `<p>${db.ledger[0]}</p>`;
     actions = action("calibrate:pool", "校准余额") + (db.pool ? actButton("use", "记录使用") : "");
-  } else if (id === "miles" || stale) {
-    unit = stale ? "上次确认余额" : db.calibrated ? "手动校准" : "可用里程";
-    info = stale
-      ? '<div class="callout">登录已失效。请在 Mac 续签，不代表余额为零。</div>'
-      : '<div class="callout">' +
-        (db.calibrated ? "上次官方批次待复核。" : "本月到期的是其中 1,200 里。") +
-        "</div>";
-    info +=
-      kv("会员等级", stale ? "普卡" : "银卡") +
-      kv("定级里程", stale ? "未知" : "18,400 里") +
-      kv("定级航段", stale ? "未知" : "12.5 航段") +
-      kv("官方刷新", stale ? "12/10 08:15" : "12/18 08:40") +
-      heading("官方到期批次") +
-      (stale ? "尚未获取" : kv("12/31", "1,200 里") + kv("次年 03/31", "2,600 里"));
+  } else if (id === "transfer") {
+    info = kv("获得资格", "11 月出行达标礼") + kv("当前状态", x.desc) + kv("时间", x.when);
     actions =
-      (!stale ? action("calibrate:miles", "校准里程") : "") +
-      (!d.phone ? actButton("air", stale ? "续签账户" : "刷新里程") : action("health", "查看状态"));
+      db.transfer === 0
+        ? actButton("transferClaim:transfer", "我已领取")
+        : db.transfer === 1
+          ? actButton("transferGrant:transfer", "确认已到账")
+          : action("direct:1:trip:old", "查看上期记录");
   } else if (id === "claim" && db.claim < 2) {
     info =
       kv("当前状态", x.desc) +
@@ -505,7 +433,9 @@ function benefitDetail(d, id) {
       kv("有效期", esc(x.when)) +
       kv("使用条件", esc(x.desc)) +
       kv("依据", x.id === "member" ? "12/10 手动确认" : "个人权益记录");
-  if (id !== "pool")
+  if (x.photo) info += kv("附件", "已附 1 张示例照片");
+  if (!x.owners.length) info += kv("归属", "独立权益 · 未关联卡片");
+  else if (id !== "pool")
     info +=
       heading("归属") +
       x.owners
@@ -515,7 +445,7 @@ function benefitDetail(d, id) {
             : "<p>手动添加 · 未关联卡片</p>",
         )
         .join("");
-  if ((x.status === 1 && x.rank < 100) || x.status === 2)
+  if ([1, 2].includes(x.status) && x.rank < 100)
     info += button(
       "mute:" + id,
       icon("bell", 15) + (db.mute.includes(id) ? "恢复此项提醒" : "静音此项提醒"),
@@ -542,15 +472,14 @@ function drawDevice(d) {
       ? discoverList(d, d.expanded)
       : d.space === 1
         ? d.mode
-          ? calendarEvents()
-              .filter(
-                (e) =>
-                  e[0] === d.day && hasOrg(offers[e[1]], d.org) && matches(matchText(offers[e[1]]), d.query),
-              )
+          ? calendarEvents(d)
+              .filter((e) => e[0] === d.day)
               .map((e) => e[1])
           : trackList(d)
         : walletList(d).map((x) => x.id);
-  if (!listIds.includes(d.selected) && !d.detail) d.selected = listIds[0] || "";
+  if (d.space === 2 && !d.detail && !listIds.includes(d.selected))
+    d.selected = firstWalletItem(d, walletList(d)) || "";
+  if (d.space !== 2 && !listIds.includes(d.selected) && !d.detail) d.selected = listIds[0] || "";
   if (d.detail && ((d.space === 2 && !benefit(d.selected)) || (d.space !== 2 && !offers[d.selected]))) {
     d.detail = false;
     d.selected = listIds[0] || "";
@@ -590,6 +519,9 @@ function drawDevice(d) {
     for (const detail of $$("details", root)) detail.open = oldSections.includes(detail.dataset.section);
     $(".article", root).scrollTop = oldTop;
   }
+  if (d.articleScroll && $(".article", root)) {
+    $(".article", root).scrollTop = d.articleScroll;
+    d.articleScroll = 0;
+  }
   root.dataset.key = key();
-  if (d.sheet) showSheet(d);
 }

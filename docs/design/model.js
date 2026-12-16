@@ -25,6 +25,7 @@ const time = "12 月 18 日 · 星期五";
 const spaces = ["发现", "跟踪", "卡包"];
 const spaceIcons = ["discover", "track", "wallet"];
 const issuers = {
+  bob: "北京银行",
   cmb: "招商银行",
   ccb: "建设银行",
   bankcomm: "交通银行",
@@ -43,7 +44,6 @@ const groups = [
   ["支付平台", "wechatpay", "alipay", "cloudquickpass", "applepay", "alipayhk", "jdpay"],
   ["我的航司", "cathaypacific", "airchina"],
 ];
-issuers.bob = "北京银行";
 const images = Object.fromEntries(
   Object.keys(issuers)
     .filter((k) => k !== "alipayhk")
@@ -91,7 +91,13 @@ const offers = {
     term: "每周五 10:00–12:00，至 12/31",
     entry: "打开报名页",
     source: "官方活动页",
-    quote: "活动期内每周五须先报名，当日指定超市首笔线下消费满 200 元返 10%，每次最高 30 元。",
+    passages: [
+      "限指定超市，持白金主卡参与。",
+      "活动至 12 月 31 日，每周五 10:00 至 12:00 报名。",
+      "每周五须先报名，当日首笔线下消费满 200 元。",
+      "每周一次，每月最多四次，不含礼品卡、储值和线上订单。",
+      "次月返实付金额的 10%，每次最高 30 元。",
+    ],
     community: "有会员反馈部分门店名额已满。不能据此判断你的报名结果。",
     manual: true,
   },
@@ -357,11 +363,40 @@ for (const [i, id] of receiptCandidates.entries()) {
   };
 }
 issuers.other = "城市文化中心";
+// Keep the original wording separate from personal edits in search results.
+offers.winterFlight = {
+  bank: "airchina",
+  name: "冬季出行加赠",
+  value: "指定航线加赠 50% 里程，最高 3,000 里",
+  type: "积分里程",
+  date: "12/17",
+  at: "10:00",
+  cond: "北京出发 · 需提前登记",
+  fit: 0,
+  match: "凤凰知音会员",
+  why: "已关联凤凰知音账户，请核实航线与舱位。",
+  when: "12/28 登记截止",
+  pace: "每人 1 次",
+  period: "冬季活动",
+  rule: "12 月登记，次年 1 月搭乘指定航班。",
+  limit: "限北京出发的指定航班，不含奖励机票。",
+  reward: "按实际飞行里程加赠 50%，每人最高 3,000 里。",
+  term: "12/18–12/28 登记",
+  entry: "打开登记页",
+  source: "官方活动页 · 示例",
+  quote: "12 月 18 日至 28 日登记后，次年 1 月搭乘北京出发的指定航班，按飞行里程加赠 50%，最高 3,000 里。",
+  manual: true,
+};
+for (const [id, offer] of Object.entries(offers)) {
+  offer.id = id;
+  if (offer.passages) offer.quote = offer.passages.join("");
+}
 const initialOrder = [
   "market",
   "dining",
   "fly",
   "trip",
+  "winterFlight",
   "ride",
   "coffee",
   "fuel",
@@ -388,6 +423,9 @@ const initial = () => ({
   fit: {},
   edits: {},
   cards: structuredClone(baseCards),
+  stopped: [],
+  transfer: 0,
+  airMode: "rolling",
   tracked: ["coffee", "trip", "market"],
   confirmed: ["trip"],
   skipped: [],
@@ -426,7 +464,16 @@ const session = (phone) => ({
   facets: {},
   filter: [],
   mode: 0,
+  month: 0,
   day: 18,
+  metric: 0,
+  airKey: "",
+  airDate: "",
+  panels: [],
+  term: "",
+  articleScroll: 0,
+  tall: false,
+  deferArrival: false,
   wallet: 0,
   status: 0,
   selected: "market",
@@ -455,8 +502,7 @@ let db = initial(),
   contrast = false,
   larger = false,
   current = mac,
-  rollback,
-  toastTimer,
+  detached,
   seq = 0;
 const orgName = (x) => issuers[x.bank] + (x.other ? " × " + issuers[x.other] : "");
 const fitOf = (id) => db.fit[id] ?? offers[id].fit;
@@ -467,7 +513,18 @@ const live = (id) => !db.trash.includes(id);
 const hidden = (id) => !live(id) || db.hidden.includes(id);
 const isTrack = (id) => db.tracked.includes(id);
 const matchText = (x) =>
-  [x.name, x.value, x.cond, x.type, x.bank, x.other, orgName(x), aliases[x.bank], x.match, x.alias]
+  [
+    x.name,
+    db.edits[x.id] || x.value,
+    x.cond,
+    x.type,
+    x.bank,
+    x.other,
+    orgName(x),
+    aliases[x.bank],
+    x.match,
+    x.alias,
+  ]
     .join(" ")
     .toLowerCase();
 const matches = (s, q) =>
@@ -477,7 +534,21 @@ const matches = (s, q) =>
     .split(/\s+/)
     .every((t) => s.toLowerCase().includes(t));
 const dimensions = {
-  banks: ["机构", ["cmb", "ccb", "bankcomm", "icbc", "cathaypacific", "wechatpay", "cloudquickpass", "bob"]],
+  banks: [
+    "机构",
+    [
+      "cmb",
+      "ccb",
+      "bankcomm",
+      "icbc",
+      "cathaypacific",
+      "airchina",
+      "wechatpay",
+      "cloudquickpass",
+      "alipay",
+      "bob",
+    ],
+  ],
   types: ["类别", ["直接满减", "定时抢购", "达标挑战", "积分里程", "办卡礼"]],
   cards: ["匹配卡片", ["经典白金卡", "航空联名卡", "标准白金卡", "龙卡白金卡"]],
   regions: ["活动地区", ["上海", "北京"]],
@@ -497,6 +568,7 @@ function discoverList(d, expanded = false) {
   const result = db.order.filter((id) => {
     const x = offers[id];
     return (
+      !(d.deferArrival && id === "cinema") &&
       !hidden(id) &&
       !x.unrelated &&
       facetMatch(x, id, d.facets) &&
@@ -510,49 +582,6 @@ function discoverList(d, expanded = false) {
   return d.byOrg
     ? result.sort((a, b) => issuers[offers[a].bank].localeCompare(issuers[offers[b].bank], "zh"))
     : result;
-}
-const phases = ["待报名", "进行中", "待领取", "待发放", "历史"];
-function phase(id) {
-  if (id === "trip") return [1, db.paid ? 4 : 3];
-  if (id === "coffee") return [[2], [3], [4]][db.claim];
-  if (id === "market") {
-    const active =
-      !db.skipped.includes("next") || (!db.confirmed.includes(id) && !db.skipped.includes("now"));
-    return [
-      ...(active ? [0] : []),
-      ...(db.confirmed.includes(id) ? [1] : []),
-      ...(!active && !db.confirmed.includes(id) ? [4] : []),
-    ];
-  }
-  return offers[id].manual && !db.confirmed.includes(id) && !db.skipped.includes(id) ? [0] : [1];
-}
-function trackList(d) {
-  return db.tracked.filter(
-    (id) =>
-      live(id) &&
-      hasOrg(offers[id], d.org) &&
-      (!d.filter.length || d.filter.some((f) => phase(id).includes(f))) &&
-      matches(matchText(offers[id]), d.query),
-  );
-}
-function calendarEvents() {
-  const events = [];
-  if (isTrack("market")) {
-    if (!db.skipped.includes("now") && !db.confirmed.includes("market"))
-      events.push([18, "market", "本场报名", "now"]);
-    if (!db.skipped.includes("next")) events.push([25, "market", "下场开抢", "next"]);
-  }
-  if (isTrack("coffee") && !db.claim) events.push([19, "coffee", "领取截止", "claim"]);
-  if (isTrack("trip")) {
-    if (!db.paid) events.push([20, "trip", "预计发放", "old"]);
-    events.push([31, "trip", "达标截止", "current"]);
-  }
-  for (const id of db.tracked)
-    if (!["market", "trip", "coffee"].includes(id)) {
-      const m = offers[id].when.match(/^12\/(\d+)/);
-      if (m && !db.confirmed.includes(id)) events.push([+m[1], id, "截止", "current"]);
-    }
-  return events.filter((e) => live(e[1]));
 }
 const states = ["当前", "可用", "待领取", "待发放", "已使用", "已过期"];
 function benefits() {
@@ -608,30 +637,23 @@ function benefits() {
       desc: ["仅有资格，尚未领取", "已领取，尚未确认到账", "已到账 · 尾号 6201"][db.claim],
       code: db.claim === 2 ? "RF-DEMO-6201" : "",
     },
-    {
-      id: "miles",
-      bank: "cathaypacific",
-      owners: ["cx"],
-      name: "亚洲万里通",
-      type: "航司账户",
-      value: number(db.miles) + " 里",
-      when: db.calibrated ? "官方批次待复核" : "12/31 有 1,200 里到期",
-      rank: db.calibrated ? 650 : 13,
-      status: 1,
-      desc: "银卡 · " + (db.calibrated ? "手动校准" : "官方余额"),
-    },
-    {
-      id: "session",
-      bank: "airchina",
-      owners: ["ca"],
-      name: "凤凰知音",
-      type: "航司账户",
-      value: "12,380 里",
-      when: "待续签",
-      rank: 650,
-      status: 6,
-      desc: "上次确认 12/10 · 不是当前余额",
-    },
+    ...airlineBenefits(),
+    ...(db.paid
+      ? [
+          {
+            id: "transfer",
+            bank: "cmb",
+            owners: ["classic", "air"],
+            name: "11 月接送机服务",
+            type: db.transfer === 2 ? "服务权益" : "领取资格",
+            desc: ["上期奖励 · 两卡共享", "已领取 · 等待发放", "两卡共享 · 已到账"][db.transfer],
+            value: "2 次",
+            status: [2, 3, 1][db.transfer],
+            when: ["领取日期待核实", "发放日期未公布", "有效期待核实"][db.transfer],
+            rank: db.transfer === 1 ? 600 : 620,
+          },
+        ]
+      : []),
     {
       id: "member",
       bank: "bankcomm",
@@ -682,7 +704,7 @@ function walletList(d) {
     .sort((a, b) => a.rank - b.rank);
 }
 function pending(d) {
-  if (scenario === "quiet" || db.empty) return [];
+  if (db.empty) return [];
   const result = [];
   if (!d.phone && db.receipts)
     result.push([0, "cmb", "报名回执归属待确认", "2 个候选 · 12 月期", "bind", "核对"]);
@@ -699,12 +721,33 @@ function pending(d) {
       "direct:2:pool",
       "查看",
     ]);
-  if (isTrack("market") && !db.confirmed.includes("market") && !db.skipped.includes("now") && live("market"))
+  result.push(...airlinePending(d));
+  if (
+    isTrack("market") &&
+    fitOf("market") === 0 &&
+    !db.confirmed.includes("market") &&
+    !db.skipped.includes("now") &&
+    live("market")
+  )
     result.push([2, "bankcomm", "周五超市返现", "今天 12:00 报名截止", "direct:1:market:now", "本场"]);
-  if (isTrack("market") && !db.skipped.includes("next") && live("market"))
+  if (isTrack("market") && fitOf("market") === 0 && !db.skipped.includes("next") && live("market"))
     result.push([2, "bankcomm", "周五超市返现", "12/25 10:00 开抢", "direct:1:market:next", "下场"]);
-  if (isTrack("fly") && !db.confirmed.includes("fly") && live("fly"))
+  if (
+    isTrack("fly") &&
+    !db.skipped.includes("fly") &&
+    fitOf("fly") === 0 &&
+    !db.confirmed.includes("fly") &&
+    live("fly")
+  )
     result.push([2, "cathaypacific", "冬季飞行加赠", "12/22 登记截止", "direct:1:fly", "查看"]);
+  if (
+    isTrack("fly") &&
+    !db.skipped.includes("fly") &&
+    fitOf("fly") === 1 &&
+    !db.confirmed.includes("fly") &&
+    live("fly")
+  )
+    result.push([3, "cathaypacific", "冬季飞行加赠", "需核对邀请 · 尚无报名任务", "direct:0:fly", "核对"]);
   if (isTrack("trip") && live("trip"))
     result.push([
       3,

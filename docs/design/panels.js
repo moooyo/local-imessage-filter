@@ -26,7 +26,7 @@ const input = (id, label, value = "", placeholder = "", type = "text") =>
   `<label class="input">${label}<input id="${id}" type="${type}" value="${esc(value)}" placeholder="${placeholder}" autocomplete="off"></label>`;
 const primary = (a, t) => action(a, t, "primary");
 const saveBar = (a, t = "保存") =>
-  `<div class="savebar">${button("close", "取消", "neutral")}${primary(a, t)}</div>`;
+  `<div class="savebar">${button("panelBack", "取消", "neutral")}${primary(a, t)}</div>`;
 const navAdd = ["优惠", "跟踪", "权益", "卡片", "账户 / 会籍"];
 function searchResults(d, q, global) {
   const result = (space, id, label, desc, k) =>
@@ -46,6 +46,7 @@ function searchResults(d, q, global) {
               issuers[x.bank],
               aliases[x.bank],
               x.owners.map(cardName).join(" "),
+              x.type,
             ].join(" "),
             q,
           ),
@@ -76,12 +77,26 @@ function searchResults(d, q, global) {
   if ((global || d.space === 1) && track.length)
     html +=
       heading("跟踪") +
-      stack(track.map((id) => result(1, id, offers[id].name, offers[id].period, offers[id].bank)).join(""));
+      stack(
+        track
+          .map((id) =>
+            result(
+              1,
+              id,
+              offers[id].name,
+              db.stopped.includes(id) ? "已停止 · " + offers[id].period : offers[id].period,
+              offers[id].bank,
+            ),
+          )
+          .join(""),
+      );
   if ((global || d.space === 2) && items.length)
     html +=
       heading("卡包 · 权益") + stack(items.map((x) => result(2, x.id, x.name, x.value, x.bank)).join(""));
-  const cards = Object.keys(db.cards).filter((k) =>
-    matches([cardName(k), issuers[db.cards[k][0]], aliases[db.cards[k][0]], db.cards[k][0]].join(" "), q),
+  const cards = Object.keys(db.cards).filter(
+    (k) =>
+      (global || !d.org || db.cards[k][0] === d.org) &&
+      matches([cardName(k), issuers[db.cards[k][0]], aliases[db.cards[k][0]], db.cards[k][0]].join(" "), q),
   );
   if ((global || d.space === 2) && cards.length)
     html +=
@@ -91,13 +106,13 @@ function searchResults(d, q, global) {
           .map((k) => menu("card:" + k, logo(db.cards[k][0]), esc(cardName(k)), issuers[db.cards[k][0]]))
           .join(""),
       );
-  return html || blank("没有匹配结果", "换个关键词或切到全局。");
+  return html || blank("没有匹配结果", global ? "试试其他关键词。" : "换个关键词或切到全局。");
 }
 function pendingSheet(d) {
   let all = pending(d);
   if (!all.length) return blank("现在没有待办", "临近的权益和已跟踪场次会在这里出现。");
   return (
-    ["待确认", "临期权益", "报名与开抢", "进行中 · 不计入角标"]
+    ["待确认", "临期权益", "报名与开抢", "进度与资格 · 不计入角标"]
       .map((title, j) => {
         const rows = all.filter((x) => x[0] === j);
         return rows.length
@@ -113,22 +128,6 @@ function pendingSheet(d) {
       })
       .join("") + helpText("角标只计算行动项。关闭提醒或静音，不会移除待办。")
   );
-}
-function reminderSheet(d, id) {
-  let x = offers[id],
-    level = db.rem[id] || "关",
-    levels = id === "market" ? ["关", "开", "必抢"] : ["关", "开"];
-  const plan = db.personal[id]
-    ? `我的提醒 · ${esc(db.personal[id].replace("T", " "))}`
-    : x.bank === "manual"
-      ? "暂无官方时间，暂不安排自动提醒。"
-      : id === "market"
-        ? "12/25 09:50 · 下场开抢前 10 分钟"
-        : x.when.includes(":")
-          ? "截止前 1 天、1 小时"
-          : "仅日期 · 提前 1 个自然日，白天提醒";
-  const available = id === "market" ? !db.skipped.includes("next") : true;
-  return `<h3>${x.name}</h3>${helpText(x.period + " · " + x.when)}${available ? segment("level", levels, Math.max(0, levels.indexOf(level))) : helpText("本期没有剩余场次。")}${available && level !== "关" ? `<div class="callout">${plan}<br>${level === "必抢" ? "Mac 和 iPhone 各自安排" : `主设备 · ${["自动", "iPhone", "Mac", "两端"][db.primary]}`}</div>` : ""}${d.phone ? input("personal", "我的提醒时间（独立于官方规则）", db.personal[id] || "", "", "datetime-local") + helpText("离线也能先保存。同步计划到达后，同一动作不重复提醒。") + primary("personal:" + id, "保存个人时间") : ""}${helpText("示例仅预览安排。普通夜间开抢如来不及顺延，事先已知时在免打扰前提醒一次。")}`;
 }
 function settings(d) {
   return (
@@ -158,8 +157,14 @@ function health(d) {
           scenario === "model" ? "离线" : db.paused ? "暂停" : "就绪",
           scenario === "model" || db.paused,
         ) +
-        kv("实时采集", scenario === "permission" ? "等待授权" : "10:03 已读取") +
-        kv("历史扫描", scenario === "scan" ? "短信 126 / 480 · 海报 8 / 32" : "已完成")
+        kv(
+          "实时采集",
+          scenario === "empty" ? "待配置" : scenario === "permission" ? "等待授权" : "10:03 已读取",
+        ) +
+        kv(
+          "历史扫描",
+          scenario === "empty" ? "尚未开始" : scenario === "scan" ? "短信 126 / 480 · 海报 8 / 32" : "已完成",
+        )
       : "") +
     status(
       "同步",
@@ -167,9 +172,9 @@ function health(d) {
       scenario === "sync" || d.offline,
     ) +
     kv("最近同步", "09:40") +
-    kv("待上传", d.offline ? "2 项" : "0 项") +
+    kv("待上传", pendingEdits(d) + " 项") +
     (d.phone
-      ? action("sync", "缓存与同步")
+      ? (d.offline ? action("reconnect", "模拟恢复联网") : "") + action("sync", "缓存与同步")
       : stack(
           line("pause", "clock", db.paused ? "继续识别" : "暂停识别", "短信采集不受影响") +
             line("sources", "gear", "检查权限与模型") +
@@ -186,6 +191,19 @@ function sheetData(d) {
     card = db.cards[id];
   const form = (caption, html, save, label) => [caption, html + saveBar(save, label)];
   switch (d.sheet) {
+    case "unavailable":
+      return [
+        "无法打开原记录",
+        helpText("原记录已删除或不在当前跟踪中。不会改选其他活动。") +
+          (db.trash.includes(id) ? action("trash", "查看回收站") : action("close", "返回")),
+      ];
+    case "original":
+      return [
+        "原活动 · 已隐藏",
+        `<h3>${esc(x.name)}</h3><p>${esc(db.edits[id] || x.value)}</p><p>${x.rule}</p><blockquote>${x.quote}</blockquote>` +
+          helpText("只读查看不会重新加入发现。") +
+          action("hidden", "管理已隐藏活动"),
+      ];
     case "pending":
       return ["待办汇总", pendingSheet(d)];
     case "bind":
@@ -262,7 +280,7 @@ function sheetData(d) {
       ];
     case "offerMenu":
       return [
-        x.name,
+        esc(x.name),
         stack(
           line("note:" + id, "edit", "我的笔记") +
             line("edit:" + id, "lock", "修改收益与锁定字段") +
@@ -279,7 +297,7 @@ function sheetData(d) {
     case "summary":
       return [
         "按需总结",
-        `<h3>${x.name}</h3><p>${x.rule}${x.limit}</p>` +
+        `<h3>${esc(x.name)}</h3><p>${x.rule}${x.limit}</p>` +
           helpText("示例摘要，未调用模型。仅辅助阅读，不是官方依据。") +
           button("evidence:" + id, "核对原文", "text"),
       ];
@@ -292,6 +310,8 @@ function sheetData(d) {
         ) + helpText("正式应用在写入前展示差异，未确定归属的个人事实需要单独核对。"),
       ];
     case "poster":
+      if (d.offline || scenario === "scan")
+        return ["活动海报", helpText(d.offline ? "原图未缓存，联网后查看。" : "海报正在加载…")];
       return [
         "海报 · 报名入口",
         `<div class="posterFrame"><div class="posterImage"><img src="${poster}" alt="示例加油礼活动海报，报名二维码在下方"><span></span></div></div>` +
@@ -301,13 +321,13 @@ function sheetData(d) {
     case "evidence":
       return [
         "原文与依据",
-        `<h3>${x.source}</h3><small>${orgName(x)} · ${x.change ? "12/16" : x.date}</small><blockquote>${x.quote}</blockquote>${id === "fuel" ? button("poster:fuel", "查看原图与报名码", "text") : ""}${x.community ? heading("社区反馈 · 非官方") + `<p>${x.community}</p>` : ""}` +
+        `<h3>${x.source}</h3><small>${orgName(x)} · ${x.change ? "12/16" : x.date}</small><blockquote>${x.quote}</blockquote>${id !== "fuel" ? "" : d.offline ? helpText("原图未缓存，联网后查看。") : scenario === "scan" ? helpText("海报正在加载…") : button("poster:fuel", "查看原图与报名码", "text")}${x.community ? heading("社区反馈 · 非官方") + `<p>${x.community}</p>` : ""}` +
           helpText("本页使用虚构的原文片段，不代表真实活动。"),
       ];
     case "open":
       return [
         d.offline ? "需要网络" : "打开官方入口",
-        `<h3>${x.name}</h3>` +
+        `<h3>${esc(x.name)}</h3>` +
           helpText(
             d.offline
               ? "外部页面暂时不可用，已缓存的规则仍可查看。"
@@ -318,7 +338,7 @@ function sheetData(d) {
     case "fit":
       return [
         "我的资格",
-        `<p>${x.why}</p>` +
+        `<p>${db.fit[id] === undefined ? "" : "原自动判断："}${x.why}</p>` +
           selectMenu(
             "override",
             ["自动判断 · " + fitNames[x.fit], "手动标为适用", "手动标为不适用"],
@@ -352,7 +372,7 @@ function sheetData(d) {
           ? stack(
               ids
                 .map((k) =>
-                  menu("restore:" + k, logo(offers[k].bank), offers[k].name, "", tag("恢复", "blue")),
+                  menu("restore:" + k, logo(offers[k].bank), esc(offers[k].name), "", tag("恢复", "blue")),
                 )
                 .join(""),
             )
@@ -362,16 +382,18 @@ function sheetData(d) {
     case "delete":
       return form(
         "移入回收站？",
-        helpText(x.name + " · 独立权益不随活动删除。可在 30 天内恢复。"),
+        helpText(esc(x.name) + " · 独立权益不随活动删除。可在 30 天内恢复。"),
         "deleteYes",
         "移入回收站",
       );
     case "trackMenu":
       return [
-        x.name,
+        esc(x.name),
         stack(
-          line("reminder:" + id, "bell", "设置提醒") +
-            line("stop:" + id, "close", "停止跟踪", "结束未来安排，不删除已获得权益"),
+          db.stopped.includes(id)
+            ? line("track:" + id, "track", "重新加入跟踪", "只安排本期后续场次，默认关闭提醒")
+            : line("reminder:" + id, "bell", "设置提醒") +
+                line("stop:" + id, "close", "停止跟踪", "结束未来安排，不删除已获得权益"),
         ),
       ];
     case "stop":
@@ -386,7 +408,7 @@ function sheetData(d) {
     case "confirm":
       return form(
         "已在官方渠道报名成功？",
-        `<h3>${x.name} · ${x.period}</h3>` +
+        `<h3>${esc(x.name)} · ${x.period}</h3>` +
           helpText(
             id === "market"
               ? "只记录这一场，不代你报名。下周仍需单独报名。"
@@ -409,6 +431,20 @@ function sheetData(d) {
         "11 月期 · 确认到账？",
         helpText("仅确认上期 2 次接送机资格已到账，不改变本月进度。"),
         "paidYes",
+        "确认到账",
+      );
+    case "transferClaim":
+      return form(
+        "已领取接送机资格？",
+        helpText("仅记录领取，不代表服务已到账。"),
+        "transferClaimYes",
+        "确认领取",
+      );
+    case "transferGrant":
+      return form(
+        "接送机服务已到账？",
+        helpText("确认 11 月奖励的两次共享服务已实际发放。"),
+        "transferGrantYes",
         "确认到账",
       );
     case "claim":
@@ -459,9 +495,10 @@ function sheetData(d) {
           helpText("两张卡共用一份流水，不自动重置或结转。"),
       ];
     case "card":
+      if (!card) return ["资料不可用", helpText("这项资料尚未录入。") + action("add", "手动新建")];
       return form(
         "资料 · " + issuers[card[0]],
-        `<h3>${esc(card[1])}</h3>${kv("类型", card[3])}${input("tail", "尾号（可选）", card[2])}${input("region", "地区", card[4])}${id === "air" ? button("card:cx", "关联会籍 · 亚洲万里通 ›", "text") : ""}${id === "cx" ? button("card:air", "关联卡片 · 航空联名卡 ›", "text") : ""}` +
+        `<h3>${esc(card[1])}</h3>${kv("类型", card[3])}${input("tail", card[3].includes("账户") ? "会员号 / 账号尾号（选填）" : "尾号（可选）", card[2])}${input("region", "地区", card[4])}${id === "air" ? button("card:cx", "关联会籍 · 亚洲万里通 ›", "text") : ""}${id === "cx" ? button("card:air", "关联卡片 · 航空联名卡 ›", "text") : ""}` +
           helpText("编辑资料只重算资格，不复制或清空权益。") +
           button("impact:" + id, "查看换卡或停用影响", "text"),
         "cardSave",
@@ -511,9 +548,10 @@ function sheetData(d) {
         input("title", "名称", "", "请输入示例名称") +
           (+id > 2
             ? `<label class="input">机构<select id="issuer">${Object.entries(issuers)
-                .filter(([k]) => k !== "other")
+                .filter(([k]) => k !== "other" && k !== "manual")
                 .map(([k, v]) => `<option value="${k}">${v}</option>`)
-                .join("")}</select></label>` + input("tail", "尾号（选填）")
+                .join("")}</select></label>` +
+              input("tail", +id === 4 ? "会员号 / 账号尾号（选填）" : "尾号（选填）")
             : input("desc", "说明（选填）", "", "条件、期限或笔记")) +
           (d.phone && +id < 3
             ? `<div class="inlineactions">${action("camera", icon("camera") + " 拍照")}${action("camera", "选取照片")}</div><p id="attached" class="fine">仅模拟附图，不读取相册。</p>`
@@ -538,7 +576,8 @@ function sheetData(d) {
           ),
         ) +
           kv("最近同步", "今天 09:40") +
-          kv("待上传", d.offline ? "2 项" : "0 项") +
+          kv("待上传", pendingEdits(d) + " 项") +
+          (d.phone && d.offline ? action("reconnect", "模拟恢复联网") : "") +
           (d.phone ? action("cache", "清理本机缓存") : "") +
           helpText("不会删除未上传的凭证、Mac 原件或云端资料。"),
       ];
@@ -549,7 +588,7 @@ function sheetData(d) {
           selectMenu("primary", ["自动 · 配对后优先 iPhone", "iPhone", "Mac", "两端"], db.primary) +
           stack(line("quiet", "moon", "免打扰", db.quiet ? "23:00–08:00 · 已开启" : "已关闭")) +
           helpText(
-            "卡包到期提前 7 天和 1 天。跟踪默认不通知；开启后，截止提前 1 天、1 小时，开抢提前 10 分钟。纯日期不安排小时提醒。只有已过官方最晚期限的未发奖励才在次日及首次复查 7 天后复查，确认后取消。",
+            "卡包到期提前 7 天和 1 天。定级里程与航段按同账户同日合并，提前 7 天、1 天提醒；兑换到期单独安排。跟踪默认不通知；开启后，截止提前 1 天、1 小时，开抢提前 10 分钟。纯日期不安排小时提醒。只有已过官方最晚期限的未发奖励才在次日及首次复查 7 天后复查，确认后取消。",
           ),
       ];
     case "sources":
@@ -584,10 +623,11 @@ function sheetData(d) {
     case "importCards":
       return form(
         "核对卡片",
-        stack(line("card:classic", "cards", "经典白金卡 · 6031", "已有记录 · 不重复新增")) +
-          helpText("示例仅演示相同产品核对。不能仅凭尾号合并。"),
-        "close",
-        "完成核对",
+        (db.cards.classic
+          ? stack(line("card:classic", "cards", esc(cardName("classic")), "已有记录 · 不重复新增"))
+          : kv("新增卡片", "经典白金卡 · 6031")) + helpText("确认机构、卡种与主副卡信息；不能仅凭尾号合并。"),
+        db.cards.classic ? "close" : "importClassic",
+        db.cards.classic ? "完成核对" : "确认录入",
       );
     case "reprocess":
       return form(
@@ -595,10 +635,11 @@ function sheetData(d) {
         helpText("按活动或日期范围重算。先核对变化，保留手动锁定内容。") +
           input("startDate", "开始日期", "2026-12-12", "", "date") +
           input("endDate", "结束日期", "2026-12-18", "", "date") +
-          (x ? button("diff", "仅分析当前活动", "text") : ""),
+          (x ? button("diffOne", "仅分析当前活动", "text") : ""),
         "diff",
         "预览差异",
       );
+    case "diffOne":
     case "diff":
       return [
         "核对示例差异",
@@ -635,18 +676,26 @@ function sheetData(d) {
 }
 function showSheet(d) {
   const root = d.phone ? $("#phone") : $("#mac");
-  $(".overlay", root)?.remove();
-  if (!d.sheet) return;
+  const prior = $(".overlay", root);
+  const retained = !!prior;
+  if (!d.sheet) {
+    prior?.remove();
+    return;
+  }
+  if (isAccountPanel(d.sheet)) {
+    if (prior && !$(".memberPanel", prior)) prior.remove();
+    showAirPanel(d);
+    focusPanel(d, retained);
+    return;
+  }
+  prior?.remove();
   const [title, body] = sheetData(d);
   const pop = ["pending", "menubar", "more", "add", "offerMenu", "trackMenu"].includes(d.sheet);
   root.insertAdjacentHTML(
     "beforeend",
-    `<div class="overlay ${pop ? "popover" : ""}"><section role="dialog" aria-label="${esc(title)}" class="sheet ${d.sheet} ${d.tall ? "tall" : ""}">${d.phone ? button("tall", "<span></span>", "grab", "展开或收起面板") : ""}<div class="sheethead"><h2>${title}</h2>${tool("close", "close", "关闭", 16)}</div><div class="scroll sheetbody">${body}</div></section></div>`,
+    `<div class="overlay ${pop ? "popover" : ""}"><section role="dialog" aria-label="${esc(title)}" class="sheet ${d.sheet} ${d.tall ? "tall" : ""}">${d.phone ? button("tall", "<span></span>", "grab", "展开或收起面板") : ""}<div class="sheethead">${d.panels.length ? tool("left", "panelBack", "返回上一级", 16) : ""}<h2 class="grow">${title}</h2>${tool("close", "close", "关闭", 16)}</div><div class="scroll sheetbody">${body}</div></section></div>`,
   );
-  const q = $("#q", root);
-  if (q) {
-    q.focus({ preventScroll: true });
-    q.setSelectionRange(q.value.length, q.value.length);
-  }
+  $(".overlay", root).dataset.target = d.target;
+  focusPanel(d, retained);
   if (d.sheet === "use") previewDebit(d);
 }

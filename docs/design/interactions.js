@@ -7,54 +7,6 @@ const invalid = (d, msg) => {
   body.insertAdjacentHTML("beforeend", `<p class="error">${msg}</p>`);
   body.scrollTop = body.scrollHeight;
 };
-function remember() {
-  for (const d of [mac, phone]) {
-    let l = $(".listing", rootFor(d));
-    if (l) d.scroll = l.scrollTop;
-  }
-}
-function render() {
-  studio();
-  drawDevice(mac);
-  drawDevice(phone);
-  fit();
-}
-function sheet(d, key, target = "") {
-  d.sheet = key;
-  d.target = target;
-  d.tall = false;
-  if (key === "progress") d.qty = db.quant;
-  if (key === "search") {
-    d.term = d.query;
-    d.global = target === "global";
-  }
-  showSheet(d);
-}
-function close(d) {
-  d.sheet = "";
-  d.tall = false;
-  $(".overlay", rootFor(d))?.remove();
-}
-function notify(d, text, a = "", caption = "撤销") {
-  clearTimeout(toastTimer);
-  $$(".toast").forEach((e) => e.remove());
-  rootFor(d).insertAdjacentHTML(
-    "beforeend",
-    `<div class="toast glass" role="status">${icon("check", 16)}${text}${a ? button(a, caption, "text") : ""}</div>`,
-  );
-  toastTimer = setTimeout(() => {
-    $$(".toast").forEach((e) => e.remove());
-    rollback = null;
-  }, 6500);
-}
-function change(d, fn, msg, after) {
-  rollback = { data: structuredClone(db), mac: structuredClone(mac), phone: structuredClone(phone) };
-  fn();
-  close(d);
-  if (after) after();
-  render();
-  notify(d, msg, "undo");
-}
 function reveal(d) {
   let list = $(".listing", rootFor(d)),
     row = $(".item.selected", rootFor(d));
@@ -65,7 +17,12 @@ function reveal(d) {
   }
 }
 function go(d, n, id = "", org = "", part = "") {
-  const last = { ...d, sheet: "", last: null };
+  const last = {
+    ...d,
+    sheet: d.sheet === "search" ? "search" : "",
+    panels: [],
+    articleScroll: $(".article", rootFor(d))?.scrollTop || 0,
+  };
   Object.assign(d, session(d.phone), {
     last,
     space: n,
@@ -79,10 +36,12 @@ function go(d, n, id = "", org = "", part = "") {
     fold: d.fold,
     offline: d.offline,
     warning: d.warning,
+    deferArrival: d.deferArrival,
+    airKey: d.airKey,
   });
   if (n === 2 && id && [4, 5].includes(benefit(id)?.status)) d.status = benefit(id).status;
   if (n === 0 && id && (offers[id]?.unrelated || hidden(id) || fitOf(id) === 2)) d.detail = true;
-  if (n === 1 && id && part === "old") d.part = "old";
+  if (n === 1 && id && db.stopped.includes(id) && !hasUnsettled(id)) d.filter = [4];
 }
 function back(d) {
   if (d.detail && !d.last?.returnDirect) {
@@ -92,7 +51,7 @@ function back(d) {
   }
   if (d.last) {
     let last = d.last;
-    Object.assign(d, last, { last: null });
+    Object.assign(d, last, { offline: d.offline, warning: d.warning, deferArrival: d.deferArrival });
     return;
   }
   go(d, 0);
@@ -103,20 +62,42 @@ function move(d, n, id, part = "") {
   d.last.returnDirect = true;
 }
 function reset(next = "normal") {
-  clearTimeout(toastTimer);
-  rollback = null;
-  db = initial();
+  for (const d of [mac, phone]) {
+    clearTimeout(notices.get(d));
+    rootFor(d).replaceChildren();
+  }
+  detached = null;
+  db = library = initial();
   scenario = next;
   mac = session(false);
   phone = session(true);
   current = layout === 2 ? phone : mac;
   phone.offline = next === "offline";
+  if (phone.offline) disconnect();
+  if (["rolling", "cycle", "partial", "expired", "collision"].includes(next)) {
+    db.airMode = next;
+    for (const d of [mac, phone]) {
+      go(d, 0, "", "airchina");
+      d.sheet = "validity";
+      d.target = "ca";
+      d.airKey = "ca";
+    }
+  }
   if (next === "setup") {
     mac.sheet = "setup";
     phone.sheet = "setup";
   }
   if (next === "quiet") {
     db.receipts = false;
+    db.airMode = "quiet";
+    db.skipped = ["now", "next"];
+    db.rem.market = "关";
+    db.pool = 0;
+    db.ledger.unshift("12/18 · 已用完");
+    db.used = ["couponA"];
+    db.claim = 2;
+    db.tracked = ["market", "coffee"];
+    db.paid = true;
     mac.sheet = "pending";
     phone.sheet = "pending";
   }
@@ -134,9 +115,30 @@ function reset(next = "normal") {
   }
   render();
 }
+const validPoints = (v) =>
+  Number.isFinite(v) && Math.abs(v * 100 - Math.round(v * 100)) < 1e-6 && (v === 0 || v >= 0.01);
+function highlightEvidence(section, offer, index) {
+  const quote = $("blockquote", section),
+    hint = $(".sourceHint", section);
+  if (!quote || !hint) return;
+  const labels = ["适用条件", "活动时间", "参与方式", "次数与限制", "奖励发放"];
+  const label = labels[index] || "该字段";
+  if (offer.passages?.[index]) {
+    quote.replaceChildren(
+      ...offer.passages.map((sentence, i) => {
+        const line = document.createElement(index === i ? "mark" : "span");
+        line.textContent = sentence;
+        return line;
+      }),
+    );
+    hint.textContent = label + " · 已标出对应原句";
+  } else {
+    hint.textContent = label + " · 未定位到独立原句，请核对整段原文。";
+  }
+}
 function previewDebit(d) {
   let v = Number(field(d, "useQty")),
-    eligible = v > 0 && v <= db.pool && Math.abs(v * 100 - Math.round(v * 100)) < 1e-6;
+    eligible = v > 0 && v <= db.pool && validPoints(v);
   let root = rootFor(d);
   $("#remainder", root).textContent = eligible
     ? `使用后剩余 ${number(db.pool - v)} 点`
@@ -159,7 +161,8 @@ function create(d, id) {
       if (+id <= 1) {
         offers[key] = {
           bank: "manual",
-          name: "手动记录",
+          id: key,
+          name: title,
           value: title,
           type: "手动",
           period: "本期",
@@ -193,13 +196,14 @@ function create(d, id) {
           rank: 700,
           when: "日期待补",
           desc: desc || "手动记录",
+          photo: !!photo,
           status: 1,
         });
       } else db.cards[key] = [issuer, title, tail, +id === 3 ? "银行卡" : "会员账户", "未填写"];
     },
     d.offline ? "已存本机 · 待同步" : "已保存示例",
     () => {
-      if (+id <= 2) move(d, +id, key);
+      if (+id <= 2) go(d, +id, key);
       else {
         go(d, 2);
         d.wallet = 0;
@@ -207,6 +211,7 @@ function create(d, id) {
       }
     },
   );
+  if (+id <= 2) reveal(d);
   if (+id > 2) {
     let l = $(".listing", rootFor(d));
     if (l) l.scrollTop = l.scrollHeight;
@@ -229,6 +234,7 @@ function guide() {
       ["gear", "设置与运行", "同步、提醒、来源和回收站"],
       ["layers", "初次使用", "本地建库与 iCloud 接入"],
       ["camera", "原图定位", "放大合成海报与报名码"],
+      ["globe", "会员账户", "里程、航段、同日合并提醒"],
     ]
       .map(([k, t, u], i) => line("scene:" + i, k, t, u))
       .join(
@@ -238,6 +244,8 @@ function guide() {
 }
 function jump(j) {
   $("#help").close();
+  if (j === 12 && (phone.offline || scenario === "scan")) reset();
+  if (j === 13) return reset("rolling");
   if (j === 11) {
     reset("setup");
     return;
@@ -245,6 +253,9 @@ function jump(j) {
   if (j === 8 && layout === 2) layout = innerWidth < 810 ? 3 : 1;
   if (["setup", "empty", "quiet"].includes(scenario) || (j === 4 && db.used.includes("couponA"))) reset();
   for (const d of [mac, phone]) {
+    d.panels = [];
+    d.sheet = "";
+    d.target = "";
     if (j === 0) go(d, 0);
     if (j === 1) go(d, 1, "trip");
     if (j === 2) {
@@ -283,12 +294,38 @@ function jump(j) {
   render();
 }
 function act(d, command) {
+  current = d;
+  return onDevice(d, () => perform(d, command));
+}
+function perform(d, command) {
   const [a, v, z, part] = command.split(":"),
     n = Number(v),
     id = d.target,
     root = rootFor(d);
   remember();
+  if (d.sheet && !validPanel(d)) {
+    close(d, true);
+    notify(d, "记录已更新，请重新查看");
+    return;
+  }
   switch (a) {
+    case "draft": {
+      sheet(d, "draft", v);
+      if (d.org && +v > 2) $("#issuer", root).value = d.org;
+      return;
+    }
+    case "memberPeek":
+    case "validity": {
+      const key = v || (d.org === "airchina" ? "ca" : "cx");
+      if (a === "memberPeek" && isAccountPanel(d.sheet) && d.target === key) return close(d, true);
+      if (!db.cards[key]) return sheet(d, "manage");
+      d.metric = 0;
+      d.airDate = z || "";
+      d.airKey = key;
+      return sheet(d, a, key);
+    }
+    case "panelBack":
+      return close(d);
     case "layout":
       layout = n;
       if (layout !== 3 && !offers[mac.selected]?.unrelated) mac.detail = false;
@@ -339,9 +376,20 @@ function act(d, command) {
       go(d, 0, "", v);
       break;
     case "orgspace":
-      go(d, n, "", d.org);
+      {
+        const last = d.last;
+        go(d, n, "", d.org);
+        d.last = last;
+      }
       break;
     case "direct":
+      if (
+        (n === 0 && !live(z)) ||
+        (n === 1 && (!live(z) || (!isTrack(z) && !db.stopped.includes(z)))) ||
+        (n === 2 && !benefit(z))
+      )
+        return sheet(d, "unavailable", z);
+      if (n === 0 && hidden(z)) return sheet(d, "original", z);
       move(d, n, z, part);
       break;
     case "scope":
@@ -369,7 +417,7 @@ function act(d, command) {
       break;
     case "clearFilters":
       d.facets = {};
-      d.fit = d.scope = d.status = 0;
+      d.fit = d.status = 0;
       d.filter = [];
       d.query = d.bank = "";
       d.expanded = false;
@@ -379,7 +427,9 @@ function act(d, command) {
       break;
     case "arrive":
       if (!db.order.includes("cinema")) db.order.unshift("cinema");
+      if (db.newCount && !detached) (d.phone ? mac : phone).deferArrival = true;
       db.newCount = false;
+      d.deferArrival = false;
       d.scroll = 0;
       d.selected = "cinema";
       break;
@@ -391,7 +441,7 @@ function act(d, command) {
         d,
         () => {
           db.favorites = toggle(db.favorites, v);
-          if (was && d.scope) d.scope = 0;
+          if (was && d.scope && d.selected === v) d.detail = false;
         },
         was ? "已取消收藏" : "已收藏",
       );
@@ -405,7 +455,8 @@ function act(d, command) {
         () => {
           let key = a === "hide" ? "hidden" : "trash";
           if (!db[key].includes(item)) db[key].push(item);
-          for (const panel of [mac, phone]) if (!panel.space && panel.selected === item) panel.detail = false;
+          for (const panel of detached ? [d] : [mac, phone])
+            if (!panel.space && panel.selected === item) panel.detail = false;
         },
         a === "hide" ? "已隐藏这条活动" : "已移入回收站",
       );
@@ -430,8 +481,10 @@ function act(d, command) {
       change(
         d,
         () => {
+          db.stopped = db.stopped.filter((k) => k !== v);
           db.tracked.unshift(v);
           db.rem[v] = "关";
+          delete db.personal[v];
         },
         "已加入跟踪 · 提醒关",
       );
@@ -442,6 +495,8 @@ function act(d, command) {
       change(
         d,
         () => {
+          if (!db.stopped.includes(id)) db.stopped.unshift(id);
+          delete db.personal[id];
           db.tracked = db.tracked.filter((t) => t !== id);
           db.rem[id] = "关";
           d.detail = false;
@@ -450,12 +505,36 @@ function act(d, command) {
       );
       return;
     case "joined":
-      if (!db.confirmed.includes(id)) change(d, () => db.confirmed.push(id), "已确认本期报名");
+      if (d.sheet === "confirm" && canEnroll(id)) change(d, () => db.confirmed.push(id), "已确认本期报名");
       return;
     case "skip":
-    case "resume":
-      change(d, () => (db.skipped = toggle(db.skipped, v)), a === "skip" ? "仅跳过这一场" : "本场已恢复");
+    case "resume": {
+      const offer = ["now", "next"].includes(v) ? "market" : v;
+      if (
+        !isTrack(offer) ||
+        (v !== "next" && db.confirmed.includes(offer)) ||
+        (a === "skip") === db.skipped.includes(v)
+      )
+        return;
+      change(
+        d,
+        () => {
+          db.skipped = toggle(db.skipped, v);
+          if (v === "next" && a === "skip" && db.rem.market === "必抢") db.rem.market = "开";
+          if (
+            a === "skip" &&
+            (offer !== "market" ||
+              (db.skipped.includes("next") &&
+                (db.confirmed.includes("market") || db.skipped.includes("now"))))
+          ) {
+            db.rem[offer] = "关";
+            delete db.personal[offer];
+          }
+        },
+        a === "skip" ? "仅跳过这一场" : "本场已恢复",
+      );
       return;
+    }
     case "less":
     case "moreQty":
       d.qty = Math.max(0, d.qty + (a === "less" ? -1 : 1));
@@ -477,29 +556,33 @@ function act(d, command) {
       return;
     }
     case "paidYes":
-      change(
-        d,
-        () => {
-          db.paid = true;
-          if (!benefit("transfer"))
-            db.custom.push({
-              id: "transfer",
-              bank: "cmb",
-              owners: ["classic", "air"],
-              name: "11 月接送机领取资格",
-              type: "领取资格",
-              desc: "上期奖励 · 两卡共享",
-              value: "2 次",
-              status: 2,
-              when: "领取日期待核实",
-              rank: 620,
-            });
-        },
-        "11 月资格已到账",
-      );
+      if (d.sheet === "paid" && !db.paid)
+        change(
+          d,
+          () => {
+            db.paid = true;
+          },
+          "11 月资格已到账",
+        );
       return;
+    case "transferClaimYes":
+    case "transferGrantYes": {
+      const claim = a === "transferClaimYes";
+      if (d.sheet === (claim ? "transferClaim" : "transferGrant") && db.transfer === (claim ? 0 : 1))
+        change(
+          d,
+          () => {
+            db.transfer++;
+            d.status = 0;
+          },
+          claim ? "已领取，等待服务发放" : "接送机服务已到账",
+        );
+      return;
+    }
     case "claimYes":
     case "grantYes":
+      if (d.sheet !== (a === "claimYes" ? "claim" : "grant") || db.claim !== (a === "claimYes" ? 0 : 1))
+        return;
       change(
         d,
         () => {
@@ -520,9 +603,22 @@ function act(d, command) {
       d.mode = n;
       d.scroll = 0;
       break;
+    case "month":
+    case "today":
     case "day":
-      d.day = n;
-      d.part = calendarEvents().find((e) => e[0] === n)?.[3] || "";
+      {
+        if (a === "month") {
+          d.month += n;
+          d.day = 1;
+        } else if (a === "today") {
+          d.month = 0;
+          d.day = 18;
+        } else d.day = n;
+        const event = calendarEvents(d).find((e) => e[0] === d.day);
+        d.part = event?.[3] || "";
+        d.selected = event?.[1] || "";
+        d.scroll = 0;
+      }
       break;
     case "event":
       d.selected = v;
@@ -549,7 +645,7 @@ function act(d, command) {
       );
       return;
     case "used":
-      if (!db.used.includes(v))
+      if (d.sheet === "credential" && id === v && benefit(v)?.status === 1 && !db.used.includes(v))
         change(
           d,
           () => {
@@ -571,7 +667,8 @@ function act(d, command) {
       return;
     case "deduct": {
       let qty = Number(field(d, "useQty"));
-      if (!(qty > 0 && qty <= db.pool)) return;
+      if (!(qty > 0 && qty <= db.pool) || !validPoints(qty))
+        return invalid(d, "请按实际余额填写，最多两位小数。");
       change(
         d,
         () => {
@@ -586,6 +683,7 @@ function act(d, command) {
     case "calibrated": {
       let raw = field(d, "balance"),
         val = Number(raw);
+      if (id === "pool" && !validPoints(val)) return invalid(d, "余额最多保留两位小数。");
       if (!raw || !Number.isFinite(val) || val < 0 || val > 1e8 || (id === "miles" && !Number.isInteger(val)))
         return invalid(d, "请输入有效的非负余额。");
       change(
@@ -647,14 +745,34 @@ function act(d, command) {
         () => {
           db.receipts = false;
           if (v) {
-            if (!db.tracked.includes(v)) db.tracked.unshift(v);
+            if (!db.stopped.includes(v) && !db.tracked.includes(v)) db.tracked.unshift(v);
             if (!db.confirmed.includes(v)) db.confirmed.push(v);
           }
         },
         v ? "已核对回执" : "已忽略这条回执",
       );
       return;
+    case "importClassic":
+      return change(
+        d,
+        () => {
+          db.cards.classic ??= structuredClone(baseCards.classic);
+          db.changed = true;
+        },
+        "已录入卡片",
+        () => go(d, 2),
+      );
+    case "diff": {
+      if (d.sheet === "reprocess") {
+        const start = field(d, "startDate"),
+          end = field(d, "endDate");
+        if (!start || !end || start > end) return invalid(d, "请选择有效范围，开始日期不能晚于结束日期。");
+      }
+      return sheet(d, "diff");
+    }
     case "commitImport":
+      if (!live("cinema")) return sheet(d, "unavailable", "cinema");
+      if (hidden("cinema")) return sheet(d, "original", "cinema");
       change(
         d,
         () => {
@@ -670,15 +788,17 @@ function act(d, command) {
       const l = ["关", "开", "必抢"][n];
       db.rem[id] = l;
       if (l === "关") delete db.personal[id];
+      showSheet(d);
       render();
       return;
     }
     case "personal": {
       const t = field(d, "personal");
-      if (!t) return invalid(d, "选一个个人时间。");
+      if (!t || t <= "2026-12-18T10:05")
+        return invalid(d, "请选择晚于示例当前时间（12 月 18 日 10:05）的个人时间。");
       db.personal[id] = t;
       db.rem[id] = "开";
-      close(d);
+      close(d, true);
       render();
       notify(d, "已保存在本机 · 不修改官方时间");
       return;
@@ -691,8 +811,12 @@ function act(d, command) {
       db.quiet = !db.quiet;
       showSheet(d);
       return;
+    case "reconnect":
+      return reconnect(d);
     case "toggleSync":
-      db.sync = !db.sync;
+      if (!db.sync) return reconnect(d);
+      disconnect();
+      library.sync = detached.local.sync = false;
       render();
       return;
     case "pause":
@@ -700,8 +824,8 @@ function act(d, command) {
       render();
       return;
     case "retry":
+      if (phone.offline) return reconnect(d);
       scenario = "normal";
-      phone.offline = false;
       render();
       notify(d, "示例任务已重新排队");
       return;
@@ -773,15 +897,7 @@ function act(d, command) {
       d.expanded = false;
       break;
     case "undo":
-      if (rollback) {
-        db = rollback.data;
-        Object.assign(mac, rollback.mac, { sheet: "" });
-        Object.assign(phone, rollback.phone, { sheet: "" });
-        rollback = null;
-        render();
-        notify(d, "已撤销");
-      }
-      return;
+      return undo(d);
     case "zoom": {
       const image = $(".posterImage", root);
       image.classList.toggle("zoom");
@@ -794,6 +910,7 @@ function act(d, command) {
       const section = $('details[data-section="source"]', root);
       const article = $(".article", root);
       section.open = true;
+      highlightEvidence(section, offers[v], Number(z));
       $("summary", section).focus({ preventScroll: true });
       article.scrollTop +=
         ((section.getBoundingClientRect().top - article.getBoundingClientRect().top) * article.offsetHeight) /
@@ -802,16 +919,23 @@ function act(d, command) {
       return;
     }
     case "open":
-      if (v === "fuel") return sheet(d, "poster", v);
+      if (v === "fuel" && !d.offline && scenario !== "scan") return sheet(d, "poster", v);
       return sheet(d, "open", v);
     case "close":
-      close(d);
+      close(d, !d.panels.some((p) => isAccountPanel(p.sheet)));
       return;
     case "tall":
       d.tall = !d.tall;
       $(".sheet", root)?.classList.toggle("tall", d.tall);
       return;
     default:
+      if (a === "metric") d.airDate = "";
+      if (airlineAction(d, a, v, z)) {
+        const selected = $('.memberPanel [aria-pressed="true"],.memberPanel .vFull', root);
+        const focus = a === "airPick" ? $('.airAccounts [aria-selected="true"]', root) : selected;
+        focus?.focus({ preventScroll: true });
+        return;
+      }
       return sheet(d, a, v);
   }
   render();
@@ -829,7 +953,7 @@ document.addEventListener("pointerdown", (e) => {
   press = { row, x: e.clientX, y: e.clientY };
   hold = setTimeout(() => {
     if (press?.row === row) {
-      sheet(phone, "offerMenu", row.dataset.offer);
+      act(phone, "offerMenu:" + row.dataset.offer);
       suppress = Date.now() + 500;
       press = null;
     }
@@ -851,6 +975,7 @@ document.addEventListener("pointerup", (e) => {
     suppress = Date.now() + 300;
   }
   if (press.row && Math.abs(e.clientX - press.x) > 28 && Math.abs(e.clientY - press.y) < 32) {
+    $$(".swiped").forEach((el) => el.classList.remove("swiped"));
     press.row.parentElement.classList.toggle("swiped", e.clientX < press.x);
     suppress = Date.now() + 300;
   }
@@ -860,46 +985,82 @@ document.addEventListener("contextmenu", (e) => {
   let el = e.target.closest(".offer");
   if (el) {
     e.preventDefault();
-    sheet(el.closest(".phone") ? phone : mac, "offerMenu", el.dataset.offer);
+    act(el.closest(".phone") ? phone : mac, "offerMenu:" + el.dataset.offer);
   }
 });
 document.addEventListener("click", (e) => {
   if (Date.now() < suppress) return;
-  if (e.target.matches(".overlay")) return close(e.target.closest(".phone") ? phone : mac);
+  if (e.target.matches(".overlay")) return act(e.target.closest(".phone") ? phone : mac, "close");
+  const revealed = e.target.closest(".swiped .offer");
+  if (revealed) {
+    revealed.parentElement.classList.remove("swiped");
+    return;
+  }
   const b = e.target.closest("[data-action]");
   if (!b) return;
   const d = b.closest(".phone") ? phone : b.closest(".mac") ? mac : current;
+  if (b.closest(".device")) b.focus({ preventScroll: true });
   act(d, b.dataset.action);
 });
 document.addEventListener("change", (e) => {
   if (e.target.id !== "scenario") return;
   if (e.target.value === "arrival" && scenario === "normal" && db.newCount) {
     remember();
+    const anchors = [mac, phone].map((d) => {
+      const root = rootFor(d),
+        list = $(".listing", root);
+      if (!list || list.scrollTop === 0) return null;
+      const top = list.getBoundingClientRect().top;
+      const row = $$(".offer", list).find((el) => el.getBoundingClientRect().bottom > top);
+      return row && { d, id: row.dataset.offer, y: row.getBoundingClientRect().top };
+    });
     scenario = "arrival";
     render();
+    for (const anchor of anchors) {
+      if (!anchor) continue;
+      const { d, id, y } = anchor,
+        root = rootFor(d),
+        list = $(".listing", root),
+        row = $(`[data-offer="${id}"]`, root);
+      if (row && list.clientHeight)
+        list.scrollTop +=
+          ((row.getBoundingClientRect().top - y) * list.offsetHeight) / list.getBoundingClientRect().height;
+    }
+    remember();
   } else reset(e.target.value);
 });
 document.addEventListener("input", (e) => {
   const d = e.target.closest(".phone") ? phone : mac;
   if (e.target.id === "q") {
     d.term = e.target.value;
-    $("#hits", rootFor(d)).innerHTML = searchResults(d, d.term, d.global);
+    $("#hits", rootFor(d)).innerHTML = onDevice(d, () => searchResults(d, d.term, d.global));
   }
-  if (e.target.id === "useQty") previewDebit(d);
+  if (e.target.id === "useQty") onDevice(d, () => previewDebit(d));
 });
 document.addEventListener("keydown", (e) => {
   if ($("#help").open) return;
   const d = e.target.closest(".phone") ? phone : e.target.closest(".mac") ? mac : current;
   if (e.key === "Escape") {
-    if (d.sheet) close(d);
+    if (d.sheet === "validity" && !d.airDate) act(d, "backToAccount");
+    else if (d.sheet) act(d, "panelBack");
     else if (d.detail || d.org) act(d, "back");
+    return;
+  }
+  if (d.sheet && e.key === "Tab") {
+    const targets = $$(".sheet :is(button,input,select,textarea,summary):not(:disabled)", rootFor(d)).filter(
+      (x) => x.getClientRects().length,
+    );
+    if (!targets.length) return;
+    const i = targets.indexOf(e.target);
+    e.preventDefault();
+    targets[(i + (e.shiftKey ? -1 : 1) + targets.length) % targets.length].focus();
     return;
   }
   if (e.target.matches("input,textarea,select")) return;
   if (e.key === "Enter" && e.target.matches(".item")) e.target.click();
   if ((e.metaKey || e.ctrlKey) && e.key === "k") {
     e.preventDefault();
-    sheet(d, "search", "global");
+    act(d, "search:global");
     return;
   }
   if (d === mac && !d.sheet && !narrow(d) && ["ArrowDown", "ArrowUp"].includes(e.key)) {
@@ -912,7 +1073,7 @@ document.addEventListener("keydown", (e) => {
   }
 });
 window.addEventListener("resize", () => {
-  if (innerWidth <= 740 && layout === 0) {
+  if (innerWidth <= 740 && layout !== 2) {
     layout = 2;
     current = phone;
     render();
