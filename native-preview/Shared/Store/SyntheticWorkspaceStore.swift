@@ -9,15 +9,78 @@ import Observation
 public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
     public let referenceDate: CivilDate
 
-    public private(set) var holdings: [HoldingRecord] = []
-    public private(set) var activeToast: WorkspaceToast?
+    // MARK: - Persisted Snapshots
 
-    private var profile = UserProfileRecord(catalogInitialized: true)
+    public private(set) var holdings: [HoldingRecord] = []
+    public private(set) var userProfile = UserProfileRecord(catalogInitialized: true)
+    public private(set) var activeToast: WorkspaceToast?
+    public private(set) var trashedOffers: [OfferRecord] = []
+    public private(set) var trashedEntitlements: [EntitlementRecord] = []
+    public private(set) var sourceHealthStats = SourceHealthStats(
+        totalCount: 0,
+        discoverPending: 0,
+        discoverDone: 0,
+        discoverFailed: 0,
+        factPending: 0,
+        factDone: 0,
+        factFailed: 0,
+        pendingAttachmentRetryCount: 0,
+        exhaustedAttachmentCount: 0,
+        latestCapturedAt: nil
+    )
+
+    // MARK: - Workspace Navigation & View State
+
+    public var selectedSpace: PrimarySpace = .discovery
+    public var selectedInstitutionKey: String? = nil
+    public var institutionSpace: PrimarySpace = .discovery
+    public var discoveryScope: DiscoveryScope = .discovery
+
+    public var selectedOfferId: String? = SyntheticWorkspaceFixtures.OfferID.market
+    public var selectedTrackedOfferId: String? = SyntheticWorkspaceFixtures.OfferID.market
+    public var selectedWalletRowId: String? =
+        "\(SyntheticWorkspaceFixtures.HoldingID.cmbClassic)::\(SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool)"
+
+    public private(set) var navigationBackStack: [NavigationSnapshot] = []
+
+    // M4 In-Place Search & 4-Dimension Filters
+    public var searchQuery: String = ""
+    public var isGlobalSearch: Bool = false
+    public var sortOrder: DiscoverySortOrder = .byTime
+    public var selectedIssuerFilter: String? = nil
+    public var selectedCategoryFilter: OfferCategory? = nil
+    public var favoriteOnlyFilter: Bool = false
+    public var selectedFitFilter: FitStatus? = nil
+    public var includeIneligible: Bool = false
+    public private(set) var pendingNewArrivalOfferId: String? = nil
+
+    // M7 Tracking State
+    public var trackingDisplayMode: TrackingDisplayMode = .list
+    public var selectedTrackingPhases: Set<TrackingPhaseFilter> = []
+    public var calendarYear: Int = 2026
+    public var calendarMonth: Int = 12
+    public var selectedCalendarDay: CivilDate = SyntheticWorkspaceFixtures.referenceDate
+
+    // M6 Wallet State
+    public var walletDisplayMode: WalletDisplayMode = .byCard
+    public var selectedWalletStatus: WalletStatusFilter = .current
+
+    // Operations & Consumed Messages State
+    public var isRecognitionPaused: Bool = false
+    public var consumedChannel: ConsumedSourceChannel = .sms
+    public var consumedOutcomeFilter: SourceConsumptionOutcome? = nil
+    public var consumedFlaggedOnly: Bool = false
+
+    // Private persisted caches
     private var offers: [OfferRecord] = []
     private var participations: [ParticipationRecord] = []
     private var entitlements: [EntitlementRecord] = []
     private var pendingSources: [SourceRecord] = []
+    private var allConsumedSMS: [ConsumedSourceSummary] = []
+    private var allConsumedWeChat: [ConsumedSourceSummary] = []
+    private var revision: Int = 0
 
+    @ObservationIgnored private var container: DatabaseContainer
     @ObservationIgnored private var offerRepo: OfferRepository
     @ObservationIgnored private var walletRepo: WalletRepository
     @ObservationIgnored private var sourceRepo: SourceRepository
@@ -25,6 +88,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
     @ObservationIgnored private let catalog = SyntheticWorkspaceFixtures.makeDisplayCatalog()
     @ObservationIgnored private var consumedUndoIds: Set<String> = []
     @ObservationIgnored private var mutationSequence: Int = 0
+    @ObservationIgnored private var newArrivalSequence: Int = 0
 
     private let previewZone = TimeZone(identifier: "Asia/Shanghai")!
     private var previewInstant: Date { referenceDate.date(in: previewZone.identifier, hour: 10, minute: 15)! }
@@ -32,88 +96,381 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
 
     public init() {
         self.referenceDate = SyntheticWorkspaceFixtures.referenceDate
-        (offerRepo, walletRepo, sourceRepo) = Self.makeSeededRepositories()
+        (container, offerRepo, walletRepo, sourceRepo) = Self.makeSeededRepositories()
         reload()
     }
 
     internal init(container: DatabaseContainer) {
         self.referenceDate = SyntheticWorkspaceFixtures.referenceDate
+        self.container = container
         self.offerRepo = OfferRepository(container: container)
         self.walletRepo = WalletRepository(container: container)
         self.sourceRepo = SourceRepository(container: container)
         reload()
     }
 
+    // MARK: - Computed Properties
+
+    public var canNavigateBack: Bool { !navigationBackStack.isEmpty }
+
+    public var backButtonTitle: String {
+        guard let last = navigationBackStack.last else { return "返回上一页" }
+        return "返回「\(last.title)」"
+    }
+
+    public var activeSpace: PrimarySpace {
+        selectedInstitutionKey != nil ? institutionSpace : selectedSpace
+    }
+
+    public var isSelectedInstitutionAirline: Bool {
+        guard let key = selectedInstitutionKey,
+              let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) else {
+            return false
+        }
+        return known.domain == .airline
+    }
+
+    public var selectedInstitutionName: String? {
+        guard let key = selectedInstitutionKey else { return nil }
+        return IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName ?? key
+    }
+
+    public var ignoredSeriesKeys: [String] {
+        userProfile.ignoredSeriesKeys
+    }
+
+    public var dismissedOffers: [OfferRecord] {
+        offers.filter { $0.deletedAt == nil && $0.isDismissed }
+    }
+
+    public var activeOffers: [OfferRecord] {
+        offers.filter { $0.deletedAt == nil && !$0.isDismissed }
+    }
+
+    public var healthStatus: OperationsHealthStatus {
+        if isRecognitionPaused {
+            return .paused
+        }
+        if sourceHealthStats.failedCount > 0 {
+            return .warning(failedCount: sourceHealthStats.failedCount)
+        }
+        return .healthy
+    }
+
+    public var hasActiveDiscoveryFilters: Bool {
+        selectedIssuerFilter != nil
+            || selectedCategoryFilter != nil
+            || favoriteOnlyFilter
+            || selectedFitFilter != nil
+            || includeIneligible
+    }
+
+    public var globalSearchResults: WorkspaceSearchResults {
+        _ = revision
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return searchEngine.searchWorkspace(
+            query: trimmed,
+            tokens: buildDiscoverySearchTokens(institutionKey: nil),
+            scope: .global,
+            catalogInitialized: userProfile.catalogInitialized,
+            includeIneligible: true,
+            ignoredSeriesKeys: Set(userProfile.ignoredSeriesKeys),
+            now: previewInstant
+        )
+    }
+
+    // MARK: - Navigation Helpers
+
+    public func currentNavigationTitle() -> String {
+        if isGlobalSearch { return "全局搜索" }
+        if let name = selectedInstitutionName {
+            return "\(name) · \(institutionSpace.institutionTabTitle)"
+        }
+        switch selectedSpace {
+        case .discovery: return discoveryScope.title
+        case .tracking: return "跟踪"
+        case .wallet: return "卡包"
+        }
+    }
+
+    public func pushNavigationSnapshot(title: String? = nil) {
+        let snap = NavigationSnapshot(
+            space: selectedSpace,
+            institutionKey: selectedInstitutionKey,
+            institutionSpace: institutionSpace,
+            discoveryScope: discoveryScope,
+            selectedOfferId: selectedOfferId,
+            selectedTrackedOfferId: selectedTrackedOfferId,
+            selectedWalletRowId: selectedWalletRowId,
+            isGlobalSearch: isGlobalSearch,
+            title: title ?? currentNavigationTitle()
+        )
+        if navigationBackStack.last != snap {
+            navigationBackStack.append(snap)
+            if navigationBackStack.count > 24 {
+                navigationBackStack.removeFirst()
+            }
+        }
+    }
+
+    public func navigateBack() {
+        guard let snap = navigationBackStack.popLast() else { return }
+        selectedSpace = snap.space
+        selectedInstitutionKey = snap.institutionKey
+        institutionSpace = snap.institutionSpace
+        discoveryScope = snap.discoveryScope
+        selectedOfferId = snap.selectedOfferId
+        selectedTrackedOfferId = snap.selectedTrackedOfferId
+        selectedWalletRowId = snap.selectedWalletRowId
+        isGlobalSearch = snap.isGlobalSearch
+    }
+
+    public func openSpace(_ space: PrimarySpace) {
+        if selectedSpace != space || selectedInstitutionKey != nil || isGlobalSearch {
+            pushNavigationSnapshot()
+        }
+        selectedInstitutionKey = nil
+        selectedSpace = space
+        isGlobalSearch = false
+    }
+
+    public func openInstitution(_ key: String) {
+        if selectedInstitutionKey != key || isGlobalSearch {
+            pushNavigationSnapshot()
+        }
+        selectedInstitutionKey = key
+        institutionSpace = .discovery
+        discoveryScope = .discovery
+        isGlobalSearch = false
+        if let first = filteredDiscoveryOffers().first {
+            selectedOfferId = first.id
+        }
+    }
+
+    public func openOffer(id: String, fromTitle: String? = nil) {
+        pushNavigationSnapshot(title: fromTitle)
+        isGlobalSearch = false
+        selectedInstitutionKey = nil
+        selectedSpace = .discovery
+        selectedOfferId = id
+    }
+
+    public func openTrackedOffer(id: String, fromTitle: String? = nil) {
+        pushNavigationSnapshot(title: fromTitle)
+        isGlobalSearch = false
+        selectedInstitutionKey = nil
+        selectedSpace = .tracking
+        selectedTrackedOfferId = id
+    }
+
+    public func openEntitlement(id: String, holdingId: String? = nil, fromTitle: String? = nil) {
+        pushNavigationSnapshot(title: fromTitle)
+        isGlobalSearch = false
+        selectedInstitutionKey = nil
+        selectedSpace = .wallet
+        if let holdingId {
+            selectedWalletRowId = "\(holdingId)::\(id)"
+            return
+        }
+        for group in walletCardGroups(statusFilter: nil, institutionKey: nil) {
+            if let match = group.rows.first(where: { $0.entitlement.id == id }) {
+                selectedWalletRowId = match.id
+                return
+            }
+        }
+        selectedWalletRowId = "independent::\(id)"
+    }
+
+    public func toggleGlobalSearch() {
+        isGlobalSearch.toggle()
+    }
+
+    public func resetDiscoveryFilters() {
+        selectedIssuerFilter = nil
+        selectedCategoryFilter = nil
+        favoriteOnlyFilter = false
+        selectedFitFilter = nil
+        includeIneligible = false
+    }
+
     // MARK: - Read Projections
 
     public func institutionGroups() -> [InstitutionSidebarGroup] {
+        let ignored = Set(userProfile.ignoredSeriesKeys)
         func items(_ keys: [String]) -> [InstitutionSidebarItem] {
             keys.compactMap { key in
                 guard let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) else { return nil }
                 let count = offers.filter {
-                    OfferVisibility.includes($0, scope: .discovery, holdings: holdings, catalogInitialized: profile.catalogInitialized, now: previewInstant)
-                        && IssuerRegistry.canonicalKey(for: $0.issuer) == key
+                    OfferVisibility.includes(
+                        $0,
+                        scope: .discovery,
+                        holdings: holdings,
+                        catalogInitialized: userProfile.catalogInitialized,
+                        ignoredSeriesKeys: ignored,
+                        now: previewInstant
+                    ) && IssuerRegistry.canonicalKey(for: $0.issuer) == key
                 }.count
                 return InstitutionSidebarItem(key: known.key, name: known.canonicalName, domain: known.domain, offerCount: count)
             }
         }
         return [
-            InstitutionSidebarGroup(id: "banks", title: "我的银行", items: items(["cmb", "bocom", "ccb", "icbc"])),
-            InstitutionSidebarGroup(id: "payments", title: "支付平台", items: items(["wechatpay", "alipay"])),
-            InstitutionSidebarGroup(id: "airlines", title: "我的航司", items: items(["cathaypacific"])),
+            InstitutionSidebarGroup(id: "banks", title: "我的银行", items: items(SyntheticWorkspaceFixtures.sidebarBankKeys)),
+            InstitutionSidebarGroup(id: "payments", title: "支付平台", items: items(SyntheticWorkspaceFixtures.sidebarPaymentKeys)),
+            InstitutionSidebarGroup(id: "airlines", title: "我的航司", items: items(SyntheticWorkspaceFixtures.sidebarAirlineKeys)),
         ]
     }
 
+    /// Protocol-required discovery query backed directly by `LocalSearchEngine` + `OfferVisibility`.
     public func discoveryOffers(
         scope: DiscoveryScope, institutionKey: String?, includeIneligible: Bool, searchQuery: String
     ) -> [OfferSummary] {
-        let tokens: [SearchTokenFilter] = institutionKey.flatMap { key in
-            guard !key.isEmpty else { return nil }
-            let name = IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName ?? key
-            return [.issuer(name)]
-        } ?? []
+        discoveryOffers(
+            scope: scope,
+            institutionKey: institutionKey,
+            includeIneligible: includeIneligible,
+            searchQuery: searchQuery,
+            issuerFilter: nil,
+            categoryFilter: nil,
+            favoriteOnly: false,
+            fitFilter: nil,
+            sortOrder: .byTime
+        )
+    }
 
-        return searchEngine.search(
-            query: searchQuery, tokens: tokens, scope: scope == .favorites ? .favorites : .discovery,
-            holdings: holdings, catalogInitialized: profile.catalogInitialized, includeIneligible: includeIneligible, now: previewInstant
-        ).map { hit in
+    /// Full 4-dimension filtered and sorted Discovery query for the Mac workspace.
+    public func filteredDiscoveryOffers() -> [OfferSummary] {
+        discoveryOffers(
+            scope: discoveryScope,
+            institutionKey: selectedInstitutionKey,
+            includeIneligible: includeIneligible || selectedFitFilter == .ineligible,
+            searchQuery: isGlobalSearch ? "" : searchQuery,
+            issuerFilter: selectedIssuerFilter,
+            categoryFilter: selectedCategoryFilter,
+            favoriteOnly: favoriteOnlyFilter,
+            fitFilter: selectedFitFilter,
+            sortOrder: sortOrder
+        )
+    }
+
+    public func discoveryOffers(
+        scope: DiscoveryScope,
+        institutionKey: String?,
+        includeIneligible: Bool,
+        searchQuery: String,
+        issuerFilter: String?,
+        categoryFilter: OfferCategory?,
+        favoriteOnly: Bool,
+        fitFilter: FitStatus?,
+        sortOrder: DiscoverySortOrder
+    ) -> [OfferSummary] {
+        var tokens: [SearchTokenFilter] = []
+        if let key = institutionKey, !key.isEmpty {
+            let name = IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName ?? key
+            tokens.append(.issuer(name))
+        }
+        if let issuerFilter, !issuerFilter.isEmpty {
+            let name = IssuerRegistry.allIssuers.first(where: { $0.key == issuerFilter })?.canonicalName ?? issuerFilter
+            tokens.append(.issuer(name))
+        }
+        if let categoryFilter {
+            tokens.append(.category(categoryFilter))
+        }
+        if favoriteOnly {
+            tokens.append(.favoriteOnly)
+        }
+        if let fitFilter {
+            tokens.append(.fitStatus(fitFilter))
+        }
+
+        let effectiveScope: OfferScope = (scope == .favorites) ? .favorites : .discovery
+        let effectiveIncludeIneligible = includeIneligible || fitFilter == .ineligible
+
+        let hits = searchEngine.search(
+            query: searchQuery,
+            tokens: tokens,
+            scope: effectiveScope,
+            holdings: holdings,
+            catalogInitialized: userProfile.catalogInitialized,
+            includeIneligible: effectiveIncludeIneligible,
+            ignoredSeriesKeys: Set(userProfile.ignoredSeriesKeys),
+            now: previewInstant
+        )
+
+        var summaries = hits.map { hit -> OfferSummary in
             let offer = hit.offer
             let meta = catalog.offerMeta[offer.id]
             let part = activeParticipation(for: offer.id)
             return OfferSummary(
                 offer: offer,
-                fitStatus: FitEvaluator.evaluate(offer: offer, holdings: holdings, catalogInitialized: profile.catalogInitialized),
+                fitStatus: FitEvaluator.evaluate(offer: offer, holdings: holdings, catalogInitialized: userProfile.catalogInitialized),
                 conditionSummary: meta?.conditionSummary ?? offer.path ?? "",
                 deadlineDisplay: meta?.deadlineDisplay ?? offer.deadline ?? "长期有效",
                 isTracked: part?.trackingEnabled == true,
                 openOccurrence: makeOpenOccurrence(for: offer, participation: part)
             )
         }
+
+        if sortOrder == .byInstitution {
+            summaries.sort { lhs, rhs in
+                if lhs.offer.canonicalIssuer != rhs.offer.canonicalIssuer {
+                    return lhs.offer.canonicalIssuer < rhs.offer.canonicalIssuer
+                }
+                return lhs.offer.publishedAt > rhs.offer.publishedAt
+            }
+        }
+        return summaries
     }
 
     public func offerDetail(offerId: String) -> OfferDetailProjection? {
         guard let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else { return nil }
         let meta = catalog.offerMeta[offer.id]
         let part = activeParticipation(for: offer.id)
+        let activePersonalReminders = (part?.personalReminders ?? []).filter { $0.deletedAt == nil }
         return OfferDetailProjection(
             offer: offer,
-            fitStatus: FitEvaluator.evaluate(offer: offer, holdings: holdings, catalogInitialized: profile.catalogInitialized),
-            matchedHoldingsSummary: meta?.matchedHoldingsSummary ?? "待补充卡片信息",
+            fitStatus: FitEvaluator.evaluate(offer: offer, holdings: holdings, catalogInitialized: userProfile.catalogInitialized),
+            matchedHoldingsSummary: meta?.matchedHoldingsSummary ?? matchedHoldingsSummary(for: offer),
             eligibilityExplanation: meta?.eligibilityExplanation ?? "根据当前已录入卡片自动判断。",
-            conditionSummary: meta?.conditionSummary ?? "",
+            conditionSummary: meta?.conditionSummary ?? offer.path ?? "",
             deadlineDisplay: meta?.deadlineDisplay ?? offer.deadline ?? "以官方说明为准",
-            periodDisplay: meta?.periodDisplay ?? "当期",
+            periodDisplay: meta?.periodDisplay ?? part?.periodKey ?? "当期",
             isTracked: part?.trackingEnabled == true,
             reminderLevel: part?.reminderLevel ?? .off,
             openOccurrence: makeOpenOccurrence(for: offer, participation: part),
             officialEvidence: offer.evidence.filter { $0.kind == .official },
-            communityEvidence: offer.evidence.filter { $0.kind == .community }
+            communityEvidence: offer.evidence.filter { $0.kind == .community },
+            personalReminders: activePersonalReminders
         )
     }
 
+    /// Protocol-required single-filter tracking query.
     public func trackedCampaigns(filter: TrackingStatusFilter) -> [TrackedCampaignRow] {
-        offers.compactMap { offer -> (OfferRecord, ParticipationRecord)? in
+        let all = allTrackedCampaignRows(institutionKey: nil, searchQuery: "")
+        guard filter != .all else { return all }
+        return all.filter { $0.statusCategory == filter }
+    }
+
+    /// Multi-select phase-filtered tracking query for the Mac workspace (M7).
+    public func filteredTrackedCampaigns() -> [TrackedCampaignRow] {
+        let all = allTrackedCampaignRows(
+            institutionKey: selectedInstitutionKey,
+            searchQuery: isGlobalSearch ? "" : searchQuery
+        )
+        guard !selectedTrackingPhases.isEmpty else { return all }
+        return all.filter { !$0.phases.isDisjoint(with: selectedTrackingPhases) }
+    }
+
+    private func allTrackedCampaignRows(institutionKey: String?, searchQuery: String) -> [TrackedCampaignRow] {
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return offers.compactMap { offer -> (OfferRecord, ParticipationRecord)? in
             guard offer.deletedAt == nil, let part = activeParticipation(for: offer.id), part.trackingEnabled else { return nil }
+            if let key = institutionKey, !key.isEmpty, IssuerRegistry.canonicalKey(for: offer.issuer) != key {
+                return nil
+            }
+            if !trimmedQuery.isEmpty {
+                let hay = "\(offer.issuer) \(offer.canonicalIssuer) \(offer.title) \(offer.benefit) \(offer.userNotes ?? "")".lowercased()
+                if !hay.contains(trimmedQuery) { return nil }
+            }
             return (offer, part)
         }
         .sorted { lhs, rhs in
@@ -124,37 +481,244 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         .compactMap { offer, part in
             let headline = BalanceCalculator.headlineProgressSnapshot(from: part.logs)
             let open = makeOpenOccurrence(for: offer, participation: part)
-            let (statusText, category) = classifyTrackingStatus(participation: part, headline: headline, openOccurrence: open)
-            guard filter == .all || category == filter else { return nil }
+            let (statusText, category, phases) = classifyTrackingStatus(offer: offer, participation: part, headline: headline, openOccurrence: open)
             return TrackedCampaignRow(
-                offer: offer, currentParticipation: part,
+                offer: offer,
+                currentParticipation: part,
                 periodLabel: catalog.offerMeta[offer.id]?.periodDisplay ?? part.periodKey,
-                statusText: statusText, statusCategory: category,
-                headlineProgress: headline, priorPeriodNote: catalog.priorPeriodNotes[offer.id], openOccurrence: open
+                statusText: statusText,
+                statusCategory: category,
+                phases: phases,
+                headlineProgress: headline,
+                priorPeriodNote: catalog.priorPeriodNotes[offer.id],
+                openOccurrence: open
             )
         }
     }
 
-    public func walletCardGroups() -> [WalletHoldingGroup] {
-        var groups = holdings
-            .filter { $0.active && ($0.kind == .card || $0.kind == .account) }
-            .map { holding in
-                WalletHoldingGroup(
-                    id: holding.id, holding: holding,
-                    title: "\(holding.name)\(holding.last4.map { " · \($0)" } ?? "")",
-                    subtitle: [holding.institution, holding.region].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
-                    rows: entitlements.filter { $0.linkedHoldingIds.contains(holding.id) }
-                        .map { makeWalletRow(for: $0, contextHoldingId: holding.id) }
-                )
+    /// Tracking space calendar events powered by real `CalendarPlanner.planCalendarEvents(..., options: .trackingWorkspace)`.
+    public func calendarEvents(year: Int? = nil, month: Int? = nil) -> [CalendarEvent] {
+        let y = year ?? calendarYear
+        let m = month ?? calendarMonth
+        let raw = CalendarPlanner.planCalendarEvents(
+            offers: offers,
+            participations: participations,
+            entitlements: entitlements,
+            holdings: holdings,
+            profile: userProfile,
+            year: y,
+            month: m,
+            localTimeZone: previewZone,
+            options: .trackingWorkspace
+        )
+        guard let instKey = selectedInstitutionKey, !instKey.isEmpty else { return raw }
+        return raw.filter { event in
+            if let issuer = event.issuer, IssuerRegistry.canonicalKey(for: issuer) == instKey {
+                return true
             }
-        let independent = entitlements.filter { $0.linkedHoldingIds.isEmpty }
+            return false
+        }
+    }
+
+    public func shiftCalendarMonth(by delta: Int) {
+        var nextMonth = calendarMonth + delta
+        var nextYear = calendarYear
+        while nextMonth > 12 {
+            nextMonth -= 12
+            nextYear += 1
+        }
+        while nextMonth < 1 {
+            nextMonth += 12
+            nextYear -= 1
+        }
+        calendarYear = nextYear
+        calendarMonth = nextMonth
+        selectedCalendarDay = CivilDate(year: nextYear, month: nextMonth, day: 1)
+    }
+
+    public func jumpCalendarToToday() {
+        calendarYear = referenceDate.year
+        calendarMonth = referenceDate.month
+        selectedCalendarDay = referenceDate
+    }
+
+    // MARK: - Wallet Projections (M6)
+
+    public func walletCardGroups() -> [WalletHoldingGroup] {
+        walletCardGroups(statusFilter: nil, institutionKey: nil)
+    }
+
+    public func filteredWalletCardGroups() -> [WalletHoldingGroup] {
+        walletCardGroups(
+            statusFilter: selectedWalletStatus,
+            institutionKey: selectedInstitutionKey,
+            searchQuery: isGlobalSearch ? "" : searchQuery
+        )
+    }
+
+    public func walletCardGroups(
+        statusFilter: WalletStatusFilter?,
+        institutionKey: String?,
+        searchQuery: String = ""
+    ) -> [WalletHoldingGroup] {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filteredEntitlements = entitlements.filter { ent in
+            if let statusFilter, !statusFilter.matches(ent.state) { return false }
+            if let instKey = institutionKey, !instKey.isEmpty,
+               IssuerRegistry.canonicalKey(for: ent.issuer) != instKey {
+                return false
+            }
+            if !trimmed.isEmpty {
+                let hay = "\(ent.issuer) \(ent.canonicalIssuer) \(ent.title) \(ent.valueDisplay) \(ent.credentialCode ?? "")".lowercased()
+                if !hay.contains(trimmed) { return false }
+            }
+            return true
+        }
+
+        let visibleHoldings = holdings.filter { holding in
+            guard holding.active && (holding.kind == .card || holding.kind == .account) else { return false }
+            if let instKey = institutionKey, !instKey.isEmpty,
+               IssuerRegistry.canonicalKey(for: holding.institution) != instKey {
+                return false
+            }
+            if !trimmed.isEmpty {
+                let hay = "\(holding.institution) \(holding.canonicalInstitution) \(holding.name) \(holding.last4 ?? "")".lowercased()
+                let hasMatchingEnt = filteredEntitlements.contains { $0.linkedHoldingIds.contains(holding.id) }
+                if !hay.contains(trimmed) && !hasMatchingEnt { return false }
+            }
+            return true
+        }
+
+        var groups = visibleHoldings.map { holding in
+            WalletHoldingGroup(
+                id: holding.id,
+                holding: holding,
+                title: "\(holding.name)\(holding.last4.map { " · \($0)" } ?? "")",
+                subtitle: [holding.institution, holding.region].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                rows: filteredEntitlements
+                    .filter { $0.linkedHoldingIds.contains(holding.id) }
+                    .map { makeWalletRow(for: $0, contextHoldingId: holding.id) }
+            )
+        }
+        let independent = filteredEntitlements.filter { $0.linkedHoldingIds.isEmpty }
         if !independent.isEmpty {
             groups.append(WalletHoldingGroup(
-                id: "independent", holding: nil, title: "独立权益", subtitle: "未绑定特定卡片或账户",
+                id: "independent",
+                holding: nil,
+                title: "独立权益",
+                subtitle: "未绑定特定卡片或账户",
                 rows: independent.map { makeWalletRow(for: $0, contextHoldingId: nil) }
             ))
         }
         return groups
+    }
+
+    /// Wallet `按到期` view combining strictly dated non-airline entitlements + verified split airline validity events.
+    public func walletExpiryRows(institutionKey: String? = nil) -> [WalletExpiryRow] {
+        let instFilter = institutionKey ?? selectedInstitutionKey
+        let trimmed = isGlobalSearch ? "" : searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var rows: [WalletExpiryRow] = []
+
+        // 1. Strictly dated non-airline entitlements matching status filter
+        for ent in entitlements where ent.family != .pointsMilesAccount {
+            guard selectedWalletStatus.matches(ent.state) else { continue }
+            if let instFilter, !instFilter.isEmpty, IssuerRegistry.canonicalKey(for: ent.issuer) != instFilter {
+                continue
+            }
+            if !trimmed.isEmpty {
+                let hay = "\(ent.issuer) \(ent.title) \(ent.valueDisplay)".lowercased()
+                if !hay.contains(trimmed) { continue }
+            }
+            let rawDate = (ent.state == .promised ? ent.expectedPayoutDeadline : ent.expiresAt) ?? ent.expiresAt
+            guard let rawDate, let parsed = CalendarPlanner.parseDeadline(rawDate) else { continue }
+            let civil: CivilDate
+            switch parsed {
+            case .dateOnly(let d): civil = d
+            case .timed(let dt): civil = CalendarPlanner.civilDate(of: dt, in: previewZone)
+            }
+            let balance = ent.family == .voucherInstance ? nil : BalanceCalculator.remainingBalance(from: ent.logs)
+            let detail = balance?.formattedString ?? ent.valueDisplay
+            rows.append(
+                WalletExpiryRow(
+                    id: "ent:\(ent.id)",
+                    entitlementID: ent.id,
+                    issuer: ent.issuer,
+                    title: ent.title,
+                    detail: detail,
+                    localDate: civil,
+                    state: ent.state,
+                    isMuted: ent.muted,
+                    source: .entitlement(ent)
+                )
+            )
+        }
+
+        // 2. Split verified airline validity events via real `CalendarPlanner.planAirlineValidityEvents`
+        if selectedWalletStatus == .current || selectedWalletStatus == .available {
+            let airlineEvents = CalendarPlanner.planAirlineValidityEvents(
+                entitlements: entitlements,
+                localTimeZone: previewZone
+            )
+            for air in airlineEvents {
+                if let instFilter, !instFilter.isEmpty, IssuerRegistry.canonicalKey(for: air.issuer) != instFilter {
+                    continue
+                }
+                if !trimmed.isEmpty {
+                    let hay = "\(air.issuer) \(air.title) \(air.detailSummary) \(air.programName ?? "")".lowercased()
+                    if !hay.contains(trimmed) { continue }
+                }
+                rows.append(
+                    WalletExpiryRow(
+                        id: air.identity.stableID,
+                        entitlementID: air.entitlementID,
+                        issuer: air.issuer,
+                        title: air.title,
+                        detail: air.detailSummary,
+                        localDate: air.localDate,
+                        state: .available,
+                        isMuted: air.isMuted,
+                        source: .airlineValidity(air)
+                    )
+                )
+            }
+        }
+
+        return rows.sorted { lhs, rhs in
+            if lhs.localDate != rhs.localDate { return lhs.localDate < rhs.localDate }
+            return lhs.id < rhs.id
+        }
+    }
+
+    public func airlineAccounts(forInstitutionKey key: String? = nil) -> [AirlineAccountProjection] {
+        let allEvents = CalendarPlanner.planAirlineValidityEvents(
+            entitlements: entitlements,
+            localTimeZone: previewZone
+        )
+        return entitlements
+            .filter { ent in
+                guard ent.family == .pointsMilesAccount, ent.deletedAt == nil else { return false }
+                if let key, !key.isEmpty {
+                    return IssuerRegistry.canonicalKey(for: ent.issuer) == key
+                }
+                return true
+            }
+            .map { ent in
+                let holding = holdings.first { ent.linkedHoldingIds.contains($0.id) }
+                let balance = BalanceCalculator.remainingBalance(from: ent.logs) ?? ScaledQuantity(minorUnits: 0, unit: .miles)
+                let events = allEvents
+                    .filter { $0.entitlementID == ent.id }
+                    .sorted { lhs, rhs in
+                        if lhs.localDate != rhs.localDate { return lhs.localDate < rhs.localDate }
+                        return lhs.kind.rawValue < rhs.kind.rawValue
+                    }
+                return AirlineAccountProjection(
+                    entitlement: ent,
+                    holding: holding,
+                    redeemableBalance: balance,
+                    validityEvents: events
+                )
+            }
     }
 
     public func walletSummaryMetrics() -> WalletSummaryMetrics {
@@ -181,6 +745,8 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             linkedOfferTitle: item.linkedOfferId.flatMap { oid in offers.first(where: { $0.id == oid })?.title }
         )
     }
+
+    // MARK: - Pending Projections (M2 — 3 Counted Sections + 4th Non-Counted Active Progress)
 
     public func pendingReceipts() -> [SyntheticPendingReceipt] {
         var poolReceipts: [SyntheticPendingReceipt] = []
@@ -226,7 +792,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
     public func pendingProjection() -> PendingProjection {
         let summary = PendingActionPlanner.plan(
             offers: offers, participations: participations, entitlements: entitlements,
-            sourcesWithPendingFacts: pendingSources, holdings: holdings, profile: profile,
+            sourcesWithPendingFacts: pendingSources, holdings: holdings, profile: userProfile,
             now: previewInstant, localTimeZone: previewZone
         )
         var deadlines: [PreviewPendingItem] = [], expiries: [PreviewPendingItem] = []
@@ -251,8 +817,91 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             badgeCount: summary.badgeCount,
             receipts: pendingReceipts(),
             deadlineItems: deadlines,
-            expiryItems: expiries
+            expiryItems: expiries,
+            progressItems: summary.items(in: .activeProgress)
         )
+    }
+
+    public var pendingProgressItems: [PendingActionItem] {
+        pendingProjection().progressItems
+    }
+
+    public var pendingBadgeCount: Int {
+        pendingProjection().badgeCount
+    }
+
+    // MARK: - Consumed Message Log (SMS vs WeChat Separated) & Error-Case Tagging
+
+    public func consumedSources(
+        channel: ConsumedSourceChannel? = nil,
+        outcome: SourceConsumptionOutcome? = nil,
+        flaggedOnly: Bool? = nil
+    ) -> [ConsumedSourceSummary] {
+        _ = revision
+        let targetChannel = channel ?? consumedChannel
+        let targetOutcome = outcome ?? consumedOutcomeFilter
+        let targetFlagged = flaggedOnly ?? consumedFlaggedOnly
+        return (try? sourceRepo.fetchConsumedSources(
+            channel: targetChannel,
+            outcome: targetOutcome,
+            flaggedOnly: targetFlagged
+        )) ?? []
+    }
+
+    public func consumedChannelCounts() -> (sms: Int, wechat: Int) {
+        _ = revision
+        return (allConsumedSMS.count, allConsumedWeChat.count)
+    }
+
+    public func flaggedErrorCounts() -> (total: Int, sms: Int, wechat: Int) {
+        _ = revision
+        let sms = allConsumedSMS.filter(\.source.errorFlag).count
+        let wechat = allConsumedWeChat.filter(\.source.errorFlag).count
+        return (sms + wechat, sms, wechat)
+    }
+
+    @discardableResult
+    public func flagSourceError(
+        id: String,
+        category: SourceErrorCategory,
+        note: String?
+    ) throws -> TargetedUndoToken {
+        let existing = try sourceRepo.fetchSource(id: id)
+        let hadFlag = existing?.errorFlag ?? false
+        let prevCategory = existing?.errorCategory
+        let prevNote = existing?.errorNote
+        _ = try sourceRepo.flagSourceError(id: id, category: category, note: note, now: nextTimestamp())
+        reload()
+        let token = TargetedUndoToken(kind: .sourceErrorFlag(
+            sourceId: id,
+            hadFlag: hadFlag,
+            previousCategory: prevCategory,
+            previousNote: prevNote
+        ))
+        activeToast = WorkspaceToast(message: "已标记为错例（可用于导出 JSONL）", undoToken: token)
+        return token
+    }
+
+    @discardableResult
+    public func clearSourceError(id: String) throws -> TargetedUndoToken {
+        let existing = try sourceRepo.fetchSource(id: id)
+        let hadFlag = existing?.errorFlag ?? false
+        let prevCategory = existing?.errorCategory
+        let prevNote = existing?.errorNote
+        _ = try sourceRepo.clearSourceError(id: id, now: nextTimestamp())
+        reload()
+        let token = TargetedUndoToken(kind: .sourceErrorFlag(
+            sourceId: id,
+            hadFlag: hadFlag,
+            previousCategory: prevCategory,
+            previousNote: prevNote
+        ))
+        activeToast = WorkspaceToast(message: "已取消错例标记", undoToken: token)
+        return token
+    }
+
+    public func exportFlaggedErrorCasesJSONL(channel: ConsumedSourceChannel? = nil) -> String {
+        (try? sourceRepo.exportFlaggedErrorCasesJSONL(channel: channel)) ?? ""
     }
 
     // MARK: - Write API (Real DealRadarCore Commands)
@@ -316,6 +965,143 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         return token
     }
 
+    public func skipOccurrence(identity: OccurrenceIdentity) throws {
+        guard let base = participations.first(where: { $0.id == identity.participationID }) else {
+            throw WorkspaceWriteError.staleState("当前活动未处于跟踪状态。")
+        }
+        do {
+            try walletRepo.changeOccurrence(identity, to: .skipped, basedOn: base, now: nextTimestamp())
+        } catch {
+            throw mapCoreError(error, defaultMessage: "跳过本场失败，状态可能已变更。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "已跳过本次场次")
+    }
+
+    public func recordProgress(
+        offerId: String,
+        label: String,
+        value: ScaledQuantity?,
+        cutoffDate: CivilDate?
+    ) throws {
+        guard let part = activeParticipation(for: offerId), part.trackingEnabled else {
+            throw WorkspaceWriteError.staleState("请先将活动加入跟踪再记录进度。")
+        }
+        let now = nextTimestamp()
+        let snapshot = ProgressSnapshot(
+            label: label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "手动记录进度" : label,
+            value: value,
+            progressKind: .total,
+            cutoffDate: cutoffDate ?? referenceDate,
+            origin: .manualMac,
+            createdAt: now
+        )
+        do {
+            try walletRepo.recordManualProgress(snapshot, basedOn: part, now: now)
+        } catch {
+            throw mapCoreError(error, defaultMessage: "保存进度失败，请刷新后重试。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "已记录最新进度")
+    }
+
+    public func setReminderLevel(offerId: String, level: ReminderLevel) throws {
+        guard let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应活动。")
+        }
+        let now = nextTimestamp()
+        let existing = activeParticipation(for: offerId)
+        let periodKey = existing?.periodKey ?? catalog.offerMeta[offerId]?.periodKey ?? "2026-12"
+        let holdingId = existing?.subjectHoldingId ?? matchedHoldingId(for: offer)
+        do {
+            if existing?.trackingEnabled != true {
+                _ = try walletRepo.enableTrackingAndReminders(
+                    offerId: offerId,
+                    periodKey: periodKey,
+                    subjectHoldingId: holdingId,
+                    reminderLevel: level,
+                    now: now
+                )
+            } else {
+                _ = try walletRepo.setReminderLevel(
+                    offerId: offerId,
+                    periodKey: periodKey,
+                    subjectHoldingId: holdingId,
+                    level: level,
+                    now: now
+                )
+            }
+        } catch {
+            throw mapCoreError(error, defaultMessage: "更新提醒级别失败。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "已设为「\(reminderLevelDisplay(level))」")
+    }
+
+    @discardableResult
+    public func savePersonalReminder(
+        offerId: String,
+        fireAt: Date,
+        label: String?
+    ) throws -> PersonalReminderTime {
+        guard let part = activeParticipation(for: offerId), part.trackingEnabled else {
+            throw WorkspaceWriteError.staleState("请先开启活动跟踪后再添加个人提醒。")
+        }
+        let now = nextTimestamp()
+        let trimmedLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reminder = PersonalReminderTime(
+            fireAt: ISO8601Timestamp.string(from: fireAt),
+            timeZone: previewZone.identifier,
+            enabled: true,
+            label: (trimmedLabel?.isEmpty == false) ? trimmedLabel : "个人提醒",
+            target: .independentMemo,
+            updatedAt: now
+        )
+        do {
+            _ = try walletRepo.savePersonalReminder(reminder, basedOn: part, now: now)
+        } catch {
+            throw mapCoreError(error, defaultMessage: "个人提醒时间需晚于当前时间且早于活动截止日期。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "已添加个人提醒（与官方规则独立叠加）")
+        return reminder
+    }
+
+    public func togglePersonalReminder(offerId: String, id: String, enabled: Bool) throws {
+        guard let part = activeParticipation(for: offerId),
+              var reminder = part.personalReminders.first(where: { $0.id == id && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应个人提醒。")
+        }
+        let now = nextTimestamp()
+        reminder.enabled = enabled
+        do {
+            _ = try walletRepo.savePersonalReminder(reminder, basedOn: part, now: now)
+        } catch {
+            throw mapCoreError(error, defaultMessage: "更新个人提醒状态失败。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: enabled ? "已开启个人提醒" : "已关闭个人提醒")
+    }
+
+    public func deletePersonalReminder(offerId: String, id: String) throws {
+        guard let part = activeParticipation(for: offerId),
+              var reminder = part.personalReminders.first(where: { $0.id == id && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应个人提醒。")
+        }
+        let now = nextTimestamp()
+        reminder.enabled = false
+        reminder.deletedAt = now
+        do {
+            _ = try walletRepo.savePersonalReminder(reminder, basedOn: part, now: now)
+        } catch {
+            throw mapCoreError(error, defaultMessage: "删除个人提醒失败。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "已移除个人提醒")
+    }
+
+    // MARK: - Wallet Mutations (M6)
+
     @discardableResult
     public func deductSharedPool(entitlementId: String, minorUnits: Int64) throws -> TargetedUndoToken {
         guard let item = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }) else {
@@ -331,6 +1117,126 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         let remainder = BalanceCalculator.remainingBalance(from: updated.logs)?.formattedString ?? "0"
         activeToast = WorkspaceToast(message: "共享池已扣减，剩余 \(remainder)", undoToken: token)
         return token
+    }
+
+    @discardableResult
+    public func deductFromPool(entitlementId: String, amount: Double) throws -> TargetedUndoToken {
+        guard amount > 0 else {
+            throw WorkspaceWriteError.invalidQuantity("扣减数量必须大于 0。")
+        }
+        let minorUnits = ScaledQuantity(double: amount, unit: .points).minorUnits
+        return try deductSharedPool(entitlementId: entitlementId, minorUnits: minorUnits)
+    }
+
+    public func calibrateBalance(entitlementId: String, newBalance: Double) throws {
+        guard let item = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应权益。")
+        }
+        guard newBalance >= 0 else {
+            throw WorkspaceWriteError.invalidQuantity("校准余额不能为负数。")
+        }
+        let unit: MeasureUnit = BalanceCalculator.remainingBalance(from: item.logs)?.unit
+            ?? (item.family == .pointsMilesAccount ? .miles : .points)
+        let qty = ScaledQuantity(double: newBalance, unit: unit)
+        let now = nextTimestamp()
+        let checkpoint = EntitlementLogEntry(
+            kind: .calibration,
+            deltaMinorUnits: qty.minorUnits,
+            unit: unit,
+            effectiveAt: now,
+            origin: .manualMac,
+            createdAt: now
+        )
+        do {
+            _ = try walletRepo.recordBalanceCheckpoint(
+                entitlementId: entitlementId,
+                checkpoint: checkpoint,
+                basedOn: item,
+                now: now
+            )
+        } catch {
+            throw mapCoreError(error, defaultMessage: "校准余额失败，请刷新后重试。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "余额已校准为 \(qty.formattedString)")
+    }
+
+    public func updateHolding(id: String, name: String, last4: String?, region: String?) throws {
+        guard let existing = holdings.first(where: { $0.id == id }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应卡片或账户。")
+        }
+        var draft = existing
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw WorkspaceWriteError.invalidQuantity("名称不能为空。")
+        }
+        draft.name = trimmedName
+        let trimmedLast4 = last4?.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft.last4 = (trimmedLast4?.isEmpty == false) ? trimmedLast4 : nil
+        let trimmedRegion = region?.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft.region = (trimmedRegion?.isEmpty == false) ? trimmedRegion : nil
+        do {
+            _ = try walletRepo.saveHolding(draft, basedOn: existing, now: nextTimestamp())
+        } catch {
+            throw mapCoreError(error, defaultMessage: "更新卡片资料失败。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "已更新「\(trimmedName)」资料")
+    }
+
+    public func toggleEntitlementMute(id: String) throws {
+        guard let item = entitlements.first(where: { $0.id == id && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应权益。")
+        }
+        let nextMuted = !item.muted
+        _ = try walletRepo.setEntitlementMuted(entitlementId: id, muted: nextMuted, now: nextTimestamp())
+        reload()
+        activeToast = WorkspaceToast(message: nextMuted ? "已静音该权益通知（待办仍保留）" : "已恢复该权益到期通知")
+    }
+
+    public func recordManualClaim(entitlementId: String, expectedPayoutDeadline: String?) throws {
+        guard let item = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应权益。")
+        }
+        do {
+            _ = try walletRepo.recordManualClaim(
+                entitlementId: entitlementId,
+                basedOn: item,
+                expectedPayoutDeadline: expectedPayoutDeadline,
+                now: nextTimestamp()
+            )
+        } catch {
+            throw mapCoreError(error, defaultMessage: "确认领取失败，当前状态可能已变更。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "已标记领取，等待发放")
+    }
+
+    @discardableResult
+    public func recordManualDelivery(
+        entitlementId: String,
+        credentialCode: String?,
+        expiresAt: String?
+    ) throws -> EntitlementRecord {
+        guard let item = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应权益。")
+        }
+        let result: (fulfilledSource: EntitlementRecord, delivered: EntitlementRecord)
+        do {
+            result = try walletRepo.recordManualDelivery(
+                entitlementId: entitlementId,
+                basedOn: item,
+                deliveredFamily: .voucherInstance,
+                credentialCode: credentialCode,
+                expiresAt: expiresAt,
+                now: nextTimestamp()
+            )
+        } catch {
+            throw mapCoreError(error, defaultMessage: "记录到账失败。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "已记录到账，原阶段转为「已兑现」")
+        return result.delivered
     }
 
     public func pairVoucherCode(_ code: String, basedOn voucher: EntitlementRecord) throws {
@@ -352,6 +1258,665 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         activeToast = WorkspaceToast(message: "已标记「\(item.title)」为已使用", undoToken: token)
         return token
     }
+
+    // MARK: - Offer Governance, Manual Creation, Series Ignore & 30-Day Trash (M5 / M8 / M9)
+
+    @discardableResult
+    public func createManualOffer(
+        issuer: String,
+        title: String,
+        benefit: String,
+        category: OfferCategory,
+        deadline: String?,
+        cadence: String?,
+        path: String?,
+        notes: String?
+    ) throws -> OfferRecord {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBenefit = benefit.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty, !trimmedBenefit.isEmpty else {
+            throw WorkspaceWriteError.invalidQuantity("请填写活动名称和具体优惠内容。")
+        }
+        let now = nextTimestamp()
+        let offer = OfferRecord(
+            issuer: issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "个人记录" : issuer,
+            title: trimmedTitle,
+            benefit: trimmedBenefit,
+            category: category,
+            cadence: cadence?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            deadline: deadline?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            path: path?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            userNotes: notes?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            publishedAt: now,
+            createdAt: now,
+            isManual: true
+        )
+        let inserted = try offerRepo.insertOffer(offer)
+        reload()
+        selectedOfferId = inserted.id
+        activeToast = WorkspaceToast(message: "已新增活动「\(inserted.title)」")
+        return inserted
+    }
+
+    @discardableResult
+    public func createManualEntitlement(
+        issuer: String,
+        title: String,
+        valueDisplay: String,
+        family: WalletFamily,
+        holdingId: String?,
+        expiresAt: String?,
+        credentialCode: String?,
+        initialPoints: Double?
+    ) throws -> EntitlementRecord {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedVal = valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else {
+            throw WorkspaceWriteError.invalidQuantity("请填写权益名称。")
+        }
+        let now = nextTimestamp()
+        var logs: [EntitlementLogEntry] = []
+        if family == .allowancePool, let pts = initialPoints, pts >= 0 {
+            let qty = ScaledQuantity(double: pts, unit: .points)
+            logs.append(
+                EntitlementLogEntry(
+                    kind: .grant,
+                    deltaMinorUnits: qty.minorUnits,
+                    unit: .points,
+                    effectiveAt: now,
+                    origin: .manualMac,
+                    createdAt: now
+                )
+            )
+        } else if family == .pointsMilesAccount, let miles = initialPoints, miles >= 0 {
+            let qty = ScaledQuantity(double: miles, unit: .miles)
+            logs.append(
+                EntitlementLogEntry(
+                    kind: .calibration,
+                    deltaMinorUnits: qty.minorUnits,
+                    unit: .miles,
+                    effectiveAt: now,
+                    origin: .manualMac,
+                    createdAt: now
+                )
+            )
+        }
+        let record = EntitlementRecord(
+            family: family,
+            issuer: issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "个人记录" : issuer,
+            title: trimmedTitle,
+            valueDisplay: trimmedVal.isEmpty ? "1 份" : trimmedVal,
+            credentialCode: credentialCode?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            linkedHoldingIds: holdingId.map { [$0] } ?? [],
+            expiresAt: expiresAt?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            logs: logs,
+            state: .available,
+            createdAt: now
+        )
+        let granted = try walletRepo.grantEntitlements([record], now: now)
+        reload()
+        guard let saved = granted.first else {
+            throw WorkspaceWriteError.staleState("保存权益失败。")
+        }
+        activeToast = WorkspaceToast(message: "已新增权益「\(saved.title)」")
+        return saved
+    }
+
+    @discardableResult
+    public func createManualHolding(
+        kind: HoldingKind,
+        institution: String,
+        name: String,
+        network: CardNetwork?,
+        tier: CardTier?,
+        cardType: CardType?,
+        last4: String?,
+        region: String?
+    ) throws -> HoldingRecord {
+        let trimmedInst = institution.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedInst.isEmpty, !trimmedName.isEmpty else {
+            throw WorkspaceWriteError.invalidQuantity("请填写机构与卡片/账户名称。")
+        }
+        let now = nextTimestamp()
+        let holding = HoldingRecord(
+            kind: kind,
+            institution: trimmedInst,
+            name: trimmedName,
+            network: network,
+            tier: tier,
+            cardType: cardType,
+            last4: last4?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            region: region?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            createdAt: now,
+            updatedAt: now
+        )
+        let saved = try walletRepo.saveHolding(holding, now: now)
+        reload()
+        activeToast = WorkspaceToast(message: "已录入「\(saved.canonicalInstitution) · \(saved.name)」")
+        return saved
+    }
+
+    public func updateOfferFields(offerId: String, patch: OfferFieldPatch) throws {
+        guard let base = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应活动。")
+        }
+        do {
+            _ = try offerRepo.updateOfferFields(offerId: offerId, patch: patch, basedOn: base, now: nextTimestamp())
+        } catch {
+            throw mapCoreError(error, defaultMessage: "保存修改失败，请刷新后重试。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "已保存修改并锁定已编辑字段")
+    }
+
+    public func unlockOfferField(offerId: String, fieldKey: String) throws {
+        guard let base = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应活动。")
+        }
+        do {
+            _ = try offerRepo.unlockOfferField(offerId: offerId, fieldKey: fieldKey, basedOn: base, now: nextTimestamp())
+        } catch {
+            throw mapCoreError(error, defaultMessage: "解锁字段失败。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "已解锁字段（保留当前内容，允许后续分析更新）")
+    }
+
+    public func setFitOverride(offerId: String, override: FitOverride?) throws {
+        _ = try offerRepo.setFitOverride(offerId: offerId, override: override, now: nextTimestamp())
+        reload()
+        let label = override == nil ? "恢复自动判断" : (override == .eligible ? "手动标为适用" : "手动标为不适用")
+        activeToast = WorkspaceToast(message: "资格已更新：\(label)")
+    }
+
+    public func updateUserNotes(offerId: String, notes: String?) throws {
+        guard let base = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应活动。")
+        }
+        let normalized = notes?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        _ = try offerRepo.updateUserNotes(offerId: offerId, notes: normalized, basedOn: base, now: nextTimestamp())
+        reload()
+        activeToast = WorkspaceToast(message: normalized == nil ? "已清空备注" : "已保存个人备注")
+    }
+
+    @discardableResult
+    public func setOfferDismissed(offerId: String, dismissed: Bool) throws -> TargetedUndoToken {
+        guard let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应活动。")
+        }
+        _ = try offerRepo.setDismissed(offerId: offerId, dismissed: dismissed, now: nextTimestamp())
+        reload()
+        let token = TargetedUndoToken(kind: .offerDismissal(offerId: offerId, previousDismissed: offer.isDismissed))
+        activeToast = WorkspaceToast(
+            message: dismissed ? "已隐藏「\(offer.title)」（可在设置恢复）" : "已恢复「\(offer.title)」到发现",
+            undoToken: token
+        )
+        return token
+    }
+
+    @discardableResult
+    public func ignoreSeries(for offerId: String) throws -> TargetedUndoToken {
+        guard let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应活动。")
+        }
+        let key = offer.effectiveSeriesKey
+        _ = try walletRepo.ignoreSeries(key: key, now: nextTimestamp())
+        reload()
+        let token = TargetedUndoToken(kind: .seriesIgnore(seriesKey: key))
+        activeToast = WorkspaceToast(message: "已永久忽略系列「\(offer.title)」", undoToken: token)
+        return token
+    }
+
+    public func unignoreSeries(key: String) throws {
+        _ = try walletRepo.unignoreSeries(key: key, now: nextTimestamp())
+        reload()
+        activeToast = WorkspaceToast(message: "已恢复该系列活动展示")
+    }
+
+    public func mergeOffer(sourceOfferId: String, into targetOfferId: String) throws {
+        do {
+            _ = try offerRepo.mergeOffers(
+                sourceOfferId: sourceOfferId,
+                into: targetOfferId,
+                resolution: OfferMergeResolution(userNotes: .combine()),
+                now: nextTimestamp()
+            )
+        } catch {
+            throw mapCoreError(error, defaultMessage: "合并活动失败，请检查是否存在已拆分限制。")
+        }
+        reload()
+        selectedOfferId = targetOfferId
+        activeToast = WorkspaceToast(message: "已将重复活动合并并吸收原文证据")
+    }
+
+    public func splitOfferEvidence(
+        offerId: String,
+        sourceIds: Set<String>,
+        newTitle: String?,
+        newBenefit: String?
+    ) throws -> OfferRecord {
+        let result: (remaining: OfferRecord, splitOff: OfferRecord)
+        do {
+            result = try offerRepo.splitEvidence(
+                from: offerId,
+                sourceIds: sourceIds,
+                newTitle: newTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                newBenefit: newBenefit?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                now: nextTimestamp()
+            )
+        } catch {
+            throw mapCoreError(error, defaultMessage: "拆分来源失败，请至少保留一条原来源。")
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "已拆分为独立活动「\(result.splitOff.title)」")
+        return result.splitOff
+    }
+
+    // MARK: - 30-Day Trash (Offers & Entitlements)
+
+    @discardableResult
+    public func softDeleteOffer(id: String) throws -> TargetedUndoToken {
+        guard offers.contains(where: { $0.id == id && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应活动。")
+        }
+        let undo = try offerRepo.softDeleteOffer(offerId: id, now: nextTimestamp(), undoTTLSeconds: 60)
+        reload()
+        if selectedOfferId == id {
+            selectedOfferId = filteredDiscoveryOffers().first?.id
+        }
+        let token = TargetedUndoToken(kind: .offerSoftDelete(offerId: id, undo: undo))
+        activeToast = WorkspaceToast(message: "已移入回收站（30 天内可恢复）", undoToken: token)
+        return token
+    }
+
+    @discardableResult
+    public func softDeleteEntitlement(id: String) throws -> TargetedUndoToken {
+        guard entitlements.contains(where: { $0.id == id && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应权益。")
+        }
+        _ = try walletRepo.softDeleteEntitlement(id: id, now: nextTimestamp())
+        reload()
+        let token = TargetedUndoToken(kind: .entitlementSoftDelete(entitlementId: id))
+        activeToast = WorkspaceToast(message: "权益已移入回收站（30 天内可恢复）", undoToken: token)
+        return token
+    }
+
+    public func restoreOffers(ids: [String]) throws {
+        let restored = try offerRepo.restoreOffers(offerIds: ids, now: nextTimestamp())
+        reload()
+        activeToast = WorkspaceToast(message: "已恢复 \(restored.count) 条活动")
+    }
+
+    public func restoreEntitlements(ids: [String]) throws {
+        let restored = try walletRepo.restoreEntitlements(ids: ids, now: nextTimestamp())
+        reload()
+        activeToast = WorkspaceToast(message: "已恢复 \(restored.count) 项权益")
+    }
+
+    public func purgeOffer(id: String) throws {
+        try offerRepo.purgeOffer(offerId: id)
+        reload()
+        activeToast = WorkspaceToast(message: "已彻底删除活动（独立权益已保留）")
+    }
+
+    public func purgeEntitlement(id: String) throws {
+        try walletRepo.purgeEntitlement(id: id, now: nextTimestamp())
+        reload()
+        activeToast = WorkspaceToast(message: "已彻底删除权益")
+    }
+
+    public func emptyTrash() throws {
+        let res = try offerRepo.emptyTrash(now: nextTimestamp())
+        reload()
+        activeToast = WorkspaceToast(message: "已清空回收站（活动 \(res.offersPurged) 条 · 权益 \(res.entitlementsPurged) 项）")
+    }
+
+    // MARK: - F5 Local Export (Real LibraryExporter)
+
+    public func exportLibraryJSON() -> String {
+        (try? LibraryExporter.exportJSON(container: container, now: nextTimestamp())) ?? "{}"
+    }
+
+    public func exportLibraryMarkdown() -> String {
+        (try? LibraryExporter.exportMarkdown(container: container, now: nextTimestamp())) ?? ""
+    }
+
+    // MARK: - Non-Jumping New Arrival Banner
+
+    public func simulateNewArrival() {
+        newArrivalSequence += 1
+        let now = "2026-12-18T02:\(String(format: "%02d", 30 + (newArrivalSequence % 20))):00Z"
+        let offer = OfferRecord(
+            id: "offer-new-arrival-\(newArrivalSequence)",
+            issuer: "招商银行",
+            title: "岁末午间轻食立减（新到）",
+            benefit: "指定轻食满 ¥50 减 ¥15",
+            category: .directDiscount,
+            audience: .existingCustomer,
+            cadence: "活动期 2 次",
+            deadline: "2026-12-31",
+            path: "掌上生活 → 午间轻食",
+            fitPredicate: FitPredicate(
+                clauses: [SingleCardClause(bank: "招商银行", cardType: .credit, minTier: .platinum)]
+            ),
+            evidence: [
+                OfferEvidence(
+                    sourceId: "src-arrival-\(newArrivalSequence)",
+                    blockId: "B1",
+                    kind: .official,
+                    note: "本机实时识别新到活动：即日起至 12 月 31 日，招行白金卡用户在指定轻食商户消费满 50 元立减 15 元。",
+                    observedAt: now
+                )
+            ],
+            publishedAt: now,
+            createdAt: now
+        )
+        if let inserted = try? offerRepo.insertOffer(offer) {
+            reload()
+            // Preserve current reading selection; surface non-jumping banner instead.
+            pendingNewArrivalOfferId = inserted.id
+        }
+    }
+
+    public func acknowledgeNewArrival(jumpToOffer: Bool = true) {
+        let target = pendingNewArrivalOfferId
+        pendingNewArrivalOfferId = nil
+        if jumpToOffer, let target {
+            selectedSpace = .discovery
+            selectedInstitutionKey = nil
+            discoveryScope = .discovery
+            selectedOfferId = target
+        }
+    }
+
+    // MARK: - Operations & Profile Controls
+
+    public func toggleRecognitionPaused() {
+        isRecognitionPaused.toggle()
+        activeToast = WorkspaceToast(message: isRecognitionPaused ? "已暂停本机识别（采集不受影响）" : "已恢复本机识别")
+    }
+
+    public func retryFailedSources() {
+        let count = (try? sourceRepo.retryFailedSources(now: nextTimestamp())) ?? 0
+        reload()
+        activeToast = WorkspaceToast(message: count > 0 ? "已重新排队 \(count) 条失败来源" : "当前没有失败项目")
+    }
+
+    public func requeueOfferSources(offerId: String) {
+        guard let offer = offers.first(where: { $0.id == offerId }) else { return }
+        let ids = Array(Set(offer.sourceIds + offer.evidence.map(\.sourceId)))
+        let count = (try? sourceRepo.requeueSourcesForReanalysis(ids: ids, now: nextTimestamp())) ?? 0
+        reload()
+        activeToast = WorkspaceToast(message: count > 0 ? "已将 \(count) 条原始来源加入重分析队列" : "已排队重新分析当前活动")
+    }
+
+    public func updateNotificationSettings(quietStartHour: Int, quietEndHour: Int, daytimeReminderHour: Int) {
+        _ = try? walletRepo.updateUserProfile(
+            quietStartHour: quietStartHour,
+            quietEndHour: quietEndHour,
+            daytimeReminderHour: daytimeReminderHour,
+            now: nextTimestamp()
+        )
+        reload()
+        activeToast = WorkspaceToast(message: "已更新提醒与免打扰设置")
+    }
+
+    public func setCatalogInitialized(_ initialized: Bool) {
+        _ = try? walletRepo.updateUserProfile(catalogInitialized: initialized, now: nextTimestamp())
+        reload()
+        activeToast = WorkspaceToast(message: initialized ? "已标记初始持卡录入完成" : "已切换为未完成持卡录入")
+    }
+
+    // MARK: - AI Recognition Pipeline Intake
+
+    public func sampleDraft(for kind: AIRecognitionSampleKind) -> AIRecognitionDraft {
+        switch kind {
+        case .text:
+            return AIRecognitionDraft(
+                text: "【招商银行】经典白金卡岁末餐饮特惠：即日起至 12 月 28 日，每周六在指定合作餐厅单笔实付满 150 元立减 30 元，活动期每人限享 2 次。",
+                imageData: nil,
+                imageName: nil,
+                sampleKind: .text
+            )
+        case .poster:
+            return AIRecognitionDraft(
+                text: "海报 OCR 摘录：交通银行最红星期五 · 超市返现升级，每周五 10:00 买单吧报名，满 200 返 10% 最高 30 元（至 12/31）。",
+                imageData: nil,
+                imageName: "bocom-friday-poster.png",
+                sampleKind: .poster
+            )
+        case .card:
+            return AIRecognitionDraft(
+                text: "银行卡管理页截图：招商银行 · 自由人生白金卡 · 银联信用卡 · 尾号 7419（上海）",
+                imageData: nil,
+                imageName: "cmb-card-screenshot.png",
+                sampleKind: .card
+            )
+        }
+    }
+
+    public func runAIRecognition(
+        text: String,
+        imageData: Data?,
+        imageName: String?,
+        sampleKind: AIRecognitionSampleKind? = nil
+    ) -> AIRecognitionResult {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowered = "\(trimmed) \(imageName ?? "")".lowercased()
+        let isCard = sampleKind == .card
+            || lowered.contains("尾号")
+            || lowered.contains("卡截图")
+            || lowered.contains("card-screenshot")
+            || (lowered.contains("白金卡") && !lowered.contains("满") && !lowered.contains("返") && !lowered.contains("减"))
+
+        let steps = [
+            "JointGate · d3-flash-oQ4e",
+            (imageData != nil || imageName != nil) ? "Vision / Discover · Qwen3.5-4B-8bit" : "Discover · Qwen3.5-4B-8bit",
+            "Match · 查重与归属",
+        ]
+
+        let detectedIssuerKey = detectIssuerKey(in: lowered) ?? "cmb"
+
+        if isCard {
+            let last4 = extractLast4(from: trimmed) ?? "7419"
+            let cardName = trimmed.contains("自由人生") ? "自由人生白金卡"
+                : trimmed.contains("经典白") ? "经典白金卡"
+                : "白金信用卡"
+            let network: CardNetwork = lowered.contains("visa") ? .visa
+                : lowered.contains("master") || lowered.contains("万事达") ? .mastercard
+                : lowered.contains("amex") || lowered.contains("运通") ? .amex
+                : .unionpay
+            let existing = holdings.first {
+                IssuerRegistry.canonicalKey(for: $0.institution) == detectedIssuerKey
+                    && (($0.last4 == last4 && !last4.isEmpty) || $0.name == cardName)
+            }
+            let dedup: AIRecognitionDedupStatus = existing.map { .existingCard(holdingId: $0.id, name: $0.name) } ?? .new
+            return AIRecognitionResult(
+                steps: steps,
+                kind: .card,
+                dedupStatus: dedup,
+                issuerKey: detectedIssuerKey,
+                cardName: cardName,
+                cardNetwork: network,
+                cardType: .credit,
+                cardTier: .platinum,
+                cardLast4: last4,
+                note: existing != nil ? "已命中卡包中相同卡片" : "已从本地视觉管线提取卡种与尾号",
+                rawText: trimmed
+            )
+        }
+
+        // Offer extraction & dedup against active, trashed, and dismissed offers
+        let title: String
+        let benefit: String
+        let category: OfferCategory
+        let deadline: String
+        let cond: String
+
+        if lowered.contains("最红星期五") || sampleKind == .poster {
+            title = "最红星期五 · 超市返现"
+            benefit = "满 ¥200 返 10%，最高 ¥30"
+            category = .timedDrop
+            deadline = "2026-12-31"
+            cond = "每周五 10:00 报名 · 指定线下超市"
+        } else if lowered.contains("餐饮") || sampleKind == .text {
+            title = "岁末餐饮特惠"
+            benefit = "餐饮满 ¥150 减 ¥30"
+            category = .directDiscount
+            deadline = "2026-12-28"
+            cond = "每周六 · 经典白金卡 · 限 2 次"
+        } else {
+            let firstLine = trimmed.split(separator: "\n").first.map(String.init) ?? "新识别优惠活动"
+            title = String(firstLine.prefix(24))
+            benefit = extractBenefitSnippet(from: trimmed) ?? "待核对优惠幅度"
+            category = lowered.contains("抢") || lowered.contains("10:00") ? .timedDrop
+                : lowered.contains("里程") || lowered.contains("积分") ? .pointsBonus
+                : lowered.contains("达标") || lowered.contains("笔") ? .taskCampaign
+                : .directDiscount
+            deadline = "2026-12-31"
+            cond = "由本机 AI 管线提取，入库前可修改"
+        }
+
+        let issuerName = IssuerRegistry.allIssuers.first(where: { $0.key == detectedIssuerKey })?.canonicalName ?? "招商银行"
+        let dedup: AIRecognitionDedupStatus
+        if let trashed = trashedOffers.first(where: { $0.title == title && $0.canonicalIssuer == issuerName }) {
+            dedup = .inTrash(offerId: trashed.id)
+        } else if let dismissed = dismissedOffers.first(where: { $0.title == title && $0.canonicalIssuer == issuerName }) {
+            dedup = .dismissed(offerId: dismissed.id)
+        } else if let existing = activeOffers.first(where: {
+            $0.canonicalIssuer == issuerName && ($0.title == title || title.contains($0.title) || $0.title.contains(title))
+        }) {
+            dedup = .merge(existingOfferId: existing.id, title: existing.title)
+        } else {
+            dedup = .new
+        }
+
+        return AIRecognitionResult(
+            steps: steps,
+            kind: .offer,
+            dedupStatus: dedup,
+            issuerKey: detectedIssuerKey,
+            title: title,
+            benefit: benefit,
+            category: category,
+            deadline: deadline,
+            conditionSummary: cond,
+            note: (imageData != nil || imageName != nil) ? "图文联合提取 · 仅本机运行" : "文本管线提取 · 仅本机运行",
+            rawText: trimmed
+        )
+    }
+
+    @discardableResult
+    public func commitAIRecognitionResult(_ result: AIRecognitionResult) throws -> TargetedUndoToken? {
+        let issuerName = IssuerRegistry.allIssuers.first(where: { $0.key == result.issuerKey })?.canonicalName ?? "招商银行"
+        let now = nextTimestamp()
+
+        switch result.kind {
+        case .card:
+            if case .existingCard(let holdingId, _) = result.dedupStatus {
+                selectedSpace = .wallet
+                selectedInstitutionKey = nil
+                if let firstRow = walletCardGroups(statusFilter: nil, institutionKey: nil)
+                    .first(where: { $0.id == holdingId })?.rows.first {
+                    selectedWalletRowId = firstRow.id
+                }
+                return nil
+            }
+            let saved = try createManualHolding(
+                kind: .card,
+                institution: issuerName,
+                name: result.cardName.isEmpty ? "新识别卡片" : result.cardName,
+                network: result.cardNetwork,
+                tier: result.cardTier,
+                cardType: result.cardType,
+                last4: result.cardLast4,
+                region: nil
+            )
+            let token = TargetedUndoToken(kind: .aiCommitHolding(holdingId: saved.id))
+            activeToast = WorkspaceToast(message: "AI 识别已录入卡片「\(saved.name)」", undoToken: token)
+            return token
+
+        case .offer:
+            if case .merge(let existingId, let existingTitle) = result.dedupStatus {
+                let srcId = "src-ai-\(UUID().uuidString.prefix(8))"
+                _ = try? sourceRepo.captureSource(
+                    SourceRecord(
+                        id: srcId,
+                        kind: .manual,
+                        streamKey: "manual:ai-intake",
+                        senderId: "本机 AI 识别",
+                        receivedAt: now,
+                        discoverStatus: .done,
+                        factStatus: .done,
+                        rawText: result.rawText.isEmpty ? "\(result.title)：\(result.benefit)" : result.rawText
+                    ),
+                    now: now
+                )
+                let ev = OfferEvidence(
+                    sourceId: srcId,
+                    blockId: "B1",
+                    kind: .official,
+                    note: result.rawText.isEmpty ? "\(result.title)：\(result.benefit)" : result.rawText,
+                    observedAt: now
+                )
+                _ = try offerRepo.appendOfferEvidence(offerId: existingId, evidence: [ev], now: now)
+                reload()
+                selectedSpace = .discovery
+                selectedInstitutionKey = nil
+                selectedOfferId = existingId
+                activeToast = WorkspaceToast(message: "已将新来源合并到「\(existingTitle)」")
+                return nil
+            }
+
+            let srcId = "src-ai-\(UUID().uuidString.prefix(8))"
+            _ = try? sourceRepo.captureSource(
+                SourceRecord(
+                    id: srcId,
+                    kind: .manual,
+                    streamKey: "manual:ai-intake",
+                    senderId: "本机 AI 识别",
+                    receivedAt: now,
+                    discoverStatus: .done,
+                    factStatus: .done,
+                    rawText: result.rawText.isEmpty ? "\(result.title)：\(result.benefit)" : result.rawText
+                ),
+                now: now
+            )
+            let offer = OfferRecord(
+                issuer: issuerName,
+                title: result.title.isEmpty ? "新识别活动" : result.title,
+                benefit: result.benefit.isEmpty ? "待核对优惠" : result.benefit,
+                category: result.category,
+                deadline: result.deadline.nilIfEmpty,
+                path: result.conditionSummary.nilIfEmpty,
+                evidence: [
+                    OfferEvidence(
+                        sourceId: srcId,
+                        blockId: "B1",
+                        kind: .official,
+                        note: result.rawText.isEmpty ? "\(result.title)：\(result.benefit)" : result.rawText,
+                        observedAt: now
+                    )
+                ],
+                sourceIds: [srcId],
+                publishedAt: now,
+                createdAt: now,
+                isManual: true
+            )
+            let inserted = try offerRepo.insertOffer(offer)
+            reload()
+            selectedSpace = .discovery
+            selectedInstitutionKey = nil
+            discoveryScope = .discovery
+            selectedOfferId = inserted.id
+            let token = TargetedUndoToken(kind: .aiCommitOffer(offerId: inserted.id, wasNew: true))
+            activeToast = WorkspaceToast(message: "AI 识别已入库「\(inserted.title)」", undoToken: token)
+            return token
+        }
+    }
+
+    // MARK: - Pending Receipt Confirmation (Real Kernel)
 
     @discardableResult
     public func confirmReceipt(receiptId: String, choice: ReceiptConfirmationChoice) throws -> TargetedUndoToken? {
@@ -505,6 +2070,8 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         return token
     }
 
+    // MARK: - Targeted Undo
+
     @discardableResult
     public func performUndo(_ token: TargetedUndoToken) -> Bool {
         guard !consumedUndoIds.contains(token.id) else { return false }
@@ -544,6 +2111,32 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
 
         case .receiptConfirmation(let appliedEffect):
             reverted = undoReceiptEffect(effect: appliedEffect, now: now)
+
+        case .offerDismissal(let offerId, let previousDismissed):
+            reverted = (try? offerRepo.setDismissed(offerId: offerId, dismissed: previousDismissed, now: now)) != nil
+
+        case .seriesIgnore(let seriesKey):
+            reverted = (try? walletRepo.unignoreSeries(key: seriesKey, now: now)) != nil
+
+        case .offerSoftDelete(_, let undo):
+            reverted = (try? offerRepo.performUndo(undo)) != nil
+
+        case .entitlementSoftDelete(let entitlementId):
+            reverted = (try? walletRepo.restoreEntitlement(id: entitlementId, now: now)) != nil
+
+        case .aiCommitOffer(let offerId, let wasNew):
+            guard wasNew else { return false }
+            reverted = (try? offerRepo.purgeOffer(offerId: offerId)) != nil
+
+        case .aiCommitHolding(let holdingId):
+            reverted = (try? walletRepo.deleteHolding(id: holdingId, now: now)) != nil
+
+        case .sourceErrorFlag(let sourceId, let hadFlag, let prevCategory, let prevNote):
+            if hadFlag, let prevCategory {
+                reverted = (try? sourceRepo.flagSourceError(id: sourceId, category: prevCategory, note: prevNote, now: now)) != nil
+            } else {
+                reverted = (try? sourceRepo.clearSourceError(id: sourceId, now: now)) != nil
+            }
         }
 
         if reverted {
@@ -554,26 +2147,48 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         return reverted
     }
 
+    public func undoActiveToastIfAvailable() {
+        if let token = activeToast?.undoToken {
+            _ = performUndo(token)
+        }
+    }
+
     public func dismissToast() { activeToast = nil }
 
     public func resetSyntheticLibrary() {
-        (offerRepo, walletRepo, sourceRepo) = Self.makeSeededRepositories()
+        (container, offerRepo, walletRepo, sourceRepo) = Self.makeSeededRepositories()
         consumedUndoIds = []
         mutationSequence = 0
+        newArrivalSequence = 0
+        pendingNewArrivalOfferId = nil
+        isRecognitionPaused = false
+        navigationBackStack = []
+        selectedSpace = .discovery
+        selectedInstitutionKey = nil
+        institutionSpace = .discovery
+        discoveryScope = .discovery
+        isGlobalSearch = false
+        searchQuery = ""
+        resetDiscoveryFilters()
+        selectedTrackingPhases = []
+        selectedWalletStatus = .current
+        selectedOfferId = SyntheticWorkspaceFixtures.OfferID.market
+        selectedTrackedOfferId = SyntheticWorkspaceFixtures.OfferID.market
+        selectedWalletRowId = "\(SyntheticWorkspaceFixtures.HoldingID.cmbClassic)::\(SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool)"
         reload()
         activeToast = WorkspaceToast(message: "已重置为初始合成示例数据")
     }
 
     // MARK: - Private Helpers
 
-    private static func makeSeededRepositories() -> (OfferRepository, WalletRepository, SourceRepository) {
+    private static func makeSeededRepositories() -> (DatabaseContainer, OfferRepository, WalletRepository, SourceRepository) {
         do {
             let container = try DatabaseContainer(inMemory: true)
             let offerRepo = OfferRepository(container: container)
             let walletRepo = WalletRepository(container: container)
             let sourceRepo = SourceRepository(container: container)
             try SyntheticWorkspaceFixtures.seed(offerRepo: offerRepo, walletRepo: walletRepo, sourceRepo: sourceRepo)
-            return (offerRepo, walletRepo, sourceRepo)
+            return (container, offerRepo, walletRepo, sourceRepo)
         } catch {
             fatalError("Failed to initialize synthetic in-memory preview database: \(error)")
         }
@@ -581,14 +2196,48 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
 
     internal func reload() {
         holdings = (try? walletRepo.fetchHoldings(activeOnly: true)) ?? []
-        profile = (try? walletRepo.fetchUserProfile()) ?? UserProfileRecord(catalogInitialized: true)
-        if let current = try? offerRepo.fetchActiveOffers(), current != offers {
-            offers = current
-            searchEngine.rebuild(with: current)
-        }
+        userProfile = (try? walletRepo.fetchUserProfile()) ?? UserProfileRecord(catalogInitialized: true)
+        offers = (try? offerRepo.fetchActiveOffers()) ?? []
         participations = (try? walletRepo.fetchParticipations()) ?? []
         entitlements = (try? walletRepo.fetchActiveEntitlements()) ?? []
         pendingSources = (try? sourceRepo.fetchSourcesWithPendingFacts()) ?? []
+        trashedOffers = (try? offerRepo.fetchTrashOffers()) ?? []
+        trashedEntitlements = (try? walletRepo.fetchTrashEntitlements()) ?? []
+        if let stats = try? sourceRepo.fetchSourceStats() {
+            sourceHealthStats = stats
+        }
+        allConsumedSMS = (try? sourceRepo.fetchConsumedSources(channel: .sms)) ?? []
+        allConsumedWeChat = (try? sourceRepo.fetchConsumedSources(channel: .wechat)) ?? []
+
+        searchEngine.rebuildWorkspace(
+            offers: offers,
+            participations: participations,
+            entitlements: entitlements,
+            holdings: holdings
+        )
+        revision += 1
+    }
+
+    private func buildDiscoverySearchTokens(institutionKey: String?) -> [SearchTokenFilter] {
+        var tokens: [SearchTokenFilter] = []
+        if let key = institutionKey, !key.isEmpty {
+            let name = IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName ?? key
+            tokens.append(.issuer(name))
+        }
+        if let issuer = selectedIssuerFilter, !issuer.isEmpty {
+            let name = IssuerRegistry.allIssuers.first(where: { $0.key == issuer })?.canonicalName ?? issuer
+            tokens.append(.issuer(name))
+        }
+        if let cat = selectedCategoryFilter {
+            tokens.append(.category(cat))
+        }
+        if favoriteOnlyFilter {
+            tokens.append(.favoriteOnly)
+        }
+        if let fit = selectedFitFilter {
+            tokens.append(.fitStatus(fit))
+        }
+        return tokens
     }
 
     private func recordManualUse(
@@ -635,6 +2284,15 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         holdings.first { $0.active && IssuerRegistry.canonicalName(for: $0.institution) == offer.canonicalIssuer }?.id
     }
 
+    private func matchedHoldingsSummary(for offer: OfferRecord) -> String {
+        let matched = holdings.filter { $0.active && IssuerRegistry.canonicalName(for: $0.institution) == offer.canonicalIssuer }
+        guard let first = matched.first else { return "待补充卡片信息" }
+        if matched.count == 1 {
+            return "\(first.name)\(first.last4.map { " · \($0)" } ?? "")"
+        }
+        return "\(first.name) 等 \(matched.count) 张"
+    }
+
     private func activeParticipation(for offerId: String) -> ParticipationRecord? {
         if let period = catalog.offerMeta[offerId]?.periodKey,
            let exact = participations.first(where: { $0.offerId == offerId && $0.periodKey == period }) {
@@ -646,7 +2304,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
     private func makeOpenOccurrence(for offer: OfferRecord, participation: ParticipationRecord?) -> OpenOccurrenceSummary? {
         guard let participation, participation.trackingEnabled, offer.planningRules?.enrollmentMode == .manual else { return nil }
         guard let identity = CalendarPlanner.expandTrackedOccurrences(
-            offers: [offer], participations: [participation], holdings: holdings, profile: profile,
+            offers: [offer], participations: [participation], holdings: holdings, profile: userProfile,
             from: previewInstant, to: referenceDate.addingDays(31).date(in: previewZone.identifier)!,
             localTimeZone: previewZone, includeInactiveStates: true
         ).first(where: { $0.identity.kind == .enrollmentWindow })?.identity else { return nil }
@@ -661,14 +2319,34 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
     }
 
     private func classifyTrackingStatus(
-        participation: ParticipationRecord, headline: ProgressSnapshot?, openOccurrence: OpenOccurrenceSummary?
-    ) -> (String, TrackingStatusFilter) {
-        if let openOccurrence, openOccurrence.canConfirmNow { return ("待报名 · \(openOccurrence.deadlineLabel)", .needsEnrollment) }
-        if headline?.isAchieved == true { return ("已达标 · 待领取", .claimable) }
-        if openOccurrence?.enrollmentState == .enrolled || participation.enrollmentState == .enrolled {
-            return (headline?.label ?? "已报名 · 进行中", .inProgress)
+        offer: OfferRecord,
+        participation: ParticipationRecord,
+        headline: ProgressSnapshot?,
+        openOccurrence: OpenOccurrenceSummary?
+    ) -> (String, TrackingStatusFilter, Set<TrackingPhaseFilter>) {
+        var phases: Set<TrackingPhaseFilter> = []
+        let linkedEnts = entitlements.filter { $0.linkedOfferId == offer.id }
+        if linkedEnts.contains(where: { $0.state == .claimable }) {
+            phases.insert(.claimable)
         }
-        return ("跟踪中", .inProgress)
+        if linkedEnts.contains(where: { $0.state == .promised }) {
+            phases.insert(.promised)
+        }
+
+        if let openOccurrence, openOccurrence.canConfirmNow {
+            phases.insert(.needsEnrollment)
+            return ("待报名 · \(openOccurrence.deadlineLabel)", .needsEnrollment, phases)
+        }
+        if headline?.isAchieved == true {
+            phases.insert(.claimable)
+            return ("已达标 · 待领取", .claimable, phases)
+        }
+        if openOccurrence?.enrollmentState == .enrolled || participation.enrollmentState == .enrolled {
+            phases.insert(.inProgress)
+            return (headline?.label ?? "已报名 · 进行中", .inProgress, phases)
+        }
+        phases.insert(.inProgress)
+        return ("跟踪中", .inProgress, phases)
     }
 
     private func makeWalletRow(for item: EntitlementRecord, contextHoldingId: String?) -> WalletEntitlementRow {
@@ -690,6 +2368,37 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             latestChangeText: latestChangeText,
             expiryDisplay: item.expiresAt.flatMap(CivilDate.init(isoString:)).map { "\($0.month)/\($0.day) 到期" }
         )
+    }
+
+    private func detectIssuerKey(in loweredText: String) -> String? {
+        let extracted = IssuerRegistry.extractEntityKeys(issuer: "", title: "", text: loweredText)
+        if let preferred = extracted.first(where: { key in
+            guard let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) else { return false }
+            return known.domain == .bank || known.domain == .airline || known.domain == .payment
+        }) {
+            return preferred
+        }
+        return extracted.first
+    }
+
+    private func extractLast4(from text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"(?:尾号\s*|[*•]{2,4})(\d{4})"#) else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              let r = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[r])
+    }
+
+    private func extractBenefitSnippet(from text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"满\s*[¥￥]?\d+[^，。；\n]{1,16}"#) else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              let r = Range(match.range, in: text) else {
+            return nil
+        }
+        return String(text[r])
     }
 
     private func mapCoreError(_ error: Error, defaultMessage: String) -> WorkspaceWriteError {
@@ -715,5 +2424,11 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         mutationSequence += 1
         let seconds = 10 + mutationSequence
         return String(format: "2026-12-18T02:%02d:%02dZ", (45 + seconds / 60) % 60, seconds % 60)
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
     }
 }

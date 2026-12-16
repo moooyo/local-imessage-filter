@@ -44,10 +44,16 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
             searchQuery: ""
         )
         XCTAssertTrue(favorites.allSatisfy(\.offer.isFavorite))
+        // M5 Favorites retains favorited ineligible offers while hiding ended/expired favorited offers.
         XCTAssertEqual(
             Set(favorites.map(\.id)),
-            Set([SyntheticWorkspaceFixtures.OfferID.dining, SyntheticWorkspaceFixtures.OfferID.fly])
+            Set([
+                SyntheticWorkspaceFixtures.OfferID.dining,
+                SyntheticWorkspaceFixtures.OfferID.fly,
+                SyntheticWorkspaceFixtures.OfferID.ineligibleFavorite,
+            ])
         )
+        XCTAssertFalse(favorites.contains(where: { $0.id == SyntheticWorkspaceFixtures.OfferID.endedFavorite }))
     }
 
     func testInstantTrackingDefaultsRemindersOffAndSupportsUndo() {
@@ -129,7 +135,8 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
             200
         )
         XCTAssertEqual(metrics.availableVoucherCount, 2)
-        XCTAssertEqual(metrics.redeemableMiles.minorUnits, 2_864_000)
+        // Cathay Pacific (28,640 = 2_864_000) + Air China (12,380 = 1_238_000) = 4_102_000.
+        XCTAssertEqual(metrics.redeemableMiles.minorUnits, 4_102_000)
     }
 
     func testMacSharedPoolReceiptConfirmationAndReviewFlow() throws {
@@ -916,5 +923,278 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
             XCTAssertEqual(try offers.fetchOffer(id: offer.id)?.planningRules?.enrollmentCycle, same ? nil : .monthly)
             XCTAssertEqual(try wallet.fetchParticipations().filter { $0.enrollmentState == .enrolled }.map(\.subjectHoldingId), [card])
         }
+    }
+
+    // MARK: - Design Parity & M2–M9 + Consumed Messages + AI Recognition Tests
+
+    func testIssuerLogoResourcesResolvesBundledPNGsAndAliases() {
+        XCTAssertNotNil(IssuerLogoResources.imageURL(for: "cmb"))
+        XCTAssertNotNil(IssuerLogoResources.imageURL(for: "招商银行"))
+        XCTAssertEqual(IssuerLogoResources.assetFileKey(for: "bocom"), "bankcomm")
+        XCTAssertNotNil(IssuerLogoResources.imageURL(for: "交通银行"))
+        XCTAssertEqual(IssuerLogoResources.assetFileKey(for: "pab"), "pingan")
+        XCTAssertNotNil(IssuerLogoResources.imageURL(for: "平安银行"))
+        XCTAssertEqual(IssuerLogoResources.assetFileKey(for: "scb"), "sc")
+        XCTAssertNotNil(IssuerLogoResources.imageURL(for: "渣打银行"))
+        XCTAssertNotNil(IssuerLogoResources.imageURL(for: "wechatpay"))
+        XCTAssertNotNil(IssuerLogoResources.imageURL(for: "airchina"))
+        XCTAssertNotNil(IssuerLogoResources.imageURL(for: "cathaypacific"))
+        // Unbundled issuers gracefully return nil so UI falls back to tinted SF Symbol.
+        XCTAssertNil(IssuerLogoResources.imageURL(for: "alipayhk"))
+        XCTAssertNil(IssuerLogoResources.imageURL(for: "个人记录"))
+    }
+
+    func testSidebarExposesAll9PaymentsAnd2AirlinesAndGlobalSearchCrossesAllSpaces() {
+        let store = SyntheticWorkspaceStore()
+        let groups = store.institutionGroups()
+        let payments = groups.first(where: { $0.id == "payments" })?.items.map(\.key) ?? []
+        let airlines = groups.first(where: { $0.id == "airlines" })?.items.map(\.key) ?? []
+
+        XCTAssertEqual(payments.count, 9)
+        XCTAssertEqual(
+            Set(payments),
+            Set(["wechatpay", "alipay", "cloudquickpass", "applepay", "alipayhk", "jdpay", "douyinpay", "meituanpay", "ecny"])
+        )
+        XCTAssertEqual(Set(airlines), Set(["cathaypacific", "airchina"]))
+
+        // In-place Global Search across Offers, Tracking, Wallet Entitlements, and Holdings.
+        store.isGlobalSearch = true
+        store.searchQuery = "龙腾"
+        let loungeHits = store.globalSearchResults
+        XCTAssertTrue(
+            loungeHits.entitlements.contains(where: { $0.entitlement.id == SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool }),
+            "Global search for 龙腾 must hit lounge entitlements via LocalSearchEngine.searchWorkspace."
+        )
+
+        store.searchQuery = "招行"
+        let cmbHits = store.globalSearchResults
+        XCTAssertFalse(cmbHits.offers.isEmpty)
+        XCTAssertFalse(cmbHits.tracking.isEmpty)
+        XCTAssertFalse(cmbHits.entitlements.isEmpty)
+        XCTAssertFalse(cmbHits.holdings.isEmpty)
+    }
+
+    func testPendingFourthSectionActiveProgressDoesNotInflateBadgeCount() {
+        let store = SyntheticWorkspaceStore()
+        let projection = store.pendingProjection()
+
+        XCTAssertEqual(projection.badgeCount, 7, "Badge count must strictly reflect only the 3 counted sections.")
+        XCTAssertFalse(projection.progressItems.isEmpty, "Section 4 (activeProgress) should project tracked progress snapshots.")
+        XCTAssertTrue(projection.progressItems.allSatisfy { $0.section == .activeProgress && !$0.section.countsTowardBadge })
+    }
+
+    func testTrackingCalendarLinkedClaimsEstimatedPayoutsAndAdditivePersonalReminders() throws {
+        let store = SyntheticWorkspaceStore()
+        let decEvents = store.calendarEvents(year: 2026, month: 12)
+
+        // Linked claimable reward deadline (coffeeClaimableRight -> Dec 28) & informational estimated payout (tripPromisedAward -> Dec 20).
+        XCTAssertTrue(
+            decEvents.contains(where: {
+                $0.localDate == CivilDate(year: 2026, month: 12, day: 28) && $0.subtitle == "领取截止"
+            }),
+            "Tracking calendar must include linkedClaimDeadlines."
+        )
+        XCTAssertTrue(
+            decEvents.contains(where: {
+                $0.localDate == CivilDate(year: 2026, month: 12, day: 20) && $0.isInformational && $0.subtitle.contains("仅供参考")
+            }),
+            "Tracking calendar must include informational estimatedPayouts."
+        )
+
+        // Opt-in official reminder on fit == .pending offer (M1=B) + independent additive personal reminder.
+        let flyId = SyntheticWorkspaceFixtures.OfferID.fly
+        XCTAssertEqual(store.offerDetail(offerId: flyId)?.fitStatus, .pending)
+        try store.setReminderLevel(offerId: flyId, level: .normal)
+        XCTAssertEqual(store.offerDetail(offerId: flyId)?.reminderLevel, .normal)
+
+        let fireDate = try XCTUnwrap(CivilDate(year: 2026, month: 12, day: 21).date(in: "Asia/Shanghai", hour: 9, minute: 30))
+        let personal = try store.savePersonalReminder(offerId: flyId, fireAt: fireDate, label: "核实国泰受邀邮件")
+
+        // Turning official reminder off preserves the additive personal reminder and keeps it on calendar!
+        try store.setReminderLevel(offerId: flyId, level: .off)
+        XCTAssertEqual(store.offerDetail(offerId: flyId)?.reminderLevel, .off)
+        XCTAssertEqual(store.offerDetail(offerId: flyId)?.personalReminders.first?.id, personal.id)
+
+        let updatedEvents = store.calendarEvents(year: 2026, month: 12)
+        XCTAssertTrue(updatedEvents.contains(where: {
+            $0.localDate == CivilDate(year: 2026, month: 12, day: 21) && $0.subtitle == "核实国泰受邀邮件"
+        }))
+
+        try store.togglePersonalReminder(offerId: flyId, id: personal.id, enabled: false)
+        XCTAssertEqual(store.offerDetail(offerId: flyId)?.personalReminders.first?.enabled, false)
+        try store.deletePersonalReminder(offerId: flyId, id: personal.id)
+        XCTAssertTrue(store.offerDetail(offerId: flyId)?.personalReminders.isEmpty == true)
+    }
+
+    func testWalletByExpirySplitAirlineEventsZeroPointCalibrationMuteAndSoftDelete() throws {
+        let store = SyntheticWorkspaceStore()
+        let expiryRows = store.walletExpiryRows()
+
+        // Air China has TWO split verified events on the exact same date 2026-12-31:
+        // one .redeemableExpiry and one merged .qualification (miles + segments).
+        let dec31AirChina = expiryRows.filter {
+            $0.entitlementID == SyntheticWorkspaceFixtures.EntitlementID.airChinaMiles
+                && $0.localDate == CivilDate(year: 2026, month: 12, day: 31)
+        }
+        XCTAssertEqual(dec31AirChina.count, 2)
+        let airChinaAccount = try XCTUnwrap(store.airlineAccounts(forInstitutionKey: "airchina").first)
+        XCTAssertEqual(airChinaAccount.entitlement.airlineMetadata.tierExpiresAt, CivilDate(year: 2027, month: 6, day: 30))
+
+        // Calibrate shared lounge pool down to 0 points — pool remains active and queryable for ledger/re-calibration.
+        let poolId = SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool
+        try store.calibrateBalance(entitlementId: poolId, newBalance: 0)
+        let zeroPool = try XCTUnwrap(store.entitlementDetail(entitlementId: poolId, contextHoldingId: nil))
+        XCTAssertEqual(zeroPool.entitlement.state, .available)
+        XCTAssertEqual(zeroPool.remainingBalance?.minorUnits, 0)
+
+        // Mute & soft-delete an independent entitlement with targeted undo.
+        let cinemaId = SyntheticWorkspaceFixtures.EntitlementID.independentCinema
+        try store.toggleEntitlementMute(id: cinemaId)
+        XCTAssertEqual(store.entitlementDetail(entitlementId: cinemaId, contextHoldingId: nil)?.entitlement.muted, true)
+
+        let deleteUndo = try store.softDeleteEntitlement(id: cinemaId)
+        XCTAssertNil(store.entitlementDetail(entitlementId: cinemaId, contextHoldingId: nil))
+        XCTAssertTrue(store.trashedEntitlements.contains(where: { $0.id == cinemaId }))
+        XCTAssertTrue(store.performUndo(deleteUndo))
+        XCTAssertNotNil(store.entitlementDetail(entitlementId: cinemaId, contextHoldingId: nil))
+    }
+
+    func testSeriesIgnoreManualOfferFieldLockUnlockExportAndFullTrashWorkflow() throws {
+        let store = SyntheticWorkspaceStore()
+
+        // Manual offer (`isManual: true`) is immediately visible in default Discovery even for an unheld issuer.
+        let manual = try store.createManualOffer(
+            issuer: "个人记录",
+            title: "本地咖啡馆储值活动",
+            benefit: "充 ¥200 送 ¥40",
+            category: .directDiscount,
+            deadline: "2026-12-31",
+            cadence: nil,
+            path: nil,
+            notes: "楼下精品咖啡"
+        )
+        XCTAssertTrue(manual.isManual)
+        XCTAssertTrue(store.filteredDiscoveryOffers().contains(where: { $0.id == manual.id }))
+
+        // Edit field -> locked; unlock field -> keeps edited text while clearing lock.
+        try store.updateOfferFields(offerId: manual.id, patch: OfferFieldPatch(benefit: "充 ¥200 送 ¥50"))
+        XCTAssertEqual(store.offerDetail(offerId: manual.id)?.offer.benefit, "充 ¥200 送 ¥50")
+        XCTAssertTrue(store.offerDetail(offerId: manual.id)?.lockedFieldKeys.contains("benefit") == true)
+        try store.unlockOfferField(offerId: manual.id, fieldKey: "benefit")
+        XCTAssertEqual(store.offerDetail(offerId: manual.id)?.offer.benefit, "充 ¥200 送 ¥50")
+        XCTAssertFalse(store.offerDetail(offerId: manual.id)?.lockedFieldKeys.contains("benefit") == true)
+
+        // Permanent series ignore hides the offer from Discovery and restores cleanly.
+        let diningId = SyntheticWorkspaceFixtures.OfferID.dining
+        let ignoreUndo = try store.ignoreSeries(for: diningId)
+        XCTAssertFalse(store.filteredDiscoveryOffers().contains(where: { $0.id == diningId }))
+        XCTAssertTrue(store.performUndo(ignoreUndo))
+        XCTAssertTrue(store.filteredDiscoveryOffers().contains(where: { $0.id == diningId }))
+
+        // F5 Export via real LibraryExporter
+        let jsonExport = store.exportLibraryJSON()
+        let mdExport = store.exportLibraryMarkdown()
+        XCTAssertTrue(jsonExport.contains("本地咖啡馆储值活动"))
+        XCTAssertTrue(mdExport.contains("# Rewards Filter Library Export"))
+        XCTAssertTrue(mdExport.contains("本地咖啡馆储值活动"))
+
+        // 30-Day Trash: soft-delete both an offer and an entitlement, batch-restore, then soft-delete & purge early.
+        _ = try store.softDeleteOffer(id: manual.id)
+        _ = try store.softDeleteEntitlement(id: SyntheticWorkspaceFixtures.EntitlementID.independentCinema)
+        XCTAssertTrue(store.trashedOffers.contains(where: { $0.id == manual.id }))
+        XCTAssertTrue(store.trashedEntitlements.contains(where: { $0.id == SyntheticWorkspaceFixtures.EntitlementID.independentCinema }))
+
+        try store.restoreOffers(ids: [manual.id])
+        try store.restoreEntitlements(ids: [SyntheticWorkspaceFixtures.EntitlementID.independentCinema])
+        XCTAssertTrue(store.trashedOffers.isEmpty)
+        XCTAssertTrue(store.trashedEntitlements.isEmpty)
+
+        _ = try store.softDeleteOffer(id: manual.id)
+        try store.purgeOffer(id: manual.id)
+        XCTAssertTrue(store.trashedOffers.isEmpty)
+        XCTAssertNil(store.offerDetail(offerId: manual.id))
+    }
+
+    func testConsumedMessagesChannelSeparationErrorTaggingAndJSONLExport() throws {
+        let store = SyntheticWorkspaceStore()
+        let smsAll = store.consumedSources(channel: .sms, outcome: nil, flaggedOnly: false)
+        let wxAll = store.consumedSources(channel: .wechat, outcome: nil, flaggedOnly: false)
+
+        XCTAssertFalse(smsAll.isEmpty)
+        XCTAssertFalse(wxAll.isEmpty)
+        XCTAssertTrue(smsAll.allSatisfy { $0.channel == .sms && $0.source.kind == .messages })
+        XCTAssertTrue(wxAll.allSatisfy { $0.channel == .wechat && ($0.source.kind == .wxGroup || $0.source.kind == .wxOfficial) })
+
+        // Pre-flagged SMS error case exists out of the box.
+        let initialFlags = store.flaggedErrorCounts()
+        XCTAssertEqual(initialFlags.sms, 1)
+        XCTAssertEqual(initialFlags.wechat, 0)
+
+        // Flag a WeChat source inline, verify JSONL export, then undo cleanly.
+        let wxChatId = SyntheticWorkspaceFixtures.SourceID.wxFilteredChat
+        let flagUndo = try store.flagSourceError(id: wxChatId, category: .extractionError, note: "测试错例备注")
+        XCTAssertEqual(store.flaggedErrorCounts().wechat, 1)
+        XCTAssertEqual(store.flaggedErrorCounts().total, 2)
+
+        let wxJSONL = store.exportFlaggedErrorCasesJSONL(channel: .wechat)
+        XCTAssertTrue(wxJSONL.contains(wxChatId))
+        XCTAssertTrue(wxJSONL.contains("extraction_error"))
+        XCTAssertFalse(wxJSONL.contains(SyntheticWorkspaceFixtures.SourceID.smsFlaggedFalseNegative))
+
+        XCTAssertTrue(store.performUndo(flagUndo))
+        XCTAssertEqual(store.flaggedErrorCounts().wechat, 0)
+        XCTAssertEqual(store.flaggedErrorCounts().total, 1)
+    }
+
+    func testAIRecognitionPipelineTextPosterCardCommitAndUndo() throws {
+        let store = SyntheticWorkspaceStore()
+
+        // 1. Text sample -> creates new offer & supports targeted undo
+        let textDraft = store.sampleDraft(for: .text)
+        let textResult = store.runAIRecognition(
+            text: textDraft.text,
+            imageData: nil,
+            imageName: nil,
+            sampleKind: .text
+        )
+        XCTAssertEqual(textResult.kind, .offer)
+        XCTAssertEqual(textResult.dedupStatus, .new)
+        XCTAssertEqual(textResult.steps.count, 3)
+
+        let offerUndo = try XCTUnwrap(try store.commitAIRecognitionResult(textResult))
+        let createdOfferId = try XCTUnwrap(store.selectedOfferId)
+        XCTAssertEqual(store.offerDetail(offerId: createdOfferId)?.offer.title, textResult.title)
+        XCTAssertTrue(store.performUndo(offerUndo))
+        XCTAssertNil(store.offerDetail(offerId: createdOfferId))
+
+        // 2. Poster sample -> detects existing 最红星期五 offer as merge candidate
+        let posterDraft = store.sampleDraft(for: .poster)
+        let posterResult = store.runAIRecognition(
+            text: posterDraft.text,
+            imageData: nil,
+            imageName: posterDraft.imageName,
+            sampleKind: .poster
+        )
+        if case .merge(let existingId, _) = posterResult.dedupStatus {
+            XCTAssertEqual(existingId, SyntheticWorkspaceFixtures.OfferID.market)
+        } else {
+            XCTFail("Expected poster sample to detect merge with existing market offer, got \(posterResult.dedupStatus)")
+        }
+
+        // 3. Card screenshot sample -> creates new card holding & supports targeted undo
+        let cardDraft = store.sampleDraft(for: .card)
+        let cardResult = store.runAIRecognition(
+            text: cardDraft.text,
+            imageData: nil,
+            imageName: cardDraft.imageName,
+            sampleKind: .card
+        )
+        XCTAssertEqual(cardResult.kind, .card)
+        XCTAssertEqual(cardResult.cardLast4, "7419")
+        let beforeHoldings = store.holdings.count
+        let cardUndo = try XCTUnwrap(try store.commitAIRecognitionResult(cardResult))
+        XCTAssertEqual(store.holdings.count, beforeHoldings + 1)
+        XCTAssertTrue(store.performUndo(cardUndo))
+        XCTAssertEqual(store.holdings.count, beforeHoldings)
     }
 }

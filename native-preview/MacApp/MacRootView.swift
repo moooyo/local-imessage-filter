@@ -1,40 +1,105 @@
 import DealRadarCore
 import SwiftUI
 
-/// Three-column adaptive Mac preview shell wired to `SyntheticWorkspaceStore`.
+/// Shared UI command bus between `.commands` menu shortcuts and `MacRootView`.
+@MainActor
+@Observable
+final class PreviewUIActions {
+    var showSettings = false
+    var settingsTab: SettingsTab = .operations
+    var showAIRecognize = false
+    var manualCreateKind: ManualCreateKind? = nil
+    var showMenuBarPopover = false
+    var focusSearchTrigger: Int = 0
+
+    func openSettings(_ tab: SettingsTab) {
+        settingsTab = tab
+        showSettings = true
+    }
+}
+
+/// Three-column adaptive single-Mac preview shell wired directly to `SyntheticWorkspaceStore` (`DealRadarCore`).
 struct MacRootView: View {
-    let store: SyntheticWorkspaceStore
-
-    @State private var selectedSpace: PrimarySpace = .discovery
-    @State private var selectedInstitutionKey: String?
-    @State private var discoveryScope: DiscoveryScope = .discovery
-    @State private var includeIneligible = false
-    @State private var searchQuery = ""
-    @State private var trackingFilter: TrackingStatusFilter = .all
-
-    @State private var selectedOfferId: String? = SyntheticWorkspaceFixtures.OfferID.market
-    @State private var selectedTrackedOfferId: String? = SyntheticWorkspaceFixtures.OfferID.market
-    @State private var selectedWalletRowId: String? =
-        "\(SyntheticWorkspaceFixtures.HoldingID.cmbClassic)::\(SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool)"
+    @Bindable var store: SyntheticWorkspaceStore
+    @Bindable var ui: PreviewUIActions
 
     @State private var showPendingPopover = false
+    @State private var showAirlinePopover = false
     @State private var expandedGroups: Set<String> = ["banks", "payments", "airlines"]
+    @State private var editingHolding: IdentifiableHolding?
+    @FocusState private var isSearchFocused: Bool
 
     var body: some View {
         NavigationSplitView {
             sidebarView
         } content: {
             contentColumnView
-                .navigationSplitViewColumnWidth(min: 310, ideal: 360, max: 460)
+                .navigationSplitViewColumnWidth(min: 330, ideal: 380, max: 480)
         } detail: {
             detailColumnView
         }
         .toolbar {
+            ToolbarItemGroup(placement: .navigation) {
+                Button {
+                    store.navigateBack()
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .disabled(!store.canNavigateBack)
+                .help(store.backButtonTitle)
+                .accessibilityLabel(store.backButtonTitle)
+            }
+
             ToolbarItemGroup(placement: .automatic) {
+                if store.isSelectedInstitutionAirline {
+                    Button {
+                        showAirlinePopover.toggle()
+                    } label: {
+                        Label("会员账户", systemImage: "person.crop.circle")
+                    }
+                    .popover(isPresented: $showAirlinePopover, arrowEdge: .bottom) {
+                        AirlineMemberPopoverView(
+                            store: store,
+                            institutionKey: store.selectedInstitutionKey,
+                            onOpenInWallet: { entitlementId in
+                                showAirlinePopover = false
+                                store.openEntitlement(id: entitlementId, fromTitle: store.currentNavigationTitle())
+                            }
+                        )
+                        .frame(width: 420, height: 500)
+                    }
+                }
+
+                inlineSearchToolbarControl
+
+                Menu {
+                    Button {
+                        ui.showAIRecognize = true
+                    } label: {
+                        Label("AI 识别（文本 / 截图 / 海报）", systemImage: "sparkles")
+                    }
+                    Divider()
+                    ForEach(ManualCreateKind.allCases) { kind in
+                        Button(kind.title) {
+                            ui.manualCreateKind = kind
+                        }
+                    }
+                } label: {
+                    Label("新建", systemImage: "plus")
+                }
+                .help("新建或启动 AI 识别 (⌘N)")
+
+                Button {
+                    ui.showAIRecognize = true
+                } label: {
+                    Label("导入", systemImage: "square.and.arrow.down")
+                }
+                .help("AI 识别导入 (⌘I)")
+
                 Button {
                     showPendingPopover.toggle()
                 } label: {
-                    let count = store.pendingProjection().badgeCount
+                    let count = store.pendingBadgeCount
                     Label(count > 0 ? "待办 \(count)" : "待办", systemImage: "bell.badge")
                         .monospacedDigit()
                 }
@@ -42,35 +107,136 @@ struct MacRootView: View {
                     PendingPanelView(
                         store: store,
                         onSelectOffer: { offerId in
-                            selectedSpace = .discovery
-                            selectedInstitutionKey = nil
-                            selectedOfferId = offerId
+                            store.openOffer(id: offerId, fromTitle: "待办")
                             showPendingPopover = false
                         },
                         onSelectEntitlement: { entitlementId in
-                            selectedSpace = .wallet
-                            selectFirstWalletRow(matching: entitlementId)
+                            store.openEntitlement(id: entitlementId, fromTitle: "待办")
+                            showPendingPopover = false
+                        },
+                        onSelectTrackedOffer: { offerId in
+                            store.openTrackedOffer(id: offerId, fromTitle: "待办")
                             showPendingPopover = false
                         },
                         onClose: { showPendingPopover = false }
                     )
-                    .frame(width: 400, height: 480)
+                    .frame(width: 420, height: 520)
                 }
 
-                Button {
-                    store.resetSyntheticLibrary()
+                Menu {
+                    Button {
+                        ui.openSettings(.consumed)
+                    } label: {
+                        let count = store.flaggedErrorCounts().total
+                        Label(count > 0 ? "已消费信息（错例 \(count)）" : "已消费信息", systemImage: "flag.badge.ellipsis")
+                    }
+
+                    Button {
+                        ui.openSettings(.hiddenTrash)
+                    } label: {
+                        Label("不感兴趣与忽略系列", systemImage: "eye.slash")
+                    }
+
+                    Button {
+                        ui.openSettings(.hiddenTrash)
+                    } label: {
+                        let count = store.trashedOffers.count + store.trashedEntitlements.count
+                        Label(count > 0 ? "回收站（\(count)）" : "回收站", systemImage: "trash")
+                    }
+
+                    Button {
+                        ui.openSettings(.walletExport)
+                    } label: {
+                        Label("导出 JSON / Markdown", systemImage: "square.and.arrow.up")
+                    }
+
+                    Divider()
+
+                    Button {
+                        store.simulateNewArrival()
+                    } label: {
+                        Label("模拟新活动到达", systemImage: "sparkles")
+                    }
+
+                    Button {
+                        ui.showMenuBarPopover = true
+                    } label: {
+                        Label("菜单栏伴随窗口", systemImage: "menubar.rectangle")
+                    }
+
+                    Divider()
+
+                    Button {
+                        store.resetSyntheticLibrary()
+                    } label: {
+                        Label("重置示例", systemImage: "arrow.counterclockwise")
+                    }
                 } label: {
-                    Label("重置示例", systemImage: "arrow.counterclockwise")
+                    Label("更多", systemImage: "ellipsis.circle")
                 }
-                .help("恢复初始合成数据")
+                .popover(isPresented: $ui.showMenuBarPopover, arrowEdge: .bottom) {
+                    MenuBarCompanionContentView(
+                        store: store,
+                        onOpenAI: {
+                            ui.showMenuBarPopover = false
+                            ui.showAIRecognize = true
+                        },
+                        onOpenSettings: { tab in
+                            ui.showMenuBarPopover = false
+                            ui.openSettings(tab)
+                        },
+                        onSelectOffer: { id in
+                            ui.showMenuBarPopover = false
+                            store.openOffer(id: id, fromTitle: "菜单栏")
+                        },
+                        onSelectEntitlement: { id in
+                            ui.showMenuBarPopover = false
+                            store.openEntitlement(id: id, fromTitle: "菜单栏")
+                        }
+                    )
+                    .frame(width: 340)
+                }
             }
+        }
+        .onChange(of: ui.focusSearchTrigger) { _, _ in
+            isSearchFocused = true
+        }
+        .onKeyPress(.escape) {
+            if store.isGlobalSearch {
+                store.isGlobalSearch = false
+                return .handled
+            }
+            return .ignored
+        }
+        .sheet(isPresented: $ui.showSettings) {
+            SettingsSplitView(
+                store: store,
+                activeTab: $ui.settingsTab,
+                onOpenOffer: { offerId in
+                    store.openOffer(id: offerId, fromTitle: "已消费信息")
+                }
+            )
+        }
+        .sheet(isPresented: $ui.showAIRecognize) {
+            AIRecognizeSheetView(
+                store: store,
+                onOpenSettingsTab: { tab in
+                    ui.openSettings(tab)
+                }
+            )
+        }
+        .sheet(item: $ui.manualCreateKind) { kind in
+            ManualCreateSheetView(store: store, kind: kind)
+        }
+        .sheet(item: $editingHolding) { wrapped in
+            HoldingProfileEditorSheet(store: store, holding: wrapped.holding)
         }
         .overlay(alignment: .bottom) {
             if let toast = store.activeToast {
                 TargetedUndoToastView(
                     toast: toast,
                     onUndo: { token in
-                        store.performUndo(token)
+                        _ = store.performUndo(token)
                     },
                     onDismiss: {
                         store.dismissToast()
@@ -84,6 +250,65 @@ struct MacRootView: View {
         .animation(.easeInOut(duration: 0.2), value: store.activeToast?.id)
     }
 
+    // MARK: - Inline Search with In-Place Global Pill
+
+    private var inlineSearchToolbarControl: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            TextField(
+                store.isGlobalSearch ? "全局搜索（活动 / 跟踪 / 卡包）" : "搜索当前视图…",
+                text: $store.searchQuery
+            )
+            .textFieldStyle(.plain)
+            .font(.subheadline)
+            .frame(minWidth: 150, idealWidth: 200, maxWidth: 240)
+            .focused($isSearchFocused)
+
+            if !store.searchQuery.isEmpty {
+                Button {
+                    store.searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                store.toggleGlobalSearch()
+                if store.isGlobalSearch {
+                    isSearchFocused = true
+                }
+            } label: {
+                Text("全局")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .foregroundStyle(store.isGlobalSearch ? Color.white : Color.secondary)
+                    .background(
+                        store.isGlobalSearch ? Color.accentColor : Color.secondary.opacity(0.14),
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("原位切换全局搜索 (⌘K / Esc 退出)")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(
+                    store.isGlobalSearch ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.12),
+                    lineWidth: 1
+                )
+        )
+    }
+
     // MARK: - Sidebar
 
     private var sidebarView: some View {
@@ -91,10 +316,7 @@ struct MacRootView: View {
             Section("主空间") {
                 ForEach(PrimarySpace.allCases) { space in
                     Button {
-                        selectedSpace = space
-                        if space != .discovery {
-                            selectedInstitutionKey = nil
-                        }
+                        store.openSpace(space)
                     } label: {
                         HStack {
                             Label(space.title, systemImage: space.systemImage)
@@ -114,7 +336,7 @@ struct MacRootView: View {
                     }
                     .buttonStyle(.plain)
                     .listRowBackground(
-                        selectedSpace == space && selectedInstitutionKey == nil
+                        store.selectedSpace == space && store.selectedInstitutionKey == nil
                             ? Color.accentColor.opacity(0.16)
                             : Color.clear
                     )
@@ -137,21 +359,13 @@ struct MacRootView: View {
                 ) {
                     ForEach(group.items) { item in
                         Button {
-                            selectedSpace = .discovery
-                            discoveryScope = .discovery
-                            selectedInstitutionKey = item.key
-                            if let first = store.discoveryOffers(
-                                scope: .discovery,
-                                institutionKey: item.key,
-                                includeIneligible: includeIneligible,
-                                searchQuery: searchQuery
-                            ).first {
-                                selectedOfferId = first.id
-                            }
+                            store.openInstitution(item.key)
                         } label: {
-                            HStack {
+                            HStack(spacing: 7) {
+                                IssuerMarkView(issuer: item.key, size: 18)
                                 Text(item.name)
                                     .font(.subheadline)
+                                    .lineLimit(1)
                                 Spacer()
                                 if item.offerCount > 0 {
                                     Text("\(item.offerCount)")
@@ -164,7 +378,7 @@ struct MacRootView: View {
                         }
                         .buttonStyle(.plain)
                         .listRowBackground(
-                            selectedSpace == .discovery && selectedInstitutionKey == item.key
+                            store.selectedInstitutionKey == item.key
                                 ? Color.accentColor.opacity(0.16)
                                 : Color.clear
                         )
@@ -174,55 +388,82 @@ struct MacRootView: View {
         }
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 0) {
                 Divider()
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 7, height: 7)
-                    Text("合成数据预览 · 离线本地")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button {
+                        ui.openSettings(.operations)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(healthDotColor)
+                                .frame(width: 7, height: 7)
+                            Text(store.healthStatus.label)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开 Mac 运行状态")
+
+                    Spacer()
+
+                    Button {
+                        ui.openSettings(.operations)
+                    } label: {
+                        Label("设置", systemImage: "gearshape")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("打开设置 (⌘,)")
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.vertical, 9)
             }
+            .background(.bar)
         }
-        .navigationSplitViewColumnWidth(min: 195, ideal: 220, max: 260)
+        .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 265)
+    }
+
+    private var healthDotColor: Color {
+        switch store.healthStatus {
+        case .healthy: return .green
+        case .paused: return .secondary
+        case .warning: return .orange
+        }
     }
 
     // MARK: - Content Column
 
     @ViewBuilder
     private var contentColumnView: some View {
-        switch selectedSpace {
-        case .discovery:
-            discoveryListColumn
-        case .tracking:
-            trackingListColumn
-        case .wallet:
-            walletListColumn
+        if store.isGlobalSearch {
+            GlobalSearchResultsView(store: store)
+                .navigationTitle("全局搜索")
+        } else {
+            VStack(spacing: 0) {
+                if store.selectedInstitutionKey != nil {
+                    InstitutionSpaceSwitcherView(store: store)
+                    Divider()
+                }
+                switch store.activeSpace {
+                case .discovery:
+                    discoveryListColumn
+                case .tracking:
+                    trackingListColumn
+                case .wallet:
+                    walletListColumn
+                }
+            }
+            .navigationTitle(store.currentNavigationTitle())
         }
     }
 
     private var discoveryListColumn: some View {
-        let items = store.discoveryOffers(
-            scope: discoveryScope,
-            institutionKey: selectedInstitutionKey,
-            includeIneligible: includeIneligible,
-            searchQuery: searchQuery
-        )
-        let activeInstitutionName = selectedInstitutionKey.flatMap { key in
-            IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName
-        }
-
+        let items = store.filteredDiscoveryOffers()
         return VStack(spacing: 0) {
-            DiscoveryFilterHeaderView(
-                scope: $discoveryScope,
-                includeIneligible: $includeIneligible,
-                institutionName: activeInstitutionName,
-                onClearInstitution: { selectedInstitutionKey = nil }
-            )
+            DiscoveryFilterHeaderView(store: store)
             Divider()
             if items.isEmpty {
                 ContentUnavailableView(
@@ -231,97 +472,146 @@ struct MacRootView: View {
                     description: Text("请调整筛选条件或清空搜索关键词。")
                 )
             } else {
-                List(items, selection: $selectedOfferId) { summary in
-                    DiscoveryOfferRowView(summary: summary)
+                List(items, selection: $store.selectedOfferId) { summary in
+                    DiscoveryOfferRowView(summary: summary, store: store)
                         .tag(summary.id)
                 }
                 .listStyle(.inset)
             }
         }
-        .searchable(text: $searchQuery, prompt: "搜索银行、别名或活动")
-        .navigationTitle(activeInstitutionName ?? discoveryScope.title)
     }
 
     private var trackingListColumn: some View {
-        let rows = store.trackedCampaigns(filter: trackingFilter)
+        let rows = store.filteredTrackedCampaigns()
         return VStack(spacing: 0) {
-            TrackingFilterBarView(filter: $trackingFilter)
+            TrackingHeaderControlsView(store: store)
             Divider()
-            if rows.isEmpty {
+            if store.trackingDisplayMode == .calendar {
+                TrackingCalendarView(store: store)
+            } else if rows.isEmpty {
                 ContentUnavailableView(
                     "当前筛选下无跟踪活动",
                     systemImage: "calendar.badge.checkmark",
                     description: Text("可在「发现」中一键加入跟踪，默认关闭提醒。")
                 )
             } else {
-                List(rows, selection: $selectedTrackedOfferId) { row in
-                    TrackedCampaignRowView(row: row)
+                List(rows, selection: $store.selectedTrackedOfferId) { row in
+                    TrackedCampaignRowView(row: row, store: store)
                         .tag(row.id)
                 }
                 .listStyle(.inset)
             }
         }
-        .navigationTitle("跟踪")
     }
 
     private var walletListColumn: some View {
-        let groups = store.walletCardGroups()
         let metrics = store.walletSummaryMetrics()
-
         return VStack(spacing: 0) {
             WalletSummaryHeaderView(metrics: metrics)
-            List(selection: $selectedWalletRowId) {
-                ForEach(groups) { group in
-                    Section {
-                        if group.rows.isEmpty {
-                            Text("该卡片暂无已关联权益")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(group.rows) { row in
-                                WalletEntitlementRowView(row: row)
-                                    .tag(row.id)
+            WalletHeaderControlsView(store: store)
+            Divider()
+
+            if store.walletDisplayMode == .byExpiry {
+                let expiryRows = store.walletExpiryRows()
+                if expiryRows.isEmpty {
+                    ContentUnavailableView(
+                        "当前筛选下无明确到期项",
+                        systemImage: "calendar.badge.clock",
+                        description: Text("仅展示带有明确到期日或已核验航司有效期的权益。")
+                    )
+                } else {
+                    List(expiryRows) { row in
+                        Button {
+                            store.selectedWalletRowId = "independent::\(row.entitlementID)"
+                            for group in store.walletCardGroups(statusFilter: nil, institutionKey: nil) {
+                                if let matched = group.rows.first(where: { $0.entitlement.id == row.entitlementID }) {
+                                    store.selectedWalletRowId = matched.id
+                                    break
+                                }
                             }
+                        } label: {
+                            WalletExpiryRowView(row: row)
+                                .contentShape(Rectangle())
                         }
-                    } header: {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(group.title)
-                                .font(.subheadline.weight(.semibold))
-                            if !group.subtitle.isEmpty {
-                                Text(group.subtitle)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                    }
+                    .listStyle(.inset)
+                }
+            } else {
+                let groups = store.filteredWalletCardGroups()
+                if groups.isEmpty {
+                    ContentUnavailableView(
+                        "暂无匹配卡片或权益",
+                        systemImage: "creditcard",
+                        description: Text("请切换状态筛选或通过工具栏「+」录入卡片。")
+                    )
+                } else {
+                    List(selection: $store.selectedWalletRowId) {
+                        ForEach(groups) { group in
+                            Section {
+                                if group.rows.isEmpty {
+                                    Text("该卡片暂无符合当前状态的权益")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    ForEach(group.rows) { row in
+                                        WalletEntitlementRowView(row: row, store: store)
+                                            .tag(row.id)
+                                    }
+                                }
+                            } header: {
+                                HStack {
+                                    if let holding = group.holding {
+                                        IssuerMarkView(issuer: holding.institution, size: 18)
+                                    }
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(group.title)
+                                            .font(.subheadline.weight(.semibold))
+                                        if !group.subtitle.isEmpty {
+                                            Text(group.subtitle)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                }
+                                .contextMenu {
+                                    if let holding = group.holding {
+                                        Button {
+                                            editingHolding = IdentifiableHolding(holding: holding)
+                                        } label: {
+                                            Label("编辑卡片 / 账户资料…", systemImage: "pencil")
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+                    .listStyle(.inset)
                 }
             }
-            .listStyle(.inset)
         }
-        .navigationTitle("卡包")
     }
 
     // MARK: - Detail Column
 
     @ViewBuilder
     private var detailColumnView: some View {
-        switch selectedSpace {
+        switch store.activeSpace {
         case .discovery:
-            if let offerId = selectedOfferId {
+            if let offerId = store.selectedOfferId {
                 OfferDetailView(store: store, offerId: offerId)
             } else {
                 ContentUnavailableView("请选择活动", systemImage: "sparkles")
             }
 
         case .tracking:
-            if let offerId = selectedTrackedOfferId {
+            if let offerId = store.selectedTrackedOfferId {
                 TrackingDetailView(
                     store: store,
                     offerId: offerId,
                     onOpenOfferInDiscovery: { targetOfferId in
-                        selectedSpace = .discovery
-                        selectedInstitutionKey = nil
-                        selectedOfferId = targetOfferId
+                        store.openOffer(id: targetOfferId, fromTitle: "跟踪")
                     }
                 )
             } else {
@@ -329,7 +619,7 @@ struct MacRootView: View {
             }
 
         case .wallet:
-            if let rowId = selectedWalletRowId,
+            if let rowId = store.selectedWalletRowId,
                let parsed = parseWalletSelection(rowId) {
                 WalletDetailView(
                     store: store,
@@ -348,13 +638,108 @@ struct MacRootView: View {
         let holdingId = parts[0] == "independent" ? nil : parts[0]
         return (holdingId, parts[1])
     }
+}
 
-    private func selectFirstWalletRow(matching entitlementId: String) {
-        for group in store.walletCardGroups() {
-            if let match = group.rows.first(where: { $0.entitlement.id == entitlementId }) {
-                selectedWalletRowId = match.id
-                return
+/// Companion Menu Bar popover surface (used both in `MenuBarExtra` and in-app `更多 → 菜单栏伴随窗口`).
+struct MenuBarCompanionContentView: View {
+    let store: SyntheticWorkspaceStore
+    let onOpenAI: () -> Void
+    let onOpenSettings: (SettingsTab) -> Void
+    let onSelectOffer: (String) -> Void
+    let onSelectEntitlement: (String) -> Void
+
+    var body: some View {
+        let pending = store.pendingProjection()
+        let flags = store.flaggedErrorCounts()
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(Color.accentColor)
+                Text("Rewards Filter · 伴随面板")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                SemanticTag(
+                    store.healthStatus.label,
+                    tone: store.healthStatus == .healthy ? .positive : .warning
+                )
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Button {
+                    onOpenAI()
+                } label: {
+                    Label("AI 识别", systemImage: "sparkles")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button {
+                    onOpenSettings(.consumed)
+                } label: {
+                    Label("已消费信息 (\(flags.total))", systemImage: "flag")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("7 日内待办")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(pending.badgeCount) 项行动")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+
+                ForEach(Array(pending.deadlineItems.prefix(2))) { item in
+                    Button {
+                        if case .trackedDeadline(let oid) = item.kind {
+                            onSelectOffer(oid)
+                        }
+                    } label: {
+                        HStack {
+                            Text(item.title)
+                                .font(.caption)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(item.dueDisplay)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .monospacedDigit()
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                ForEach(Array(pending.expiryItems.prefix(2))) { item in
+                    Button {
+                        if case .expiringEntitlement(let eid) = item.kind {
+                            onSelectEntitlement(eid)
+                        }
+                    } label: {
+                        HStack {
+                            Text(item.title)
+                                .font(.caption)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(item.dueDisplay)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .monospacedDigit()
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
+        .padding(14)
     }
 }
