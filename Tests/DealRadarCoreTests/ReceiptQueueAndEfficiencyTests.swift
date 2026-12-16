@@ -35,8 +35,7 @@ struct ReceiptQueueAndEfficiencyTests {
             ],
             state: state,
             deletedAt: deletedAt,
-            createdAt: "2026-12-01T00:00:00.000Z",
-            systemUpdatedAt: "2026-12-01T00:00:00.000Z"
+            createdAt: "2026-12-01T00:00:00.000Z"
         )
     }
 
@@ -59,8 +58,7 @@ struct ReceiptQueueAndEfficiencyTests {
                     createdAt: "2026-12-01T00:00:00.000Z"
                 )
             ],
-            createdAt: "2026-12-01T00:00:00.000Z",
-            systemUpdatedAt: "2026-12-01T00:00:00.000Z"
+            createdAt: "2026-12-01T00:00:00.000Z"
         )
     }
 
@@ -587,7 +585,7 @@ struct ReceiptQueueAndEfficiencyTests {
             entitlements: try wallet.fetchActiveEntitlements(),
             sourcesWithPendingFacts: try sources.fetchSourcesWithPendingFacts(),
             holdings: try wallet.fetchHoldings(activeOnly: true),
-            device: .mac, now: nowDate, localTimeZone: shanghaiTZ
+            now: nowDate, localTimeZone: shanghaiTZ
         )
         #expect(emptyPlan.badgeCount == 0)
 
@@ -605,7 +603,7 @@ struct ReceiptQueueAndEfficiencyTests {
             entitlements: try wallet.fetchActiveEntitlements(),
             sourcesWithPendingFacts: try sources.fetchSourcesWithPendingFacts(),
             holdings: try wallet.fetchHoldings(activeOnly: true),
-            device: .mac, now: nowDate, localTimeZone: shanghaiTZ
+            now: nowDate, localTimeZone: shanghaiTZ
         )
         #expect(reopenedPlan.badgeCount == 1)
         #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "机场专车")).logs)?.minorUnits == 600)
@@ -896,7 +894,7 @@ struct ReceiptQueueAndEfficiencyTests {
             offers: [], participations: [],
             entitlements: [deletedPool, expiredPool, formerlyLimited, activePool],
             sourcesWithPendingFacts: [staleSource],
-            device: .mac, now: nowDate, localTimeZone: tz
+            now: nowDate, localTimeZone: tz
         )
         #expect(plan.badgeCount == 1)
         #expect(plan.items.map(\.identity) == [.pendingFactConfirmation(sourceID: "s-stale", pendingFactID: "pf-live")])

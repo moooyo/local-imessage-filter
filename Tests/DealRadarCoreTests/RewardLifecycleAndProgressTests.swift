@@ -31,8 +31,7 @@ struct RewardLifecycleAndProgressTests {
                 category: .taskCampaign,
                 deadline: "2026-12-31",
                 publishedAt: t0,
-                createdAt: t0,
-                aiUpdatedAt: t0
+                createdAt: t0
             )
         )
     }
@@ -160,8 +159,8 @@ struct RewardLifecycleAndProgressTests {
         #expect(all.filter { $0.family == .voucherInstance }.isEmpty)
         #expect(all.first(where: { $0.id == savedPromise[0].id })?.state == .fulfilled)
         let asof = ISO8601Timestamp.date(from: t1)!
-        #expect(PendingActionPlanner.plan(offers: [], participations: [], entitlements: all, device: .mac, now: asof, localTimeZone: tz).items.isEmpty)
-        #expect(CalendarPlanner.planReminders(offers: [], participations: [], entitlements: all, profile: UserProfileRecord(primaryReminderDevice: .both), device: .mac, syncEnabled: false, now: asof, localTimeZone: tz).isEmpty)
+        #expect(PendingActionPlanner.plan(offers: [], participations: [], entitlements: all, now: asof, localTimeZone: tz).items.isEmpty)
+        #expect(CalendarPlanner.planReminders(offers: [], participations: [], entitlements: all, profile: UserProfileRecord(), now: asof, localTimeZone: tz).isEmpty)
 
         // Cash credit cannot be redeemed via voucher use command.
         let useAttempt = EntitlementLogEntry(kind: .use, deltaMinorUnits: -100, unit: .count, effectiveAt: t2, origin: .manualMac, createdAt: t2)
@@ -190,7 +189,7 @@ struct RewardLifecycleAndProgressTests {
         try seedOffer(offerRepo)
 
         let asof = ISO8601Timestamp.date(from: t1)!
-        let profile = UserProfileRecord(primaryReminderDevice: .both)
+        let profile = UserProfileRecord()
 
         // 1. Claimable -> Promised (legacy expiresAt with explicit "最迟") -> Delivered.
         let claimSrc = makeSource(id: "s0", text: "Coffee 10元券可领取")
@@ -200,7 +199,7 @@ struct RewardLifecycleAndProgressTests {
         }
         let savedClaim = try wallet.grantEntitlements(claimRecs, now: t1)
         let rowsAfterClaim = try wallet.fetchActiveEntitlements()
-        #expect(PendingActionPlanner.plan(offers: [], participations: [], entitlements: rowsAfterClaim, device: .mac, now: asof, localTimeZone: tz).items.count == 1)
+        #expect(PendingActionPlanner.plan(offers: [], participations: [], entitlements: rowsAfterClaim, now: asof, localTimeZone: tz).items.count == 1)
 
         // Add a second distinct ¥50 tier claimable right in the same period to verify tier isolation.
         let tier50 = EntitlementRecord(
@@ -215,8 +214,7 @@ struct RewardLifecycleAndProgressTests {
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 5000, amountUnit: .cny),
             state: .claimable,
             sourceIds: ["s-tier50"],
-            createdAt: t1,
-            systemUpdatedAt: t1
+            createdAt: t1
         )
         _ = try wallet.grantEntitlements([tier50], now: t1)
 
@@ -233,7 +231,7 @@ struct RewardLifecycleAndProgressTests {
         #expect(try wallet.fetchEntitlement(id: tier50.id)?.state == .claimable) // ¥50 tier untouched!
         let promiseReminders = CalendarPlanner.planReminders(
             offers: [], participations: [], entitlements: [savedPromise[0]],
-            profile: profile, device: .mac, syncEnabled: false, now: asof, localTimeZone: tz
+            profile: profile, now: asof, localTimeZone: tz
         ).map(\.offsetLabel).sorted()
         #expect(promiseReminders == ["d+1", "d+8"])
 
@@ -249,7 +247,7 @@ struct RewardLifecycleAndProgressTests {
         let afterDeliveryAlerts = CalendarPlanner.planReminders(
             offers: [], participations: [],
             entitlements: try wallet.fetchActiveEntitlements().filter { $0.id != tier50.id },
-            profile: profile, device: .mac, syncEnabled: false, now: asof, localTimeZone: tz
+            profile: profile, now: asof, localTimeZone: tz
         ).map(\.kind)
         #expect(!afterDeliveryAlerts.contains(.overduePayoutCheck))
 
@@ -279,25 +277,25 @@ struct RewardLifecycleAndProgressTests {
         #expect(estRecs[0].rewardMetadata.estimatedPayoutDate == "2026-12-22")
         #expect(CalendarPlanner.planReminders(
             offers: [], participations: [], entitlements: estRecs,
-            profile: profile, device: .mac, syncEnabled: false, now: asof, localTimeZone: tz
+            profile: profile, now: asof, localTimeZone: tz
         ).isEmpty)
 
         // 4. Card-scoped (linkedParticipationId) isolation & out-of-order late claim closure.
         let cCard1 = EntitlementRecord(
             originKey: "card1-claim", family: .recurringClaimRight, issuer: "招行", title: "Coffee",
             valueDisplay: "¥20", linkedOfferId: "offer-a", linkedParticipationId: "part-1111",
-            periodKey: "2027-01", state: .claimable, createdAt: t1, systemUpdatedAt: t1
+            periodKey: "2027-01", state: .claimable, createdAt: t1
         )
         let cCard2 = EntitlementRecord(
             originKey: "card2-claim", family: .recurringClaimRight, issuer: "招行", title: "Coffee",
             valueDisplay: "¥20", linkedOfferId: "offer-a", linkedParticipationId: "part-2222",
-            periodKey: "2027-01", state: .claimable, createdAt: t1, systemUpdatedAt: t1
+            periodKey: "2027-01", state: .claimable, createdAt: t1
         )
         _ = try wallet.grantEntitlements([cCard1, cCard2], now: t1)
         let dCard1 = EntitlementRecord(
             originKey: "card1-deliver", family: .voucherInstance, issuer: "招行", title: "Coffee",
             valueDisplay: "¥20", credentialCode: "CARD1-V", linkedOfferId: "offer-a", linkedParticipationId: "part-1111",
-            periodKey: "2027-01", state: .available, createdAt: t2, systemUpdatedAt: t2
+            periodKey: "2027-01", state: .available, createdAt: t2
         )
         _ = try wallet.grantEntitlements([dCard1], now: t2)
         #expect(try wallet.fetchEntitlement(id: cCard1.id)?.state == .fulfilled)
@@ -307,7 +305,7 @@ struct RewardLifecycleAndProgressTests {
         let lateClaim = EntitlementRecord(
             originKey: "card1-late-claim", family: .recurringClaimRight, issuer: "招行", title: "Coffee",
             valueDisplay: "¥20", linkedOfferId: "offer-a", linkedParticipationId: "part-1111",
-            periodKey: "2027-01", state: .claimable, createdAt: t1, systemUpdatedAt: t1
+            periodKey: "2027-01", state: .claimable, createdAt: t1
         )
         let savedLate = try wallet.grantEntitlements([lateClaim], now: t2)
         #expect(savedLate[0].state == .claimable)

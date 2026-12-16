@@ -182,16 +182,19 @@ extension SourceRepository {
         groups: inout [[String]: RewardMetadata.VoucherGroup]
     ) -> ReceiptFact? {
         let rows = facts.flatMap(\.entitlementIDs).compactMap { assets[$0] }
-        let assignedRows = rows.filter { $0.credentialCode == code }
+        let activeRows = rows.filter { $0.deletedAt == nil }
+        if activeRows.contains(where: { $0.rewardMetadata.voucherGroup?.retiredCodeSet.contains(code) == true }) {
+            return nil
+        }
+        let assignedRows = activeRows.filter { $0.credentialCode == code }
         if let assigned = assignedRows.first {
             guard assignedRows.count == 1 else { return nil }
-            // Terms follow the credential even if another device later wins the pairing decision.
             if let members = assigned.voucherView?.members {
                 groups[members, default: .init(members: members)].observe(code, expiry: expiry)
             }
             return facts.first { $0.entitlementIDs.contains(assigned.id) }
         }
-        let unassigned = rows.filter { $0.credentialCode == nil && $0.deletedAt == nil }
+        let unassigned = activeRows.filter { $0.credentialCode == nil }
         let ids = Set(unassigned.map(\.id))
         let options = facts.filter { $0.entitlementIDs.isEmpty || !ids.isDisjoint(with: $0.entitlementIDs) }
         guard let first = options.first else { return nil }
@@ -204,8 +207,7 @@ extension SourceRepository {
         if equivalent { return options.min { $0.id < $1.id } }
         guard !ids.isEmpty, options.allSatisfy({ $0.decision == .applied }) else { return nil }
         let members = unassigned.first?.voucherView?.members ?? ids.sorted()
-        groups[members, default: .init(members: members)].codes.append(code)
-        groups[members]?.observe(code, expiry: expiry)
+        groups[members, default: .init(members: members)].observe(code, expiry: expiry)
         return nil
     }
 }

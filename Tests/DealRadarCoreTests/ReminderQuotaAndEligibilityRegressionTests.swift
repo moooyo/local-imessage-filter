@@ -48,7 +48,6 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         let reconciler = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mock)
 
         let profile = try walletRepo.updateUserProfile(
-            primaryReminderDevice: .iphone,
             quietStartHour: 23,
             quietEndHour: 8,
             daytimeReminderHour: 10
@@ -82,14 +81,14 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         )
         part = try walletRepo.savePersonalReminder(pr, basedOn: part, now: "2026-12-16T01:05:00Z")
 
-        // Auto-bound to the sole enrollment slot and survives CloudKit transport.
+        // Auto-bound to the sole enrollment slot and persisted cleanly in SQLite.
         #expect(part.personalReminders.first?.target == .occurrence(stateKey: "enrollment:2026-12-20@10:00"))
-        let decoded = try #require(CloudKitRecordCodec.decodeParticipation(from: CloudKitRecordCodec.encode(part)))
-        #expect(decoded.personalReminders.first?.target == .occurrence(stateKey: "enrollment:2026-12-20@10:00"))
+        let reloaded = try #require(try walletRepo.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
+        #expect(reloaded.personalReminders.first?.target == .occurrence(stateKey: "enrollment:2026-12-20@10:00"))
 
         // Before enrollment: 2 rule reminders (1d + 1h), personal reminder deduplicated.
         let tBefore = try iso("2026-12-18T10:00:00+08:00")
-        let sBefore = try await reconciler.reconcile(device: .iphone, syncEnabled: true, now: tBefore, localTimeZone: tzSH)
+        let sBefore = try await reconciler.reconcile(now: tBefore, localTimeZone: tzSH)
         let reqsBefore = await mock.pendingRequests()
         #expect(sBefore.addedCount == 2)
         #expect(reqsBefore.count == 2)
@@ -100,14 +99,14 @@ struct ReminderQuotaAndEligibilityRegressionTests {
             offerId: offer.id, periodKey: "2026-12", state: .enrolled, now: "2026-12-18T11:00:00+08:00"
         )
         let tAfter = try iso("2026-12-18T11:05:00+08:00")
-        let sAfter = try await reconciler.reconcile(device: .iphone, syncEnabled: true, now: tAfter, localTimeZone: tzSH)
+        let sAfter = try await reconciler.reconcile(now: tAfter, localTimeZone: tzSH)
         let reqsAfter = await mock.pendingRequests()
         #expect(sAfter.removedCount == 2)
         #expect(sAfter.addedCount == 0)
         #expect(reqsAfter.isEmpty)
         #expect(PendingActionPlanner.plan(
             offers: [offer], participations: [enrolledPart], entitlements: [],
-            profile: profile, device: .iphone, now: tAfter, localTimeZone: tzSH
+            profile: profile, now: tAfter, localTimeZone: tzSH
         ).badgeCount == 0)
 
         // Fresh DB: skipping the sole enrollment occurrence with reminderLevel == .off also suppresses the bound personal reminder.
@@ -120,7 +119,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         partB = try walletB.savePersonalReminder(pr, basedOn: partB, now: "2026-12-16T01:05:00Z")
         let remBeforeSkip = CalendarPlanner.planReminders(
             offers: [offer], participations: [partB], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: tBefore, localTimeZone: tzSH
+            profile: profile, now: tBefore, localTimeZone: tzSH
         )
         #expect(remBeforeSkip.count == 1 && remBeforeSkip[0].kind == .personalReminder)
 
@@ -131,7 +130,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         let skippedB = try walletB.changeOccurrence(enrollSlot, to: .skipped, basedOn: partB, now: "2026-12-18T11:00:00+08:00")
         let remAfterSkip = CalendarPlanner.planReminders(
             offers: [offer], participations: [skippedB], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: tAfter, localTimeZone: tzSH
+            profile: profile, now: tAfter, localTimeZone: tzSH
         )
         #expect(remAfterSkip.isEmpty)
 
@@ -148,7 +147,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         let undoneB = try walletB.changeOccurrence(enrollSlot, to: .notEnrolled, basedOn: skippedB, now: "2026-12-18T11:10:00+08:00")
         let remAfterUndo = CalendarPlanner.planReminders(
             offers: [offer], participations: [undoneB], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: try iso("2026-12-18T11:15:00+08:00"), localTimeZone: tzSH
+            profile: profile, now: try iso("2026-12-18T11:15:00+08:00"), localTimeZone: tzSH
         )
         #expect(remAfterUndo.count == 1 && remAfterUndo[0].kind == .personalReminder)
     }
@@ -159,7 +158,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         let offerRepo = OfferRepository(container: db)
         let walletRepo = WalletRepository(container: db)
         let profile = try walletRepo.updateUserProfile(
-            primaryReminderDevice: .iphone, quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 10
+            quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 10
         )
 
         let singleOffer = try offerRepo.insertOffer(OfferRecord(
@@ -202,7 +201,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         )
         let remAfterEnroll = CalendarPlanner.planReminders(
             offers: [singleOffer], participations: [enrolledPart], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: tAfterEnroll, localTimeZone: tzSH
+            profile: profile, now: tAfterEnroll, localTimeZone: tzSH
         )
         // Bound signup reminder is cancelled, while the independent memo survives.
         #expect(remAfterEnroll.map(\.stableID) == ["occ:\(enrolledPart.id):personal:pr-memo:at"])
@@ -240,7 +239,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         let dismissedMemo = try walletRepo.changeOccurrence(memoOcc, to: .skipped, basedOn: postEnrollMemo, now: "2026-12-18T11:10:00+08:00")
         let remAfterDismiss = CalendarPlanner.planReminders(
             offers: [singleOffer], participations: [dismissedMemo], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: try iso("2026-12-18T11:15:00+08:00"), localTimeZone: tzSH
+            profile: profile, now: try iso("2026-12-18T11:15:00+08:00"), localTimeZone: tzSH
         )
         #expect(remAfterDismiss.map(\.stableID) == ["occ:\(dismissedMemo.id):personal:pr-post-enroll:at"])
 
@@ -250,7 +249,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         )
         #expect(CalendarPlanner.planReminders(
             offers: [singleOffer], participations: [periodSkipped], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: try iso("2026-12-18T11:25:00+08:00"), localTimeZone: tzSH
+            profile: profile, now: try iso("2026-12-18T11:25:00+08:00"), localTimeZone: tzSH
         ).isEmpty)
 
         // Multi-slot campaign: deduped reminder binds to its matching slot (Dec 18), leaving Dec 25 open.
@@ -300,7 +299,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         let dec18Done = try walletRepo.changeOccurrence(dec18Slot, to: .enrolled, basedOn: multiPart, now: "2026-12-16T10:00:00+08:00")
         let multiRem = CalendarPlanner.planReminders(
             offers: [multiOffer], participations: [dec18Done], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: try iso("2026-12-16T11:00:00+08:00"), localTimeZone: tzSH
+            profile: profile, now: try iso("2026-12-16T11:00:00+08:00"), localTimeZone: tzSH
         )
         #expect(!multiRem.contains { $0.kind == .personalReminder })
         #expect(multiRem.allSatisfy { $0.stableID.contains("2026-12-25@10:00") })
@@ -312,7 +311,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         ]
         let unboundRem = CalendarPlanner.planReminders(
             offers: [multiOffer], participations: [unboundPart], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: try iso("2026-12-16T11:00:00+08:00"), localTimeZone: tzSH
+            profile: profile, now: try iso("2026-12-16T11:00:00+08:00"), localTimeZone: tzSH
         )
         #expect(!unboundRem.contains { $0.kind == .personalReminder })
     }
@@ -324,7 +323,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         let db = try DatabaseContainer(inMemory: true)
         let offerRepo = OfferRepository(container: db)
         let walletRepo = WalletRepository(container: db)
-        let profile = UserProfileRecord(primaryReminderDevice: .iphone)
+        let profile = UserProfileRecord()
 
         let monthlyCapOffer = try offerRepo.insertOffer(OfferRecord(
             id: "offer-21-q4-monthly",
@@ -362,11 +361,11 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         ).isEmpty)
         #expect(PendingActionPlanner.plan(
             offers: [monthlyCapOffer], participations: [q4Part], entitlements: [],
-            profile: profile, device: .iphone, now: nowDec10, localTimeZone: tzSH
+            profile: profile, now: nowDec10, localTimeZone: tzSH
         ).badgeCount == 0)
         #expect(CalendarPlanner.planReminders(
             offers: [monthlyCapOffer], participations: [q4Part], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: nowDec10, localTimeZone: tzSH
+            profile: profile, now: nowDec10, localTimeZone: tzSH
         ).isEmpty)
 
         let dec11Slot = OccurrenceIdentity(
@@ -473,7 +472,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         let db = try DatabaseContainer(inMemory: true)
         let offerRepo = OfferRepository(container: db)
         let walletRepo = WalletRepository(container: db)
-        let profile = try walletRepo.updateUserProfile(catalogInitialized: true, primaryReminderDevice: .iphone)
+        let profile = try walletRepo.updateUserProfile(catalogInitialized: true)
         let now = try iso("2026-12-16T09:00:00+08:00")
 
         let hybridInelig = try offerRepo.insertOffer(OfferRecord(
@@ -508,19 +507,15 @@ struct ReminderQuotaAndEligibilityRegressionTests {
 
         let pend3A7d = PendingActionPlanner.plan(
             offers: [hybridInelig], participations: [part3A], entitlements: [],
-            profile: profile, device: .iphone, now: now, localTimeZone: tzSH
+            profile: profile, now: now, localTimeZone: tzSH
         )
         let pend3A14d = PendingActionPlanner.plan(
             offers: [hybridInelig], participations: [part3A], entitlements: [],
-            profile: profile, device: .iphone, now: now, windowDays: 14, localTimeZone: tzSH
+            profile: profile, now: now, windowDays: 14, localTimeZone: tzSH
         )
-        let rem3AiPhone = CalendarPlanner.planReminders(
+        let rem3A = CalendarPlanner.planReminders(
             offers: [hybridInelig], participations: [part3A], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH
-        )
-        let rem3AMac = CalendarPlanner.planReminders(
-            offers: [hybridInelig], participations: [part3A], entitlements: [],
-            profile: profile, device: .mac, syncEnabled: true, now: now, localTimeZone: tzSH
+            profile: profile, now: now, localTimeZone: tzSH
         )
         let cal3A = CalendarPlanner.planCalendarEvents(
             offers: [hybridInelig], participations: [part3A], entitlements: [],
@@ -528,8 +523,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         )
         #expect(pend3A7d.badgeCount == 0)
         #expect(pend3A14d.badgeCount == 0)
-        #expect(rem3AiPhone.isEmpty)
-        #expect(rem3AMac.isEmpty)
+        #expect(rem3A.isEmpty)
         #expect(cal3A.isEmpty)
 
         // Confirming an unconfirmed slot on an ineligible offer via changeOccurrence is blocked.
@@ -545,7 +539,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         let dbB = try DatabaseContainer(inMemory: true)
         let offerRepoB = OfferRepository(container: dbB)
         let walletB = WalletRepository(container: dbB)
-        _ = try walletB.updateUserProfile(catalogInitialized: true, primaryReminderDevice: .iphone)
+        _ = try walletB.updateUserProfile(catalogInitialized: true)
         var eligibleFirst = hybridInelig
         eligibleFirst.fitOverride = .eligible
         _ = try offerRepoB.insertOffer(eligibleFirst)
@@ -572,11 +566,11 @@ struct ReminderQuotaAndEligibilityRegressionTests {
 
         #expect(PendingActionPlanner.plan(
             offers: [nowInelig], participations: [part3B], entitlements: [],
-            profile: profile, device: .iphone, now: now, windowDays: 14, localTimeZone: tzSH
+            profile: profile, now: now, windowDays: 14, localTimeZone: tzSH
         ).badgeCount == 0)
         #expect(CalendarPlanner.planReminders(
             offers: [nowInelig], participations: [part3B], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH
+            profile: profile, now: now, localTimeZone: tzSH
         ).isEmpty)
 
         // Undoing the already-confirmed Dec 18 occurrence before expiry still succeeds.
@@ -616,7 +610,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         #expect(!cal3C[0].remindersEnabled)
         #expect(PendingActionPlanner.plan(
             offers: [singleEnrollHybrid], participations: [part3C], entitlements: [],
-            profile: profile, device: .iphone, now: now, windowDays: 14, localTimeZone: tzSH
+            profile: profile, now: now, windowDays: 14, localTimeZone: tzSH
         ).badgeCount == 0)
 
         // Case 3D: Computed fitPredicate == .ineligible (no fitOverride; initialized catalog holds only another bank)
@@ -652,11 +646,11 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         #expect(cal3D.map(\.identity) == [.trackedOccurrence(confirmedDrop)])
         #expect(PendingActionPlanner.plan(
             offers: [predicateInelig], participations: [part3D], entitlements: [],
-            holdings: [otherBankHolding], profile: profile, device: .iphone, now: now, windowDays: 14, localTimeZone: tzSH
+            holdings: [otherBankHolding], profile: profile, now: now, windowDays: 14, localTimeZone: tzSH
         ).badgeCount == 0)
         #expect(CalendarPlanner.planReminders(
             offers: [predicateInelig], participations: [part3D], entitlements: [],
-            holdings: [otherBankHolding], profile: profile, device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH
+            holdings: [otherBankHolding], profile: profile, now: now, localTimeZone: tzSH
         ).isEmpty)
     }
 
@@ -680,8 +674,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
             category: .directDiscount,
             deadline: "2026-04-30",
             planningRules: rules,
-            createdAt: "2026-04-01T00:00:00Z",
-            aiUpdatedAt: "2026-04-01T00:00:00Z"
+            createdAt: "2026-04-01T00:00:00Z"
         ))
 
         let base = try walletRepo.enableTrackingAndReminders(

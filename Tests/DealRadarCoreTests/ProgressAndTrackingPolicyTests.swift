@@ -23,19 +23,17 @@ struct ProgressAndTrackingPolicyTests {
                 enrollmentDeadline: "2026-12-28"
             ),
             publishedAt: t0,
-            createdAt: t0,
-            aiUpdatedAt: t0
+            createdAt: t0
         )
     }
 
-    @Test func manualProgressRequiresBaselinePreservesScreenshotAndNeverAdvancesAIClock() throws {
+    @Test func manualProgressRequiresBaselineAndPreservesScreenshot() throws {
         let db = try DatabaseContainer(inMemory: true)
         let offerRepo = OfferRepository(container: db)
         let wallet = WalletRepository(container: db)
         let offer = try offerRepo.insertOffer(makeOffer())
 
         let initial = try wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-12", now: t0)
-        let aiBefore = initial.aiUpdatedAt
 
         // Official origin and tombstoned snapshots are rejected by the manual command.
         let officialSnap = ProgressSnapshot(
@@ -52,33 +50,31 @@ struct ProgressAndTrackingPolicyTests {
             try wallet.recordManualProgress(deletedManual, basedOn: initial, now: t1)
         }
 
-        // Direct manual entry succeeds with current baseline and preserves aiUpdatedAt.
+        // Direct manual entry succeeds with current baseline.
         let macSnap = ProgressSnapshot(
             id: "mac-1", label: "手工 ¥1,500", value: ScaledQuantity(minorUnits: 150_000, unit: .cny),
             cutoffDate: CivilDate(year: 2026, month: 12, day: 12), origin: .manualMac, createdAt: t1
         )
         let afterMac = try wallet.recordManualProgress(macSnap, basedOn: initial, now: t1)
-        #expect(afterMac.aiUpdatedAt == aiBefore)
         #expect(afterMac.logs.map(\.origin) == [.manualMac])
 
         // Reusing stale baseline after a progress update is rejected.
-        let iphoneSnap = ProgressSnapshot(
-            id: "ios-1", label: "手工 ¥2,000", value: ScaledQuantity(minorUnits: 200_000, unit: .cny),
-            cutoffDate: CivilDate(year: 2026, month: 12, day: 14), origin: .manualIphone, createdAt: t2
+        let secondSnap = ProgressSnapshot(
+            id: "mac-2", label: "手工 ¥2,000", value: ScaledQuantity(minorUnits: 200_000, unit: .cny),
+            cutoffDate: CivilDate(year: 2026, month: 12, day: 14), origin: .manualMac, createdAt: t2
         )
         #expect(throws: WriteConflict.stale("progress")) {
-            try wallet.recordManualProgress(iphoneSnap, basedOn: initial, now: t2)
+            try wallet.recordManualProgress(secondSnap, basedOn: initial, now: t2)
         }
-        let afterIphone = try wallet.recordManualProgress(iphoneSnap, basedOn: afterMac, now: t2)
-        #expect(afterIphone.aiUpdatedAt == aiBefore)
+        let afterSecond = try wallet.recordManualProgress(secondSnap, basedOn: afterMac, now: t2)
+        #expect(afterSecond.logs.count == 2)
 
-        // Confirmed screenshot import preserves .screenshot origin and does not advance aiUpdatedAt.
+        // Confirmed screenshot import preserves .screenshot origin.
         let screenshotSnap = ProgressSnapshot(
             id: "shot-1", label: "截图 ¥2,400", value: ScaledQuantity(minorUnits: 240_000, unit: .cny),
             cutoffDate: CivilDate(year: 2026, month: 12, day: 16), origin: .screenshot, createdAt: t3
         )
-        let afterShot = try wallet.recordManualProgress(screenshotSnap, basedOn: afterIphone, now: t3)
-        #expect(afterShot.aiUpdatedAt == aiBefore)
+        let afterShot = try wallet.recordManualProgress(screenshotSnap, basedOn: afterSecond, now: t3)
         #expect(afterShot.logs.first(where: { $0.id == "shot-1" })?.origin == .screenshot)
 
         // Stopping tracking rejects subsequent manual progress with .inactive; rejoining invalidates old baseline.
@@ -115,7 +111,7 @@ struct ProgressAndTrackingPolicyTests {
                                                           snapshot: snapshot, now: time, in: db)
             }
         }
-        for disallowed in [LogOrigin.manualMac, .manualIphone, .screenshot] {
+        for disallowed in [LogOrigin.manualMac, .screenshot] {
             let snap = ProgressSnapshot(label: "bad", origin: disallowed, createdAt: t0)
             #expect(throws: WriteConflict.invalidQuantity) {
                 try apply(snap, "2026-12", at: t0)
@@ -125,10 +121,10 @@ struct ProgressAndTrackingPolicyTests {
             try apply(.init(label: "del", origin: .official, createdAt: t0, deletedAt: t0), "2026-12", at: t0)
         }
 
-        let enrolled = try wallet.confirmEnrollment(offerId: offer.id, periodKey: "2026-12", now: t0)
+        _ = try wallet.confirmEnrollment(offerId: offer.id, periodKey: "2026-12", now: t0)
         try wallet.stopTracking(offerId: offer.id, now: t1)
 
-        // Late official progress on a stopped campaign records history without restarting tracking or advancing aiUpdatedAt.
+        // Late official progress on a stopped campaign records history without restarting tracking.
         let officialSnap = ProgressSnapshot(
             originKey: "sms-1:B1:progress",
             label: "截至12月14日已消费 ¥2,100",
@@ -142,12 +138,11 @@ struct ProgressAndTrackingPolicyTests {
         let recorded = try apply(officialSnap, "2026-12", at: t2)
         #expect(!recorded.trackingEnabled)
         #expect(recorded.enrollmentState == .enrolled)
-        #expect(recorded.aiUpdatedAt == enrolled.aiUpdatedAt)
         #expect(recorded.logs.count == 1 && recorded.sourceIds == ["sms-1"])
 
-        // Idempotent replay produces no revision bump.
+        // Idempotent replay produces no state change.
         let replayed = try apply(officialSnap, "2026-12", at: t3)
-        #expect(replayed.localRevision == recorded.localRevision)
+        #expect(replayed == recorded)
 
         // Late official progress for another period also stays untracked.
         let otherPeriod = try apply(officialSnap, "2026-11", at: t3)
@@ -174,7 +169,7 @@ struct ProgressAndTrackingPolicyTests {
         )
 
         // Both direct manual and confirmed screenshot resist older, same-day, and undated official snapshots.
-        for userOrigin in [LogOrigin.manualMac, .manualIphone, .screenshot] {
+        for userOrigin in [LogOrigin.manualMac, .screenshot] {
             let userSnap = ProgressSnapshot(
                 id: "user-\(userOrigin.rawValue)", label: "用户确认 ¥2,400",
                 value: ScaledQuantity(minorUnits: 240_000, unit: .cny),
@@ -196,7 +191,7 @@ struct ProgressAndTrackingPolicyTests {
         )
         let undatedManual = ProgressSnapshot(
             id: "man-new", label: "手工 12/15", cutoffDate: nil,
-            origin: .manualIphone, createdAt: "2026-12-15T01:00:00Z" // 2026-12-15 09:00 Asia/Shanghai
+            origin: .manualMac, createdAt: "2026-12-15T01:00:00Z" // 2026-12-15 09:00 Asia/Shanghai
         )
         #expect(BalanceCalculator.headlineProgressSnapshot(from: [datedManual, olderOfficial, sameDayOfficial, undatedManual])?.id == "man-new")
         #expect(BalanceCalculator.headlineProgressSnapshot(from: [datedManual, undatedManual, newerOfficial])?.id == "off-new")
@@ -206,24 +201,22 @@ struct ProgressAndTrackingPolicyTests {
         deletedUser.deletedAt = "2026-12-15T02:00:00Z"
         #expect(BalanceCalculator.headlineProgressSnapshot(from: [sameDayOfficial, deletedUser])?.id == sameDayOfficial.id)
 
-        // Screenshot origin survives CloudKit codec round-trip.
+        // Screenshot origin survives JSON round-trip.
         let part = ParticipationRecord(
             offerId: "o1", periodKey: "2026-12", enrollmentState: .enrolled, trackingEnabled: true,
             logs: [ProgressSnapshot(id: "s1", label: "截图 ¥2,400", origin: .screenshot, createdAt: t2)]
         )
-        let decoded = try #require(CloudKitRecordCodec.decodeParticipation(from: CloudKitRecordCodec.encode(part)))
+        let decoded = try #require(CoreJSON.decodeOptional(ParticipationRecord.self, from: CoreJSON.encode(part)))
         #expect(decoded.logs.first?.origin == .screenshot)
     }
 
-    @Test(arguments: [true, false])
-    func stopTrackingUsesTrackingEnabledPreservesHistorySupportsRejoinAndLateOfficialFacts(childFirst: Bool) throws {
+    @Test
+    func stopTrackingUsesTrackingEnabledPreservesHistorySupportsRejoinAndLateOfficialFacts() throws {
         #expect(EnrollmentState.allCases == [.notEnrolled, .enrolled, .skipped])
 
         let mac = try DatabaseContainer(inMemory: true)
-        let phone = try DatabaseContainer(inMemory: true)
         let offerRepo = OfferRepository(container: mac)
         let macWallet = WalletRepository(container: mac)
-        let phoneSync = SyncApplier(container: phone)
         let offer = try offerRepo.insertOffer(makeOffer())
 
         // Track, confirm enrollment, add progress and a future personal reminder.
@@ -257,7 +250,7 @@ struct ProgressAndTrackingPolicyTests {
         ).isEmpty)
         #expect(CalendarPlanner.planReminders(
             offers: [stoppedOffer], participations: [stoppedPart], entitlements: [],
-            profile: UserProfileRecord(), device: .mac, syncEnabled: false, now: windowStart
+            profile: UserProfileRecord(), now: windowStart
         ).isEmpty)
 
         // Late official enrollment and progress pass EvidenceGuard and persist as history without resuming tracking.
@@ -285,19 +278,12 @@ struct ProgressAndTrackingPolicyTests {
         #expect(!afterLateProgress.trackingEnabled && afterLateProgress.logs.count == 2)
         #expect(BalanceCalculator.headlineProgressSnapshot(from: afterLateProgress.logs)?.originKey == EvidenceGuard.stableFactKey(for: lateProgressFact, source: message))
 
-        // Sync stopped state to phone, then explicitly rejoin on Mac and deliver parent/child in either order.
-        let stoppedBatch = CloudKitInboundBatch(offers: [stoppedOffer], participations: [afterLateProgress])
-        try phoneSync.applyCloudKitBatch(stoppedBatch)
+        // Explicitly rejoin on Mac: restores tracking & reminders while keeping prior enrollment & history.
         let rejoined = try macWallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-12", reminderLevel: .normal, now: t4)
-        #expect(rejoined.trackingEnabled && rejoined.enrollmentState == .enrolled && rejoined.logs.count == 2)
-
-        let parentBatch = CloudKitInboundBatch(offers: try offerRepo.fetchActiveOffers())
-        let childBatch = CloudKitInboundBatch(participations: try macWallet.fetchParticipations())
-        for batch in childFirst ? [childBatch, parentBatch, stoppedBatch] : [parentBatch, childBatch, stoppedBatch] {
-            try phoneSync.applyCloudKitBatch(batch)
-        }
-        let phonePart = try #require(try WalletRepository(container: phone).fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
-        #expect(phonePart.trackingEnabled && phonePart.reminderLevel == .normal)
-        #expect(phonePart.enrollmentState == .enrolled && phonePart.logs.count == 2)
+        #expect(rejoined.trackingEnabled && rejoined.reminderLevel == .normal)
+        #expect(rejoined.enrollmentState == .enrolled && rejoined.logs.count == 2)
+        let reloaded = try #require(try macWallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
+        #expect(reloaded.trackingEnabled && reloaded.reminderLevel == .normal)
+        #expect(reloaded.enrollmentState == .enrolled && reloaded.logs.count == 2)
     }
 }

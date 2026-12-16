@@ -16,6 +16,44 @@ public final class WalletRepository: Sendable {
         self.db = container.writer
     }
 
+    struct NotificationSnapshot: Sendable {
+        let offers: [OfferRecord]
+        let participations: [ParticipationRecord]
+        let entitlements: [EntitlementRecord]
+        let holdings: [HoldingRecord]
+        let profile: UserProfileRecord
+    }
+
+    /// Reads all 5 tables inside a single consistent SQLite snapshot for notification reconciliation.
+    func fetchNotificationSnapshot() throws -> NotificationSnapshot {
+        try db.read { db in
+            let offers = try OfferRecord
+                .filter(Column("deleted_at") == nil)
+                .order(Column("published_at").desc)
+                .fetchAll(db)
+            let participations = try ParticipationRecord
+                .order(Column("period_key").desc, Column("created_at").desc)
+                .fetchAll(db)
+            let rawEntitlements = try EntitlementRecord
+                .filter(Column("deleted_at") == nil)
+                .order(Column("expires_at").ascNullsLast, Column("created_at").desc)
+                .fetchAll(db)
+            let entitlements = Self.sortProjectedEntitlements(Self.projectVoucherGroups(rawEntitlements))
+            let holdings = try HoldingRecord
+                .filter(Column("active") == true)
+                .order(Column("canonical_institution"), Column("name"))
+                .fetchAll(db)
+            let profile = try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID) ?? UserProfileRecord()
+            return NotificationSnapshot(
+                offers: offers,
+                participations: participations,
+                entitlements: entitlements,
+                holdings: holdings,
+                profile: profile
+            )
+        }
+    }
+
     // MARK: - UserProfile
 
     public func fetchUserProfile() throws -> UserProfileRecord {
@@ -30,7 +68,6 @@ public final class WalletRepository: Sendable {
     @discardableResult
     public func updateUserProfile(
         catalogInitialized: Bool? = nil,
-        primaryReminderDevice: PrimaryReminderDevice? = nil,
         quietStartHour: Int? = nil,
         quietEndHour: Int? = nil,
         daytimeReminderHour: Int? = nil,
@@ -38,34 +75,21 @@ public final class WalletRepository: Sendable {
     ) throws -> UserProfileRecord {
         try db.write { db in
             var profile = try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID)
-                ?? UserProfileRecord(syncDirty: true, localRevision: 0, updatedAt: now)
-            var ts = profile.userFieldTimestamps
+                ?? UserProfileRecord(updatedAt: now)
 
             if let v = catalogInitialized {
                 profile.catalogInitialized = v
-                ts["catalog_initialized"] = FieldClock.next(now, after: ts["catalog_initialized"])
-            }
-            if let v = primaryReminderDevice {
-                profile.primaryReminderDevice = v
-                ts["primary_reminder_device"] = FieldClock.next(now, after: ts["primary_reminder_device"])
             }
             if let v = quietStartHour {
                 profile.quietStartHour = max(0, min(23, v))
-                ts["quiet_start_hour"] = FieldClock.next(now, after: ts["quiet_start_hour"])
             }
             if let v = quietEndHour {
                 profile.quietEndHour = max(0, min(23, v))
-                ts["quiet_end_hour"] = FieldClock.next(now, after: ts["quiet_end_hour"])
             }
-
             if let daytimeReminderHour {
                 profile.daytimeReminderHour = max(0, min(23, daytimeReminderHour))
-                ts["daytime_reminder_hour"] = FieldClock.next(now, after: ts["daytime_reminder_hour"])
             }
-            profile.userFieldTimestamps = ts
             profile.updatedAt = now
-            profile.syncDirty = true
-            profile.localRevision += 1
             try profile.save(db)
             return profile
         }
@@ -82,8 +106,6 @@ public final class WalletRepository: Sendable {
                 guard let base else { throw WriteConflict.stale("holding") }
                 try current.applyChanges(from: draft, basedOn: base, now: now)
                 current.updatedAt = now
-                current.syncDirty = true
-                current.localRevision += 1
                 try current.update(db)
                 return current
             }
@@ -91,8 +113,6 @@ public final class WalletRepository: Sendable {
             var rec = draft
             rec.canonicalInstitution = IssuerRegistry.canonicalName(for: rec.institution)
             rec.updatedAt = now
-            rec.syncDirty = true
-            rec.localRevision = 1
             try rec.insert(db)
             return rec
         }
@@ -115,11 +135,6 @@ public final class WalletRepository: Sendable {
             }
             try Self.unlinkDeletedHolding(id, in: db, now: now)
             try existing.delete(db)
-            try LocalKVStore.appendPendingCKDeletes(
-                [PendingCKDelete(recordType: "Holding", recordID: id)],
-                in: db,
-                now: now
-            )
         }
     }
 
@@ -127,8 +142,7 @@ public final class WalletRepository: Sendable {
     static func unlinkDeletedHolding(
         _ id: String,
         in db: Database,
-        now: String,
-        fromRemoteDelete: Bool = false
+        now: String
     ) throws {
         let affected = try EntitlementRecord.fetchAll(db, sql: """
             SELECT * FROM entitlements WHERE EXISTS (
@@ -136,7 +150,7 @@ public final class WalletRepository: Sendable {
             )
             """, arguments: [id])
         for var item in affected {
-            try persistMembership(&item, holdingId: id, linked: false, fromRemoteDelete: fromRemoteDelete, in: db, now: now)
+            try persistMembership(&item, holdingId: id, linked: false, in: db, now: now)
         }
     }
 
@@ -144,7 +158,6 @@ public final class WalletRepository: Sendable {
         _ item: inout EntitlementRecord,
         holdingId: String,
         linked: Bool,
-        fromRemoteDelete: Bool = false,
         in db: Database,
         now: String
     ) throws {
@@ -153,12 +166,7 @@ public final class WalletRepository: Sendable {
         if linked { members.insert(holdingId) } else { members.remove(holdingId) }
         let key = "link:" + holdingId
         item.linkedHoldingIds = members.sorted()
-        if fromRemoteDelete {
-            // Preserve the historical link marker without fabricating a receive-side user clock.
-            item.userFieldTimestamps[key] = item.userFieldTimestamps[key] ?? item.createdAt
-        } else {
-            item.userFieldTimestamps[key] = FieldClock.next(now, after: item.userFieldTimestamps[key])
-        }
+        item.userFieldTimestamps[key] = FieldClock.next(now, after: item.userFieldTimestamps[key])
         if item.family == .allowancePool {
             item.allowancePoolEligibility = .limitedToLinkedHoldings
             if linked {
@@ -171,10 +179,6 @@ public final class WalletRepository: Sendable {
                 )
             }
         }
-        if !fromRemoteDelete {
-            item.syncDirty = true
-        }
-        item.localRevision += 1
         try item.update(db)
     }
 
@@ -250,8 +254,6 @@ public final class WalletRepository: Sendable {
                 autoTrackedAt: offer.effectiveAutoTrackedAt,
                 autoTrackClearedAt: offer.autoTrackClearedAt
             )
-            offer.syncDirty = true
-            offer.localRevision += 1
             try offer.update(db)
             try Self.reconcileCampaignTracking(offer, in: db)
         }
@@ -284,21 +286,15 @@ public final class WalletRepository: Sendable {
         return false
     }
 
-    /// Reconciles campaign-level and period-level tracking across independently arriving
-    /// offer and participation records so parent and children never enter a split-brain state.
+    /// Reconciles campaign-level and period-level tracking so parent and children stay consistent.
     /// A strictly later explicit join resumes the campaign and only its chosen period; ties resolve to stop.
     static func reconcileCampaignTracking(
         _ initialOffer: OfferRecord,
-        in db: Database,
-        isInbound: Bool = false
+        in db: Database
     ) throws {
         var offer = initialOffer
         let plans = try ParticipationRecord.filter(Column("offer_id") == offer.id).fetchAll(db)
 
-        // A child's explicit_join (or post-resume campaign_join_at carried on an active child)
-        // may arrive before (or without) its updated parent OfferRecord.
-        // Only promote the earliest post-stop join when the campaign is not already actively
-        // explicitly tracked, so later period additions never advance the resume boundary.
         let currentStoppedAt = offer.effectiveTrackingStoppedAt
         let earliestPostStopChildJoin = FieldClock.earliest(
             plans.compactMap { rec -> String? in
@@ -323,8 +319,6 @@ public final class WalletRepository: Sendable {
                 autoTrackClearedAt: offer.autoTrackClearedAt
             )
             if offer != offerBefore {
-                offer.localRevision += 1
-                offer.syncDirty = true
                 try offer.update(db)
             }
         }
@@ -342,17 +336,6 @@ public final class WalletRepository: Sendable {
                 continue
             }
             let old = rec
-            let manualTrackTS = old.userFieldTimestamps["tracking_enabled"]
-            let inboundLacksStopDominance = isInbound
-                && manualTrackTS != nil
-                && FieldClock.key(manualTrackTS) > FieldClock.key(stoppedAt)
-            if inboundLacksStopDominance && old.userFieldTimestamps["campaign_join_at"] == nil {
-                // During inbound sync, a manual tracking write strictly newer than `stoppedAt`
-                // without a pre-stop `campaign_join_at` may belong to a post-resume parent/sibling
-                // that has not arrived yet; never overwrite it or echo back a forged stop at its
-                // own timestamp.
-                continue
-            }
             rec.trackingEnabled = false
             rec.reminderLevel = .off
             if let date = ISO8601Timestamp.date(from: stoppedAt) {
@@ -366,10 +349,6 @@ public final class WalletRepository: Sendable {
             }
             rec.userFieldTimestamps = ts
             guard old != rec else { continue }
-            rec.localRevision += 1
-            if !inboundLacksStopDominance {
-                rec.syncDirty = true
-            }
             try rec.update(db)
         }
     }
@@ -410,8 +389,6 @@ public final class WalletRepository: Sendable {
         if others == 0 && previousOfferTrackedAt == nil,
            case .automaticallyTracked = offer.campaignTrackingState {
             offer.clearAutomaticTracking(now: now)
-            offer.syncDirty = true
-            offer.localRevision += 1
             try offer.update(db)
         }
     }
@@ -455,7 +432,6 @@ public final class WalletRepository: Sendable {
             } else {
                 rec.enrollmentState = .enrolled
                 rec.userFieldTimestamps["enrollment_evidence"] = FieldClock.next(now, after: rec.userFieldTimestamps["enrollment_evidence"])
-                rec.aiUpdatedAt = FieldClock.latest(rec.aiUpdatedAt, now)
             }
             if rec.userFieldTimestamps["tracking_enabled"] == nil { rec.trackingEnabled = true }
         }
@@ -558,8 +534,6 @@ public final class WalletRepository: Sendable {
                     guard isTargetOpen else { throw WriteConflict.stale(identity.stateKey) }
                 }
                 rec.setOccurrenceState(status, for: identity, now: FieldClock.next(now, after: current?.updatedAt))
-                rec.localRevision += 1
-                rec.syncDirty = true
                 try rec.update(db)
                 return rec
             }
@@ -587,8 +561,6 @@ public final class WalletRepository: Sendable {
                 throw WriteConflict.stale(identity.stateKey)
             }
             rec.setOccurrenceState(status, for: identity, now: FieldClock.next(now, after: current?.updatedAt))
-            rec.localRevision += 1
-            rec.syncDirty = true
             try rec.update(db)
             return rec
         }
@@ -800,12 +772,11 @@ public final class WalletRepository: Sendable {
                 throw WalletRepositoryError.participationNotFound(participationId)
             }
             var logs = rec.logs
-            if let idx = logs.firstIndex(where: { $0.id == snapshotId }) {
-                logs[idx].deletedAt = now
+            guard let idx = logs.firstIndex(where: { $0.id == snapshotId && $0.deletedAt == nil }) else {
+                return rec
             }
+            logs[idx].deletedAt = now
             rec.logs = logs
-            rec.syncDirty = true
-            rec.localRevision += 1
             try rec.update(db)
             return rec
         }
@@ -841,7 +812,7 @@ public final class WalletRepository: Sendable {
         let existing = try ParticipationRecord.fetchOne(db, key: detID)
         var rec = existing ?? ParticipationRecord(
             id: detID, offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId,
-            syncDirty: true, localRevision: 0, createdAt: now, aiUpdatedAt: now
+            createdAt: now
         )
         let campaignStopped = CalendarPlanner.isCampaignExplicitlyStopped(offer)
         if !explicitJoin, campaignStopped, let stoppedAt = offer.effectiveTrackingStoppedAt {
@@ -877,8 +848,6 @@ public final class WalletRepository: Sendable {
                         autoTrackedAt: offer.effectiveAutoTrackedAt,
                         autoTrackClearedAt: offer.autoTrackClearedAt
                     )
-                    offer.syncDirty = true
-                    offer.localRevision += 1
                     try offer.update(db)
                 }
             }
@@ -926,15 +895,11 @@ public final class WalletRepository: Sendable {
                         autoTrackedAt: autoTS,
                         autoTrackClearedAt: offer.autoTrackClearedAt
                     )
-                    offer.syncDirty = true
-                    offer.localRevision += 1
                     try offer.update(db)
                 }
             }
         }
         if rec != existing {
-            rec.syncDirty = true
-            rec.localRevision += 1
             try rec.save(db)
         }
         return rec
@@ -964,36 +929,57 @@ public final class WalletRepository: Sendable {
         try db.read { db in
             let rows = try EntitlementRecord.filter(Column("deleted_at") == nil)
                 .order(Column("expires_at").ascNullsLast, Column("created_at").desc).fetchAll(db)
-            let projected = Self.projectVoucherGroups(rows)
-            guard projected.contains(where: { $0.voucherView?.expiry != nil }) else { return projected }
-            return projected.map { (row: $0, date: $0.expiresAt) }.sorted { a, b in
-                if a.date == b.date { return a.row.createdAt > b.row.createdAt }
-                guard let lhs = a.date else { return false }
-                guard let rhs = b.date else { return true }
-                return lhs < rhs
-            }.map(\.row)
+            return Self.sortProjectedEntitlements(Self.projectVoucherGroups(rows))
         }
     }
 
-    /// Hide the entire decision until all members have arrived. The projection does not
-    /// alter the wire payload, the usage ledger, per-unit expiry or the wallet count.
+    private static func sortProjectedEntitlements(_ projected: [EntitlementRecord]) -> [EntitlementRecord] {
+        guard projected.contains(where: { $0.voucherView?.expiry != nil }) else { return projected }
+        return projected.map { (row: $0, date: $0.expiresAt) }.sorted { a, b in
+            if a.date == b.date { return a.row.createdAt > b.row.createdAt }
+            guard let lhs = a.date else { return false }
+            guard let rhs = b.date else { return true }
+            return lhs < rhs
+        }.map(\.row)
+    }
+
+    /// Projects single-Mac atomic voucher groups replicated across all surviving members.
+    /// Does not mutate persisted `storedCode`/`storedExpiry`, usage logs, or wallet counts.
     static func projectVoucherGroups(_ rows: [EntitlementRecord]) -> [EntitlementRecord] {
-        let owners = rows.filter { $0.family == .voucherInstance && $0.metadataJSON.contains("\"voucherGroup\"") }
-        guard !owners.isEmpty else { return rows }
+        let grouped = rows.filter { $0.family == .voucherInstance && $0.deletedAt == nil && $0.metadataJSON.contains("\"voucherGroup\"") }
+        guard !grouped.isEmpty else { return rows }
         let positions = Dictionary(uniqueKeysWithValues: rows.indices.map { (rows[$0].id, $0) })
+        var bestByMembers: [[String]: (batch: String?, group: RewardMetadata.VoucherGroup)] = [:]
+        for row in grouped {
+            guard let group = row.rewardMetadata.voucherGroup, !group.members.isEmpty,
+                  group.members.contains(row.id) else { continue }
+            if let existing = bestByMembers[group.members] {
+                if group.revision > existing.group.revision {
+                    bestByMembers[group.members] = (row.issuanceBatchId, group)
+                }
+            } else {
+                bestByMembers[group.members] = (row.issuanceBatchId, group)
+            }
+        }
         var result = rows
-        for owner in owners {
-            guard let group = owner.rewardMetadata.voucherGroup, group.members.first == owner.id else { continue }
-            let indices = group.members.compactMap { positions[$0] }
-            guard indices.count == group.members.count, indices.allSatisfy({
-                rows[$0].issuanceBatchId == owner.issuanceBatchId && rows[$0].storedCode == nil && rows[$0].deletedAt == nil
+        for (members, entry) in bestByMembers {
+            let group = entry.group
+            let indices = members.compactMap { positions[$0] }
+            guard indices.count == members.count, indices.allSatisfy({
+                rows[$0].issuanceBatchId == entry.batch && rows[$0].storedCode == nil && rows[$0].deletedAt == nil
             }) else { continue }
             let remaining = group.remaining
             for index in indices {
                 let code = group.assignments[rows[index].id]
                 let dates = code.flatMap { group.expiriesByCode?[$0] } ?? []
-                result[index].voucherView = .init(members: group.members, decidedAt: group.decidedAt, code: code,
-                    expiry: dates.count == 1 ? dates.first : nil, pairing: code == nil ? remaining : nil)
+                result[index].voucherView = .init(
+                    revision: group.revision,
+                    members: group.members,
+                    decidedAt: group.decidedAt,
+                    code: code,
+                    expiry: dates.count == 1 ? dates.first : nil,
+                    pairing: code == nil ? remaining : nil
+                )
             }
         }
         return result
@@ -1076,7 +1062,6 @@ public final class WalletRepository: Sendable {
             }
             let outcome = try applySingleGrant(rec, in: db, now: now)
             if case .applied(let saved) = outcome {
-                try LocalKVStore.queueAssets(rec.attachments, in: db, now: now)
                 appliedIndices.append(outcomes.count)
                 appliedRows.append(saved)
             }
@@ -1172,11 +1157,35 @@ public final class WalletRepository: Sendable {
         case .ambiguous(let candidates):
             return .ambiguous(candidates)
         case .none:
-            var inserted = rec
-            inserted.syncDirty = true
-            inserted.localRevision = max(1, inserted.localRevision)
+            if let retiredMatch = try retiredVoucherGroupHost(for: rec, in: db) {
+                return .applied(retiredMatch)
+            }
+            let inserted = rec
             try inserted.insert(db)
             return .applied(inserted)
+        }
+    }
+
+    /// Blocks duplicate-SMS resurrection of an explicitly known deleted credential while any
+    /// surviving member of the same issuance/campaign group still exists.
+    private static func retiredVoucherGroupHost(for rec: EntitlementRecord, in db: Database) throws -> EntitlementRecord? {
+        guard rec.family == .voucherInstance, let code = nonEmpty(rec.credentialCode) else { return nil }
+        let rows = try EntitlementRecord.fetchAll(db, sql: """
+            SELECT * FROM entitlements
+            WHERE deleted_at IS NULL AND family = ? AND canonical_issuer = ?
+              AND EXISTS (
+                  SELECT 1 FROM json_each(metadata_json, '$.voucherGroup.retiredCodes') WHERE value = ?
+              )
+            """, arguments: [WalletFamily.voucherInstance.rawValue, rec.canonicalIssuer, code])
+        return rows.first { row in
+            if let b1 = nonEmpty(rec.issuanceBatchId), let b2 = nonEmpty(row.issuanceBatchId), b1 == b2 {
+                return true
+            }
+            if let o1 = nonEmpty(rec.linkedOfferId), let o2 = nonEmpty(row.linkedOfferId) {
+                return o1 == o2
+            }
+            return row.linkedOfferId == nil && rec.linkedOfferId == nil
+                && row.title == rec.title && row.valueDisplay == rec.valueDisplay
         }
     }
 
@@ -1187,18 +1196,43 @@ public final class WalletRepository: Sendable {
         return trimmed
     }
 
-    /// Supplement evidence without advancing the user's decision clock or rewriting siblings.
+    /// Writes the authoritative voucher group snapshot atomically onto every surviving active member.
+    private static func persistVoucherGroup(_ group: RewardMetadata.VoucherGroup, to rows: [EntitlementRecord], in db: Database) throws {
+        for var row in rows {
+            row.rewardMetadata.voucherGroup = group
+            try row.update(db)
+        }
+    }
+
+    /// Supplements candidate codes and code-specific expiry evidence across all surviving members
+    /// without advancing `decidedAt` or resurrecting explicitly retired codes.
     static func supplementVoucherGroup(_ evidence: RewardMetadata.VoucherGroup, in db: Database, now: String) throws {
-        guard let id = evidence.members.first, var owner = try EntitlementRecord.fetchOne(db, key: id),
-              owner.deletedAt == nil else { return }
-        let current = owner.rewardMetadata.voucherGroup ?? .init(members: evidence.members)
-        guard current.members == evidence.members,
-              let merged = RewardMetadata.VoucherGroup.merge(current, evidence), merged != current else { return }
-        owner.rewardMetadata.voucherGroup = merged
-        owner.systemUpdatedAt = FieldClock.next(now, after: owner.systemUpdatedAt)
-        owner.syncDirty = true
-        owner.localRevision += 1
-        try owner.update(db)
+        guard !evidence.members.isEmpty else { return }
+        let rows = try EntitlementRecord.fetchAll(db, keys: evidence.members)
+            .filter { $0.deletedAt == nil && $0.family == .voucherInstance && $0.storedCode == nil }
+            .sorted { $0.id < $1.id }
+        guard rows.count == evidence.members.count else { return }
+        let existingGroups = rows.compactMap { $0.rewardMetadata.voucherGroup }
+        var current = existingGroups.max(by: { $0.revision < $1.revision }) ?? .init(members: evidence.members.sorted())
+        guard current.members == evidence.members.sorted() else { return }
+        let before = current
+        for code in evidence.codes {
+            current.observe(code, expiry: nil)
+            for date in evidence.expiriesByCode?[code] ?? [] {
+                current.observe(code, expiry: date)
+            }
+        }
+        for (code, dates) in evidence.expiriesByCode ?? [:] {
+            for date in dates {
+                current.observe(code, expiry: date)
+            }
+        }
+        let allSynced = rows.allSatisfy { $0.rewardMetadata.voucherGroup == current }
+        guard current != before || !allSynced else { return }
+        if current != before {
+            current.revision += 1
+        }
+        try persistVoucherGroup(current, to: rows, in: db)
     }
 
     static func mergeGrantedEntitlement(
@@ -1208,22 +1242,22 @@ public final class WalletRepository: Sendable {
         now: String
     ) throws {
         let previousParticipationId = nonEmpty(existing.linkedParticipationId)
-        existing.ledger = SyncMergeRules.mergeEntitlementLogs(existing.ledger, incoming.ledger)
+        existing.ledger = LocalMerge.mergeEntitlementLogs(existing.ledger, incoming.ledger)
         existing.reconcileVoucherState()
         if existing.family == .pointsMilesAccount {
             Self.reconcileAirlineCalibrationMetadata(&existing)
         }
-        existing.attachments = SyncMergeRules.mergeAttachments(existing.attachments, incoming.attachments)
+        existing.attachments = LocalMerge.mergeAttachments(existing.attachments, incoming.attachments)
         existing.sourceIds = Array(Set(existing.sourceIds + incoming.sourceIds)).sorted()
+        var pendingGroupEvidence: RewardMetadata.VoucherGroup?
         if let view = existing.voucherView, let code = incoming.storedCode {
             guard view.code == code else { throw WriteConflict.stale("credential") }
             if let expiry = incoming.storedExpiry {
-                if view.members.first == existing.id {
-                    existing.rewardMetadata.voucherGroup?.observe(code, expiry: expiry)
-                } else {
-                    let terms = RewardMetadata.VoucherGroup(members: view.members, expiriesByCode: [code: [expiry]])
-                    try supplementVoucherGroup(terms, in: db, now: now)
-                }
+                pendingGroupEvidence = RewardMetadata.VoucherGroup(
+                    members: view.members,
+                    codes: [code],
+                    expiriesByCode: [code: [expiry]]
+                )
             }
         } else if existing.userFieldTimestamps["expires_at"] == nil, existing.storedExpiry == nil {
             existing.storedExpiry = incoming.storedExpiry
@@ -1247,10 +1281,13 @@ public final class WalletRepository: Sendable {
             }
             existing.rewardMetadata = meta
         }
-        existing.systemUpdatedAt = now
-        existing.syncDirty = true
-        existing.localRevision += 1
         try existing.update(db)
+        if let pendingGroupEvidence {
+            try supplementVoucherGroup(pendingGroupEvidence, in: db, now: now)
+            if let refreshed = try EntitlementRecord.fetchOne(db, key: existing.id) {
+                existing = try Self.resolved(refreshed, in: db)
+            }
+        }
         if previousParticipationId != nonEmpty(existing.linkedParticipationId) {
             try ReceiptFact.refreshParticipation(for: existing, in: db)
         }
@@ -1536,9 +1573,6 @@ public final class WalletRepository: Sendable {
                 }
             }
             guard rebound || stateOrMetaChanged else { continue }
-            row.systemUpdatedAt = FieldClock.latest(row.systemUpdatedAt, now)
-            row.syncDirty = true
-            row.localRevision += 1
             try row.update(db)
             if rebound {
                 try ReceiptFact.refreshParticipation(for: row, in: db)
@@ -1645,25 +1679,139 @@ public final class WalletRepository: Sendable {
     public func pairVoucherCode(_ code: String, basedOn base: EntitlementRecord,
                                 now: String = ISO8601Timestamp.string()) throws {
         try db.write { db in
-            guard let view = base.voucherView, let ownerID = view.members.first,
-                  let remaining = view.pairing, remaining.codes.contains(code), remaining.entitlementIDs.contains(base.id),
-                  var owner = try EntitlementRecord.fetchOne(db, key: ownerID), var group = owner.rewardMetadata.voucherGroup,
-                  group.members == view.members, group.decidedAt == view.decidedAt, group.remaining == remaining
+            guard let view = base.voucherView,
+                  let remaining = view.pairing, remaining.codes.contains(code), remaining.entitlementIDs.contains(base.id)
             else { throw WriteConflict.stale("credential") }
-            let rows = try EntitlementRecord.fetchAll(db, keys: group.members)
-            guard rows.count == group.members.count, rows.allSatisfy({
+            let rows = try EntitlementRecord.fetchAll(db, keys: view.members)
+                .sorted { $0.id < $1.id }
+            guard rows.count == view.members.count, rows.allSatisfy({
                 $0.deletedAt == nil && $0.family == .voucherInstance && $0.storedCode == nil && $0.issuanceBatchId == base.issuanceBatchId
-            }), rows.first(where: { $0.id == base.id })?.state == base.state else { throw WriteConflict.stale("credential") }
+            }), rows.first(where: { $0.id == base.id })?.state == base.state,
+                  var group = rows.compactMap({ $0.rewardMetadata.voucherGroup }).max(by: { $0.revision < $1.revision }),
+                  group.revision == view.revision,
+                  group.members == view.members,
+                  group.decidedAt == view.decidedAt,
+                  group.remaining == remaining
+            else { throw WriteConflict.stale("credential") }
             group.assignments[base.id] = code
-            if let last = group.remaining, last.entitlementIDs.count == 1, last.codes.count == 1 {
+            // Only auto-deduce the final 1-to-1 pair during explicit pairing when no unassigned member was deleted (1A).
+            if group.hadUnassignedDeletion != true,
+               let last = group.remaining, last.entitlementIDs.count == 1, last.codes.count == 1 {
                 group.assignments[last.entitlementIDs[0]] = last.codes[0]
             }
+            group.revision += 1
             group.decidedAt = FieldClock.next(now, after: group.decidedAt)
-            owner.rewardMetadata.voucherGroup = group
-            owner.syncDirty = true
-            owner.localRevision += 1
-            try owner.update(db)
+            try Self.persistVoucherGroup(group, to: rows, in: db)
         }
+    }
+
+    /// Moves an entitlement to 30-day trash. For a grouped voucher, atomically updates all
+    /// surviving siblings under 1A rules (retiring an explicitly known assigned code, preserving
+    /// unassigned candidates without auto-pairing).
+    @discardableResult
+    public func softDeleteEntitlement(id: String, now: String = ISO8601Timestamp.string()) throws -> EntitlementRecord {
+        try db.write { db in
+            guard var rec = try EntitlementRecord.fetchOne(db, key: id) else {
+                throw WalletRepositoryError.entitlementNotFound(id)
+            }
+            guard rec.deletedAt == nil else { throw WriteConflict.inactive }
+            if rec.family == .voucherInstance, let group = rec.rewardMetadata.voucherGroup {
+                try Self.shrinkVoucherGroup(removing: rec.id, from: group, in: db)
+            }
+            rec.deletedAt = now
+            rec.userFieldTimestamps["deleted_at"] = FieldClock.next(now, after: rec.userFieldTimestamps["deleted_at"])
+            try rec.update(db)
+            return rec
+        }
+    }
+
+    /// Restores a soft-deleted entitlement from 30-day trash, rejoining any surviving voucher group.
+    @discardableResult
+    public func restoreEntitlement(id: String, now: String = ISO8601Timestamp.string()) throws -> EntitlementRecord {
+        try db.write { db in
+            guard var rec = try EntitlementRecord.fetchOne(db, key: id) else {
+                throw WalletRepositoryError.entitlementNotFound(id)
+            }
+            guard rec.deletedAt != nil else { throw WriteConflict.inactive }
+            rec.deletedAt = nil
+            rec.userFieldTimestamps["deleted_at"] = FieldClock.next(now, after: rec.userFieldTimestamps["deleted_at"])
+            if rec.family == .voucherInstance, let savedGroup = rec.rewardMetadata.voucherGroup,
+               let batch = rec.issuanceBatchId {
+                let activeSiblings = try EntitlementRecord
+                    .filter(Column("issuance_batch_id") == batch && Column("deleted_at") == nil && Column("id") != rec.id)
+                    .fetchAll(db)
+                    .filter { $0.family == .voucherInstance && $0.storedCode == nil && $0.rewardMetadata.voucherGroup != nil }
+                if var liveGroup = activeSiblings.compactMap({ $0.rewardMetadata.voucherGroup }).max(by: { $0.revision < $1.revision }) {
+                    liveGroup.members = Set(liveGroup.members + [rec.id]).sorted()
+                    if let priorCode = savedGroup.assignments[rec.id],
+                       liveGroup.retiredCodeSet.contains(priorCode),
+                       !liveGroup.assignments.values.contains(priorCode) {
+                        liveGroup.unretireCode(priorCode)
+                        liveGroup.observe(priorCode, expiry: nil)
+                        for date in savedGroup.expiriesByCode?[priorCode] ?? [] {
+                            liveGroup.observe(priorCode, expiry: date)
+                        }
+                        liveGroup.assignments[rec.id] = priorCode
+                    }
+                    liveGroup.revision += 1
+                    rec.rewardMetadata.voucherGroup = liveGroup
+                    try rec.update(db)
+                    try Self.persistVoucherGroup(liveGroup, to: activeSiblings, in: db)
+                    return try Self.resolved(rec, in: db)
+                } else {
+                    var solo = savedGroup
+                    solo.members = [rec.id]
+                    solo.assignments = solo.assignments.filter { $0.key == rec.id }
+                    solo.revision += 1
+                    rec.rewardMetadata.voucherGroup = solo
+                }
+            }
+            try rec.update(db)
+            return try Self.resolved(rec, in: db)
+        }
+    }
+
+    /// Permanently hard-deletes an entitlement (Q3). Atomically shrinks any surviving voucher group
+    /// under 1A rules; deleting the last member removes the group relation completely.
+    public func purgeEntitlement(id: String, now: String = ISO8601Timestamp.string()) throws {
+        try db.write { db in
+            guard try EntitlementRecord.fetchOne(db, key: id) != nil else {
+                throw WalletRepositoryError.entitlementNotFound(id)
+            }
+            try Self.purgeEntitlement(id: id, in: db, now: now)
+        }
+    }
+
+    static func purgeEntitlement(id: String, in db: Database, now: String) throws {
+        guard let rec = try EntitlementRecord.fetchOne(db, key: id) else { return }
+        if rec.deletedAt == nil, rec.family == .voucherInstance, let group = rec.rewardMetadata.voucherGroup {
+            try shrinkVoucherGroup(removing: rec.id, from: group, in: db)
+        }
+        try ReceiptFact.retire(entitlementID: rec.id, in: db)
+        try rec.delete(db)
+    }
+
+    private static func shrinkVoucherGroup(
+        removing removedID: String,
+        from group: RewardMetadata.VoucherGroup,
+        in db: Database
+    ) throws {
+        let survivorIDs = group.members.filter { $0 != removedID }.sorted()
+        guard !survivorIDs.isEmpty else { return }
+        let survivors = try EntitlementRecord.fetchAll(db, keys: survivorIDs)
+            .filter { $0.deletedAt == nil && $0.family == .voucherInstance && $0.storedCode == nil }
+            .sorted { $0.id < $1.id }
+        guard !survivors.isEmpty else { return }
+        var next = survivors.compactMap { $0.rewardMetadata.voucherGroup }.max(by: { $0.revision < $1.revision }) ?? group
+        next.members = survivors.map(\.id)
+        if let assignedCode = next.assignments.removeValue(forKey: removedID) ?? group.assignments[removedID] {
+            next.retireCode(assignedCode)
+        } else {
+            // Strict 1A: unassigned candidates remain with the surviving group, never auto-paired.
+            next.hadUnassignedDeletion = true
+        }
+        next.revision += 1
+        try persistVoucherGroup(next, to: survivors, in: db)
     }
 
     @discardableResult
@@ -1676,7 +1824,7 @@ public final class WalletRepository: Sendable {
             guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId) else {
                 throw WalletRepositoryError.entitlementNotFound(entitlementId)
             }
-            guard entry.origin == .manualMac || entry.origin == .manualIphone else { throw WriteConflict.invalidQuantity }
+            guard entry.origin == .manualMac else { throw WriteConflict.invalidQuantity }
             if rec.ledger.contains(where: { $0.mergeKey == entry.mergeKey }) { return try Self.resolved(rec, in: db) }
             guard rec.deletedAt == nil, rec.state == .available else { throw WriteConflict.inactive }
             guard entry.kind == .use, entry.deltaMinorUnits < 0, entry.deltaMinorUnits != .min, entry.deletedAt == nil else {
@@ -1691,7 +1839,7 @@ public final class WalletRepository: Sendable {
                     throw WriteConflict.invalidQuantity
                 }
             }
-            rec.ledger = SyncMergeRules.mergeEntitlementLogs(rec.ledger, [entry])
+            rec.ledger = LocalMerge.mergeEntitlementLogs(rec.ledger, [entry])
             if let sid = entry.sourceId {
                 rec.sourceIds = Array(Set(rec.sourceIds + [sid])).sorted()
             }
@@ -1701,8 +1849,6 @@ public final class WalletRepository: Sendable {
             } else if rec.family == .pointsMilesAccount {
                 Self.reconcileAirlineCalibrationMetadata(&rec)
             }
-            rec.syncDirty = true
-            rec.localRevision += 1
             try rec.update(db)
             return try Self.resolved(rec, in: db)
         }
@@ -1752,7 +1898,7 @@ public final class WalletRepository: Sendable {
                         deltaMinorUnits: quantity.minorUnits, unit: .miles,
                         effectiveAt: observation, origin: .airlineAPI, createdAt: observation
                     )
-                    rec.ledger = SyncMergeRules.mergeEntitlementLogs(rec.ledger, [entry])
+                    rec.ledger = LocalMerge.mergeEntitlementLogs(rec.ledger, [entry])
                 }
                 rec.airlineMetadata = metadata
                 if rec.hasDisprovedRedeemableExpiryBatches {
@@ -1765,9 +1911,6 @@ public final class WalletRepository: Sendable {
                 rec.airlineMetadata.sessionNeedsReauth = true
                 rec.airlineMetadata.observationAt = observation
             }
-            rec.systemUpdatedAt = FieldClock.next(now, after: rec.systemUpdatedAt)
-            rec.localRevision += 1
-            rec.syncDirty = true
             try rec.update(db)
             return rec
         }
@@ -1786,7 +1929,7 @@ public final class WalletRepository: Sendable {
             }
             guard rec.deletedAt == nil else { throw WriteConflict.inactive }
             guard checkpoint.kind == .calibration,
-                  checkpoint.origin == .manualMac || checkpoint.origin == .manualIphone,
+                  checkpoint.origin == .manualMac,
                   checkpoint.deltaMinorUnits >= 0, checkpoint.deletedAt == nil else { throw WriteConflict.invalidQuantity }
             if rec.ledger.contains(where: { $0.mergeKey == checkpoint.mergeKey }) { return rec }
             guard base.id == rec.id, base.logs == rec.logs, base.buckets == rec.buckets else {
@@ -1795,7 +1938,7 @@ public final class WalletRepository: Sendable {
             if let balance = BalanceCalculator.remainingBalance(from: rec.logs), balance.unit != checkpoint.unit {
                 throw WriteConflict.invalidQuantity
             }
-            rec.logs = SyncMergeRules.mergeEntitlementLogs(rec.logs, [checkpoint])
+            rec.logs = LocalMerge.mergeEntitlementLogs(rec.logs, [checkpoint])
             if let sid = checkpoint.sourceId {
                 rec.sourceIds = Array(Set(rec.sourceIds + [sid])).sorted()
             }
@@ -1804,10 +1947,6 @@ public final class WalletRepository: Sendable {
                 rec.airlineMetadata.calibratedAt = FieldClock.next(now, after: prior)
                 rec.airlineMetadata.redeemableBatchesPendingVerification = true
             }
-            // Manual balance calibration only appends a ledger entry (and updates the airline calibration clock);
-            // never advance `systemUpdatedAt`, or stale system-owned fields would overwrite newer peer updates.
-            rec.syncDirty = true
-            rec.localRevision += 1
             try rec.update(db)
             return rec
         }
@@ -1835,8 +1974,6 @@ public final class WalletRepository: Sendable {
             if rec.family == .pointsMilesAccount {
                 Self.reconcileAirlineCalibrationMetadata(&rec)
             }
-            rec.syncDirty = true
-            rec.localRevision += 1
             try rec.update(db)
             return try Self.resolved(rec, in: db)
         }
@@ -1938,8 +2075,6 @@ public final class WalletRepository: Sendable {
             }
             rec.allowancePoolEligibility = eligibility
             rec.userFieldTimestamps["allowance_eligibility"] = FieldClock.next(now, after: latestStamp)
-            rec.syncDirty = true
-            rec.localRevision += 1
             try rec.update(db)
             return rec
         }
@@ -1960,8 +2095,6 @@ public final class WalletRepository: Sendable {
             var ts = rec.userFieldTimestamps
             ts["muted"] = FieldClock.next(now, after: ts["muted"])
             rec.userFieldTimestamps = ts
-            rec.syncDirty = true
-            rec.localRevision += 1
             try rec.update(db)
             return try Self.resolved(rec, in: db)
         }
@@ -1978,14 +2111,10 @@ public final class WalletRepository: Sendable {
                 throw WalletRepositoryError.entitlementNotFound(entitlementId)
             }
             guard rec.deletedAt == nil else { throw WriteConflict.inactive }
-            let merged = SyncMergeRules.mergeAttachments(rec.attachments, [attachment])
+            let merged = LocalMerge.mergeAttachments(rec.attachments, [attachment])
             guard merged != rec.attachments else { return try Self.resolved(rec, in: db) }
             rec.attachments = merged
-            rec.syncDirty = true
-            rec.localRevision += 1
             try rec.update(db)
-
-            try LocalKVStore.queueAssets([attachment], in: db, now: now)
             return try Self.resolved(rec, in: db)
         }
     }

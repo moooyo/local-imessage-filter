@@ -50,8 +50,7 @@ struct WalletBusinessCorrectnessTests {
                 )
             ],
             state: .available,
-            createdAt: t0,
-            systemUpdatedAt: t0
+            createdAt: t0
         )
         _ = try wallet.grantEntitlements([loungePool], now: t0)
 
@@ -200,8 +199,7 @@ struct WalletBusinessCorrectnessTests {
                 )
             ],
             state: .available,
-            createdAt: t0,
-            systemUpdatedAt: t0
+            createdAt: t0
         )
         _ = try wallet.grantEntitlements([networkShuttle], now: t0)
 
@@ -256,8 +254,7 @@ struct WalletBusinessCorrectnessTests {
                 )
             ],
             state: .available,
-            createdAt: t0,
-            systemUpdatedAt: t0
+            createdAt: t0
         )
         _ = try wallet.grantEntitlements([networkLounge], now: t0)
 
@@ -369,8 +366,7 @@ struct WalletBusinessCorrectnessTests {
             valueDisplay: "50000里程",
             airlineMetadata: AirlineMetadata(programName: "Skyward Rewards", accountTimeZone: "Asia/Shanghai"),
             state: .available,
-            createdAt: t1,
-            systemUpdatedAt: t1
+            createdAt: t1
         )
         _ = try wallet.grantEntitlements([baseAccount], now: t1)
 
@@ -417,18 +413,18 @@ struct WalletBusinessCorrectnessTests {
         #expect(CalendarPlanner.planAirlineValidityEvents(entitlements: [restored], localTimeZone: shanghaiTZ).count == 1)
         #expect(PendingActionPlanner.plan(
             offers: [], participations: [], entitlements: [restored],
-            device: .mac, now: checkNow, localTimeZone: shanghaiTZ
+            now: checkNow, localTimeZone: shanghaiTZ
         ).badgeCount == 1)
         #expect(CalendarPlanner.planReminders(
             offers: [], participations: [], entitlements: [restored],
-            profile: UserProfileRecord(primaryReminderDevice: .mac),
-            device: .mac, syncEnabled: false, now: reminderNow, localTimeZone: shanghaiTZ
+            profile: UserProfileRecord(),
+            now: reminderNow, localTimeZone: shanghaiTZ
         ).count == 2)
 
         // 2. Multiple calibrations: undoing only the newer one keeps pendingVerification true until all post-refresh calibrations are undone.
         let calA = EntitlementLogEntry(id: "cal-a", kind: .calibration, deltaMinorUnits: 4_700_000, unit: .miles, effectiveAt: t3, origin: .manualMac, createdAt: t3)
         let withA = try wallet.recordBalanceCheckpoint(entitlementId: restored.id, checkpoint: calA, basedOn: restored, now: t3)
-        let calB = EntitlementLogEntry(id: "cal-b", kind: .calibration, deltaMinorUnits: 4_600_000, unit: .miles, effectiveAt: t4, origin: .manualIphone, createdAt: t4)
+        let calB = EntitlementLogEntry(id: "cal-b", kind: .calibration, deltaMinorUnits: 4_600_000, unit: .miles, effectiveAt: t4, origin: .manualMac, createdAt: t4)
         let withB = try wallet.recordBalanceCheckpoint(entitlementId: withA.id, checkpoint: calB, basedOn: withA, now: t4)
 
         let afterUndoB = try wallet.softDeleteEntitlementLog(entitlementId: withB.id, logId: calB.id, now: t5)
@@ -444,12 +440,12 @@ struct WalletBusinessCorrectnessTests {
         #expect(staleAfterUndoA.airlineMetadata.sessionNeedsReauth == true)
         #expect(CalendarPlanner.planAirlineValidityEvents(entitlements: [staleAfterUndoA], localTimeZone: shanghaiTZ).isEmpty)
 
-        // 4. Sync reconciliation helper clears stale peer calibratedAt once merged ledger tombstones the calibration.
-        var simulatedSyncMerged = calibrated
-        simulatedSyncMerged.ledger = SyncMergeRules.mergeEntitlementLogs(calibrated.ledger, restored.ledger)
-        WalletRepository.reconcileAirlineCalibrationMetadata(&simulatedSyncMerged)
-        #expect(simulatedSyncMerged.airlineMetadata.calibratedAt == nil)
-        #expect(simulatedSyncMerged.airlineMetadata.redeemableBatchesPendingVerification == false)
+        // 4. Local reconciliation helper clears stale calibratedAt once merged ledger tombstones the calibration.
+        var simulatedMerged = calibrated
+        simulatedMerged.ledger = LocalMerge.mergeEntitlementLogs(calibrated.ledger, restored.ledger)
+        WalletRepository.reconcileAirlineCalibrationMetadata(&simulatedMerged)
+        #expect(simulatedMerged.airlineMetadata.calibratedAt == nil)
+        #expect(simulatedMerged.airlineMetadata.redeemableBatchesPendingVerification == false)
     }
 
     // MARK: - Group 35: deduplicatedTotalBalance Filters by Family and Available State
@@ -469,8 +465,7 @@ struct WalletBusinessCorrectnessTests {
             valueDisplay: "6次",
             logs: [EntitlementLogEntry(id: "g-avail", kind: .grant, deltaMinorUnits: 600, unit: .count, effectiveAt: t0, origin: .manualMac, createdAt: t0)],
             state: .available,
-            createdAt: t0,
-            systemUpdatedAt: t0
+            createdAt: t0
         )
         let expiredPool = EntitlementRecord(
             id: "pool-expired",
@@ -481,8 +476,7 @@ struct WalletBusinessCorrectnessTests {
             expiresAt: "2025-12-31",
             logs: [EntitlementLogEntry(id: "g-exp", kind: .grant, deltaMinorUnits: 300, unit: .count, effectiveAt: "2025-01-01T00:00:00.000Z", origin: .manualMac, createdAt: "2025-01-01T00:00:00.000Z")],
             state: .expired,
-            createdAt: "2025-01-01T00:00:00.000Z",
-            systemUpdatedAt: "2025-01-01T00:00:00.000Z"
+            createdAt: "2025-01-01T00:00:00.000Z"
         )
         let promisedPool = EntitlementRecord(
             id: "pool-promised",
@@ -492,8 +486,7 @@ struct WalletBusinessCorrectnessTests {
             valueDisplay: "2次",
             logs: [EntitlementLogEntry(id: "g-prom", kind: .grant, deltaMinorUnits: 200, unit: .count, effectiveAt: t0, origin: .official, createdAt: t0)],
             state: .promised,
-            createdAt: t0,
-            systemUpdatedAt: t0
+            createdAt: t0
         )
         let voucher1 = EntitlementRecord(
             id: "voucher-1",
@@ -503,8 +496,7 @@ struct WalletBusinessCorrectnessTests {
             title: "25 Voucher #1",
             valueDisplay: "¥25",
             state: .available,
-            createdAt: t0,
-            systemUpdatedAt: t0
+            createdAt: t0
         )
         let voucher2 = EntitlementRecord(
             id: "voucher-2",
@@ -514,8 +506,7 @@ struct WalletBusinessCorrectnessTests {
             title: "25 Voucher #2",
             valueDisplay: "¥25",
             state: .available,
-            createdAt: t0,
-            systemUpdatedAt: t0
+            createdAt: t0
         )
         let milesAccount = EntitlementRecord(
             id: "miles-1",
@@ -525,8 +516,7 @@ struct WalletBusinessCorrectnessTests {
             valueDisplay: "50000里程",
             logs: [EntitlementLogEntry(id: "ckpt-m", kind: .balanceCheckpoint, deltaMinorUnits: 5_000_000, unit: .miles, effectiveAt: t0, origin: .airlineAPI, createdAt: t0)],
             state: .available,
-            createdAt: t0,
-            systemUpdatedAt: t0
+            createdAt: t0
         )
 
         let granted = try wallet.grantEntitlements([activePool, expiredPool, promisedPool, voucher1, voucher2, milesAccount], now: t0)
@@ -535,12 +525,12 @@ struct WalletBusinessCorrectnessTests {
 
         _ = try wallet.recordEntitlementUse(
             entitlementId: v1ID,
-            entry: EntitlementLogEntry(id: "use-v1", kind: .use, deltaMinorUnits: -100, unit: .count, effectiveAt: t1, origin: .manualIphone, createdAt: t1),
+            entry: EntitlementLogEntry(id: "use-v1", kind: .use, deltaMinorUnits: -100, unit: .count, effectiveAt: t1, origin: .manualMac, createdAt: t1),
             now: t1
         )
         _ = try wallet.recordEntitlementUse(
             entitlementId: v2ID,
-            entry: EntitlementLogEntry(id: "use-v2", kind: .use, deltaMinorUnits: -100, unit: .count, effectiveAt: t1, origin: .manualIphone, createdAt: t1),
+            entry: EntitlementLogEntry(id: "use-v2", kind: .use, deltaMinorUnits: -100, unit: .count, effectiveAt: t1, origin: .manualMac, createdAt: t1),
             now: t1
         )
 

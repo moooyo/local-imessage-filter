@@ -355,11 +355,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
     public var publishedAt: String
     public var deletedAt: String?
 
-    public var ckSystemFields: Data?
-    public var syncDirty: Bool
-    public var localRevision: Int64
     public var createdAt: String
-    public var aiUpdatedAt: String
     public var userFieldTsJSON: String
 
     public enum CodingKeys: String, CodingKey {
@@ -391,11 +387,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         case trackedAt = "tracked_at"
         case publishedAt = "published_at"
         case deletedAt = "deleted_at"
-        case ckSystemFields = "ck_system_fields"
-        case syncDirty = "sync_dirty"
-        case localRevision = "local_revision"
         case createdAt = "created_at"
-        case aiUpdatedAt = "ai_updated_at"
         case userFieldTsJSON = "user_field_ts_json"
     }
 
@@ -428,11 +420,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         trackedAt: String? = nil,
         publishedAt: String = ISO8601Timestamp.string(),
         deletedAt: String? = nil,
-        ckSystemFields: Data? = nil,
-        syncDirty: Bool = true,
-        localRevision: Int64 = 1,
         createdAt: String = ISO8601Timestamp.string(),
-        aiUpdatedAt: String = ISO8601Timestamp.string(),
         userFieldTs: [String: String] = [:]
     ) {
         self.id = id
@@ -463,11 +451,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         self.trackedAt = trackedAt
         self.publishedAt = publishedAt
         self.deletedAt = deletedAt
-        self.ckSystemFields = ckSystemFields
-        self.syncDirty = syncDirty
-        self.localRevision = localRevision
         self.createdAt = createdAt
-        self.aiUpdatedAt = aiUpdatedAt
         self.userFieldTsJSON = CoreJSON.encode(userFieldTs)
     }
 

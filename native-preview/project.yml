@@ -3,7 +3,6 @@ options:
   bundleIdPrefix: dev.dealradar.preview
   deploymentTarget:
     macOS: "26.0"
-    iOS: "26.0"
   developmentLanguage: zh-Hans
   createIntermediateGroups: true
 packages:
@@ -35,25 +34,6 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: Rewards Filter Preview (Mac)
         MACOSX_DEPLOYMENT_TARGET: "26.0"
 
-  DealRadarIOSPreview:
-    type: application
-    platform: iOS
-    sources:
-      - path: Shared
-      - path: IOSApp
-    dependencies:
-      - package: DealRadarPackage
-        product: DealRadarCore
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.dealradar.preview.ios
-        INFOPLIST_KEY_CFBundleDisplayName: Rewards Filter Preview
-        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: "YES"
-        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
-        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait"
-        TARGETED_DEVICE_FAMILY: "1"
-        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
-
   DealRadarPreviewTests:
     type: bundle.unit-test
     platform: macOS
@@ -73,10 +53,6 @@ schemes:
     build:
       targets:
         DealRadarMacPreview: all
-  DealRadarIOSPreview:
-    build:
-      targets:
-        DealRadarIOSPreview: all
   DealRadarPreviewTests:
     build:
       targets:

@@ -389,13 +389,6 @@ public enum EntitlementState: String, Codable, Hashable, CaseIterable, Sendable 
     case credited
 }
 
-public enum PrimaryReminderDevice: String, Codable, Hashable, CaseIterable, Sendable {
-    case auto
-    case iphone
-    case mac
-    case both
-}
-
 public enum SourceKind: String, Codable, Hashable, CaseIterable, Sendable {
     case messages
     case wxGroup = "wx_group"

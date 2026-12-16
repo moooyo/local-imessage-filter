@@ -1,4 +1,3 @@
-import CloudKit
 import Testing
 @testable import DealRadarCore
 
@@ -13,11 +12,7 @@ struct ProviderAssociationTests {
 
     private func offer(issuer: String = "Store", benefit: String = "10", providers: [String] = []) -> OfferRecord {
         OfferRecord(id: "o", issuer: issuer, entityKeys: ["alipay", "cmb"], providerKeys: providers,
-                    title: "Coffee", benefit: benefit, category: .directDiscount, createdAt: t0, aiUpdatedAt: t0)
-    }
-
-    private func wire(_ row: OfferRecord) throws -> OfferRecord {
-        try #require(CloudKitRecordCodec.decodeOffer(from: CloudKitRecordCodec.encode(row)))
+                    title: "Coffee", benefit: benefit, category: .directDiscount, createdAt: t0)
     }
 
     private func check(_ row: OfferRecord, holding: HoldingRecord, matches: Bool) {
@@ -27,7 +22,7 @@ struct ProviderAssociationTests {
         #expect(index.search(query: "", tokens: [.issuer(holding.institution)]).count == (matches ? 1 : 0))
     }
 
-    @Test func automaticReplacementAndLateReplayUseCurrentTerms() throws {
+    @Test func automaticReplacementUsesCurrentTerms() throws {
         let repo = OfferRepository(container: try DatabaseContainer(inMemory: true))
         let original = try repo.insertOffer(offer(issuer: "招行", benefit: "支付宝支付满50减10"))
         check(original, holding: alipay, matches: true)
@@ -39,11 +34,8 @@ struct ProviderAssociationTests {
         let index = LocalSearchEngine(offers: [next])
         for query in ["cmb", "zhaohang", "alipay"] { #expect(index.search(query: query).isEmpty) }
         for query in ["jiaohang", "yunshanfu"] { #expect(index.search(query: query).count == 1) }
-        for (left, right) in [(original, next), (next, original)] {
-            let result = SyncMergeRules.mergeOffer(local: left, remote: try wire(right))
-            #expect(result.entityKeys.contains("alipay") && result.entityKeys.contains("cmb"))
-            #expect(OfferVisibility.providerKeys(for: result) == ["bocom", "cloudquickpass"])
-        }
+        #expect(next.entityKeys.contains("alipay") && next.entityKeys.contains("cmb"))
+        #expect(OfferVisibility.providerKeys(for: next) == ["bocom", "cloudquickpass"])
     }
 
     @Test func historicalKeysCannotAssociateAlone() {
@@ -96,22 +88,16 @@ struct ProviderAssociationTests {
         #expect(!OfferVisibility.isAssociated(row, holdings: [visa]))
     }
 
-    @Test func explicitReplacementAndClearConvergeWithConcurrentTitle() throws {
-        let a = try DatabaseContainer(inMemory: true), b = try DatabaseContainer(inMemory: true)
-        let left = OfferRepository(container: a), right = OfferRepository(container: b)
-        let first = try left.insertOffer(offer(providers: ["支付宝"]))
-        try SyncApplier(container: b).applyCloudKitBatch(.init(offers: [try wire(first)]))
-        let edited = try right.updateOfferFields(offerId: first.id, patch: .init(title: "Coffee!"), basedOn: first, now: t1)
-        let replaced = try left.updateOfferFields(offerId: first.id, patch: .init(providerKeys: ["招行"]), basedOn: first, now: t1)
-        try SyncApplier(container: a).applyCloudKitBatch(.init(offers: [try wire(edited)]))
-        try SyncApplier(container: b).applyCloudKitBatch(.init(offers: [try wire(replaced)]))
-        for repo in [left, right] {
-            let result = try #require(try repo.fetchOffer(id: first.id))
-            #expect(result.title == "Coffee!" && result.providerKeys == ["cmb"])
-            check(result, holding: alipay, matches: false)
-        }
-        let cleared = try left.updateOfferFields(offerId: first.id, patch: .init(providerKeys: []), basedOn: replaced, now: t2)
-        try SyncApplier(container: b).applyCloudKitBatch(.init(offers: [try wire(cleared), try wire(replaced), try wire(first)]))
-        #expect(try right.fetchOffer(id: first.id)?.providerKeys == [])
+    @Test func explicitReplacementAndClearWithConcurrentLocalTitle() throws {
+        let repo = OfferRepository(container: try DatabaseContainer(inMemory: true))
+        let first = try repo.insertOffer(offer(providers: ["支付宝"]))
+        _ = try repo.updateOfferFields(offerId: first.id, patch: .init(title: "Coffee!"), basedOn: first, now: t1)
+        let replaced = try repo.updateOfferFields(offerId: first.id, patch: .init(providerKeys: ["招行"]), basedOn: first, now: t1)
+        let result = try #require(try repo.fetchOffer(id: first.id))
+        #expect(result.title == "Coffee!" && result.providerKeys == ["cmb"])
+        check(result, holding: alipay, matches: false)
+        let cleared = try repo.updateOfferFields(offerId: first.id, patch: .init(providerKeys: []), basedOn: replaced, now: t2)
+        #expect(cleared.providerKeys == [])
+        #expect(try repo.fetchOffer(id: first.id)?.providerKeys == [])
     }
 }

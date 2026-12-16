@@ -158,8 +158,6 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                     pending.logID = nil
                 }
                 if category == .enrollment || logID != nil {
-                    row.syncDirty = true
-                    row.localRevision += 1
                     try row.update(db)
                 }
             }
@@ -170,9 +168,6 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                 }
                 asset.linkedParticipationId = nil
                 if newPeriod { asset.periodKey = nil }
-                asset.systemUpdatedAt = FieldClock.next(now, after: asset.systemUpdatedAt)
-                asset.syncDirty = true
-                asset.localRevision += 1
                 try asset.update(db)
             }
             pending.participationID = nil
@@ -221,8 +216,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                     try updated.transition(to: .pending, in: db)
                     return true
                 }
-                try WalletRepository.mergeGrantedEntitlement(&row, from: incoming, in: db,
-                    now: FieldClock.next(now, after: row.systemUpdatedAt))
+                try WalletRepository.mergeGrantedEntitlement(&row, from: incoming, in: db, now: now)
             }
             if let offer = updated.offerID, let period = updated.periodKey {
                 try WalletRepository.reconcileRewards(offerId: offer, periodKey: period, now: now, in: db)
@@ -231,11 +225,9 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
             if let participationID, var row = try ParticipationRecord.fetchOne(db, key: participationID),
                row.logs.contains(where: { $0.id == logID && $0.deletedAt == nil }) {
                 let before = row.logs
-                let merged = SyncMergeRules.mergeProgressLogs(before, [snapshot])
+                let merged = LocalMerge.mergeProgressLogs(before, [snapshot])
                 if merged != before {
                     row.logs = merged
-                    row.localRevision += 1
-                    row.syncDirty = true
                     try row.update(db)
                 }
             }
@@ -297,6 +289,22 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
             if row.review.candidateOfferIds.isEmpty && row.review.candidateEntitlementIds.isEmpty {
                 if row.entitlementIDs.isEmpty { row.decision = .retired }
                 else if row.decision == .pending { row.decision = .applied }
+            }
+            try row.transition(to: row.decision, in: db)
+        }
+    }
+
+    static func retire(entitlementID: String, in db: Database) throws {
+        let rows = try ReceiptFact.fetchAll(db, sql: """
+            SELECT * FROM receipt_facts
+            WHERE EXISTS (SELECT 1 FROM json_each(entitlement_ids) WHERE value = ?)
+               OR EXISTS (SELECT 1 FROM json_each(review_json, '$.candidateEntitlementIds') WHERE value = ?)
+            """, arguments: [entitlementID, entitlementID])
+        for var row in rows {
+            row.entitlementIDs.removeAll { $0 == entitlementID }
+            row.review.candidateEntitlementIds.removeAll { $0 == entitlementID }
+            if row.entitlementIDs.isEmpty && row.review.candidateOfferIds.isEmpty && row.review.candidateEntitlementIds.isEmpty {
+                row.decision = .retired
             }
             try row.transition(to: row.decision, in: db)
         }

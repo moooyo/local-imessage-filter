@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import DealRadarCore
 
-@Suite("Receipt evidence, batch resolution and replica replay")
+@Suite("Receipt evidence, batch resolution and replay")
 struct ReceiptObservationTests {
     private let period = "2026-12", time = "2026-12-16T11:00:00Z"
     private typealias Plan = SourceRepository.FactPlan
@@ -65,8 +65,8 @@ struct ReceiptObservationTests {
     }
 
     @Test(arguments: [true, false])
-    func partialValuesAndRemoteEcho(_ amountFirst: Bool) throws {
-        let (db, repo, wallet, offer, msg) = try seed("Winter 截至12月15日新增100元")
+    func partialValuesConvergeOnReplay(_ amountFirst: Bool) throws {
+        let (_, repo, wallet, offer, msg) = try seed("Winter 截至12月15日新增100元")
         func observation(_ amount: Bool) -> Plan {
             .init(fact: .init(src: "B1", category: .progress, polarity: .confirmed, issuer: "Bank",
                 campaignName: amount ? "Winter" : "Winter Campaign", summary: "Spending", amount: amount ? 100 : nil,
@@ -75,7 +75,6 @@ struct ReceiptObservationTests {
         try read([observation(amountFirst)], repo, msg)
         let first = try #require(wallet.fetchParticipations().first)
         try read([observation(!amountFirst)], repo, msg)
-        try SyncApplier(container: db).applyCloudKitBatch(.init(participations: [first]))
         let logs = try #require(wallet.fetchParticipations().first?.logs)
         #expect(logs.count == 1 && logs.first?.id == first.logs.first?.id)
         #expect(logs.first?.value?.minorUnits == 10000 && logs.first?.cutoffDate?.isoString == "2026-12-15")
@@ -260,7 +259,7 @@ struct ReceiptObservationTests {
         try read([gift(offer, count: 2)], repo, msg)
         let first = try #require(wallet.fetchActiveEntitlements().first)
         _ = try wallet.recordEntitlementUse(entitlementId: first.id, entry: .init(kind: .use, deltaMinorUnits: -100,
-            unit: .count, effectiveAt: time, origin: .manualIphone))
+            unit: .count, effectiveAt: time, origin: .manualMac))
         for code in (reverse ? ["BBB", "AAA"] : ["AAA", "BBB"]) { try read([gift(offer, code: code)], repo, msg) }
         let units = try wallet.fetchActiveEntitlements()
         #expect(units.count == 2 && units.allSatisfy { $0.credentialCode == nil && $0.rewardMetadata.pairing?.codes == ["AAA", "BBB"] })
@@ -274,14 +273,6 @@ struct ReceiptObservationTests {
         #expect(after.first { $0.id == first.id }?.credentialCode == "AAA")
         let saved = try #require(after.first { $0.isRedeemableVoucher })
         #expect(saved.credentialCode == "BBB")
-        let merged = after.map { row in
-            SyncMergeRules.mergeEntitlement(local: row, remote: units.first { $0.id == row.id }!)
-        }
-        #expect(merged.allSatisfy { $0.credentialCode == nil && $0.rewardMetadata.pairing == nil })
-        let peer = try DatabaseContainer(inMemory: true)
-        try SyncApplier(container: peer).applyCloudKitBatch(.init(entitlements: merged))
-        let synced = try #require(try WalletRepository(container: peer).fetchEntitlement(id: saved.id))
-        #expect(synced.credentialCode == "BBB" && synced.rewardMetadata.pairing == nil)
     }
 
     @Test func incomparableCredentialScopesDoNotAbortSiblings() throws {
@@ -326,14 +317,12 @@ struct ReceiptObservationTests {
                  summary: "Delta", amount: 40, unit: .cny, progressKind: .delta, period: period, cardLast4: card), target: offer)]
         }
         try read(actions(nil), repo, msg)
-        let stale = try #require(wallet.fetchParticipations().first)
         let id = try #require(wallet.fetchActiveEntitlements().first?.id)
         try read(actions("6789"), repo, msg)
         try read(actions(nil), repo, msg)
         let old = try #require(wallet.fetchParticipations().first)
         #expect(old.enrollmentState == .notEnrolled && old.logs.allSatisfy { $0.deletedAt != nil })
         #expect(old.userFieldTimestamps["enrollment_state"] == nil)
-        #expect(SyncMergeRules.mergeParticipation(local: stale, remote: old).enrollmentState == .notEnrolled)
         let pending = try #require(repo.fetchSourcesWithPendingFacts().first?.pendingFacts)
         #expect(pending.count == 3 && pending.allSatisfy { $0.fact.cardLast4 == "6789" })
         for item in pending {

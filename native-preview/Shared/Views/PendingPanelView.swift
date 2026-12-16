@@ -1,8 +1,8 @@
 import DealRadarCore
 import SwiftUI
 
-/// Pending actions projection (Mac toolbar popover / iPhone bottom sheet).
-/// Mac includes ambiguous personal receipt confirmation; iPhone excludes Mac-only receipts.
+/// Pending actions projection (Mac toolbar popover).
+/// Includes ambiguous personal receipt confirmation alongside upcoming deadlines and expiries.
 public struct PendingPanelView: View {
     let store: SyntheticWorkspaceStore
     let onSelectOffer: (String) -> Void
@@ -68,12 +68,6 @@ public struct PendingPanelView: View {
                         }
                         if !projection.expiryItems.isEmpty {
                             pendingItemsSection(title: "即将到期的卡包权益", items: projection.expiryItems)
-                        }
-                        if !store.capabilities.canConfirmReceipts {
-                            Text("注：模糊回执归属与核销确认仅在 Mac 端处理，不计入 iPhone 待办角标。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 4)
                         }
                     }
                     .padding(14)

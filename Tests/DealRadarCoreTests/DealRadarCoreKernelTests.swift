@@ -5,39 +5,35 @@ import Testing
 @Suite("Step 1 — DealRadarCore Kernel Invariants")
 struct DealRadarCoreKernelTests {
 
-    // MARK: - 1. Deterministic UUIDv5 Participations & Dual-Device Convergence
+    // MARK: - 1. Deterministic UUIDv5 Participations
 
-    @Test("Offline iPhone enrollment + Mac SMS receipt converge on one deterministic participation without UNIQUE crash")
-    func testParticipationDualDeviceConvergence() throws {
+    @Test("Manual enrollment and Mac SMS receipt converge on one deterministic participation without duplicate rows")
+    func testParticipationDeterministicConvergence() throws {
         let macDB = try DatabaseContainer(inMemory: true)
-        let iosDB = try DatabaseContainer(inMemory: true)
         let macWallet = WalletRepository(container: macDB)
-        let iosWallet = WalletRepository(container: iosDB)
-        let macSync = SyncApplier(container: macDB)
 
         let offerId = "offer-dec-challenge"
 
         let campaign = OfferRecord(id: offerId, issuer: "Sample", title: "Enrollment", benefit: "10", category: .taskCampaign)
         let storedCampaign = try OfferRepository(container: macDB).insertOffer(campaign)
-        try OfferRepository(container: iosDB).insertOffer(campaign)
 
-        // Offline iPhone enrolls & logs manual progress
-        let iosPart = try iosWallet.confirmEnrollment(
+        // Manual enrollment & quota use
+        let manualPart = try macWallet.confirmEnrollment(
             offerId: offerId,
             periodKey: "2026-12",
             subjectHoldingId: nil,
             state: .enrolled,
             now: "2026-12-10T09:00:00Z"
         )
-        _ = try iosWallet.recordPeriodQuotaUse(
+        _ = try macWallet.recordPeriodQuotaUse(
             offerId: offerId,
             periodKey: "2026-12",
             useActionId: "use-1",
             now: "2026-12-10T09:05:00Z"
         )
 
-        // Mac simultaneously receives official SMS enrollment & progress
-        let macPart = try seedEnrollment(macDB, storedCampaign, sourceId: "src-sms-1", now: "2026-12-10T09:02:00Z")
+        // Official SMS enrollment receipt & second quota use
+        let smsPart = try seedEnrollment(macDB, storedCampaign, sourceId: "src-sms-1", now: "2026-12-10T09:02:00Z")
         _ = try macWallet.recordPeriodQuotaUse(
             offerId: offerId,
             periodKey: "2026-12",
@@ -46,58 +42,39 @@ struct DealRadarCoreKernelTests {
         )
 
         // Same deterministic UUIDv5!
-        #expect(iosPart.id == macPart.id)
-        #expect(iosPart.id.count == 36)
-
-        // Sync iPhone -> Mac via SyncApplier
-        let latestIOS = try #require(try iosWallet.fetchParticipation(offerId: offerId, periodKey: "2026-12"))
-        try macSync.applyCloudKitBatch(CloudKitInboundBatch(participations: [latestIOS]))
-
-        let merged = try #require(try macWallet.fetchParticipation(offerId: offerId, periodKey: "2026-12"))
-        #expect(merged.enrollmentState == .enrolled)
-        #expect(merged.quotaUseIds == ["use-1", "use-2"])
-        #expect(merged.sourceIds == ["src-sms-1"])
-
-        // Safety net: even a mismatched legacy ID with the same logical scope absorbs without UNIQUE crash
-        var rogue = latestIOS
-        rogue.id = UUID().uuidString
-        rogue.quotaUseIds = ["use-3"]
-        try macSync.applyCloudKitBatch(CloudKitInboundBatch(participations: [rogue]))
+        #expect(manualPart.id == smsPart.id)
+        #expect(manualPart.id.count == 36)
 
         let allParts = try macWallet.fetchParticipations(offerId: offerId)
         #expect(allParts.count == 1)
-        #expect(allParts[0].quotaUseIds == ["use-1", "use-2", "use-3"])
-        let dirty = try macSync.fetchDirtyRecords()
-        #expect(dirty.pendingDeletes.contains(PendingCKDelete(recordType: "Participation", recordID: rogue.id)))
+        #expect(allParts[0].enrollmentState == .enrolled)
+        #expect(allParts[0].quotaUseIds == ["use-1", "use-2"])
+        #expect(allParts[0].sourceIds == ["src-sms-1"])
     }
 
-    // MARK: - 2. Per-Field user_field_ts_json Cross-Field LWW & AI Protection
+    // MARK: - 2. Per-Field user_field_ts_json AI Protection
 
-    @Test("Independent iPhone & Mac user edits + Mac AI fit enrichment all survive without cross-field clobbering")
+    @Test("Per-field user edits survive AI fit enrichment without clobbering user-locked fields")
     func testPerFieldUserTimestampsAndAIProtection() throws {
         let macDB = try DatabaseContainer(inMemory: true)
-        let iosDB = try DatabaseContainer(inMemory: true)
         let macOffers = OfferRepository(container: macDB)
-        let iosOffers = OfferRepository(container: iosDB)
-        let macSync = SyncApplier(container: macDB)
 
-        let base = OfferRecord(
-            id: "offer-1",
-            issuer: "招商银行",
-            title: "年末刷卡礼",
-            benefit: "满5000返50",
-            category: .taskCampaign,
-            deadline: "2026-12-20",
-            planningRules: OfferPlanningRules(enrollmentMode: .manual, enrollmentDeadline: "2026-12-18"),
-            publishedAt: "2026-12-01T00:00:00Z",
-            createdAt: "2026-12-01T00:00:00Z",
-            aiUpdatedAt: "2026-12-01T00:00:00Z"
+        let base = try macOffers.insertOffer(
+            OfferRecord(
+                id: "offer-1",
+                issuer: "招商银行",
+                title: "年末刷卡礼",
+                benefit: "满5000返50",
+                category: .taskCampaign,
+                deadline: "2026-12-20",
+                planningRules: OfferPlanningRules(enrollmentMode: .manual, enrollmentDeadline: "2026-12-18"),
+                publishedAt: "2026-12-01T00:00:00Z",
+                createdAt: "2026-12-01T00:00:00Z"
+            )
         )
-        _ = try macOffers.insertOffer(base)
-        _ = try iosOffers.insertOffer(base)
 
-        // iPhone at 10:00: edits deadline & user_notes & confirms planning rules
-        _ = try iosOffers.updateOfferFields(
+        // User edits deadline, planning rules, notes, favorite, title, and fitOverride
+        let afterDeadline = try macOffers.updateOfferFields(
             offerId: "offer-1",
             patch: OfferFieldPatch(
                 deadline: .some("2026-12-31"),
@@ -106,72 +83,36 @@ struct DealRadarCoreKernelTests {
             basedOn: base,
             now: "2026-12-10T10:00:00Z"
         )
-        _ = try iosOffers.updateUserNotes(offerId: "offer-1", notes: "客服确认需先绑卡", basedOn: base, now: "2026-12-10T10:00:00Z")
-
-        // Mac at 10:05: favorites, edits title, sets fitOverride, AND runs AI Fit enrichment trying to overwrite deadline
-        _ = try macOffers.setFavorite(offerId: "offer-1", isFavorite: true, now: "2026-12-10T10:05:00Z")
+        let afterNotes = try macOffers.updateUserNotes(offerId: "offer-1", notes: "客服确认需先绑卡", basedOn: afterDeadline, now: "2026-12-10T10:01:00Z")
+        let afterFav = try macOffers.setFavorite(offerId: "offer-1", isFavorite: true, now: "2026-12-10T10:05:00Z")
         _ = try macOffers.updateOfferFields(
             offerId: "offer-1",
             patch: OfferFieldPatch(title: "招行年末十元风暴"),
-            basedOn: base,
+            basedOn: afterFav,
             now: "2026-12-10T10:05:00Z"
         )
         _ = try macOffers.setFitOverride(offerId: "offer-1", override: .eligible, now: "2026-12-10T10:05:00Z")
+        #expect(afterNotes.userNotes == "客服确认需先绑卡")
+
+        // AI Fit enrichment tries to overwrite locked title and deadline while updating unlocked benefit & fitPredicate
         let newFit = FitPredicate(clauses: [SingleCardClause(bank: "招商银行", cardType: .credit)])
-        _ = try macOffers.applyAIEnrichment(
+        let enriched = try macOffers.applyAIEnrichment(
             offerId: "offer-1",
             fitPredicate: newFit,
             updatedTitle: "AI不应覆盖标题",
+            updatedBenefit: "满5000返60",
             updatedDeadline: "2026-12-19",
             now: "2026-12-10T10:06:00Z"
         )
 
-        // Sync iPhone -> Mac
-        let iosCopy = try #require(try iosOffers.fetchOffer(id: "offer-1"))
-        try macSync.applyCloudKitBatch(CloudKitInboundBatch(offers: [iosCopy]))
-
-        let merged = try #require(try macOffers.fetchOffer(id: "offer-1"))
-        #expect(merged.title == "招行年末十元风暴")               // Mac user edit survived (not clobbered by AI or iPhone)
-        #expect(merged.deadline == "2026-12-31")                 // iPhone user edit survived (NOT overwritten by Mac newer ts or AI!)
-        #expect(merged.userNotes == "客服确认需先绑卡")           // iPhone notes survived!
-        #expect(merged.isFavorite == true)                       // Mac favorite survived!
-        #expect(merged.fitOverride == .eligible)                 // Mac fitOverride survived!
-        #expect(merged.fitPredicate == newFit)                   // AI fit_json updated cleanly!
-        #expect(merged.planningRules?.enrollmentDeadline == "2026-12-25") // User planning_json survived AI fit update!
-    }
-
-    // MARK: - 3. local_revision-Guarded sync_dirty Race Protection
-
-    @Test("In-flight CloudKit ack does not clear sync_dirty when record was edited mid-flight")
-    func testSyncDirtyLocalRevisionRaceProtection() throws {
-        let db = try DatabaseContainer(inMemory: true)
-        let offers = OfferRepository(container: db)
-        let sync = SyncApplier(container: db)
-
-        let inserted = try offers.insertOffer(
-            OfferRecord(id: "offer-race", issuer: "建设银行", title: "龙卡周六", benefit: "满100减15", category: .directDiscount)
-        )
-        let sentRev = inserted.localRevision
-        #expect(inserted.syncDirty == true)
-
-        // User edits record WHILE CloudKit batch for `sentRev` is in flight
-        let edited = try offers.setFavorite(offerId: "offer-race", isFavorite: true)
-        #expect(edited.localRevision == sentRev + 1)
-
-        // Stale ack arrives for `sentRev`
-        try sync.markSyncedIfRevisionMatches(acks: [
-            SyncedRecordAck(tableName: "offers", id: "offer-race", sentLocalRevision: sentRev)
-        ])
-
-        let afterStaleAck = try #require(try offers.fetchOffer(id: "offer-race"))
-        #expect(afterStaleAck.syncDirty == true) // Still dirty!
-
-        // Fresh ack arrives for `edited.localRevision`
-        try sync.markSyncedIfRevisionMatches(acks: [
-            SyncedRecordAck(tableName: "offers", id: "offer-race", sentLocalRevision: edited.localRevision)
-        ])
-        let afterFreshAck = try #require(try offers.fetchOffer(id: "offer-race"))
-        #expect(afterFreshAck.syncDirty == false)
+        #expect(enriched.title == "招行年末十元风暴")               // User-locked title survived AI
+        #expect(enriched.deadline == "2026-12-31")                 // User-locked deadline survived AI
+        #expect(enriched.benefit == "满5000返60")                  // Unlocked benefit updated by AI
+        #expect(enriched.userNotes == "客服确认需先绑卡")           // User notes survived
+        #expect(enriched.isFavorite == true)                       // Favorite survived
+        #expect(enriched.fitOverride == .eligible)                 // fitOverride survived
+        #expect(enriched.fitPredicate == newFit)                   // AI fit_json updated cleanly
+        #expect(enriched.planningRules?.enrollmentDeadline == "2026-12-25") // User planning_json survived AI fit update
     }
 
     // MARK: - 4. LocalSearchEngine (2-char CJK, Pinyin, Aliases, Synonyms & Tokens)
@@ -222,7 +163,7 @@ struct DealRadarCoreKernelTests {
             logs: [
                 EntitlementLogEntry(kind: .grant, deltaMinorUnits: 600, unit: .points, effectiveAt: "2026-01-01T00:00:00Z", origin: .official),
                 EntitlementLogEntry(kind: .use, deltaMinorUnits: 100, unit: .points, effectiveAt: "2026-02-01T00:00:00Z", origin: .manualMac),    // sign forced to -100
-                EntitlementLogEntry(kind: .use, deltaMinorUnits: -100, unit: .points, effectiveAt: "2026-03-01T00:00:00Z", origin: .manualIphone),
+                EntitlementLogEntry(kind: .use, deltaMinorUnits: -100, unit: .points, effectiveAt: "2026-03-01T00:00:00Z", origin: .manualMac),
                 EntitlementLogEntry(kind: .use, deltaMinorUnits: 50, unit: .points, effectiveAt: "2026-04-01T00:00:00Z", origin: .official),      // sign forced to -50
             ]
         )
@@ -260,29 +201,29 @@ struct DealRadarCoreKernelTests {
         // A later independent use from another source deducts cleanly to 4.
         let laterUse = EntitlementLogEntry(
             kind: .use, deltaMinorUnits: 100, unit: .count,
-            effectiveAt: "2026-12-16T10:00:00Z", origin: .manualIphone, sourceId: nil
+            effectiveAt: "2026-12-16T10:00:00Z", origin: .manualMac, sourceId: nil
         )
         #expect(BalanceCalculator.remainingBalance(from: [ckptEntry, usageEntry, laterUse])?.minorUnits == 400)
     }
 
     // MARK: - 6. Soft-Delete Tombstone Non-Resurrection in logs_json
 
-    @Test("Soft-deleted progress and entitlement log entries never resurrect across CloudKit merges")
+    @Test("Soft-deleted progress and entitlement log entries never resurrect across local merges")
     func testLogsSoftDeleteNonResurrection() {
         let pActive = ProgressSnapshot(id: "log-p1", label: "已消费 ¥1,000", value: ScaledQuantity(minorUnits: 100_000, unit: .cny), origin: .official, createdAt: "2026-12-10T00:00:00Z")
         var pDeleted = pActive
         pDeleted.deletedAt = "2026-12-11T00:00:00Z"
 
-        let mergedP1 = SyncMergeRules.mergeProgressLogs([pActive], [pDeleted])
-        let mergedP2 = SyncMergeRules.mergeProgressLogs([pDeleted], [pActive])
+        let mergedP1 = LocalMerge.mergeProgressLogs([pActive], [pDeleted])
+        let mergedP2 = LocalMerge.mergeProgressLogs([pDeleted], [pActive])
         #expect(mergedP1.count == 1 && mergedP1[0].deletedAt == "2026-12-11T00:00:00Z")
         #expect(mergedP2.count == 1 && mergedP2[0].deletedAt == "2026-12-11T00:00:00Z")
         #expect(BalanceCalculator.headlineProgressSnapshot(from: mergedP1) == nil)
 
-        let eActive = EntitlementLogEntry(id: "log-e1", kind: .use, deltaMinorUnits: -100, unit: .count, effectiveAt: "2026-12-10T00:00:00Z", origin: .manualIphone)
+        let eActive = EntitlementLogEntry(id: "log-e1", kind: .use, deltaMinorUnits: -100, unit: .count, effectiveAt: "2026-12-10T00:00:00Z", origin: .manualMac)
         var eDeleted = eActive
         eDeleted.deletedAt = "2026-12-10T00:00:05Z"
-        let mergedE = SyncMergeRules.mergeEntitlementLogs([eActive], [eDeleted])
+        let mergedE = LocalMerge.mergeEntitlementLogs([eActive], [eDeleted])
         #expect(mergedE.count == 1 && mergedE[0].deletedAt != nil)
         #expect(BalanceCalculator.remainingBalance(from: mergedE) == nil)
     }
@@ -361,7 +302,7 @@ struct DealRadarCoreKernelTests {
             label: "已消费 ¥2,400",
             value: ScaledQuantity(minorUnits: 240_000, unit: .cny),
             cutoffDate: CivilDate(year: 2026, month: 12, day: 14),
-            origin: .manualIphone,
+            origin: .manualMac,
             createdAt: "2026-12-14T18:00:00Z"
         )
         let olderOfficial = ProgressSnapshot(
@@ -441,7 +382,7 @@ struct DealRadarCoreKernelTests {
         // Use one voucher; the other remains available
         _ = try walletRepo.recordEntitlementUse(
             entitlementId: granted[0].id,
-            entry: EntitlementLogEntry(kind: .use, deltaMinorUnits: -100, unit: .count, origin: .manualIphone)
+            entry: EntitlementLogEntry(kind: .use, deltaMinorUnits: -100, unit: .count, origin: .manualMac)
         )
         #expect(try walletRepo.fetchEntitlement(id: granted[0].id)?.state == .used)
         #expect(try walletRepo.fetchEntitlement(id: granted[1].id)?.state == .available)
@@ -601,14 +542,14 @@ struct DealRadarCoreKernelTests {
         #expect(merged[1].value == "https://promo.bank.invalid/rules")
     }
 
-    // MARK: - 13. 3-Trigger CalendarPlanner (Q1, Q2, Quiet Hours & iOS 60-Cap)
+    // MARK: - 13. 3-Trigger CalendarPlanner (Q1, Q2 & Quiet Hours)
 
-    @Test("CalendarPlanner schedules 3 triggers, respects Q1 mute, Q2 must_grab dual-device, quiet hours & iOS 60 cap")
+    @Test("CalendarPlanner schedules 3 triggers, respects Q1 mute, Q2 must_grab & quiet hours")
     func testCalendarPlanner() throws {
         let tz = TimeZone(identifier: "Asia/Shanghai")!
         let now = try #require(ISO8601Timestamp.date(from: "2026-12-10T02:00:00Z")) // 10:00 CST
 
-        let profile = UserProfileRecord(primaryReminderDevice: .iphone, quietStartHour: 23, quietEndHour: 8)
+        let profile = UserProfileRecord(quietStartHour: 23, quietEndHour: 8)
         let offer = OfferRecord(
             id: "o-drop",
             issuer: "招行",
@@ -636,35 +577,14 @@ struct DealRadarCoreKernelTests {
             expiresAt: "2026-12-20", state: .available, muted: true
         )
 
-        // Mac (non-primary when syncEnabled) still gets Q2 must_grab reminders, NOT normal wallet expiry!
-        let macPlan = CalendarPlanner.planReminders(
+        // Mac gets wallet expiry (7d + 1d) for activeVoucher, zero for mutedVoucher, plus tracked & drops.
+        let plan = CalendarPlanner.planReminders(
             offers: [offer], participations: [part], entitlements: [activeVoucher, mutedVoucher],
-            profile: profile, device: .mac, syncEnabled: true, now: now, horizonDays: 10, localTimeZone: tz
+            profile: profile, now: now, horizonDays: 10, localTimeZone: tz
         )
-        #expect(macPlan.allSatisfy { $0.isMustGrab })
-        #expect(!macPlan.contains { $0.targetRecordID == "v-1" })
-
-        // iPhone (primary) gets wallet expiry (7d + 1d) for activeVoucher, zero for mutedVoucher, plus tracked & drops!
-        let iosPlan = CalendarPlanner.planReminders(
-            offers: [offer], participations: [part], entitlements: [activeVoucher, mutedVoucher],
-            profile: profile, device: .iphone, syncEnabled: true, now: now, horizonDays: 10, localTimeZone: tz
-        )
-        #expect(iosPlan.filter { $0.targetRecordID == "v-1" }.count == 2)
-        #expect(iosPlan.filter { $0.targetRecordID == "v-muted" }.isEmpty)
-        #expect(iosPlan.contains { $0.kind == .timedDrop && $0.isMustGrab })
-
-        // iOS 60-request cap enforced when > 60 reminders exist
-        var manyVouchers: [EntitlementRecord] = []
-        for i in 0..<40 {
-            manyVouchers.append(
-                EntitlementRecord(id: "cap-\(i)", family: .voucherInstance, issuer: "工行", title: "券\(i)", valueDisplay: "¥10", expiresAt: "2026-12-25")
-            )
-        }
-        let capped = CalendarPlanner.planReminders(
-            offers: [offer], participations: [part], entitlements: manyVouchers,
-            profile: profile, device: .iphone, syncEnabled: true, now: now, horizonDays: 20, localTimeZone: tz
-        )
-        #expect(capped.count == CalendarPlanner.iosRequestCap)
+        #expect(plan.filter { $0.targetRecordID == "v-1" }.count == 2)
+        #expect(plan.filter { $0.targetRecordID == "v-muted" }.isEmpty)
+        #expect(plan.contains { $0.kind == .timedDrop && $0.isMustGrab })
     }
 
     // MARK: - 14. AttachmentStore Atomic Write & SourceRepository Bounded Retries + Pending Facts

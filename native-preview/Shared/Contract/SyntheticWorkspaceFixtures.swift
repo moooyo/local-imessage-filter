@@ -1,7 +1,7 @@
 import DealRadarCore
 import Foundation
 
-/// Strictly synthetic in-memory fixtures for the native Mac and iPhone preview shells.
+/// Strictly synthetic in-memory fixtures for the native Mac preview shell.
 /// Never reads real databases, SMS/WeChat logs, Keychain, CloudKit, or network endpoints.
 public enum SyntheticWorkspaceFixtures {
     public static let referenceDate = CivilDate(year: 2026, month: 12, day: 18)
@@ -640,7 +640,7 @@ public enum SyntheticWorkspaceFixtures {
                         deltaMinorUnits: -50,
                         unit: .points,
                         effectiveAt: "2026-12-14T11:15:00Z",
-                        origin: .manualIphone,
+                        origin: .manualMac,
                         createdAt: "2026-12-14T11:15:00Z"
                     ),
                 ],

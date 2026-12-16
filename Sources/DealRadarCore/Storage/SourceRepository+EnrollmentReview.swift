@@ -85,16 +85,16 @@ extension SourceRepository {
                 candidates = try WalletRepository.matchCredentialEntitlement(for: grants[0], in: db).candidates
             }
             guard var asset = candidates.first(where: { $0.id == voucher.id }), asset.deletedAt == nil,
-                  asset.localRevision == voucher.localRevision, asset.state == voucher.state,
-                  asset.credentialCode == voucher.credentialCode else { throw WriteConflict.stale("credential") }
+                  asset.state == voucher.state, asset.credentialCode == voucher.credentialCode,
+                  asset.expiresAt == voucher.expiresAt, asset.logsJSON == voucher.logsJSON,
+                  asset.metadataJSON == voucher.metadataJSON, asset.userFieldTsJSON == voucher.userFieldTsJSON
+            else { throw WriteConflict.stale("credential") }
             if var extra = provisional, extra.id != asset.id {
                 // Only an untouched, independently created placeholder can be folded away.
                 // Never discard an intervening use, edit or another receipt's ownership.
                 guard try extra.canFoldReceiptPlaceholder(for: record, in: db) else { throw WriteConflict.stale("credential") }
                 extra.deletedAt = now
                 extra.userFieldTimestamps["deleted_at"] = now
-                extra.localRevision += 1
-                extra.syncDirty = true
                 try extra.update(db)
             }
             if provisional?.id == asset.id {
@@ -152,8 +152,7 @@ extension SourceRepository {
                             let field = "link:" + holdingID
                             asset.userFieldTimestamps[field] = FieldClock.next(now, after: asset.userFieldTimestamps[field])
                         }
-                        try WalletRepository.mergeGrantedEntitlement(&asset, from: grant, in: db,
-                            now: FieldClock.next(now, after: asset.systemUpdatedAt))
+                        try WalletRepository.mergeGrantedEntitlement(&asset, from: grant, in: db, now: now)
                     }
                     try WalletRepository.reconcileRewards(offerId: offer.id, periodKey: periodKey, now: now, in: db)
                 }
@@ -205,8 +204,6 @@ extension SourceRepository {
                 let unlock = ts.removeValue(forKey: "unlock:planning_json")
                 ts["planning_json"] = FieldClock.next(now, after: ts["planning_json"] ?? unlock)
                 current.userFieldTimestamps = ts
-                current.syncDirty = true
-                current.localRevision += 1
                 shouldPersistCycle = true
             }
         }
@@ -287,8 +284,6 @@ extension SourceRepository {
                !row.logs.contains(where: { $0.sourceId == source.id }) {
                 row.setEnrollmentSource(source.id, present: false, now: now)
             }
-            row.syncDirty = true
-            row.localRevision += 1
             try row.update(db)
             record.review = undo.pending
             record.participationID = nil

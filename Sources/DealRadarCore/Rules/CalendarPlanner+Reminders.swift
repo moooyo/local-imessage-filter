@@ -1,10 +1,5 @@
 import Foundation
 
-public enum ReminderDeviceRole: String, Sendable {
-    case mac
-    case iphone
-}
-
 /// Scheduled notification request whose routing fields and stable identifier are derived directly
 /// from its required `eventIdentity` and `offsetLabel`, preventing contradictory routing metadata.
 public struct ScheduledReminder: Equatable, Hashable, Sendable {
@@ -94,9 +89,7 @@ extension CalendarPlanner {
         participations: [ParticipationRecord],
         entitlements: [EntitlementRecord],
         holdings: [HoldingRecord] = [],
-        profile: UserProfileRecord,
-        device: ReminderDeviceRole,
-        syncEnabled: Bool,
+        profile: UserProfileRecord = UserProfileRecord(),
         now: Date = Date(),
         horizonDays: Int = 30,
         localTimeZone: TimeZone = .current
@@ -105,14 +98,8 @@ extension CalendarPlanner {
         let daytimeHour = max(0, min(23, profile.daytimeReminderHour))
         var reminders: [ScheduledReminder] = []
 
-        let isPrimary = shouldScheduleNormalOn(
-            device: device,
-            setting: profile.primaryReminderDevice,
-            syncEnabled: syncEnabled
-        )
-
         // MARK: Trigger 1A & Trigger 4 — Wallet Expiry (7d + 1d) & Bounded Overdue Payout Checks (D+1, D+8)
-        if isPrimary {
+        do {
             for walletEvent in projectWalletEvents(entitlements: entitlements, localTimeZone: localTimeZone)
             where !walletEvent.isMuted {
                 switch walletEvent.kind {
@@ -230,8 +217,6 @@ extension CalendarPlanner {
             case .enrollmentWindow, .campaignDeadline:
                 // Unknown enrollment mechanisms prompt verification instead of scheduling a mandatory signup alert.
                 guard !occ.requiresEnrollmentVerification else { continue }
-                // C4: Only timed drops support must_grab; enrollment/deadline reminders always follow primary device.
-                guard isPrimary else { continue }
                 let generated: [ScheduledReminder]
                 if let deadline = occ.exactTime {
                     generated = makeTimedLeadReminders(
@@ -274,8 +259,6 @@ extension CalendarPlanner {
             case .timedDrop:
                 guard let opening = occ.exactTime else { continue }
                 let isMustGrab = occ.reminderLevel == .mustGrab
-                // Q2: must_grab schedules redundantly on BOTH devices; ordinary drops follow primary device (C8).
-                guard isMustGrab || isPrimary else { continue }
 
                 let rawFire = opening.addingTimeInterval(-600) // 10 minutes before opening
                 guard let finalFire = adjustTimedDropForQuietHours(
@@ -309,8 +292,8 @@ extension CalendarPlanner {
             }
         }
 
-        // MARK: Trigger 5 — Offline iPhone Personal Reminder Times (C3, deduplicated against Mac rule plans)
-        if isPrimary {
+        // MARK: Trigger 5 — Personal Reminder Times (C3, deduplicated against rule plans)
+        do {
             for part in participations {
                 guard part.trackingEnabled else { continue }
                 guard part.enrollmentState != .skipped else { continue }
@@ -427,37 +410,10 @@ extension CalendarPlanner {
         for r in reminders {
             uniqueByID[r.stableID] = r
         }
-        let sorted = uniqueByID.values.sorted { lhs, rhs in
+        return uniqueByID.values.sorted { lhs, rhs in
             if lhs.fireDate != rhs.fireDate { return lhs.fireDate < rhs.fireDate }
             if lhs.isMustGrab != rhs.isMustGrab { return lhs.isMustGrab }
             return lhs.stableID < rhs.stableID
-        }
-
-        if device == .iphone && sorted.count > iosRequestCap {
-            // Preserve must_grab items first, then earliest remaining within iOS 60-request window.
-            let mustGrabs = sorted.filter(\.isMustGrab)
-            let others = sorted.filter { !$0.isMustGrab }
-            let combined = Array((mustGrabs + others).prefix(iosRequestCap))
-            return combined.sorted { $0.fireDate < $1.fireDate }
-        }
-        return sorted
-    }
-
-    public static func shouldScheduleNormalOn(
-        device: ReminderDeviceRole,
-        setting: PrimaryReminderDevice,
-        syncEnabled: Bool
-    ) -> Bool {
-        switch setting {
-        case .both:
-            return true
-        case .iphone:
-            return device == .iphone
-        case .mac:
-            return device == .mac
-        case .auto:
-            // Default iPhone when paired (syncEnabled), Mac when sync is Off.
-            return syncEnabled ? (device == .iphone) : (device == .mac)
         }
     }
 

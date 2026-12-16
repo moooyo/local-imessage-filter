@@ -4,7 +4,7 @@ import XCTest
 @MainActor
 final class SyntheticWorkspaceContractTests: XCTestCase {
     func testDiscoveryDefaultHidesIneligibleAndSupportsAliasSearch() {
-        let store = SyntheticWorkspaceStore(capabilities: .mac)
+        let store = SyntheticWorkspaceStore()
 
         let defaultOffers = store.discoveryOffers(
             scope: .discovery,
@@ -51,7 +51,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
     }
 
     func testInstantTrackingDefaultsRemindersOffAndSupportsUndo() {
-        let store = SyntheticWorkspaceStore(capabilities: .iphone)
+        let store = SyntheticWorkspaceStore()
         let targetId = SyntheticWorkspaceFixtures.OfferID.dining
 
         let token = store.toggleTracking(offerId: targetId)
@@ -71,7 +71,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
     }
 
     func testWorkingTrackedActionConfirmOpenOccurrenceAndStaleGuard() throws {
-        let store = SyntheticWorkspaceStore(capabilities: .mac)
+        let store = SyntheticWorkspaceStore()
         let marketId = SyntheticWorkspaceFixtures.OfferID.market
 
         let openOccurrence = try XCTUnwrap(store.offerDetail(offerId: marketId)?.openOccurrence)
@@ -102,7 +102,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
     }
 
     func testSharedPoolRepeatedAcrossTwoLinkedCardsAndCountedOnce() {
-        let store = SyntheticWorkspaceStore(capabilities: .mac)
+        let store = SyntheticWorkspaceStore()
         let groups = store.walletCardGroups()
 
         let classicGroup = groups.first(where: { $0.id == SyntheticWorkspaceFixtures.HoldingID.cmbClassic })
@@ -132,25 +132,8 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertEqual(metrics.redeemableMiles.minorUnits, 2_864_000)
     }
 
-    func testMacSharedPoolReceiptConfirmationAndDeviceBoundary() throws {
-        // iPhone must never expose or accept Mac-only ambiguous receipt confirmations.
-        let iphoneStore = SyntheticWorkspaceStore(capabilities: .iphone)
-        XCTAssertTrue(iphoneStore.pendingReceipts().isEmpty)
-        XCTAssertTrue(iphoneStore.pendingProjection().receipts.isEmpty)
-        XCTAssertEqual(iphoneStore.pendingProjection().badgeCount, 5)
-        XCTAssertThrowsError(
-            try iphoneStore.confirmReceipt(
-                receiptId: SyntheticWorkspaceFixtures.ReceiptID.sharedPoolUsage,
-                choice: .ignore
-            )
-        ) { error in
-            guard case WorkspaceWriteError.unsupportedOnDevice = error else {
-                return XCTFail("Expected WorkspaceWriteError.unsupportedOnDevice, got \(error)")
-            }
-        }
-
-        // Mac exposes and resolves both shared-pool usage receipt and ambiguous enrollment receipt.
-        let macStore = SyntheticWorkspaceStore(capabilities: .mac)
+    func testMacSharedPoolReceiptConfirmationAndReviewFlow() throws {
+        let macStore = SyntheticWorkspaceStore()
         XCTAssertEqual(macStore.pendingReceipts().count, 2)
         XCTAssertEqual(macStore.pendingProjection().badgeCount, 7)
 
@@ -235,8 +218,8 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
     }
 
     func testIgnoringCampaignCanOnlyRestoreTheReviewedReceiptInItsOwnWorkspace() throws {
-        let store = SyntheticWorkspaceStore(capabilities: .mac)
-        let peer = SyntheticWorkspaceStore(capabilities: .mac)
+        let store = SyntheticWorkspaceStore()
+        let peer = SyntheticWorkspaceStore()
         let id = SyntheticWorkspaceFixtures.ReceiptID.winterEnrollment
         let undo = try XCTUnwrap(store.confirmReceipt(receiptId: id, choice: .ignore))
         let otherUndo = try XCTUnwrap(peer.confirmReceipt(receiptId: id, choice: .ignore))
@@ -265,7 +248,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
             unit: .count, effectiveAt: time, origin: .manualMac))
         try repo.markSourceLaneStatus(sourceId: source.id, factStatus: .pending)
         _ = try repo.commitFacts([plan("BBB"), plan("AAA")], source: source)
-        let store = SyntheticWorkspaceStore(capabilities: .mac, container: db)
+        let store = SyntheticWorkspaceStore(container:db)
         XCTAssertEqual(store.walletSummaryMetrics().availableVoucherCount, 1)
         XCTAssertTrue(store.pendingReceipts().isEmpty)
         let id = try XCTUnwrap(wallet.fetchActiveEntitlements().first { $0.state == .available }?.id)
@@ -292,7 +275,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
             try send("first", code: "AAA")
             try send("second", code: nil)
             try send("second", code: "AAA")
-            let store = SyntheticWorkspaceStore(capabilities: .mac, container: db)
+            let store = SyntheticWorkspaceStore(container:db)
             let pending = try XCTUnwrap(store.pendingProjection().receipts.first)
             XCTAssertEqual(pending.pendingFact.candidateEntitlementIds.count, 2)
             let chosen = try XCTUnwrap(wallet.fetchActiveEntitlements().first { ($0.credentialCode == nil) == keepBoth })
@@ -303,7 +286,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
     }
 
     func testWalletTargetedUndoPreservesIndependentPeerActions() throws {
-        let store = SyntheticWorkspaceStore(capabilities: .iphone)
+        let store = SyntheticWorkspaceStore()
         let voucherA = SyntheticWorkspaceFixtures.EntitlementID.coffeeVoucherA
         let voucherB = SyntheticWorkspaceFixtures.EntitlementID.coffeeVoucherB
         let poolId = SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool
@@ -340,8 +323,8 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
     }
 
     func testCoreGuardsRejectManualOverDeductionAndIsolateResettableMemoryStores() throws {
-        let storeA = SyntheticWorkspaceStore(capabilities: .mac)
-        let storeB = SyntheticWorkspaceStore(capabilities: .mac)
+        let storeA = SyntheticWorkspaceStore()
+        let storeB = SyntheticWorkspaceStore()
         let poolId = SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool
 
         // Real WalletRepository.recordEntitlementUse must reject manual deductions exceeding remaining balance.
@@ -376,7 +359,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         let sourceRepo = SourceRepository(container: container)
         try SyntheticWorkspaceFixtures.seed(offerRepo: offerRepo, walletRepo: walletRepo, sourceRepo: sourceRepo)
 
-        let store = SyntheticWorkspaceStore(capabilities: .mac, container: container)
+        let store = SyntheticWorkspaceStore(container:container)
         XCTAssertEqual(store.pendingProjection().badgeCount, 7)
         XCTAssertEqual(store.pendingProjection().receipts.count, 2)
 
@@ -442,7 +425,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
             source: soloSrc,
             now: "2026-12-18T02:00:00Z"
         )
-        let soloStore = SyntheticWorkspaceStore(capabilities: .mac, container: soloContainer)
+        let soloStore = SyntheticWorkspaceStore(container:soloContainer)
         let soloProjection = soloStore.pendingProjection()
         XCTAssertEqual(soloProjection.badgeCount, 0)
         XCTAssertEqual(soloProjection.receipts.count, 1)
@@ -480,7 +463,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         )
         XCTAssertEqual(commit.queued, 1)
 
-        let store = SyntheticWorkspaceStore(capabilities: .mac, container: container)
+        let store = SyntheticWorkspaceStore(container:container)
         XCTAssertEqual(store.pendingProjection().badgeCount, 8)
         XCTAssertEqual(store.pendingReceipts().count, 3)
 
@@ -550,7 +533,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         )
         XCTAssertEqual(badCommit.queued, 1)
 
-        let store = SyntheticWorkspaceStore(capabilities: .mac, container: container)
+        let store = SyntheticWorkspaceStore(container:container)
         let badReceipt = try XCTUnwrap(store.pendingReceipts().first(where: { $0.pendingFact.fact.period == "2026-13" }))
         XCTAssertThrowsError(try store.confirmReceipt(
             receiptId: badReceipt.id,
@@ -592,7 +575,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
                 )], now: t)
             }
 
-            let store = SyntheticWorkspaceStore(capabilities: .mac, container: db)
+            let store = SyntheticWorkspaceStore(container:db)
             let text = kind == .usage ? "您尾号3333卡本次已核销2次权益" : "您尾号3333卡本期权益剩余2次"
             let src = try sources.captureSource(.init(
                 id: "s-\(kind.rawValue)", kind: .messages, streamKey: "sim", receivedAt: t, discoverStatus: .done, rawText: text
@@ -745,7 +728,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertEqual(oneTimeState.effectivePeriod, "one_time")
         XCTAssertTrue(oneTimeState.isValid)
 
-        let store = SyntheticWorkspaceStore(capabilities: .mac, container: container)
+        let store = SyntheticWorkspaceStore(container:container)
         let receipt = try XCTUnwrap(store.pendingReceipts().first)
 
         // Unverified bind is rejected; mismatched cycle+period rolls back cleanly.
@@ -862,7 +845,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         let commit = try sourceRepo.commitFacts([.init(fact: badFact, unresolved: [fuzzyOffer])], source: src, now: now)
         XCTAssertEqual(commit.queued, 1)
 
-        let store = SyntheticWorkspaceStore(capabilities: .mac, container: container)
+        let store = SyntheticWorkspaceStore(container:container)
         let receipt = try XCTUnwrap(store.pendingReceipts().first)
 
         XCTAssertThrowsError(try store.confirmReceipt(
@@ -910,7 +893,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
             let fact = FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: bank,
                 campaignName: offer.title, summary: "报名成功", cardLast4: suffix)
             _ = try sources.commitFacts([.init(fact: fact, unresolved: [offer])], source: src, now: now)
-            let store = SyntheticWorkspaceStore(capabilities: .mac, container: db)
+            let store = SyntheticWorkspaceStore(container:db)
             let receipt = try XCTUnwrap(store.pendingReceipts().first)
             func scope(_ card: String?) -> (existing: ParticipationRecord?, needsCard: Bool) {
                 store.receiptScope(offerId: offer.id, periodKey: period, holdingID: card, for: receipt.pendingFact)

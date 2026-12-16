@@ -1,4 +1,3 @@
-import CloudKit
 import Foundation
 import Testing
 @testable import DealRadarCore
@@ -11,7 +10,7 @@ struct LeanKernelTests {
 
     private func offer(_ id: String, issuer: String = "招行") -> OfferRecord {
         OfferRecord(id: id, issuer: issuer, title: "Coffee", benefit: "10", category: .directDiscount,
-                    publishedAt: t0, createdAt: t0, aiUpdatedAt: t0)
+                    publishedAt: t0, createdAt: t0)
     }
 
     @Test func dismissalIsReversibleAndDoesNotPropagateToPersonalHistoryOrSiblings() throws {
@@ -20,13 +19,8 @@ struct LeanKernelTests {
         let wallet = WalletRepository(container: db)
         let first = try repo.insertOffer(offer("a"))
         let other = try repo.insertOffer(offer("b"))
-        let saved = try repo.setFavorite(offerId: first.id, isFavorite: true, now: t0)
+        _ = try repo.setFavorite(offerId: first.id, isFavorite: true, now: t0)
         let hidden = try repo.setDismissed(offerId: first.id, dismissed: true, now: t1)
-        let cloud = CloudKitRecordCodec.encode(hidden)
-        #expect(cloud["follow_override"] == nil)
-        let decoded = try #require(CloudKitRecordCodec.decodeOffer(from: cloud))
-        let sync = SyncApplier(container: db)
-        try sync.applyCloudKitBatch(.init(offers: [saved, decoded]))
         let index = LocalSearchEngine(offers: try repo.fetchActiveOffers())
         #expect(index.search(query: "Coffee").map(\.offer.id) == [other.id])
         #expect(index.search(query: "Coffee", tokens: [.favoriteOnly]).isEmpty)
@@ -38,11 +32,10 @@ struct LeanKernelTests {
                                 campaignName: "Coffee", summary: "报名成功", period: "2026-12")
         let sources = SourceRepository(container: db)
         let msg = try sources.captureSource(source)
-        _ = try sources.commitFacts([.init(fact: fact, target: decoded)], source: msg, now: t1)
+        _ = try sources.commitFacts([.init(fact: fact, target: hidden)], source: msg, now: t1)
         let recorded = try #require(try wallet.fetchParticipation(offerId: first.id, periodKey: "2026-12"))
         #expect(recorded.enrollmentState == .enrolled)
         try repo.setDismissed(offerId: first.id, dismissed: false, now: t2)
-        try sync.applyCloudKitBatch(.init(offers: [decoded]))
         index.rebuild(with: try repo.fetchActiveOffers())
         #expect(index.search(query: "Coffee", scope: .favorites).map(\.offer.id) == [first.id])
         #expect(index.search(query: "", scope: .dismissed).isEmpty)
@@ -72,15 +65,14 @@ struct LeanKernelTests {
         let repo = OfferRepository(container: try DatabaseContainer(inMemory: true))
         let initial = try repo.insertOffer(offer("a"))
         let corrected = try repo.updateOfferFields(offerId: initial.id, patch: .init(issuer: "交通银行"), basedOn: initial)
-        let merged = SyncMergeRules.mergeOffer(local: initial, remote: corrected)
         let original = HoldingRecord(kind: .card, institution: "招商银行", name: "Credit")
-        #expect(!OfferVisibility.isAssociated(merged, holdings: [original]))
-        let index = LocalSearchEngine(offers: [merged])
+        #expect(!OfferVisibility.isAssociated(corrected, holdings: [original]))
+        let index = LocalSearchEngine(offers: [corrected])
         #expect(index.search(query: "", tokens: [.issuer("招行")]).isEmpty)
         #expect(index.search(query: "", tokens: [.issuer("交行")]).map(\.offer.id) == [initial.id])
     }
 
-    @Test func localAppendAbsorptionAndSyncUseIdenticalEvidenceOrdering() throws {
+    @Test func localAppendAbsorptionAndMergeUseIdenticalEvidenceOrdering() throws {
         func evidence(_ note: String, _ stamp: String) -> OfferEvidence {
             .init(sourceId: "s", blockId: "b", kind: .official, note: note, observedAt: stamp)
         }
@@ -94,9 +86,9 @@ struct LeanKernelTests {
             try repo.insertOffer(b)
             let local = try repo.appendOfferEvidence(offerId: a.id, evidence: [pair.1])
             let merged = try repo.mergeOffers(sourceOfferId: b.id, into: a.id)
-            let remote = SyncMergeRules.mergeEvidence([pair.1], [pair.0])
-            #expect(local.evidence == merged.evidence && local.evidence == remote)
-            #expect(remote.count == 1 && remote[0].observedAt == t1)
+            let combined = LocalMerge.mergeEvidence([pair.1], [pair.0])
+            #expect(local.evidence == merged.evidence && local.evidence == combined)
+            #expect(combined.count == 1 && combined[0].observedAt == t1)
         }
     }
 
@@ -115,6 +107,6 @@ struct LeanKernelTests {
             try wallet.recordBalanceCheckpoint(entitlementId: pool.id, checkpoint: external, basedOn: pool)
         }
         let unchanged = try #require(try wallet.fetchEntitlement(id: pool.id))
-        #expect(unchanged.logs == pool.logs && unchanged.localRevision == pool.localRevision)
+        #expect(unchanged.logs == pool.logs)
     }
 }

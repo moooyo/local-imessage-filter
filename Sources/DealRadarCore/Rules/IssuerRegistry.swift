@@ -358,11 +358,20 @@ public enum IssuerRegistry {
         return urls
     }
 
+    public static let chineseMainlandRegions = [
+        "北京", "上海", "深圳", "广州", "杭州", "南京", "成都", "武汉", "重庆", "天津",
+        "苏州", "厦门", "宁波", "青岛", "大连", "江苏", "浙江", "广东", "福建", "山东",
+        "四川", "湖北", "湖南", "河南", "河北", "陕西", "辽宁", "安徽",
+    ]
+
+    public static let chineseExplicitRegions = chineseMainlandRegions + ["香港", "澳门"]
+
+    private static let mainlandRegionPattern = "(\(chineseMainlandRegions.joined(separator: "|")))[省市]?"
+
     private static func stripLeadingRegionPrefix(_ raw: String) -> String {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.contains("香港") && !s.contains("澳门") else { return s }
-        let pattern = "(北京|上海|深圳|广州|杭州|南京|成都|武汉|重庆|天津|苏州|厦门|宁波|青岛|大连|江苏|浙江|广东|福建|山东|四川|湖北|湖南|河南|河北|陕西|辽宁|安徽)[省市]?"
-        if let range = s.range(of: "^\(pattern)", options: .regularExpression) {
+        if let range = s.range(of: "^\(mainlandRegionPattern)", options: .regularExpression) {
             let candidate = String(s[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if candidate.count >= 2 { return candidate }
         }
@@ -374,13 +383,12 @@ public enum IssuerRegistry {
         for suffix in ["信用卡中心", "信用卡", "借记卡", "总行", "分行", "支行"] where s.hasSuffix(suffix) && s.count > suffix.count + 1 {
             s = String(s.dropLast(suffix.count))
         }
-        let pattern = "(北京|上海|深圳|广州|杭州|南京|成都|武汉|重庆|天津|苏州|厦门|宁波|青岛|大连|江苏|浙江|广东|福建|山东|四川|湖北|湖南|河南|河北|陕西|辽宁|安徽)[省市]?"
-        if let range = s.range(of: "\(pattern)$", options: .regularExpression) {
+        if let range = s.range(of: "\(mainlandRegionPattern)$", options: .regularExpression) {
             let candidate = String(s[..<range.lowerBound])
             if candidate.count >= 2 { s = candidate }
         }
         if !raw.contains("香港") && !raw.contains("澳门"),
-           let range = s.range(of: "^\(pattern)", options: .regularExpression) {
+           let range = s.range(of: "^\(mainlandRegionPattern)", options: .regularExpression) {
             let candidate = String(s[range.upperBound...])
             if candidate.count >= 2 { s = candidate }
         }

@@ -207,13 +207,10 @@ public final class OfferRepository: Sendable {
             deadline: card.deadline,
             path: card.path,
             entries: EntryNormalizer.mergeAndSort(entries),
-            attachments: SyncMergeRules.mergeAttachments(attachments, []),
+            attachments: LocalMerge.mergeAttachments(attachments, []),
             sourceIds: [source.id],
             publishedAt: source.receivedAt,
-            syncDirty: true,
-            localRevision: 1,
-            createdAt: now,
-            aiUpdatedAt: now
+            createdAt: now
         )
         draft.evidence = [initialEvidence.withSupport(fields: Array(draft.evidenceFields.keys))]
         return draft
@@ -370,7 +367,6 @@ public final class OfferRepository: Sendable {
                                    arguments: [resultID, current.id, row.id])
                 }
             }
-            if !projection.offers.isEmpty { try LocalKVStore.queueAssets(attachments, in: db, now: now) }
             current.discoveredRevision = current.revision
             current.discoverStatus = .done
             current.failureReason = nil
@@ -392,13 +388,10 @@ public final class OfferRepository: Sendable {
                     text: "\(rec.benefit) \(rec.path ?? "")"
                 )
             }
-            rec.evidence = SyncMergeRules.mergeEvidence(rec.evidence, [])
+            rec.evidence = LocalMerge.mergeEvidence(rec.evidence, [])
             rec.entries = EntryNormalizer.mergeAndSort(rec.entries)
-            rec.attachments = SyncMergeRules.mergeAttachments(rec.attachments, [])
-            rec.syncDirty = true
-            rec.localRevision = max(1, rec.localRevision)
+            rec.attachments = LocalMerge.mergeAttachments(rec.attachments, [])
             try rec.insert(db)
-            try LocalKVStore.queueAssets(rec.attachments, in: db, now: rec.createdAt)
             return rec
         }
     }
@@ -443,18 +436,14 @@ public final class OfferRepository: Sendable {
                 offer.entries = EntryNormalizer.mergeAndSort(offer.entries + newEntries)
             }
             if !newAttachments.isEmpty {
-                try LocalKVStore.queueAssets(newAttachments, in: db, now: now)
-                offer.attachments = SyncMergeRules.mergeAttachments(offer.attachments, newAttachments)
+                offer.attachments = LocalMerge.mergeAttachments(offer.attachments, newAttachments)
             }
             if !newEvidence.isEmpty {
-                offer.evidence = SyncMergeRules.mergeEvidence(offer.evidence, newEvidence)
+                offer.evidence = LocalMerge.mergeEvidence(offer.evidence, newEvidence)
                 let srcIds = offer.sourceIds + newEvidence.map(\.sourceId)
                 offer.sourceIds = Array(Set(srcIds)).sorted()
             }
 
-            offer.aiUpdatedAt = now
-            offer.syncDirty = true
-            offer.localRevision += 1
             try offer.update(db)
             return offer
         }
@@ -523,13 +512,10 @@ public final class OfferRepository: Sendable {
                 if wasReconciled {
                     offer.fitPredicate = reconciledFit
                     offer.evidence = offer.supportedEvidence(from: offer)
-                    offer.aiUpdatedAt = FieldClock.next(now, after: offer.aiUpdatedAt)
                 }
             }
             Self.refreshEntityKeys(on: &offer)
 
-            offer.syncDirty = true
-            offer.localRevision += 1
             try offer.update(db)
             return offer
         }
@@ -550,8 +536,6 @@ public final class OfferRepository: Sendable {
                   let lock = ts.removeValue(forKey: fieldKey) else { return offer }
             ts["unlock:" + fieldKey] = FieldClock.next(now, after: lock)
             offer.userFieldTimestamps = ts
-            offer.syncDirty = true
-            offer.localRevision += 1
             try offer.update(db)
             return offer
         }
@@ -566,8 +550,6 @@ public final class OfferRepository: Sendable {
             var stamps = offer.userFieldTimestamps
             stamps[key] = FieldClock.next(now, after: stamps[key])
             offer.userFieldTimestamps = stamps
-            offer.syncDirty = true
-            offer.localRevision += 1
             try offer.update(db)
             return offer
         }
@@ -586,9 +568,6 @@ public final class OfferRepository: Sendable {
         try db.write { db in
             var offer = try Self.activeOffer(offerId, in: db)
             offer.aiSummaryMarkdown = markdown
-            offer.aiUpdatedAt = now
-            offer.syncDirty = true
-            offer.localRevision += 1
             try offer.update(db)
             return offer
         }
@@ -613,14 +592,10 @@ public final class OfferRepository: Sendable {
     public func attachMedia(offerId: String, attachment: AttachmentRef, now: String = ISO8601Timestamp.string()) throws -> OfferRecord {
         try db.write { db in
             var offer = try Self.activeOffer(offerId, in: db)
-            let merged = SyncMergeRules.mergeAttachments(offer.attachments, [attachment])
+            let merged = LocalMerge.mergeAttachments(offer.attachments, [attachment])
             guard merged != offer.attachments else { return offer }
             offer.attachments = merged
-            offer.syncDirty = true
-            offer.localRevision += 1
             try offer.update(db)
-
-            try LocalKVStore.queueAssets([attachment], in: db, now: now)
             return offer
         }
     }
@@ -668,14 +643,10 @@ public final class OfferRepository: Sendable {
                 .fetchAll(db)
             for var ent in linkedEntitlements {
                 ent.linkedOfferId = aId
-                ent.systemUpdatedAt = now
-                ent.syncDirty = true
-                ent.localRevision += 1
                 try ent.update(db)
             }
 
             // 4. Reconcile campaign tracking intent and participations (B -> A under A's deterministic UUIDv5 scope ID)
-            var ckDeletes: [PendingCKDelete] = [PendingCKDelete(recordType: "Offer", recordID: bId)]
             let aParts = try ParticipationRecord
                 .filter(Column("offer_id") == aId)
                 .fetchAll(db)
@@ -704,27 +675,21 @@ public final class OfferRepository: Sendable {
                 var moved = Self.consolidatePeriod(existing, with: bPart, offer: target, choice: trackingChoice, now: now)
                 moved.id = targetPartID
                 moved.offerId = target.id
-                moved.ckSystemFields = existing?.ckSystemFields
-                moved.aiUpdatedAt = now
-                moved.syncDirty = true
-                moved.localRevision = (existing?.localRevision ?? 0) + 1
                 try moved.save(db)
                 // Re-point any entitlements referencing B's old participation ID
                 try db.execute(
-                    sql: "UPDATE entitlements SET linked_participation_id = ?, system_updated_at = ?, sync_dirty = 1, local_revision = local_revision + 1 WHERE linked_participation_id = ?",
-                    arguments: [targetPartID, now, bPart.id]
+                    sql: "UPDATE entitlements SET linked_participation_id = ? WHERE linked_participation_id = ?",
+                    arguments: [targetPartID, bPart.id]
                 )
                 try bPart.delete(db)
-                ckDeletes.append(PendingCKDelete(recordType: "Participation", recordID: bPart.id))
             }
             try WalletRepository.reconcileCampaignTracking(target, in: db)
             target = try OfferRecord.fetchOne(db, key: aId) ?? target
 
-            // 5. Reassign local receipt facts, discovery results, hard-delete absorbed offer B and enqueue CloudKit deletions
+            // 5. Reassign local receipt facts, discovery results and hard-delete absorbed offer B
             try ReceiptFact.reassign(from: bId, to: aId, sourceIDs: nil, now: now, in: db)
             try db.execute(sql: "UPDATE discovery_results SET offer_id = ? WHERE offer_id = ?", arguments: [aId, bId])
             try absorbed.delete(db)
-            try LocalKVStore.appendPendingCKDeletes(ckDeletes, in: db, now: now)
             return target
         }
     }
@@ -735,7 +700,7 @@ public final class OfferRepository: Sendable {
         _ existing: ParticipationRecord?, with incoming: ParticipationRecord,
         offer: OfferRecord, choice: MergeFieldChoice?, now: String
     ) -> ParticipationRecord {
-        var result = existing.map { SyncMergeRules.mergeParticipation(local: $0, remote: incoming) } ?? incoming
+        var result = existing.map { LocalMerge.consolidateParticipation($0, incoming) } ?? incoming
         guard offer.campaignTrackingState.isTracked else { return result }
         let boundary = FieldClock.latest(offer.effectiveTrackingStoppedAt, offer.effectiveTrackingJoinedAt)
         let latest = FieldClock.latest(result.latestPlanClock, boundary)
@@ -1003,7 +968,7 @@ public final class OfferRepository: Sendable {
 
         // 1. Absorb arrays via deterministic set union (evidence support is reconciled after field promotion)
         target.entries = EntryNormalizer.mergeAndSort(target.entries + absorbed.entries)
-        target.attachments = SyncMergeRules.mergeAttachments(target.attachments, absorbed.attachments)
+        target.attachments = LocalMerge.mergeAttachments(target.attachments, absorbed.attachments)
         target.sourceIds = Array(Set(target.sourceIds + absorbed.sourceIds)).sorted()
         target.entityKeys = Array(Set(target.entityKeys + absorbed.entityKeys)).sorted()
         if allowTermPromotion, !target.isFieldProtected("provider_keys_json"), !absorbed.providerKeys.isEmpty {
@@ -1112,16 +1077,12 @@ public final class OfferRepository: Sendable {
             Self.refreshEntityKeys(on: &target)
         }
 
-        target.evidence = SyncMergeRules.mergeEvidence(
+        target.evidence = LocalMerge.mergeEvidence(
             target.supportedEvidence(from: targetBefore),
             target.supportedEvidence(from: absorbed, promote: allowTermPromotion)
         )
 
         target.publishedAt = FieldClock.earliest(target.publishedAt, absorbed.publishedAt)
-
-        target.aiUpdatedAt = now
-        target.syncDirty = true
-        target.localRevision += 1
         return sameSourceRevisionAmendment
     }
 
@@ -1543,17 +1504,14 @@ public final class OfferRepository: Sendable {
                 deadline: original.deadline,
                 path: splitPath,
                 entries: EntryNormalizer.mergeAndSort(extractedEntries),
-                attachments: SyncMergeRules.mergeAttachments(extractedAttachments, []),
+                attachments: LocalMerge.mergeAttachments(extractedAttachments, []),
                 evidence: extractedEvidence,
                 splitFromIds: [original.id],
                 splitFromSourceIds: remainingSourceIds,
                 sourceIds: Array(splitSourceIds).sorted(),
                 trackedAt: nil,
                 publishedAt: FieldClock.earliest(extractedEvidence.map(\.observedAt)) ?? now,
-                syncDirty: true,
-                localRevision: 1,
                 createdAt: now,
-                aiUpdatedAt: now,
                 userFieldTs: [:]
             )
             splitOffer.evidence = splitOffer.supportedEvidence(from: splitOffer)
@@ -1582,7 +1540,6 @@ public final class OfferRepository: Sendable {
                     && extractedEvidence.contains { $0.supportedFields?.contains(key) == true }
             }
 
-            var remainingAICleaned = false
             if !original.isFieldProtected("benefit") {
                 let splitExclusiveBenefitKey = !remainingSupportsField("benefit") && !splitExclusiveKeys.isEmpty
                     && !Set(IssuerRegistry.extractEntityKeys(issuer: "", title: "", text: original.benefit)).isDisjoint(with: splitExclusiveKeys)
@@ -1590,7 +1547,6 @@ public final class OfferRepository: Sendable {
                    let fallback = remainingEvidence.first(where: { $0.kind == .official && !$0.note.isEmpty })?.note
                     ?? remainingEvidence.first(where: { !$0.note.isEmpty })?.note {
                     original.benefit = fallback
-                    remainingAICleaned = true
                 }
             }
             if !original.isFieldProtected("path"), let path = original.path {
@@ -1598,33 +1554,27 @@ public final class OfferRepository: Sendable {
                     && !Set(IssuerRegistry.extractEntityKeys(issuer: "", title: "", text: path)).isDisjoint(with: splitExclusiveKeys)
                 if splitExclusivelySupportsField("path") || splitExclusivePathKey {
                     original.path = nil
-                    remainingAICleaned = true
                 }
             }
             if !original.isFieldProtected("cadence"), original.cadence != nil, splitExclusivelySupportsField("cadence") {
                 original.cadence = nil
-                remainingAICleaned = true
             }
             if !original.isFieldProtected("deadline"), original.deadline != nil, splitExclusivelySupportsField("deadline") {
                 original.deadline = nil
-                remainingAICleaned = true
             }
             if !original.isFieldProtected("audience"), original.audience != .unknown, splitExclusivelySupportsField("audience") {
                 original.audience = .unknown
-                remainingAICleaned = true
             }
             if !original.isFieldProtected("provider_keys_json"), !original.providerKeys.isEmpty {
                 let filtered = original.providerKeys.filter { remainingSupportedKeys.contains($0) }
                 if filtered != original.providerKeys {
                     original.providerKeys = filtered
-                    remainingAICleaned = true
                 }
             }
             if let existingFit = original.fitPredicate {
                 if existingFit.clauses.isEmpty {
                     if splitExclusivelySupportsField("fit_json") {
                         original.fitPredicate = nil
-                        remainingAICleaned = true
                     }
                 } else {
                     let keptClauses = existingFit.clauses.filter { clause in
@@ -1655,27 +1605,19 @@ public final class OfferRepository: Sendable {
                                 hasUnmodeledCondition: existingFit.hasUnmodeledCondition,
                                 unknownNotes: existingFit.unknownNotes
                             )
-                        remainingAICleaned = true
                     }
                 }
             }
-            if remainingAICleaned {
-                original.aiUpdatedAt = FieldClock.next(now, after: original.aiUpdatedAt)
-            }
-
             original.evidence = remainingEvidence
             original.evidence = original.supportedEvidence(from: original)
             original.entries = EntryNormalizer.mergeAndSort(remainingEntries)
-            original.attachments = SyncMergeRules.mergeAttachments(remainingAttachments, [])
+            original.attachments = LocalMerge.mergeAttachments(remainingAttachments, [])
             original.sourceIds = remainingSourceIds
             original.splitFromIds = Array(Set(original.splitFromIds + [newOfferID])).sorted()
             original.splitFromSourceIds = Array(Set(original.splitFromSourceIds + Array(splitSourceIds))).sorted()
-            original.syncDirty = true
-            original.localRevision += 1
             try original.update(db)
 
             // Transfer unambiguous participations once under the split offer's deterministic UUIDv5 scope ID.
-            var ckDeletes: [PendingCKDelete] = []
             var movedPartIDMap: [String: String] = [:]
             for part in movingParts {
                 let newPartID = DeterministicUUID.participationID(
@@ -1686,14 +1628,9 @@ public final class OfferRepository: Sendable {
                 var moved = part
                 moved.id = newPartID
                 moved.offerId = newOfferID
-                moved.ckSystemFields = nil
-                moved.aiUpdatedAt = now
-                moved.syncDirty = true
-                moved.localRevision = 1
                 try moved.insert(db)
                 try part.delete(db)
                 movedPartIDMap[part.id] = newPartID
-                ckDeletes.append(PendingCKDelete(recordType: "Participation", recordID: part.id))
             }
 
             // Re-point unambiguous entitlements in place (single transfer, never duplicated).
@@ -1702,18 +1639,11 @@ public final class OfferRepository: Sendable {
                 if let oldPID = ent.linkedParticipationId, let newPID = movedPartIDMap[oldPID] {
                     ent.linkedParticipationId = newPID
                 }
-                ent.systemUpdatedAt = now
-                ent.syncDirty = true
-                ent.localRevision += 1
                 try ent.update(db)
             }
 
             // Reassign local receipt facts for split sources after business record moves.
             try ReceiptFact.reassign(from: offerId, to: newOfferID, sourceIDs: splitSourceIds, now: now, in: db)
-
-            if !ckDeletes.isEmpty {
-                try LocalKVStore.appendPendingCKDeletes(ckDeletes, in: db, now: now)
-            }
 
             return (original, splitOffer)
         }
@@ -1807,8 +1737,6 @@ public final class OfferRepository: Sendable {
             let stamp = FieldClock.next(now, after: ts["deleted_at"])
             ts["deleted_at"] = stamp
             offer.userFieldTimestamps = ts
-            offer.syncDirty = true
-            offer.localRevision += 1
             try offer.update(db)
             return OfferDeletionUndo(offerID: offerId, expiresAt: Date().addingTimeInterval(undoTTLSeconds),
                                      deletionStamp: stamp, scope: undoScope)
@@ -1838,15 +1766,13 @@ public final class OfferRepository: Sendable {
             var ts = offer.userFieldTimestamps
             ts["deleted_at"] = FieldClock.next(now, after: ts["deleted_at"])
             offer.userFieldTimestamps = ts
-            offer.syncDirty = true
-            offer.localRevision += 1
             try offer.update(db)
             return offer
         }
     }
 
-    /// Hard-deletes trash offers at or before the supplied retention cutoff,
-    /// cascading deletion to linked `participations` while strictly preserving independent owned `entitlements` (Q1/B6).
+    /// Hard-deletes trash offers and independently trashed entitlements at or before the supplied retention cutoff,
+    /// cascading offer purge to linked `participations` while strictly preserving active independent owned `entitlements` (Q1/B6/Q3).
     @discardableResult
     public func purgeExpiredTrash(olderThan cutoffDate: Date, now: String = ISO8601Timestamp.string()) throws -> Int {
         let cutoffISO = ISO8601Timestamp.string(from: cutoffDate)
@@ -1854,24 +1780,26 @@ public final class OfferRepository: Sendable {
             let expiredOffers = try OfferRecord
                 .filter(sql: "deleted_at IS NOT NULL AND julianday(deleted_at) <= julianday(?)", arguments: [cutoffISO])
                 .fetchAll(db)
-            guard !expiredOffers.isEmpty else { return 0 }
-
-            var deletes: [PendingCKDelete] = []
             for offer in expiredOffers {
                 let parts = try ParticipationRecord
                     .filter(Column("offer_id") == offer.id)
                     .fetchAll(db)
                 for part in parts {
                     try part.delete(db)
-                    deletes.append(PendingCKDelete(recordType: "Participation", recordID: part.id))
                 }
                 try ReceiptFact.retire(offerID: offer.id, in: db)
                 // Independent owned entitlements are NEVER cascade-deleted (only leave linked_offer_id tolerant / intact).
                 try offer.delete(db)
-                deletes.append(PendingCKDelete(recordType: "Offer", recordID: offer.id))
             }
-            try LocalKVStore.appendPendingCKDeletes(deletes, in: db, now: now)
-            return expiredOffers.count
+
+            let expiredEntitlements = try EntitlementRecord
+                .filter(sql: "deleted_at IS NOT NULL AND julianday(deleted_at) <= julianday(?)", arguments: [cutoffISO])
+                .fetchAll(db)
+            for ent in expiredEntitlements {
+                try WalletRepository.purgeEntitlement(id: ent.id, in: db, now: now)
+            }
+
+            return expiredOffers.count + expiredEntitlements.count
         }
     }
 }

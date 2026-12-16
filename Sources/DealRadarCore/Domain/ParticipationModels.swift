@@ -17,15 +17,7 @@ public struct HoldingRecord: Codable, Hashable, Sendable, FetchableRecord, Persi
     public var last4: String?
     public var region: String?
     public var metadataJSON: String
-    public var userFieldTsJSON: String = "{}"
-    public var userFieldTimestamps: [String: String] {
-        get { CoreJSON.decode([String: String].self, from: userFieldTsJSON, default: [:]) }
-        set { userFieldTsJSON = CoreJSON.encode(newValue) }
-    }
     public var active: Bool
-    public var ckSystemFields: Data?
-    public var syncDirty: Bool
-    public var localRevision: Int64
     public var createdAt: String
     public var updatedAt: String
 
@@ -41,11 +33,7 @@ public struct HoldingRecord: Codable, Hashable, Sendable, FetchableRecord, Persi
         case last4
         case region
         case metadataJSON = "metadata_json"
-        case userFieldTsJSON = "user_field_ts_json"
         case active
-        case ckSystemFields = "ck_system_fields"
-        case syncDirty = "sync_dirty"
-        case localRevision = "local_revision"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
@@ -63,9 +51,6 @@ public struct HoldingRecord: Codable, Hashable, Sendable, FetchableRecord, Persi
         region: String? = nil,
         metadataJSON: String = "{}",
         active: Bool = true,
-        ckSystemFields: Data? = nil,
-        syncDirty: Bool = true,
-        localRevision: Int64 = 1,
         createdAt: String = ISO8601Timestamp.string(),
         updatedAt: String = ISO8601Timestamp.string()
     ) {
@@ -81,9 +66,6 @@ public struct HoldingRecord: Codable, Hashable, Sendable, FetchableRecord, Persi
         self.region = region
         self.metadataJSON = metadataJSON
         self.active = active
-        self.ckSystemFields = ckSystemFields
-        self.syncDirty = syncDirty
-        self.localRevision = localRevision
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -93,7 +75,6 @@ public struct HoldingRecord: Codable, Hashable, Sendable, FetchableRecord, Persi
 
 public enum LogOrigin: String, Codable, Hashable, CaseIterable, Sendable {
     case manualMac = "manual_mac"
-    case manualIphone = "manual_iphone"
     case official
     case screenshot
 
@@ -170,11 +151,7 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
     public var quotaUseIdsJSON: String
     public var logsJSON: String
     public var sourceIdsJSON: String
-    public var ckSystemFields: Data?
-    public var syncDirty: Bool
-    public var localRevision: Int64
     public var createdAt: String
-    public var aiUpdatedAt: String
     public var userFieldTsJSON: String
 
     public enum CodingKeys: String, CodingKey {
@@ -190,11 +167,7 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         case quotaUseIdsJSON = "quota_use_ids_json"
         case logsJSON = "logs_json"
         case sourceIdsJSON = "source_ids_json"
-        case ckSystemFields = "ck_system_fields"
-        case syncDirty = "sync_dirty"
-        case localRevision = "local_revision"
         case createdAt = "created_at"
-        case aiUpdatedAt = "ai_updated_at"
         case userFieldTsJSON = "user_field_ts_json"
     }
 
@@ -211,11 +184,7 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         quotaUseIds: [String] = [],
         logs: [ProgressSnapshot] = [],
         sourceIds: [String] = [],
-        ckSystemFields: Data? = nil,
-        syncDirty: Bool = true,
-        localRevision: Int64 = 1,
         createdAt: String = ISO8601Timestamp.string(),
-        aiUpdatedAt: String = ISO8601Timestamp.string(),
         userFieldTs: [String: String] = [:]
     ) {
         self.id = id ?? DeterministicUUID.participationID(
@@ -234,11 +203,7 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         self.quotaUseIdsJSON = CoreJSON.encode(Self.canonicalQuotaIDs(quotaUseIds))
         self.logsJSON = CoreJSON.encode(logs)
         self.sourceIdsJSON = CoreJSON.encode(Array(Set(sourceIds)).sorted())
-        self.ckSystemFields = ckSystemFields
-        self.syncDirty = syncDirty
-        self.localRevision = localRevision
         self.createdAt = createdAt
-        self.aiUpdatedAt = aiUpdatedAt
         self.userFieldTsJSON = CoreJSON.encode(userFieldTs)
     }
 
@@ -331,7 +296,7 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         return Array(byAction.values)
     }
 
-    private static func canonicalQuotaIDs(_ ids: [String]) -> [String] {
+    static func canonicalQuotaIDs(_ ids: [String]) -> [String] {
         resolvedQuotaUses(from: ids).map(\.encoded).sorted()
     }
 
@@ -348,7 +313,7 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
     }
 
     mutating func appendProgress(_ snapshot: ProgressSnapshot) {
-        logs = SyncMergeRules.mergeProgressLogs(logs, [snapshot])
+        logs = LocalMerge.mergeProgressLogs(logs, [snapshot])
         if let id = snapshot.sourceId { sourceIds = Set(sourceIds + [id]).sorted() }
     }
 
@@ -376,58 +341,33 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
 
     public var id: String
     public var catalogInitialized: Bool
-    public var primaryReminderDevice: PrimaryReminderDevice
     public var quietStartHour: Int
     public var quietEndHour: Int
     public var daytimeReminderHour: Int
-    public var ckSystemFields: Data?
-    public var syncDirty: Bool
-    public var localRevision: Int64
-    public var userFieldTsJSON: String
     public var updatedAt: String
 
     public enum CodingKeys: String, CodingKey {
         case id
         case catalogInitialized = "catalog_initialized"
-        case primaryReminderDevice = "primary_reminder_device"
         case quietStartHour = "quiet_start_hour"
         case quietEndHour = "quiet_end_hour"
         case daytimeReminderHour = "daytime_reminder_hour"
-        case ckSystemFields = "ck_system_fields"
-        case syncDirty = "sync_dirty"
-        case localRevision = "local_revision"
-        case userFieldTsJSON = "user_field_ts_json"
         case updatedAt = "updated_at"
     }
 
     public init(
         id: String = UserProfileRecord.defaultID,
         catalogInitialized: Bool = false,
-        primaryReminderDevice: PrimaryReminderDevice = .auto,
         quietStartHour: Int = 23,
         quietEndHour: Int = 8,
         daytimeReminderHour: Int = 10,
-        ckSystemFields: Data? = nil,
-        syncDirty: Bool = true,
-        localRevision: Int64 = 1,
-        userFieldTs: [String: String] = [:],
         updatedAt: String = ISO8601Timestamp.string()
     ) {
         self.id = id
         self.catalogInitialized = catalogInitialized
-        self.primaryReminderDevice = primaryReminderDevice
         self.quietStartHour = quietStartHour
         self.quietEndHour = quietEndHour
         self.daytimeReminderHour = max(0, min(23, daytimeReminderHour))
-        self.ckSystemFields = ckSystemFields
-        self.syncDirty = syncDirty
-        self.localRevision = localRevision
-        self.userFieldTsJSON = CoreJSON.encode(userFieldTs)
         self.updatedAt = updatedAt
-    }
-
-    public var userFieldTimestamps: [String: String] {
-        get { CoreJSON.decode([String: String].self, from: userFieldTsJSON, default: [:]) }
-        set { userFieldTsJSON = CoreJSON.encode(newValue) }
     }
 }

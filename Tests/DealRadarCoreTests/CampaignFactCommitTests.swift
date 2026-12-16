@@ -10,7 +10,7 @@ struct CampaignFactCommitTests {
 
     private func offer(_ id: String) -> OfferRecord {
         .init(id: id, issuer: "Bank", title: "Coffee", benefit: "10", category: .taskCampaign,
-              deadline: "2026-12-31", publishedAt: dec, createdAt: dec, aiUpdatedAt: dec)
+              deadline: "2026-12-31", publishedAt: dec, createdAt: dec)
     }
 
     private func source(_ id: String = "s", time: String? = nil, text: String = "Coffee signup confirmed") -> SourceRecord {

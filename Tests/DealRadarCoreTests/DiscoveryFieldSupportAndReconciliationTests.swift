@@ -1,4 +1,3 @@
-import CloudKit
 import Foundation
 import GRDB
 import Testing
@@ -53,7 +52,7 @@ struct DiscoveryFieldSupportAndReconciliationTests {
             ]),
             evidence: [OfferEvidence(sourceId: "s-21-a", kind: .official, note: "境外消费满额返现", observedAt: t0)],
             sourceIds: ["s-21-a"],
-            publishedAt: t0, createdAt: t0, aiUpdatedAt: t0
+            publishedAt: t0, createdAt: t0
         )
         offer = try offers.insertOffer(offer)
 
@@ -97,17 +96,6 @@ struct DiscoveryFieldSupportAndReconciliationTests {
             SingleCardClause(network: .visa),
         ])
         #expect(OfferVisibility.includes(afterSecondIssuer, scope: .discovery, holdings: [cmbVisa], catalogInitialized: true, now: nowDate))
-
-        // Sync commutativity against a stale replica with the original ICBC+Visa fit.
-        var staleRemote = offer
-        staleRemote.aiUpdatedAt = "2026-06-15T10:15:00Z"
-        let lr = SyncMergeRules.mergeOffer(local: afterIssuer, remote: staleRemote)
-        let rl = SyncMergeRules.mergeOffer(local: staleRemote, remote: afterIssuer)
-        #expect(lr.fitPredicate == rl.fitPredicate)
-        #expect(lr.fitPredicate?.clauses == [
-            SingleCardClause(network: .unionpay),
-            SingleCardClause(network: .visa),
-        ])
     }
 
     @Test("#21: direct network->bank issuer edit reconciles unmarked network clause while preserving co-brands and partner banks")
@@ -125,7 +113,7 @@ struct DiscoveryFieldSupportAndReconciliationTests {
             fitPredicate: FitPredicate(clauses: [SingleCardClause(network: .unionpay)]),
             evidence: [OfferEvidence(sourceId: "s-21-b", kind: .official, note: "周六消费满100减20", observedAt: t0)],
             sourceIds: ["s-21-b"],
-            publishedAt: t0, createdAt: t0, aiUpdatedAt: t0
+            publishedAt: t0, createdAt: t0
         )
         direct = try offers.insertOffer(direct)
         let edited = try offers.updateOfferFields(
@@ -148,7 +136,7 @@ struct DiscoveryFieldSupportAndReconciliationTests {
             fitPredicate: FitPredicate(clauses: [SingleCardClause(network: .unionpay)]),
             evidence: [OfferEvidence(sourceId: "s-21-co", kind: .official, note: "中国银联联合招商银行周六满100减20", observedAt: t0)],
             sourceIds: ["s-21-co"],
-            publishedAt: t0, createdAt: t0, aiUpdatedAt: t0
+            publishedAt: t0, createdAt: t0
         )
         cobrand = try offers.insertOffer(cobrand)
         let editedCobrand = try offers.updateOfferFields(
@@ -166,7 +154,7 @@ struct DiscoveryFieldSupportAndReconciliationTests {
             fitPredicate: FitPredicate(clauses: [SingleCardClause(bank: "招商银行", cardType: .credit)]),
             evidence: [OfferEvidence(sourceId: "s-21-partner", kind: .official, note: "满100减20", observedAt: t0)],
             sourceIds: ["s-21-partner"],
-            publishedAt: t0, createdAt: t0, aiUpdatedAt: t0
+            publishedAt: t0, createdAt: t0
         )
         partner = try offers.insertOffer(partner)
         let editedPartner = try offers.updateOfferFields(
@@ -206,7 +194,7 @@ struct DiscoveryFieldSupportAndReconciliationTests {
                 OfferEvidence(sourceId: sOtherCmb.id, kind: .official, speaker: "95555", note: "【招商银行】周五满50减10", observedAt: t0),
             ],
             sourceIds: [sPoster.id, sOtherCmb.id],
-            publishedAt: t0, createdAt: t0, aiUpdatedAt: t0
+            publishedAt: t0, createdAt: t0
         ))
 
         let (remaining, _) = try offers.splitEvidence(from: offer.id, sourceIds: [sOtherCmb.id], now: t3)
@@ -247,7 +235,7 @@ struct DiscoveryFieldSupportAndReconciliationTests {
                 OfferEvidence(sourceId: sBocom.id, kind: .official, speaker: "95559", note: "【交通银行】周末满100减20", observedAt: t0),
             ],
             sourceIds: [sCmb.id, sBocom.id],
-            publishedAt: t0, createdAt: t0, aiUpdatedAt: t0
+            publishedAt: t0, createdAt: t0
         ))
 
         let (remaining, _) = try offers.splitEvidence(from: offer.id, sourceIds: [sBocom.id], now: t3)
@@ -258,8 +246,8 @@ struct DiscoveryFieldSupportAndReconciliationTests {
         #expect(FitEvaluator.evaluate(offer: remaining, holdings: [bocomCredit], catalogInitialized: true) == .ineligible)
     }
 
-    @Test("#22: field-level support on current sources clears only split-exclusive fields even for same-bank sources and converges under CloudKit sync")
-    func fieldLevelSupportClearsOnlyExclusiveFieldsAndSyncsCommutatively() throws {
+    @Test("#22: field-level support on current sources clears only split-exclusive fields even for same-bank sources")
+    func fieldLevelSupportClearsOnlyExclusiveFields() throws {
         let db = try DatabaseContainer(inMemory: true)
         let offers = OfferRepository(container: db)
         let sources = SourceRepository(container: db)
@@ -298,14 +286,6 @@ struct DiscoveryFieldSupportAndReconciliationTests {
         #expect(combined.cadence == "每周1次")
         #expect(combined.deadline == "2026-12-31")
         #expect(combined.fitPredicate == posterFit)
-
-        // Sync commutativity across wire round-trip between combined and earlier replica.
-        let wireCombined = try #require(CloudKitRecordCodec.decodeOffer(from: CloudKitRecordCodec.encode(combined)))
-        let wirePoster = try #require(CloudKitRecordCodec.decodeOffer(from: CloudKitRecordCodec.encode(afterPoster)))
-        let lr = SyncMergeRules.mergeOffer(local: wireCombined, remote: wirePoster)
-        let rl = SyncMergeRules.mergeOffer(local: wirePoster, remote: wireCombined)
-        #expect(lr.evidence == rl.evidence)
-        #expect(lr.deadline == "2026-12-31" && rl.deadline == "2026-12-31")
 
         // Splitting sOtherCmb removes ONLY the fields exclusively supplied by sOtherCmb (cadence & deadline).
         let (remaining, _) = try offers.splitEvidence(from: offerID, sourceIds: [sOtherCmb.id], now: t3)

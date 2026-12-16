@@ -1,6 +1,6 @@
 # Rewards Filter — Step 4 design brief
 
-**Personal v1 · 2026-12-16 · macOS and iOS 26/27**
+**Personal v1 · 2026-12-17 · macOS 26/27 (single-Mac local)**
 
 [Interactive reference](design/index.html) · [Product requirements](PRD.md) · [Behavior specification](product/Experience.md) · [Acceptance](product/Acceptance.md) · [Architecture](ARCHITECTURE.md)
 
@@ -8,7 +8,7 @@ This is a handoff for native implementation, not a claim that the application ha
 
 ## 1. Design premise
 
-One person browses offers on both devices. A hundred messages about five activities should read as five opportunities, not a hundred unread tasks. Help the person judge one offer without digging through an entire chat, remember their participation across periods and trust the remaining quantity after switching devices.
+One person browses offers on Mac. A hundred messages about five activities should read as five opportunities, not a hundred unread tasks. Help the person judge one offer without digging through an entire chat, remember their participation across periods and trust the remaining quantity at a glance.
 
 - **Discovery** is the core. Show concrete value and what it depends on. Do not suggest a payment method or optimize spending.
 - **Tracking** describes a person's decisions and progress. Opening a link is not proof of enrollment. Never enroll, claim or redeem for the person.
@@ -27,16 +27,18 @@ Use Liquid Glass for navigation, toolbars, compact floating actions, popovers an
 | Navigation | Stable selection, caller-accurate Back titles (without extra back levels for institution sub-tabs; Settings subpages separate Back from Close), modal/popover focus trapping and trigger restoration (`Esc` pops one level), logical keyboard order, VoiceOver, safe areas and at least 44 × 44 pt non-overlapping iPhone touch targets (including back, close, undo, dismiss, filter, profile and grabber). Keep a non-gesture alternative. |
 | Motion and feedback | No scroll jump on arrival (ID-anchored scroll, per-device acknowledgement, non-occluding banner). Preserve open drafts per device and context across sheets, navigation and column collapse. Respect Reduce Motion, Reduce Transparency and Increase Contrast. Offer field-scoped transient undo for reversible local actions without altering peer navigation or unrelated settings. |
 
-## 3. Device-specific shell
+## 3. Mac application shell
 
-| | Mac | iPhone |
-|---|---|---|
-| Start | First use Discovery. Restore workspace, selection, scroll position and column widths on relaunch. | Cold start Discovery. Preserve the current page on background return. |
-| Navigation | Adaptive sidebar, list and detail. Three primary spaces. Collapsible owned banks, supported payment platforms and tracked airlines. Health at the bottom. | Three tabs: Discovery, Tracking, Wallet. Push detail, retain list position, provide a personal/settings entry. |
-| Pending | Toolbar popover plus menu bar access. Mac alone resolves ambiguous personal receipts. | Expandable bottom sheet. Dismiss to the same position. |
-| Search | Same scoped field; Command-K opens Global directly. | Scoped field with explicit Global switch; keep the query. |
-| Input | Separate Import and Add. Paste or drop only by explicit action. | Stable Add menu: offer, tracking, benefit, card, account/membership. Offline creation and photo attachment without triggering AI. |
-| Operations | Native Settings, task controls, manual review, explicit summary and reanalysis, airline refresh and re-login. | Lightweight sync, cache, freshness and reminder controls. No independent inference or model settings. |
+| Surface | Mac behavior |
+|---|---|
+| Start | First use Discovery. Restore workspace, selection, scroll position and column widths on relaunch. |
+| Navigation | Adaptive sidebar, list and detail. Three primary spaces. Collapsible owned banks, supported payment platforms and tracked airlines. Health at the bottom. |
+| Pending | Toolbar popover plus menu bar access, including ambiguous personal receipt confirmations. |
+| Search | Same scoped field; Command-K opens Global directly. |
+| Input | Separate AI Import and manual `+` Add (offer, tracking, benefit, card, account/membership). Paste or drop only by explicit action. |
+| Operations | Native Settings, task controls, manual review, explicit summary and reanalysis, airline refresh and re-login. |
+
+*(The earlier iPhone companion shell and CloudKit sync controls were retired on 2026-12-17.)*
 
 A direct notification or search result takes precedence over default launch behavior. Link to the specific occurrence, period or benefit, not a generic home page. Keep the Mac menu bar companion available after window close; distinguish closing from quitting.
 
@@ -83,18 +85,18 @@ Start by card/account (selecting the first visible item on first open without mi
 Use [the notification specification](product/Notifications.md). Omit empty sections, deduplicate across records and count distinct actionable items within seven days, even when muted. Include Mac receipt confirmations, verified airline redeemable expiry batches, reliable qualifying rolling roll-offs and explicit unified qualification evaluation cutoffs—merging same-account same-local-date qualifying miles and segments into **1 item / 1 badge count** while keeping redeemable expiry **separate**, and excluding missing validity data, stale expired-login snapshots, manual calibrations and offers explicitly overridden to ineligible (`不适用`). Display progress snapshots as non-counted context. Normal waiting does not count. No message inbox or notification history.
 
 - Wallet expiry, verified claim deadlines, airline redeemable expiry batches, reliable qualifying rolling roll-offs and explicit unified evaluation cutoffs: automatic seven-day and one-day leads (merging same-account same-local-date qualifying miles & segments into one 7d/1d plan; redeemable expiry separate; zero guessed reminders for missing/stale/calibrated accounts), individually mutable. Tracked deadlines: opt-in one-day and one-hour leads. Timed drops: opt-in ten minutes before. Date-only inputs use local calendar days and daytime leads, not a fabricated one-hour warning.
-- Ordinary settings are Off / On. Only a timed drop adds Must Grab, defaulting to redundant local delivery on paired devices. Respect the configured primary device, system authorization, capacity and quiet hours. Warn before quiet hours for an otherwise missed ordinary overnight opening if known in time. Never deliver an expired action.
+- Ordinary settings are Off / On. Only a timed drop adds Must Grab (`timeSensitive`, running on schedule during quiet hours). Respect system authorization and quiet hours. Warn before quiet hours for an otherwise missed ordinary overnight opening if known in time. Never deliver an expired action.
 - No instant achievement, claim-opening or delivery alerts. Only a binding official latest payout deadline allows two limited checks, D+1 and seven days after the first check. Cancel upon resolution. Do not infer lateness from an estimate.
 
 ### Setup, operations and recovery from errors
 
-- New library or existing CloudKit library, source-by-source permission, local model readiness, optional one-time remote acceleration with disclosure, resumable parallel backfill and progressive manual use. Do not block live capture on historical work or model availability. Distinguish unconfigured, not started, scanning and completed history-scan states (offering source setup and manual creation on an empty library).
+- Local library setup, source-by-source permission, local model readiness, optional one-time remote acceleration with disclosure, resumable parallel backfill and progressive manual use. Do not block live capture on historical work or model availability. Distinguish unconfigured, not started, scanning and completed history-scan states (offering source setup and manual creation on an empty library).
 - Mac import preview covers text, links, screenshots, posters and PDFs. Query the actual current library when matching (previewing new cards on an empty library and checking existence before opening any profile). Show proposed additions, matches, ambiguous targets and locked fields. Never write before confirmation. Separate current operational failures from business ambiguity.
-- Include ordinary error localization, necessary logs, task status, pause, resume, cancellation and retry. Distinguish missing permission, model offline, CloudKit delay, failed attachment, missing originals and airline reauthentication. Explanations are collapsible at affected surfaces, never business badges.
-- Exercise quiet empty content, no results under filters, no matching cards, lazy poster load, missing data, offline creation, pending sync, undo and 30-day trash. Protect unsent attachments on cache clear.
+- Include ordinary error localization, necessary logs, task status, pause, resume, cancellation and retry. Distinguish missing permission, model offline, failed attachment, missing originals and airline reauthentication. Explanations are collapsible at affected surfaces, never business badges.
+- Exercise quiet empty content, no results under filters, no matching cards, lazy poster load, missing data, manual creation, undo and 30-day trash.
 
 ## 5. Delivery and exclusions
 
-The [interactive Mac and iPhone design](design/index.html) and its [walkthrough](design/README.md) are review artifacts. The native handoff must also validate desktop and compact width, light and dark appearances, text scaling, keyboard and assistive navigation, and actual device interactions. Prototype switches and sample data are not product controls. Use [acceptance scenarios](product/Acceptance.md) to judge the native implementation, not prototype screenshots.
+The [interactive design prototype](design/index.html) and its [walkthrough](design/README.md) are historical review artifacts (its earlier iPhone viewport is superseded by the Mac-only direction). The native handoff must validate desktop and compact macOS window widths, light and dark appearances, text scaling, keyboard and assistive navigation, and actual Mac interactions. Prototype switches and sample data are not product controls. Use [acceptance scenarios](product/Acceptance.md) to judge the native implementation, not prototype screenshots.
 
-Do not design app-managed backup, full-library restore, custom interest rules, extra primary destinations, dedicated source inspector, institution pins, Wallet stars, saved query management, a separate Important reminder level or a production raw inference debugger. Do not add v1.1 features such as density choices, extra Wallet views, customizable pending sections, comparison windows, multi-batch import regrouping, continuous single-key review, global clipboard monitoring, system indexing or AI Q&A. Keep CloudKit, short undo, trash, offline data integrity and originals independent of removed backup features.
+Do not design app-managed backup, full-library restore, iOS companion or CloudKit sync, custom interest rules, extra primary destinations, dedicated source inspector, institution pins, Wallet stars, saved query management, a separate Important reminder level or a production raw inference debugger. Do not add v1.1 features such as density choices, extra Wallet views, customizable pending sections, comparison windows, multi-batch import regrouping, continuous single-key review, global clipboard monitoring, system indexing or AI Q&A. Keep short undo, 30-day trash, local data integrity and originals independent of removed backup features.

@@ -4,10 +4,10 @@ import Foundation
 import AppKit
 #endif
 
-/// Pure CoreImage QR code renderer kept in `DealRadarExtensionKit` so SwiftUI views
+/// Pure CoreImage QR code renderer kept in `DealRadarCore` so SwiftUI views
 /// never need to import `DealRadarAI` or Vision OCR just to display a scannable link QR code.
 public enum QRCodeRenderer {
-    /// Generates a sharp scannable QR code `CGImage` (cross-platform macOS + iOS).
+    /// Generates a sharp scannable QR code `CGImage`.
     public static func generateCGImage(from text: String, dimension: CGFloat = 180) -> CGImage? {
         guard let data = text.data(using: .utf8),
               let filter = CIFilter(name: "CIQRCodeGenerator") else {

@@ -25,7 +25,7 @@ private final class ScriptedFactTransport: AIInferenceTransport, @unchecked Send
 @Suite("B Step 2 — PipelineOrchestrator Fact Lane Multi-Pool Disambiguation & Stop-Loss")
 struct PipelineFactLanePoolDisambiguationTests {
 
-    @Test("Fact lane routes same-issuer multi-pool ambiguous usage receipt to pending only under both DB orders, then confirms, replays cleanly & syncs")
+    @Test("Fact lane routes same-issuer multi-pool ambiguous usage receipt to pending only under both DB orders, then confirms and replays cleanly")
     func testFactLaneAmbiguousMultiPoolReversedOrderAndConfirmReplay() async throws {
         for reverseOrder in [false, true] {
             let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-pipe-pool-\(UUID().uuidString)")
@@ -173,7 +173,7 @@ struct PipelineFactLanePoolDisambiguationTests {
                 label: "已消费 ¥2,400",
                 value: ScaledQuantity(minorUnits: 240_000, unit: .cny),
                 cutoffDate: CivilDate(year: 2026, month: 12, day: 14),
-                origin: .manualIphone,
+                origin: .manualMac,
                 createdAt: "2026-12-14T10:00:00Z"
             ),
             basedOn: tracked

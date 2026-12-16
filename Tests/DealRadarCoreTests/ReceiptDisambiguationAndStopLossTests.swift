@@ -302,24 +302,19 @@ struct ReceiptDisambiguationAndStopLossTests {
         }
     }
 
-    // MARK: - 4. Atomic Confirm, Failure Rollback, Retry Idempotency, Reopen, SyncApplier & Targeted Undo
+    // MARK: - 4. Atomic Confirm, Failure Rollback, Retry Idempotency, Reopen & Targeted Undo
 
-    @Test("Explicit Mac confirm is atomic, rolls back on injected write failure, retries idempotently, survives DB reopen, syncs via SyncApplier & supports targeted undo")
-    func testAtomicConfirmFailureRetryReopenSyncAndTargetedUndo() throws {
+    @Test("Explicit Mac confirm is atomic, rolls back on injected write failure, retries idempotently, survives DB reopen & supports targeted undo")
+    func testAtomicConfirmFailureRetryReopenAndTargetedUndo() throws {
         let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-receipt-cmd-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
 
         let macDBURL = tmpRoot.appendingPathComponent("mac.sqlite")
-        let iosDBURL = tmpRoot.appendingPathComponent("ios.sqlite")
 
         let macDB = try DatabaseContainer(databaseURL: macDBURL)
-        let iosDB = try DatabaseContainer(databaseURL: iosDBURL)
         let macWallet = WalletRepository(container: macDB)
         let macSources = SourceRepository(container: macDB)
-        let macSync = SyncApplier(container: macDB)
-        let iosSync = SyncApplier(container: iosDB)
-        let iosWallet = WalletRepository(container: iosDB)
 
         let poolLounge = EntitlementRecord(
             id: "pool-lounge",
@@ -327,9 +322,7 @@ struct ReceiptDisambiguationAndStopLossTests {
             issuer: "中国工商银行",
             title: "机场贵宾厅",
             valueDisplay: "6次",
-            logs: [EntitlementLogEntry(id: "grant-lounge", kind: .grant, deltaMinorUnits: 600, unit: .count, effectiveAt: "2026-01-01T00:00:00Z", origin: .official, createdAt: "2026-01-01T00:00:00Z")],
-            syncDirty: false,
-            localRevision: 1
+            logs: [EntitlementLogEntry(id: "grant-lounge", kind: .grant, deltaMinorUnits: 600, unit: .count, effectiveAt: "2026-01-01T00:00:00Z", origin: .official, createdAt: "2026-01-01T00:00:00Z")]
         )
         let poolTransfer = EntitlementRecord(
             id: "pool-transfer",
@@ -337,16 +330,9 @@ struct ReceiptDisambiguationAndStopLossTests {
             issuer: "中国工商银行",
             title: "机场接送机",
             valueDisplay: "2次",
-            logs: [EntitlementLogEntry(id: "grant-transfer", kind: .grant, deltaMinorUnits: 200, unit: .count, effectiveAt: "2026-01-01T00:00:00Z", origin: .official, createdAt: "2026-01-01T00:00:00Z")],
-            syncDirty: false,
-            localRevision: 1
+            logs: [EntitlementLogEntry(id: "grant-transfer", kind: .grant, deltaMinorUnits: 200, unit: .count, effectiveAt: "2026-01-01T00:00:00Z", origin: .official, createdAt: "2026-01-01T00:00:00Z")]
         )
         _ = try macWallet.grantEntitlements([poolLounge, poolTransfer], now: "2026-12-01T00:00:00Z")
-        let initialMacEnts = try macWallet.fetchActiveEntitlements()
-        try iosSync.applyCloudKitBatch(CloudKitInboundBatch(entitlements: initialMacEnts))
-        try macSync.markSyncedIfRevisionMatches(acks: initialMacEnts.map {
-            SyncedRecordAck(tableName: "entitlements", id: $0.id, sentLocalRevision: $0.localRevision)
-        })
 
         let src = try macSources.captureSource(
             SourceRecord(
@@ -382,8 +368,6 @@ struct ReceiptDisambiguationAndStopLossTests {
         #expect(pending.candidateOfferIds.isEmpty)
         #expect(pending.candidateEntitlementIds == ["pool-lounge", "pool-transfer"])
 
-        let beforeRev = try #require(try macWallet.fetchEntitlement(id: "pool-lounge")).localRevision
-
         // 1) Failure injection via SQLite trigger: aborting `sources` update after `entitlements` update
         //    rolls back BOTH writes inside the single GRDB transaction!
         try macDB.writer.write { db in
@@ -411,8 +395,6 @@ struct ReceiptDisambiguationAndStopLossTests {
         do {
             let reopenedAfterFail = try DatabaseContainer(databaseURL: macDBURL)
             let reopenedLounge = try #require(try WalletRepository(container: reopenedAfterFail).fetchEntitlement(id: "pool-lounge"))
-            #expect(reopenedLounge.localRevision == beforeRev)
-            #expect(reopenedLounge.syncDirty == false)
             #expect(BalanceCalculator.remainingBalance(from: reopenedLounge.logs)?.minorUnits == 600)
             let reopenedPending = try SourceRepository(container: reopenedAfterFail).receipts.fetchPendingEntitlementReceipts()
             #expect(reopenedPending.count == 1)
@@ -432,17 +414,14 @@ struct ReceiptDisambiguationAndStopLossTests {
         #expect(confirmed.logEntry.deltaMinorUnits == -100)
         #expect(confirmed.logEntry.originKey == pending.id)
         #expect(confirmed.remainingBalance?.minorUnits == 500)
-        #expect(confirmed.entitlement.syncDirty == true)
-        #expect(confirmed.entitlement.localRevision == beforeRev + 1)
         #expect(confirmed.entitlement.sourceIds.contains(src.id))
         #expect(try macSources.receipts.fetchPendingEntitlementReceipts().isEmpty)
 
         // Sibling pool completely untouched
         let siblingAfterConfirm = try #require(try macWallet.fetchEntitlement(id: "pool-transfer"))
         #expect(BalanceCalculator.remainingBalance(from: siblingAfterConfirm.logs)?.minorUnits == 200)
-        #expect(siblingAfterConfirm.syncDirty == false)
 
-        // 3) Idempotent retry on same target -> no double debit, no extra revision bump
+        // 3) Idempotent retry on same target -> no double debit, no extra mutation
         let retryConfirm = try macSources.receipts.confirmEntitlementReceipt(
             sourceId: src.id,
             pendingFactId: pending.id,
@@ -452,7 +431,7 @@ struct ReceiptDisambiguationAndStopLossTests {
         #expect(retryConfirm.wasNoOp == true)
         #expect(retryConfirm.logEntry.id == confirmed.logEntry.id)
         #expect(retryConfirm.remainingBalance?.minorUnits == 500)
-        #expect(retryConfirm.entitlement.localRevision == confirmed.entitlement.localRevision)
+        #expect(retryConfirm.entitlement == confirmed.entitlement)
 
         // 4) Stale confirm onto sibling pool -> blocked with alreadyConfirmedOnAnotherEntitlement
         #expect(throws: ReceiptConfirmationError.alreadyConfirmedOnAnotherEntitlement(pendingFactId: pending.id, existingEntitlementId: "pool-lounge")) {
@@ -464,35 +443,24 @@ struct ReceiptDisambiguationAndStopLossTests {
             )
         }
 
-        // 5) Reopen Mac DB and sync dirty entitlement to iPhone via existing SyncApplier
+        // 5) Reopen Mac DB and verify confirmed debit persists
         do {
             let reopenedMac = try DatabaseContainer(databaseURL: macDBURL)
-            let reopenedSync = SyncApplier(container: reopenedMac)
-            let dirty = try reopenedSync.fetchDirtyRecords()
-            #expect(dirty.entitlements.map(\.id) == ["pool-lounge"])
-
-            try iosSync.applyCloudKitBatch(CloudKitInboundBatch(entitlements: dirty.entitlements))
-            let iosLounge = try #require(try iosWallet.fetchEntitlement(id: "pool-lounge"))
-            #expect(BalanceCalculator.remainingBalance(from: iosLounge.logs)?.minorUnits == 500)
-            #expect(iosLounge.syncDirty == false)
-
-            try reopenedSync.markSyncedIfRevisionMatches(acks: [
-                SyncedRecordAck(tableName: "entitlements", id: "pool-lounge", sentLocalRevision: dirty.entitlements[0].localRevision)
-            ])
-            #expect(try #require(try WalletRepository(container: reopenedMac).fetchEntitlement(id: "pool-lounge")).syncDirty == false)
+            let reopenedLounge = try #require(try WalletRepository(container: reopenedMac).fetchEntitlement(id: "pool-lounge"))
+            #expect(BalanceCalculator.remainingBalance(from: reopenedLounge.logs)?.minorUnits == 500)
         }
 
-        // 6) Concurrent iPhone unrelated edits (mute + manual 0.5-count use) while Mac runs targeted undo
-        _ = try iosWallet.setEntitlementMuted(entitlementId: "pool-lounge", muted: true, now: "2026-12-15T10:03:00Z")
-        _ = try iosWallet.recordEntitlementUse(
+        // 6) Unrelated local edits (mute + manual 0.5-count use) before Mac runs targeted undo
+        _ = try macWallet.setEntitlementMuted(entitlementId: "pool-lounge", muted: true, now: "2026-12-15T10:03:00Z")
+        _ = try macWallet.recordEntitlementUse(
             entitlementId: "pool-lounge",
             entry: EntitlementLogEntry(
-                id: "ios-manual-half",
+                id: "mac-manual-half",
                 kind: .use,
                 deltaMinorUnits: -50,
                 unit: .count,
                 effectiveAt: "2026-12-15T10:03:10Z",
-                origin: .manualIphone,
+                origin: .manualMac,
                 createdAt: "2026-12-15T10:03:10Z"
             ),
             now: "2026-12-15T10:03:10Z"
@@ -518,11 +486,10 @@ struct ReceiptDisambiguationAndStopLossTests {
         try macDB.writer.write { db in
             try db.execute(sql: "DROP TRIGGER test_abort_undo_sources_update")
         }
-        #expect(BalanceCalculator.remainingBalance(from: try #require(try macWallet.fetchEntitlement(id: "pool-lounge")).logs)?.minorUnits == 500)
+        #expect(BalanceCalculator.remainingBalance(from: try #require(try macWallet.fetchEntitlement(id: "pool-lounge")).logs)?.minorUnits == 450)
         #expect(try macSources.receipts.fetchPendingEntitlementReceipts().isEmpty)
 
-        // Mac targeted undo succeeds atomically
-        let stalePreUndoRev = try #require(try macWallet.fetchEntitlement(id: "pool-lounge")).localRevision
+        // Mac targeted undo succeeds atomically, tombstoning only the receipt log while preserving mute & manual -0.5 use
         let undone = try macSources.receipts.undoEntitlementReceiptConfirmation(
             undoHandle,
             restorePendingFact: true,
@@ -530,15 +497,10 @@ struct ReceiptDisambiguationAndStopLossTests {
         )
         #expect(undone.wasNoOp == false)
         #expect(undone.pendingRestored == true)
-        #expect(undone.remainingBalance?.minorUnits == 600)
-        #expect(undone.entitlement.syncDirty == true)
+        #expect(undone.remainingBalance?.minorUnits == 550)
+        #expect(undone.entitlement.muted == true)
+        #expect(undone.entitlement.logs.first(where: { $0.id == confirmed.logEntry.id })?.deletedAt != nil)
         #expect(try macSources.receipts.fetchPendingEntitlementReceipts().map(\.pendingFactId) == [pending.id])
-
-        // Stale ack for pre-undo revision must NOT clear syncDirty
-        try macSync.markSyncedIfRevisionMatches(acks: [
-            SyncedRecordAck(tableName: "entitlements", id: "pool-lounge", sentLocalRevision: stalePreUndoRev)
-        ])
-        #expect(try #require(try macWallet.fetchEntitlement(id: "pool-lounge")).syncDirty == true)
 
         // Idempotent undo retry
         let undoAgain = try macSources.receipts.undoEntitlementReceiptConfirmation(
@@ -547,7 +509,7 @@ struct ReceiptDisambiguationAndStopLossTests {
             now: "2026-12-15T10:04:10Z"
         )
         #expect(undoAgain.wasNoOp == true)
-        #expect(undoAgain.entitlement.localRevision == undone.entitlement.localRevision)
+        #expect(undoAgain.entitlement == undone.entitlement)
 
         // Retrying ingest or confirming onto the SAME tombstoned pool never resurrects or mints a second identity
         let ingestAfterUndo = try macSources.receipts.ingestEntitlementReceipt(fact, sourceId: src.id, now: "2026-12-15T10:04:12Z")
@@ -561,24 +523,7 @@ struct ReceiptDisambiguationAndStopLossTests {
             )
         }
 
-        // 7) Bidirectional sync via existing SyncApplier:
-        //    - Undone Mac log stays tombstoned (never resurrects)
-        //    - iPhone's mute & manual -0.5 use survive on BOTH devices
-        let macDirtyAfterUndo = try macSync.fetchDirtyRecords()
-        let iosDirty = try iosSync.fetchDirtyRecords()
-        try iosSync.applyCloudKitBatch(CloudKitInboundBatch(entitlements: macDirtyAfterUndo.entitlements))
-        try macSync.applyCloudKitBatch(CloudKitInboundBatch(entitlements: iosDirty.entitlements))
-
-        let finalMacLounge = try #require(try macWallet.fetchEntitlement(id: "pool-lounge"))
-        let finalIOSLounge = try #require(try iosWallet.fetchEntitlement(id: "pool-lounge"))
-        #expect(finalMacLounge.muted == true)
-        #expect(finalIOSLounge.muted == true)
-        #expect(BalanceCalculator.remainingBalance(from: finalMacLounge.logs)?.minorUnits == 550)
-        #expect(BalanceCalculator.remainingBalance(from: finalIOSLounge.logs)?.minorUnits == 550)
-        #expect(finalMacLounge.logs.first(where: { $0.id == confirmed.logEntry.id })?.deletedAt != nil)
-        #expect(finalIOSLounge.logs.first(where: { $0.id == confirmed.logEntry.id })?.deletedAt != nil)
-
-        // 8) Re-confirm the restored pending receipt onto sibling pool-transfer using the EXACT SAME stable identity
+        // 7) Re-confirm the restored pending receipt onto sibling pool-transfer using the EXACT SAME stable identity
         let reconfirmedTransfer = try macSources.receipts.confirmEntitlementReceipt(
             sourceId: src.id,
             pendingFactId: pending.id,
@@ -593,7 +538,10 @@ struct ReceiptDisambiguationAndStopLossTests {
         let finalReopen = try DatabaseContainer(databaseURL: macDBURL)
         #expect(try SourceRepository(container: finalReopen).receipts.fetchPendingEntitlementReceipts().isEmpty)
         #expect(BalanceCalculator.remainingBalance(from: try #require(try WalletRepository(container: finalReopen).fetchEntitlement(id: "pool-transfer")).logs)?.minorUnits == 100)
-        #expect(BalanceCalculator.remainingBalance(from: try #require(try WalletRepository(container: finalReopen).fetchEntitlement(id: "pool-lounge")).logs)?.minorUnits == 550)
+        let finalLounge = try #require(try WalletRepository(container: finalReopen).fetchEntitlement(id: "pool-lounge"))
+        #expect(finalLounge.muted == true)
+        #expect(BalanceCalculator.remainingBalance(from: finalLounge.logs)?.minorUnits == 550)
+        #expect(finalLounge.logs.first(where: { $0.id == confirmed.logEntry.id })?.deletedAt != nil)
     }
 
     // MARK: - 5. Prior-Effect Stop-Loss on Pool Availability Changes, Unit Disambiguation & Validation Guards

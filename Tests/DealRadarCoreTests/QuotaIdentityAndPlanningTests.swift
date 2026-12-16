@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import DealRadarCore
 
-@Suite("Quota Identity, Deterministic Sync Dedup & Single-Pass Planning")
+@Suite("Quota Identity, Deterministic Dedup & Single-Pass Planning")
 struct QuotaIdentityAndPlanningTests {
     private let tzSH = TimeZone(identifier: "Asia/Shanghai")!
 
@@ -10,10 +10,10 @@ struct QuotaIdentityAndPlanningTests {
         try #require(ISO8601Timestamp.date(from: string))
     }
 
-    // MARK: - 1. Reproduction of Conflicting-Date Sync Quota Dedup (quota.swift)
+    // MARK: - 1. Conflicting-Date Quota Dedup Across Local Retries & Consolidation
 
-    @Test("Conflicting dates for the same quota action deduplicate deterministically across local retries and bidirectional sync")
-    func testConflictingDateQuotaDedupAcrossLocalAndSync() throws {
+    @Test("Conflicting dates for the same quota action deduplicate deterministically across local retries and consolidation")
+    func testConflictingDateQuotaDedupAcrossLocalAndConsolidation() throws {
         let periodKey = "2026-12"
         let startTS = "2026-12-01T00:00:00Z"
         let offer = OfferRecord(
@@ -37,7 +37,7 @@ struct QuotaIdentityAndPlanningTests {
             trackedAt: startTS
         )
 
-        func makeReplica(_ days: [Int], id: String = "win") throws -> ParticipationRecord {
+        func makeParticipation(_ days: [Int], id: String = "win") throws -> ParticipationRecord {
             let db = try DatabaseContainer(inMemory: true)
             let wallet = WalletRepository(container: db)
             _ = try OfferRepository(container: db).insertOffer(offer)
@@ -64,32 +64,32 @@ struct QuotaIdentityAndPlanningTests {
             ).map(\.localDate.isoString)
         }
 
-        let localForward = try makeReplica([4, 11])
-        let localReverse = try makeReplica([11, 4])
-        let replicaA = try makeReplica([4])
-        let replicaB = try makeReplica([11])
-        let replicaC = try makeReplica([18])
-        let replicaOther = try makeReplica([11], id: "other")
+        let localForward = try makeParticipation([4, 11])
+        let localReverse = try makeParticipation([11, 4])
+        let partA = try makeParticipation([4])
+        let partB = try makeParticipation([11])
+        let partC = try makeParticipation([18])
+        let partOther = try makeParticipation([11], id: "other")
 
-        let syncAB = SyncMergeRules.mergeParticipation(local: replicaA, remote: replicaB)
-        let syncBA = SyncMergeRules.mergeParticipation(local: replicaB, remote: replicaA)
-        let sameDay = SyncMergeRules.mergeParticipation(local: replicaA, remote: replicaA)
-        let distinct = SyncMergeRules.mergeParticipation(local: replicaA, remote: replicaOther)
+        let mergedAB = LocalMerge.consolidateParticipation(partA, partB)
+        let mergedBA = LocalMerge.consolidateParticipation(partB, partA)
+        let sameDay = LocalMerge.consolidateParticipation(partA, partA)
+        let distinct = LocalMerge.consolidateParticipation(partA, partOther)
 
-        // Associativity across 3 conflicting replicas.
-        let assocLeft = SyncMergeRules.mergeParticipation(
-            local: SyncMergeRules.mergeParticipation(local: replicaA, remote: replicaB),
-            remote: replicaC
+        // Associativity across 3 conflicting entries.
+        let assocLeft = LocalMerge.consolidateParticipation(
+            LocalMerge.consolidateParticipation(partA, partB),
+            partC
         )
-        let assocRight = SyncMergeRules.mergeParticipation(
-            local: replicaA,
-            remote: SyncMergeRules.mergeParticipation(local: replicaB, remote: replicaC)
+        let assocRight = LocalMerge.consolidateParticipation(
+            partA,
+            LocalMerge.consolidateParticipation(partB, partC)
         )
 
         #expect(localForward.quotaUseIds == ["2026-12-04::win"])
         #expect(localReverse.quotaUseIds == ["2026-12-04::win"])
-        #expect(syncAB.quotaUseIds == ["2026-12-04::win"])
-        #expect(syncBA.quotaUseIds == ["2026-12-04::win"])
+        #expect(mergedAB.quotaUseIds == ["2026-12-04::win"])
+        #expect(mergedBA.quotaUseIds == ["2026-12-04::win"])
         #expect(sameDay.quotaUseIds == ["2026-12-04::win"])
         #expect(assocLeft.quotaUseIds == ["2026-12-04::win"])
         #expect(assocRight.quotaUseIds == ["2026-12-04::win"])
@@ -97,27 +97,11 @@ struct QuotaIdentityAndPlanningTests {
 
         let expectedSingleUseDates = ["2026-12-11", "2026-12-18", "2026-12-25"]
         #expect(try openDates(localForward) == expectedSingleUseDates)
-        #expect(try openDates(syncAB) == expectedSingleUseDates)
-        #expect(try openDates(syncBA) == expectedSingleUseDates)
+        #expect(try openDates(localReverse) == expectedSingleUseDates)
+        #expect(try openDates(mergedAB) == expectedSingleUseDates)
+        #expect(try openDates(mergedBA) == expectedSingleUseDates)
         #expect(try openDates(sameDay) == expectedSingleUseDates)
         #expect(try openDates(distinct) == ["2026-12-18", "2026-12-25"])
-
-        // End-to-end SyncApplier inbound batch convergence.
-        let dbA = try DatabaseContainer(inMemory: true)
-        _ = try OfferRepository(container: dbA).insertOffer(offer)
-        let walletA = WalletRepository(container: dbA)
-        _ = try walletA.enableTrackingAndReminders(offerId: offer.id, periodKey: periodKey, now: startTS)
-        _ = try walletA.recordPeriodQuotaUse(
-            offerId: offer.id,
-            periodKey: periodKey,
-            useActionId: "win",
-            occurredOn: CivilDate(year: 2026, month: 12, day: 11),
-            now: "2026-12-20T00:00:00Z"
-        )
-        try SyncApplier(container: dbA).applyCloudKitBatch(CloudKitInboundBatch(participations: [replicaA]))
-        let converged = try #require(try walletA.fetchParticipation(offerId: offer.id, periodKey: periodKey))
-        #expect(converged.quotaUseIds == ["2026-12-04::win"])
-        #expect(try openDates(converged) == expectedSingleUseDates)
     }
 
     // MARK: - 2. Dated vs Undated Merge & Un-normalized Input Validation
@@ -158,10 +142,10 @@ struct QuotaIdentityAndPlanningTests {
             quotaUseIds: ["2026-12-11::win"]
         )
 
-        #expect(SyncMergeRules.mergeParticipation(local: undated, remote: dated).quotaUseIds == ["2026-12-11::win"])
-        #expect(SyncMergeRules.mergeParticipation(local: dated, remote: undated).quotaUseIds == ["2026-12-11::win"])
+        #expect(LocalMerge.consolidateParticipation(undated, dated).quotaUseIds == ["2026-12-11::win"])
+        #expect(LocalMerge.consolidateParticipation(dated, undated).quotaUseIds == ["2026-12-11::win"])
 
-        // Simulate duplicate actions in raw JSON straight from SQLite/CloudKit.
+        // Simulate duplicate actions in raw JSON straight from SQLite.
         var unmerged = ParticipationRecord(
             offerId: offer.id,
             periodKey: "2026-12",
@@ -250,7 +234,7 @@ struct QuotaIdentityAndPlanningTests {
         // Action ID containing "::" deduplicates by its opaque action identity when dates conflict.
         let p1 = ParticipationRecord(offerId: offer.id, periodKey: "2026-12", quotaUseIds: ["2026-12-04::foo::bar"])
         let p2 = ParticipationRecord(offerId: offer.id, periodKey: "2026-12", quotaUseIds: ["2026-12-11::foo::bar"])
-        #expect(SyncMergeRules.mergeParticipation(local: p1, remote: p2).quotaUseIds == ["2026-12-04::foo::bar"])
+        #expect(LocalMerge.consolidateParticipation(p1, p2).quotaUseIds == ["2026-12-04::foo::bar"])
 
         // Whitespace-only action ID is rejected; embedded out-of-period date is rejected.
         #expect(throws: WriteConflict.inactive) {
@@ -336,9 +320,7 @@ struct QuotaIdentityAndPlanningTests {
             offers: [offer],
             participations: allParts,
             entitlements: [],
-            profile: UserProfileRecord(primaryReminderDevice: .iphone),
-            device: .iphone,
-            syncEnabled: true,
+            profile: UserProfileRecord(),
             now: now,
             horizonDays: 20,
             localTimeZone: tzSH

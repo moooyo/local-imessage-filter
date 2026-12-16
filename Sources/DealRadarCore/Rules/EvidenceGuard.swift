@@ -502,8 +502,7 @@ public enum EvidenceGuard {
                     rewardMetadata: rewardMetadata.isEmpty ? nil : rewardMetadata,
                     state: state,
                     sourceIds: [source.id],
-                    createdAt: source.receivedAt,
-                    systemUpdatedAt: source.receivedAt
+                    createdAt: source.receivedAt
                 )
             }
             return .grantEntitlements(records: records)
