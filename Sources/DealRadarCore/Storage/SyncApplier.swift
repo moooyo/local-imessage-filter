@@ -54,7 +54,7 @@ public enum SyncMergeRules {
 
         // Pure user-owned metadata fields
         merged.userNotes = pickUserOnly("user_notes", local.userNotes, remote.userNotes)
-        merged.followOverride = pickUserOnly("follow_override", local.followOverride, remote.followOverride)
+        merged.isDismissed = pickUserOnly("is_dismissed", local.isDismissed, remote.isDismissed)
         merged.trackedAt = pickUserOnly("tracked_at", local.trackedAt, remote.trackedAt)
         merged.isFavorite = pickUserOnly("is_favorite", local.isFavorite, remote.isFavorite)
         merged.deletedAt = pickUserOnly("deleted_at", local.deletedAt, remote.deletedAt)
@@ -218,7 +218,6 @@ public enum SyncMergeRules {
         let pick = FieldMerge(left: localTS, right: remoteTS, leftSystem: local.updatedAt, rightSystem: remote.updatedAt)
         var merged = local
         merged.catalogInitialized = pick("catalog_initialized", local.catalogInitialized, remote.catalogInitialized)
-        merged.interestRulesJSON = pick("interest_rules_json", local.interestRulesJSON, remote.interestRulesJSON)
         merged.primaryReminderDevice = pick("primary_reminder_device", local.primaryReminderDevice, remote.primaryReminderDevice)
         merged.quietStartHour = pick("quiet_start_hour", local.quietStartHour, remote.quietStartHour)
         merged.daytimeReminderHour = pick("daytime_reminder_hour", local.daytimeReminderHour, remote.daytimeReminderHour)
@@ -293,7 +292,8 @@ public enum SyncMergeRules {
             }
         }
         return byKey.values.sorted {
-            if $0.observedAt != $1.observedAt { return $0.observedAt < $1.observedAt }
+            let left = FieldClock.key($0.observedAt), right = FieldClock.key($1.observedAt)
+            if left != right { return left < right }
             return $0.dedupKey < $1.dedupKey
         }
     }

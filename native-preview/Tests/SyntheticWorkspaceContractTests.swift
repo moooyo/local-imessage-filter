@@ -143,13 +143,17 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         let macStore = SyntheticWorkspaceStore(capabilities: .mac)
         XCTAssertEqual(macStore.pendingReceipts().count, 2)
 
-        let poolReceiptUndo = try macStore.confirmReceipt(
-            receiptId: SyntheticWorkspaceFixtures.ReceiptID.sharedPoolUsage,
-            choice: .applySharedPoolUsage(
-                entitlementId: SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool,
-                minorUnits: 50
-            )
-        )
+        let poolReceiptId = SyntheticWorkspaceFixtures.ReceiptID.sharedPoolUsage
+        XCTAssertThrowsError(try macStore.confirmReceipt(
+            receiptId: poolReceiptId,
+            choice: .applySharedPoolUsage(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.coffeeVoucherA)
+        ))
+        XCTAssertEqual(macStore.pendingReceipts().count, 2)
+        XCTAssertEqual(macStore.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 350)
+        let poolReceiptUndo = try XCTUnwrap(macStore.confirmReceipt(
+            receiptId: poolReceiptId,
+            choice: .applySharedPoolUsage(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool)
+        ))
         XCTAssertEqual(macStore.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 300)
         XCTAssertEqual(macStore.pendingReceipts().count, 1)
 
@@ -166,10 +170,10 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertEqual(macStore.pendingReceipts().count, 2)
 
         // Confirm ambiguous enrollment receipt onto Winter Dining challenge.
-        let enrollUndo = try macStore.confirmReceipt(
+        let enrollUndo = try XCTUnwrap(macStore.confirmReceipt(
             receiptId: SyntheticWorkspaceFixtures.ReceiptID.winterEnrollment,
             choice: .bindOffer(offerId: SyntheticWorkspaceFixtures.OfferID.winterDining)
-        )
+        ))
         let diningDetail = macStore.offerDetail(offerId: SyntheticWorkspaceFixtures.OfferID.winterDining)
         XCTAssertEqual(diningDetail?.isTracked, true)
         XCTAssertEqual(diningDetail?.openOccurrence?.enrollmentState, .enrolled)
@@ -213,5 +217,35 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
             .used,
             "Targeted undo of a shared-pool log entry must not revert unrelated voucher edits."
         )
+    }
+
+    func testCoreGuardsRejectManualOverDeductionAndIsolateResettableMemoryStores() throws {
+        let storeA = SyntheticWorkspaceStore(capabilities: .mac)
+        let storeB = SyntheticWorkspaceStore(capabilities: .mac)
+        let poolId = SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool
+
+        // Real WalletRepository.recordEntitlementUse must reject manual deductions exceeding remaining balance.
+        XCTAssertThrowsError(try storeA.deductSharedPool(entitlementId: poolId, minorUnits: 400)) { error in
+            guard case WorkspaceWriteError.invalidQuantity = error else {
+                return XCTFail("Expected WorkspaceWriteError.invalidQuantity, got \(error)")
+            }
+        }
+        XCTAssertEqual(storeA.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 350)
+
+        // Dismissing the shared-pool receipt uses real ReceiptConfirmationService without mutating pool balance.
+        XCTAssertNil(try storeA.confirmReceipt(
+            receiptId: SyntheticWorkspaceFixtures.ReceiptID.sharedPoolUsage,
+            choice: .ignore
+        ))
+        XCTAssertNil(storeA.activeToast?.undoToken)
+        XCTAssertEqual(storeA.pendingReceipts().count, 1)
+        XCTAssertEqual(storeA.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 350)
+
+        // Separate store instances keep isolated in-memory containers.
+        XCTAssertEqual(storeB.pendingReceipts().count, 2)
+
+        // Reset restores a clean synthetic in-memory container.
+        storeA.resetSyntheticLibrary()
+        XCTAssertEqual(storeA.pendingReceipts().count, 2)
     }
 }

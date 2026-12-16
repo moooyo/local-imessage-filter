@@ -86,45 +86,38 @@ public enum TargetedUndoKind: Hashable, Sendable {
     case trackingToggle(
         offerId: String,
         periodKey: String,
+        subjectHoldingId: String?,
         existedBefore: Bool,
         previousTrackingEnabled: Bool,
         previousReminderLevel: ReminderLevel
     )
     case occurrenceConfirmation(
         identity: OccurrenceIdentity,
-        previousOccurrenceState: OccurrenceState?,
         previousEnrollmentState: EnrollmentState
     )
-    case sharedPoolDeduction(
+    case entitlementUse(
         entitlementId: String,
-        logEntryId: String,
-        previousState: EntitlementState
-    )
-    case voucherMarkUsed(
-        entitlementId: String,
-        previousState: EntitlementState
+        logEntryId: String
     )
     case receiptConfirmation(
-        receiptId: String,
+        sourceId: String,
+        pendingFact: PendingFactItem,
         appliedEffect: ReceiptAppliedEffect
     )
 }
 
 /// Captures the exact minimal state delta produced by confirming or ignoring a receipt.
 public enum ReceiptAppliedEffect: Hashable, Sendable {
-    case ignored
+    case ignoredCampaignFact
     case boundOffer(
         offerId: String,
         periodKey: String,
+        subjectHoldingId: String?,
         createdParticipation: Bool,
         previousEnrollmentState: EnrollmentState?,
         previousTrackingEnabled: Bool?
     )
-    case appliedSharedPoolUsage(
-        entitlementId: String,
-        logEntryId: String,
-        previousState: EntitlementState
-    )
+    case appliedSharedPoolUsage(handle: ReceiptUndoHandle)
 }
 
 public struct TargetedUndoToken: Identifiable, Hashable, Sendable {
@@ -170,7 +163,7 @@ public enum WorkspaceWriteError: Error, LocalizedError, Equatable, Sendable {
 
 public enum ReceiptTargetKind: Hashable, Sendable {
     case enrollmentCandidates(offerIds: [String])
-    case sharedPoolUsage(entitlementId: String, deltaMinorUnits: Int64, unit: MeasureUnit)
+    case sharedPoolUsage(quantity: ScaledQuantity)
 }
 
 /// Mac-only pending receipt projection backed by `DealRadarCore.PendingFactItem`.
@@ -200,7 +193,7 @@ public struct SyntheticPendingReceipt: Identifiable, Hashable, Sendable {
 
 public enum ReceiptConfirmationChoice: Hashable, Sendable {
     case bindOffer(offerId: String)
-    case applySharedPoolUsage(entitlementId: String, minorUnits: Int64)
+    case applySharedPoolUsage(entitlementId: String)
     case ignore
 }
 
@@ -394,7 +387,7 @@ public protocol RewardsWorkspaceContract: AnyObject {
     @discardableResult
     func markVoucherUsed(entitlementId: String) throws -> TargetedUndoToken
     @discardableResult
-    func confirmReceipt(receiptId: String, choice: ReceiptConfirmationChoice) throws -> TargetedUndoToken
+    func confirmReceipt(receiptId: String, choice: ReceiptConfirmationChoice) throws -> TargetedUndoToken?
     @discardableResult
     func performUndo(_ token: TargetedUndoToken) -> Bool
     func dismissToast()

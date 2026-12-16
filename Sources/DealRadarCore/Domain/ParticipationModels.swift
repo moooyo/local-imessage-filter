@@ -303,34 +303,7 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
     }
 }
 
-// MARK: - InterestRule & UserProfileRecord (GRDB Table: user_profile)
-
-public enum RuleMode: String, Codable, Hashable, CaseIterable, Sendable {
-    case include
-    case exclude
-}
-
-public enum InterestDimension: String, Codable, Hashable, CaseIterable, Sendable {
-    case issuer
-    case category
-    case network
-    case region
-    case keyword
-}
-
-public struct InterestRule: Codable, Hashable, Sendable {
-    public let id: String
-    public let mode: RuleMode
-    public let dimension: InterestDimension
-    public let value: String
-
-    public init(id: String = UUID().uuidString, mode: RuleMode, dimension: InterestDimension, value: String) {
-        self.id = id
-        self.mode = mode
-        self.dimension = dimension
-        self.value = value
-    }
-}
+// MARK: - User profile
 
 public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "user_profile"
@@ -338,7 +311,6 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
 
     public var id: String
     public var catalogInitialized: Bool
-    public var interestRulesJSON: String
     public var primaryReminderDevice: PrimaryReminderDevice
     public var quietStartHour: Int
     public var quietEndHour: Int
@@ -352,7 +324,6 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public enum CodingKeys: String, CodingKey {
         case id
         case catalogInitialized = "catalog_initialized"
-        case interestRulesJSON = "interest_rules_json"
         case primaryReminderDevice = "primary_reminder_device"
         case quietStartHour = "quiet_start_hour"
         case quietEndHour = "quiet_end_hour"
@@ -367,7 +338,6 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public init(
         id: String = UserProfileRecord.defaultID,
         catalogInitialized: Bool = false,
-        interestRules: [InterestRule] = [],
         primaryReminderDevice: PrimaryReminderDevice = .auto,
         quietStartHour: Int = 23,
         quietEndHour: Int = 8,
@@ -380,7 +350,6 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
     ) {
         self.id = id
         self.catalogInitialized = catalogInitialized
-        self.interestRulesJSON = CoreJSON.encode(interestRules)
         self.primaryReminderDevice = primaryReminderDevice
         self.quietStartHour = quietStartHour
         self.quietEndHour = quietEndHour
@@ -390,11 +359,6 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
         self.localRevision = localRevision
         self.userFieldTsJSON = CoreJSON.encode(userFieldTs)
         self.updatedAt = updatedAt
-    }
-
-    public var interestRules: [InterestRule] {
-        get { CoreJSON.decode([InterestRule].self, from: interestRulesJSON, default: []) }
-        set { interestRulesJSON = CoreJSON.encode(newValue) }
     }
 
     public var userFieldTimestamps: [String: String] {

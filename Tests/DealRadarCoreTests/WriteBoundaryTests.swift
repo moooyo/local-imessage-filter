@@ -31,7 +31,7 @@ struct WriteBoundaryTests {
         try wallet.recordEntitlementUse(entitlementId: pool.id, entry: use)
         let correction = EntitlementLogEntry(kind: .calibration, deltaMinorUnits: 350, unit: .count, effectiveAt: t2, origin: .manualMac)
         #expect(throws: (any Error).self) {
-            try wallet.recordBalanceCheckpoint(entitlementId: pool.id, checkpoint: correction, isUserCalibration: true)
+            try wallet.recordBalanceCheckpoint(entitlementId: pool.id, checkpoint: correction, basedOn: pool)
         }
         let current = try #require(try wallet.fetchEntitlement(id: pool.id))
         #expect(BalanceCalculator.remainingBalance(from: current.logs)?.minorUnits == 300)

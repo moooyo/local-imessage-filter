@@ -349,11 +349,9 @@ public final class PipelineOrchestrator: Sendable {
             return (false, false)
 
         case .confirmEnrollment(let offerId, let periodKey, _, let sourceId):
-            _ = try walletRepo.confirmEnrollment(
+            _ = try walletRepo.recordOfficialEnrollment(
                 offerId: offerId,
                 periodKey: periodKey,
-                state: .enrolled,
-                isUserAction: false,
                 sourceId: sourceId
             )
             return (true, false)
@@ -370,7 +368,7 @@ public final class PipelineOrchestrator: Sendable {
             return (false, false)
 
         case .queueAmbiguousPendingFact(let pending):
-            _ = try sourceRepo.recordPendingFact(sourceId: source.id, item: pending)
+            _ = try sourceRepo.queueCampaignFact(sourceId: source.id, item: pending)
             return (false, true)
 
         case .rejected:

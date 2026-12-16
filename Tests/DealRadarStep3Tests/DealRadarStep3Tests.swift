@@ -1,8 +1,6 @@
 import CloudKit
 import DealRadarCore
-import DealRadarMacEngine
 import Foundation
-import GRDB
 import Testing
 
 // MARK: - In-Memory Mock Notification Center Client
@@ -73,12 +71,13 @@ struct DealRadarStep3Tests {
             evidence: [OfferEvidence(sourceId: "s1", blockId: "B1", kind: .official, note: "官方条款", assetHash: "deadbeef", regionBBox: [0.1, 0.2, 0.3, 0.4], observedAt: "2026-12-01T00:00:00Z")],
             userNotes: "个人备注",
             aiSummaryMarkdown: "- 要点1",
-            followOverride: .following,
+            isDismissed: true,
             isFavorite: true,
             userFieldTs: ["user_notes": "2026-12-02T00:00:00Z"]
         )
         let decodedOffer = try #require(CloudKitRecordCodec.decodeOffer(from: CloudKitRecordCodec.encode(offer)))
         #expect(decodedOffer.id == offer.id)
+        #expect(decodedOffer.isDismissed && decodedOffer.isFavorite)
         #expect(decodedOffer.fitPredicate == offer.fitPredicate)
         #expect(decodedOffer.fitOverride == .eligible)
         #expect(decodedOffer.planningRules == offer.planningRules)
@@ -116,7 +115,7 @@ struct DealRadarStep3Tests {
         #expect(decodedEnt.airlineMetadata.qualifyingSegments?.minorUnits == 1250)
         #expect(decodedEnt.attachments.map(\.sha256) == ["cafebabe"])
 
-        let profile = UserProfileRecord(catalogInitialized: true, interestRules: [InterestRule(mode: .exclude, dimension: .issuer, value: "bob")], primaryReminderDevice: .iphone, quietStartHour: 22, quietEndHour: 7)
+        let profile = UserProfileRecord(catalogInitialized: true, primaryReminderDevice: .iphone, quietStartHour: 22, quietEndHour: 7)
         let decodedProfile = try #require(CloudKitRecordCodec.decodeUserProfile(from: CloudKitRecordCodec.encode(profile)))
         #expect(decodedProfile.quietStartHour == 22 && decodedProfile.quietEndHour == 7)
         #expect(decodedProfile.primaryReminderDevice == .iphone)
@@ -247,67 +246,5 @@ struct DealRadarStep3Tests {
         _ = try await reconciler.reconcile(device: .iphone, syncEnabled: true, now: now, horizonDays: 20, localTimeZone: tz)
         await reconciler.clearAllManagedReminders()
         #expect(mockCenter.allPendingIDs == ["system:unrelated"])
-    }
-
-    // MARK: - 4. SnapshotBackupManager 7-Day Rotation & Full-Replace Restore
-
-    @Test("SnapshotBackupManager rotates automatic snapshots to 7 and full-replace restores cleanly with safety copy & sync reset")
-    func testSnapshotBackupRotationAndFullReplaceRestore() throws {
-        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-backup-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tmpRoot) }
-
-        let liveURL = tmpRoot.appendingPathComponent("library.sqlite")
-        let liveContainer = try DatabaseContainer(databaseURL: liveURL)
-        let offerRepo = OfferRepository(container: liveContainer)
-        let backupMgr = try SnapshotBackupManager(libraryRoot: tmpRoot)
-
-        // Insert Offer 1 and take 9 automatic snapshots -> only latest 7 automatic snapshots remain
-        _ = try offerRepo.insertOffer(
-            OfferRecord(id: "o-snap-1", issuer: "招行", title: "快照前活动", benefit: "返50", category: .taskCampaign, ckSystemFields: Data("old-ck".utf8), syncDirty: false)
-        )
-        var firstKept: BackupSnapshotInfo?
-        let baseDate = try #require(ISO8601Timestamp.date(from: "2026-12-01T08:00:00Z"))
-        for day in 0..<9 {
-            let snap = try backupMgr.createAutomaticSnapshot(
-                from: liveContainer,
-                now: baseDate.addingTimeInterval(Double(day) * 86_400)
-            )
-            if day == 5 { firstKept = snap }
-        }
-        let listed = try backupMgr.listSnapshots()
-        #expect(listed.count == SnapshotBackupManager.automaticRetentionCount)
-        let targetSnap = try #require(firstKept)
-
-        // Mutate live DB AFTER snapshot (insert Offer 2)
-        _ = try offerRepo.insertOffer(
-            OfferRecord(id: "o-after-snap", issuer: "工行", title: "快照后新增", benefit: "减10", category: .directDiscount)
-        )
-        #expect(try offerRepo.fetchActiveOffers().count == 2)
-
-        // Full-replace restore into a brand-new empty root AND into liveURL with automatic pre-restore safety snapshot
-        let safety = try backupMgr.restoreFullReplace(from: targetSnap.url, to: liveURL, liveContainer: liveContainer)
-        #expect(safety != nil && safety?.isSafetySnapshot == true)
-
-        // Re-open restored DB: only Offer 1 exists, ck_system_fields cleared, sync_dirty = 1 for RewardsFilterZone reset!
-        let reopened = try DatabaseContainer(databaseURL: liveURL)
-        let reopenedOffers = try OfferRepository(container: reopened).fetchActiveOffers()
-        #expect(reopenedOffers.map(\.id) == ["o-snap-1"])
-        #expect(reopenedOffers[0].ckSystemFields == nil)
-        #expect(reopenedOffers[0].syncDirty == true)
-
-        // Restore into an empty directory works cleanly too
-        let emptyRootDB = tmpRoot.appendingPathComponent("empty-root/library.sqlite")
-        let emptySafety = try backupMgr.restoreFullReplace(from: targetSnap.url, to: emptyRootDB)
-        #expect(emptySafety == nil)
-        let freshDB = try DatabaseContainer(databaseURL: emptyRootDB)
-        #expect(try OfferRepository(container: freshDB).fetchActiveOffers().map(\.id) == ["o-snap-1"])
-
-        // Invalid SQLite file is deterministically rejected before touching live DB
-        let bogusURL = tmpRoot.appendingPathComponent("bogus.sqlite")
-        let bogusQ = try DatabaseQueue(path: bogusURL.path)
-        try bogusQ.write { db in try db.execute(sql: "CREATE TABLE dummy (id INT)") }
-        #expect(throws: SnapshotBackupError.self) {
-            try backupMgr.restoreFullReplace(from: bogusURL, to: emptyRootDB)
-        }
     }
 }

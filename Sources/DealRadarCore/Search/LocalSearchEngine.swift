@@ -5,7 +5,6 @@ public enum SearchTokenFilter: Hashable, Sendable {
     case issuer(String)
     case category(OfferCategory)
     case favoriteOnly
-    case followingOnly
     case fitStatus(FitStatus)
 }
 
@@ -64,10 +63,10 @@ public final class LocalSearchEngine: @unchecked Sendable {
     public func search(
         query: String,
         tokens: [SearchTokenFilter] = [],
-        interestRules: [InterestRule] = [],
+        scope: OfferScope = .global,
         holdings: [HoldingRecord] = [],
         catalogInitialized: Bool = false,
-        includeUnfollowed: Bool = true
+        includeIneligible: Bool = false
     ) -> [SearchHit] {
         let snapshot = lock.withLock { self.index }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -77,13 +76,11 @@ public final class LocalSearchEngine: @unchecked Sendable {
         for entry in snapshot {
             let offer = entry.offer
 
-            if !includeUnfollowed && !InterestEvaluator.isFollowing(offer: offer, rules: interestRules) {
-                continue
-            }
+            guard OfferVisibility.includes(offer, scope: scope, holdings: holdings, catalogInitialized: catalogInitialized,
+                                           includeIneligible: includeIneligible) else { continue }
             if !matchesTokenFilters(
-                offer: offer,
+                entry: entry,
                 tokens: tokens,
-                interestRules: interestRules,
                 holdings: holdings,
                 catalogInitialized: catalogInitialized
             ) {
@@ -174,7 +171,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
             pinyinInitials: py.initials,
             titleLower: titleSimple,
             issuerLower: issuerSimple,
-            entityKeySet: Set(offer.entityKeys.map { $0.lowercased() })
+            entityKeySet: OfferVisibility.providerKeys(for: offer)
         )
     }
 
@@ -262,26 +259,24 @@ public final class LocalSearchEngine: @unchecked Sendable {
     }
 
     private func matchesTokenFilters(
-        offer: OfferRecord,
+        entry: IndexedOffer,
         tokens: [SearchTokenFilter],
-        interestRules: [InterestRule],
         holdings: [HoldingRecord],
         catalogInitialized: Bool
     ) -> Bool {
+        let offer = entry.offer
         for token in tokens {
             switch token {
             case .issuer(let raw):
                 let canon = IssuerRegistry.canonicalName(for: raw)
                 let key = IssuerRegistry.canonicalKey(for: raw)
-                if offer.canonicalIssuer != canon && !offer.entityKeys.contains(key) {
+                if offer.canonicalIssuer != canon && !entry.entityKeySet.contains(key) {
                     return false
                 }
             case .category(let cat):
                 if offer.category != cat { return false }
             case .favoriteOnly:
                 if !offer.isFavorite { return false }
-            case .followingOnly:
-                if !InterestEvaluator.isFollowing(offer: offer, rules: interestRules) { return false }
             case .fitStatus(let expected):
                 let actual = FitEvaluator.evaluate(
                     offer: offer,

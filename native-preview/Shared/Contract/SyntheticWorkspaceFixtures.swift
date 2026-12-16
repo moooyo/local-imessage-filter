@@ -30,27 +30,29 @@ public enum SyntheticWorkspaceFixtures {
     }
 
     public enum EntitlementID {
-        public static let sharedLoungePool = "entitlement-cmb-lounge-pool"
-        public static let coffeeVoucherA = "entitlement-ccb-coffee-a"
-        public static let coffeeVoucherB = "entitlement-ccb-coffee-b"
-        public static let cathayMiles = "entitlement-cathay-miles"
-        public static let independentCinema = "entitlement-independent-cinema"
+        public static let sharedLoungePool = DeterministicUUID.entitlementID(originKey: "synthetic:cmb:lounge-pool:2026")
+        public static let coffeeVoucherA = DeterministicUUID.entitlementID(originKey: "synthetic:ccb:coffee-voucher:a")
+        public static let coffeeVoucherB = DeterministicUUID.entitlementID(originKey: "synthetic:ccb:coffee-voucher:b")
+        public static let cathayMiles = DeterministicUUID.entitlementID(originKey: "synthetic:cathay:miles")
+        public static let independentCinema = DeterministicUUID.entitlementID(originKey: "synthetic:independent:cinema")
+    }
+
+    public enum SourceID {
+        public static let sharedPoolUsage = "src-receipt-cmb-shared-pool-usage"
+        public static let winterEnrollment = "src-receipt-cmb-winter-enrollment"
     }
 
     public enum ReceiptID {
-        public static let sharedPoolUsage = "receipt-cmb-shared-pool-usage"
-        public static let winterEnrollment = "receipt-cmb-winter-enrollment"
-    }
-
-    public struct Snapshot: Sendable {
-        public var holdings: [HoldingRecord]
-        public var offers: [OfferRecord]
-        public var participations: [ParticipationRecord]
-        public var entitlements: [EntitlementRecord]
-        public var pendingReceipts: [SyntheticPendingReceipt]
-        public var offerMeta: [String: OfferDisplayMeta]
-        public var priorPeriodNotes: [String: PriorPeriodInlineNote]
-        public var trackingOrder: [String]
+        public static let sharedPoolUsage = EvidenceGuard.stableFactKey(
+            sourceId: SourceID.sharedPoolUsage,
+            anchor: "B1",
+            item: sharedPoolFact
+        )
+        public static let winterEnrollment = EvidenceGuard.stableFactKey(
+            sourceId: SourceID.winterEnrollment,
+            anchor: "B1",
+            item: winterEnrollmentFact
+        )
     }
 
     public struct OfferDisplayMeta: Hashable, Sendable {
@@ -62,32 +64,59 @@ public enum SyntheticWorkspaceFixtures {
         public let eligibilityExplanation: String
     }
 
-    public static func makeInitialSnapshot() -> Snapshot {
-        let holdings = makeHoldings()
-        let offers = makeOffers()
-        let participations = makeParticipations()
-        let entitlements = makeEntitlements()
-        let pendingReceipts = makePendingReceipts()
-        let meta = makeOfferMeta()
-        let priorNotes: [String: PriorPeriodInlineNote] = [
-            OfferID.trip: PriorPeriodInlineNote(
-                periodKey: "2026-11",
-                label: "上期（11 月期）· 2 次接送机资格",
-                statusText: "待发放 · 预计 12/25 前到账"
-            )
-        ]
+    public struct ReceiptDisplayMeta: Hashable, Sendable {
+        public let headline: String
+        public let receivedDisplay: String
+    }
 
-        return Snapshot(
-            holdings: holdings,
-            offers: offers,
-            participations: participations,
-            entitlements: entitlements,
-            pendingReceipts: pendingReceipts,
-            offerMeta: meta,
-            priorPeriodNotes: priorNotes,
-            // Most recently added tracked campaign first.
-            trackingOrder: [OfferID.market, OfferID.trip, OfferID.coffee]
+    public struct DisplayCatalog: Sendable {
+        public let offerMeta: [String: OfferDisplayMeta]
+        public let priorPeriodNotes: [String: PriorPeriodInlineNote]
+        public let receiptMeta: [String: ReceiptDisplayMeta]
+    }
+
+    public static func makeDisplayCatalog() -> DisplayCatalog {
+        DisplayCatalog(
+            offerMeta: makeOfferMeta(),
+            priorPeriodNotes: [
+                OfferID.trip: PriorPeriodInlineNote(
+                    periodKey: "2026-11",
+                    label: "上期（11 月期）· 2 次接送机资格",
+                    statusText: "待发放 · 预计 12/25 前到账"
+                )
+            ],
+            receiptMeta: [
+                ReceiptID.sharedPoolUsage: ReceiptDisplayMeta(
+                    headline: "招商银行 · 共享权益核销回执",
+                    receivedDisplay: "今天 09:15"
+                ),
+                ReceiptID.winterEnrollment: ReceiptDisplayMeta(
+                    headline: "招商银行 · 报名回执待归属",
+                    receivedDisplay: "今天 09:42"
+                ),
+            ]
         )
+    }
+
+    /// Seeds strictly synthetic records into an in-memory `DatabaseContainer` using real `DealRadarCore` commands.
+    public static func seed(
+        offerRepo: OfferRepository,
+        walletRepo: WalletRepository,
+        sourceRepo: SourceRepository
+    ) throws {
+        try walletRepo.updateUserProfile(catalogInitialized: true, now: "2026-12-01T00:00:00Z")
+
+        for holding in makeHoldings() {
+            try walletRepo.saveHolding(holding, now: "2026-12-01T00:00:00Z")
+        }
+        for offer in makeOffers() {
+            try offerRepo.insertOffer(offer)
+        }
+        try seedParticipations(into: walletRepo)
+        try walletRepo.grantEntitlements(makeEntitlements(), now: "2026-12-01T00:00:00Z")
+        for source in makePendingReceiptSources() {
+            try sourceRepo.captureSource(source, now: source.receivedAt)
+        }
     }
 
     // MARK: - Holdings
@@ -504,68 +533,90 @@ public enum SyntheticWorkspaceFixtures {
 
     // MARK: - Participations
 
-    private static func makeParticipations() -> [ParticipationRecord] {
-        [
-            // Open manual tracked occurrence ready for in-place confirmation ("记录本期报名").
-            ParticipationRecord(
-                offerId: OfferID.market,
-                periodKey: "2026-12-18",
-                subjectHoldingId: HoldingID.bocomPlatinum,
-                enrollmentState: .notEnrolled,
-                trackingEnabled: true,
-                reminderLevel: .mustGrab,
-                createdAt: "2026-12-18T01:30:00Z"
+    private static func seedParticipations(into walletRepo: WalletRepository) throws {
+        // Seed oldest -> newest so `offer.trackedAt` reflects newest-added first: [market, trip, coffee].
+        try walletRepo.enableTrackingAndReminders(
+            offerId: OfferID.coffee,
+            periodKey: "2026-12",
+            subjectHoldingId: HoldingID.ccbDragon,
+            reminderLevel: .normal,
+            now: "2026-12-15T03:00:00Z"
+        )
+        try walletRepo.confirmEnrollment(
+            offerId: OfferID.coffee,
+            periodKey: "2026-12",
+            subjectHoldingId: HoldingID.ccbDragon,
+            state: .enrolled,
+            now: "2026-12-15T03:01:00Z"
+        )
+        try walletRepo.recordProgressSnapshot(
+            offerId: OfferID.coffee,
+            periodKey: "2026-12",
+            subjectHoldingId: HoldingID.ccbDragon,
+            snapshot: ProgressSnapshot(
+                id: "prog-coffee-achieved",
+                label: "已达标 · 待领取 ¥25 咖啡券",
+                isAchieved: true,
+                cutoffDate: CivilDate(year: 2026, month: 12, day: 17),
+                origin: .official,
+                createdAt: "2026-12-17T09:00:00Z"
             ),
-            // Enrolled monthly challenge with progress snapshots.
-            ParticipationRecord(
-                offerId: OfferID.trip,
-                periodKey: "2026-12",
-                subjectHoldingId: HoldingID.cmbClassic,
-                enrollmentState: .enrolled,
-                trackingEnabled: true,
-                reminderLevel: .normal,
-                logs: [
-                    ProgressSnapshot(
-                        id: "prog-trip-official-1",
-                        label: "官方进度 · 已完成 1 / 5 笔",
-                        value: ScaledQuantity(minorUnits: 100, unit: .count),
-                        cutoffDate: CivilDate(year: 2026, month: 12, day: 12),
-                        origin: .official,
-                        createdAt: "2026-12-12T10:00:00Z"
-                    ),
-                    ProgressSnapshot(
-                        id: "prog-trip-manual-2",
-                        label: "手动记录 · 已完成 2 / 5 笔",
-                        value: ScaledQuantity(minorUnits: 200, unit: .count),
-                        cutoffDate: CivilDate(year: 2026, month: 12, day: 17),
-                        isManualOverride: true,
-                        origin: .manualMac,
-                        createdAt: "2026-12-17T14:20:00Z"
-                    ),
-                ],
-                createdAt: "2026-12-17T04:00:00Z"
+            now: "2026-12-17T09:00:00Z"
+        )
+
+        try walletRepo.enableTrackingAndReminders(
+            offerId: OfferID.trip,
+            periodKey: "2026-12",
+            subjectHoldingId: HoldingID.cmbClassic,
+            reminderLevel: .normal,
+            now: "2026-12-17T04:00:00Z"
+        )
+        try walletRepo.confirmEnrollment(
+            offerId: OfferID.trip,
+            periodKey: "2026-12",
+            subjectHoldingId: HoldingID.cmbClassic,
+            state: .enrolled,
+            now: "2026-12-17T04:01:00Z"
+        )
+        let tripAfterOfficial = try walletRepo.recordProgressSnapshot(
+            offerId: OfferID.trip,
+            periodKey: "2026-12",
+            subjectHoldingId: HoldingID.cmbClassic,
+            snapshot: ProgressSnapshot(
+                id: "prog-trip-official-1",
+                label: "官方进度 · 已完成 1 / 5 笔",
+                value: ScaledQuantity(minorUnits: 100, unit: .count),
+                cutoffDate: CivilDate(year: 2026, month: 12, day: 12),
+                origin: .official,
+                createdAt: "2026-12-12T10:00:00Z"
             ),
-            // Claimable tracked offer.
-            ParticipationRecord(
-                offerId: OfferID.coffee,
-                periodKey: "2026-12",
-                subjectHoldingId: HoldingID.ccbDragon,
-                enrollmentState: .enrolled,
-                trackingEnabled: true,
-                reminderLevel: .normal,
-                logs: [
-                    ProgressSnapshot(
-                        id: "prog-coffee-achieved",
-                        label: "已达标 · 待领取 ¥25 咖啡券",
-                        isAchieved: true,
-                        cutoffDate: CivilDate(year: 2026, month: 12, day: 17),
-                        origin: .official,
-                        createdAt: "2026-12-17T09:00:00Z"
-                    )
-                ],
-                createdAt: "2026-12-15T03:00:00Z"
+            now: "2026-12-12T10:00:00Z"
+        )
+        try walletRepo.recordProgressSnapshot(
+            offerId: OfferID.trip,
+            periodKey: "2026-12",
+            subjectHoldingId: HoldingID.cmbClassic,
+            snapshot: ProgressSnapshot(
+                id: "prog-trip-manual-2",
+                label: "手动记录 · 已完成 2 / 5 笔",
+                value: ScaledQuantity(minorUnits: 200, unit: .count),
+                cutoffDate: CivilDate(year: 2026, month: 12, day: 17),
+                isManualOverride: true,
+                origin: .manualMac,
+                createdAt: "2026-12-17T14:20:00Z"
             ),
-        ]
+            basedOn: tripAfterOfficial,
+            now: "2026-12-17T14:20:00Z"
+        )
+
+        // Open manual tracked occurrence ready for in-place confirmation ("记录本期报名").
+        try walletRepo.enableTrackingAndReminders(
+            offerId: OfferID.market,
+            periodKey: "2026-12-18",
+            subjectHoldingId: HoldingID.bocomPlatinum,
+            reminderLevel: .mustGrab,
+            now: "2026-12-18T01:30:00Z"
+        )
     }
 
     // MARK: - Entitlements (Unified Wallet)
@@ -700,59 +751,77 @@ public enum SyntheticWorkspaceFixtures {
 
     // MARK: - Mac-Only Synthetic Pending Receipts
 
-    private static func makePendingReceipts() -> [SyntheticPendingReceipt] {
-        let sharedPoolFact = FactReadItem(
-            src: "B1",
-            category: .usage,
-            polarity: .confirmed,
-            issuer: "招商银行",
-            campaignName: "龙腾贵宾厅",
-            summary: "名下两卡共享贵宾厅核销 0.5 点（未注明具体卡尾号）",
-            amount: 0.5,
-            unit: .points,
-            cutoffDate: "2026-12-18"
-        )
+    private static let sharedPoolFact = FactReadItem(
+        src: "B1",
+        category: .usage,
+        polarity: .confirmed,
+        issuer: "招商银行",
+        campaignName: "龙腾贵宾厅",
+        summary: "名下两卡共享贵宾厅已核销 0.5 点（未注明具体卡尾号）",
+        amount: 0.5,
+        unit: .points,
+        cutoffDate: "2026-12-18"
+    )
+
+    private static let winterEnrollmentFact = FactReadItem(
+        src: "B1",
+        category: .enrollment,
+        polarity: .confirmed,
+        issuer: "招商银行",
+        campaignName: "12 月冬日加赠",
+        summary: "已成功报名 12 月冬日加赠活动（未注明餐饮或出行挑战）",
+        period: "2026-12"
+    )
+
+    private static func makePendingReceiptSources() -> [SourceRecord] {
+        let sharedPoolRawText = "【招商银行】您名下贵宾厅权益于 12 月 18 日 09:15 已核销 0.5 点。因名下多张白金卡共享同一点数池，请确认是否记入「龙腾贵宾厅（两卡共享）」。"
         let sharedPoolPending = PendingFactItem(
             id: ReceiptID.sharedPoolUsage,
             fact: sharedPoolFact,
             candidateOfferIds: [],
+            candidateEntitlementIds: [EntitlementID.sharedLoungePool],
             createdAt: "2026-12-18T01:15:00Z"
         )
 
-        let enrollFact = FactReadItem(
-            src: "B1",
-            category: .enrollment,
-            polarity: .confirmed,
-            issuer: "招商银行",
-            campaignName: "12 月冬日加赠",
-            summary: "已成功报名 12 月冬日加赠活动（未注明餐饮或出行挑战）",
-            period: "2026-12"
-        )
+        let enrollRawText = "【招商银行】您已成功报名 12 月冬日加赠活动。回执未注明具体挑战类别，请选择实际报名的活动。"
         let enrollPending = PendingFactItem(
             id: ReceiptID.winterEnrollment,
-            fact: enrollFact,
+            fact: winterEnrollmentFact,
             candidateOfferIds: [OfferID.winterDining, OfferID.winterTravel],
+            candidateEntitlementIds: [],
             createdAt: "2026-12-18T01:42:00Z"
         )
 
         return [
-            SyntheticPendingReceipt(
-                pendingFact: sharedPoolPending,
-                headline: "招商银行 · 共享权益核销回执",
-                rawExcerpt: "【招商银行】您名下贵宾厅权益于 12 月 18 日 09:15 核销 0.5 点。因名下多张白金卡共享同一点数池，请确认是否记入「龙腾贵宾厅（两卡共享）」。",
-                receivedDisplay: "今天 09:15",
-                targetKind: .sharedPoolUsage(
-                    entitlementId: EntitlementID.sharedLoungePool,
-                    deltaMinorUnits: 50,
-                    unit: .points
-                )
+            SourceRecord(
+                id: SourceID.sharedPoolUsage,
+                kind: .messages,
+                streamKey: "synthetic:messages",
+                upstreamId: "synthetic-pool-receipt-1",
+                receivedAt: "2026-12-18T01:15:00Z",
+                sourceTimezone: "Asia/Shanghai",
+                discoverStatus: .done,
+                factStatus: .done,
+                rawText: sharedPoolRawText,
+                blocks: [SourceBlock(id: "B1", author: "招商银行", text: sharedPoolRawText)],
+                pendingFacts: [sharedPoolPending],
+                createdAt: "2026-12-18T01:15:00Z",
+                updatedAt: "2026-12-18T01:15:00Z"
             ),
-            SyntheticPendingReceipt(
-                pendingFact: enrollPending,
-                headline: "招商银行 · 报名回执待归属",
-                rawExcerpt: "【招商银行】您已成功报名 12 月冬日加赠活动。回执未注明具体挑战类别，请选择实际报名的活动。",
-                receivedDisplay: "今天 09:42",
-                targetKind: .enrollmentCandidates(offerIds: [OfferID.winterDining, OfferID.winterTravel])
+            SourceRecord(
+                id: SourceID.winterEnrollment,
+                kind: .messages,
+                streamKey: "synthetic:messages",
+                upstreamId: "synthetic-enroll-receipt-1",
+                receivedAt: "2026-12-18T01:42:00Z",
+                sourceTimezone: "Asia/Shanghai",
+                discoverStatus: .done,
+                factStatus: .done,
+                rawText: enrollRawText,
+                blocks: [SourceBlock(id: "B1", author: "招商银行", text: enrollRawText)],
+                pendingFacts: [enrollPending],
+                createdAt: "2026-12-18T01:42:00Z",
+                updatedAt: "2026-12-18T01:42:00Z"
             ),
         ]
     }

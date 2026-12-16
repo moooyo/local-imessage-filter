@@ -245,7 +245,7 @@ struct ReceiptAcceptanceFixesTests {
         #expect(BalanceCalculator.remainingBalance(from: try #require(try reopenedWallet.fetchEntitlement(id: "pool-b")).logs)?.minorUnits == 400)
 
         // Explicit user reprocess clears the dismissal and re-evaluates against current pools
-        let reprocessed = try reopenedReceipts.ingestEntitlementReceipt(usageFact, sourceId: src.id, reprocessDismissed: true)
+        let reprocessed = try reopenedReceipts.reprocessDismissedReceipt(usageFact, sourceId: src.id)
         guard case .applied(let applied) = reprocessed else {
             Issue.record("Expected explicit reprocessDismissed to apply onto sole remaining pool-a, got \(reprocessed)")
             return

@@ -27,7 +27,6 @@ struct DealRadarCoreKernelTests {
             periodKey: "2026-12",
             subjectHoldingId: nil,
             state: .enrolled,
-            isUserAction: true,
             now: "2026-12-10T09:00:00Z"
         )
         _ = try iosWallet.recordPeriodQuotaUse(
@@ -38,12 +37,10 @@ struct DealRadarCoreKernelTests {
         )
 
         // Mac simultaneously receives official SMS enrollment & progress
-        let macPart = try macWallet.confirmEnrollment(
+        let macPart = try macWallet.recordOfficialEnrollment(
             offerId: offerId,
             periodKey: "2026-12",
             subjectHoldingId: nil,
-            state: .enrolled,
-            isUserAction: false,
             sourceId: "src-sms-1",
             now: "2026-12-10T09:02:00Z"
         )
@@ -335,7 +332,7 @@ struct DealRadarCoreKernelTests {
                 publishedAt: "2026-12-02T10:00:00Z"
             )
         )
-        _ = try walletRepo.confirmEnrollment(offerId: offerB.id, periodKey: "2026-12", isUserAction: true)
+        _ = try walletRepo.confirmEnrollment(offerId: offerB.id, periodKey: "2026-12")
 
         // Flat merge B -> A
         let merged = try offerRepo.mergeOffers(sourceOfferId: offerB.id, into: offerA.id)
@@ -422,7 +419,7 @@ struct DealRadarCoreKernelTests {
         let offer = try offerRepo.insertOffer(
             OfferRecord(id: "offer-dec", issuer: "星海银行", title: "12月消费达标礼", benefit: "送2张25元券", category: .taskCampaign)
         )
-        _ = try walletRepo.confirmEnrollment(offerId: offer.id, periodKey: "2026-12", isUserAction: true)
+        _ = try walletRepo.confirmEnrollment(offerId: offer.id, periodKey: "2026-12")
 
         let src = SourceRecord(
             id: "sms-jan-grant",
@@ -565,10 +562,10 @@ struct DealRadarCoreKernelTests {
         }
     }
 
-    // MARK: - 11. FitEvaluator (Flat DNF + Kleene 3-Valued + fit_override) & InterestEvaluator
+    // MARK: - 11. FitEvaluator (Flat DNF + Kleene 3-Valued + fit_override) & OfferVisibility
 
-    @Test("FitEvaluator prevents cross-card splicing, honors catalog_initialized & fit_override; InterestEvaluator is dynamic")
-    func testFitAndInterestEvaluators() {
+    @Test("FitEvaluator prevents cross-card splicing, honors catalog_initialized & fit_override; OfferVisibility is dynamic")
+    func testFitAndVisibility() {
         let holdings = [
             HoldingRecord(kind: .card, institution: "招行", name: "经典白", network: .unionpay, tier: .platinum, cardType: .credit, region: "北京"),
             HoldingRecord(kind: .card, institution: "建行", name: "龙卡全球支付", network: .visa, tier: .gold, cardType: .credit, region: "北京"),
@@ -592,11 +589,9 @@ struct DealRadarCoreKernelTests {
         offer.fitOverride = .eligible
         #expect(FitEvaluator.evaluate(offer: offer, holdings: holdings, catalogInitialized: true) == .eligible)
 
-        // Dynamic InterestEvaluator
-        let rules = [InterestRule(mode: .exclude, dimension: .issuer, value: "cmb")]
-        #expect(InterestEvaluator.isFollowing(offer: offer, rules: rules) == false)
-        offer.followOverride = .following
-        #expect(InterestEvaluator.isFollowing(offer: offer, rules: rules) == true)
+        #expect(OfferVisibility.includes(offer, scope: .discovery, holdings: holdings, catalogInitialized: true))
+        offer.isDismissed = true
+        #expect(!OfferVisibility.includes(offer, scope: .discovery, holdings: holdings, catalogInitialized: true))
     }
 
     // MARK: - 12. EntryNormalizer URL Dedup & Primary Ordering
@@ -718,9 +713,9 @@ struct DealRadarCoreKernelTests {
             fact: FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招行", campaignName: "消费礼", summary: "已报名"),
             candidateOfferIds: ["o1", "o2"]
         )
-        _ = try srcRepo.recordPendingFact(sourceId: "s-retry", item: pendingItem)
+        _ = try srcRepo.queueCampaignFact(sourceId: "s-retry", item: pendingItem)
         #expect(try srcRepo.fetchSourcesWithPendingFacts().count == 1)
-        let removed = try srcRepo.removePendingFact(sourceId: "s-retry", pendingFactId: "pf-1")
+        let removed = try srcRepo.removeCampaignFact(sourceId: "s-retry", pendingFactId: "pf-1")
         #expect(removed.id == "pf-1")
         #expect(try srcRepo.fetchSourcesWithPendingFacts().isEmpty)
     }

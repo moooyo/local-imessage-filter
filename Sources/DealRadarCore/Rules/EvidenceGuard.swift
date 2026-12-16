@@ -159,6 +159,33 @@ public enum EvidenceGuard {
         }
     }
 
+    /// Routes an already-validated `.usage` or `.balanceCheckpoint` log entry against candidate allowance pools.
+    static func routeValidatedEntitlementLog(
+        for item: FactReadItem,
+        source: SourceRecord,
+        anchor: String,
+        entry: EntitlementLogEntry,
+        candidateEntitlements: [EntitlementRecord],
+        holdings: [HoldingRecord] = []
+    ) -> GuardedFactDecision {
+        let matched = resolveAllowancePoolCandidates(
+            for: item, source: source, anchor: anchor,
+            candidateEntitlements: candidateEntitlements, holdings: holdings
+        )
+        guard !matched.isEmpty else { return .rejected(reason: "no_matching_allowance_pool") }
+        if matched.count == 1 {
+            return .appendTargetedEntitlementLog(entitlementId: matched[0].id, entry: entry)
+        }
+        return .queueAmbiguousPendingFact(
+            PendingFactItem(
+                id: entry.originKey ?? stableFactKey(sourceId: source.id, anchor: anchor, item: item),
+                fact: item,
+                candidateEntitlementIds: matched.map(\.id),
+                createdAt: source.receivedAt
+            )
+        )
+    }
+
     /// Validates a single 15-field `FactReadItem` against source authority, explicit-campaign gating,
     /// airline mileage boundaries, category-enforced arithmetic sign, negation/future-expectation safety,
     /// future-cutoff clamping, anchor integrity, and ambiguous multi-candidate (offer or pool) routing.
@@ -172,43 +199,25 @@ public enum EvidenceGuard {
         holdings: [HoldingRecord] = []
     ) -> GuardedFactDecision {
         // 1. Anchor integrity check: src must match a host-assigned block or QR anchor on `source`.
-        let validBlockIds = Set(source.blocks.map(\.id))
-        let validQRIds = Set(source.visionCodes.map(\.id))
         let anchor = item.src.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !anchor.isEmpty, (validBlockIds.contains(anchor) || validQRIds.contains(anchor)) else {
+        let matchedBlock = source.blocks.first(where: { $0.id == anchor })
+        guard !anchor.isEmpty,
+              matchedBlock != nil || source.visionCodes.contains(where: { $0.id == anchor }) else {
             return .rejected(reason: "invalid_anchor:\(anchor)")
         }
 
         // 2. Source authority: wx_group may ONLY emit attributed community reports, never personal confirmed mutations.
-        if source.kind == .wxGroup {
-            if item.category == .communityReport || item.polarity == .attributedOther {
-                let speaker = source.blocks.first(where: { $0.id == anchor })?.author ?? source.senderId
-                let evidence = OfferEvidence(
-                    sourceId: source.id,
-                    blockId: anchor,
-                    kind: .community,
-                    speaker: speaker,
-                    note: item.summary,
-                    observedAt: source.receivedAt
-                )
-                return .appendCommunityEvidence(evidence)
-            }
-            return .rejected(reason: "wx_group_personal_mutation_blocked")
-        }
-
-        // Community report from non-group sources (if ever emitted)
         if item.category == .communityReport || item.polarity == .attributedOther {
-            let speaker = source.blocks.first(where: { $0.id == anchor })?.author
+            let speaker = source.kind == .wxGroup ? (matchedBlock?.author ?? source.senderId) : matchedBlock?.author
             return .appendCommunityEvidence(
                 OfferEvidence(
-                    sourceId: source.id,
-                    blockId: anchor,
-                    kind: .community,
-                    speaker: speaker,
-                    note: item.summary,
-                    observedAt: source.receivedAt
+                    sourceId: source.id, blockId: anchor, kind: .community,
+                    speaker: speaker, note: item.summary, observedAt: source.receivedAt
                 )
             )
+        }
+        if source.kind == .wxGroup {
+            return .rejected(reason: "wx_group_personal_mutation_blocked")
         }
 
         // 3. Negation & failure safety: negatedOrFailed can never confirm enrollment, achieve goals, or grant/debit.
@@ -225,7 +234,7 @@ public enum EvidenceGuard {
 
         // 5. Reservation vs. usage check: reservations, redemption codes, future instructions,
         //    negated usage clauses, and rating invites never debit logs_json unless completed usage is proven in source text.
-        let blockText = source.blocks.first(where: { $0.id == anchor })?.text ?? source.rawText
+        let blockText = matchedBlock?.text ?? source.rawText
         if item.category == .usage,
            (reservationOrNonUsageIndicators.contains(where: { blockText.contains($0) })
                 || reservationSummaryIndicators.contains(where: { item.summary.contains($0) })),
@@ -233,11 +242,7 @@ public enum EvidenceGuard {
             return .rejected(reason: "service_reservation_not_usage")
         }
 
-        let sourceDate = ISO8601Timestamp.civilDate(from: source.receivedAt, timeZoneIdentifier: source.sourceTimezone)
-        let clampedCutoff = clampFutureCutoff(rawCutoff: item.cutoffDate, receivedDate: sourceDate)
-        let resolvedPeriod = resolvePeriodKey(explicitPeriod: item.period, receivedDate: sourceDate)
         let stableKey = stableFactKey(sourceId: source.id, anchor: anchor, item: item)
-        let sortedOfferIds = Array(Set(matchedOfferIds)).sorted()
 
         // 6. Campaign-bound mutations: enrollment, progress, achievement require explicit `campaignName != nil` and confirmed polarity.
         switch item.category {
@@ -249,6 +254,7 @@ public enum EvidenceGuard {
             guard item.polarity == .confirmed else {
                 return .rejected(reason: "\(item.category.rawValue)_not_confirmed")
             }
+            let sortedOfferIds = Array(Set(matchedOfferIds)).sorted()
             if sortedOfferIds.count > 1 {
                 return .queueAmbiguousPendingFact(
                     PendingFactItem(
@@ -262,12 +268,13 @@ public enum EvidenceGuard {
             guard let offerId = sortedOfferIds.first ?? targetOffer?.id else {
                 return .rejected(reason: "no_matched_campaign_offer")
             }
-            if let offer = targetOffer, offer.followOverride == .ignored {
-                return .rejected(reason: "permanently_ignored_offer")
-            }
             if let existing = existingParticipation, existing.enrollmentState == .stopped {
                 return .rejected(reason: "explicitly_stopped_participation")
             }
+
+            let sourceDate = ISO8601Timestamp.civilDate(from: source.receivedAt, timeZoneIdentifier: source.sourceTimezone)
+            let clampedCutoff = clampFutureCutoff(rawCutoff: item.cutoffDate, receivedDate: sourceDate)
+            let resolvedPeriod = resolvePeriodKey(explicitPeriod: item.period, receivedDate: sourceDate)
 
             if item.category == .enrollment {
                 return .confirmEnrollment(offerId: offerId, periodKey: resolvedPeriod, originKey: stableKey, sourceId: source.id)
@@ -302,6 +309,7 @@ public enum EvidenceGuard {
             if (item.category == .awardDelivered || item.category == .claimUnlocked) && item.polarity != .confirmed {
                 return .rejected(reason: "\(item.category.rawValue)_requires_confirmed_polarity")
             }
+            let sortedOfferIds = Array(Set(matchedOfferIds)).sorted()
             if sortedOfferIds.count > 1 {
                 return .queueAmbiguousPendingFact(
                     PendingFactItem(
@@ -313,76 +321,46 @@ public enum EvidenceGuard {
                 )
             }
             let linkedOfferId = sortedOfferIds.first ?? targetOffer?.id
-            let targetState: EntitlementState
-            let family: WalletFamily
-            switch item.category {
-            case .awardPromised:
-                targetState = .promised
-                family = .voucherInstance
-            case .claimUnlocked:
-                targetState = .claimable
-                family = .recurringClaimRight
-            case .awardDelivered:
-                targetState = .available
-                family = .voucherInstance
-            default:
-                targetState = .available
-                family = .voucherInstance
+            let (targetState, family): (EntitlementState, WalletFamily) = switch item.category {
+            case .awardPromised: (.promised, .voucherInstance)
+            case .claimUnlocked: (.claimable, .recurringClaimRight)
+            default: (.available, .voucherInstance)
             }
 
             let batchId = "\(source.id):\(anchor)"
             let count = max(1, item.quantity ?? 1)
-            let valueDisplay: String
-            if let amount = item.amount, amount.isFinite, let unit = item.unit {
-                valueDisplay = ScaledQuantity(double: abs(amount), unit: unit).formattedString
+            let valueDisplay = if let amount = item.amount, amount.isFinite, let unit = item.unit {
+                ScaledQuantity(double: abs(amount), unit: unit).formattedString
             } else {
-                valueDisplay = item.summary
+                item.summary
             }
 
-            var records: [EntitlementRecord] = []
-            if let code = item.credentialCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
-                let originKey = "\(source.id):\(anchor):grant:\(code)"
-                records.append(
-                    EntitlementRecord(
-                        originKey: originKey,
-                        family: family,
-                        issuer: item.issuer,
-                        title: item.campaignName ?? item.summary,
-                        valueDisplay: valueDisplay,
-                        credentialCode: code,
-                        linkedOfferId: linkedOfferId,
-                        periodKey: item.period,
-                        issuanceBatchId: batchId,
-                        expiresAt: item.expiresAt,
-                        state: targetState,
-                        sourceIds: [source.id],
-                        createdAt: source.receivedAt,
-                        systemUpdatedAt: source.receivedAt
-                    )
-                )
+            let trimmedCode = item.credentialCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let code = trimmedCode.flatMap { $0.isEmpty ? nil : $0 }
+            let originKeys: [String]
+            if let code {
+                originKeys = ["\(source.id):\(anchor):grant:\(code)"]
             } else {
                 let fingerprint = factFingerprint(item)
-                for slot in 0..<count {
-                    let originKey = "\(source.id):\(anchor):grant:\(fingerprint):\(slot)"
-                    records.append(
-                        EntitlementRecord(
-                            originKey: originKey,
-                            family: family,
-                            issuer: item.issuer,
-                            title: item.campaignName ?? item.summary,
-                            valueDisplay: valueDisplay,
-                            credentialCode: nil,
-                            linkedOfferId: linkedOfferId,
-                            periodKey: item.period,
-                            issuanceBatchId: batchId,
-                            expiresAt: item.expiresAt,
-                            state: targetState,
-                            sourceIds: [source.id],
-                            createdAt: source.receivedAt,
-                            systemUpdatedAt: source.receivedAt
-                        )
-                    )
-                }
+                originKeys = (0..<count).map { "\(source.id):\(anchor):grant:\(fingerprint):\($0)" }
+            }
+            let records = originKeys.map { originKey in
+                EntitlementRecord(
+                    originKey: originKey,
+                    family: family,
+                    issuer: item.issuer,
+                    title: item.campaignName ?? item.summary,
+                    valueDisplay: valueDisplay,
+                    credentialCode: code,
+                    linkedOfferId: linkedOfferId,
+                    periodKey: item.period,
+                    issuanceBatchId: batchId,
+                    expiresAt: item.expiresAt,
+                    state: targetState,
+                    sourceIds: [source.id],
+                    createdAt: source.receivedAt,
+                    systemUpdatedAt: source.receivedAt
+                )
             }
             return .grantEntitlements(records: records)
 
@@ -425,27 +403,13 @@ public enum EvidenceGuard {
             let canonicalIssuer = IssuerRegistry.canonicalName(for: item.issuer)
 
             if let candidateEntitlements {
-                let matchedPools = resolveAllowancePoolCandidates(
+                return routeValidatedEntitlementLog(
                     for: item,
                     source: source,
                     anchor: anchor,
+                    entry: entry,
                     candidateEntitlements: candidateEntitlements,
                     holdings: holdings
-                )
-                if matchedPools.isEmpty {
-                    return .rejected(reason: "no_matching_allowance_pool")
-                }
-                if matchedPools.count == 1 {
-                    return .appendTargetedEntitlementLog(entitlementId: matchedPools[0].id, entry: entry)
-                }
-                return .queueAmbiguousPendingFact(
-                    PendingFactItem(
-                        id: stableKey,
-                        fact: item,
-                        candidateOfferIds: [],
-                        candidateEntitlementIds: matchedPools.map(\.id),
-                        createdAt: source.receivedAt
-                    )
                 )
             }
 

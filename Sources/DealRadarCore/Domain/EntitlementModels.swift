@@ -72,7 +72,7 @@ public struct EntitlementLogEntry: Codable, Hashable, Sendable {
         self.deletedAt = deletedAt
     }
 
-    static func chronological(_ a: Self, _ b: Self) -> Bool {
+    public static func chronological(_ a: Self, _ b: Self) -> Bool {
         let left = FieldClock.key(a.effectiveAt), right = FieldClock.key(b.effectiveAt)
         if left != right { return left < right }
         let created = FieldClock.key(a.createdAt), other = FieldClock.key(b.createdAt)

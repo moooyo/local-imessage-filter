@@ -4,21 +4,13 @@ import Testing
 
 private final class InMemoryNotificationCenter: NotificationCenterClient, @unchecked Sendable {
     private let lock = NSLock()
-    private var scheduled: [String: (snapshot: PendingNotificationSnapshot, reminder: ScheduledReminder)] = [:]
+    private var scheduled: [String: (snapshot: PendingNotificationSnapshot, reminder: ScheduledReminder?)] = [:]
     private(set) var removedIDs: [String] = []
 
     func seed(_ items: [PendingNotificationSnapshot]) {
         lock.withLock {
             for item in items {
-                let dummy = ScheduledReminder(
-                    stableID: item.identifier,
-                    kind: .walletExpiry,
-                    targetRecordID: "",
-                    title: item.title,
-                    body: item.body,
-                    fireDate: item.fireDate ?? Date()
-                )
-                scheduled[item.identifier] = (item, dummy)
+                scheduled[item.identifier] = (item, nil)
             }
         }
     }
@@ -992,5 +984,65 @@ struct EventIdentityAndPlanningTests {
         )
         #expect(pendingFitSummary.badgeCount == 1)
         #expect(pendingFitSummary.items.first?.requiresFitVerification == true)
+    }
+
+    // MARK: - 9. Reminder Routing Derived From Event Identity
+
+    @Test("ScheduledReminder derives routing and stable ID from required ActionEventIdentity + offset and rejects contradictions")
+    func testReminderRoutingDerivedFromEventIdentity() throws {
+        let fireDate = try #require(ISO8601Timestamp.date(from: "2026-12-18T01:50:00Z"))
+
+        let occ = OccurrenceIdentity(
+            participationID: "part-route", offerID: "offer-a", periodKey: "2026-12",
+            kind: .timedDrop, slotKey: "2026-12-18@10:00"
+        )
+        let occReminder = try #require(ScheduledReminder(
+            eventIdentity: .trackedOccurrence(occ), offsetLabel: "10m",
+            title: "CMB · Drop", body: "Opening soon", fireDate: fireDate,
+            isMustGrab: true, governingTimeZoneID: "Asia/Shanghai"
+        ))
+        #expect(occReminder.stableID == "\(occ.stableID):10m")
+        #expect(occReminder.kind == .timedDrop)
+        #expect(occReminder.targetRecordID == "offer-a")
+        #expect(occReminder.periodKey == "2026-12")
+        #expect(occReminder.occurrenceStateKey == occ.stateKey)
+        #expect(occReminder.routingUserInfo == [
+            "kind": "timed_drop", "targetRecordID": "offer-a", "eventStableID": occ.stableID,
+            "periodKey": "2026-12", "occurrenceStateKey": occ.stateKey, "governingTimeZoneID": "Asia/Shanghai",
+        ])
+
+        // Non-payout rejects payoutPeriodKey; non-drop rejects isMustGrab; pendingFact and blank offset rejected
+        #expect(ScheduledReminder(eventIdentity: .trackedOccurrence(occ), offsetLabel: "10m", title: "T", body: "B", fireDate: fireDate, payoutPeriodKey: "2027-01") == nil)
+        let enrollOcc = OccurrenceIdentity(participationID: "part-route", offerID: "offer-a", periodKey: "2026-12", kind: .enrollmentWindow, slotKey: "2026-12-20")
+        #expect(ScheduledReminder(eventIdentity: .trackedOccurrence(enrollOcc), offsetLabel: "1d", title: "T", body: "B", fireDate: fireDate)?.kind == .trackedDeadline)
+        #expect(ScheduledReminder(eventIdentity: .trackedOccurrence(enrollOcc), offsetLabel: "1d", title: "T", body: "B", fireDate: fireDate, isMustGrab: true) == nil)
+        #expect(ScheduledReminder(eventIdentity: .walletExpiry(entitlementID: "ent-1"), offsetLabel: "7d", title: "T", body: "B", fireDate: fireDate, isMustGrab: true) == nil)
+        #expect(ScheduledReminder(eventIdentity: .pendingFactConfirmation(sourceID: "s1", pendingFactID: "p1"), offsetLabel: "at", title: "T", body: "B", fireDate: fireDate) == nil)
+        #expect(ScheduledReminder(eventIdentity: .walletExpiry(entitlementID: "ent-1"), offsetLabel: "   ", title: "T", body: "B", fireDate: fireDate) == nil)
+
+        // Airline validity 7d + 1d remain distinct requests with derived fields
+        let airID = AirlineEventIdentity(entitlementID: "air-ca", localDate: CivilDate(year: 2026, month: 12, day: 25), kind: .redeemableExpiry, batchID: "b1")
+        let air7d = try #require(ScheduledReminder(eventIdentity: .airlineValidity(airID), offsetLabel: "7d", title: "Air", body: "7d", fireDate: fireDate, governingTimeZoneID: "Asia/Shanghai"))
+        let air1d = try #require(ScheduledReminder(eventIdentity: .airlineValidity(airID), offsetLabel: "1d", title: "Air", body: "1d", fireDate: fireDate.addingTimeInterval(6 * 86_400), governingTimeZoneID: "Asia/Shanghai"))
+        #expect(air7d.stableID == "\(airID.stableID):7d" && air1d.stableID == "\(airID.stableID):1d")
+        #expect(air7d.routingUserInfo == [
+            "kind": "airline_validity", "targetRecordID": "air-ca", "eventStableID": airID.stableID,
+            "airlineLocalDate": "2026-12-25", "airlineEventKind": "redeemable_expiry", "governingTimeZoneID": "Asia/Shanghai",
+        ])
+        #expect(ScheduledReminder(eventIdentity: .airlineValidity(airID), offsetLabel: "7d", title: "Air", body: "7d", fireDate: fireDate, payoutPeriodKey: "2026-12") == nil)
+
+        // Overdue payout preserves independent entitlement periodKey in planned routingUserInfo
+        let payoutEnt = EntitlementRecord(
+            id: "ent-pay-plan", family: .voucherInstance, issuer: "CMB", title: "Nov Reward", valueDisplay: "¥50",
+            periodKey: "2026-11", expectedPayoutDeadline: "2026-12-17", state: .promised
+        )
+        let planNow = try #require(ISO8601Timestamp.date(from: "2026-12-16T01:00:00Z"))
+        let plannedPayouts = CalendarPlanner.planReminders(
+            offers: [], participations: [], entitlements: [payoutEnt],
+            profile: UserProfileRecord(primaryReminderDevice: .iphone, quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 10),
+            device: .iphone, syncEnabled: true, now: planNow, horizonDays: 20, localTimeZone: shanghaiTZ
+        )
+        #expect(plannedPayouts.map(\.stableID) == ["payout:ent-pay-plan:d+1", "payout:ent-pay-plan:d+8"])
+        #expect(plannedPayouts.allSatisfy { $0.routingUserInfo["periodKey"] == "2026-11" })
     }
 }

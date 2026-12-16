@@ -1,0 +1,614 @@
+import Foundation
+
+public enum ReminderDeviceRole: String, Sendable {
+    case mac
+    case iphone
+}
+
+/// Scheduled notification request whose routing fields and stable identifier are derived directly
+/// from its required `eventIdentity` and `offsetLabel`, preventing contradictory routing metadata.
+public struct ScheduledReminder: Equatable, Hashable, Sendable {
+    public let eventIdentity: ActionEventIdentity
+    public let offsetLabel: String
+    public let kind: ReminderTriggerKind
+    public let title: String
+    public let body: String
+    public let fireDate: Date
+    public let isMustGrab: Bool
+    private let payoutPeriodKey: String?
+    public let governingTimeZoneID: String?
+
+    public init?(
+        eventIdentity: ActionEventIdentity,
+        offsetLabel: String,
+        title: String,
+        body: String,
+        fireDate: Date,
+        isMustGrab: Bool = false,
+        payoutPeriodKey: String? = nil,
+        governingTimeZoneID: String? = nil
+    ) {
+        let trimmedOffset = offsetLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let kind = eventIdentity.reminderTriggerKind,
+              !trimmedOffset.isEmpty,
+              !isMustGrab || kind == .timedDrop else {
+            return nil
+        }
+
+        if case .overduePayoutCheck = eventIdentity {
+            let trimmed = payoutPeriodKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.payoutPeriodKey = (trimmed?.isEmpty == false) ? trimmed : nil
+        } else {
+            guard payoutPeriodKey == nil else { return nil }
+            self.payoutPeriodKey = nil
+        }
+
+        self.eventIdentity = eventIdentity
+        self.offsetLabel = trimmedOffset
+        self.kind = kind
+        self.title = title
+        self.body = body
+        self.fireDate = fireDate
+        self.isMustGrab = isMustGrab
+        self.governingTimeZoneID = governingTimeZoneID
+    }
+
+    public var stableID: String { "\(eventIdentity.stableID):\(offsetLabel)" }
+    public var targetRecordID: String { eventIdentity.targetRecordID }
+    public var periodKey: String? { eventIdentity.periodKey ?? payoutPeriodKey }
+    public var occurrenceStateKey: String? { eventIdentity.occurrenceStateKey }
+    public var airlineLocalDate: CivilDate? { eventIdentity.airlineLocalDate }
+    public var airlineEventKind: AirlineEventKind? { eventIdentity.airlineEventKind }
+
+    /// Typed routing metadata embedded into `UNNotificationContent.userInfo` for direct tap-to-open (C9, R22).
+    public var routingUserInfo: [String: String] {
+        var info: [String: String] = [
+            "kind": kind.rawValue,
+            "targetRecordID": targetRecordID,
+            "eventStableID": eventIdentity.stableID,
+        ]
+        if let periodKey {
+            info["periodKey"] = periodKey
+        }
+        if let occurrenceStateKey {
+            info["occurrenceStateKey"] = occurrenceStateKey
+        }
+        if let airlineLocalDate {
+            info["airlineLocalDate"] = airlineLocalDate.isoString
+        }
+        if let airlineEventKind {
+            info["airlineEventKind"] = airlineEventKind.rawValue
+        }
+        if let governingTimeZoneID {
+            info["governingTimeZoneID"] = governingTimeZoneID
+        }
+        return info
+    }
+}
+
+extension CalendarPlanner {
+    // MARK: - Scheduled-Only Notification Planning
+
+    public static func planReminders(
+        offers: [OfferRecord],
+        participations: [ParticipationRecord],
+        entitlements: [EntitlementRecord],
+        holdings: [HoldingRecord] = [],
+        profile: UserProfileRecord,
+        device: ReminderDeviceRole,
+        syncEnabled: Bool,
+        now: Date = Date(),
+        horizonDays: Int = 30,
+        localTimeZone: TimeZone = .current
+    ) -> [ScheduledReminder] {
+        let horizonEnd = now.addingTimeInterval(TimeInterval(horizonDays) * 86_400)
+        let daytimeHour = max(0, min(23, profile.daytimeReminderHour))
+        var reminders: [ScheduledReminder] = []
+
+        let isPrimary = shouldScheduleNormalOn(
+            device: device,
+            setting: profile.primaryReminderDevice,
+            syncEnabled: syncEnabled
+        )
+
+        // MARK: Trigger 1A & Trigger 4 — Wallet Expiry (7d + 1d) & Bounded Overdue Payout Checks (D+1, D+8)
+        if isPrimary {
+            for walletEvent in projectWalletEvents(entitlements: entitlements, localTimeZone: localTimeZone)
+            where !walletEvent.isMuted {
+                switch walletEvent.kind {
+                case .expiry(let isClaimable):
+                    let bodyPrefix = isClaimable ? "待领取权益即将截止" : "卡包权益即将到期"
+                    switch walletEvent.deadline {
+                    case .dateOnly(let civil):
+                        reminders.append(contentsOf: makeDateOnlyLeadReminders(
+                            eventIdentity: walletEvent.identity,
+                            title: walletEvent.displayTitle,
+                            bodyPrefix: bodyPrefix,
+                            localDate: civil,
+                            dayLeads: [("7d", 7), ("1d", 1)],
+                            daytimeHour: daytimeHour,
+                            governingTimeZoneID: localTimeZone.identifier,
+                            profile: profile,
+                            now: now,
+                            horizonEnd: horizonEnd,
+                            localTimeZone: localTimeZone
+                        ))
+                    case .timed(let deadline):
+                        reminders.append(contentsOf: makeTimedLeadReminders(
+                            eventIdentity: walletEvent.identity,
+                            title: walletEvent.displayTitle,
+                            bodyPrefix: bodyPrefix,
+                            deadline: deadline,
+                            leads: [("7d", 7 * 86_400), ("1d", 86_400)],
+                            isMustGrab: false,
+                            governingTimeZoneID: localTimeZone.identifier,
+                            profile: profile,
+                            now: now,
+                            horizonEnd: horizonEnd,
+                            localTimeZone: localTimeZone
+                        ))
+                    }
+
+                case .promisedPayoutDeadline:
+                    for (label, daysAfter) in [("d+1", 1), ("d+8", 8)] {
+                        let rawFire: Date?
+                        switch walletEvent.deadline {
+                        case .dateOnly(let civil):
+                            rawFire = civil.addingDays(daysAfter).date(in: localTimeZone.identifier, hour: daytimeHour, minute: 0)
+                        case .timed(let deadline):
+                            rawFire = deadline.addingTimeInterval(TimeInterval(daysAfter) * 86_400)
+                        }
+                        guard let fire = rawFire else { continue }
+                        guard let finalFire = adjustOrdinaryReminderForQuietHours(
+                            fireDate: fire,
+                            deadline: nil,
+                            profile: profile,
+                            localTimeZone: localTimeZone
+                        ), finalFire > now, finalFire <= horizonEnd else {
+                            continue
+                        }
+                        if let reminder = ScheduledReminder(
+                            eventIdentity: walletEvent.identity,
+                            offsetLabel: label,
+                            title: walletEvent.displayTitle,
+                            body: "已过官方最晚发放日，请核对奖励到账情况（\(label.uppercased())）",
+                            fireDate: finalFire,
+                            payoutPeriodKey: walletEvent.periodKey,
+                            governingTimeZoneID: localTimeZone.identifier
+                        ) {
+                            reminders.append(reminder)
+                        }
+                    }
+                }
+            }
+
+            // MARK: Trigger 1B — Verified Airline Validity Events (Decision D, 7d + 1d, Q1, C5)
+            let airlineEvents = planAirlineValidityEvents(entitlements: entitlements, localTimeZone: localTimeZone)
+            for air in airlineEvents where !air.isMuted {
+                reminders.append(contentsOf: makeDateOnlyLeadReminders(
+                    eventIdentity: .airlineValidity(air.identity),
+                    title: air.title,
+                    bodyPrefix: air.detailSummary,
+                    localDate: air.localDate,
+                    dayLeads: [("7d", 7), ("1d", 1)],
+                    daytimeHour: daytimeHour,
+                    governingTimeZoneID: air.timeZoneIdentifier,
+                    profile: profile,
+                    now: now,
+                    horizonEnd: horizonEnd,
+                    localTimeZone: localTimeZone
+                ))
+            }
+        }
+
+        // MARK: Triggers 2 & 3 — Opt-In Tracked Occurrences (Enrollment Deadlines & Timed Drops)
+        // Expand slightly past horizonEnd (by 8 days) so 7d/1d leads or pre-quiet drops whose fireDate falls inside horizon are captured.
+        let expansionEnd = horizonEnd.addingTimeInterval(8 * 86_400)
+        let occurrences = expandTrackedOccurrences(
+            offers: offers,
+            participations: participations,
+            holdings: holdings,
+            profile: profile,
+            from: now,
+            to: expansionEnd,
+            localTimeZone: localTimeZone,
+            includeInactiveStates: false
+        )
+
+        var ruleFireDatesByParticipation: [String: [Date]] = [:]
+
+        for occ in occurrences where occ.remindersEnabled {
+            let eventID = ActionEventIdentity.trackedOccurrence(occ.identity)
+
+            switch occ.identity.kind {
+            case .enrollmentWindow, .campaignDeadline:
+                // C4: Only timed drops support must_grab; enrollment/deadline reminders always follow primary device.
+                guard isPrimary else { continue }
+                let generated: [ScheduledReminder]
+                if let deadline = occ.exactTime {
+                    generated = makeTimedLeadReminders(
+                        eventIdentity: eventID,
+                        title: "\(occ.issuer) · \(occ.offerTitle)",
+                        bodyPrefix: "活动报名/截止提醒",
+                        deadline: deadline,
+                        leads: [("1d", 86_400), ("1h", 3_600)],
+                        isMustGrab: false,
+                        governingTimeZoneID: occ.governingTimeZoneID,
+                        profile: profile,
+                        now: now,
+                        horizonEnd: horizonEnd,
+                        localTimeZone: localTimeZone
+                    )
+                } else {
+                    // C3: Date-only deadlines use designated daytime reminder hour; NEVER fabricate 18:00 or 1h lead.
+                    generated = makeDateOnlyLeadReminders(
+                        eventIdentity: eventID,
+                        title: "\(occ.issuer) · \(occ.offerTitle)",
+                        bodyPrefix: "活动报名/截止提醒",
+                        localDate: occ.localDate,
+                        dayLeads: [("1d", 1)],
+                        daytimeHour: daytimeHour,
+                        governingTimeZoneID: occ.governingTimeZoneID,
+                        profile: profile,
+                        now: now,
+                        horizonEnd: horizonEnd,
+                        localTimeZone: localTimeZone
+                    )
+                }
+                for r in generated {
+                    ruleFireDatesByParticipation[occ.participationID, default: []].append(r.fireDate)
+                }
+                reminders.append(contentsOf: generated)
+
+            case .timedDrop:
+                guard let opening = occ.exactTime else { continue }
+                let isMustGrab = occ.reminderLevel == .mustGrab
+                // Q2: must_grab schedules redundantly on BOTH devices; ordinary drops follow primary device (C8).
+                guard isMustGrab || isPrimary else { continue }
+
+                let rawFire = opening.addingTimeInterval(-600) // 10 minutes before opening
+                guard let finalFire = adjustTimedDropForQuietHours(
+                    rawFireDate: rawFire,
+                    opening: opening,
+                    isMustGrab: isMustGrab,
+                    profile: profile,
+                    now: now,
+                    localTimeZone: localTimeZone
+                ), finalFire > now, finalFire <= horizonEnd, finalFire < opening else {
+                    continue
+                }
+
+                let isPreQuiet = !isMustGrab && finalFire < rawFire
+                if let reminder = ScheduledReminder(
+                    eventIdentity: eventID,
+                    offsetLabel: "10m",
+                    title: "\(occ.issuer) · \(occ.offerTitle)",
+                    body: isPreQuiet ? "免打扰时段内开抢，已提前提醒" : "10 分钟后定时开抢",
+                    fireDate: finalFire,
+                    isMustGrab: isMustGrab,
+                    governingTimeZoneID: occ.governingTimeZoneID
+                ) {
+                    ruleFireDatesByParticipation[occ.participationID, default: []].append(finalFire)
+                    reminders.append(reminder)
+                }
+
+            case .personalReminder:
+                continue
+            }
+        }
+
+        // MARK: Trigger 5 — Offline iPhone Personal Reminder Times (C3, deduplicated against Mac rule plans)
+        if isPrimary {
+            let offerByID = Dictionary(
+                uniqueKeysWithValues: offers.filter { $0.deletedAt == nil }.map { ($0.id, $0) }
+            )
+            for part in participations {
+                guard part.trackingEnabled else { continue }
+                guard part.enrollmentState != .stopped && part.enrollmentState != .skipped else { continue }
+                guard let offer = offerByID[part.offerId] else { continue }
+                guard !isCampaignExplicitlyStopped(offer) else { continue }
+
+                let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
+                if fitStatus == .ineligible && part.enrollmentState != .enrolled {
+                    continue
+                }
+
+                let existingRuleFires = ruleFireDatesByParticipation[part.id] ?? []
+                var emittedPersonalFires: [Date] = []
+                let activePersonalReminders = part.personalReminders
+                    .filter(\.isActive)
+                    .sorted { lhs, rhs in
+                        let left = FieldClock.key(lhs.fireAt), right = FieldClock.key(rhs.fireAt)
+                        if left != right { return left < right }
+                        return lhs.id < rhs.id
+                    }
+                for pr in activePersonalReminders {
+                    guard let rawFire = ISO8601Timestamp.date(from: pr.fireAt),
+                          TimeZone(identifier: pr.timeZone) != nil else {
+                        continue
+                    }
+                    let occID = OccurrenceIdentity(
+                        participationID: part.id,
+                        offerID: offer.id,
+                        periodKey: part.periodKey,
+                        kind: .personalReminder,
+                        slotKey: pr.id
+                    )
+                    if let st = part.occurrenceState(for: occID)?.status, st == .skipped || st == .enrolled {
+                        continue
+                    }
+                    guard let finalFire = adjustOrdinaryReminderForQuietHours(
+                        fireDate: rawFire,
+                        deadline: nil,
+                        profile: profile,
+                        localTimeZone: localTimeZone
+                    ),
+                    PersonalReminderTime.isValidFutureInstant(fireDate: finalFire, now: now, timeZoneIdentifier: pr.timeZone),
+                    finalFire <= horizonEnd else {
+                        continue
+                    }
+                    // Deduplicate against final (post-quiet-hour) rule fire times within 10 minutes
+                    // and against colliding deferred personal reminders on the same participation.
+                    if existingRuleFires.contains(where: { abs($0.timeIntervalSince(finalFire)) <= 600 }) {
+                        continue
+                    }
+                    if emittedPersonalFires.contains(where: { $0 == finalFire }) {
+                        continue
+                    }
+                    emittedPersonalFires.append(finalFire)
+                    if let reminder = ScheduledReminder(
+                        eventIdentity: .trackedOccurrence(occID),
+                        offsetLabel: "at",
+                        title: "\(offer.issuer) · \(offer.title)",
+                        body: pr.label ?? "个人活动提醒",
+                        fireDate: finalFire,
+                        governingTimeZoneID: pr.timeZone
+                    ) {
+                        reminders.append(reminder)
+                    }
+                }
+            }
+        }
+
+        // Deduplicate by stableID and sort by urgency (fireDate, must_grab, stableID)
+        var uniqueByID: [String: ScheduledReminder] = [:]
+        for r in reminders {
+            uniqueByID[r.stableID] = r
+        }
+        let sorted = uniqueByID.values.sorted { lhs, rhs in
+            if lhs.fireDate != rhs.fireDate { return lhs.fireDate < rhs.fireDate }
+            if lhs.isMustGrab != rhs.isMustGrab { return lhs.isMustGrab }
+            return lhs.stableID < rhs.stableID
+        }
+
+        if device == .iphone && sorted.count > iosRequestCap {
+            // Preserve must_grab items first, then earliest remaining within iOS 60-request window.
+            let mustGrabs = sorted.filter(\.isMustGrab)
+            let others = sorted.filter { !$0.isMustGrab }
+            let combined = Array((mustGrabs + others).prefix(iosRequestCap))
+            return combined.sorted { $0.fireDate < $1.fireDate }
+        }
+        return sorted
+    }
+
+    public static func shouldScheduleNormalOn(
+        device: ReminderDeviceRole,
+        setting: PrimaryReminderDevice,
+        syncEnabled: Bool
+    ) -> Bool {
+        switch setting {
+        case .both:
+            return true
+        case .iphone:
+            return device == .iphone
+        case .mac:
+            return device == .mac
+        case .auto:
+            // Default iPhone when paired (syncEnabled), Mac when sync is Off.
+            return syncEnabled ? (device == .iphone) : (device == .mac)
+        }
+    }
+
+    // MARK: - Lead Reminder Builders
+
+    private static func makeDateOnlyLeadReminders(
+        eventIdentity: ActionEventIdentity,
+        title: String,
+        bodyPrefix: String,
+        localDate: CivilDate,
+        dayLeads: [(String, Int)],
+        daytimeHour: Int,
+        governingTimeZoneID: String,
+        profile: UserProfileRecord,
+        now: Date,
+        horizonEnd: Date,
+        localTimeZone: TimeZone
+    ) -> [ScheduledReminder] {
+        // Business validity ends at the end of `localDate` in the governing zone.
+        let endOfValidityDay = localDate.addingDays(1).date(in: governingTimeZoneID, hour: 0, minute: 0)
+        var out: [ScheduledReminder] = []
+
+        for (label, daysBefore) in dayLeads {
+            let reminderDate = localDate.addingDays(-daysBefore)
+            guard let rawFire = reminderDate.date(in: localTimeZone.identifier, hour: daytimeHour, minute: 0) else {
+                continue
+            }
+            guard let finalFire = adjustOrdinaryReminderForQuietHours(
+                fireDate: rawFire,
+                deadline: endOfValidityDay,
+                profile: profile,
+                localTimeZone: localTimeZone
+            ), finalFire > now, finalFire <= horizonEnd else {
+                continue
+            }
+            let leadText = daysBefore == 0 ? "今日截止" : "提前 \(label)"
+            if let reminder = ScheduledReminder(
+                eventIdentity: eventIdentity,
+                offsetLabel: label,
+                title: title,
+                body: "\(bodyPrefix)（\(leadText)）",
+                fireDate: finalFire,
+                governingTimeZoneID: governingTimeZoneID
+            ) {
+                out.append(reminder)
+            }
+        }
+        return out
+    }
+
+    private static func makeTimedLeadReminders(
+        eventIdentity: ActionEventIdentity,
+        title: String,
+        bodyPrefix: String,
+        deadline: Date,
+        leads: [(String, TimeInterval)],
+        isMustGrab: Bool,
+        governingTimeZoneID: String,
+        profile: UserProfileRecord,
+        now: Date,
+        horizonEnd: Date,
+        localTimeZone: TimeZone
+    ) -> [ScheduledReminder] {
+        var out: [ScheduledReminder] = []
+        for (label, offset) in leads {
+            let rawFire = deadline.addingTimeInterval(-offset)
+            let finalFire: Date?
+            if isMustGrab {
+                finalFire = rawFire
+            } else {
+                finalFire = adjustOrdinaryReminderForQuietHours(
+                    fireDate: rawFire,
+                    deadline: deadline,
+                    profile: profile,
+                    localTimeZone: localTimeZone
+                )
+            }
+            guard let fire = finalFire, fire > now, fire < deadline, fire <= horizonEnd else {
+                continue
+            }
+            if let reminder = ScheduledReminder(
+                eventIdentity: eventIdentity,
+                offsetLabel: label,
+                title: title,
+                body: "\(bodyPrefix)（提前 \(label)）",
+                fireDate: fire,
+                isMustGrab: isMustGrab,
+                governingTimeZoneID: governingTimeZoneID
+            ) {
+                out.append(reminder)
+            }
+        }
+        return out
+    }
+
+    // MARK: - Quiet Hours Rules (C7)
+
+    private static func isInQuietHours(_ date: Date, profile: UserProfileRecord, localTimeZone: TimeZone) -> Bool {
+        let start = profile.quietStartHour
+        let end = profile.quietEndHour
+        guard start != end else { return false }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = localTimeZone
+        let hour = cal.component(.hour, from: date)
+        if start > end {
+            return hour >= start || hour < end
+        } else {
+            return hour >= start && hour < end
+        }
+    }
+
+    private static func quietWindowBounds(containing date: Date, profile: UserProfileRecord, localTimeZone: TimeZone) -> (start: Date, end: Date)? {
+        let startH = profile.quietStartHour
+        let endH = profile.quietEndHour
+        guard startH != endH else { return nil }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = localTimeZone
+        let hour = cal.component(.hour, from: date)
+
+        let startDay: Date
+        let endDay: Date
+        if startH > endH {
+            if hour >= startH {
+                startDay = date
+                endDay = cal.date(byAdding: .day, value: 1, to: date) ?? date
+            } else {
+                startDay = cal.date(byAdding: .day, value: -1, to: date) ?? date
+                endDay = date
+            }
+        } else {
+            startDay = date
+            endDay = date
+        }
+
+        var startComps = cal.dateComponents([.year, .month, .day], from: startDay)
+        startComps.hour = startH
+        startComps.minute = 0
+        startComps.second = 0
+
+        var endComps = cal.dateComponents([.year, .month, .day], from: endDay)
+        endComps.hour = endH
+        endComps.minute = 0
+        endComps.second = 0
+
+        guard let windowStart = cal.date(from: startComps),
+              let windowEnd = cal.date(from: endComps) else {
+            return nil
+        }
+        return (windowStart, windowEnd)
+    }
+
+    /// Defers ordinary reminders inside quiet hours to `quietEndHour:00` only if still before `deadline`.
+    private static func adjustOrdinaryReminderForQuietHours(
+        fireDate: Date,
+        deadline: Date?,
+        profile: UserProfileRecord,
+        localTimeZone: TimeZone
+    ) -> Date? {
+        guard isInQuietHours(fireDate, profile: profile, localTimeZone: localTimeZone) else {
+            return fireDate
+        }
+        guard let window = quietWindowBounds(containing: fireDate, profile: profile, localTimeZone: localTimeZone) else {
+            return fireDate
+        }
+        if let deadline, window.end >= deadline {
+            return nil
+        }
+        return window.end
+    }
+
+    /// Quiet-hour handling for timed drops (C7):
+    /// - `must_grab` runs on schedule even during quiet hours.
+    /// - Ordinary timed drops outside quiet hours run on schedule.
+    /// - Ordinary timed drops inside quiet hours defer to `quietEnd` if still before `opening`;
+    ///   otherwise schedule ONCE before quiet hours start (`quietStart - 10m`);
+    ///   if that pre-quiet moment has already passed, skip silently.
+    private static func adjustTimedDropForQuietHours(
+        rawFireDate: Date,
+        opening: Date,
+        isMustGrab: Bool,
+        profile: UserProfileRecord,
+        now: Date,
+        localTimeZone: TimeZone
+    ) -> Date? {
+        if isMustGrab {
+            return rawFireDate > now ? rawFireDate : nil
+        }
+        guard isInQuietHours(rawFireDate, profile: profile, localTimeZone: localTimeZone) else {
+            return rawFireDate > now ? rawFireDate : nil
+        }
+        guard let window = quietWindowBounds(containing: rawFireDate, profile: profile, localTimeZone: localTimeZone) else {
+            return rawFireDate > now ? rawFireDate : nil
+        }
+
+        // 1) Defer to quietEnd only if still strictly before opening
+        if window.end < opening && window.end > now {
+            return window.end
+        }
+
+        // 2) Cannot defer in time: notify ONCE at the deterministic pre-quiet instant (`quietStart - 10m`)
+        // when still in the future; skip silently once that pre-quiet moment has passed.
+        let preQuietFire = window.start.addingTimeInterval(-600)
+        return preQuietFire > now ? preQuietFire : nil
+    }
+}

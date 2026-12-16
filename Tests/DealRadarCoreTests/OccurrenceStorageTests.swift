@@ -87,7 +87,7 @@ struct OccurrenceStorageTests {
         #expect(stopped.enrollmentState == .enrolled && !stopped.trackingEnabled)
         #expect(stopped.personalReminders.first?.deletedAt == t2)
         #expect(throws: WriteConflict.inactive) { try wallet.savePersonalReminder(reminder, basedOn: base) }
-        let late = try wallet.confirmEnrollment(offerId: offer.id, periodKey: base.periodKey, isUserAction: false, sourceId: "late")
+        let late = try wallet.recordOfficialEnrollment(offerId: offer.id, periodKey: base.periodKey, sourceId: "late")
         #expect(!late.trackingEnabled && late.sourceIds.contains("late"))
     }
 
@@ -107,7 +107,7 @@ struct OccurrenceStorageTests {
         #expect(stale.logs == verified.logs && stale.buckets == [batch])
         #expect(stale.airlineMetadata.lastRefreshedAt == t2 && stale.airlineMetadata.sessionNeedsReauth)
         let correction = EntitlementLogEntry(kind: .calibration, deltaMinorUnits: 50000, unit: .miles, origin: .manualMac)
-        let calibrated = try wallet.recordBalanceCheckpoint(entitlementId: account.id, checkpoint: correction, isUserCalibration: true, basedOn: stale)
+        let calibrated = try wallet.recordBalanceCheckpoint(entitlementId: account.id, checkpoint: correction, basedOn: stale)
         #expect(calibrated.airlineMetadata.redeemableBatchesPendingVerification)
         #expect(throws: WriteConflict.stale("airline")) {
             try wallet.recordAirlineRefresh(basedOn: stale, verifiedMetadata: stale.airlineMetadata, availableMiles: miles)

@@ -157,7 +157,6 @@ struct CloudKitSyncStopLossTests {
             offerId: "o-dirty",
             periodKey: "2026-12",
             state: .enrolled,
-            isUserAction: true,
             now: "2026-12-10T09:00:00Z"
         )
         let dirtyEnt = EntitlementRecord(
@@ -510,7 +509,6 @@ struct CloudKitSyncStopLossTests {
             offerId: "o-scope",
             periodKey: "2026-12",
             state: .enrolled,
-            isUserAction: true,
             now: "2026-12-10T09:00:00Z"
         )
         _ = try walletRepo.recordPeriodQuotaUse(

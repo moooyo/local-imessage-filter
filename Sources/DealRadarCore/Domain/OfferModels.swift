@@ -275,7 +275,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
     public var splitFromIdsJSON: String
     public var splitFromSourceIdsJSON: String
     public var sourceIdsJSON: String
-    public var followOverride: FollowOverride?
+    public var isDismissed: Bool
     public var isFavorite: Bool
     public var trackedAt: String?
     public var publishedAt: String
@@ -311,7 +311,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         case splitFromIdsJSON = "split_from_ids_json"
         case splitFromSourceIdsJSON = "split_from_source_ids_json"
         case sourceIdsJSON = "source_ids_json"
-        case followOverride = "follow_override"
+        case isDismissed = "is_dismissed"
         case isFavorite = "is_favorite"
         case trackedAt = "tracked_at"
         case publishedAt = "published_at"
@@ -347,7 +347,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         splitFromIds: [String] = [],
         splitFromSourceIds: [String] = [],
         sourceIds: [String] = [],
-        followOverride: FollowOverride? = nil,
+        isDismissed: Bool = false,
         isFavorite: Bool = false,
         trackedAt: String? = nil,
         publishedAt: String = ISO8601Timestamp.string(),
@@ -381,7 +381,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         self.splitFromIdsJSON = CoreJSON.encode(splitFromIds)
         self.splitFromSourceIdsJSON = CoreJSON.encode(splitFromSourceIds)
         self.sourceIdsJSON = CoreJSON.encode(sourceIds)
-        self.followOverride = followOverride
+        self.isDismissed = isDismissed
         self.isFavorite = isFavorite
         self.trackedAt = trackedAt
         self.publishedAt = publishedAt

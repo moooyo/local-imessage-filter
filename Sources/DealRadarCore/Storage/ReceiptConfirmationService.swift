@@ -140,18 +140,24 @@ public final class ReceiptConfirmationService: Sendable {
         }
     }
 
-    /// Atomically evaluates and persists a `.usage` or `.balanceCheckpoint` fact inside one GRDB write transaction:
-    /// 1. Reads fresh `source`, all `entitlements`, and active `holdings`.
-    /// 2. Checks prior effect (both active and tombstoned logs across all entitlements) for the single stable identity.
-    /// 3. Validates and resolves allowance-pool uniqueness through `EvidenceGuard`.
-    /// 4. Either appends the deterministic log entry to the unique pool, or queues `PendingFactItem` with
-    ///    `candidateEntitlementIds` on `source.pending_facts_json`.
+    /// Atomically evaluates and persists a `.usage` or `.balanceCheckpoint` fact inside one GRDB write transaction.
     @discardableResult
     public func ingestEntitlementReceipt(
-        _ fact: FactReadItem,
-        sourceId: String,
-        now: String = ISO8601Timestamp.string(),
-        reprocessDismissed: Bool = false
+        _ fact: FactReadItem, sourceId: String, now: String = ISO8601Timestamp.string()
+    ) throws -> ReceiptIngestOutcome {
+        try ingestEntitlementReceipt(fact, sourceId: sourceId, now: now, allowReprocessDismissed: false)
+    }
+
+    /// Explicitly clears any prior source-level dismissal and re-evaluates the receipt against current pools.
+    @discardableResult
+    public func reprocessDismissedReceipt(
+        _ fact: FactReadItem, sourceId: String, now: String = ISO8601Timestamp.string()
+    ) throws -> ReceiptIngestOutcome {
+        try ingestEntitlementReceipt(fact, sourceId: sourceId, now: now, allowReprocessDismissed: true)
+    }
+
+    private func ingestEntitlementReceipt(
+        _ fact: FactReadItem, sourceId: String, now: String, allowReprocessDismissed: Bool
     ) throws -> ReceiptIngestOutcome {
         try db.write { db in
             guard var source = try SourceRecord.fetchOne(db, key: sourceId) else {
@@ -161,84 +167,81 @@ public final class ReceiptConfirmationService: Sendable {
                 throw ReceiptConfirmationError.unsupportedFactCategory(fact.category)
             }
 
-            // Pre-check guard invariants (anchor, source authority, polarity, airline, reservation, amount/unit)
-            // before consulting pool state so rejected facts never touch DB state.
-            let preDecision = EvidenceGuard.validateFact(fact, source: source)
-            if case .rejected(let reason) = preDecision {
+            let canonicalIssuer: String
+            let validatedEntry: EntitlementLogEntry
+            switch EvidenceGuard.validateFact(fact, source: source) {
+            case .appendEntitlementLog(_, let issuer, let entry):
+                canonicalIssuer = issuer
+                validatedEntry = entry
+            case .rejected(let reason):
                 return .rejected(reason: reason)
+            default:
+                return .rejected(reason: "unexpected_guard_decision")
             }
 
-            let anchor = fact.src.trimmingCharacters(in: .whitespacesAndNewlines)
-            let receiptKey = EvidenceGuard.stableFactKey(sourceId: source.id, anchor: anchor, item: fact)
+            let anchor = validatedEntry.sourceBlock ?? fact.src.trimmingCharacters(in: .whitespacesAndNewlines)
+            let receiptKey = validatedEntry.originKey ?? EvidenceGuard.stableFactKey(sourceId: source.id, anchor: anchor, item: fact)
 
-            // Read fresh entitlements (including deleted rows) and active holdings inside the SAME write transaction.
-            let allEntitlements = try EntitlementRecord.order(Column("id").asc).fetchAll(db)
-            let activeEntitlements = allEntitlements.filter { $0.deletedAt == nil }
-            let activeHoldings = try HoldingRecord
-                .filter(Column("active") == true)
-                .order(Column("id").asc)
-                .fetchAll(db)
-
-            // Prior-effect stop-loss (active OR tombstoned across all entitlements):
-            // prevents duplicating a debit onto another pool when availability changes, or resurrecting/re-queuing after undo.
-            if let prior = Self.findPriorEffect(for: receiptKey, in: allEntitlements) {
-                let isTombstoned = prior.entry.deletedAt != nil
-                if !isTombstoned, Self.removePendingItem(id: receiptKey, from: &source, now: now) {
+            if let prior = try Self.findPriorEffect(for: receiptKey, in: db) {
+                if !prior.isTombstoned, Self.removePendingItem(id: receiptKey, from: &source, now: now) {
                     try source.update(db)
                 }
-                return .alreadyHandled(entitlementId: prior.entitlement.id, isTombstoned: isTombstoned)
+                return .alreadyHandled(entitlementId: prior.entitlementId, isTombstoned: prior.isTombstoned)
             }
 
-            // Source-level dismissal persistence: retries neither rebuild pending nor auto-debit unless explicitly reprocessed.
-            if !reprocessDismissed, source.dismissedFactIds.contains(receiptKey) {
+            if !allowReprocessDismissed, source.dismissedFactIdsJSON != "[]", source.dismissedFactIds.contains(receiptKey) {
                 if Self.removePendingItem(id: receiptKey, from: &source, now: now) {
                     try source.update(db)
                 }
                 return .rejected(reason: "receipt_dismissed")
             }
 
-            // Once queued as pending, keep awaiting explicit Mac decision even if a candidate pool later disappears.
-            if let existingPending = source.pendingFacts.first(where: { $0.id == receiptKey }) {
+            if source.pendingFactsJSON != "[]",
+               let existingPending = source.pendingFacts.first(where: { $0.id == receiptKey }) {
                 return .queuedPending(existingPending)
             }
 
-            let decision = EvidenceGuard.validateFact(
-                fact,
-                source: source,
-                candidateEntitlements: activeEntitlements,
-                holdings: activeHoldings
+            guard !canonicalIssuer.isEmpty else { return .rejected(reason: "no_matching_allowance_pool") }
+
+            let candidatePools = try EntitlementRecord
+                .filter(
+                    Column("deleted_at") == nil
+                        && Column("state") == EntitlementState.available.rawValue
+                        && Column("family") == WalletFamily.allowancePool.rawValue
+                        && Column("canonical_issuer") == canonicalIssuer
+                )
+                .order(Column("id").asc)
+                .fetchAll(db)
+            guard !candidatePools.isEmpty else { return .rejected(reason: "no_matching_allowance_pool") }
+
+            let activeHoldings: [HoldingRecord] = fact.cardLast4?.filter(\.isNumber).count == 4
+                ? try HoldingRecord
+                    .filter(Column("active") == true && Column("canonical_institution") == canonicalIssuer)
+                    .order(Column("id").asc)
+                    .fetchAll(db)
+                : []
+
+            let decision = EvidenceGuard.routeValidatedEntitlementLog(
+                for: fact, source: source, anchor: anchor, entry: validatedEntry,
+                candidateEntitlements: candidatePools, holdings: activeHoldings
             )
 
             switch decision {
             case .appendTargetedEntitlementLog(let entitlementId, let entry):
-                guard var pool = activeEntitlements.first(where: { $0.id == entitlementId }) else {
+                guard var pool = candidatePools.first(where: { $0.id == entitlementId }) else {
                     return .rejected(reason: "no_matching_allowance_pool")
                 }
-                Self.applyLogEntry(entry, sourceId: source.id, to: &pool, now: now)
+                let mergedLogs = Self.applyLogEntry(entry, sourceId: source.id, to: &pool, now: now)
                 try pool.update(db)
 
                 let removedPending = Self.removePendingItem(id: receiptKey, from: &source, now: now)
                 let clearedDismissed = Self.removeDismissedId(receiptKey, from: &source, now: now)
-                if removedPending || clearedDismissed {
-                    try source.update(db)
-                }
+                if removedPending || clearedDismissed { try source.update(db) }
 
-                let handle = ReceiptUndoHandle(
-                    sourceId: source.id,
-                    pendingFact: nil,
-                    entitlementId: pool.id,
-                    logEntryId: entry.id,
-                    originKey: receiptKey
-                )
-                return .applied(
-                    ReceiptMutationResult(
-                        entitlement: pool,
-                        logEntry: entry,
-                        remainingBalance: BalanceCalculator.remainingBalance(from: pool.logs),
-                        wasNoOp: false,
-                        undoHandle: handle
-                    )
-                )
+                return .applied(Self.mutationResult(
+                    sourceId: source.id, pending: nil, entitlement: pool,
+                    entry: entry, logs: mergedLogs, originKey: receiptKey, wasNoOp: false
+                ))
 
             case .queueAmbiguousPendingFact(let pending):
                 var items = source.pendingFacts
@@ -249,17 +252,12 @@ public final class ReceiptConfirmationService: Sendable {
                     source.updatedAt = now
                     sourceChanged = true
                 }
-                if Self.removeDismissedId(pending.id, from: &source, now: now) {
-                    sourceChanged = true
-                }
-                if sourceChanged {
-                    try source.update(db)
-                }
+                if Self.removeDismissedId(pending.id, from: &source, now: now) { sourceChanged = true }
+                if sourceChanged { try source.update(db) }
                 return .queuedPending(pending)
 
             case .rejected(let reason):
                 return .rejected(reason: reason)
-
             default:
                 return .rejected(reason: "unexpected_guard_decision")
             }
@@ -271,9 +269,7 @@ public final class ReceiptConfirmationService: Sendable {
     /// and removing the item from `sources.pending_facts_json` inside one SQLite transaction.
     @discardableResult
     public func confirmEntitlementReceipt(
-        sourceId: String,
-        pendingFactId: String,
-        targetEntitlementId: String,
+        sourceId: String, pendingFactId: String, targetEntitlementId: String,
         now: String = ISO8601Timestamp.string()
     ) throws -> ReceiptMutationResult {
         try db.write { db in
@@ -285,36 +281,25 @@ public final class ReceiptConfirmationService: Sendable {
             }
             try Self.validateTargetPool(entitlement)
 
-            let allEntitlements = try EntitlementRecord.order(Column("id").asc).fetchAll(db)
+            let targetLogs = entitlement.logs
             var pendingItems = source.pendingFacts
 
             guard let pendingIdx = pendingItems.firstIndex(where: { $0.id == pendingFactId }) else {
-                // Idempotent retry: already active on targetEntitlementId -> no-op success.
-                if let existing = entitlement.logs.first(where: { $0.originKey == pendingFactId }) {
-                    if existing.deletedAt != nil {
+                if let existing = targetLogs.first(where: { $0.originKey == pendingFactId }) {
+                    guard existing.deletedAt == nil else {
                         throw ReceiptConfirmationError.alreadyUndoneOnTarget(
-                            pendingFactId: pendingFactId,
-                            targetEntitlementId: targetEntitlementId
+                            pendingFactId: pendingFactId, targetEntitlementId: targetEntitlementId
                         )
                     }
-                    return ReceiptMutationResult(
-                        entitlement: entitlement,
-                        logEntry: existing,
-                        remainingBalance: BalanceCalculator.remainingBalance(from: entitlement.logs),
-                        wasNoOp: true,
-                        undoHandle: ReceiptUndoHandle(
-                            sourceId: sourceId,
-                            pendingFact: nil,
-                            entitlementId: entitlement.id,
-                            logEntryId: existing.id,
-                            originKey: pendingFactId
-                        )
+                    return Self.mutationResult(
+                        sourceId: sourceId, pending: nil, entitlement: entitlement,
+                        entry: existing, logs: targetLogs, originKey: pendingFactId, wasNoOp: true
                     )
                 }
-                if let activeElsewhere = Self.findActiveEffect(for: pendingFactId, in: allEntitlements) {
+                if let prior = try Self.findPriorEffect(for: pendingFactId, excluding: targetEntitlementId, in: db),
+                   !prior.isTombstoned {
                     throw ReceiptConfirmationError.alreadyConfirmedOnAnotherEntitlement(
-                        pendingFactId: pendingFactId,
-                        existingEntitlementId: activeElsewhere.entitlement.id
+                        pendingFactId: pendingFactId, existingEntitlementId: prior.entitlementId
                     )
                 }
                 throw ReceiptConfirmationError.pendingFactNotFound(sourceId: sourceId, pendingFactId: pendingFactId)
@@ -330,29 +315,23 @@ public final class ReceiptConfirmationService: Sendable {
             guard expectedIssuer == actualIssuer else {
                 throw ReceiptConfirmationError.issuerMismatch(expected: expectedIssuer, actual: actualIssuer)
             }
-
             if !pending.candidateEntitlementIds.isEmpty, !pending.candidateEntitlementIds.contains(targetEntitlementId) {
                 throw ReceiptConfirmationError.targetNotInCandidates(
-                    targetId: targetEntitlementId,
-                    candidateIds: pending.candidateEntitlementIds
+                    targetId: targetEntitlementId, candidateIds: pending.candidateEntitlementIds
                 )
             }
-
-            if let activeElsewhere = Self.findActiveEffect(for: pendingFactId, in: allEntitlements),
-               activeElsewhere.entitlement.id != targetEntitlementId {
+            if let prior = try Self.findPriorEffect(for: pendingFactId, excluding: targetEntitlementId, in: db),
+               !prior.isTombstoned {
                 throw ReceiptConfirmationError.alreadyConfirmedOnAnotherEntitlement(
-                    pendingFactId: pendingFactId,
-                    existingEntitlementId: activeElsewhere.entitlement.id
+                    pendingFactId: pendingFactId, existingEntitlementId: prior.entitlementId
                 )
             }
 
-            // Re-validate fact invariants through EvidenceGuard and verify unit compatibility on the chosen pool
-            // without re-running automatic card/service narrowing (explicit confirmation resolves conflicts).
-            let decision = EvidenceGuard.validateFact(pending.fact, source: source)
+            // Re-validate fact invariants against fresh source/pool state (explicit confirm resolves conflicts).
             let validatedEntry: EntitlementLogEntry
-            switch decision {
+            switch EvidenceGuard.validateFact(pending.fact, source: source) {
             case .appendEntitlementLog(_, _, let entry):
-                if !entitlement.logs.allSatisfy({ $0.deletedAt != nil || $0.unit == entry.unit }) {
+                guard targetLogs.allSatisfy({ $0.deletedAt != nil || $0.unit == entry.unit }) else {
                     throw ReceiptConfirmationError.rejectedByEvidenceGuard("no_matching_allowance_pool")
                 }
                 validatedEntry = entry
@@ -362,37 +341,27 @@ public final class ReceiptConfirmationService: Sendable {
                 throw ReceiptConfirmationError.rejectedByEvidenceGuard("unexpected_guard_decision")
             }
 
-            // Enforce single stable identity on target: active -> idempotent no-op; tombstone -> never resurrect!
-            if let existing = entitlement.logs.first(where: { $0.originKey == pendingFactId }) {
-                if existing.deletedAt != nil {
+            // Enforce single stable identity on target: active -> idempotent no-op; tombstone -> never resurrect.
+            let resultEntry: EntitlementLogEntry
+            let resultLogs: [EntitlementLogEntry]
+            let wasNoOp: Bool
+            if let existing = targetLogs.first(where: { $0.originKey == pendingFactId }) {
+                guard existing.deletedAt == nil else {
                     throw ReceiptConfirmationError.alreadyUndoneOnTarget(
-                        pendingFactId: pendingFactId,
-                        targetEntitlementId: targetEntitlementId
+                        pendingFactId: pendingFactId, targetEntitlementId: targetEntitlementId
                     )
                 }
-                pendingItems.remove(at: pendingIdx)
-                source.pendingFacts = pendingItems
-                _ = Self.removeDismissedId(pendingFactId, from: &source, now: now)
-                source.updatedAt = now
-                try source.update(db)
-
-                return ReceiptMutationResult(
-                    entitlement: entitlement,
-                    logEntry: existing,
-                    remainingBalance: BalanceCalculator.remainingBalance(from: entitlement.logs),
-                    wasNoOp: true,
-                    undoHandle: ReceiptUndoHandle(
-                        sourceId: sourceId,
-                        pendingFact: pending,
-                        entitlementId: entitlement.id,
-                        logEntryId: existing.id,
-                        originKey: pendingFactId
-                    )
+                resultEntry = existing
+                resultLogs = targetLogs
+                wasNoOp = true
+            } else {
+                resultLogs = Self.applyLogEntry(
+                    validatedEntry, sourceId: source.id, to: &entitlement, existingLogs: targetLogs, now: now
                 )
+                try entitlement.update(db)
+                resultEntry = validatedEntry
+                wasNoOp = false
             }
-
-            Self.applyLogEntry(validatedEntry, sourceId: source.id, to: &entitlement, now: now)
-            try entitlement.update(db)
 
             pendingItems.remove(at: pendingIdx)
             source.pendingFacts = pendingItems
@@ -400,18 +369,9 @@ public final class ReceiptConfirmationService: Sendable {
             source.updatedAt = now
             try source.update(db)
 
-            return ReceiptMutationResult(
-                entitlement: entitlement,
-                logEntry: validatedEntry,
-                remainingBalance: BalanceCalculator.remainingBalance(from: entitlement.logs),
-                wasNoOp: false,
-                undoHandle: ReceiptUndoHandle(
-                    sourceId: sourceId,
-                    pendingFact: pending,
-                    entitlementId: entitlement.id,
-                    logEntryId: validatedEntry.id,
-                    originKey: pendingFactId
-                )
+            return Self.mutationResult(
+                sourceId: sourceId, pending: pending, entitlement: entitlement,
+                entry: resultEntry, logs: resultLogs, originKey: pendingFactId, wasNoOp: wasNoOp
             )
         }
     }
@@ -420,9 +380,7 @@ public final class ReceiptConfirmationService: Sendable {
     /// and records its stable key in `sources.dismissed_fact_ids_json` without mutating any entitlement.
     @discardableResult
     public func dismissEntitlementReceipt(
-        sourceId: String,
-        pendingFactId: String,
-        now: String = ISO8601Timestamp.string()
+        sourceId: String, pendingFactId: String, now: String = ISO8601Timestamp.string()
     ) throws -> PendingFactItem {
         try db.write { db in
             guard var source = try SourceRecord.fetchOne(db, key: sourceId) else {
@@ -431,6 +389,9 @@ public final class ReceiptConfirmationService: Sendable {
             var items = source.pendingFacts
             guard let idx = items.firstIndex(where: { $0.id == pendingFactId }) else {
                 throw ReceiptConfirmationError.pendingFactNotFound(sourceId: sourceId, pendingFactId: pendingFactId)
+            }
+            guard items[idx].isAmbiguousEntitlementPoolReceipt else {
+                throw ReceiptConfirmationError.unsupportedFactCategory(items[idx].fact.category)
             }
             let removed = items.remove(at: idx)
             source.pendingFacts = items
@@ -446,9 +407,7 @@ public final class ReceiptConfirmationService: Sendable {
     /// and optionally restores `handle.pendingFact` to `sources.pending_facts_json` atomically.
     @discardableResult
     public func undoEntitlementReceiptConfirmation(
-        _ handle: ReceiptUndoHandle,
-        restorePendingFact: Bool = true,
-        now: String = ISO8601Timestamp.string()
+        _ handle: ReceiptUndoHandle, restorePendingFact: Bool = true, now: String = ISO8601Timestamp.string()
     ) throws -> ReceiptMutationResult {
         try db.write { db in
             guard var entitlement = try EntitlementRecord.fetchOne(db, key: handle.entitlementId) else {
@@ -459,8 +418,7 @@ public final class ReceiptConfirmationService: Sendable {
                 $0.id == handle.logEntryId && $0.originKey == handle.originKey && $0.sourceId == handle.sourceId
             }) else {
                 throw ReceiptConfirmationError.logEntryNotFound(
-                    entitlementId: handle.entitlementId,
-                    logEntryId: handle.logEntryId
+                    entitlementId: handle.entitlementId, logEntryId: handle.logEntryId
                 )
             }
 
@@ -477,11 +435,9 @@ public final class ReceiptConfirmationService: Sendable {
             if !alreadyUndone, restorePendingFact,
                let pending = handle.pendingFact, pending.id == handle.originKey,
                var source = try SourceRecord.fetchOne(db, key: handle.sourceId) {
-                let allEntitlements = try EntitlementRecord.order(Column("id").asc).fetchAll(db)
-                let alreadyQueued = source.pendingFacts.contains(where: { $0.id == pending.id })
-                let activeElsewhere = Self.findActiveEffect(for: pending.id, in: allEntitlements) != nil
-                if !alreadyQueued && !activeElsewhere {
-                    var items = source.pendingFacts
+                var items = source.pendingFacts
+                if !items.contains(where: { $0.id == pending.id }),
+                   try Self.findPriorEffect(for: pending.id, in: db)?.isTombstoned != false {
                     items.append(pending)
                     source.pendingFacts = items
                     _ = Self.removeDismissedId(pending.id, from: &source, now: now)
@@ -492,52 +448,61 @@ public final class ReceiptConfirmationService: Sendable {
             }
 
             return ReceiptMutationResult(
-                entitlement: entitlement,
-                logEntry: logs[idx],
-                remainingBalance: BalanceCalculator.remainingBalance(from: entitlement.logs),
-                wasNoOp: alreadyUndone,
-                pendingRestored: restored,
-                undoHandle: nil
+                entitlement: entitlement, logEntry: logs[idx],
+                remainingBalance: BalanceCalculator.remainingBalance(from: logs),
+                wasNoOp: alreadyUndone, pendingRestored: restored, undoHandle: nil
             )
         }
     }
 
     // MARK: - Private Atomic Helpers
 
+    private static func mutationResult(
+        sourceId: String, pending: PendingFactItem?, entitlement: EntitlementRecord,
+        entry: EntitlementLogEntry, logs: [EntitlementLogEntry], originKey: String, wasNoOp: Bool
+    ) -> ReceiptMutationResult {
+        ReceiptMutationResult(
+            entitlement: entitlement, logEntry: entry,
+            remainingBalance: BalanceCalculator.remainingBalance(from: logs), wasNoOp: wasNoOp,
+            undoHandle: ReceiptUndoHandle(
+                sourceId: sourceId, pendingFact: pending, entitlementId: entitlement.id,
+                logEntryId: entry.id, originKey: originKey
+            )
+        )
+    }
+
     private static func validateTargetPool(_ entitlement: EntitlementRecord) throws {
-        if entitlement.deletedAt != nil {
-            throw ReceiptConfirmationError.entitlementDeleted(entitlement.id)
-        }
+        if entitlement.deletedAt != nil { throw ReceiptConfirmationError.entitlementDeleted(entitlement.id) }
         guard entitlement.family == .allowancePool else {
             throw ReceiptConfirmationError.incompatibleEntitlementFamily(entitlement.family)
         }
-        if entitlement.state == .expired {
-            throw ReceiptConfirmationError.entitlementExpired(entitlement.id)
-        }
+        if entitlement.state == .expired { throw ReceiptConfirmationError.entitlementExpired(entitlement.id) }
         guard entitlement.state == .available else {
             throw ReceiptConfirmationError.entitlementNotAvailable(entitlement.id, state: entitlement.state)
         }
     }
 
+    @discardableResult
     private static func applyLogEntry(
-        _ entry: EntitlementLogEntry,
-        sourceId: String,
-        to entitlement: inout EntitlementRecord,
-        now: String
-    ) {
-        entitlement.logs = SyncMergeRules.mergeEntitlementLogs(entitlement.logs, [entry])
+        _ entry: EntitlementLogEntry, sourceId: String, to entitlement: inout EntitlementRecord,
+        existingLogs: [EntitlementLogEntry]? = nil, now: String
+    ) -> [EntitlementLogEntry] {
+        let merged = SyncMergeRules.mergeEntitlementLogs(existingLogs ?? entitlement.logs, [entry])
+        entitlement.logs = merged
         entitlement.sourceIds = Array(Set(entitlement.sourceIds + [sourceId])).sorted()
         entitlement.systemUpdatedAt = max(now, entitlement.systemUpdatedAt)
         entitlement.syncDirty = true
         entitlement.localRevision += 1
+        return merged
     }
 
     @discardableResult
     private static func removePendingItem(id: String, from source: inout SourceRecord, now: String) -> Bool {
+        guard source.pendingFactsJSON != "[]" else { return false }
         var items = source.pendingFacts
-        let beforeCount = items.count
+        let before = items.count
         items.removeAll { $0.id == id }
-        guard items.count != beforeCount else { return false }
+        guard items.count != before else { return false }
         source.pendingFacts = items
         source.updatedAt = now
         return true
@@ -545,41 +510,39 @@ public final class ReceiptConfirmationService: Sendable {
 
     @discardableResult
     private static func removeDismissedId(_ id: String, from source: inout SourceRecord, now: String) -> Bool {
+        guard source.dismissedFactIdsJSON != "[]" else { return false }
         var ids = source.dismissedFactIds
-        let beforeCount = ids.count
+        let before = ids.count
         ids.removeAll { $0 == id }
-        guard ids.count != beforeCount else { return false }
+        guard ids.count != before else { return false }
         source.dismissedFactIds = ids
         source.updatedAt = now
         return true
     }
 
-    /// Finds any prior effect (active preferred over tombstone, scanning all entitlements including deleted rows)
-    /// matching the single stable `receiptKey`.
+    /// Finds any prior effect across all allowance pools (including soft-deleted/other-issuer rows),
+    /// ordering active entries before tombstones so active-only callers can simply check `!isTombstoned`.
     private static func findPriorEffect(
-        for receiptKey: String,
-        in entitlements: [EntitlementRecord]
-    ) -> (entitlement: EntitlementRecord, entry: EntitlementLogEntry)? {
-        if let active = findActiveEffect(for: receiptKey, in: entitlements) {
-            return active
+        for receiptKey: String, excluding excludedEntitlementId: String? = nil, in db: Database
+    ) throws -> (entitlementId: String, isTombstoned: Bool)? {
+        guard let row = try Row.fetchOne(
+            db,
+            sql: """
+                SELECT e.id,
+                       CASE WHEN json_extract(log.value, '$.deletedAt') IS NOT NULL THEN 1 ELSE 0 END AS is_tombstoned
+                FROM entitlements AS e
+                JOIN json_each(e.logs_json) AS log
+                WHERE e.family = ?
+                  AND (? IS NULL OR e.id != ?)
+                  AND e.logs_json != '[]'
+                  AND json_extract(log.value, '$.originKey') = ?
+                ORDER BY is_tombstoned ASC, e.id ASC
+                LIMIT 1
+            """,
+            arguments: [WalletFamily.allowancePool.rawValue, excludedEntitlementId, excludedEntitlementId, receiptKey]
+        ) else {
+            return nil
         }
-        for ent in entitlements {
-            if let tombstoned = ent.logs.first(where: { $0.originKey == receiptKey && $0.deletedAt != nil }) {
-                return (ent, tombstoned)
-            }
-        }
-        return nil
-    }
-
-    private static func findActiveEffect(
-        for receiptKey: String,
-        in entitlements: [EntitlementRecord]
-    ) -> (entitlement: EntitlementRecord, entry: EntitlementLogEntry)? {
-        for ent in entitlements {
-            if let active = ent.logs.first(where: { $0.originKey == receiptKey && $0.deletedAt == nil }) {
-                return (ent, active)
-            }
-        }
-        return nil
+        return (row["id"], (row["is_tombstoned"] as Int) != 0)
     }
 }

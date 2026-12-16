@@ -119,17 +119,17 @@ public struct PendingPanelView: View {
     @ViewBuilder
     private func receiptActionButtons(for receipt: SyntheticPendingReceipt) -> some View {
         switch receipt.targetKind {
-        case .sharedPoolUsage(let entitlementId, let deltaMinorUnits, let unit):
-            let qtyText = ScaledQuantity(minorUnits: deltaMinorUnits, unit: unit).formattedString
-            HStack(spacing: 8) {
-                Button("确认记入共享池（−\(qtyText)）") {
-                    confirm(
-                        receiptId: receipt.id,
-                        choice: .applySharedPoolUsage(entitlementId: entitlementId, minorUnits: deltaMinorUnits)
-                    )
+        case .sharedPoolUsage(let quantity):
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(receipt.pendingFact.candidateEntitlementIds, id: \.self) { id in
+                    if let pool = store.entitlementDetail(entitlementId: id, contextHoldingId: nil)?.entitlement {
+                        Button("记入\(pool.title)（−\(quantity.formattedString)）") {
+                            confirm(receiptId: receipt.id, choice: .applySharedPoolUsage(entitlementId: id))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
 
                 Button("忽略") {
                     confirm(receiptId: receipt.id, choice: .ignore)
