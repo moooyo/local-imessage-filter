@@ -617,7 +617,7 @@ function reminderSheet(d, id) {
   const personalForm =
     personalStatus +
     `<label class="input">我的个人提醒时间（与官方规则叠加，互不覆盖）<input id="personal" type="datetime-local" min="${DEMO_MIN_PERSONAL}" value="${esc(p?.time || "")}" autocomplete="off"></label>` +
-    helpText(`示例当前时间 ${DEMO_NOW_LABEL}（北京时间），需晚于当前时间。关闭官方提醒不会删除个人时间。`) +
+    helpText("需晚于当前时间（12/18 10:05）。关闭官方提醒不会删除个人时间。") +
     primary("personal:" + id, p?.time ? "更新个人时间" : "保存并开启个人时间");
 
   const personalSection = available
@@ -632,6 +632,6 @@ function reminderSheet(d, id) {
     fitNotice +
     officialSection +
     personalSection +
-    helpText("示例仅预览安排。官方与个人提醒相互独立；仅在停止跟踪时清理未执行的个人提醒。")
+    helpText("官方与个人提醒相互独立；停止跟踪时清理未执行的个人提醒。")
   );
 }

@@ -29,7 +29,7 @@ const saveBar = (a, t = "保存") =>
   `<div class="savebar">${button("panelBack", "取消", "neutral")}${primary(a, t)}</div>`;
 const navAdd = ["优惠", "跟踪", "权益", "卡片", "账户 / 会籍"];
 
-function searchResults(d, q, global) {
+function searchResults(d, q, global = true) {
   const result = (space, id, label, desc, k) =>
     menu("direct:" + space + ":" + id, logo(k), esc(label), esc(desc));
   const hits = global
@@ -41,30 +41,27 @@ function searchResults(d, q, global) {
       ? benefits().filter((x) => matches(benefitSearchText(x), q))
       : walletList(searchSpace);
   let html = "";
-  if (global || d.space === 0) {
-    const extra = !global && d.scope ? discoverList({ ...d, query: q }, true).length - hits.length : 0;
-    if (extra > 0) html += button("expandSearch", `发现中另有 ${extra} 条 · 保留条件展开`, "expand");
-    if (hits.length)
-      html +=
-        heading(!global && d.scope ? "收藏" : "发现", `<small>${hits.length}</small>`) +
-        stack(
-          hits
-            .map((id) => {
-              const x = offers[id];
-              return result(
-                0,
-                id,
-                db.edits[id] || x.value,
-                x.unrelated ? "尚未关联" : `${orgName(x)} · ${fitNames[fitOf(id)]}`,
-                x.bank,
-              );
-            })
-            .join(""),
-        );
+  if ((global || d.space === 0) && hits.length) {
+    html +=
+      heading(!global && d.scope ? "收藏" : "发现", `<small>${hits.length}</small>`) +
+      stack(
+        hits
+          .map((id) => {
+            const x = offers[id];
+            return result(
+              0,
+              id,
+              db.edits[id] || x.value,
+              x.unrelated ? "尚未关联" : `${orgName(x)} · ${fitNames[fitOf(id)]}`,
+              x.bank,
+            );
+          })
+          .join(""),
+      );
   }
   if ((global || d.space === 1) && track.length)
     html +=
-      heading("跟踪") +
+      heading("跟踪", `<small>${track.length}</small>`) +
       stack(
         track
           .map((id) =>
@@ -80,7 +77,8 @@ function searchResults(d, q, global) {
       );
   if ((global || d.space === 2) && items.length)
     html +=
-      heading("卡包 · 权益") + stack(items.map((x) => result(2, x.id, x.name, x.value, x.bank)).join(""));
+      heading("卡包 · 权益", `<small>${items.length}</small>`) +
+      stack(items.map((x) => result(2, x.id, x.name, x.value, x.bank)).join(""));
   const cards = Object.keys(db.cards).filter(
     (k) =>
       (global || !d.org || db.cards[k][0] === d.org) &&
@@ -88,13 +86,13 @@ function searchResults(d, q, global) {
   );
   if ((global || d.space === 2) && cards.length)
     html +=
-      heading("卡包 · 资料") +
+      heading("卡包 · 资料", `<small>${cards.length}</small>`) +
       stack(
         cards
           .map((k) => menu("card:" + k, logo(db.cards[k][0]), esc(cardName(k)), issuers[db.cards[k][0]]))
           .join(""),
       );
-  return html || blank("没有匹配结果", global ? "试试其他关键词。" : "换个关键词或切到全局。");
+  return html || blank("没有匹配结果", "试试其他关键词，或退出全局搜索。");
 }
 
 function pendingSheet() {
@@ -150,8 +148,7 @@ function healthPane(inSettings = false) {
         line(inSettings ? "settingsTab:sources" : "sources", "gear", "检查数据源与本机模型") +
         line("retry", "reset", "重试失败项目") +
         line("reprocess", "calendar", "按日期重新分析"),
-    ) +
-    helpText("本机示例 · 只展示必要状态与失败原因。")
+    )
   );
 }
 
@@ -160,10 +157,10 @@ function sourcesPane() {
     "<h3>数据源与本机模型</h3>" +
     stack(
       menu("setup", icon("note"), "短信与 iMessage", "授权后覆盖所有可读取的来信", tag(scenario === "permission" ? "未授权" : "已授权", scenario === "permission" ? "warm" : "positive")) +
-        menu("setup", icon("globe"), "wx-db（微信）", "通过 wx-db API 拉取已选群聊，不直接访问微信", tag("已接入示例", "blue")) +
+        menu("setup", icon("globe"), "wx-db（微信）", "通过 wx-db API 拉取已选群聊，不直接访问微信", tag("已接入", "blue")) +
         menu("reprocess", icon("layers"), "oMLX · d3-flash-oQ4e + Qwen3.5-4B-8bit", "实时分析仅在 Mac 本地运行", tag(scenario === "model" ? "离线" : "就绪", scenario === "model" ? "warm" : "positive")),
     ) +
-    stack(line("setup", "layers", "首次使用引导", "演示初始化数据源与扫描流程")) +
+    stack(line("setup", "layers", "首次使用引导", "初始化数据源与扫描流程")) +
     helpText("外部快速 API 只可用于初次全量全扫。没有授权不会发送资料。")
   );
 }
@@ -428,6 +425,101 @@ function trashSheet(d) {
   return html + batchBar + helpText("支持单条恢复、勾选批量恢复或提前彻底删除。超过 30 天自动清理。");
 }
 
+function aiRecognizeSheet(d) {
+  const ai = d.aiDraft || (d.aiDraft = emptyAiDraft());
+  const hasInput = Boolean(ai.text.trim() || ai.image);
+  const res = ai.result;
+
+  const imgPreview = ai.image
+    ? `<div class="aiImgPreview"><img src="${ai.image}" alt="待识别图片"><div class="grow"><b>${esc(ai.imageName || "已粘贴图片")}</b><small>将由本机视觉模型提取字段</small></div>${button("aiRemoveImg", icon("close", 13) + " 移除图片", "text")}</div>`
+    : "";
+
+  const inputSection =
+    `<div class="aiDropArea">` +
+    `<textarea id="aiText" rows="3" placeholder="粘贴或输入活动文案、短信、链接，或按 ⌘V 粘贴截图 / 拖入图片…">${esc(ai.text)}</textarea>` +
+    imgPreview +
+    `<input id="aiFile" type="file" accept="image/*" hidden>` +
+    `<div class="aiToolbar">` +
+    `<div class="aiSamples"><small>快捷样本</small>` +
+    button("aiSample:text", "活动文案", "aiChip" + (ai.sampleKind === "text" ? " on" : "")) +
+    button("aiSample:poster", "活动海报", "aiChip" + (ai.sampleKind === "poster" ? " on" : "")) +
+    button("aiSample:card", "银行卡截图", "aiChip" + (ai.sampleKind === "card" ? " on" : "")) +
+    `</div>` +
+    `<div class="aiInputBtns">` +
+    button("aiPickFile", icon("camera", 14) + " 选择图片", "neutral") +
+    (hasInput || res ? button("aiClear", "清空", "text") : "") +
+    `<button data-action="runAI" class="primary"${hasInput ? "" : " disabled"}>${icon("spark", 15)} 开始 AI 识别</button>` +
+    `</div></div></div>`;
+
+  if (!res) {
+    return inputSection + helpText("支持粘贴文本、⌘V 粘贴剪贴板图片或拖入图片文件；识别后可核对修改再入库。");
+  }
+
+  const pipelineBar = `<div class="aiPipeline">${res.steps
+    .map((st) => `<span class="aiStep">${icon("check", 13)}<span>${esc(st)}</span></span>`)
+    .join('<span class="aiArrow" aria-hidden="true">›</span>')}</div>`;
+
+  const issuerOptions = [
+    ...Object.entries(issuers).filter(([k]) => k !== "other" && k !== "manual"),
+    ["manual", "个人记录 / 其他机构"],
+  ]
+    .map(([k, v]) => `<option value="${k}"${res.bank === k ? " selected" : ""}>${esc(v)}</option>`)
+    .join("");
+
+  let reviewHtml = "";
+  let commitAction = "commitAI";
+  let commitLabel = res.kind === "card" ? "确认录入卡片" : "确认入库";
+
+  if (res.kind === "card") {
+    const dupTag = res.existingCard
+      ? tag("已有记录 · 不重复新增", "blue")
+      : tag("新增卡片", "positive");
+    if (res.existingCard) {
+      commitAction = "card:" + res.existingCard;
+      commitLabel = "查看已有卡片";
+    }
+    reviewHtml =
+      `<div class="aiResult"><div class="between aiResultHead"><span>${tag("银行卡资料", "blue")} ${dupTag}</span><small>${esc(res.note)}</small></div>` +
+      `<div class="aiGrid2">` +
+      `<label class="input">机构<select id="aiOutIssuer">${issuerOptions}</select></label>` +
+      input("aiOutCardType", "卡组织 / 主副卡", res.cardType, "如：银联 · 主卡") +
+      `</div>` +
+      `<div class="aiGrid2">` +
+      input("aiOutCardName", "卡种名称", res.cardName, "如：自由人生白金卡") +
+      input("aiOutTail", "尾号（4 位数字，选填）", res.tail, "如：7419") +
+      `</div></div>`;
+  } else {
+    let dupTag = tag("新增活动", "positive");
+    if (res.dedup === "trash") {
+      dupTag = tag("已在回收站中 · 需先恢复原记录", "warm");
+      commitAction = "trash";
+      commitLabel = "前往回收站";
+    } else if (res.dedup === "hidden") {
+      dupTag = tag("已在不感兴趣中隐藏 · 可先恢复", "warm");
+      commitAction = "hidden";
+      commitLabel = "查看已隐藏活动";
+    } else if (res.dedup === "merge") {
+      dupTag = tag("命中已有活动 · 合并来源", "blue");
+      commitLabel = "确认合并来源";
+    }
+    const typeOptions = offerCategories
+      .map((c) => `<option value="${c}"${res.type === c ? " selected" : ""}>${c}</option>`)
+      .join("");
+    reviewHtml =
+      `<div class="aiResult"><div class="between aiResultHead"><span>${tag("优惠活动", "blue")} ${dupTag}</span><small>${esc(res.note)}</small></div>` +
+      input("aiOutTitle", "名称", res.title, "活动名称") +
+      input("aiOutValue", "收益与门槛", res.value, "如：餐饮满 ¥150 减 ¥30") +
+      `<div class="aiGrid2">` +
+      `<label class="input">机构<select id="aiOutIssuer">${issuerOptions}</select></label>` +
+      `<label class="input">类别<select id="aiOutType">${typeOptions}</select></label>` +
+      `</div>` +
+      input("aiOutCond", "截止 / 条件", res.cond, "如：12/28 截止 · 经典白金卡") +
+      `</div>`;
+  }
+
+  return inputSection + pipelineBar + reviewHtml + saveBar(commitAction, commitLabel);
+}
+
 function sheetData(d) {
   const id = d.target,
     x = offers[id],
@@ -476,12 +568,6 @@ function sheetData(d) {
               line("debitPool:other", "ticket", "其他接送机 / 礼宾服务池", "标记已核对，不扣减贵宾厅点数"),
           ) +
           button("ignoreDebit", "忽略这条扣减回执", "text"),
-      ];
-    case "search":
-      return [
-        "离线搜索",
-        segment("searchScope", [!d.space && d.scope ? "收藏" : screenTitle(d), "全局"], Number(d.global)) +
-          `<div class="searchbox">${icon("search")}<input autofocus id="q" placeholder="试试招行、龙腾、里程、博物馆" aria-label="搜索关键词" value="${esc(d.term)}"></div>${!d.global ? button("applySearch", "在当前列表中查看", "text") : ""}<div id="hits">${searchResults(d, d.term, d.global)}</div>`,
       ];
     case "filters":
       return [
@@ -611,7 +697,7 @@ function sheetData(d) {
       return [
         "按需总结",
         `<h3>${esc(x.name)}</h3><p>${x.rule}${x.limit}</p>` +
-          helpText("示例摘要，未调用模型。仅辅助阅读，不是官方依据。") +
+          helpText("AI 辅助摘要，以官方原文为准。") +
           button("evidence:" + id, "核对原文", "text"),
       ];
     case "merge":
@@ -620,27 +706,26 @@ function sheetData(d) {
         stack(
           line("diff", "link", "合并到另一活动", "先检查日期、规则和个人字段冲突") +
             line("diff", "layers", "按来源拆分", "已拆分内容不应被自动合回"),
-        ) + helpText("正式应用在写入前展示差异，未确定归属的个人事实需要单独核对。"),
+        ) + helpText("写入前展示字段差异，未确定归属的个人事实需单独核对。"),
       ];
     case "poster":
       if (scenario === "scan") return ["活动海报", helpText("海报正在加载…")];
       return [
         "海报 · 报名入口",
-        `<div class="posterFrame"><div class="posterImage"><img src="${poster}" alt="示例加油礼活动海报，报名二维码在下方"><span></span></div></div>` +
+        `<div class="posterFrame"><div class="posterImage"><img src="${poster}" alt="加油礼活动海报，报名二维码在下方"><span></span></div></div>` +
           action("zoom", "放大 / 还原") +
-          helpText("合成测试海报 · 标注的是报名入口，不是个人核销码。"),
+          helpText("标注区域为活动报名入口，并非个人核销码。"),
       ];
     case "evidence":
       return [
         "原文与依据",
-        `<h3>${x.source}</h3><small>${orgName(x)} · ${x.change ? "12/16" : x.date}</small><blockquote>${x.quote}</blockquote>${id !== "fuel" ? "" : scenario === "scan" ? helpText("海报正在加载…") : button("poster:fuel", "查看原图与报名码", "text")}${x.community ? heading("社区反馈 · 非官方") + `<p>${x.community}</p>` : ""}` +
-          helpText("本页使用虚构的原文片段，不代表真实活动。"),
+        `<h3>${x.source}</h3><small>${orgName(x)} · ${x.change ? "12/16" : x.date}</small><blockquote>${x.quote}</blockquote>${id !== "fuel" ? "" : scenario === "scan" ? helpText("海报正在加载…") : button("poster:fuel", "查看原图与报名码", "text")}${x.community ? heading("社区反馈 · 非官方") + `<p>${x.community}</p>` : ""}`,
       ];
     case "open":
       return [
         "打开官方入口",
         `<h3>${esc(x.name)}</h3>` +
-          helpText("原型不会打开真实外链。返回后不会自动标为报名、领取或已用。") +
+          helpText("打开后返回不会自动标记为已报名、已领取或已使用。") +
           primary("close", "返回活动"),
       ];
     case "fit":
@@ -776,7 +861,7 @@ function sheetData(d) {
     case "grant":
       return form(
         "确认咖啡券已到账？",
-        helpText("示例券面额 ¥25，尾号 6201，可使用至 2027/01/15。原领取期限单独保留。"),
+        helpText("券面额 ¥25，尾号 6201，可使用至 2027/01/15。原领取期限单独保留。"),
         "grantYes",
         "确认到账",
       );
@@ -791,7 +876,7 @@ function sheetData(d) {
     case "credential":
       return [
         "查看券码",
-        `<div class="coupon"><h3>${esc(ent.name)} · ${esc(ent.value)}</h3>${id === "couponA" ? `<img class="qr" alt="虚构示例券码" src="${qr}">` : ""}<div class="codeText">${esc(ent.code)}</div><p>虚构示例 · 供手机扫码核销</p></div>` +
+        `<div class="coupon"><h3>${esc(ent.name)} · ${esc(ent.value)}</h3>${id === "couponA" ? `<img class="qr" alt="核销券码" src="${qr}">` : ""}<div class="codeText">${esc(ent.code)}</div><p>可供手机扫码核销</p></div>` +
           primary("copyCode", icon("copy", 16) + " 复制券码") +
           `<div class="credentialSub">${action("markUsed:" + id, "标记这张已用", "secondary")}</div>`,
       ];
@@ -825,7 +910,7 @@ function sheetData(d) {
     case "air":
       return [
         "航司账户",
-        helpText("此处演示 Mac 官方刷新或续签入口，不访问真实账户。没有新数据时保留上次余额和时间。"),
+        helpText("通过本机连接刷新账户余额与批次；无新数据时保留上次记录。"),
       ];
     case "ledger":
       return [
@@ -863,16 +948,27 @@ function sheetData(d) {
     case "add":
       return [
         "新建",
-        stack(
-          navAdd
-            .map((n, j) => line("draft:" + j, ["discover", "track", "wallet", "cards", "person"][j], n))
-            .join(""),
-        ) + helpText("手动填写不触发材料识别。"),
+        `<div class="stack aiFeatureStack">${line(
+          "aiRecognize",
+          "spark",
+          "AI 识别",
+          "粘贴文字、链接或图片，自动解析入库",
+          tag("推荐", "blue"),
+        )}</div>` +
+          heading("手动新建") +
+          stack(
+            navAdd
+              .map((n, j) => line("draft:" + j, ["discover", "track", "wallet", "cards", "person"][j], n))
+              .join(""),
+          ),
       ];
+    case "aiRecognize":
+    case "import":
+      return ["AI 识别", aiRecognizeSheet(d)];
     case "draft":
       return form(
         "新建" + navAdd[+id],
-        input("title", "名称", "", "请输入示例名称") +
+        input("title", "名称", "", "请输入名称") +
           (+id <= 1
             ? `<label class="input">类别<select id="category">${offerCategories.map((c) => `<option value="${c}">${c}</option>`).join("")}</select></label>` +
               input("desc", "说明（选填）", "", "条件、期限或笔记")
@@ -882,10 +978,9 @@ function sheetData(d) {
                   .map(([k, v]) => `<option value="${k}">${v}</option>`)
                   .join("")}</select></label>` +
                 input("tail", +id === 4 ? "会员号 / 账号尾号（选填，支持字母数字）" : "尾号（选填，4 位数字）")
-              : input("desc", "说明（选填）", "", "条件、期限或笔记")) +
-          helpText("不要输入真实个人信息。只在当前页面内保留。"),
+              : input("desc", "说明（选填）", "", "条件、期限或笔记")),
         "create",
-        "保存示例",
+        "保存",
       );
     case "settings":
       return ["设置", settingsSplitView(d)];
@@ -923,16 +1018,6 @@ function sheetData(d) {
           helpText("F5 本地可读导出 · 非整库备份或迁移工具，不连接云端。"),
       ];
     }
-    case "import":
-      return [
-        "导入材料",
-        `<div class="dropzone">${icon("upload", 32)}<h3>粘贴或拖入材料</h3><p>文本、链接或图片 / 截图</p></div>` +
-          helpText("演示不读取文件或剪贴板。选择虚构的活动材料或银行截图体验核对流程。") +
-          stack(
-            line("importOffer", "note", "试用活动海报示例") +
-              line("importCards", "cards", "试用银行截图示例"),
-          ),
-      ];
     case "importOffer": {
       const inTrash = !live("cinema");
       const isHidden = live("cinema") && hidden("cinema");
@@ -949,7 +1034,7 @@ function sheetData(d) {
       return form(
         "核对导入",
         `<h3>周末观影礼</h3><p>${offers.cinema.value}</p>` +
-          kv("来源", "活动海报 · 示例") +
+          kv("来源", "活动海报") +
           kv("结果", resultText) +
           helpText("原始海报将保留。未确认前不写入。"),
         actionKey,
@@ -978,11 +1063,11 @@ function sheetData(d) {
     case "diffOne":
     case "diff":
       return [
-        "核对示例差异",
+        "核对变更差异",
         kv("截止日期", "12/18 → 12/31") +
           kv("个人笔记", "已锁定 · 不覆盖") +
           kv("重复证据", "合并来源，不新增活动") +
-          helpText("示例只展示确认前的差异；未调用模型或改写原始资料。") +
+          helpText("写入前确认字段变化，已锁定字段不会被覆盖。") +
           action("close", "结束预览"),
       ];
     case "setup":
@@ -990,7 +1075,7 @@ function sheetData(d) {
         "欢迎使用 Rewards Filter",
         stack(
           line("setupNext", "plus", "配置本机数据源并扫描", "信息、wx-db 与本机 oMLX 模型") +
-            line("finishSetup", "layers", "先手动浏览示例资料库", "稍后再配置来源和通知"),
+            line("finishSetup", "layers", "先进入工作区", "稍后再配置来源和通知"),
         ) + helpText("所有资料与识别均保存在本机 Mac，不依赖云同步。"),
       ];
     case "setupNext":
@@ -1000,11 +1085,11 @@ function sheetData(d) {
           line("sources", "note", "信息 · 需要完全磁盘访问权限") +
             line("sources", "layers", "本机 oMLX", "实时分析只在本机运行"),
         ) +
-          helpText("初次全扫可选快速远端 API，启用会向配置的服务发送选定材料；此预览不启用或收集任何配置。") +
-          primary("startScan", "模拟开始扫描"),
+          helpText("初次全扫可选快速远端 API，启用前需明确授权并仅发送选定材料。") +
+          primary("startScan", "开始扫描"),
       ];
     default:
-      return ["操作说明", helpText("此处演示界面，不执行外部操作。")];
+      return ["操作说明", helpText("当前暂无可用操作。")];
   }
 }
 

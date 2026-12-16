@@ -225,14 +225,6 @@ function focusPanel(d, retained = false) {
     overlay = $(".overlay", root);
   if (!overlay) return;
   if (retained) overlay.classList.add("retained");
-  if (d.sheet === "search") {
-    const q = $("#q", overlay);
-    if (q) {
-      q.focus({ preventScroll: true });
-      q.setSelectionRange(q.value.length, q.value.length);
-      return;
-    }
-  }
   // When opened via pointer click, focus the dialog container itself so Tab trap and Esc work
   // without flashing a blue focus ring on the close button or highlighting datetime-local segments.
   if (!lastInputWasKeyboard) {
@@ -240,7 +232,7 @@ function focusPanel(d, retained = false) {
     dialog?.focus({ preventScroll: true });
     return;
   }
-  const inputEl = $("input:not([type=datetime-local]),textarea", overlay);
+  const inputEl = $("input:not([type=datetime-local]):not([type=file]),textarea", overlay);
   const first = inputEl || $("button:not([disabled]),select,input", overlay);
   first?.focus({ preventScroll: true });
 }
@@ -267,8 +259,6 @@ function panelState(d) {
     airDate: d.airDate,
     airKind: d.airKind,
     airFromPeek: d.airFromPeek,
-    term: d.term,
-    global: d.global,
     settingsTab: d.settingsTab,
   };
 }
@@ -289,10 +279,7 @@ function sheet(d, key, target = "") {
   Object.assign(d, { sheet: key, target });
   if (key === "progress") d.qty = db.quant;
   if (key === "trash") d.trashPicked = [];
-  if (key === "search") {
-    d.term = d.query;
-    d.global = target === "global";
-  }
+  if (key === "aiRecognize" && !d.aiDraft) d.aiDraft = emptyAiDraft();
   showSheet(d);
 }
 

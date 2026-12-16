@@ -21,13 +21,13 @@ function studio() {
     expired: "航司 · 登录失效",
   };
   $("#studioFooter").innerHTML =
-    `<div class="studioNotes">${icon("info", 15)}<span>示例数据 · 12/18 10:05</span><span class="wide">单机本地工作区 · 仅内存演示</span></div><div class="flex"><label class="selector"><select id="scenario" aria-label="场景">${Object.entries(
+    `<div class="studioNotes">${icon("info", 15)}<span>12/18 10:05</span><span class="wide">单机本地工作区</span></div><div class="flex"><label class="selector"><select id="scenario" aria-label="场景">${Object.entries(
       scenes,
     )
       .map(([k, t]) => `<option value="${k}" ${scenario === k ? "selected" : ""}>${t}</option>`)
       .join(
         "",
-      )}</select>${icon("down", 13)}</label>${button("contrast", "增强对比", contrast ? "selected" : "")}${button("size", "大字", larger ? "selected" : "")}${tool("reset", "reset", "重置示例")}</div>`;
+      )}</select>${icon("down", 13)}</label>${button("contrast", "增强对比", contrast ? "selected" : "")}${button("size", "大字", larger ? "selected" : "")}${tool("reset", "reset", "重置")}</div>`;
   document.body.className = [
     night ? "night" : "",
     contrast ? "opaque" : "",
@@ -52,7 +52,7 @@ const badgeCount = () => pending().filter((x) => x[0] !== 3).length;
 function backLabel(d) {
   if (d.detail && !d.last?.returnDirect) return "返回 " + screenTitle(d);
   if (d.last) {
-    if (d.last.sheet === "search") return d.last.global ? "返回 全局搜索" : "返回 搜索";
+    if (d.last.globalSearch) return "返回 全局搜索";
     return "返回 " + screenTitle(d.last);
   }
   if (d.org) return "返回 " + spaces[d.space];
@@ -85,7 +85,9 @@ function sidebar(d) {
 }
 function macbar(d) {
   const noSide = !d.showSide || layout === 1;
-  return `<div class="macbar">${noSide ? `<div class="traffic inlineTraffic" aria-hidden="true"><i></i><i></i><i></i></div>${tool("panel", "sidebar", layout === 1 ? "导航" : "展开侧栏")}` : ""}${d.org || d.last || (narrow() && d.detail) ? tool("left", "back", backLabel(d)) : ""}<h2>${screenTitle(d)}</h2>${accountButton(d)}<div class="grow"></div>${button("import", icon("upload", 16) + "导入", "lightbtn")}<div class="searchField">${icon("search", 15)}<input id="inlineSearch" type="search" value="${esc(d.query)}" placeholder="筛选${screenTitle(d)}…" aria-label="筛选当前列表" autocomplete="off">${d.query ? button("clearQ", icon("close", 12), "searchClear", "清除搜索") : ""}${button("search:global", "全局", "globalPill", "全局搜索 (⌘K)")}</div><div class="glass cluster">${taskButton()}${tool("plus", "add", "手动新建")}${tool("dots", "more", "更多")}</div></div>`;
+  const globalOn = Boolean(d.globalSearch);
+  const globalBtn = `<button data-action="toggleGlobal" class="globalPill${globalOn ? " on" : ""}" aria-pressed="${globalOn}" aria-label="${globalOn ? "退出全局搜索" : "全局搜索 (⌘K)"}" title="${globalOn ? "退出全局搜索 (Esc)" : "全局搜索 (⌘K)"}">全局</button>`;
+  return `<div class="macbar">${noSide ? `<div class="traffic inlineTraffic" aria-hidden="true"><i></i><i></i><i></i></div>${tool("panel", "sidebar", layout === 1 ? "导航" : "展开侧栏")}` : ""}${d.org || d.last || (narrow() && d.detail) ? tool("left", "back", backLabel(d)) : ""}<h2>${screenTitle(d)}</h2>${accountButton(d)}<div class="grow"></div>${button("import", icon("upload", 16) + "导入", "lightbtn")}<div class="searchField${globalOn ? " global" : ""}">${icon("search", 15)}<input id="inlineSearch" type="search" value="${esc(d.query)}" placeholder="${globalOn ? "全局搜索 发现 / 跟踪 / 卡包…" : `筛选${screenTitle(d)}…`}" aria-label="${globalOn ? "全局搜索" : "筛选当前列表"}" autocomplete="off">${d.query ? button("clearQ", icon("close", 12), "searchClear", "清除搜索") : ""}${globalBtn}</div><div class="glass cluster">${taskButton()}${tool("plus", "add", "新建")}${tool("dots", "more", "更多")}</div></div>`;
 }
 function banner(d) {
   if (!d.warning) return "";
@@ -290,9 +292,12 @@ function emptyList(d) {
   );
 }
 function blank(title, desc, a = "", extra = "") {
-  return `<div class="blank">${icon("layers", 30)}<h3>${title}</h3><p>${desc}</p>${a ? button(a, a === "clearFilters" ? "清除筛选" : "手动新建", "secondary") : ""}${extra}</div>`;
+  return `<div class="blank">${icon("layers", 30)}<h3>${title}</h3><p>${desc}</p>${a ? button(a, a === "clearFilters" ? "清除筛选" : "新建", "secondary") : ""}${extra}</div>`;
 }
 function list(d) {
+  if (d.globalSearch) {
+    return `<div class="master"><div class="globalSearchBar"><span>${icon("search", 14)}全局搜索 · 跨发现、跟踪与卡包</span>${button("exitGlobal", "退出全局", "text")}</div><div class="scroll listing globalListing">${searchResults(d, d.query, true)}</div></div>`;
+  }
   const html =
     scenario === "empty" && !db.changed
       ? blank(
@@ -356,7 +361,9 @@ function offerDetail(d, id) {
           `<img src="${poster}" alt=""><span>原始海报 · 报名码<small>点开放大并定位</small></span>${icon("right", 15)}`,
           "posterPreview",
         )
-      : "") +
+      : x.customPoster
+        ? `<div class="posterPreview customPosterPreview"><img src="${x.customPoster}" alt="已附活动图片"><span>AI 识别原始图片<small>已随记录保存在本机</small></span></div>`
+        : "") +
     disclosure(
       x.bank === "manual" ? "个人记录原文" : "官方原文",
       `<small>${x.source} · ${x.change ? "12/16" : x.date}</small><blockquote>${x.quote}</blockquote><p class="sourceHint" role="status"></p>${button("evidence:" + id, "查看依据 " + icon("right", 12), "text")}`,
@@ -370,7 +377,7 @@ function offerDetail(d, id) {
     ) +
     disclosure(
       "参与入口和材料",
-      `<p>官方入口 · ${x.entry}</p>${button("open:" + id, "打开原链接 " + icon("external", 14), "text")}<p>${id !== "fuel" ? "本条为文字来源。" : scenario === "scan" ? "海报正在加载…" : "示例海报已缓存。"}</p>`,
+      `<p>官方入口 · ${x.entry}</p>${button("open:" + id, "打开原链接 " + icon("external", 14), "text")}<p>${id !== "fuel" ? (x.customPoster ? "已附本机识别图片。" : "本条为文字来源。") : scenario === "scan" ? "海报正在加载…" : "活动海报已缓存。"}</p>`,
       "materials",
     );
   const handledClaim = id === "coffee" && db.claim > 0;
@@ -463,7 +470,7 @@ function benefitDetail(d, id) {
       (id === "claim"
         ? kv("来源", "冬日咖啡礼 · 12 月期")
         : id === "unpaired"
-          ? kv("来源", "独立入账凭证（1A 未配对示例）")
+          ? kv("来源", "独立入账凭证（待配对）")
           : kv(
               "同批到账",
               `共 2 张 · 剩余 ${["couponA", "couponB"].filter((k) => !db.used.includes(k) && benefit(k)).length} 张`,
@@ -542,7 +549,7 @@ function drawDevice(d) {
   }
   const detail =
     scenario === "empty" && !db.changed
-      ? blank("准备就绪", "从手动新建开始，或导入一份示例材料。")
+      ? blank("准备就绪", "点「+」使用 AI 识别或手动新建，也可先配置数据源。")
       : !d.selected
         ? blank("暂无选择", "选择一项查看详细信息。")
         : d.space === 0

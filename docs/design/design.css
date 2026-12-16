@@ -556,6 +556,10 @@ aside.sidebar .issuer {
   background: transparent;
   color: var(--dim);
 }
+.issuer .fallback svg {
+  width: 15px;
+  height: 15px;
+}
 .sidefoot {
   flex: none;
   padding-top: 8px;
@@ -628,6 +632,14 @@ aside.sidebar .issuer {
   border-color: var(--accent);
   background: var(--paper);
 }
+.searchField.global {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--tint) 58%, var(--paper));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.searchField.global > svg {
+  color: var(--accent);
+}
 .searchField input {
   flex: 1;
   min-width: 0;
@@ -662,6 +674,43 @@ aside.sidebar .issuer {
 .globalPill:hover {
   background: var(--tint);
   filter: brightness(1.04);
+}
+.globalPill.on,
+.globalPill.on:hover {
+  color: white;
+  background: var(--solid);
+}
+.globalSearchBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--tint) 42%, var(--paper));
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--accent);
+  flex: none;
+}
+.globalSearchBar > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.globalListing {
+  padding: 12px 12px 28px;
+}
+.globalListing .heading {
+  font-size: 12.5px;
+  color: var(--dim);
+  margin: 14px 6px 6px;
+}
+.globalListing .heading:first-child {
+  margin-top: 2px;
+}
+.globalListing .stack {
+  margin-bottom: 10px;
 }
 .task {
   position: relative;
@@ -931,7 +980,8 @@ aside.sidebar .issuer {
 .identity {
   gap: 12px;
 }
-.identity .logo {
+.identity .logo,
+.identity .fallback {
   width: 40px;
   height: 40px;
 }
@@ -1454,8 +1504,150 @@ body.night .mac .overlay.popover {
 .mac .popover .sheet.pending {
   width: min(418px, calc(100% - 36px));
 }
-.mac .sheet.search {
-  width: min(520px, calc(100% - 36px));
+.mac .sheet.aiRecognize,
+.mac .sheet.import {
+  width: min(560px, calc(100% - 36px));
+}
+.aiFeatureStack {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
+  background: color-mix(in srgb, var(--tint) 36%, var(--paper));
+}
+.aiDropArea {
+  border: 1.5px dashed color-mix(in srgb, var(--accent) 34%, var(--line));
+  border-radius: 16px;
+  padding: 12px;
+  background: color-mix(in srgb, var(--page) 75%, var(--paper));
+  transition:
+    border-color 0.14s,
+    background 0.14s;
+}
+.aiDropArea.dragging {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--tint) 48%, var(--paper));
+}
+.aiDropArea textarea {
+  min-height: 78px;
+  margin-top: 0;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  padding: 10px 12px;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+.aiImgPreview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+}
+.aiImgPreview img {
+  width: 56px;
+  height: 44px;
+  object-fit: cover;
+  border-radius: 7px;
+  flex: none;
+  border: 1px solid var(--line);
+}
+.aiImgPreview b {
+  display: block;
+  font-size: 13px;
+}
+.aiImgPreview small {
+  display: block;
+  font-size: 11.5px;
+}
+.aiToolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 10px;
+}
+.aiSamples {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.aiChip {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 14px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  color: var(--dim);
+}
+.aiChip.on {
+  color: var(--accent);
+  background: var(--tint);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  font-weight: 560;
+}
+.aiInputBtns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.aiInputBtns .primary {
+  margin-left: auto;
+  min-height: 34px;
+  padding: 6px 14px;
+}
+.aiInputBtns .neutral {
+  min-height: 34px;
+  padding: 6px 12px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+}
+.aiPipeline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 13px 0 11px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--mint) 48%, var(--paper));
+  border: 1px solid color-mix(in srgb, var(--good) 18%, transparent);
+  font-size: 11.5px;
+  color: var(--good);
+}
+.aiStep {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 560;
+}
+.aiArrow {
+  color: var(--dim);
+  font-weight: 600;
+}
+.aiResult {
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  padding: 12px 14px 14px;
+  background: var(--paper);
+}
+.aiResultHead {
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+.aiResult .input {
+  margin: 9px 0 4px;
+}
+.aiGrid2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.customPosterPreview {
+  border-radius: 12px;
+  align-items: center;
 }
 .mac .sheet.settings {
   width: min(720px, calc(100% - 36px));
