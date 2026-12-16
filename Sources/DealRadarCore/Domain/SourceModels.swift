@@ -35,17 +35,20 @@ public struct PendingFactItem: Codable, Hashable, Sendable {
     public let id: String
     public let fact: FactReadItem
     public let candidateOfferIds: [String]
+    public let candidateEntitlementIds: [String]
     public let createdAt: String
 
     public init(
         id: String,
         fact: FactReadItem,
-        candidateOfferIds: [String],
+        candidateOfferIds: [String] = [],
+        candidateEntitlementIds: [String] = [],
         createdAt: String = ISO8601Timestamp.string()
     ) {
         self.id = id
         self.fact = fact
         self.candidateOfferIds = candidateOfferIds
+        self.candidateEntitlementIds = candidateEntitlementIds
         self.createdAt = createdAt
     }
 }

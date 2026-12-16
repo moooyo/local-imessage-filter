@@ -81,11 +81,35 @@ public struct EntitlementBucket: Codable, Hashable, Sendable {
     public let label: String
     public let quantity: ScaledQuantity
     public let expiresAt: CivilDate?
+    public let kind: AirlineValidityKind
+    /// Optional stable batch identifier to keep distinct same-date redeemable expiry batches separate.
+    public let batchID: String?
 
-    public init(label: String, quantity: ScaledQuantity, expiresAt: CivilDate? = nil) {
+    public init(
+        label: String,
+        quantity: ScaledQuantity,
+        expiresAt: CivilDate? = nil,
+        kind: AirlineValidityKind = .redeemableExpiry,
+        batchID: String? = nil
+    ) {
         self.label = label
         self.quantity = quantity
         self.expiresAt = expiresAt
+        self.kind = kind
+        self.batchID = batchID
+    }
+
+    public static func evaluationCutoff(
+        label: String = "本期考核截止",
+        expiresAt: CivilDate
+    ) -> EntitlementBucket {
+        EntitlementBucket(
+            label: label,
+            quantity: ScaledQuantity(minorUnits: 0, unit: .count),
+            expiresAt: expiresAt,
+            kind: .qualifyingEvaluationCutoff,
+            batchID: nil
+        )
     }
 }
 
@@ -97,6 +121,14 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
     public var qualifyingSegments: ScaledQuantity?
     public var lastRefreshedAt: String?
     public var sessionNeedsReauth: Bool
+    /// Explicit unified qualification evaluation cutoff (never auto-zeros progress; distinct from tier expiry).
+    public var qualifyingEvaluationCutoff: CivilDate?
+    /// Elite membership tier expiration date (strictly distinct from qualification evaluation cutoff).
+    public var tierExpiresAt: CivilDate?
+    /// True after manual balance calibration until the next verified official refresh.
+    public var redeemableBatchesPendingVerification: Bool
+    /// Optional governing IANA time zone for the airline account's civil calendar dates.
+    public var accountTimeZone: String?
 
     public init(
         programName: String? = nil,
@@ -105,7 +137,11 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
         qualifyingMiles: ScaledQuantity? = nil,
         qualifyingSegments: ScaledQuantity? = nil,
         lastRefreshedAt: String? = nil,
-        sessionNeedsReauth: Bool = false
+        sessionNeedsReauth: Bool = false,
+        qualifyingEvaluationCutoff: CivilDate? = nil,
+        tierExpiresAt: CivilDate? = nil,
+        redeemableBatchesPendingVerification: Bool = false,
+        accountTimeZone: String? = nil
     ) {
         self.programName = programName
         self.memberNumber = memberNumber
@@ -114,6 +150,10 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
         self.qualifyingSegments = qualifyingSegments
         self.lastRefreshedAt = lastRefreshedAt
         self.sessionNeedsReauth = sessionNeedsReauth
+        self.qualifyingEvaluationCutoff = qualifyingEvaluationCutoff
+        self.tierExpiresAt = tierExpiresAt
+        self.redeemableBatchesPendingVerification = redeemableBatchesPendingVerification
+        self.accountTimeZone = accountTimeZone
     }
 }
 
@@ -138,6 +178,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var periodKey: String?
     public var issuanceBatchId: String?
     public var expiresAt: String?
+    public var expectedPayoutDeadline: String?
     public var bucketsJSON: String
     public var metadataJSON: String
     public var logsJSON: String
@@ -169,6 +210,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         case periodKey = "period_key"
         case issuanceBatchId = "issuance_batch_id"
         case expiresAt = "expires_at"
+        case expectedPayoutDeadline = "expected_payout_deadline"
         case bucketsJSON = "buckets_json"
         case metadataJSON = "metadata_json"
         case logsJSON = "logs_json"
@@ -201,6 +243,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         periodKey: String? = nil,
         issuanceBatchId: String? = nil,
         expiresAt: String? = nil,
+        expectedPayoutDeadline: String? = nil,
         buckets: [EntitlementBucket] = [],
         airlineMetadata: AirlineMetadata? = nil,
         logs: [EntitlementLogEntry] = [],
@@ -237,6 +280,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         self.periodKey = periodKey
         self.issuanceBatchId = issuanceBatchId
         self.expiresAt = expiresAt
+        self.expectedPayoutDeadline = expectedPayoutDeadline
         self.bucketsJSON = CoreJSON.encode(buckets)
         self.metadataJSON = airlineMetadata.map { CoreJSON.encode($0) } ?? "{}"
         self.logsJSON = CoreJSON.encode(logs)

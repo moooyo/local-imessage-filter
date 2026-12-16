@@ -104,16 +104,11 @@ public final class PipelineOrchestrator: Sendable {
                 let combinedEntries = EntryNormalizer.mergeAndSort(posterEntries + textEntries)
 
                 let existingOffers = try offerRepo.fetchActiveOffers()
+                var plans: [OfferRepository.DiscoveryPlan] = []
                 for card in cards {
-                    // Commit new offer first, then check decoupled HardCandidateFilter + Match for flat absorption
-                    let committed = try offerRepo.commitDiscoveredOffers(
-                        [card],
-                        source: source,
-                        entries: combinedEntries,
-                        attachments: posterAttachments
+                    let created = offerRepo.discoveryDraft(
+                        card, source: source, entries: combinedEntries, attachments: posterAttachments
                     )
-                    guard let created = committed.first else { continue }
-
                     let target = CandidateTarget(
                         issuer: created.issuer,
                         title: created.title,
@@ -130,7 +125,7 @@ public final class PipelineOrchestrator: Sendable {
                         from: existingOffers,
                         mode: .offerDedup
                     )
-                    var finalOffer = created
+                    var match: OfferRecord?
                     if !candidates.isEmpty {
                         let matchCandidates = candidates.map {
                             MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
@@ -145,31 +140,24 @@ public final class PipelineOrchestrator: Sendable {
                                 transport: transport
                             )
                         }
-                        if let matchedID {
-                            finalOffer = try offerRepo.mergeOffers(sourceOfferId: created.id, into: matchedID)
-                            mergedIDs.append(matchedID)
-                        } else {
-                            discoveredIDs.append(created.id)
-                        }
-                    } else {
-                        discoveredIDs.append(created.id)
+                        match = candidates.first { $0.id == matchedID }
                     }
-
-                    // Extract(Fit): run on active offers (skip already-expired offers during backfill!)
-                    let isExpired = isOfferExpired(finalOffer, relativeTo: now)
-                    if priority != .backfill || !isExpired {
-                        let terms = "\(finalOffer.issuer) \(finalOffer.title) \(finalOffer.benefit) \(finalOffer.path ?? "") \(source.rawText)"
-                        if let fit = try? await queue.enqueue(priority: priority, operation: { [transport] in
+                    var fit: FitPredicate?
+                    if priority != .backfill || !isOfferExpired(match ?? created, relativeTo: now) {
+                        let terms = "\(created.issuer) \(created.title) \(created.benefit) \(created.path ?? "") \(source.rawText)"
+                        fit = try? await queue.enqueue(priority: priority) { [transport] in
                             try await FactAndExtractCodec.extractFit(termsText: terms, transport: transport)
-                        }) {
-                            _ = try offerRepo.applyAIEnrichment(offerId: finalOffer.id, fitPredicate: fit)
                         }
                     }
+                    plans.append(.init(card: card, target: match, fit: fit))
                 }
-
-                try sourceRepo.markSourceLaneStatus(sourceId: source.id, discoverStatus: .done)
+                try Task.checkCancellation()
+                (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
+                    plans, source: source, entries: combinedEntries, attachments: posterAttachments
+                )
             } catch {
-                try sourceRepo.markSourceLaneStatus(sourceId: source.id, discoverStatus: .failed, failureReason: String(describing: error))
+                try sourceRepo.markSourceLaneStatus(sourceId: source.id, discoverStatus: .failed,
+                                                    failureReason: String(describing: error), expectedRevision: source.revision)
                 throw error
             }
         }
@@ -187,10 +175,9 @@ public final class PipelineOrchestrator: Sendable {
                         try await FactAndExtractCodec.runFactRead(source: source, transport: transport)
                     }
                     let activeOffers = try offerRepo.fetchActiveOffers()
-                    for (idx, fact) in facts.enumerated() {
+                    for fact in facts {
                         let (applied, queued) = try await applyValidatedFact(
                             fact,
-                            index: idx,
                             source: source,
                             activeOffers: activeOffers,
                             priority: priority
@@ -284,7 +271,6 @@ public final class PipelineOrchestrator: Sendable {
 
     private func applyValidatedFact(
         _ fact: FactReadItem,
-        index: Int,
         source: SourceRecord,
         activeOffers: [OfferRecord],
         priority: InferencePriority
@@ -334,13 +320,24 @@ public final class PipelineOrchestrator: Sendable {
             existingPart = try walletRepo.fetchParticipation(offerId: oid, periodKey: period)
         }
 
+        if fact.category == .usage || fact.category == .balanceCheckpoint {
+            let outcome = try sourceRepo.receipts.ingestEntitlementReceipt(fact, sourceId: source.id)
+            switch outcome {
+            case .applied:
+                return (true, false)
+            case .queuedPending:
+                return (false, true)
+            case .alreadyHandled, .rejected:
+                return (false, false)
+            }
+        }
+
         let decision = EvidenceGuard.validateFact(
             fact,
             source: source,
             matchedOfferIds: matchedOfferIDs,
             targetOffer: targetOffer,
-            existingParticipation: existingPart,
-            itemIndex: index
+            existingParticipation: existingPart
         )
 
         switch decision {
@@ -369,21 +366,7 @@ public final class PipelineOrchestrator: Sendable {
             _ = try walletRepo.grantEntitlements(records)
             return (true, false)
 
-        case .appendEntitlementLog(_, let canonicalIssuer, let entry):
-            let activeEnts = try walletRepo.fetchActiveEntitlements()
-            if let pool = activeEnts.first(where: { $0.canonicalIssuer == canonicalIssuer && $0.family == .allowancePool }) {
-                if entry.kind == .balanceCheckpoint {
-                    _ = try walletRepo.recordBalanceCheckpoint(entitlementId: pool.id, checkpoint: entry)
-                } else {
-                    _ = try walletRepo.recordEntitlementUse(
-                        entitlementId: pool.id,
-                        entry: entry,
-                        markVoucherUsedIfExhausted: false,
-                        isUserAction: false
-                    )
-                }
-                return (true, false)
-            }
+        case .appendTargetedEntitlementLog, .appendEntitlementLog:
             return (false, false)
 
         case .queueAmbiguousPendingFact(let pending):

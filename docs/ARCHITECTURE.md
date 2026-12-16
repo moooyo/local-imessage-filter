@@ -6,7 +6,7 @@ Rewards Filter is a local-first personal application for macOS and iOS (one Mac 
 
 Companion [AI_ARCHITECTURE.md](AI_ARCHITECTURE.md) defines the `Qwen3.5-4B-8bit` inference contracts, schemas, dual-guarded link-safety gating, optional one-time backfill API override, batch reanalysis, and empirical evaluation benchmarks.
 
-> **Baseline vs. Target Status (2026-12-16):** The repository currently contains the Steps 1–3 SwiftPM library baseline (`DealRadarCore`, `DealRadarAI`, `DealRadarMacEngine`) with unit tests. Features, schema extensions, and audit-driven invariant fixes marked **(Target)** or **(Target extension)** below are **not yet implemented** in the current baseline. Neither native app target (`DealRadar` macOS nor the updated `DealRadarIOS` target linking `DealRadarCore` only) has been delivered yet; legacy Step 1–3 artifacts slated for retirement (`SnapshotBackupManager`, manual `InterestEvaluator` / `interest_rules_json`, `ReminderLevel.priority`, and legacy `ios/project.yml` package products) are explicitly flagged in Sections 2–7.
+> **Implementation status (2026-12-16):** The three libraries now include the scoped kernel restructuring described in §4.1. The native SwiftUI preview targets use synthetic data; they are not production apps. Signed-device sync, real data ingestion, verified airline fields and notification delivery are separate acceptance gates. Remaining target work includes `change_history_json`, claim fulfillment, the production app targets and retirement of legacy backup, interest and packaging artifacts.
 
 ---
 
@@ -142,7 +142,7 @@ Package.swift (swift-tools-version: 6.2 · macOS 26 / iOS 26 · GRDB 7)
 
 Each device maintains one private GRDB `DatabasePool` with `PRAGMA journal_mode = WAL`. Synced tables omit hard SQLite `FOREIGN KEY` constraints so out-of-order CloudKit batches import directly in a single transaction; repositories enforce referential invariants and cascade cleanup, and UI queries join safely.
 
-The database preserves the **7-table design**: **5 synced entity tables** (`offers`, `holdings`, `participations`, `entitlements`, `user_profile`) and **2 device-local tables** (`sources` on Mac, `local_kv` on both). Progress snapshots and entitlement ledgers are stored directly as soft-deletable `logs_json` arrays on their parent `participations` and `entitlements` rows. Target v1 requirements that need additional columns or JSON sub-fields are explicitly marked as **Target extensions** below rather than assumed to exist in the current Step 1 migration (`v1_clean_7_tables`).
+The database preserves the **7-table design**: **5 synced entity tables** (`offers`, `holdings`, `participations`, `entitlements`, `user_profile`) and **2 device-local tables** (`sources` on Mac, `local_kv` on both). Progress snapshots and entitlement ledgers are stored directly as soft-deletable `logs_json` arrays on their parent `participations` and `entitlements` rows. Seven tables are the starting point, not a correctness constraint. Require an observed uniqueness, replay or payload problem before adding a table or a new CloudKit record type. A local split does not, by itself, bound a cloud record. No permanent global action journal is required.
 
 ### 3.1 Core Value Types
 
@@ -185,17 +185,16 @@ public struct AttachmentRef: Codable, Hashable, Sendable {
 /// Target v1 reminder level (C3/C4 — merges normal & important, retiring baseline `.priority`):
 ///   - Ordinary tracked activities: `.off` | `.on`
 ///   - Timed drops only: `.off` | `.on` | `.mustGrab` (Q2 dual-device redundancy)
-/// (Current Step 1 baseline enum still contains `off | normal | priority | must_grab`.)
 public enum ReminderLevel: String, Codable, Hashable, CaseIterable, Sendable {
     case off
-    case on                         // Baseline raw value currently "normal"; retire "priority"
+    case normal                     // On for ordinary reminders
     case mustGrab = "must_grab"     // Valid for timed drops only
 }
 ```
 
 ### 3.2 SQLite Schema (5 Synced + 2 Local = 7 Tables)
 
-The SQL below shows the **existing Step 1 baseline (`v1_clean_7_tables`)** for reference, with comments marking **Target v1 extensions** (proposed clean-slate schema changes, not a legacy compatibility requirement) and **Baseline columns to retire/narrow**.
+The SQL below describes the clean, unreleased schema (`v1_clean_7_tables`). Use fresh test libraries. Pending additions are commented out; the authoritative DDL is in [DatabaseContainer.swift](../Sources/DealRadarCore/Storage/DatabaseContainer.swift).
 
 ```sql
 -- 1. [Mac local] Authorized inputs, host-assigned B#/QR# anchors, revisioning, bounded attachment retries & dual-lane status
@@ -265,10 +264,9 @@ CREATE TABLE offers (
     local_revision             INTEGER NOT NULL DEFAULT 0, -- device-local monotonic counter (never synced)
     created_at                 TEXT NOT NULL,
     ai_updated_at              TEXT NOT NULL, -- Advanced by Mac AI enrichment only
-    user_field_ts_json         TEXT NOT NULL DEFAULT '{}'  -- [fieldKey: ISO-8601 UTC]: unified AI-overwrite lock & per-field CloudKit LWW
-    -- [Target v1 extensions — not yet in Step 1 migration]:
-    -- tracked_at              TEXT           -- First-added-to-Tracking UTC instant for stable newest-first Tracking sort (G7)
-    -- change_history_json     TEXT NOT NULL DEFAULT '[]' -- [OfferFieldChange]: in-place material-change date & before/after values (G4)
+    user_field_ts_json         TEXT NOT NULL DEFAULT '{}',  -- [fieldKey: ISO-8601 UTC]: unified AI-overwrite lock & per-field CloudKit LWW
+    tracked_at              TEXT           -- First-added-to-Tracking UTC instant for stable newest-first Tracking sort (G7)
+    -- Target: change_history_json     TEXT NOT NULL DEFAULT '[]' -- [OfferFieldChange]: in-place material-change date & before/after values (G4)
 );
 CREATE INDEX idx_offers_feed ON offers(deleted_at, category, published_at DESC);
 CREATE INDEX idx_offers_issuer ON offers(deleted_at, canonical_issuer);
@@ -291,9 +289,8 @@ CREATE TABLE holdings (
     sync_dirty            INTEGER NOT NULL DEFAULT 1,
     local_revision        INTEGER NOT NULL DEFAULT 0,
     created_at            TEXT NOT NULL,
-    updated_at            TEXT NOT NULL
-    -- [Target v1 extension — not yet in Step 1 migration]:
-    -- user_field_ts_json TEXT NOT NULL DEFAULT '{}' -- Per-field LWW so concurrent cross-device holding edits never clobber
+    updated_at            TEXT NOT NULL,
+    user_field_ts_json TEXT NOT NULL DEFAULT '{}' -- Per-field LWW so concurrent cross-device holding edits never clobber
 );
 
 -- 4. [Synced] Scoped participation per (offer, period, optional holding) with deterministic UUIDv5 scope ID & embedded progress snapshots
@@ -304,7 +301,7 @@ CREATE TABLE participations (
     subject_holding_id TEXT,             -- optional logical ref to holdings.id
     enrollment_state   TEXT NOT NULL DEFAULT 'not_enrolled', -- not_enrolled | enrolled | skipped | stopped
     tracking_enabled   INTEGER NOT NULL DEFAULT 0,           -- one-tap Track sets 1 immediately (reminders stay off)
-    reminder_level     TEXT NOT NULL DEFAULT 'off',          -- [Baseline: off|normal|priority|must_grab; Target: off|on|must_grab (drops only)]
+    reminder_level     TEXT NOT NULL DEFAULT 'off',          -- off|normal|must_grab (drops only)
     quota_use_ids_json TEXT NOT NULL DEFAULT '[]',           -- Set of unique use action IDs (count = array length)
     logs_json          TEXT NOT NULL DEFAULT '[]',           -- [ProgressSnapshot], soft-deletable by deletedAt
     source_ids_json    TEXT NOT NULL DEFAULT '[]',
@@ -313,10 +310,9 @@ CREATE TABLE participations (
     local_revision     INTEGER NOT NULL DEFAULT 0,
     created_at         TEXT NOT NULL,
     ai_updated_at      TEXT NOT NULL,
-    user_field_ts_json TEXT NOT NULL DEFAULT '{}'            -- Per-field user edit timestamps for conflict-free CloudKit LWW
-    -- [Target v1 extensions — not yet in Step 1 migration]:
-    -- occurrence_states_json  TEXT NOT NULL DEFAULT '{}'    -- [occurrenceKey: OccurrenceState] independent confirm/skip per occurrence in period
-    -- personal_reminders_json TEXT NOT NULL DEFAULT '[]'    -- [PersonalReminderTime] optional offline iPhone reminder instants (C3)
+    user_field_ts_json TEXT NOT NULL DEFAULT '{}',            -- Per-field user edit timestamps for conflict-free CloudKit LWW
+    occurrence_states_json  TEXT NOT NULL DEFAULT '{}',    -- [occurrenceKey: OccurrenceState] independent confirm/skip per occurrence in period
+    personal_reminders_json TEXT NOT NULL DEFAULT '[]'    -- [PersonalReminderTime] optional offline iPhone reminder instants (C3)
 );
 CREATE UNIQUE INDEX idx_participations_scope
     ON participations(offer_id, period_key, COALESCE(subject_holding_id, ''));
@@ -351,10 +347,9 @@ CREATE TABLE entitlements (
     local_revision          INTEGER NOT NULL DEFAULT 0,
     created_at              TEXT NOT NULL,
     system_updated_at       TEXT NOT NULL, -- Advanced by Mac AI / airline API refresh
-    user_field_ts_json      TEXT NOT NULL DEFAULT '{}'  -- Per-field user edit timestamps for conflict-free CloudKit LWW
-    -- [Target v1 extensions — not yet in Step 1 migration]:
-    -- expected_payout_deadline        TEXT -- Official latest payout date for state='promised' (bounded D+1/D+8 checks; estimates excluded)
-    -- fulfilled_claim_entitlement_id  TEXT -- Links award_delivered back to originating claimable entitlement so delivery closes claim task
+    user_field_ts_json      TEXT NOT NULL DEFAULT '{}',  -- Per-field user edit timestamps for conflict-free CloudKit LWW
+    expected_payout_deadline        TEXT -- Official latest payout date for state='promised' (bounded D+1/D+8 checks; estimates excluded)
+    -- Target: fulfilled_claim_entitlement_id  TEXT -- Links award_delivered back to originating claimable entitlement so delivery closes claim task
 );
 CREATE INDEX idx_entitlements_active ON entitlements(deleted_at, state, expires_at);
 
@@ -370,9 +365,8 @@ CREATE TABLE user_profile (
     sync_dirty              INTEGER NOT NULL DEFAULT 1,
     local_revision          INTEGER NOT NULL DEFAULT 0,
     user_field_ts_json      TEXT NOT NULL DEFAULT '{}',   -- Per-field LWW so concurrent settings edits never clobber
-    updated_at              TEXT NOT NULL
-    -- [Target v1 extension — not yet in Step 1 migration]:
-    -- daytime_reminder_hour INTEGER NOT NULL DEFAULT 10  -- Designated daytime reminder hour for date-only deadlines (C3/C5)
+    updated_at              TEXT NOT NULL,
+    daytime_reminder_hour INTEGER NOT NULL DEFAULT 10  -- Designated daytime reminder hour for date-only deadlines (C3/C5)
 );
 
 -- 7. [Device local] Atomic control state (stream cursors, selectionGeneration, pending_ck_deletes, pending_asset_uploads, CKSyncEngine state, UI restore)
@@ -383,15 +377,15 @@ CREATE TABLE local_kv (
 );
 ```
 
-#### Summary of Target Schema Alignment Delta (Within the Seven Tables)
+#### Schema Alignment Within the Seven Tables
 
 | Table | Change Type | Purpose |
 |---|---|---|
-| `offers` | Add `tracked_at`, `change_history_json`; narrow `follow_override` | Stable newest-first Tracking sort (G7); in-place material-change annotations with date & before/after values (G4); per-offer dismissal only (no manual follow states). |
-| `holdings` | Add `user_field_ts_json` | Field-level CloudKit LWW for concurrent holding profile edits instead of whole-row `updated_at` overwrite. |
-| `participations` | Add `occurrence_states_json`, `personal_reminders_json`; narrow `reminder_level` | Independent per-occurrence confirm/skip within a period (target); offline iPhone personal reminder instants (C3); retire `priority` tier (C3/C4). |
-| `entitlements` | Add `expected_payout_deadline`, `fulfilled_claim_entitlement_id`; LWW `linked_holding_ids_json` | Bounded D+1/D+8 overdue payout checks on official latest deadlines (C6); close `claimable` tasks on delivery (target); prevent unlinked cards from resurrecting on sync (target). |
-| `user_profile` | Retire `interest_rules_json`; add `daytime_reminder_hour` | Remove manual interest rules (2026-12-16 decision); designate daytime reminder hour for date-only deadlines (C3/C5). |
+| `offers` | Implemented `tracked_at`; pending `change_history_json`; narrow `follow_override` | Stable newest-first Tracking sort (G7); in-place material-change annotations with date & before/after values (G4); per-offer dismissal only (no manual follow states). |
+| `holdings` | Implemented `user_field_ts_json` | Field-level CloudKit LWW for concurrent holding profile edits instead of whole-row `updated_at` overwrite. |
+| `participations` | Implemented `occurrence_states_json`, `personal_reminders_json`; narrowed `reminder_level` | Independent per-occurrence confirm/skip within a period; offline iPhone personal reminder instants (C3); retired `priority` tier (C3/C4). |
+| `entitlements` | Implemented `expected_payout_deadline` and per-link stamps; pending `fulfilled_claim_entitlement_id` | Bounded D+1/D+8 overdue payout checks on official latest deadlines (C6); close `claimable` tasks on delivery (target); prevent unlinked cards from resurrecting on sync. |
+| `user_profile` | Retire `interest_rules_json`; implemented `daytime_reminder_hour` | Remove manual interest rules (2026-12-16 decision); designate daytime reminder hour for date-only deadlines (C3/C5). |
 
 ### 3.3 Typed JSON Column Contracts
 
@@ -448,6 +442,7 @@ public struct FitEvaluation: Equatable, Sendable {
 /// Stored in `offers.planning_json` (pre-filled on reminder opt-in -> merges by `user_field_ts_json["planning_json"]`).
 public struct OfferPlanningRules: Codable, Hashable, Sendable {
     public var enrollmentMode: EnrollmentMode? // .manual | .auto | .none | .unknown
+    public var additionalEnrollmentDeadlines: [String]? // Explicit additional windows; no speculative recurrence
     public var enrollmentDeadline: String?     // ISO civil date ("YYYY-MM-DD") or UTC instant (preserve date-only vs. timed!)
     public var paymentChannel: String?         // e.g. "BoC Pay 扫码支付"
     public var validWeekdays: [Int]?           // 1=Mon ... 7=Sun
@@ -456,17 +451,20 @@ public struct OfferPlanningRules: Codable, Hashable, Sendable {
     public var tiers: [SpendTier]?             // [{threshold: ScaledQuantity, reward: String, highestOnly: Bool}]
 }
 
-/// [Target extension] Stored in `participations.occurrence_states_json` keyed by occurrence slot (e.g. "2026-12-18").
+/// Stored per participation under a kind-qualified slot key (e.g. "drop:2026-12-18@10:00").
 public struct OccurrenceState: Codable, Hashable, Sendable {
     public var status: EnrollmentState         // .notEnrolled | .enrolled | .skipped
     public var updatedAt: String
 }
 
-/// [Target extension] Stored in `participations.personal_reminders_json` for offline iPhone reminder setup (C3).
+/// Stored in `participations.personal_reminders_json` for offline iPhone reminder setup (C3).
 public struct PersonalReminderTime: Codable, Hashable, Sendable {
     public let id: String
-    public let fireAt: String                  // ISO-8601 UTC instant chosen by user
-    public let label: String?
+    public var fireAt: String
+    public var timeZone: String
+    public var enabled: Bool
+    public var updatedAt: String
+    public var label: String?
     public var deletedAt: String?              // soft-delete tombstone for sync convergence
 }
 
@@ -505,8 +503,8 @@ public struct EntitlementBucket: Codable, Hashable, Sendable {
     public let label: String             // e.g. "2027-03 到期里程"
     public let quantity: ScaledQuantity  // [Target extension: optional nil when kind == .qualifyingEvaluationCutoff]
     public let expiresAt: CivilDate?
-    // [Target extension — not yet in Step 1 baseline; does not assume upstream airline API support]:
-    // public let kind: AirlineValidityKind // .redeemableExpiry | .qualifyingMilesRolloff | .qualifyingSegmentsRolloff | .qualifyingEvaluationCutoff
+    public let batchID: String?
+    public let kind: AirlineValidityKind // .redeemableExpiry | .qualifyingMilesRolloff | .qualifyingSegmentsRolloff | .qualifyingEvaluationCutoff
 }
 
 public struct AirlineMetadata: Codable, Hashable, Sendable {
@@ -517,18 +515,18 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
     public var qualifyingSegments: ScaledQuantity? // unit: .count, scale = 2 (e.g. 12.5 segments => 1250)
     public var lastRefreshedAt: String?            // ISO-8601 UTC instant (preserved when sessionNeedsReauth flips true)
     public var sessionNeedsReauth: Bool
-    // [Target extensions — not yet in Step 1 baseline; populated only when officially confirmed]:
-    // public var qualifyingEvaluationCutoff: CivilDate?   // explicit unified cycle cutoff (never auto-zeros progress)
-    // public var tierExpiresAt: CivilDate?                // elite membership tier expiry (strictly distinct from evaluation cutoff)
-    // public var redeemableBatchesPendingVerification: Bool // true after manual calibration until next confirmed refresh
+    public var accountTimeZone: String?
+    public var qualifyingEvaluationCutoff: CivilDate?   // explicit unified cycle cutoff (never auto-zeros progress)
+    public var tierExpiresAt: CivilDate?                // elite membership tier expiry (strictly distinct from evaluation cutoff)
+    public var redeemableBatchesPendingVerification: Bool // true after manual calibration until next confirmed refresh
 }
 
 public struct PendingFactItem: Codable, Hashable, Sendable {
     public let id: String                  // deterministic originKey for the ambiguous receipt
     public let fact: FactReadItem          // validated FactReadItem awaiting Mac confirmation
-    public let candidateOfferIds: [String] // >= 2 plausible target offers (baseline)
-    // [Target extensions]:
-    // public let candidateEntitlementIds: [String] // >= 2 plausible bank allowance pools for ambiguous usage/balance debit
+    public let candidateOfferIds: [String] // candidate campaigns only
+
+    public let candidateEntitlementIds: [String] // distinct pool targets, never offer IDs
     // public let candidatePeriodKeys: [String]     // >= 2 plausible periods for cross-month receipts without stated period
     public let createdAt: String
 }
@@ -550,11 +548,18 @@ public struct PendingFactItem: Codable, Hashable, Sendable {
 
 ### 4.1 Domain Repositories (GRDB WAL Serialized)
 
-All local and CloudKit-inbound writes execute inside GRDB `DatabasePool` write transactions organized into four focused repositories:
+**Command boundaries.** Business writes and sync imports share a serialized GRDB writer but do not call each other as user actions. A command re-reads its targets, validates lifecycle and editor expectations, then commits the affected rows, embedded effects and dirty markers together. Async inference, I/O and UI drafts stay outside that transaction. Use transaction-scoped helpers, not nested `write` calls.
 
-- **`OfferRepository`:** `commitDiscoveredOffers`, `appendOfferEvidence`, `mergeOffers` (**Mac-only** flat evidence absorption + downstream reconciliation), `splitEvidence` (extracts selected `sourceId`s into a new offer and records split constraints), `updateOfferFields` (sets per-field timestamp in `user_field_ts_json`, locking edited fields against AI overwrite), `unlockOfferField` (removes a key from `user_field_ts_json`), `updateUserNotes`, `saveOnDemandSummary`, `setOfferDismissed` *(Target — narrows baseline `setFollowOverride` to per-offer persistent `不感兴趣`, preserving `is_favorite` while hidden and never generalizing to issuer/category/other campaigns)*, `attachMedia`, `softDeleteOffer`, `restoreOffer` (clears `deleted_at`, advances `user_field_ts_json["deleted_at"]`, and triggers plan/reminder recomputation), `purgeExpiredTrash` (hard-deletes 30-day expired trash offers together with linked `participations` while preserving independent owned `entitlements`, shared attachments, and minimal deletion markers blocking stale replay resurrection without blocking genuine new periods), and short-lived in-memory field-scoped Toast undo (5–10 s reversal of only the fields mutated by recent delete/use/skip actions—never rolling back unrelated settings or altering peer navigation).
+- Discovery builds transient plans. Commit all cards for one source revision, any matched-target changes and the lane completion flag atomically. Revalidate match snapshots and source revision. An interruption at the last write rolls back the entire lane. The captured source ID plus canonical card content produces a deterministic draft ID, independent of array order. This is not a promise that differently worded extractions are identical.
+- Pool receipts are a separate operation. The local evidence and choice are not a cloud action log. Use stable receipt identity and persist the chosen debit only once; an undo marks that exact log entry deleted. Never use expiry order to guess a pool.
+- Compare edits against the original fields or ledger, not `local_revision`. Independent changes are retained; a stale same-field edit requires review. `local_revision` protects outgoing acknowledgments only. Stopping tracking clears the future plan and unexecuted personal times but does not erase participation history.
+- `OccurrenceIdentity` and `AirlineEventIdentity` identify the action, not a list position or notification time. Calendar, pending and scheduling select from identified actions independently. A muted item remains countable. Device selection, quiet hours, timing and OS request caps apply only to scheduling.
+
+**Repository responsibilities and remaining v1 target behavior:**
+
+- **`OfferRepository`:** `commitDiscovery`, `appendOfferEvidence`, `mergeOffers` (**Mac-only** flat evidence absorption + downstream reconciliation), `splitEvidence` (extracts selected `sourceId`s into a new offer and records split constraints), `updateOfferFields` (sets per-field timestamp in `user_field_ts_json`, locking edited fields against AI overwrite), `unlockOfferField` (replaces the lock timestamp with an explicit `unlock:<field>` stamp), `updateUserNotes`, `saveOnDemandSummary`, `setOfferDismissed` *(Target — narrows baseline `setFollowOverride` to per-offer persistent `不感兴趣`, preserving `is_favorite` while hidden and never generalizing to issuer/category/other campaigns)*, `attachMedia`, `softDeleteOffer`, `restoreOffer` (clears `deleted_at`, advances `user_field_ts_json["deleted_at"]`, and triggers plan/reminder recomputation), `purgeExpiredTrash` (hard-deletes 30-day expired trash offers together with linked `participations` while preserving independent owned `entitlements`, shared attachments), and short-lived in-memory field-scoped Toast undo (5–10 s reversal of only the fields mutated by recent delete/use/skip actions—never rolling back unrelated settings or altering peer navigation).
   - **In-place material-change recording (Target, G4):** When verified new evidence updates a material field (e.g., `deadline`, `benefit`, `cadence`), `OfferRepository` records an `OfferFieldChange` entry in `change_history_json` with the observation date and before/after values while keeping `published_at` fixed at original publication time (never replaced by repost or reanalysis timestamps).
-- **`WalletRepository`:** Holdings CRUD; **one-tap `enableTracking`** *(Target alignment for G7: immediately enables tracking with `reminderLevel = .off`, no confirmation sheet, defaulting recurring activities to remaining explicitly scheduled occurrences of the current period without extending past `offer.deadline` or into a new period, recording campaign-level `tracked_at` once, and never overwriting an existing reminder choice on repeated taps)*; `stopTracking` *(Target: ends future plans and clears unexecuted `personal_reminders_json` while keeping unsettled prior periods and history actionable)*; per-occurrence `confirmOccurrenceEnrollment` / `skipOccurrence` *(Target — re-validating record, period/occurrence and current state before commit so stale cross-device dialogs cannot regress state or create conflicting `skipped`+`enrolled` entries)*; `setReminderLevel` (`off | on`, plus `must_grab` for timed drops only); `recordPeriodQuotaUse`; `recordProgressSnapshot` / `softDeleteProgressSnapshot` (keyed by deterministic `ParticipationID`); `grantEntitlements` (idempotent by `entitlements.origin_key`, closing linked `claimable` entitlements when `award_delivered` fulfills them, and recording cashback/rebate settlements without creating usable vouchers); `recordEntitlementUse` / `recordBalanceCheckpoint` *(Target: enforce uniform `scale = 2` precision across calibration and deduction, rejecting >2 decimal values so rounded-zero contradictory states are never saved)*; **atomic `undoEntitlementUse`** *(Target requirement: soft-deletes the use log entry AND restores `entitlement.state` from `.used` back to `.available` and remaining count in one transaction without affecting sibling vouchers in the same `issuance_batch_id`)*; **session-separated `recordAirlineRefreshResult`** *(Target requirement: updates `metadata_json.sessionNeedsReauth` without writing a `0` or duplicate stale balance log when login has expired, and flags `redeemableBatchesPendingVerification` on manual calibration)*; `attachEntitlementMedia`.
+- **`WalletRepository`:** Holdings CRUD; **one-tap `enableTrackingAndReminders`** *(Target alignment for G7: immediately enables tracking with `reminderLevel = .off`, no confirmation sheet, defaulting recurring activities to remaining explicitly scheduled occurrences of the current period without extending past `offer.deadline` or into a new period, recording campaign-level `tracked_at` once, and never overwriting an existing reminder choice on repeated taps)*; `stopTracking` *(Ends future plans and clears unexecuted `personal_reminders_json` while keeping unsettled prior periods and history actionable)*; per-occurrence `changeOccurrence` *( re-validating record, period/occurrence and current state before commit so stale cross-device dialogs cannot regress state or create conflicting `skipped`+`enrolled` entries)*; `setReminderLevel` (`off | on`, plus `must_grab` for timed drops only); `recordPeriodQuotaUse`; `recordProgressSnapshot` / `softDeleteProgressSnapshot` (keyed by deterministic `ParticipationID`); `grantEntitlements` (idempotent by `entitlements.origin_key`, closing linked `claimable` entitlements when `award_delivered` fulfills them, and recording cashback/rebate settlements without creating usable vouchers); `recordEntitlementUse` / `recordBalanceCheckpoint` *(Target: enforce uniform `scale = 2` precision across calibration and deduction, rejecting >2 decimal values so rounded-zero contradictory states are never saved)*; **atomic `softDeleteEntitlementLog`** *( soft-deletes the use log entry AND restores `entitlement.state` from `.used` back to `.available` and remaining count in one transaction without affecting sibling vouchers in the same `issuance_batch_id`)*; **session-separated `recordAirlineRefresh`** *( updates `metadata_json.sessionNeedsReauth` without writing a `0` or duplicate stale balance log when login has expired, and flags `redeemableBatchesPendingVerification` on manual calibration)*; `attachEntitlementMedia`.
 - **`SourceRepository` (Mac):** `captureSource` (advances stream cursor in `local_kv` inside the same transaction), `markSourceLaneStatus`, `listAttachmentRetrySources` / `bumpSourceRevisionWithAttachments` (for delayed `.icloud` SMS attachments), `recordPendingFact` / `resolvePendingFact` / `dismissPendingFact` (resolving ambiguous offers, cross-month periods, or multi-pool bank debits surfaced in Mac's Pending Actions popover), and **`previewProposedDiff`** (shared dry-run diff preview for **single-item and date-range batch reanalysis** (D3) and Mac import).
 - **`SyncApplier`:** `applyCloudKitBatch` (topological parent-before-child import in one transaction, keeping `sync_dirty = 0` for clean remote updates, with logical-scope participation upsert fallback that absorbs duplicate-scope rows and enqueues orphan deletion) and `fetchDirtyRecords` / `markSyncedIfRevisionMatches` (`UPDATE ... SET sync_dirty = 0 WHERE id = ? AND local_revision = ?`).
 
@@ -617,7 +622,7 @@ Every AI-originated proposal passes `EvidenceGuard.validate(proposal, source, ex
   - The entry badge counts every distinct actionable item in that window, deduplicated by action and occurrence across sections, shared cards, devices, and reminder times.
 - **Scheduled-Only Notifications (`CalendarPlanner` & `NotificationReconciler`):**
   - **No instant alerts (C1/C6):** Achievement, claim opening, and payout updates mutate underlying records without firing instant notifications; dated claim rights alert through normal wallet expiry rules.
-  - **Reminder levels (C3/C4):** Ordinary tracked activities offer **Off / On** only (retiring baseline `priority`); only timed drops add **`must_grab` (`必抢`)**. One-tap Tracking always defaults reminders to **Off**; opting in later does not alter enrollment status.
+  - **Reminder levels (C3/C4):** Ordinary tracked activities offer **Off / On** only; only timed drops add **`must_grab` (`必抢`)**. One-tap Tracking always defaults reminders to **Off**; opting in later does not alter enrollment status.
   - **Three normal scheduled triggers + bounded overdue payout checks:**
     1. **Wallet expiry & airline validity (automatic, Q1 / C5):** Dated `entitlements` (`expires_at`), `claim_unlocked` deadlines, verified airline redeemable mile expiry batches, and (Target, Decision D) **reliable airline qualifying rolling roll-offs and explicit unified qualification evaluation cutoffs** at **7 days and 1 day before** (skipping leads already in the past, honoring date-only daytime rules and `entitlement.muted == true`). Merge same-account same-local-calendar-date qualifying miles and segments into **1 merged 7d/1d reminder plan** while scheduling redeemable mile expiry **separately**. Never guess or schedule alerts from missing validity data, stale expired-login snapshots, or manually calibrated balances, and never conflate evaluation cutoffs with membership tier expiry or automatic zeroing. Shared pools alert once.
     2. **Tracked campaign signup / deadline (opt-in after Track):** Editable confirmation pre-filled by `Extract(Planning)`, default **1 day and 1 hour before** for exact timed deadlines; remaining prompts cancel once enrolled, completed, or skipped (evaluating enrollment windows independently from future timed drops so skipping a future drop never closes an open enrollment window). **Date-only deadlines (C3/C5):** use the activity's local calendar date and a designated daytime reminder hour (`user_profile.daytime_reminder_hour`, default 10:00)—**never fabricate a cutoff hour (such as 18:00) or a 1-hour lead**.
@@ -681,14 +686,14 @@ Sync operates in two modes: **CloudKit** (same-account Apple CloudKit Private Da
   - Uses Apple's change tokens, incremental delta fetches, rate-limit backoff, network-recovery retries, and best-effort `CKDatabaseSubscription` silent pushes (`UIBackgroundModes: [remote-notification]` and `aps-environment` on iOS), complemented by full foreground reconciliation.
 - **6-Type Record Model & Field-Level LWW Conflict Merge:**
   - **5 entity record types (`Offer`, `Holding`, `Participation`, `Entitlement`, `UserProfile`):** Each row maps 1:1 to a `CKRecord` storing its `ck_system_fields`. `Participation` uses its deterministic UUIDv5 scope `id` (and AI-granted `Entitlement` rows use a deterministic UUIDv5 derived from `origin_key`) as `CKRecord.ID.recordName`, ensuring concurrent Mac/iPhone enrollments or re-scanned AI grants converge on the exact same `CKRecord` instead of colliding on SQLite unique indexes. On `serverRecordChanged` conflicts, all entities follow one deterministic merge policy:
-    1. **Per-field user LWW (`user_field_ts_json`):** For every user-editable field—including offer fields (`fit_override`, `planning_json`, `follow_override`/dismissal, `is_favorite`, `deleted_at`, `user_notes`, `tracked_at`, edited Pass 1 fields), participation fields (`enrollment_state`, `tracking_enabled`, `reminder_level`), entitlement fields (`state`, `muted`, and **Target fix: `linked_holding_ids_json`** so unlinking a card never resurrects it via set union), `user_profile` preferences, and **Target extension: `holdings` fields (`holdings.user_field_ts_json`)**—compare `local.user_field_ts[field]` vs. `remote.user_field_ts[field]` independently; the newer timestamp wins **for that field only**, and `user_field_ts_json` merges by taking the maximum timestamp per key.
-    2. **Append/embedded array fields** (`entries_json` keyed by normalized `value`, `attachments_json` by `sha256`, `evidence_json` by `(sourceId, blockId)`, `source_ids_json`, `split_from_ids_json`, `split_from_source_ids_json`, `quota_use_ids_json`, `participations.logs_json`, `entitlements.logs_json`, plus target `personal_reminders_json` and `change_history_json`) merge by **deterministic set union** (and `occurrence_states_json` merges per occurrence key by newer `updatedAt`). For `logs_json` and `personal_reminders_json` entries carrying `deletedAt`, a non-nil `deletedAt` wins over an active copy so deleted or undone entries never resurrect.
+    1. **Per-field user LWW (`user_field_ts_json`):** Compare each field independently, including holding profile fields and campaign tracking. Break equal stamps by canonical serialized field bytes, not local-device preference. `unlock:<field>` records an explicit release; an older lock cannot return. `link:<holdingID>` versions one membership, including removal; removal wins a membership tie.
+    2. **Embedded records:** Merge logs by origin or action ID and personal reminders by ID, preserving `deletedAt` over active copies. Merge occurrence states per kind-qualified slot and `updatedAt`. Union append-only identifiers; subtract explicit split exclusions from sources, evidence, entries and attachments before returning the merged offer. Do not replay business commands during import.
     3. **AI / system-owned fields** (`fit_json`, `ai_summary_markdown`, any Pass 1 offer field absent from merged `user_field_ts_json`, plus airline `buckets_json` and `metadata_json`) resolve strictly by newer **`ai_updated_at`** / **`system_updated_at`**.
   - **1 content-addressed `Attachment` record type (`CKAsset`, keyed by `sha256`):** Uploaded once and immutable; iPhone downloads remote assets selectively/lazily per Section 3.4 and uploads offline manual photos via `pending_asset_uploads`.
-  - **Sync scope:** Device-local `sources`, `local_revision`, Mac operational logs, and Keychain credentials never enter CloudKit. `OfferEvidence.note` is capped at 2 KB per entry so `CKRecord` payloads remain far below CloudKit's 1 MB limit.
+  - **Sync scope:** Device-local `sources`, `local_revision`, Mac operational logs, and Keychain credentials never enter CloudKit. Limiting each evidence note to 2 KiB does **not** bound the aggregate. A synthetic 500-note sample exceeded 1 MiB in `evidence_json` alone. The codec checks a local 900 KiB non-asset payload budget with headroom, not an exact CloudKit wire size. Never silently truncate a ledger or acknowledge unsent data. Partition growing history separately if real workloads require it.
 - **Topological import:** Incoming `fetchedRecordZoneChanges` batches commit inside one `SyncApplier` transaction ordered `user_profile` → `holdings` → `offers` → `participations` → `entitlements`. For `participations`, `SyncApplier` also checks logical scope `(offer_id, period_key, subject_holding_id)` as a safety net, absorbing any mismatched-ID duplicate and enqueueing its orphan `CKRecord` deletion.
-- **Outage resilience & pause/unpair:** Transient network outages, CloudKit throttling, or switching sync to **Off** / unpairing never delete local data or trigger a zone wipe. Pending local edits (`sync_dirty = 1`, `pending_ck_deletes`, `pending_asset_uploads`) remain durable offline and replay when connectivity resumes.
-- **30-day trash expiry & hard-delete propagation (B6):** Soft-deletion and restoration sync across devices via `deleted_at` LWW. When 30-day trash expires or is manually purged, Mac hard-deletes expired `offers` along with linked `participations` (preserving independent owned `entitlements` and shared attachments), writes minimal deletion markers preventing stale replay resurrection without blocking genuine new periods, and enqueues `CKRecord` deletions via `pending_ck_deletes`.
+- **Outage resilience & pause/unpair:** Transient network outages, CloudKit throttling, or switching sync to **Off** / unpairing never delete local data or trigger a zone wipe. Pending local edits (`sync_dirty = 1`, `pending_ck_deletes`, `pending_asset_uploads`) remain durable offline and replay when connectivity resumes. Unexpected zone loss is different from a transient outage: suspend sync durably without erasing local rows. A remote deletion that conflicts with a dirty local record blocks that record until explicitly resolved. The current kernel exposes paused status and conflict details, not a destructive recovery path. User-directed resolution remains a separate release gate.
+- **30-day trash expiry & hard-delete propagation (B6):** Soft-deletion and restoration sync across devices via `deleted_at` LWW. When 30-day trash expires or is manually purged, Mac hard-deletes expired `offers` along with linked `participations` (preserving independent owned `entitlements` and shared attachments), and enqueues `CKRecord` deletions via `pending_ck_deletes`.
 - **Xcode target & signing alignment:** Both the macOS app (non-sandboxed for Full Disk Access to `chat.db`) and iOS app are managed as standard Xcode targets with automatic signing carrying `iCloud.com.dealradar.sync`, `aps-environment`, and `UIBackgroundModes: [remote-notification]`, with **zero App Group entitlements**.
 
 <a id="62-local-snapshot-backups-snapshotbackupmanager-mac"></a>
@@ -733,14 +738,14 @@ See the [interactive design reference](design/index.html) and [walkthrough](desi
 ### Existing Codebase Reuse vs. Retirement
 
 - **Reuse in v1:** `AirlineMileageAPIClient` + `AirlineMileageAdapters` + `AirlineWebScraper`, `MessagesAdapter` `attributedBody` decoder, `IssuerLogos` asset bundle, `QRCodeRenderer`, and `EvalFixtures/ai_pipeline/` + `scripts/eval_ai_pipeline_4b.py`.
-- **Retire before Step 4 release (still present in current baseline):** `SnapshotBackupManager.swift` & `DatabaseContainer.backup(to:)` (no in-app backup/restore), manual `InterestEvaluator.swift` / `InterestRule` / `user_profile.interest_rules_json`, `ReminderLevel.priority`, and legacy retired product dependencies in `ios/project.yml` (`DealRadarAppCore`, `DealRadarExtensionKit`, `DealRadarWebIngestion`, `DealRadarSync`, `DealRadarAI`) plus its obsolete WebDAV usage description.
+- **Retire before Step 4 release (still present in current baseline):** `SnapshotBackupManager.swift` & `DatabaseContainer.backup(to:)` (no in-app backup/restore), manual `InterestEvaluator.swift` / `InterestRule` / `user_profile.interest_rules_json`, and legacy retired product dependencies in `ios/project.yml` (`DealRadarAppCore`, `DealRadarExtensionKit`, `DealRadarWebIngestion`, `DealRadarSync`, `DealRadarAI`) plus its obsolete WebDAV usage description.
 
 ### Preflight + 4-Step Build Plan
 
 | Step | Status (2026-12-16) | Target Scope | Exit Verification |
 |---|---|---|---|
 | **Step 0 · Platform Smoke Preflight** | **Pending** | Configure `DealRadar` (macOS) and clean `DealRadarIOS` (iOS, linking `DealRadarCore` only) as Xcode targets with automatic signing, `iCloud.com.dealradar.sync`, `aps-environment`, `UIBackgroundModes: [remote-notification]`, and **no App Group** | Minimal Mac ↔ iPhone `CKSyncEngine` round-trip succeeds on real devices; `DealRadarIOS` links zero Mac/AI/legacy targets |
-| **Step 1 · `DealRadarCore` Kernel** | **Baseline implemented; target alignment pending** | *Baseline:* 7-table GRDB schema, `ScaledQuantity`, `IssuerRegistry`, 4 repositories, `EvidenceGuard`, `EntryNormalizer`, `FitEvaluator`, `BalanceCalculator`, `LocalSearchEngine`, `CalendarPlanner`, `AttachmentStore`.<br>*Pre-Step-4 alignment:* schema alignment for `offers.tracked_at`, `offers.change_history_json`, `holdings.user_field_ts_json`, `participations.occurrence_states_json`, `participations.personal_reminders_json`, `entitlements.expected_payout_deadline`, `entitlements.fulfilled_claim_entitlement_id`, `user_profile.daytime_reminder_hour`, plus target `EntitlementBucket`/`AirlineMetadata` three-unit validity extensions; retire `InterestEvaluator`/`interest_rules_json`/`ReminderLevel.priority`; add `RelevanceEvaluator`, `PendingActionPlanner` (including Decision D airline qualifying consolidation & no-false-alarm guards), structured `FitEvaluation`, `ProgressSnapshot.progressKind`, `scale = 2` calibration/deduction precision parity, atomic voucher undo, field-scoped undo & stale-confirmation checks, merge personal-state & official-precedence preservation, cross-month/multi-pool/claim-closure `EvidenceGuard` rules, and multi-entity `LocalSearchEngine` (user-edited values, institution scoping, temporary filters only) | Unit tests pass for all baseline invariants plus: two occurrences in one month confirm/skip independently within validity & quota; ambiguous multi-pool bank debit & cross-month receipt route to `pending_facts_json`; claim delivery closes `claimable` right and cashback creates no voucher; atomic single-voucher undo restores `.available`; `scale = 2` rejects >2-decimal calibrations; `FitEvaluation` returns matched cards & reasons and separates card vs. user region; `PendingActionPlanner` & `CalendarPlanner` pass Decision D airline consolidation (same-account same-date qualifying miles+segments = 1 item/plan, redeemable expiry separate, zero false alarms on missing/stale/calibrated) and ignore mute/reminder/device/60-cap for badges; `LocalSearchEngine` covers all spaces, enforces institution scope & excludes dismissed offers while preserving independent facts |
-| **Step 2 · `DealRadarAI` & `DealRadarMacEngine`** | **Baseline implemented; target alignment pending** | *Baseline:* `OMLXClient` (local `Qwen3.5-4B-8bit` + optional one-time backfill remote override), `VisionPosterAnalyzer`, `DiscoverCodec`, `MatchCodec`, `FactAndExtractCodec`, `LinkSafetyCodec`, `SummarizeCodec`, `MessagesAdapter` (dual cursors + `.icloud` retry), `WxDBAdapter` placeholder, dual-guarded `LinkMetadataAdapter`, `AirlineMileage`, `HardCandidateFilter`, `PipelineOrchestrator`, `InferenceQueue`.<br>*Pre-Step-4 alignment:* separate airline `sessionNeedsReauth` from balance checkpoints, decouple one-tap Track from `Extract(Planning)` reminder pre-fill, wire single-item & date-range batch reanalysis diff preview, route ambiguous pools/periods to `pending_facts_json`, and remove `SnapshotBackupManager` | Passes `EvalFixtures/ai_pipeline/` via `scripts/eval_ai_pipeline_4b.py` with 0 safety violations, 0 wrong primary QR actions, and verified dual-guarded OG fallback; airline expired-session test preserves prior balance & timestamp; batch reanalysis diff preview honors `user_field_ts_json`, splits, and `originKey` idempotency |
-| **Step 3 · CloudKit Sync & Scheduled Notifications** | **Baseline implemented; target alignment pending** | *Baseline:* `CloudKitSyncEngine` (`RewardsFilterZone`, `local_revision`-guarded `sync_dirty`, per-field `user_field_ts_json` LWW, topological import, `CKAsset`), `NotificationReconciler` (3 triggers, C8/Q1/Q2, quiet hours, iOS 60-cap).<br>*Pre-Step-4 alignment:* remove backup/restore zone-reset flow; switch `entitlements.linked_holding_ids_json` and `holdings` to `user_field_ts_json` LWW; align `CalendarPlanner`/`NotificationReconciler` with scheduled-only triggers, bounded D+1/D+8 overdue payout checks, date-only daytime reminders (no fabricated cutoff hour/1h lead), quiet-hour pre-alerts for ordinary timed drops, and offline iPhone personal reminder dedup | Two-replica merge tests pass (concurrent cross-field edits on offers/holdings survive; unlinked card never resurrects; dismissed offer stays hidden across replay/sync; soft-deleted logs never resurrect; `sync_dirty` survives in-flight edits & crashes); outage/unpair never wipes local data; date-only, quiet-hour pre-alert, D+1/D+8 overdue check, offline personal reminder dedup, and iOS 60-cap tests pass |
-| **Step 4 · Focused Native macOS & iOS UI** | **Not yet implemented** | Build `WorkspaceStores`, macOS `DealRadar` app + `MenuBarExtra`, and iOS `DealRadarIOS` app (linking `DealRadarCore` only) implementing the 3 primary spaces (Discovery / Tracking / Benefits), unified `卡包` (with Independent Benefits & shared airline batch source), airline institution **Member Account** popover/sheet (single-account direct / multi-account switcher), Pending Actions popover/bottom sheet, automatic relevance + `发现`/`收藏`, newest-first Tracking with one-tap add, inline evidence detail (no trailing inspector), focused Mac Import sheet, Mac Operations Center (no per-inference debugger), temporary search filters, cross-device draft/stale-confirmation/accessibility polish, and zero backup/restore or App Group dependencies | Both `DealRadar` (macOS) and `DealRadarIOS` (iPhone) build cleanly via Xcode targets and pass end-to-end live scan, optional one-time fast backfill, CloudKit sync (posters & offline iPhone photos), airline API refresh (against verified upstream endpoints), scheduled reminders, Pending Actions badge/popover/sheet, batch reanalysis, and manual workflow checks |
+| **Step 1 · `DealRadarCore` Kernel** | **Scoped restructuring implemented** | Seven tables, field-guarded writes, receipt decisions, card links, campaign and occurrence identity, targeted undo, typed validity events, independent pending and scheduling projections. Remaining: material change history, claim fulfillment, automatic relevance, structured eligibility, progress-kind/period attribution, multi-entity search and legacy cleanup. | Unit tests pass for all baseline invariants plus: two occurrences in one month confirm/skip independently within validity & quota; ambiguous multi-pool bank debit & cross-month receipt route to `pending_facts_json`; claim delivery closes `claimable` right and cashback creates no voucher; atomic single-voucher undo restores `.available`; `scale = 2` rejects >2-decimal calibrations; `FitEvaluation` returns matched cards & reasons and separates card vs. user region; `PendingActionPlanner` & `CalendarPlanner` pass Decision D airline consolidation (same-account same-date qualifying miles+segments = 1 item/plan, redeemable expiry separate, zero false alarms on missing/stale/calibrated) and ignore mute/reminder/device/60-cap for badges; `LocalSearchEngine` covers all spaces, enforces institution scope & excludes dismissed offers while preserving independent facts |
+| **Step 2 · `DealRadarAI` & `DealRadarMacEngine`** | **Scoped restructuring implemented** | Discovery plans commit with their lane marker; ambiguous shared-pool facts require confirmation. Missing airline observations do not create balance checkpoints. Remaining: real upstream data verification, batch reanalysis UI, ambiguous cross-month periods and retirement of unused backup code. | Passes `EvalFixtures/ai_pipeline/` via `scripts/eval_ai_pipeline_4b.py` with 0 safety violations, 0 wrong primary QR actions, and verified dual-guarded OG fallback; airline expired-session test preserves prior balance & timestamp; batch reanalysis diff preview honors `user_field_ts_json`, splits, and `originKey` idempotency |
+| **Step 3 · CloudKit Sync & Scheduled Notifications** | **Offline integration; device checks pending** | Guard missing zones and dirty deletes, unify import and conflict merge, retain revision-guarded uploads, and derive scheduled alerts from identified events. Signed CloudKit exchange and actual notification delivery remain separate tests. | Two-replica merge tests pass (concurrent cross-field edits on offers/holdings survive; unlinked card never resurrects; dismissed offer stays hidden across replay/sync; soft-deleted logs never resurrect; `sync_dirty` survives in-flight edits & crashes); outage/unpair never wipes local data; date-only, quiet-hour pre-alert, D+1/D+8 overdue check, offline personal reminder dedup, and iOS 60-cap tests pass |
+| **Step 4 · Focused Native macOS & iOS UI** | **Synthetic [preview](../native-preview/README.md) only** | Build `WorkspaceStores`, macOS `DealRadar` app + `MenuBarExtra`, and iOS `DealRadarIOS` app (linking `DealRadarCore` only) implementing the 3 primary spaces (Discovery / Tracking / Benefits), unified `卡包` (with Independent Benefits & shared airline batch source), airline institution **Member Account** popover/sheet (single-account direct / multi-account switcher), Pending Actions popover/bottom sheet, automatic relevance + `发现`/`收藏`, newest-first Tracking with one-tap add, inline evidence detail (no trailing inspector), focused Mac Import sheet, Mac Operations Center (no per-inference debugger), temporary search filters, cross-device draft/stale-confirmation/accessibility polish, and zero backup/restore or App Group dependencies | Both `DealRadar` (macOS) and `DealRadarIOS` (iPhone) build cleanly via Xcode targets and pass end-to-end live scan, optional one-time fast backfill, CloudKit sync (posters & offline iPhone photos), airline API refresh (against verified upstream endpoints), scheduled reminders, Pending Actions badge/popover/sheet, batch reanalysis, and manual workflow checks |

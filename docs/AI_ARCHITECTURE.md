@@ -25,10 +25,11 @@ The pipeline defines **five focused capabilities** scheduled over immutable sour
 ```text
 Authorized immutable source revision (sources row: revision, discover_status, fact_status)
   ├─ Discover lane (single-task: thinking off, strict 8-field schema)
-  │    └─► OfferRepository.commitDiscoveredOffers ──► automatic relevance (发现 / 查看不适用 / 尚未关联)
-  │          ├─► IssuerRegistry(entity_keys) + HardCandidateFilter(offerDedup) ─► Match (off) ─► flat evidence absorption
+  │    └─► Transient discovery drafts (no database writes during inference)
+  │          ├─► IssuerRegistry(entity_keys) + HardCandidateFilter(offerDedup) ─► Match (off) ─► proposed absorption
   │          ├─► Extract(Fit DNF -> 适用/待定/不适用 + matched cards/reason) & Visual(QR#)
   │          ├─► LinkMetadataAdapter: Swift token/SSRF guard ─► LinkSafety(off) ─► OpenGraph preview (or raw link fallback)
+  │          ├─► OfferRepository.commitDiscovery: one transaction for drafts, absorption and lane completion
   │          ├─► [User opts into reminders / edits schedule on Mac] ─► Extract(Planning) pre-fill ─► confirm
   │          └─► [User taps "AI Summarize" on Mac]                  ─► Summarize (read-only Markdown)
   └─ Fact lane (unified for live & backfill: high-recall FactGate(off) -> FactRead(b512))
@@ -110,7 +111,7 @@ Before any model call, Swift builds a stable input revision containing host-assi
 - Author prompts in the **primary language of the source material** (Chinese for Chinese SMS/WeChat inputs) so exact terms are preserved without translation. Keep `Discover` prompts completely free of existing offers, dismissed (`不感兴趣`) lists, or card holdings—automatic relevance, eligibility, and per-offer dismissal are evaluated deterministically in `DealRadarCore`.
 - Validate transport completion, finish reason, JSON shape, and non-blank required fields before publication. Malformed or truncated outputs are errors, never `[]`.
 - Before inserting a new `offers` row from a revised source or overlapping article chunk, check prior discoveries from that source to prevent self-duplicates. Never delete previously accepted offers solely because a later pass emitted fewer items.
-- Commit accepted discoveries via [OfferRepository](ARCHITECTURE.md#4-core-domain-services--write-invariants), setting `sources.discover_status = 'done'` only after durable commit. Material updates to an existing matched offer annotate in place (date + before/after values) without bumping `published_at`.
+- Commit accepted discoveries via [OfferRepository](ARCHITECTURE.md#4-core-domain-services--write-invariants), setting `sources.discover_status = 'done'` in the **same transaction** as every accepted card for that revision. An already committed revision is a no-op; an older revision cannot mark a newer revision done or failed. Material updates to an existing matched offer annotate in place (date + before/after values) without bumping `published_at`.
 
 ---
 
@@ -139,7 +140,7 @@ Matching runs on demand when plausible candidates exist, using a **dedup/attribu
 }
 ```
 
-4. **Host enforcement (flat evidence absorption):** Reject unknown labels or incompatible scopes. Confirmed offer matches merge flatly via `OfferRepository.mergeOffers`—evaluating official-vs-community source precedence before evidence union, reconciling non-conflicting user metadata (`is_favorite`, per-offer dismissal, `user_notes`, `user_field_ts_json`), absorbing source-tagged `evidence_json`, `entries_json`, and `attachments_json`, promoting richer non-user-locked fields, and removing the absorbed duplicate (no `canonical_offer_id` parent chains; Target behavior ensures dismissed offers never resurface). When a personal fact receipt matches multiple plausible offers, multiple plausible periods (e.g., cross-month notice without stated period), or multiple bank allowance pools ambiguously, keep mutations uncommitted and record a `PendingFactItem` in `sources.pending_facts_json` for one-tap confirmation in Mac's Pending Actions popover.
+4. **Host enforcement (flat evidence absorption):** Reject unknown labels or incompatible scopes. Discovery plans and explicit `OfferRepository.mergeOffers` operations share flat absorption logic—evaluating official-vs-community source precedence before evidence union, reconciling non-conflicting user metadata (`is_favorite`, per-offer dismissal, `user_notes`, `user_field_ts_json`), absorbing source-tagged `evidence_json`, `entries_json`, and `attachments_json`, promoting richer non-user-locked fields, and removing the absorbed duplicate (no `canonical_offer_id` parent chains; Target behavior ensures dismissed offers never resurface). When a personal fact receipt matches multiple plausible offers, multiple plausible periods (e.g., cross-month notice without stated period), or multiple bank allowance pools ambiguously, keep mutations uncommitted and record a `PendingFactItem` in `sources.pending_facts_json` for one-tap confirmation in Mac's Pending Actions popover.
 
 ---
 

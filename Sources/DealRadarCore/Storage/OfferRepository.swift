@@ -97,55 +97,102 @@ public final class OfferRepository: @unchecked Sendable {
 
     // MARK: - Discovery & AI Enrichment
 
-    @discardableResult
-    public func commitDiscoveredOffers(
-        _ cards: [DiscoverCard],
-        source: SourceRecord,
-        entries: [OfferEntry] = [],
-        attachments: [AttachmentRef] = [],
+    /// A plan is transient: inference, matching and attachment work never hold the writer.
+    public struct DiscoveryPlan: Sendable {
+        let card: DiscoverCard
+        let target: OfferRecord?
+        let fit: FitPredicate?
+
+        public init(card: DiscoverCard, target: OfferRecord?, fit: FitPredicate?) {
+            self.card = card
+            self.target = target
+            self.fit = fit
+        }
+    }
+
+    public func discoveryDraft(
+        _ card: DiscoverCard, source: SourceRecord, entries: [OfferEntry], attachments: [AttachmentRef],
         now: String = ISO8601Timestamp.string()
-    ) throws -> [OfferRecord] {
+    ) -> OfferRecord {
+        let entityKeys = IssuerRegistry.extractEntityKeys(
+            issuer: card.issuer,
+            title: card.title,
+            text: "\(card.benefit) \(card.path ?? "")"
+        )
+        let initialEvidence = OfferEvidence(
+            sourceId: source.id,
+            blockId: source.blocks.first?.id,
+            kind: source.kind == .wxGroup ? .community : .official,
+            speaker: source.blocks.first?.author ?? source.senderId,
+            note: source.rawText.isEmpty ? "\(card.title)：\(card.benefit)" : source.rawText,
+            assetHash: attachments.first?.sha256,
+            observedAt: source.receivedAt
+        )
+        return OfferRecord(
+            id: DeterministicUUID.make(name: "discovery:" + CoreJSON.encode([source.id, CoreJSON.encode(card)])),
+            issuer: card.issuer,
+            entityKeys: entityKeys,
+            title: card.title,
+            benefit: card.benefit,
+            category: card.category,
+            audience: card.audience,
+            cadence: card.cadence,
+            deadline: card.deadline,
+            path: card.path,
+            entries: EntryNormalizer.mergeAndSort(entries),
+            attachments: deduplicateAttachments(attachments),
+            evidence: [initialEvidence],
+            sourceIds: [source.id],
+            publishedAt: source.receivedAt,
+            syncDirty: true,
+            localRevision: 1,
+            createdAt: now,
+            aiUpdatedAt: now
+        )
+    }
+
+    /// The immutable source revision is the unit of retry, not the model's output order.
+    public func commitDiscovery(
+        _ plans: [DiscoveryPlan], source: SourceRecord, entries: [OfferEntry], attachments: [AttachmentRef],
+        now: String = ISO8601Timestamp.string()
+    ) throws -> (created: [String], merged: [String]) {
         try db.write { db in
-            var committed: [OfferRecord] = []
-            for card in cards {
-                let entityKeys = IssuerRegistry.extractEntityKeys(
-                    issuer: card.issuer,
-                    title: card.title,
-                    text: "\(card.benefit) \(card.path ?? "")"
-                )
-                let initialEvidence = OfferEvidence(
-                    sourceId: source.id,
-                    blockId: source.blocks.first?.id,
-                    kind: source.kind == .wxGroup ? .community : .official,
-                    speaker: source.blocks.first?.author ?? source.senderId,
-                    note: source.rawText.isEmpty ? "\(card.title)：\(card.benefit)" : source.rawText,
-                    assetHash: attachments.first?.sha256,
-                    observedAt: source.receivedAt
-                )
-                let offer = OfferRecord(
-                    issuer: card.issuer,
-                    entityKeys: entityKeys,
-                    title: card.title,
-                    benefit: card.benefit,
-                    category: card.category,
-                    audience: card.audience,
-                    cadence: card.cadence,
-                    deadline: card.deadline,
-                    path: card.path,
-                    entries: EntryNormalizer.mergeAndSort(entries),
-                    attachments: deduplicateAttachments(attachments),
-                    evidence: [initialEvidence],
-                    sourceIds: [source.id],
-                    publishedAt: source.receivedAt,
-                    syncDirty: true,
-                    localRevision: 1,
-                    createdAt: now,
-                    aiUpdatedAt: now
-                )
-                try offer.insert(db)
-                committed.append(offer)
+            guard var current = try SourceRecord.fetchOne(db, key: source.id) else {
+                throw SourceRepositoryError.sourceNotFound(source.id)
             }
-            return committed
+            guard current.revision == source.revision else { throw WriteConflict.stale("source") }
+            if current.discoverStatus == .done { return ([], []) }
+            guard current.discoverStatus == .pending else { throw WriteConflict.stale("discovery") }
+            for target in plans.compactMap(\.target) {
+                guard target.deletedAt == nil, try OfferRecord.fetchOne(db, key: target.id) == target else {
+                    throw WriteConflict.stale("match")
+                }
+            }
+            var created: [String] = [], merged: [String] = []
+            var applied: Set<String> = []
+            for plan in plans {
+                var draft = discoveryDraft(plan.card, source: current, entries: entries, attachments: attachments, now: now)
+                guard applied.insert(draft.id).inserted else { continue }
+                draft.fitPredicate = plan.fit
+                // A later attachment revision may repeat the exact card. Add its new material
+                // to the same record without reviving trashed or explicitly split evidence.
+                if let prior = try OfferRecord.fetchOne(db, key: draft.id) {
+                    guard prior.deletedAt == nil, !prior.splitFromSourceIds.contains(source.id) else { continue }
+                    try absorbDiscovery(draft, into: prior.id, in: db, now: now)
+                    merged.append(prior.id)
+                } else if let target = plan.target {
+                    try absorbDiscovery(draft, into: target.id, in: db, now: now)
+                    merged.append(target.id)
+                } else {
+                    try draft.insert(db)
+                    created.append(draft.id)
+                }
+            }
+            current.discoverStatus = .done
+            current.failureReason = nil
+            current.updatedAt = now
+            try current.update(db)
+            return (created, merged)
         }
     }
 
@@ -189,6 +236,10 @@ public final class OfferRepository: @unchecked Sendable {
         try db.write { db in
             guard var offer = try OfferRecord.fetchOne(db, key: offerId) else {
                 throw OfferRepositoryError.offerNotFound(offerId)
+            }
+            let incoming = newEvidence.map(\.sourceId) + newEntries.compactMap(\.sourceId) + newAttachments.compactMap(\.sourceId)
+            guard Set(offer.splitFromSourceIds).isDisjoint(with: incoming) else {
+                throw OfferRepositoryError.mergeBlockedByExplicitSplit
             }
             if let fitPredicate {
                 offer.fitPredicate = fitPredicate
@@ -242,51 +293,34 @@ public final class OfferRepository: @unchecked Sendable {
     public func updateOfferFields(
         offerId: String,
         patch: OfferFieldPatch,
+        basedOn base: OfferRecord,
         now: String = ISO8601Timestamp.string()
     ) throws -> OfferRecord {
         try db.write { db in
             guard var offer = try OfferRecord.fetchOne(db, key: offerId) else {
                 throw OfferRepositoryError.offerNotFound(offerId)
             }
+            guard offer.deletedAt == nil else { throw WriteConflict.inactive }
             var ts = offer.userFieldTimestamps
-
-            if let v = patch.issuer {
-                offer.issuer = v
-                offer.canonicalIssuer = IssuerRegistry.canonicalName(for: v)
-                ts["issuer"] = now
+            func apply<T: Equatable>(_ value: T?, _ key: String, _ path: WritableKeyPath<OfferRecord, T>) throws {
+                guard let value else { return }
+                if base.id != offer.id || base[keyPath: path] != offer[keyPath: path] {
+                    throw WriteConflict.stale(key)
+                }
+                offer[keyPath: path] = value
+                let unlock = ts.removeValue(forKey: "unlock:" + key)
+                ts[key] = FieldClock.next(now, after: ts[key] ?? unlock)
             }
-            if let v = patch.title {
-                offer.title = v
-                ts["title"] = now
-            }
-            if let v = patch.benefit {
-                offer.benefit = v
-                ts["benefit"] = now
-            }
-            if let v = patch.category {
-                offer.category = v
-                ts["category"] = now
-            }
-            if let v = patch.audience {
-                offer.audience = v
-                ts["audience"] = now
-            }
-            if let v = patch.cadence {
-                offer.cadence = v
-                ts["cadence"] = now
-            }
-            if let v = patch.deadline {
-                offer.deadline = v
-                ts["deadline"] = now
-            }
-            if let v = patch.path {
-                offer.path = v
-                ts["path"] = now
-            }
-            if let v = patch.planningRules {
-                offer.planningRules = v
-                ts["planning_json"] = now
-            }
+            try apply(patch.issuer, "issuer", \.issuer)
+            offer.canonicalIssuer = IssuerRegistry.canonicalName(for: offer.issuer)
+            try apply(patch.title, "title", \.title)
+            try apply(patch.benefit, "benefit", \.benefit)
+            try apply(patch.category, "category", \.category)
+            try apply(patch.audience, "audience", \.audience)
+            try apply(patch.cadence, "cadence", \.cadence)
+            try apply(patch.deadline, "deadline", \.deadline)
+            try apply(patch.path, "path", \.path)
+            try apply(patch.planningRules, "planning_json", \.planningRules)
 
             offer.userFieldTimestamps = ts
             offer.syncDirty = true
@@ -297,13 +331,17 @@ public final class OfferRepository: @unchecked Sendable {
     }
 
     @discardableResult
-    public func unlockOfferField(offerId: String, fieldKey: String) throws -> OfferRecord {
+    public func unlockOfferField(
+        offerId: String, fieldKey: String, now: String = ISO8601Timestamp.string()
+    ) throws -> OfferRecord {
         try db.write { db in
             guard var offer = try OfferRecord.fetchOne(db, key: offerId) else {
                 throw OfferRepositoryError.offerNotFound(offerId)
             }
             var ts = offer.userFieldTimestamps
-            ts.removeValue(forKey: fieldKey)
+            guard ["issuer", "title", "benefit", "category", "audience", "cadence", "deadline", "path", "planning_json"].contains(fieldKey),
+                  let lock = ts.removeValue(forKey: fieldKey) else { return offer }
+            ts["unlock:" + fieldKey] = FieldClock.next(now, after: lock)
             offer.userFieldTimestamps = ts
             offer.syncDirty = true
             offer.localRevision += 1
@@ -313,14 +351,16 @@ public final class OfferRepository: @unchecked Sendable {
     }
 
     @discardableResult
-    public func updateUserNotes(offerId: String, notes: String?, now: String = ISO8601Timestamp.string()) throws -> OfferRecord {
+    public func updateUserNotes(offerId: String, notes: String?, basedOn base: OfferRecord, now: String = ISO8601Timestamp.string()) throws -> OfferRecord {
         try db.write { db in
             guard var offer = try OfferRecord.fetchOne(db, key: offerId) else {
                 throw OfferRepositoryError.offerNotFound(offerId)
             }
+            guard offer.deletedAt == nil else { throw WriteConflict.inactive }
+            guard base.id == offer.id, base.userNotes == offer.userNotes else { throw WriteConflict.stale("user_notes") }
             offer.userNotes = notes
             var ts = offer.userFieldTimestamps
-            ts["user_notes"] = now
+            ts["user_notes"] = FieldClock.next(now, after: ts["user_notes"])
             offer.userFieldTimestamps = ts
             offer.syncDirty = true
             offer.localRevision += 1
@@ -352,7 +392,7 @@ public final class OfferRepository: @unchecked Sendable {
             }
             offer.followOverride = override
             var ts = offer.userFieldTimestamps
-            ts["follow_override"] = now
+            ts["follow_override"] = FieldClock.next(now, after: ts["follow_override"])
             offer.userFieldTimestamps = ts
             offer.syncDirty = true
             offer.localRevision += 1
@@ -369,7 +409,7 @@ public final class OfferRepository: @unchecked Sendable {
             }
             offer.fitOverride = override
             var ts = offer.userFieldTimestamps
-            ts["fit_override"] = now
+            ts["fit_override"] = FieldClock.next(now, after: ts["fit_override"])
             offer.userFieldTimestamps = ts
             offer.syncDirty = true
             offer.localRevision += 1
@@ -386,7 +426,7 @@ public final class OfferRepository: @unchecked Sendable {
             }
             offer.isFavorite = isFavorite
             var ts = offer.userFieldTimestamps
-            ts["is_favorite"] = now
+            ts["is_favorite"] = FieldClock.next(now, after: ts["is_favorite"])
             offer.userFieldTimestamps = ts
             offer.syncDirty = true
             offer.localRevision += 1
@@ -438,57 +478,32 @@ public final class OfferRepository: @unchecked Sendable {
                 throw OfferRepositoryError.offerNotFound(bId)
             }
 
-            // Honor explicit user splits
-            if target.splitFromIds.contains(bId) || absorbed.splitFromIds.contains(aId) {
-                throw OfferRepositoryError.mergeBlockedByExplicitSplit
+            // This is an explicit merge of distinct IDs, not a replay of an AI draft.
+            let reconciled = SyncMergeRules.mergeOffer(local: target, remote: absorbed)
+            // Never replace unstamped terms just because the other card was extracted later.
+            // Carry explicit field decisions, including an unlock on a previously protected field.
+            func carry<T>(_ key: String, _ path: WritableKeyPath<OfferRecord, T>) {
+                if reconciled.isFieldProtected(key) { target[keyPath: path] = reconciled[keyPath: path] }
             }
-            let targetBlockedSources = Set(target.splitFromSourceIds)
-            if !targetBlockedSources.isDisjoint(with: Set(absorbed.sourceIds)) {
-                throw OfferRepositoryError.mergeBlockedByExplicitSplit
-            }
-
-            // 1. Absorb arrays via deterministic set union
-            target.evidence = mergeEvidence(target.evidence, absorbed.evidence)
-            target.entries = EntryNormalizer.mergeAndSort(target.entries + absorbed.entries)
-            target.attachments = deduplicateAttachments(target.attachments + absorbed.attachments)
-            target.sourceIds = Array(Set(target.sourceIds + absorbed.sourceIds)).sorted()
-            target.entityKeys = Array(Set(target.entityKeys + absorbed.entityKeys)).sorted()
-
-            // 2. Promote richer non-user-locked display fields (e.g., filling missing deadline/cadence/path,
-            //    or upgrading informal community card with official evidence)
-            let absorbedHasOfficial = absorbed.evidence.contains { $0.kind == .official }
-            let targetHasOfficial = target.evidence.contains { $0.kind == .official }
-            let preferAbsorbed = absorbedHasOfficial && !targetHasOfficial
-
-            if !target.isFieldProtected("deadline") {
-                if target.deadline == nil || (preferAbsorbed && absorbed.deadline != nil) {
-                    target.deadline = absorbed.deadline
-                }
-            }
-            if !target.isFieldProtected("cadence") {
-                if target.cadence == nil || (preferAbsorbed && absorbed.cadence != nil) {
-                    target.cadence = absorbed.cadence
-                }
-            }
-            if !target.isFieldProtected("path") {
-                if target.path == nil || (preferAbsorbed && absorbed.path != nil) {
-                    target.path = absorbed.path
-                }
-            }
-            if !target.isFieldProtected("benefit"), preferAbsorbed, absorbed.benefit.count > target.benefit.count {
-                target.benefit = absorbed.benefit
-            }
-            if target.fitPredicate == nil || (preferAbsorbed && absorbed.fitPredicate != nil) {
-                target.fitPredicate = absorbed.fitPredicate
-            }
-            if target.publishedAt > absorbed.publishedAt {
-                target.publishedAt = absorbed.publishedAt
-            }
-
-            target.aiUpdatedAt = now
-            target.syncDirty = true
-            target.localRevision += 1
-            try target.update(db)
+            carry("issuer", \.issuer)
+            target.canonicalIssuer = IssuerRegistry.canonicalName(for: target.issuer)
+            carry("title", \.title)
+            carry("benefit", \.benefit)
+            carry("category", \.category)
+            carry("audience", \.audience)
+            carry("deadline", \.deadline)
+            carry("cadence", \.cadence)
+            carry("path", \.path)
+            target.trackedAt = reconciled.trackedAt
+            target.isFavorite = reconciled.isFavorite
+            target.userNotes = reconciled.userNotes
+            target.followOverride = reconciled.followOverride
+            target.fitOverride = reconciled.fitOverride
+            target.planningJSON = reconciled.planningJSON
+            target.userFieldTimestamps = reconciled.userFieldTimestamps
+            target.splitFromIds = reconciled.splitFromIds
+            target.splitFromSourceIds = reconciled.splitFromSourceIds
+            try absorb(absorbed, into: &target, in: db, now: now)
 
             // 3. Reconcile entitlements.linked_offer_id (B -> A)
             let linkedEntitlements = try EntitlementRecord
@@ -514,13 +529,13 @@ public final class OfferRepository: @unchecked Sendable {
                     subjectHoldingId: bPart.subjectHoldingId
                 )
                 if var existingA = try ParticipationRecord.fetchOne(db, key: targetPartID) {
-                    existingA.logs = SyncMergeRules.mergeProgressLogs(existingA.logs, bPart.logs)
-                    existingA.quotaUseIds = Array(Set(existingA.quotaUseIds + bPart.quotaUseIds)).sorted()
-                    existingA.sourceIds = Array(Set(existingA.sourceIds + bPart.sourceIds)).sorted()
-                    if existingA.enrollmentState == .notEnrolled && bPart.enrollmentState == .enrolled {
-                        existingA.enrollmentState = .enrolled
+                    let systemFields = existingA.ckSystemFields
+                    existingA = SyncMergeRules.mergeParticipation(local: existingA, remote: bPart)
+                    existingA.ckSystemFields = systemFields
+                    if target.trackedAt == nil, target.userFieldTimestamps["tracked_at"] != nil {
+                        existingA.trackingEnabled = false
+                        existingA.reminderLevel = .off
                     }
-                    existingA.trackingEnabled = existingA.trackingEnabled || bPart.trackingEnabled
                     existingA.aiUpdatedAt = now
                     existingA.syncDirty = true
                     existingA.localRevision += 1
@@ -530,6 +545,10 @@ public final class OfferRepository: @unchecked Sendable {
                     moved.id = targetPartID
                     moved.offerId = aId
                     moved.ckSystemFields = nil
+                    if target.trackedAt == nil, target.userFieldTimestamps["tracked_at"] != nil {
+                        moved.trackingEnabled = false
+                        moved.reminderLevel = .off
+                    }
                     moved.aiUpdatedAt = now
                     moved.syncDirty = true
                     moved.localRevision = 1
@@ -537,8 +556,8 @@ public final class OfferRepository: @unchecked Sendable {
                 }
                 // Re-point any entitlements referencing B's old participation ID
                 try db.execute(
-                    sql: "UPDATE entitlements SET linked_participation_id = ?, sync_dirty = 1, local_revision = local_revision + 1 WHERE linked_participation_id = ?",
-                    arguments: [targetPartID, bPart.id]
+                    sql: "UPDATE entitlements SET linked_participation_id = ?, system_updated_at = ?, sync_dirty = 1, local_revision = local_revision + 1 WHERE linked_participation_id = ?",
+                    arguments: [targetPartID, now, bPart.id]
                 )
                 try bPart.delete(db)
                 ckDeletes.append(PendingCKDelete(recordType: "Participation", recordID: bPart.id))
@@ -549,6 +568,69 @@ public final class OfferRepository: @unchecked Sendable {
             try LocalKVStore.appendPendingCKDeletes(ckDeletes, in: db, now: now)
             return target
         }
+    }
+
+    private func absorbDiscovery(_ draft: OfferRecord, into id: String, in db: Database, now: String) throws {
+        guard var target = try OfferRecord.fetchOne(db, key: id), target.deletedAt == nil else {
+            throw OfferRepositoryError.offerNotFound(id)
+        }
+        try absorb(draft, into: &target, in: db, now: now)
+    }
+
+    private func absorb(_ absorbed: OfferRecord, into target: inout OfferRecord, in db: Database, now: String) throws {
+        guard target.deletedAt == nil, absorbed.deletedAt == nil else { throw WriteConflict.inactive }
+        // Honor explicit user splits
+        if target.splitFromIds.contains(absorbed.id) || absorbed.splitFromIds.contains(target.id) {
+            throw OfferRepositoryError.mergeBlockedByExplicitSplit
+        }
+        let targetBlockedSources = Set(target.splitFromSourceIds)
+        if !targetBlockedSources.isDisjoint(with: absorbed.sourceIds)
+            || !Set(absorbed.splitFromSourceIds).isDisjoint(with: target.sourceIds) {
+            throw OfferRepositoryError.mergeBlockedByExplicitSplit
+        }
+
+        let absorbedHasOfficial = absorbed.evidence.contains { $0.kind == .official }
+        let targetHasOfficial = target.evidence.contains { $0.kind == .official }
+        let preferAbsorbed = absorbedHasOfficial && !targetHasOfficial
+
+        // 1. Absorb arrays via deterministic set union
+        target.evidence = mergeEvidence(target.evidence, absorbed.evidence)
+        target.entries = EntryNormalizer.mergeAndSort(target.entries + absorbed.entries)
+        target.attachments = deduplicateAttachments(target.attachments + absorbed.attachments)
+        target.sourceIds = Array(Set(target.sourceIds + absorbed.sourceIds)).sorted()
+        target.entityKeys = Array(Set(target.entityKeys + absorbed.entityKeys)).sorted()
+
+        // 2. Promote richer non-user-locked display fields (e.g., filling missing deadline/cadence/path,
+        //    or upgrading informal community card with official evidence)
+        if !target.isFieldProtected("deadline") {
+            if target.deadline == nil || (preferAbsorbed && absorbed.deadline != nil) {
+                target.deadline = absorbed.deadline
+            }
+        }
+        if !target.isFieldProtected("cadence") {
+            if target.cadence == nil || (preferAbsorbed && absorbed.cadence != nil) {
+                target.cadence = absorbed.cadence
+            }
+        }
+        if !target.isFieldProtected("path") {
+            if target.path == nil || (preferAbsorbed && absorbed.path != nil) {
+                target.path = absorbed.path
+            }
+        }
+        if !target.isFieldProtected("benefit"), preferAbsorbed, !absorbed.benefit.isEmpty {
+            target.benefit = absorbed.benefit
+        }
+        if target.fitPredicate == nil || (preferAbsorbed && absorbed.fitPredicate != nil) {
+            target.fitPredicate = absorbed.fitPredicate
+        }
+        if target.publishedAt > absorbed.publishedAt {
+            target.publishedAt = absorbed.publishedAt
+        }
+
+        target.aiUpdatedAt = now
+        target.syncDirty = true
+        target.localRevision += 1
+        try target.update(db)
     }
 
     /// Splits selected `sourceIds` out of Offer A into a brand-new independent Offer C,
@@ -571,7 +653,7 @@ public final class OfferRepository: @unchecked Sendable {
             }
 
             let extractedEvidence = original.evidence.filter { splitSourceIds.contains($0.sourceId) }
-            guard !extractedEvidence.isEmpty else {
+            guard !extractedEvidence.isEmpty, Set(extractedEvidence.map(\.sourceId)) == splitSourceIds else {
                 throw OfferRepositoryError.noEvidenceSelectedForSplit
             }
             let remainingEvidence = original.evidence.filter { !splitSourceIds.contains($0.sourceId) }
@@ -629,33 +711,40 @@ public final class OfferRepository: @unchecked Sendable {
         now: String = ISO8601Timestamp.string(),
         undoTTLSeconds: TimeInterval = 8
     ) throws -> UndoToken {
-        try db.write { db in
+        let stamp = try db.write { db in
             guard var offer = try OfferRecord.fetchOne(db, key: offerId) else {
                 throw OfferRepositoryError.offerNotFound(offerId)
             }
+            guard offer.deletedAt == nil else { throw WriteConflict.inactive }
             offer.deletedAt = now
             var ts = offer.userFieldTimestamps
-            ts["deleted_at"] = now
+            ts["deleted_at"] = FieldClock.next(now, after: ts["deleted_at"])
             offer.userFieldTimestamps = ts
             offer.syncDirty = true
             offer.localRevision += 1
             try offer.update(db)
+            return ts["deleted_at"]
         }
         return registerUndo(label: "已移入回收站", ttl: undoTTLSeconds) { [weak self] in
             guard let self else { return }
-            _ = try self.restoreOffer(offerId: offerId, now: ISO8601Timestamp.string())
+            _ = try self.restoreOffer(offerId: offerId, expectedDeletion: stamp)
         }
     }
 
     @discardableResult
-    public func restoreOffer(offerId: String, now: String = ISO8601Timestamp.string()) throws -> OfferRecord {
+    public func restoreOffer(
+        offerId: String, expectedDeletion: String? = nil, now: String = ISO8601Timestamp.string()
+    ) throws -> OfferRecord {
         try db.write { db in
             guard var offer = try OfferRecord.fetchOne(db, key: offerId) else {
                 throw OfferRepositoryError.offerNotFound(offerId)
             }
+            if let expectedDeletion, expectedDeletion != offer.userFieldTimestamps["deleted_at"] {
+                throw WriteConflict.stale("deleted_at")
+            }
             offer.deletedAt = nil
             var ts = offer.userFieldTimestamps
-            ts["deleted_at"] = now
+            ts["deleted_at"] = FieldClock.next(now, after: ts["deleted_at"])
             offer.userFieldTimestamps = ts
             offer.syncDirty = true
             offer.localRevision += 1

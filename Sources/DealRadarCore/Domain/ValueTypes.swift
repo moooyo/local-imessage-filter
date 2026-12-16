@@ -369,7 +369,6 @@ public enum EnrollmentState: String, Codable, Hashable, CaseIterable, Sendable {
 public enum ReminderLevel: String, Codable, Hashable, CaseIterable, Sendable {
     case off
     case normal
-    case priority
     case mustGrab = "must_grab"
 }
 

@@ -156,12 +156,12 @@ struct DealRadarStep3Tests {
         _ = try iosOffers.insertOffer(base)
 
         // Offline iPhone edits user_notes, deadline & attaches a manual photo
-        _ = try iosOffers.updateOfferFields(offerId: "o-conflict", patch: OfferFieldPatch(deadline: .some("2026-12-31")), now: "2026-12-10T10:00:00Z")
-        _ = try iosOffers.updateUserNotes(offerId: "o-conflict", notes: "iPhone离线备注", now: "2026-12-10T10:00:00Z")
+        _ = try iosOffers.updateOfferFields(offerId: "o-conflict", patch: OfferFieldPatch(deadline: .some("2026-12-31")), basedOn: base, now: "2026-12-10T10:00:00Z")
+        _ = try iosOffers.updateUserNotes(offerId: "o-conflict", notes: "iPhone离线备注", basedOn: base, now: "2026-12-10T10:00:00Z")
         _ = try iosOffers.attachMedia(offerId: "o-conflict", attachment: AttachmentRef(sha256: "phonephoto1", ext: "jpg", role: .manualPhoto), queueRemoteUpload: true)
 
         // Mac edits title, favorites, runs AI Fit enrichment & attaches poster
-        _ = try macOffers.updateOfferFields(offerId: "o-conflict", patch: OfferFieldPatch(title: "Mac修订标题"), now: "2026-12-10T10:05:00Z")
+        _ = try macOffers.updateOfferFields(offerId: "o-conflict", patch: OfferFieldPatch(title: "Mac修订标题"), basedOn: base, now: "2026-12-10T10:05:00Z")
         _ = try macOffers.setFavorite(offerId: "o-conflict", isFavorite: true, now: "2026-12-10T10:05:00Z")
         let fit = FitPredicate(clauses: [SingleCardClause(bank: "招商银行", cardType: .credit)])
         _ = try macOffers.applyAIEnrichment(
@@ -192,10 +192,13 @@ struct DealRadarStep3Tests {
         #expect(mergedProfile.quietStartHour == 22 && mergedProfile.quietEndHour == 7)
         #expect(mergedProfile.primaryReminderDevice == .both)
 
-        // Native zoneDeleted reset on iPhone wipes local synced tables cleanly!
+        // Stop-loss: missing/deleted remote zone pauses sync persistently without wiping local synced tables.
         try iosEngine.handleRemoteZoneReset()
-        #expect(try iosOffers.fetchActiveOffers().isEmpty)
-        #expect(try iosWallet.fetchUserProfile().id == UserProfileRecord.defaultID)
+        #expect(try iosOffers.fetchActiveOffers().map(\.id) == ["o-conflict"])
+        #expect(try iosWallet.fetchUserProfile().quietStartHour == 22)
+        let persistedPause = try #require(try iosEngine.persistedPauseState())
+        #expect(persistedPause.reason == .remoteZoneDeleted)
+        #expect(iosEngine.status == .paused(persistedPause))
     }
 
     // MARK: - 3. NotificationReconciler Stable-ID Diff, Muting & Clear-All

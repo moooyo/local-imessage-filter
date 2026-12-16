@@ -1,0 +1,189 @@
+import DealRadarCore
+import SwiftUI
+
+/// Compact semantic pill tag pairing text with optional symbol (never color alone).
+public struct SemanticTag: View {
+    public enum Tone {
+        case positive
+        case warning
+        case neutral
+        case accent
+    }
+
+    let text: String
+    let systemImage: String?
+    let tone: Tone
+
+    public init(_ text: String, systemImage: String? = nil, tone: Tone = .neutral) {
+        self.text = text
+        self.systemImage = systemImage
+        self.tone = tone
+    }
+
+    public var body: some View {
+        HStack(spacing: 3) {
+            if let systemImage {
+                Image(systemName: systemImage)
+                    .imageScale(.small)
+            }
+            Text(text)
+        }
+        .font(.caption.weight(.medium))
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .foregroundStyle(foregroundColor)
+        .background(backgroundColor, in: Capsule())
+    }
+
+    private var foregroundColor: Color {
+        switch tone {
+        case .positive: return .green
+        case .warning: return .orange
+        case .neutral: return .secondary
+        case .accent: return .accentColor
+        }
+    }
+
+    private var backgroundColor: Color {
+        switch tone {
+        case .positive: return Color.green.opacity(0.14)
+        case .warning: return Color.orange.opacity(0.15)
+        case .neutral: return Color.secondary.opacity(0.12)
+        case .accent: return Color.accentColor.opacity(0.14)
+        }
+    }
+}
+
+/// Visual badge for FitStatus (`适用` / `待定` / `不适用`).
+public struct FitStatusBadge: View {
+    let status: FitStatus
+
+    public init(status: FitStatus) {
+        self.status = status
+    }
+
+    public var body: some View {
+        switch status {
+        case .eligible:
+            SemanticTag(status.rawValue, systemImage: "checkmark.circle.fill", tone: .positive)
+        case .pending:
+            SemanticTag(status.rawValue, systemImage: "questionmark.circle", tone: .warning)
+        case .ineligible:
+            SemanticTag(status.rawValue, systemImage: "minus.circle", tone: .neutral)
+        }
+    }
+}
+
+/// Visual badge for EntitlementState.
+public struct EntitlementStateBadge: View {
+    let state: EntitlementState
+
+    public init(state: EntitlementState) {
+        self.state = state
+    }
+
+    public var body: some View {
+        switch state {
+        case .available:
+            SemanticTag("可用", systemImage: "checkmark.circle", tone: .positive)
+        case .claimable:
+            SemanticTag("待领取", systemImage: "gift", tone: .warning)
+        case .promised:
+            SemanticTag("待发放", systemImage: "clock", tone: .neutral)
+        case .used:
+            SemanticTag("已使用", systemImage: "checkmark", tone: .neutral)
+        case .expired:
+            SemanticTag("已过期", systemImage: "exclamationmark.triangle", tone: .neutral)
+        }
+    }
+}
+
+/// Quiet fallback mark for an institution derived from `IssuerRegistry` domain.
+public struct IssuerMarkView: View {
+    let issuer: String
+
+    public init(issuer: String) {
+        self.issuer = issuer
+    }
+
+    public var body: some View {
+        let known = IssuerRegistry.matchKnownIssuer(rawIssuer: issuer)
+        let symbol: String = {
+            switch known?.domain {
+            case .bank: return "building.columns"
+            case .airline: return "airplane"
+            case .payment: return "qrcode"
+            case .cardNetwork: return "creditcard"
+            case .merchant, .none: return "tag"
+            }
+        }()
+        Image(systemName: symbol)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .frame(width: 24, height: 24)
+            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+/// Quiet reading card surface for Chinese text, quantities, and source evidence.
+public struct QuietCard<Content: View>: View {
+    let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            content
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var cardBackground: Color {
+        #if os(macOS)
+        return Color(nsColor: .controlBackgroundColor)
+        #else
+        return Color(uiColor: .secondarySystemGroupedBackground)
+        #endif
+    }
+}
+
+/// Displays a human-readable Chinese label for `ReminderLevel`.
+public func reminderLevelDisplay(_ level: ReminderLevel) -> String {
+    switch level {
+    case .off: return "提醒关闭"
+    case .normal: return "常规提醒"
+    case .mustGrab: return "必抢提醒"
+    }
+}
+
+/// Displays a human-readable Chinese label for `OfferCategory`.
+public func offerCategoryDisplay(_ category: OfferCategory) -> String {
+    switch category {
+    case .taskCampaign: return "达标挑战"
+    case .timedDrop: return "定时抢购"
+    case .directDiscount: return "直接满减"
+    case .cardApply: return "办卡礼"
+    case .pointsBonus: return "积分里程"
+    }
+}
+
+/// Displays a human-readable Chinese label for `WalletFamily`.
+public func walletFamilyDisplay(_ family: WalletFamily) -> String {
+    switch family {
+    case .voucherInstance: return "单张券"
+    case .allowancePool: return "共享点数池"
+    case .pointsMilesAccount: return "积分里程"
+    case .membershipStatus: return "会员等级"
+    case .standingPrivilege: return "常驻礼遇"
+    case .recurringClaimRight: return "领取资格"
+    }
+}

@@ -216,6 +216,8 @@ public struct SpendTier: Codable, Hashable, Sendable {
 public struct OfferPlanningRules: Codable, Hashable, Sendable {
     public var enrollmentMode: EnrollmentMode?
     public var enrollmentDeadline: String? // ISO civil date or UTC instant
+    /// Explicit additional windows only; never infer them from a drop schedule.
+    public var additionalEnrollmentDeadlines: [String]?
     public var paymentChannel: String?
     public var validWeekdays: [Int]?
     public var periodQuota: PeriodQuota?
@@ -225,6 +227,7 @@ public struct OfferPlanningRules: Codable, Hashable, Sendable {
     public init(
         enrollmentMode: EnrollmentMode? = nil,
         enrollmentDeadline: String? = nil,
+        additionalEnrollmentDeadlines: [String]? = nil,
         paymentChannel: String? = nil,
         validWeekdays: [Int]? = nil,
         periodQuota: PeriodQuota? = nil,
@@ -233,6 +236,7 @@ public struct OfferPlanningRules: Codable, Hashable, Sendable {
     ) {
         self.enrollmentMode = enrollmentMode
         self.enrollmentDeadline = enrollmentDeadline
+        self.additionalEnrollmentDeadlines = additionalEnrollmentDeadlines
         self.paymentChannel = paymentChannel
         self.validWeekdays = validWeekdays
         self.periodQuota = periodQuota
@@ -273,6 +277,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
     public var sourceIdsJSON: String
     public var followOverride: FollowOverride?
     public var isFavorite: Bool
+    public var trackedAt: String?
     public var publishedAt: String
     public var deletedAt: String?
 
@@ -308,6 +313,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         case sourceIdsJSON = "source_ids_json"
         case followOverride = "follow_override"
         case isFavorite = "is_favorite"
+        case trackedAt = "tracked_at"
         case publishedAt = "published_at"
         case deletedAt = "deleted_at"
         case ckSystemFields = "ck_system_fields"
@@ -343,6 +349,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         sourceIds: [String] = [],
         followOverride: FollowOverride? = nil,
         isFavorite: Bool = false,
+        trackedAt: String? = nil,
         publishedAt: String = ISO8601Timestamp.string(),
         deletedAt: String? = nil,
         ckSystemFields: Data? = nil,
@@ -376,6 +383,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         self.sourceIdsJSON = CoreJSON.encode(sourceIds)
         self.followOverride = followOverride
         self.isFavorite = isFavorite
+        self.trackedAt = trackedAt
         self.publishedAt = publishedAt
         self.deletedAt = deletedAt
         self.ckSystemFields = ckSystemFields
