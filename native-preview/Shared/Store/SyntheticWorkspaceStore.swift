@@ -39,6 +39,15 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         reload()
     }
 
+    internal init(capabilities: WorkspaceDeviceCapabilities, container: DatabaseContainer) {
+        self.capabilities = capabilities
+        self.referenceDate = SyntheticWorkspaceFixtures.referenceDate
+        self.offerRepo = OfferRepository(container: container)
+        self.walletRepo = WalletRepository(container: container)
+        self.sourceRepo = SourceRepository(container: container)
+        reload()
+    }
+
     // MARK: - Read Projections
 
     public func institutionGroups() -> [InstitutionSidebarGroup] {
@@ -232,7 +241,12 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
                 continue
             }
         }
-        return PendingProjection(receipts: pendingReceipts(), deadlineItems: deadlines, expiryItems: expiries)
+        return PendingProjection(
+            badgeCount: summary.badgeCount,
+            receipts: pendingReceipts(),
+            deadlineItems: deadlines,
+            expiryItems: expiries
+        )
     }
 
     // MARK: - Write API (Real DealRadarCore Commands)
@@ -361,7 +375,13 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
                   let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
                 throw WorkspaceWriteError.recordNotFound("所选活动不可用。")
             }
-            guard let periodKey = chosenPeriod ?? pending.fact.period, !periodKey.isEmpty else {
+            let trimmedChosen = chosenPeriod?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let explicitChosen = trimmedChosen?.isEmpty == false ? trimmedChosen : nil
+            let rawModelPeriod = pending.fact.period?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let validModelPeriod = rawModelPeriod.flatMap {
+                !$0.isEmpty && CalendarPlanner.isValidReceiptPeriod($0, for: offer) ? $0 : nil
+            }
+            guard let periodKey = explicitChosen ?? validModelPeriod else {
                 throw WorkspaceWriteError.staleState("请先核对回执期次。")
             }
             let matches = participations.filter { $0.offerId == offerId && $0.periodKey == periodKey }
@@ -478,7 +498,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         }
     }
 
-    private func reload() {
+    internal func reload() {
         holdings = (try? walletRepo.fetchHoldings(activeOnly: true)) ?? []
         profile = (try? walletRepo.fetchUserProfile()) ?? UserProfileRecord(catalogInitialized: true)
         if let current = try? offerRepo.fetchActiveOffers(), current != offers {

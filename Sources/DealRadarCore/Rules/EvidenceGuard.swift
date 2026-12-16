@@ -67,7 +67,10 @@ public enum EvidenceGuard {
         let code: String?
         let payout: (officialDeadline: String?, estimatedDate: String?)
         let offset: Int?
-        let hasMultipleActions: Bool
+        var hasValidQuote: Bool {
+            guard let quote = item.evidenceQuote, !quote.isEmpty else { return true }
+            return block?.text.contains(quote) == true
+        }
         let actionText: String
         var key: String
 
@@ -78,17 +81,16 @@ public enum EvidenceGuard {
             self.anchor = anchor
             block = source.evidenceBlocks.first { $0.id == anchor }
             let original = block?.text ?? source.rawText
-            var multiple = false
-            let fragment = actionFragment(item, in: original, multiple: &multiple)
-            hasMultipleActions = multiple
-            offset = fragment?.offset
-            actionText = fragment?.text ?? original
-            let text = actionText
+            let location = actionLocation(item, in: original)
+            offset = location.offset
+            // Location is not the context for interpreting adjacent qualifiers, dates or negations.
+            actionText = location.text
+            let text = original
             let trimmed = item.credentialCode?.trimmingCharacters(in: .whitespacesAndNewlines)
             code = trimmed.flatMap { $0.isEmpty ? nil : $0 }
-            progress = [.progress, .achievement].contains(item.category) ? resolveProgressKind(for: item, blockText: text) : nil
+            progress = [.progress, .achievement].contains(item.category) ? resolveProgressKind(for: item, blockText: location.text) : nil
             reward = [.awardPromised, .claimUnlocked, .awardDelivered].contains(item.category)
-                ? resolveRewardKind(for: item, code: code, blockText: text) : nil
+                ? resolveRewardKind(for: item, code: code, blockText: location.text) : nil
             payout = item.category == .awardPromised ? resolvePromisedPayoutDates(for: item, blockText: text) : (nil, nil)
             campaign = item.campaignName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             period = item.period.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
@@ -118,27 +120,34 @@ public enum EvidenceGuard {
         }
     }
 
-    /// Only verbatim evidence in a unique source clause can distinguish multiple actions.
-    /// Summaries are never identifiers. A paraphrase supplies no location.
-    private static func actionFragment(_ item: FactReadItem, in original: String, multiple: inout Bool) -> (offset: Int, text: String)? {
-        let parts = original.split(whereSeparator: { "，；;。！？!?\n\r".contains($0) })
-        guard parts.count > 1 else { return nil }
-        let needle = (item.evidenceQuote ?? item.summary).trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = parts.filter { !needle.isEmpty && $0.contains(needle) }
-        let cues: [String]
+    /// Only independent action verbs within the original block distinguish same-valued postings.
+    /// A verbatim excerpt can locate a repeated action; changing a descriptive clause cannot invent one.
+    private static func actionLocation(_ item: FactReadItem, in text: String) -> (offset: Int?, text: String) {
+        let pattern: Regex<Substring>
         switch item.category {
-        case .enrollment: cues = ["报名成功", "已报名", "成功报名", "登记成功"]
-        case .awardDelivered: cues = ["已发放", "已到账", "已入账", "已发券", "现金返还"]
-        case .progress, .achievement: cues = ["累计", "新增", "还差", "达标"]
-        default: cues = []
+        case .progress, .achievement: pattern = /新增|累计|还差|已达标/
+        case .enrollment: pattern = /报名成功|已报名|成功报名|登记成功/
+        case .awardDelivered: pattern = /已发放|已到账|已入账|已发券/
+        case .awardPromised: pattern = /发放|到账/
+        case .claimUnlocked: pattern = /可领取|待领取|可申领/
+        case .usage: pattern = /核销|已使用|已兑换/
+        default: return (nil, text)
         }
-        let candidates = parts.filter { clause in cues.contains { clause.contains($0) } }
-        multiple = candidates.count > 1
-        let selected: Substring
-        if matches.count == 1 { selected = matches[0] }
-        else if candidates.count == 1 { selected = candidates[0] }
-        else { return nil }
-        return (original.utf8.distance(from: original.startIndex, to: selected.startIndex), String(selected))
+        let verbs = text.ranges(of: pattern)
+        let quote = (item.evidenceQuote ?? item.summary).trimmingCharacters(in: .whitespacesAndNewlines)
+        let excerpts = quote.isEmpty ? [] : text.ranges(of: quote)
+        // "核销成功，本次已使用一次" describes a single use, not two independent debits.
+        let repeated = verbs.count > 1 && (item.category != .usage ||
+            text.ranges(of: /[0-9一二三四五六七八九十]+(?:\.[0-9]+)?[次点]/).count > 1 ||
+            Set(verbs.map { text[$0] }).count < verbs.count)
+        let hits = verbs.filter { verb in excerpts.count == 1 && excerpts[0].overlaps(verb) }
+        let verb = repeated ? (hits.count == 1 ? hits.first : nil) : verbs.first
+        guard let verb else { return (nil, text) }
+        let offset = repeated ? text.utf8.distance(from: text.startIndex, to: verb.lowerBound) : nil
+        guard item.category == .enrollment || repeated else { return (offset, text) }
+        let parts = text.split(whereSeparator: { "，,；;。！？!?\n\r".contains($0) })
+        let clause = parts.first { $0.startIndex <= verb.lowerBound && verb.upperBound <= $0.endIndex }
+        return (offset, clause.map(String.init) ?? text)
     }
 
     /// Conservatively resolves active allowance-pool candidates for a `.usage` or `.balanceCheckpoint` fact.
@@ -218,15 +227,25 @@ public enum EvidenceGuard {
             cardCandidates = nil
         }
 
-        // 2. Evaluate explicit title / campaignName evidence independently across all compatible pools.
-        let blockText = source.blocks.first(where: { $0.id == anchor })?.text ?? source.rawText
-        let haystack = normalizeMatchText("\(item.campaignName ?? "") \(item.summary) \(blockText)")
+        // 2. Evaluate explicit title / campaignName evidence only within clauses that directly
+        //    modify the completed usage or balance-checkpoint action (never ads, balance notes, or future tense).
+        let blockText = source.evidenceBlocks.first(where: { $0.id == anchor })?.text ?? source.rawText
+        let actionClauses: [String] = switch item.category {
+        case .usage: confirmedUsageClauses(in: blockText)
+        case .balanceCheckpoint: confirmedBalanceClauses(in: blockText)
+        default: []
+        }
+        let evidenceHaystack = normalizeMatchText(actionClauses.joined(separator: " "))
+        let blockNorm = normalizeMatchText(blockText)
 
         let fullTitleMatches = compatible.filter { pool in
             let titleNorm = normalizeMatchText(pool.title)
-            return titleNorm.count >= 2 && haystack.contains(titleNorm)
+            return titleNorm.count >= 2 && evidenceHaystack.contains(titleNorm)
         }
-        let explicitCampaign = item.campaignName.map(normalizeMatchText) ?? ""
+        let rawCampaign = item.campaignName.map(normalizeMatchText) ?? ""
+        let explicitCampaign = (!rawCampaign.isEmpty && !actionClauses.isEmpty
+            && blockNorm.contains(rawCampaign) && !evidenceHaystack.contains(rawCampaign))
+            ? "" : rawCampaign
         let campaignMatches: [EntitlementRecord]
         if explicitCampaign.count >= 2 {
             campaignMatches = compatible.filter { pool in
@@ -320,7 +339,7 @@ public enum EvidenceGuard {
         candidateEntitlements: [EntitlementRecord]? = nil, holdings: [HoldingRecord] = []
     ) -> GuardedFactDecision {
         let item = fact.item, source = fact.source, anchor = fact.anchor, matchedBlock = fact.block
-        if let quote = item.evidenceQuote, !quote.isEmpty, matchedBlock?.text.contains(quote) != true {
+        if !fact.hasValidQuote {
             return .rejected(reason: "unverified_evidence_quote")
         }
         guard !anchor.isEmpty,
@@ -689,7 +708,7 @@ public enum EvidenceGuard {
         return nil
     }
 
-    private static func hasConfirmedUsageEvidence(in text: String) -> Bool {
+    private static func confirmedUsageClauses(in text: String) -> [String] {
         let clauseSeparators = CharacterSet(charactersIn: "，,。；;！!？?\n\r")
         let clauses = text.components(separatedBy: clauseSeparators)
         let clauseStartBlockers = ["如", "若", "当", "凡", "请", "凭", "待", "未", "不", "将", "可", "需", "须"]
@@ -707,16 +726,14 @@ public enum EvidenceGuard {
             "不可", "不能", "无法", "不予", "不支持", "不退", "不享", "则", "即", "将", "可", "请",
         ]
 
+        var matched: [String] = []
         for rawClause in clauses {
             var clause = rawClause.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clause.isEmpty else { continue }
             while clause.hasPrefix("【"), let closeIdx = clause.firstIndex(of: "】") {
                 clause = String(clause[clause.index(after: closeIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            guard !clause.isEmpty else { continue }
-            if clauseStartBlockers.contains(where: { clause.hasPrefix($0) }) {
-                continue
-            }
+            guard !clause.isEmpty, !clauseStartBlockers.contains(where: { clause.hasPrefix($0) }) else { continue }
 
             let nsClause = clause as NSString
             let matches = completedUsageRegex.matches(in: clause, range: NSRange(location: 0, length: nsClause.length))
@@ -724,20 +741,38 @@ public enum EvidenceGuard {
                 guard let range = Range(match.range, in: clause) else { continue }
                 let prefix = String(clause[..<range.lowerBound])
                 let suffix = String(clause[range.upperBound...])
-
-                if prefixMultiCharBlockers.contains(where: { prefix.contains($0) }) {
+                if prefixMultiCharBlockers.contains(where: { prefix.contains($0) })
+                    || immediatePrefixBlockers.contains(where: { prefix.hasSuffix($0) })
+                    || suffixBlockers.contains(where: { suffix.hasPrefix($0) }) {
                     continue
                 }
-                if immediatePrefixBlockers.contains(where: { prefix.hasSuffix($0) }) {
-                    continue
-                }
-                if suffixBlockers.contains(where: { suffix.hasPrefix($0) }) {
-                    continue
-                }
-                return true
+                matched.append(clause)
+                break
             }
         }
-        return false
+        return matched
+    }
+
+    private static func confirmedBalanceClauses(in text: String) -> [String] {
+        let clauseSeparators = CharacterSet(charactersIn: "，,。；;！!？?\n\r")
+        let cues = ["剩余", "余额", "还剩", "可用", "remaining", "balance"]
+        let blockers = ["加赠", "限时", "优惠", "活动", "赠送", "下月", "预计"]
+        return text.components(separatedBy: clauseSeparators).compactMap { raw in
+            var clause = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            while clause.hasPrefix("【"), let closeIdx = clause.firstIndex(of: "】") {
+                clause = String(clause[clause.index(after: closeIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let lowered = clause.lowercased()
+            guard !clause.isEmpty,
+                  !["如", "若", "将", "可", "请"].contains(where: { clause.hasPrefix($0) }),
+                  !blockers.contains(where: { lowered.contains($0) }),
+                  cues.contains(where: { lowered.contains($0) }) else { return nil }
+            return clause
+        }
+    }
+
+    private static func hasConfirmedUsageEvidence(in text: String) -> Bool {
+        !confirmedUsageClauses(in: text).isEmpty
     }
 
     private static func normalizeMatchText(_ raw: String) -> String {

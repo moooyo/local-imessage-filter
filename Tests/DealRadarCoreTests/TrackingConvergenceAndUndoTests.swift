@@ -625,4 +625,236 @@ struct TrackingConvergenceAndUndoTests {
         #expect(!CalendarPlanner.isCampaignExplicitlyStopped(merged))
         #expect(merged.trackedAt != nil)
     }
+
+    // MARK: - Review #16-#19: Resume Boundary, Merge/Split Tracking Intent, Post-Fire Personal Reminder
+
+    @Test("Adding a later period preserves campaign resume boundary and post-resume reminders across sync")
+    func laterExplicitPeriodJoinPreservesResumeBoundaryAndReminders() throws {
+        let mac = try Replica()
+        let iphone = try Replica()
+        let offer = try mac.offers.insertOffer(makeOffer("offer-rev16"))
+
+        _ = try mac.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-03", now: "2026-03-05T10:00:00Z")
+        try mac.wallet.stopTracking(offerId: offer.id, now: "2026-03-10T10:00:00Z")
+        _ = try mac.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-04", reminderLevel: .normal, now: "2026-04-01T10:00:00Z")
+
+        var pMay = try mac.wallet.confirmEnrollment(offerId: offer.id, periodKey: "2026-05", state: .enrolled, now: "2026-05-02T10:00:00Z")
+        pMay = try mac.wallet.setReminderLevel(offerId: offer.id, periodKey: "2026-05", level: .normal, now: "2026-05-02T10:01:00Z")
+        _ = try mac.wallet.savePersonalReminder(
+            PersonalReminderTime(id: "pr-may", fireAt: "2026-05-20T09:00:00+08:00", timeZone: "Asia/Shanghai", enabled: true, label: "May check"),
+            basedOn: pMay,
+            now: "2026-05-02T10:02:00Z"
+        )
+        try mac.syncBidirectionally(with: iphone, now: "2026-05-02T10:05:00Z")
+
+        // Appending June must not move the April resume boundary forward.
+        _ = try mac.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-06", now: "2026-05-03T10:00:00Z")
+        let afterJune = try #require(try mac.offers.fetchOffer(id: offer.id))
+        #expect(afterJune.effectiveTrackingJoinedAt == "2026-04-01T10:00:00Z")
+
+        _ = try mac.sync.applyCloudKitBatch(CloudKitInboundBatch(offers: [try wireOffer(afterJune)]), now: "2026-05-03T10:05:00Z")
+        try mac.syncBidirectionally(with: iphone, now: "2026-05-03T10:06:00Z")
+
+        for replica in [mac, iphone] {
+            let pMar = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-03"))
+            let pMayAfter = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-05"))
+            let pJunAfter = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-06"))
+            let prAfter = try #require(pMayAfter.personalReminders.first(where: { $0.id == "pr-may" }))
+            #expect(!pMar.trackingEnabled)
+            #expect(pMayAfter.trackingEnabled && pMayAfter.reminderLevel == .normal)
+            #expect(prAfter.isActive && prAfter.deletedAt == nil)
+            #expect(pJunAfter.trackingEnabled && pJunAfter.userFieldTimestamps["explicit_join"] == "2026-05-03T10:00:00Z")
+        }
+
+        // An intermediate offline stop between May and June still stops May while June's later join resumes.
+        var midStop = try #require(try mac.offers.fetchOffer(id: offer.id))
+        midStop.applyCanonicalTrackingState(
+            joinedAt: midStop.effectiveTrackingJoinedAt,
+            stoppedAt: "2026-05-02T12:00:00Z",
+            autoTrackedAt: nil,
+            autoTrackClearedAt: nil
+        )
+        _ = try mac.sync.applyCloudKitBatch(CloudKitInboundBatch(offers: [try wireOffer(midStop)]), now: "2026-05-03T10:10:00Z")
+        let stoppedMay = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-05"))
+        let survivingJun = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-06"))
+        let resumedOffer = try #require(try mac.offers.fetchOffer(id: offer.id))
+        #expect(!CalendarPlanner.isCampaignExplicitlyStopped(resumedOffer))
+        #expect(!stoppedMay.trackingEnabled && stoppedMay.personalReminders.first?.deletedAt == "2026-05-02T12:00:00Z")
+        #expect(survivingJun.trackingEnabled)
+    }
+
+    @Test("Manual merge preserves migrated active periods over historic target stop and cleans up reminders on stop choice")
+    func mergeOffersReconcilesActiveMigrationAndStopCleanup() throws {
+        // 1) Both active; target A had a historic stop newer than absorbed B's join.
+        let r1 = try Replica()
+        let offerA = try r1.offers.insertOffer(makeOffer("offer-rev17-A"))
+        let offerB = try r1.offers.insertOffer(makeOffer("offer-rev17-B"))
+        _ = try r1.wallet.enableTrackingAndReminders(offerId: offerA.id, periodKey: "2026-03", now: "2026-03-01T10:00:00Z")
+        try r1.wallet.stopTracking(offerId: offerA.id, now: "2026-03-10T10:00:00Z")
+        _ = try r1.wallet.enableTrackingAndReminders(offerId: offerA.id, periodKey: "2026-04", reminderLevel: .normal, now: "2026-04-01T10:00:00Z")
+
+        var pB = try r1.wallet.enableTrackingAndReminders(offerId: offerB.id, periodKey: "2026-05", reminderLevel: .normal, now: "2026-03-05T10:00:00Z")
+        _ = try r1.wallet.savePersonalReminder(
+            PersonalReminderTime(id: "pr-b-may", fireAt: "2026-05-15T09:00:00+08:00", timeZone: "Asia/Shanghai", enabled: true),
+            basedOn: pB,
+            now: "2026-03-05T10:05:00Z"
+        )
+
+        let mergedA = try r1.offers.mergeOffers(sourceOfferId: offerB.id, into: offerA.id, now: "2026-04-05T10:00:00Z")
+        _ = try r1.sync.applyCloudKitBatch(CloudKitInboundBatch(offers: [try wireOffer(mergedA)]), now: "2026-04-05T10:05:00Z")
+        let movedMay = try #require(try r1.wallet.fetchParticipation(offerId: offerA.id, periodKey: "2026-05"))
+        let prB = try #require(movedMay.personalReminders.first(where: { $0.id == "pr-b-may" }))
+        #expect(!CalendarPlanner.isCampaignExplicitlyStopped(mergedA))
+        #expect(movedMay.trackingEnabled && movedMay.reminderLevel == .normal)
+        #expect(prB.isActive && prB.deletedAt == nil)
+
+        // 2) Choosing stopped target clears migrated personal reminders and stamps tracking clocks via the unified rule.
+        let r2 = try Replica()
+        let stoppedA = try r2.offers.insertOffer(makeOffer("offer-rev17-stop-A"))
+        let activeB = try r2.offers.insertOffer(makeOffer("offer-rev17-stop-B"))
+        _ = try r2.wallet.enableTrackingAndReminders(offerId: stoppedA.id, periodKey: "2026-04", now: "2026-04-01T10:00:00Z")
+        try r2.wallet.stopTracking(offerId: stoppedA.id, now: "2026-04-02T10:00:00Z")
+        pB = try r2.wallet.enableTrackingAndReminders(offerId: activeB.id, periodKey: "2026-05", reminderLevel: .normal, now: "2026-04-03T10:00:00Z")
+        _ = try r2.wallet.savePersonalReminder(
+            PersonalReminderTime(id: "pr-b-stop", fireAt: "2026-05-15T09:00:00+08:00", timeZone: "Asia/Shanghai", enabled: true),
+            basedOn: pB,
+            now: "2026-04-03T10:05:00Z"
+        )
+
+        let mergedStop = try r2.offers.mergeOffers(
+            sourceOfferId: activeB.id,
+            into: stoppedA.id,
+            resolution: OfferMergeResolution(fieldChoices: ["tracked_at": .keepTarget]),
+            now: "2026-04-04T10:00:00Z"
+        )
+        let movedStopped = try #require(try r2.wallet.fetchParticipation(offerId: stoppedA.id, periodKey: "2026-05"))
+        let prStopped = try #require(movedStopped.personalReminders.first(where: { $0.id == "pr-b-stop" }))
+        #expect(CalendarPlanner.isCampaignExplicitlyStopped(mergedStop))
+        #expect(!movedStopped.trackingEnabled && movedStopped.reminderLevel == .off)
+        #expect(!prStopped.isActive && prStopped.deletedAt == "2026-04-04T10:00:00Z")
+        #expect(movedStopped.userFieldTimestamps["tracking_enabled"] == "2026-04-04T10:00:00Z")
+    }
+
+    @Test("Splitting out an auto-tracked enrollment migrates auto tracking without explicit lock and clears orphan")
+    func splitEvidenceSeparatesAutoTrackingFromExplicitDecisions() throws {
+        let host = try Replica()
+        let baseOffer = OfferRecord(
+            id: "offer-rev18",
+            issuer: "CMB",
+            title: "Merged Promo",
+            benefit: "50 CNY rebate",
+            category: .taskCampaign,
+            evidence: [
+                OfferEvidence(sourceId: "src-18-a", kind: .official, note: "CMB promo", observedAt: t0),
+                OfferEvidence(sourceId: "src-18-b", kind: .official, note: "BOC promo", observedAt: t1),
+            ],
+            sourceIds: ["src-18-a", "src-18-b"],
+            publishedAt: t0,
+            createdAt: t0,
+            aiUpdatedAt: t0
+        )
+        _ = try host.offers.insertOffer(baseOffer)
+        let srcB = SourceRecord(
+            id: "src-18-b", kind: .messages, streamKey: "sms:synthetic", upstreamId: "u-18-b",
+            senderId: "95566", receivedAt: t1, sourceTimezone: "Asia/Shanghai",
+            discoverStatus: .done, factStatus: .pending,
+            rawText: "Merged Promo 2026-12 enrollment confirmed",
+            blocks: [SourceBlock(id: "B1", author: "95566", text: "Merged Promo 2026-12 enrollment confirmed")],
+            createdAt: t1, updatedAt: t1
+        )
+        try host.sources.captureSource(srcB, now: t1)
+        let enrollFact = FactReadItem(
+            src: "B1", category: .enrollment, polarity: .confirmed,
+            issuer: "BOC", campaignName: "Merged Promo", summary: "Enrolled 2026-12", period: "2026-12"
+        )
+        _ = try host.sources.commitFacts(
+            [.init(fact: enrollFact, target: try #require(try host.offers.fetchOffer(id: baseOffer.id)))],
+            source: srcB,
+            now: t1
+        )
+        let preSplit = try #require(try host.offers.fetchOffer(id: baseOffer.id))
+        #expect(preSplit.trackedAt != nil && preSplit.userFieldTimestamps["tracked_at"] == nil)
+
+        let (remaining, splitOff) = try host.offers.splitEvidence(
+            from: baseOffer.id,
+            sourceIds: ["src-18-b"],
+            newTitle: "BOC Promo",
+            now: t2
+        )
+        #expect(remaining.trackedAt == nil)
+        #expect(remaining.userFieldTimestamps["tracked_at"] == nil)
+        #expect(!CalendarPlanner.isCampaignExplicitlyStopped(remaining))
+        #expect(splitOff.trackedAt != nil)
+        #expect(splitOff.userFieldTimestamps["auto_tracked_at"] != nil)
+        #expect(splitOff.userFieldTimestamps["tracked_at"] == nil)
+
+        // Replaying the stale pre-split snapshot must not resurrect the orphan auto-track on remaining.
+        _ = try host.sync.applyCloudKitBatch(CloudKitInboundBatch(offers: [try wireOffer(preSplit)]), now: t3)
+        let remainingAfterReplay = try #require(try host.offers.fetchOffer(id: remaining.id))
+        #expect(remainingAfterReplay.trackedAt == nil && !CalendarPlanner.isCampaignExplicitlyStopped(remainingAfterReplay))
+    }
+
+    @Test("Personal reminder can be acted on and undone after firing until its actual target deadline")
+    func personalReminderActionAndUndoAllowedAfterFireUntilDeadline() throws {
+        let host = try Replica()
+        let offer = try host.offers.insertOffer(OfferRecord(
+            id: "offer-rev19",
+            issuer: "CMB",
+            title: "April Enrollment",
+            benefit: "50 CNY rebate",
+            category: .taskCampaign,
+            deadline: "2026-04-30",
+            planningRules: OfferPlanningRules(enrollmentMode: .manual, enrollmentDeadline: "2026-04-20"),
+            publishedAt: "2026-04-01T00:00:00Z",
+            createdAt: "2026-04-01T00:00:00Z",
+            aiUpdatedAt: "2026-04-01T00:00:00Z"
+        ))
+        var part = try host.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-04", now: "2026-04-01T08:00:00Z")
+        part = try host.wallet.savePersonalReminder(
+            PersonalReminderTime(id: "pr-enroll", fireAt: "2026-04-10T09:00:00+08:00", timeZone: "Asia/Shanghai", enabled: true, label: "Enroll"),
+            basedOn: part,
+            now: "2026-04-01T08:05:00Z"
+        )
+        part = try host.wallet.savePersonalReminder(
+            PersonalReminderTime(id: "pr-memo", fireAt: "2026-04-10T08:30:00+08:00", timeZone: "Asia/Shanghai", enabled: true, label: "Spend check", target: .independentMemo),
+            basedOn: part,
+            now: "2026-04-01T08:06:00Z"
+        )
+
+        let shanghai = TimeZone(identifier: "Asia/Shanghai")!
+        let beforeFirePlanned = CalendarPlanner.planReminders(
+            offers: [offer], participations: [part], entitlements: [],
+            profile: UserProfileRecord(), device: .iphone, syncEnabled: true,
+            now: try #require(ISO8601Timestamp.date(from: "2026-04-10T08:00:00+08:00")),
+            localTimeZone: shanghai
+        )
+        #expect(beforeFirePlanned.count == 2)
+        let afterFirePlanned = CalendarPlanner.planReminders(
+            offers: [offer], participations: [part], entitlements: [],
+            profile: UserProfileRecord(), device: .iphone, syncEnabled: true,
+            now: try #require(ISO8601Timestamp.date(from: "2026-04-10T09:05:00+08:00")),
+            localTimeZone: shanghai
+        )
+        #expect(afterFirePlanned.isEmpty)
+
+        let enrollPR = OccurrenceIdentity(participationID: part.id, offerID: offer.id, periodKey: "2026-04", kind: .personalReminder, slotKey: "pr-enroll")
+        let memoPR = OccurrenceIdentity(participationID: part.id, offerID: offer.id, periodKey: "2026-04", kind: .personalReminder, slotKey: "pr-memo")
+
+        // After 09:00 fire, before 2026-04-20 enrollment deadline: complete, undo, and re-complete all succeed.
+        let completedAfterFire = try host.wallet.changeOccurrence(enrollPR, to: .enrolled, basedOn: part, now: "2026-04-10T09:05:00+08:00")
+        #expect(completedAfterFire.occurrenceState(for: enrollPR)?.status == .enrolled)
+        let undoneAfterFire = try host.wallet.changeOccurrence(enrollPR, to: .notEnrolled, basedOn: completedAfterFire, now: "2026-04-10T09:06:00+08:00")
+        #expect(undoneAfterFire.occurrenceState(for: enrollPR)?.status == .notEnrolled)
+
+        // After 2026-04-20 enrollment deadline (still before 04-30 offer deadline): bound reminder is rejected,
+        // while independent memo remains actionable until 04-30 ends and is rejected on 05-01.
+        #expect(throws: WriteConflict.stale(enrollPR.stateKey)) {
+            try host.wallet.changeOccurrence(enrollPR, to: .enrolled, basedOn: undoneAfterFire, now: "2026-04-21T00:00:00+08:00")
+        }
+        let memoDone = try host.wallet.changeOccurrence(memoPR, to: .skipped, basedOn: undoneAfterFire, now: "2026-04-21T00:00:00+08:00")
+        #expect(memoDone.occurrenceState(for: memoPR)?.status == .skipped)
+        #expect(throws: WriteConflict.stale(memoPR.stateKey)) {
+            try host.wallet.changeOccurrence(memoPR, to: .notEnrolled, basedOn: memoDone, now: "2026-05-01T00:00:00+08:00")
+        }
+    }
 }

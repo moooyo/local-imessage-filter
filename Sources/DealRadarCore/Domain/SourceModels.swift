@@ -191,7 +191,6 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         blocks: [SourceBlock] = [],
         visionCodes: [VisionCodeRegion] = [],
         assetHashes: [String] = [],
-        pendingFacts: [PendingFactItem] = [],
         createdAt: String = ISO8601Timestamp.string(),
         updatedAt: String = ISO8601Timestamp.string()
     ) {
@@ -211,7 +210,6 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         self.blocksJSON = CoreJSON.encode(blocks)
         self.visionCodesJSON = CoreJSON.encode(visionCodes)
         self.assetHashesJSON = CoreJSON.encode(assetHashes)
-        self.pendingFacts = pendingFacts
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

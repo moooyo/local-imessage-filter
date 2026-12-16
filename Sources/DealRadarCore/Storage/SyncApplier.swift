@@ -79,6 +79,26 @@ public enum SyncMergeRules {
         merged.createdAt = FieldClock.earliest(local.createdAt, remote.createdAt)
         merged.aiUpdatedAt = FieldClock.latest(local.aiUpdatedAt, remote.aiUpdatedAt)
         merged.userFieldTimestamps = mergedTS
+        if let fit = merged.fitPredicate {
+            let fitSourceIssuer: String?
+            if merged.fitJSON == remote.fitJSON && merged.fitJSON != local.fitJSON {
+                fitSourceIssuer = remote.issuer
+            } else if merged.fitJSON == local.fitJSON && merged.fitJSON != remote.fitJSON {
+                fitSourceIssuer = local.issuer
+            } else {
+                fitSourceIssuer = nil
+            }
+            let allowUnlockedReconcile = mergedTS["unlock:issuer"] != nil && fitSourceIssuer != nil
+            let (reconciled, wasReconciled) = OfferVisibility.reconciledFitPredicate(
+                fit,
+                for: merged,
+                previousIssuer: fitSourceIssuer,
+                requireIssuerLock: !allowUnlockedReconcile
+            )
+            if wasReconciled {
+                merged.fitPredicate = reconciled
+            }
+        }
         merged.applyCanonicalTrackingState(
             joinedAt: FieldClock.latest(local.effectiveTrackingJoinedAt, remote.effectiveTrackingJoinedAt),
             stoppedAt: FieldClock.latest(local.effectiveTrackingStoppedAt, remote.effectiveTrackingStoppedAt),
@@ -165,7 +185,7 @@ public enum SyncMergeRules {
     public static func mergeEntitlement(local: EntitlementRecord, remote: EntitlementRecord) -> EntitlementRecord {
         let localTS = local.userFieldTimestamps
         let remoteTS = remote.userFieldTimestamps
-        let mergedTS = mergeTimestamps(localTS, remoteTS)
+        var mergedTS = mergeTimestamps(localTS, remoteTS)
 
         let pickUserOrSys = FieldMerge(left: localTS, right: remoteTS, leftSystem: local.systemUpdatedAt, rightSystem: remote.systemUpdatedAt)
         var merged = local
@@ -192,21 +212,27 @@ public enum SyncMergeRules {
         // Set unions
         merged.attachments = mergeAttachments(local.attachments, remote.attachments)
         let left = Set(local.linkedHoldingIds), right = Set(remote.linkedHoldingIds)
-        merged.linkedHoldingIds = left.union(right).filter { id in
+        let candidateLinks = left.union(right).filter { id in
             let key = "link:" + id
             let l = localTS[key], r = remoteTS[key]
             if l == nil && r == nil { return true }
             if FieldClock.key(l) == FieldClock.key(r) { return left.contains(id) && right.contains(id) }
             return FieldClock.key(l) > FieldClock.key(r) ? left.contains(id) : right.contains(id)
         }.sorted()
-        mergeAllowancePoolEligibility(
-            local: local,
-            remote: remote,
-            localTS: localTS,
-            remoteTS: remoteTS,
-            mergedTS: mergedTS,
-            into: &merged
-        )
+        if merged.family == .allowancePool {
+            mergeAllowancePoolEligibility(
+                local: local,
+                remote: remote,
+                localTS: localTS,
+                remoteTS: remoteTS,
+                allMentionedLinks: left.union(right),
+                candidateLinks: candidateLinks,
+                mergedTS: &mergedTS,
+                into: &merged
+            )
+        } else {
+            merged.linkedHoldingIds = candidateLinks
+        }
         merged.ledger = mergeEntitlementLogs(local.ledger, remote.ledger)
         merged.reconcileVoucherState()
         WalletRepository.reconcileAirlineCalibrationMetadata(&merged)
@@ -228,35 +254,44 @@ public enum SyncMergeRules {
         remote: EntitlementRecord,
         localTS: [String: String],
         remoteTS: [String: String],
-        mergedTS: [String: String],
+        allMentionedLinks: Set<String>,
+        candidateLinks: [String],
+        mergedTS: inout [String: String],
         into merged: inout EntitlementRecord
     ) {
-        guard merged.family == .allowancePool else { return }
         let key = "allowance_eligibility"
         let resolved: AllowancePoolEligibility?
-        if !merged.linkedHoldingIds.isEmpty {
-            resolved = .limitedToLinkedHoldings
-        } else if localTS[key] != nil || remoteTS[key] != nil {
+        if localTS[key] != nil || remoteTS[key] != nil {
             resolved = FieldClock.pick(
                 local.allowancePoolEligibility,
                 remote.allowancePoolEligibility,
                 at: localTS[key],
                 remoteTS[key]
             )
-        } else if local.allowancePoolEligibility == .limitedToLinkedHoldings
-            || remote.allowancePoolEligibility == .limitedToLinkedHoldings
-            || mergedTS.keys.contains(where: { $0.hasPrefix("link:") }) {
+        } else if !candidateLinks.isEmpty {
             resolved = .limitedToLinkedHoldings
-        } else if local.rewardMetadata.allowanceEligibility != nil || remote.rewardMetadata.allowanceEligibility != nil {
-            resolved = FieldClock.pick(
-                local.rewardMetadata.allowanceEligibility,
-                remote.rewardMetadata.allowanceEligibility,
-                at: local.systemUpdatedAt,
-                remote.systemUpdatedAt
-            )
+        } else if let le = local.rewardMetadata.allowanceEligibility,
+                  let re = remote.rewardMetadata.allowanceEligibility {
+            resolved = FieldClock.pick(le, re, at: local.systemUpdatedAt, remote.systemUpdatedAt)
+        } else if local.allowancePoolEligibility == .limitedToLinkedHoldings
+            || remote.allowancePoolEligibility == .limitedToLinkedHoldings {
+            resolved = .limitedToLinkedHoldings
         } else {
-            resolved = nil
+            resolved = local.rewardMetadata.allowanceEligibility ?? remote.rewardMetadata.allowanceEligibility
         }
+
+        if resolved == .unrestricted {
+            merged.linkedHoldingIds = []
+            if let winningTS = mergedTS[key] {
+                for id in allMentionedLinks {
+                    let linkKey = "link:" + id
+                    mergedTS[linkKey] = FieldClock.latest(mergedTS[linkKey], winningTS)
+                }
+            }
+        } else {
+            merged.linkedHoldingIds = candidateLinks
+        }
+
         var meta = merged.rewardMetadata
         if meta.allowanceEligibility != resolved {
             meta.allowanceEligibility = resolved
@@ -331,6 +366,18 @@ public enum SyncMergeRules {
             let key = item.mergeKey
             if let existing = byKey[key] {
                 var value = FieldClock.pick(existing, item, at: existing.createdAt, item.createdAt)
+                // A second observation of an official log is not a second posting. Neither
+                // a partial extraction nor an older replica can erase a known value or date.
+                if existing.origin == .official, item.origin == .official,
+                   existing.sourceId == item.sourceId,
+                   existing.progressKind == item.progressKind || existing.value == nil || item.value == nil {
+                    if existing.value == nil, item.value != nil { value = item }
+                    if item.value == nil, existing.value != nil { value = existing }
+                    value = ProgressSnapshot(id: value.id, originKey: value.originKey, label: value.label,
+                        value: value.value ?? existing.value ?? item.value, progressKind: value.progressKind,
+                        cutoffDate: value.cutoffDate ?? existing.cutoffDate ?? item.cutoffDate, origin: value.origin,
+                        sourceId: value.sourceId, sourceBlock: value.sourceBlock, createdAt: value.createdAt)
+                }
                 value.deletedAt = FieldClock.latest(existing.deletedAt, item.deletedAt)
                 byKey[key] = value
             } else {

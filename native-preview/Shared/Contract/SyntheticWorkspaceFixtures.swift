@@ -31,6 +31,7 @@ public enum SyntheticWorkspaceFixtures {
 
     public enum EntitlementID {
         public static let sharedLoungePool = DeterministicUUID.entitlementID(originKey: "synthetic:cmb:lounge-pool:2026")
+        public static let classicLoungePool = DeterministicUUID.entitlementID(originKey: "synthetic:cmb:classic-lounge-pool:2026")
         public static let coffeeVoucherA = DeterministicUUID.entitlementID(originKey: "synthetic:ccb:coffee-voucher:a")
         public static let coffeeVoucherB = DeterministicUUID.entitlementID(originKey: "synthetic:ccb:coffee-voucher:b")
         public static let cathayMiles = DeterministicUUID.entitlementID(originKey: "synthetic:cathay:miles")
@@ -43,12 +44,14 @@ public enum SyntheticWorkspaceFixtures {
     }
 
     public enum ReceiptID {
-        private static func key(_ id: String, _ fact: FactReadItem) -> String {
-            EvidenceGuard.stableFactKey(for: fact, source: .init(id: id, kind: .messages,
-                streamKey: "synthetic:messages", rawText: fact.summary))
-        }
-        public static let sharedPoolUsage = key(SourceID.sharedPoolUsage, sharedPoolFact)
-        public static let winterEnrollment = key(SourceID.winterEnrollment, winterEnrollmentFact)
+        public static let sharedPoolUsage = EvidenceGuard.stableFactKey(
+            for: sharedPoolFact,
+            source: makeSharedPoolReceiptSource()
+        )
+        public static let winterEnrollment = EvidenceGuard.stableFactKey(
+            for: winterEnrollmentFact,
+            source: makeWinterEnrollmentReceiptSource()
+        )
     }
 
     public struct OfferDisplayMeta: Hashable, Sendable {
@@ -110,9 +113,7 @@ public enum SyntheticWorkspaceFixtures {
         }
         try seedParticipations(into: walletRepo, offers: offerRepo, sources: sourceRepo)
         try walletRepo.grantEntitlements(makeEntitlements(), now: "2026-12-01T00:00:00Z")
-        for source in makePendingReceiptSources() {
-            try sourceRepo.captureSource(source, now: source.receivedAt)
-        }
+        try seedPendingReceipts(offerRepo: offerRepo, sourceRepo: sourceRepo)
     }
 
     // MARK: - Holdings
@@ -645,6 +646,31 @@ public enum SyntheticWorkspaceFixtures {
                 ],
                 state: .available
             ),
+            // Second CMB lounge allowance pool so an unspecified lounge debit genuinely requires Mac confirmation.
+            EntitlementRecord(
+                id: EntitlementID.classicLoungePool,
+                originKey: "synthetic:cmb:classic-lounge-pool:2026",
+                family: .allowancePool,
+                issuer: "招商银行",
+                title: "机场贵宾厅点数",
+                valueDisplay: "经典白专属点数",
+                linkedHoldingIds: [HoldingID.cmbClassic],
+                periodKey: "2026",
+                expiresAt: "2027-03-31",
+                logs: [
+                    EntitlementLogEntry(
+                        id: "log-classic-pool-checkpoint-1",
+                        kind: .balanceCheckpoint,
+                        deltaMinorUnits: 200,
+                        unit: .points,
+                        effectiveAt: "2026-12-01T00:00:00Z",
+                        origin: .official,
+                        sourceId: "src-classic-pool-init",
+                        createdAt: "2026-12-01T00:00:00Z"
+                    ),
+                ],
+                state: .available
+            ),
             // Two independent equal-value vouchers to exercise targeted undo without clobbering peers.
             EntitlementRecord(
                 id: EntitlementID.coffeeVoucherA,
@@ -730,17 +756,21 @@ public enum SyntheticWorkspaceFixtures {
 
     // MARK: - Mac-Only Synthetic Pending Receipts
 
+    private static let sharedPoolRawText = "【招商银行】您名下贵宾厅权益于 12 月 18 日 09:15 已核销 0.5 点，未注明具体权益池与卡尾号，请核对归属。"
+
     private static let sharedPoolFact = FactReadItem(
         src: "B1",
         category: .usage,
         polarity: .confirmed,
         issuer: "招商银行",
-        campaignName: "龙腾贵宾厅",
-        summary: "名下两卡共享贵宾厅已核销 0.5 点（未注明具体卡尾号）",
+        campaignName: "贵宾厅",
+        summary: "名下贵宾厅权益已核销 0.5 点（未注明具体权益池与卡尾号）",
         amount: 0.5,
         unit: .points,
         cutoffDate: "2026-12-18"
     )
+
+    private static let winterEnrollmentRawText = "【招商银行】您已成功报名 12 月冬日加赠活动。回执未注明具体挑战类别，请选择实际报名的活动。"
 
     private static let winterEnrollmentFact = FactReadItem(
         src: "B1",
@@ -752,57 +782,75 @@ public enum SyntheticWorkspaceFixtures {
         period: "2026-12"
     )
 
-    private static func makePendingReceiptSources() -> [SourceRecord] {
-        let sharedPoolRawText = "【招商银行】您名下贵宾厅权益于 12 月 18 日 09:15 已核销 0.5 点。因名下多张白金卡共享同一点数池，请确认是否记入「龙腾贵宾厅（两卡共享）」。"
-        let sharedPoolPending = PendingFactItem(
-            id: ReceiptID.sharedPoolUsage,
-            fact: sharedPoolFact,
-            candidateOfferIds: [],
-            candidateEntitlementIds: [EntitlementID.sharedLoungePool],
-            createdAt: "2026-12-18T01:15:00Z"
+    private static func makeSharedPoolReceiptSource() -> SourceRecord {
+        SourceRecord(
+            id: SourceID.sharedPoolUsage,
+            kind: .messages,
+            streamKey: "synthetic:messages",
+            upstreamId: "synthetic-pool-receipt-1",
+            receivedAt: "2026-12-18T01:15:00Z",
+            sourceTimezone: "Asia/Shanghai",
+            discoverStatus: .done,
+            factStatus: .pending,
+            rawText: sharedPoolRawText,
+            blocks: [SourceBlock(id: "B1", author: "招商银行", text: sharedPoolRawText)],
+            createdAt: "2026-12-18T01:15:00Z",
+            updatedAt: "2026-12-18T01:15:00Z"
+        )
+    }
+
+    private static func makeWinterEnrollmentReceiptSource() -> SourceRecord {
+        SourceRecord(
+            id: SourceID.winterEnrollment,
+            kind: .messages,
+            streamKey: "synthetic:messages",
+            upstreamId: "synthetic-enroll-receipt-1",
+            receivedAt: "2026-12-18T01:42:00Z",
+            sourceTimezone: "Asia/Shanghai",
+            discoverStatus: .done,
+            factStatus: .pending,
+            rawText: winterEnrollmentRawText,
+            blocks: [SourceBlock(id: "B1", author: "招商银行", text: winterEnrollmentRawText)],
+            createdAt: "2026-12-18T01:42:00Z",
+            updatedAt: "2026-12-18T01:42:00Z"
+        )
+    }
+
+    private static func seedPendingReceipts(
+        offerRepo: OfferRepository,
+        sourceRepo: SourceRepository
+    ) throws {
+        let poolSource = try sourceRepo.captureSource(
+            makeSharedPoolReceiptSource(),
+            now: "2026-12-18T01:15:00Z"
+        )
+        let poolCommit = try sourceRepo.commitFacts(
+            [.init(fact: sharedPoolFact)],
+            source: poolSource,
+            now: poolSource.receivedAt
+        )
+        precondition(
+            poolCommit.queued == 1 && poolCommit.applied == 0,
+            "Synthetic pool usage receipt must queue through commitFacts."
         )
 
-        let enrollRawText = "【招商银行】您已成功报名 12 月冬日加赠活动。回执未注明具体挑战类别，请选择实际报名的活动。"
-        let enrollPending = PendingFactItem(
-            id: ReceiptID.winterEnrollment,
-            fact: winterEnrollmentFact,
-            candidateOfferIds: [OfferID.winterDining, OfferID.winterTravel],
-            candidateEntitlementIds: [],
-            createdAt: "2026-12-18T01:42:00Z"
+        guard let winterDining = try offerRepo.fetchOffer(id: OfferID.winterDining),
+              let winterTravel = try offerRepo.fetchOffer(id: OfferID.winterTravel) else {
+            throw WriteConflict.inactive
+        }
+        let enrollSource = try sourceRepo.captureSource(
+            makeWinterEnrollmentReceiptSource(),
+            now: "2026-12-18T01:42:00Z"
         )
-
-        return [
-            SourceRecord(
-                id: SourceID.sharedPoolUsage,
-                kind: .messages,
-                streamKey: "synthetic:messages",
-                upstreamId: "synthetic-pool-receipt-1",
-                receivedAt: "2026-12-18T01:15:00Z",
-                sourceTimezone: "Asia/Shanghai",
-                discoverStatus: .done,
-                factStatus: .done,
-                rawText: sharedPoolRawText,
-                blocks: [SourceBlock(id: "B1", author: "招商银行", text: sharedPoolRawText)],
-                pendingFacts: [sharedPoolPending],
-                createdAt: "2026-12-18T01:15:00Z",
-                updatedAt: "2026-12-18T01:15:00Z"
-            ),
-            SourceRecord(
-                id: SourceID.winterEnrollment,
-                kind: .messages,
-                streamKey: "synthetic:messages",
-                upstreamId: "synthetic-enroll-receipt-1",
-                receivedAt: "2026-12-18T01:42:00Z",
-                sourceTimezone: "Asia/Shanghai",
-                discoverStatus: .done,
-                factStatus: .done,
-                rawText: enrollRawText,
-                blocks: [SourceBlock(id: "B1", author: "招商银行", text: enrollRawText)],
-                pendingFacts: [enrollPending],
-                createdAt: "2026-12-18T01:42:00Z",
-                updatedAt: "2026-12-18T01:42:00Z"
-            ),
-        ]
+        let enrollCommit = try sourceRepo.commitFacts(
+            [.init(fact: winterEnrollmentFact, unresolved: [winterDining, winterTravel])],
+            source: enrollSource,
+            now: enrollSource.receivedAt
+        )
+        precondition(
+            enrollCommit.queued == 1 && enrollCommit.applied == 0,
+            "Synthetic enrollment receipt must queue through commitFacts."
+        )
     }
 
     // MARK: - Offer Display Metadata

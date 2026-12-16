@@ -152,6 +152,14 @@ Validate these dependencies before claiming the corresponding complete experienc
 | E4 | Foreground, sleep, silent push, reconnect sync and unexpected zone-loss offline protection on CloudKit private DB | Expose freshness and retry on reconnect; preserve local plans and offline edits safely. |
 | G5 | Inline passage and region attribution within detail on actual originals, including multi-offer posters and externally supplied material | Display the retained source or excerpt and identify unavailable precision. |
 
+## Cross-path regression checks
+
+- Replay the same debit using a different description. Two independently identified equal actions must survive punctuation and ordering changes. Supplement an amount and date in both orders and replay a stale replica: preserve exactly one fully valued posting.
+- Process eligibility, delivery and enrollment in all six orders starting with no campaign. Repeat with a pre-existing campaign, a quantity followed by individual codes and the reverse. Verify ownership, remaining actions and previously used vouchers, not just row counts.
+- Contradictory attribution must not depend on proposal order. Correct an invalid extracted period, a late card suffix and stale pool membership. Preserve explicit decisions. Compare Mac badge and review list separately before and after removing the last candidate.
+- Add a later tracking period and replay old offers after stop/resume, merge and split. Preserve unrelated active periods and personal reminders. A reminder firing is not the deadline for processing it.
+- Recheck eligibility after two issuer corrections, unlock and split. Revisit delayed posters with official and community-only evidence separately. Compare mileage refresh with and without a deleted calibration or an intervening debit. Remove a card, then issue the same voucher code to a different card.
+
 ## Release evidence
 
 Keep verification practical for a personal project, separating deterministic logic from model behavior and device checks:

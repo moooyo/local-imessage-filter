@@ -381,6 +381,7 @@ extension CalendarPlanner {
                         participation: part,
                         rawFire: rawFire,
                         finalFire: finalFire,
+                        at: now,
                         periodOccurrences: periodOccurrences,
                         profile: profile,
                         localTimeZone: localTimeZone,
@@ -624,13 +625,14 @@ extension CalendarPlanner {
         return nil
     }
 
-    /// Evaluates whether a personal reminder's target is still open for scheduling/action.
+    /// Evaluates whether a personal reminder's target is still open for scheduling/action at `now`.
     static func isPersonalReminderTargetOpen(
         _ reminder: PersonalReminderTime,
         offer: OfferRecord,
         participation: ParticipationRecord,
         rawFire: Date,
         finalFire: Date,
+        at now: Date,
         periodOccurrences: [TrackedOccurrence],
         profile: UserProfileRecord,
         localTimeZone: TimeZone,
@@ -645,23 +647,37 @@ extension CalendarPlanner {
                   targetOcc.effectiveState == .notEnrolled else {
                 return false
             }
-            if let deadline = occurrenceDeadline(for: targetOcc, offer: offer),
-               rawFire >= deadline || finalFire >= deadline {
-                return false
+            if let deadline = occurrenceDeadline(for: targetOcc, offer: offer) {
+                if rawFire >= deadline || finalFire >= deadline {
+                    return false
+                }
+                let pastDeadline = targetOcc.exactTime != nil ? (now > deadline) : (now >= deadline)
+                if pastDeadline {
+                    return false
+                }
             }
             return true
 
         case nil:
             let govTZ = governingTimeZone(for: offer)
-            let fireCivil = civilDate(of: finalFire, in: govTZ)
-            if quotaIndex.isExhausted(for: participation, quota: offer.planningRules?.periodQuota, on: fireCivil) {
+            let checkCivil = civilDate(of: max(now, finalFire), in: govTZ)
+            if quotaIndex.isExhausted(for: participation, quota: offer.planningRules?.periodQuota, on: checkCivil) {
                 return false
             }
             let relevant = periodOccurrences.filter { occ in
                 occurrenceDeadline(for: occ, offer: offer).map { rawFire < $0 } ?? true
             }
-            if !relevant.isEmpty && relevant.allSatisfy({ $0.effectiveState != .notEnrolled }) {
-                return false
+            if !relevant.isEmpty {
+                let hasOpenUnexpired = relevant.contains { occ in
+                    guard occ.effectiveState == .notEnrolled else { return false }
+                    if let deadline = occurrenceDeadline(for: occ, offer: offer) {
+                        return occ.exactTime != nil ? (now <= deadline) : (now < deadline)
+                    }
+                    return true
+                }
+                if !hasOpenUnexpired {
+                    return false
+                }
             }
             // Prevent unbound reminders that previously deduplicated against a now-completed occurrence's
             // rule reminder from resurrecting once that occurrence is completed or skipped.

@@ -34,7 +34,7 @@ struct MacRootView: View {
                 Button {
                     showPendingPopover.toggle()
                 } label: {
-                    let count = store.pendingProjection().totalCount
+                    let count = store.pendingProjection().badgeCount
                     Label(count > 0 ? "待办 \(count)" : "待办", systemImage: "bell.badge")
                         .monospacedDigit()
                 }

@@ -103,7 +103,9 @@ extension SourceRepository {
                 throw WriteConflict.stale("receipt")
             }
         }
-        guard !period.isEmpty, evidence.period == nil || evidence.period == period else { throw WriteConflict.stale("period") }
+        guard CalendarPlanner.isValidReceiptPeriod(period, for: current),
+              evidence.period.map({ $0 == period || !CalendarPlanner.isValidReceiptPeriod($0, for: current) }) ?? true
+        else { throw WriteConflict.stale("period") }
         let id = DeterministicUUID.participationID(offerId: offer.id, periodKey: period, subjectHoldingId: holdingID)
         let saved = try ParticipationRecord.fetchOne(db, key: id)
         guard base?.id == saved?.id, base?.enrollmentState == saved?.enrollmentState,
@@ -112,11 +114,6 @@ extension SourceRepository {
               base?.userFieldTimestamps["enrollment_state"] == saved?.userFieldTimestamps["enrollment_state"]
         else { throw WriteConflict.stale("participation") }
         // Existing periods and holdings are suggestions, not a whitelist of legal targets.
-        if saved == nil, evidence.period == nil, period != "one_time" {
-            guard let bounds = CalendarPlanner.periodBounds(for: period) else { throw WriteConflict.stale("period") }
-            if let deadline = current.deadline, let end = CivilDate(isoString: String(deadline.prefix(10))),
-               bounds.start > end { throw WriteConflict.stale("period") }
-        }
         if let holdingID {
             guard let card = try HoldingRecord.fetchOne(db, key: holdingID), card.active, card.kind != .region,
                   saved != nil || card.canonicalInstitution == IssuerRegistry.canonicalName(for: pending.fact.issuer),
