@@ -79,9 +79,11 @@ function airCaRows(mode) {
 function airAllAccounts() {
   const mode = airMode();
   const stale = mode === "expired";
-  const manual = Boolean(db.calibrated);
+  const manualCx = Boolean(db.calibrated);
+  const manualCa = Boolean(db.airCalibrated?.ca);
+  const caRows = airCaRows(mode).filter((r) => !(manualCa && r[1] === 0));
   const cxRows = [
-    ...(manual
+    ...(manualCx
       ? []
       : [
           ["2026-12-31", 0, 1200],
@@ -101,14 +103,15 @@ function airAllAccounts() {
       shortName: "凤凰知音",
       pickLabel: db.cards?.ca ? cardName("ca") : "凤凰知音 · 3182",
       tier: "普卡会员",
+      tierExpiresAt: "2027/06/30",
       mode,
       stale,
-      manual: false,
+      manual: manualCa,
       uninitialized: false,
       officialAt: stale ? "12/10 08:15" : "今天 08:40",
-      calibratedAt: "",
-      balances: ["12,380", "8,600", "9.5"],
-      rows: airCaRows(mode),
+      calibratedAt: manualCa ? "今天 10:05" : "",
+      balances: [number(db.airBalances?.ca ?? 12380), "8,600", "9.5"],
+      rows: caRows,
     },
     cx: {
       key: "cx",
@@ -118,12 +121,13 @@ function airAllAccounts() {
       shortName: "亚洲万里通",
       pickLabel: db.cards?.cx ? cardName("cx") : "亚洲万里通 · 8816",
       tier: "银卡会员",
+      tierExpiresAt: "2027/08/31",
       mode: "rolling",
       stale: false,
-      manual,
+      manual: manualCx,
       uninitialized: false,
       officialAt: "今天 08:40",
-      calibratedAt: manual ? "今天 10:05" : "",
+      calibratedAt: manualCx ? "今天 10:05" : "",
       balances: [number(db.miles), "18,400", "12.5"],
       rows: cxRows,
     },
@@ -131,6 +135,7 @@ function airAllAccounts() {
 
   for (const [k, card] of Object.entries(db.cards || {})) {
     if (k === "ca" || k === "cx" || !AIR_ORGS.includes(card[0])) continue;
+    const hasManual = db.airBalances?.[k] !== undefined;
     accounts[k] = {
       key: k,
       bank: card[0],
@@ -139,13 +144,14 @@ function airAllAccounts() {
       shortName: card[1],
       pickLabel: cardName(k),
       tier: card[3] || "常旅客账户",
+      tierExpiresAt: "未记录",
       mode: "partial",
       stale: false,
-      manual: false,
-      uninitialized: true,
-      officialAt: "尚未同步",
-      calibratedAt: "",
-      balances: [null, null, null],
+      manual: hasManual,
+      uninitialized: !hasManual,
+      officialAt: "尚未刷新",
+      calibratedAt: hasManual ? "今天 10:05" : "",
+      balances: [hasManual ? number(db.airBalances[k]) : null, null, null],
       rows: [],
     };
   }
@@ -210,7 +216,7 @@ function airEventNote(datesMap) {
 }
 
 function airMissingMessage(acc, filter = 0) {
-  if (acc.uninitialized) return "尚未同步该账户的官方余额与有效期，不猜测到期或考核日期。";
+  if (acc.uninitialized) return "尚未刷新该账户的官方余额与有效期，不猜测到期或考核日期。";
   const parts = [];
   if (acc.manual && filter <= 1) parts.push("余额已手动校准，兑换里程批次待核实。");
   if (acc.mode === "partial" && filter !== 1)
@@ -219,7 +225,7 @@ function airMissingMessage(acc, filter = 0) {
 }
 
 function airTimeCaption(acc) {
-  if (acc.uninitialized) return "尚未同步";
+  if (acc.uninitialized) return "尚未刷新";
   if (acc.stale) return `上次确认 ${acc.officialAt}`;
   if (acc.manual) return `手动校准 ${acc.calibratedAt} · 官方 ${acc.officialAt}`;
   return `官方刷新 · ${acc.officialAt}`;
@@ -301,11 +307,12 @@ function airEvents(acc) {
   }
   return result;
 }
+
 function airlineBenefits() {
   return Object.values(airAllAccounts())
     .filter((acc) => !acc.uninitialized)
     .map((acc) => {
-      const [next, second] = airEvents(acc);
+      const [next] = airEvents(acc);
       const first = next && `${airShortDate(next.date)} ${next.detail}`;
       const label = acc.stale
         ? `上次确认 ${acc.officialAt} · 非当前余额`
@@ -313,24 +320,9 @@ function airlineBenefits() {
           ? "手动校准 · 兑换批次待核实"
           : `${acc.tier} · 官方余额`;
       const when = acc.stale ? "登录失效 · 快照批次待核实" : first || "暂无已核实日期";
-      const sameDay = next && second?.date === next.date;
-      // Keep the right-side expiry summary explicitly labeled as qualification and compact for large-text layout.
-      const expiryValue = !next
-        ? ""
-        : next.kind === "redeem"
-          ? `${next.value}将到期`
-          : next.count > 1
-            ? `定级 ${next.count} 项`
-            : next.count === 1
-              ? `定级 ${next.value}`
-              : "定级考核";
-      const expiryDesc = sameDay
-        ? `同日另有${second.title}`
-        : next?.kind === "qualification" && next.count
-          ? `${next.detail} · 可兑换余额 ${acc.balances[0]} 里`
-          : `可兑换余额 ${acc.balances[0]} 里 · ${acc.tier}`;
       return {
         id: acc.benefitId,
+        airKey: acc.key,
         bank: acc.bank,
         owners: [acc.key],
         name: acc.shortName,
@@ -340,11 +332,50 @@ function airlineBenefits() {
         rank: next ? airDaysUntil(next.date) : 650,
         desc: label,
         when,
-        expiryValue,
-        expiryDesc,
-        expiryWhen: next ? `${airShortDate(next.date)} ${next.title}` : "",
       };
     });
+}
+
+// One Wallet By-Expiry row per verified (account, date, kind) validity event.
+// Stale / expired-login and uninitialized accounts are excluded from By Expiry.
+function airlineExpiryItems() {
+  const result = [];
+  for (const acc of Object.values(airAllAccounts())) {
+    if (acc.stale || acc.uninitialized) continue;
+    if (db.trashBenefits.includes(acc.benefitId) || db.purgedBenefits.includes(acc.benefitId)) continue;
+    for (const e of airEvents(acc)) {
+      const expiryValue =
+        e.kind === "redeem"
+          ? `${e.value}到期`
+          : e.count > 1
+            ? `定级 ${e.count} 项`
+            : e.count === 1
+              ? `定级 ${e.value}`
+              : "本期考核截止";
+      const expiryDesc =
+        e.kind === "redeem"
+          ? `可兑换里程批次 · 余额 ${acc.balances[0]} 里`
+          : `${e.detail} · 可兑换余额 ${acc.balances[0]} 里`;
+      result.push({
+        id: acc.benefitId,
+        airKey: acc.key,
+        eventKey: `${acc.key}|${e.date}|${e.kind}`,
+        bank: acc.bank,
+        owners: [acc.key],
+        name: acc.shortName,
+        type: "航司账户",
+        value: `${acc.balances[0]} 里`,
+        status: 1,
+        rank: airDaysUntil(e.date),
+        desc: expiryDesc,
+        when: `${airShortDate(e.date)} ${e.title}`,
+        expiryValue,
+        expiryDesc,
+        expiryWhen: `${airShortDate(e.date)} ${e.title}`,
+      });
+    }
+  }
+  return result;
 }
 
 // One badge for each plan, independent of muted state or elapsed reminder leads.
@@ -372,9 +403,9 @@ function airlinePending() {
 }
 
 function airlineDetail(d, id) {
-  const key = id === "miles" ? "cx" : "ca";
-  const acc = airAllAccounts()[key];
+  const acc = Object.values(airAllAccounts()).find((a) => a.benefitId === id);
   const x = airlineBenefits().find((item) => item.id === id);
+  if (!acc || !x) return blank("账户不可用", "该航司账户已变更或未录入。");
   const muted = airMuted(id);
   const bankAccounts = airAccountsForBank(acc.bank);
   const { body: timelineBody, missing, note } = airRenderTimeline(acc, 0, "");
@@ -401,13 +432,18 @@ function airlineDetail(d, id) {
 
   const planHtml = acc.stale
     ? '<div class="airPlanCard">登录失效，核实前不新增提醒。</div>'
-    : `<div class="airPlanCard"><b>${muted ? "已静音 · 待办仍保留" : "提前 7 天、1 天 · 白天提醒"}</b>${plans.map((e) => `<p>${airShortDate(e.date)} ${e.title} · ${airPlanDates(e.date)}</p>`).join("")}</div>`;
+    : `<div class="airPlanCard"><b>${muted ? "已静音 · 待办仍保留" : "提前 7 天、1 天 · 白天提醒"}</b>${plans.map((e) => `<p>${airShortDate(e.date)} ${e.title} · ${airPlanDates(e.date)}</p>`).join("") || "<p>暂无已核实到期计划。</p>"}</div>`;
+
+  const qualMiles = acc.balances[1] === null ? "未刷新" : `${acc.balances[1]} 里${staleTag}`;
+  const qualSegs = acc.balances[2] === null ? "未刷新" : `${acc.balances[2]} 航段${staleTag}`;
+  const calibrateAction = acc.key === "cx" ? "calibrate:miles" : `calibrate:air:${acc.key}`;
 
   const info =
     callout +
     kv("会员等级", acc.tier) +
-    kv("定级里程", `${acc.balances[1]} 里${staleTag}`) +
-    kv("定级航段", `${acc.balances[2]} 航段${staleTag}`) +
+    kv("会员等级有效期", acc.tierExpiresAt + "（独立于定级考核截止日）") +
+    kv("定级里程", qualMiles) +
+    kv("定级航段", qualSegs) +
     timeRows +
     heading("到期与定级日程", button("validity:" + acc.key, "按类别筛选 " + icon("right", 13), "text")) +
     `<div class="airDetailCard">${acc.stale ? `<div class="airSnapshotNote">以下为 ${acc.officialAt} 快照记录，续签后核实</div>` : ""}${timelineBody}${missing ? `<div class="vMissing">${icon("info", 15)}${missing}</div>` : ""}${note ? `<div class="vFine">${note}</div>` : ""}</div>` +
@@ -432,13 +468,12 @@ function airlineDetail(d, id) {
       : "");
 
   const actions =
-    id === "miles"
-      ? action("calibrate:miles", "校准里程") + actButton("air", "刷新里程")
-      : action("validity:ca", "到期明细") + actButton("air", acc.stale ? "续签账户" : "刷新账户");
+    action(calibrateAction, "校准里程") +
+    actButton("air", acc.stale ? "续签账户" : acc.key === "cx" ? "刷新里程" : "刷新账户");
 
   return sectionBody(
     d,
-    recHeader(x, tag(acc.stale ? "待续签" : states[x.status], acc.stale ? "warm" : "positive")) +
+    recHeader(x, tag(states[x.status], statusTone(x.status))) +
       `<h1>${esc(acc.name)}</h1><div class="balance">${esc(acc.balances[0])} 里 <small>${balanceUnit}</small></div>${info}`,
     actions,
   );
@@ -465,14 +500,14 @@ function airResolveKey(d) {
 function airSummaryHtml(acc) {
   const rowsHtml = AIR_UNITS.map((unitName, i) => {
     const next = acc.rows.find((r) => r[1] === i);
-    let sub = acc.uninitialized ? "尚未同步官方余额与批次" : i ? "有效期未知" : "批次待核实";
+    let sub = acc.uninitialized ? "尚未刷新官方余额与批次" : i ? "有效期未知" : "批次待核实";
     if (next) {
       const [date, , amount] = next;
       const near = acc.stale ? "" : airNearLabel(date);
       const detail = amount === null ? "本期考核截止" : `${airQty(i, amount)}${i ? " 不再计入" : " 到期"}`;
       sub = `${near ? `<span class="airNear">${near}</span> · ` : ""}${date.startsWith("2027") ? "明年 " : ""}${airDateLabel(date)} · ${detail}`;
     }
-    const right = acc.balances[i] === null ? "未同步" : `${acc.balances[i]} ${i === 2 ? "航段" : "里"}`;
+    const right = acc.balances[i] === null ? "未刷新" : `${acc.balances[i]} ${i === 2 ? "航段" : "里"}`;
     return button(
       "openMetric:" + (i + 1),
       `<div><b>${unitName}</b><small>${sub}</small></div><strong>${right}</strong>${icon("right", 13)}`,
@@ -505,7 +540,7 @@ function airPositionMacPanel(d, root, acc, overlay, panel) {
     return;
   }
   overlay.classList.remove("centered");
-  const sideWidth = $(".sidebar", root)?.offsetWidth || 0;
+  const sideWidth = $("aside.sidebar", root)?.offsetWidth || 0;
   overlay.style.setProperty("--air-side", `${sideWidth}px`);
 
   const box = root.getBoundingClientRect();
@@ -525,7 +560,7 @@ function airPositionMacPanel(d, root, acc, overlay, panel) {
 // Create or refresh in place .overlay > .sheet[role=dialog] for memberPeek / validity.
 function showAirPanel(d) {
   if (d.sheet !== "memberPeek" && d.sheet !== "validity") return;
-  const root = airRoot(d);
+  const root = airRoot();
   if (!root) return;
 
   const key = airResolveKey(d);
@@ -538,8 +573,13 @@ function showAirPanel(d) {
 
   const bankAccounts = airAccountsForBank(acc.bank);
   const label = detail ? "到期明细" : "会员账户";
+  const backBtn = detail
+    ? d.panels.length
+      ? tool("left", "panelBack", "返回上一级", 17)
+      : tool("left", "backToAccount", "账户速览", 17)
+    : logo(acc.bank);
   const headHtml =
-    `<div class="vHead">${detail ? tool("left", "backToAccount", "账户速览", 17) : logo(acc.bank)}<div class="grow"><b>${detail ? "到期明细" : esc(acc.name)}</b><small>${detail ? esc(acc.name) : acc.tier} · ${airTimeCaption(acc)}</small></div>${tool("close", "close", "关闭", 15)}</div>` +
+    `<div class="vHead">${backBtn}<div class="grow"><b>${detail ? "到期明细" : esc(acc.name)}</b><small>${detail ? esc(acc.name) : `${acc.tier} · 有效期 ${acc.tierExpiresAt}`} · ${airTimeCaption(acc)}</small></div>${tool("close", "close", "关闭", 15)}</div>` +
     (bankAccounts.length > 1
       ? `<div class="airAccounts" role="tablist" aria-label="切换账户">${bankAccounts
           .map(
@@ -553,9 +593,10 @@ function showAirPanel(d) {
     ? `<div class="lostLogin">${icon("info", 16)}<span>登录失效，仅显示 ${acc.officialAt} 记录。</span>${button("air", "重新登录", "inlineLogin")}</div>`
     : "";
 
+  const calibrateAction = acc.key === "cx" ? "calibrate:miles" : `calibrate:air:${acc.key}`;
   const footerHtml = detail
     ? ""
-    : `<div class="vFooter">${db.cards?.[acc.key] ? button("card:" + acc.key, "账户资料", "text") : ""}${acc.key === "cx" ? button("calibrate:miles", "校准里程", "text") : ""}${acc.stale ? "" : button("air", icon("reset", 14) + "刷新", "text")}</div>`;
+    : `<div class="vFooter">${db.cards?.[acc.key] ? button("card:" + acc.key, "账户资料", "text") : ""}${button(calibrateAction, "校准里程", "text")}${acc.stale ? "" : button("air", icon("reset", 14) + "刷新", "text")}</div>`;
 
   const bodyHtml = `${lostHtml}${detail ? airValidityHtml(d, acc) : airSummaryHtml(acc)}${footerHtml}`;
 
@@ -566,7 +607,7 @@ function showAirPanel(d) {
     $(".overlay", root)?.remove();
     root.insertAdjacentHTML(
       "beforeend",
-      `<div class="overlay peekOverlay"><section role="dialog" aria-label="${label}" class="sheet memberPanel${detail ? " validityBox" : ""}"><div class="peekClip"><div class="peekTop">${headHtml}</div><div class="peekBody scroll">${bodyHtml}</div></div></section></div>`,
+      `<div class="overlay peekOverlay"><section role="dialog" tabindex="-1" aria-label="${label}" class="sheet memberPanel${detail ? " validityBox" : ""}"><div class="peekClip"><div class="peekTop">${headHtml}</div><div class="peekBody scroll">${bodyHtml}</div></div></section></div>`,
     );
     overlay = $(".overlay.peekOverlay", root);
     panel = $(".sheet.memberPanel", overlay);
@@ -591,12 +632,13 @@ function showAirPanel(d) {
   }
 }
 
-function airlineAction(d, a, v, z) {
+function airlineAction(d, a, v) {
   switch (a) {
     case "openMetric":
       d.metric = Number(v) || 0;
       d.airDate = "";
       d.airKind = "";
+      d.airFromPeek = true;
       d.sheet = "validity";
       showAirPanel(d);
       return true;
@@ -610,6 +652,7 @@ function airlineAction(d, a, v, z) {
       d.sheet = "memberPeek";
       d.airDate = "";
       d.airKind = "";
+      d.airFromPeek = false;
       showAirPanel(d);
       return true;
     case "airPick":

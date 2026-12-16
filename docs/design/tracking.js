@@ -140,30 +140,28 @@ function calendarEvents(d) {
     const joined = db.confirmed.includes(id);
     if (fit === 2 && !joined) continue;
 
-    let addedDay = null;
     if (id === "fly") {
       if (!joined) {
         pushEvent(2026, 12, 22, id, fit === 1 ? "核对登记" : "登记截止", "current", 0);
-        if (year === 2026 && month === 12) addedDay = 22;
       }
       pushEvent(2027, 1, 31, id, "飞行截止", "current", joined ? 1 : 0);
-      if (year === 2027 && month === 1) addedDay = 31;
     } else {
       const parsed = parseOfferDate(x.when);
       if (parsed) {
         const evPhase = x.manual && !joined ? 0 : 1;
         const label = x.manual && !joined ? (fit === 1 ? "核对截止" : "报名截止") : "截止";
         pushEvent(parsed.year, parsed.month, parsed.day, id, label, "current", evPhase);
-        if (parsed.year === year && parsed.month === month) addedDay = parsed.day;
       }
     }
+  }
 
-    if (db.personal[id] && db.rem[id] && db.rem[id] !== "关") {
-      const pDate = parsePersonalDate(db.personal[id]);
-      if (pDate && pDate.year === year && pDate.month === month && pDate.day !== addedDay) {
-        pushEvent(pDate.year, pDate.month, pDate.day, id, "个人提醒", "current", phase(id)[0]);
-      }
-    }
+  // Project active personal reminders for ALL tracked offers (including market, trip, coffee).
+  for (const id of db.tracked) {
+    if (!hasActivePersonal(id)) continue;
+    const pDate = parsePersonalDate(db.personal[id].time);
+    if (!pDate || pDate.year !== year || pDate.month !== month) continue;
+    const part = id === "market" ? "now" : id === "coffee" ? "claim" : "current";
+    pushEvent(pDate.year, pDate.month, pDate.day, id, "个人提醒", part, phase(id)[0]);
   }
 
   return raw
@@ -305,12 +303,15 @@ function trackRow(d, id) {
     badges = tag(phases[p], phaseTone(p));
   }
 
-  return `<div class="item trackrow ${stopped ? "stopped " : ""}${!narrow(d) && d.selected === id ? "selected" : ""}" data-action="select:${id}" tabindex="0">${logo(x.bank)}<div class="grow"><div class="meta">${issuers[x.bank]}<div class="grow"></div>${badges}</div><div class="benefit">${esc(x.name)}</div><div class="between"><span>${info}</span>${quick}</div><div class="desc">${detail}</div>${extra}</div></div>`;
+  return `<div class="item trackrow ${stopped ? "stopped " : ""}${!narrow() && d.selected === id ? "selected" : ""}" data-action="select:${id}" data-track="${id}" tabindex="0">${logo(x.bank)}<div class="grow"><div class="meta">${issuers[x.bank]}<div class="grow"></div>${badges}</div><div class="benefit">${esc(x.name)}</div><div class="between"><span>${info}</span>${quick}</div><div class="desc">${detail}</div>${extra}</div></div>`;
 }
 
 function calendarEventSub(e) {
   const [, id, label, part] = e;
   const x = offers[id];
+  if (label === "个人提醒" && db.personal[id]?.time) {
+    return `个人提醒 · ${db.personal[id].time.replace("T", " ").slice(5)}`;
+  }
   if (id === "trip" && part === "old") {
     return !db.paid ? `${label} · 11 月期 · 仅供参考` : `${label} · 11 月期`;
   }
@@ -504,6 +505,7 @@ function trackDetail(d, id) {
     ? `<div class="callout stoppedNote">已停止后续跟踪 · 不撤销已完成报名，保留历史记录和未结奖励。如需继续未来场次，可手动恢复跟踪。</div>`
     : "";
   const headerAction = stopped ? tag("已停止", "muted") : tool("dots", "trackMenu:" + id, "跟踪操作");
+  const remActive = reminderLevel(id) !== "关" || hasActivePersonal(id);
   const bottomActions = stopped
     ? action("direct:0:" + id, "查看原活动") + action("track:" + id, "恢复跟踪", "primary")
     : action("direct:0:" + id, "查看原活动") +
@@ -511,8 +513,8 @@ function trackDetail(d, id) {
         ? action("direct:2:claim", "查看权益")
         : action(
             "reminder:" + id,
-            icon("bell", 17) + "提醒 · " + reminderLevel(id),
-            reminderLevel(id) !== "关" ? "primary" : "neutral",
+            icon("bell", 17) + "提醒 · " + reminderSummaryLabel(id),
+            remActive ? "primary" : "neutral",
           ));
 
   return sectionBody(
@@ -529,13 +531,14 @@ function reminderSheet(d, id) {
   const fit = fitOf(id);
   const joined = db.confirmed.includes(id);
   const level = reminderLevel(id);
-  const levels = id === "market" && !db.skipped.includes("next") ? ["关", "开", "必抢"] : ["关", "开"];
+  const levels = id === "market" && !db.skipped.includes("next") && fit !== 1 ? ["关", "开", "必抢"] : ["关", "开"];
+  const p = db.personal[id];
 
   if (stopped) {
     return (
       `<h3>${esc(x.name)}</h3>` +
       helpText(`${x.period} · ${x.when}`) +
-      `<div class="callout">已停止后续跟踪，未执行的提醒计划已清理。</div>` +
+      `<div class="callout">已停止后续跟踪，未执行的官方与个人提醒计划已清理。</div>` +
       primary("track:" + id, "恢复跟踪")
     );
   }
@@ -550,30 +553,10 @@ function reminderSheet(d, id) {
     );
   }
 
-  if (fit === 1 && !joined && x.bank !== "manual" && id !== "coffee" && id !== "trip") {
-    const personalNote = db.personal[id]
-      ? `<div class="callout">我的核对提醒 · ${esc(db.personal[id].replace("T", " "))}${level === "关" ? "（当前已关闭）" : "（仅个人核对，不含官方报名提醒）"}</div>`
-      : "";
-    const personalBox =
-      `<label class="input">我的核对提醒时间（独立于官方规则）<input id="personal" type="datetime-local" min="${DEMO_MIN_PERSONAL}" value="${esc(db.personal[id] || "")}" autocomplete="off"></label>` +
-      helpText(
-        `示例当前时间 ${DEMO_NOW_LABEL}（北京时间），需晚于当前时间。资格未确认前仅可设个人核对提醒。`,
-      ) +
-      primary("personal:" + id, "保存个人核对时间");
-    return (
-      `<h3>${esc(x.name)}</h3>` +
-      helpText(`${x.period} · ${x.when}`) +
-      `<div class="callout">资格待核对（${db.fit[id] === undefined ? x.match : "待确认"}）· 暂不安排正式报名提醒。请先核对条件并确认适用后再开启官方提醒。</div>` +
-      `<div class="inlineactions">${action("evidence:" + id, "核对条件")}${action("fit:" + id, "调整资格")}</div>` +
-      personalNote +
-      personalBox +
-      helpText("示例仅预览安排。资格不明时不会推送正式报名或开抢提醒。")
-    );
-  }
-
   let available = true;
   let unavailableReason = "";
   let autoPlan = "";
+  const hasOfficialPlan = x.bank !== "manual";
 
   if (id === "market") {
     const nowOpen = !db.skipped.includes("now") && !joined && fit !== 2;
@@ -589,22 +572,18 @@ function reminderSheet(d, id) {
       autoPlan = "12/25 09:50 · 12/25 场开抢前 10 分钟";
     }
   } else if (id === "coffee") {
-    available = db.claim === 0;
-    if (!available) {
-      unavailableReason =
-        db.claim === 1
-          ? "已领取，等待发放。暂未公布最晚发放日，不安排自动复查提醒。"
-          : "咖啡券已到账，本期领取提醒已结束。";
-    } else {
-      autoPlan = "领取资格在卡包独立提醒。12/19 截止，下一次提醒为今天 18:00。";
-    }
+    return (
+      `<h3>${esc(x.name)}</h3>` +
+      helpText("冬日咖啡礼的领取资格在卡包独立提醒与静音，不在跟踪页重复设置。") +
+      primary("direct:2:claim", "前往卡包管理提醒")
+    );
   } else if (id === "trip") {
     autoPlan = "12/30 白天 · 12 月期达标截止前 1 个自然日（11 月预计发放不发催促提醒）";
   } else if (db.skipped.includes(id)) {
     available = false;
     unavailableReason = "本期已跳过，不安排自动提醒。";
-  } else if (x.bank === "manual") {
-    autoPlan = "暂无官方时间，暂不安排自动报名提醒。";
+  } else if (!hasOfficialPlan) {
+    autoPlan = "";
   } else if (joined) {
     autoPlan =
       id === "fly"
@@ -616,27 +595,43 @@ function reminderSheet(d, id) {
     autoPlan = "仅日期 · 提前 1 个自然日，白天提醒";
   }
 
-  const plan = db.personal[id] ? `我的提醒 · ${esc(db.personal[id].replace("T", " "))}（已启用）` : autoPlan;
+  const fitNotice =
+    fit === 1 && !joined && hasOfficialPlan
+      ? `<div class="callout">资格待核对 · 请先确认条件，已按防漏策略安排提醒</div><div class="inlineactions">${action("evidence:" + id, "核对条件")}${action("fit:" + id, "调整资格")}</div>`
+      : "";
+
   const deviceLine =
     level === "必抢" ? "Mac 时效提醒 · 免打扰期间按时提醒" : "Mac 本地通知 · 遵守免打扰时段";
-  const personalBox = available
-    ? `<label class="input">我的提醒时间（独立于官方规则）<input id="personal" type="datetime-local" min="${DEMO_MIN_PERSONAL}" value="${esc(db.personal[id] || "")}" autocomplete="off"></label>` +
-      helpText(
-        `示例当前时间 ${DEMO_NOW_LABEL}（北京时间），需晚于当前时间。保存将启用个人提醒，不修改官方规则时间。`,
-      ) +
-      primary("personal:" + id, "保存并开启提醒")
+
+  const officialSection = hasOfficialPlan
+    ? heading("官方规则提醒") +
+      (available ? segment("level", levels, Math.max(0, levels.indexOf(level))) : helpText(unavailableReason)) +
+      (available && level !== "关" ? `<div class="callout">${autoPlan}<br>${deviceLine}</div>` : "")
+    : helpText("手动跟踪暂无官方规则时间，可直接设置个人提醒时间。");
+
+  // Additive personal reminder block: independent of db.rem[id], preserved when official is Off.
+  const personalStatus = p?.time
+    ? `<div class="callout personalStatus"><b>个人提醒 · ${esc(p.time.replace("T", " "))}</b>${tag(p.enabled ? "已开启" : "已暂停", p.enabled ? "positive" : "muted")}<div class="inlineactions">${action("togglePersonal:" + id, p.enabled ? "暂停个人时间" : "开启个人时间", "secondary")}${button("clearPersonal:" + id, "清除个人时间", "text dangerText")}</div></div>`
+    : "";
+
+  const personalForm =
+    personalStatus +
+    `<label class="input">我的个人提醒时间（与官方规则叠加，互不覆盖）<input id="personal" type="datetime-local" min="${DEMO_MIN_PERSONAL}" value="${esc(p?.time || "")}" autocomplete="off"></label>` +
+    helpText(`示例当前时间 ${DEMO_NOW_LABEL}（北京时间），需晚于当前时间。关闭官方提醒不会删除个人时间。`) +
+    primary("personal:" + id, p?.time ? "更新个人时间" : "保存并开启个人时间");
+
+  const personalSection = available
+    ? hasOfficialPlan
+      ? `<details class="sheetDetails" data-section="personalEdit"${p?.time ? " open" : ""}><summary>自定义个人时间 ${p?.time ? tag(p.enabled ? "已开启" : "已保存", p.enabled ? "blue" : "muted") : ""}${icon("right", 14)}</summary><div class="disclosed">${personalForm}</div></details>`
+      : heading("自定义个人时间") + personalForm
     : "";
 
   return (
     `<h3>${esc(x.name)}</h3>` +
     helpText(`${x.period} · ${x.when}`) +
-    (available ? segment("level", levels, Math.max(0, levels.indexOf(level))) : helpText(unavailableReason)) +
-    (available && level !== "关"
-      ? `<div class="callout">${plan}<br>${deviceLine}</div>`
-      : available && db.personal[id]
-        ? `<div class="callout">已保存个人时间 ${esc(db.personal[id].replace("T", " "))}，当前提醒已关闭。</div>`
-        : "") +
-    personalBox +
-    helpText("示例仅预览安排。普通夜间开抢如来不及顺延，事先已知时在免打扰前提醒一次。")
+    fitNotice +
+    officialSection +
+    personalSection +
+    helpText("示例仅预览安排。官方与个人提醒相互独立；仅在停止跟踪时清理未执行的个人提醒。")
   );
 }

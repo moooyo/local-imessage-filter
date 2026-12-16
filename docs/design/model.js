@@ -21,9 +21,9 @@ const heading = (title, side = "") => `<div class="heading"><b>${title}</b>${sid
 const stack = (html) => `<div class="stack">${html}</div>`;
 const action = (a, t, cls = "secondary") => button(a, t, cls);
 const number = (value) => Number(value).toLocaleString("en-US", { maximumFractionDigits: 2 });
-const time = "12 月 18 日 · 星期五";
 const spaces = ["发现", "跟踪", "卡包"];
 const spaceIcons = ["discover", "track", "wallet"];
+const offerCategories = ["直接满减", "定时抢购", "达标挑战", "积分里程", "办卡礼"];
 const issuers = {
   bob: "北京银行",
   cmb: "招商银行",
@@ -36,12 +36,26 @@ const issuers = {
   applepay: "Apple Pay",
   alipayhk: "AlipayHK",
   jdpay: "京东支付",
+  douyinpay: "抖音支付",
+  meituanpay: "美团支付",
+  ecny: "数字人民币",
   cathaypacific: "国泰航空",
   airchina: "中国国航",
 };
 const groups = [
   ["我的银行", "cmb", "ccb", "bankcomm", "icbc"],
-  ["支付平台", "wechatpay", "alipay", "cloudquickpass", "applepay", "alipayhk", "jdpay"],
+  [
+    "支付平台",
+    "wechatpay",
+    "alipay",
+    "cloudquickpass",
+    "applepay",
+    "alipayhk",
+    "jdpay",
+    "douyinpay",
+    "meituanpay",
+    "ecny",
+  ],
   ["我的航司", "cathaypacific", "airchina"],
 ];
 const images = Object.fromEntries(
@@ -64,6 +78,9 @@ const aliases = {
   airchina: "国航 guohang 知音",
   wechatpay: "weixin",
   alipay: "zhifubao",
+  douyinpay: "douyin 抖音",
+  meituanpay: "meituan 美团",
+  ecny: "shuzirenminbi 数币 e-cny",
 };
 const fitNames = ["适用", "待定", "不适用"];
 const fitPill = (n) =>
@@ -71,6 +88,7 @@ const fitPill = (n) =>
 const offers = {
   market: {
     bank: "bankcomm",
+    series: "交行最红星期五",
     name: "最红星期五 · 超市返现",
     value: "满 ¥200 返 10%，最高 ¥30",
     type: "定时抢购",
@@ -103,6 +121,7 @@ const offers = {
   },
   dining: {
     bank: "cmb",
+    series: "招行周末餐饮礼遇",
     name: "周末餐饮礼遇",
     value: "餐饮满 ¥100 减 ¥20",
     type: "直接满减",
@@ -127,6 +146,7 @@ const offers = {
   },
   fly: {
     bank: "cathaypacific",
+    series: "国泰定向飞行加赠",
     name: "冬季飞行加赠",
     value: "往返最高加赠 3,000 里程",
     type: "积分里程",
@@ -150,6 +170,7 @@ const offers = {
   },
   trip: {
     bank: "cmb",
+    series: "招行月度出行达标礼",
     name: "月度出行达标礼",
     value: "满 5 笔领 2 次接送机资格",
     type: "达标挑战",
@@ -173,6 +194,7 @@ const offers = {
   },
   ride: {
     bank: "wechatpay",
+    series: "微信周三出行",
     name: "周三出行优惠",
     value: "打车满 ¥30 减 ¥10",
     type: "直接满减",
@@ -195,6 +217,7 @@ const offers = {
   },
   coffee: {
     bank: "ccb",
+    series: "建行冬日咖啡礼",
     name: "冬日咖啡礼",
     value: "达标可领 ¥25 咖啡券",
     type: "达标挑战",
@@ -220,6 +243,7 @@ const offers = {
   metro: {
     bank: "ccb",
     other: "cloudquickpass",
+    series: "建行云闪付地铁出行",
     name: "地铁出行礼",
     value: "地铁满 ¥3 减 ¥2",
     type: "直接满减",
@@ -244,6 +268,7 @@ const offers = {
   },
   apply: {
     bank: "icbc",
+    series: "工行新户首刷礼",
     name: "新户首刷礼",
     value: "首刷满 ¥99 可领 ¥80 话费券",
     type: "办卡礼",
@@ -266,6 +291,7 @@ const offers = {
   },
   cinema: {
     bank: "alipay",
+    series: "支付宝周末观影礼",
     name: "周末观影礼",
     value: "双人电影票减 ¥25",
     type: "直接满减",
@@ -288,9 +314,10 @@ const offers = {
   },
   fuel: {
     bank: "bob",
+    series: "北行车主加油礼",
     name: "12 月车主加油礼",
     value: "加油满 ¥200 返 ¥20，月上限 ¥60",
-    type: "达标活动",
+    type: "达标挑战",
     date: "12/13",
     at: "11:20",
     cond: "北京银行信用卡 · 指定中石化加油站",
@@ -311,9 +338,10 @@ const offers = {
   },
   remote: {
     bank: "other",
+    series: "城市艺术周",
     name: "城市艺术周",
     value: "博物馆门票第二张半价",
-    type: "文娱",
+    type: "直接满减",
     date: "12/16",
     at: "08:40",
     cond: "限指定展馆",
@@ -332,6 +360,30 @@ const offers = {
     quote: "活动期内指定展馆门票第二张半价。",
     unrelated: true,
   },
+  autumn: {
+    bank: "cmb",
+    series: "招行商超满减",
+    name: "秋季商超满减",
+    value: "商超满 ¥150 减 ¥25",
+    type: "直接满减",
+    date: "11/28",
+    at: "09:15",
+    cond: "经典白金卡 · 指定商超",
+    fit: 0,
+    match: "经典白金卡",
+    why: "活动已于 12/10 结束。",
+    when: "12/10 已结束",
+    pace: "每周 1 次",
+    period: "11 月期",
+    rule: "活动期内在指定商超单笔满 ¥150 立减 ¥25。",
+    limit: "活动已过期。",
+    reward: "支付立减。",
+    term: "11/15–12/10",
+    entry: "查看活动页",
+    source: "官方短信",
+    quote: "秋季商超礼遇将于 12 月 10 日结束。",
+    expired: true,
+  },
 };
 // The receipt names the campaign family but not the specific challenge.
 const receiptCandidates = ["winterDining", "winterTravel"];
@@ -339,6 +391,7 @@ for (const [i, id] of receiptCandidates.entries()) {
   const category = ["餐饮", "出行"][i];
   offers[id] = {
     bank: "cmb",
+    series: "招行冬日加赠",
     name: `冬日加赠 · ${category}挑战`,
     value: `${category}满 3 笔加赠 500 积分`,
     type: "达标挑战",
@@ -366,6 +419,7 @@ issuers.other = "城市文化中心";
 // Keep the original wording separate from personal edits in search results.
 offers.winterFlight = {
   bank: "airchina",
+  series: "国航冬季出行加赠",
   name: "冬季出行加赠",
   value: "指定航线加赠 50% 里程，最高 3,000 里",
   type: "积分里程",
@@ -403,6 +457,7 @@ const initialOrder = [
   "metro",
   "apply",
   ...receiptCandidates,
+  "autumn",
   "remote",
 ];
 const baseCards = {
@@ -414,14 +469,137 @@ const baseCards = {
   cx: ["cathaypacific", "亚洲万里通", "8816", "常旅客账户", "中国香港"],
   ca: ["airchina", "凤凰知音", "3182", "常旅客账户", "北京"],
 };
+const errorCategories = [
+  "漏判（应保留却被过滤）",
+  "误判（广告/无关却被保留）",
+  "字段提取错误",
+  "合并/归属错误",
+  "回执/进度误判",
+  "其他",
+];
+const consumedMessages = [
+  {
+    id: "sms-1",
+    channel: "sms",
+    sender: "95555 · 招商银行",
+    at: "12/18 08:46",
+    outcome: "ingested",
+    outcomeLabel: "已提取优惠",
+    tone: "positive",
+    summary: "已提取并入库 · 周末餐饮礼遇",
+    link: "direct:0:dining",
+    text: "【招商银行】本月周末，上海指定餐饮商户单笔满100元立减20元，限经典白金主卡，每周末限一次，活动至12月31日。",
+  },
+  {
+    id: "sms-2",
+    channel: "sms",
+    sender: "95555 · 招商银行",
+    at: "12/18 09:42",
+    outcome: "ingested",
+    outcomeLabel: "回执待确认",
+    tone: "blue",
+    summary: "匹配 2 个冬日加赠候选 · 已推送待确认",
+    link: "bind",
+    text: "【招商银行】您已成功报名12月冬日加赠活动，请于12月31日前完成指定消费达标。退订回T",
+  },
+  {
+    id: "sms-3",
+    channel: "sms",
+    sender: "95533 · 建设银行",
+    at: "12/15 10:10",
+    outcome: "ingested",
+    outcomeLabel: "已提取优惠",
+    tone: "positive",
+    summary: "已提取活动与领取资格 · 冬日咖啡礼",
+    link: "direct:0:coffee",
+    text: "【建设银行】您已获得12月龙卡冬日咖啡礼领取资格，可领25元咖啡券一张，请于12月19日18时前至权益中心领取。",
+  },
+  {
+    id: "sms-4",
+    channel: "sms",
+    sender: "1069095558 · 某银行信用卡",
+    at: "12/17 16:22",
+    outcome: "filtered",
+    outcomeLabel: "已过滤忽略",
+    tone: "muted",
+    summary: "JointGate 拦截 · 分期推广营销广告",
+    link: "",
+    text: "【某银行信用卡】尊敬的持卡人，您有最高80,000元账单分期额度待启用，限时手续费7折，点击链接立即办理，拒收回R。",
+  },
+  {
+    id: "sms-5",
+    channel: "sms",
+    sender: "95583 · 某航司会员中心",
+    at: "12/16 20:14",
+    outcome: "failed",
+    outcomeLabel: "识别失败",
+    tone: "warm",
+    summary: "短信截断 · 缺少批次到期日，未写入卡包",
+    link: "",
+    text: "【会员提醒】您的账户近期有1,200里程即将于本月末到期，详情请登录官方App查看（后半段短信缺失）",
+  },
+  {
+    id: "wx-1",
+    channel: "wechat",
+    sender: "微信群「羊毛日常交流」· 群友小陈",
+    at: "12/13 11:20",
+    outcome: "ingested",
+    outcomeLabel: "已提取优惠",
+    tone: "positive",
+    summary: "海报已识别入库 · 12 月车主加油礼",
+    link: "direct:0:fuel",
+    text: "[活动海报] 北京银行信用卡周五中石化加油满200返20，月上限60元，消费前需先扫海报二维码报名。",
+  },
+  {
+    id: "wx-2",
+    channel: "wechat",
+    sender: "微信群「沪上吃喝群」· 群友阿林",
+    at: "12/18 09:35",
+    outcome: "ingested",
+    outcomeLabel: "已合并社区反馈",
+    tone: "blue",
+    summary: "已归入社区反馈 · 最红星期五超市返现",
+    link: "direct:0:market",
+    text: "刚去徐家汇这边联华问了，今天最红星期五名额已经差不多满了，大家去之前先看下App剩余名额。",
+  },
+  {
+    id: "wx-3",
+    channel: "wechat",
+    sender: "微信群「出行常旅客」· 群友老周",
+    at: "12/17 21:05",
+    outcome: "filtered",
+    outcomeLabel: "已过滤忽略",
+    tone: "muted",
+    summary: "非活动 / 非个人回执闲聊 · 已跳过",
+    link: "",
+    text: "有人明天早上浦东T2一起拼车吗？大概7点半出发，AA就行。",
+  },
+  {
+    id: "wx-4",
+    channel: "wechat",
+    sender: "微信群「卡友互助群」· 群友林森",
+    at: "12/18 09:12",
+    outcome: "filtered",
+    outcomeLabel: "已过滤忽略",
+    tone: "muted",
+    summary: "被门控过滤为闲聊 · 未入库（可标记漏判错例）",
+    link: "",
+    text: "交行App隐藏入口刚放水，搜「冬日暖心」可以领满50减15外卖券，限今天下午3点前，白金卡实测可领。",
+  },
+];
 const initial = () => ({
   order: [...initialOrder],
-  favorites: ["dining", "fly"],
+  favorites: ["dining", "fly", "autumn"],
   hidden: [],
+  ignoredSeries: [],
   trash: [],
+  trashBenefits: [],
+  purgedOffers: [],
+  purgedBenefits: [],
   notes: { market: "核对门店名单，注意报名时段。" },
   fit: {},
   edits: {},
+  locked: {},
   cards: structuredClone(baseCards),
   stopped: [],
   transfer: 0,
@@ -442,14 +620,23 @@ const initial = () => ({
   ledger: ["12/14 · 手动使用　−0.5 点", "12/08 · 手动使用　−2 点", "12/01 · 官方余额　6 点"],
   miles: 28640,
   calibrated: false,
+  airBalances: { ca: 12380 },
+  airCalibrated: {},
   custom: [],
   complete: true,
   receipts: true,
+  debitReceipt: true,
   paused: false,
   quiet: true,
   newCount: true,
-  unlocked: false,
   changed: false,
+  consumedFlags: {
+    "sms-5": {
+      category: "字段提取错误",
+      note: "分段短信未能合并上下文，应保留待核实到期线索并提示补全。",
+      at: "12/18 09:50",
+    },
+  },
 });
 const session = () => ({
   space: 0,
@@ -457,7 +644,6 @@ const session = () => ({
   scope: 0,
   byOrg: 0,
   fit: 0,
-  bank: "",
   facets: {},
   filter: [],
   mode: 0,
@@ -467,6 +653,8 @@ const session = () => ({
   airKey: "",
   airDate: "",
   airKind: "",
+  airFromPeek: false,
+  airEvent: "",
   panels: [],
   term: "",
   articleScroll: 0,
@@ -487,11 +675,17 @@ const session = () => ({
   showSide: true,
   collapsed: [],
   last: null,
+  settingsTab: "health",
+  consumedChannel: "sms",
+  consumedFilter: "all",
+  consumedEdit: "",
+  exportFormat: 0,
+  trashPicked: [],
 });
 let db = initial(),
   mac = session(),
   scenario = "normal",
-  layout = innerWidth < 810 ? 1 : 0,
+  layout = innerWidth <= 740 ? 1 : 0,
   night = false,
   contrast = false,
   larger = false,
@@ -501,9 +695,12 @@ const fitOf = (id) => db.fit[id] ?? offers[id].fit;
 const cardName = (id) =>
   db.cards[id] ? `${db.cards[id][1]}${db.cards[id][2] ? " · " + db.cards[id][2] : ""}` : "独立权益";
 const hasOrg = (o, k) => !k || o.bank === k || o.other === k;
-const live = (id) => !db.trash.includes(id);
+const live = (id) => !db.trash.includes(id) && !db.purgedOffers.includes(id);
 const hidden = (id) => !live(id) || db.hidden.includes(id);
+const seriesIgnored = (id) => Boolean(offers[id]?.series && db.ignoredSeries.includes(offers[id].series));
 const isTrack = (id) => db.tracked.includes(id);
+const hasActivePersonal = (id) =>
+  Boolean(isTrack(id) && live(id) && db.personal[id]?.time && db.personal[id]?.enabled);
 // Skipping a slot changes its plan, not the preference shared with other slots.
 function reminderLevel(id) {
   const level = db.rem[id] || "关";
@@ -511,6 +708,14 @@ function reminderLevel(id) {
   if (id !== "market" || !db.skipped.includes("next")) return level;
   if (db.skipped.includes("now") || db.confirmed.includes(id)) return "关";
   return level === "必抢" ? "开" : level;
+}
+function reminderSummaryLabel(id) {
+  const lvl = reminderLevel(id);
+  const pOn = hasActivePersonal(id);
+  if (lvl !== "关" && pOn) return `${lvl} + 个人`;
+  if (lvl !== "关") return lvl;
+  if (pOn) return "个人";
+  return "关";
 }
 const matchText = (x) =>
   [
@@ -522,11 +727,25 @@ const matchText = (x) =>
     x.other,
     orgName(x),
     aliases[x.bank],
+    aliases[x.other],
     x.match,
-    x.alias,
+    x.series,
+    x.quote,
+    db.notes[x.id],
   ]
     .join(" ")
     .toLowerCase();
+const benefitSearchText = (x) =>
+  [
+    x.name,
+    x.desc,
+    x.type,
+    x.value,
+    issuers[x.bank],
+    aliases[x.bank],
+    x.owners.map(cardName).join(" "),
+    x.id === "pool" ? "龙腾 lounge 休息室" : "",
+  ].join(" ");
 const matches = (s, q) =>
   q
     .trim()
@@ -549,43 +768,38 @@ const dimensions = {
       "bob",
     ],
   ],
-  types: ["类别", ["直接满减", "定时抢购", "达标挑战", "积分里程", "办卡礼"]],
-  cards: ["匹配卡片", ["经典白金卡", "航空联名卡", "标准白金卡", "龙卡白金卡"]],
-  regions: ["活动地区", ["上海", "北京"]],
-  dates: ["发布时间", ["12/18", "12/17", "12/16", "12/15", "12/13", "12/12", "12/11"]],
+  types: ["类别", offerCategories],
 };
 function facetMatch(x, id, facets) {
   const values = {
     banks: [x.bank, x.other],
     types: [x.type],
-    cards: id === "trip" ? ["经典白金卡", "航空联名卡"] : [x.match],
-    regions: { dining: ["上海"], ride: ["北京"], metro: ["上海"] }[id] || [],
-    dates: [x.date],
   };
   return Object.entries(facets).every(([k, v]) => v.some((t) => values[k].includes(t)));
 }
 function discoverList(d, expanded = false) {
+  const favOnly = Boolean(d.scope && !expanded);
   const result = db.order.filter((id) => {
     const x = offers[id];
-    return (
-      !hidden(id) &&
-      !x.unrelated &&
-      facetMatch(x, id, d.facets) &&
-      hasOrg(x, d.org) &&
-      hasOrg(x, d.bank) &&
-      (!d.scope || expanded || db.favorites.includes(id)) &&
-      (d.fit === 0 ? fitOf(id) !== 2 : d.fit === 4 || fitOf(id) === d.fit - 1) &&
-      matches(matchText(x), d.query)
-    );
+    if (!x || hidden(id) || x.unrelated || x.expired || seriesIgnored(id)) return false;
+    if (!facetMatch(x, id, d.facets) || !hasOrg(x, d.org)) return false;
+    if (favOnly && !db.favorites.includes(id)) return false;
+    const fit = fitOf(id);
+    // Favorites hides expired offers while retaining favorited ineligible offers by default.
+    const fitOk = d.fit === 0 ? fit !== 2 || favOnly : d.fit === 4 || fit === d.fit - 1;
+    if (!fitOk) return false;
+    return matches(matchText(x), d.query);
   });
   return d.byOrg
     ? result.sort((a, b) => issuers[offers[a].bank].localeCompare(issuers[offers[b].bank], "zh"))
     : result;
 }
-const states = ["当前", "可用", "待领取", "待发放", "已使用", "已过期"];
-function benefits() {
-  if (db.empty) return db.custom;
-  return [
+const states = ["当前", "可用", "待领取", "待发放", "已使用", "已过期", "待续签", "已兑现", "已入账"];
+const walletFilterChips = [0, 1, 2, 3, 4, 5, 7, 8];
+const statusTone = (s) => (s === 1 ? "positive" : [2, 6].includes(s) ? "warm" : s === 3 ? "blue" : "muted");
+function allBenefits() {
+  if (db.empty) return db.custom.filter((x) => !db.purgedBenefits.includes(x.id));
+  const base = [
     {
       id: "pool",
       bank: "cmb",
@@ -595,8 +809,8 @@ function benefits() {
       value: number(db.pool) + " 点",
       when: "12/23 18:00 到期",
       rank: 5,
-      status: db.pool ? 1 : 4,
-      desc: "2 张卡共享 · 按实际服务扣减",
+      status: 1,
+      desc: db.pool > 0 ? "2 张卡共享 · 按实际服务扣减" : "余额已用完 · 可校准或查看流水",
     },
     ...["A", "B"].map((k, i) => ({
       id: "coupon" + k,
@@ -666,6 +880,19 @@ function benefits() {
       desc: "白金卡附赠 · 会员账户 2031",
     },
     {
+      id: "unpaired",
+      bank: "alipay",
+      owners: [],
+      name: "外卖立减券",
+      type: "独立券",
+      value: "¥15",
+      when: "12/24 使用截止",
+      rank: 6,
+      status: db.used.includes("unpaired") ? 4 : 1,
+      desc: "独立到账凭证 · 未关联卡片 · 尾号 4419",
+      code: "RF-DEMO-4419",
+    },
+    {
       id: "past",
       bank: "bankcomm",
       owners: ["comm"],
@@ -677,8 +904,24 @@ function benefits() {
       status: 5,
       desc: "冬季出行礼",
     },
+    {
+      id: "cashback",
+      bank: "bankcomm",
+      owners: ["comm"],
+      name: "11 月超市返现",
+      type: "刷卡金",
+      value: "¥30",
+      when: "12/05 已入账",
+      rank: 710,
+      status: 8,
+      desc: "最红星期五 · 自动冲抵账单",
+    },
     ...db.custom,
   ];
+  return base.filter((x) => !db.purgedBenefits.includes(x.id));
+}
+function benefits() {
+  return allBenefits().filter((x) => !db.trashBenefits.includes(x.id));
 }
 const benefit = (id) => benefits().find((x) => x.id === id);
 function walletList(d) {
@@ -686,32 +929,23 @@ function walletList(d) {
     .filter(
       (x) =>
         (!d.org || x.bank === d.org) &&
-        (d.status === 0 ? ![4, 5].includes(x.status) : x.status === d.status) &&
-        matches(
-          [
-            x.name,
-            x.type,
-            x.value,
-            issuers[x.bank],
-            aliases[x.bank],
-            x.owners.map(cardName).join(" "),
-            x.id === "pool" ? "龙腾 lounge 休息室" : "",
-          ].join(" "),
-          d.query,
-        ),
+        (d.status === 0 ? ![4, 5, 7, 8].includes(x.status) : x.status === d.status) &&
+        matches(benefitSearchText(x), d.query),
     )
     .sort((a, b) => a.rank - b.rank);
 }
-function pending(d) {
+function pending() {
   if (db.empty) return [];
   const result = [];
   if (db.receipts)
     result.push([0, "cmb", "报名回执归属待确认", "2 个候选 · 12 月期", "bind", "核对"]);
-  if (!db.claim)
+  if (db.debitReceipt)
+    result.push([0, "cmb", "核销扣减归属待确认", "−0.5 点 · 2 个可用池", "bindDebit", "核对"]);
+  if (!db.claim && benefit("claim"))
     result.push([1, "ccb", "¥25 咖啡礼领取资格", "明天 18:00 领取截止", "direct:2:claim", "查看"]);
-  if (!db.used.includes("couponA"))
+  if (!db.used.includes("couponA") && benefit("couponA"))
     result.push([1, "cmb", "餐饮抵用券 · A", "12/21 使用截止", "direct:2:couponA", "查看"]);
-  if (db.pool > 0)
+  if (db.pool > 0 && benefit("pool"))
     result.push([
       1,
       "cmb",
@@ -720,33 +954,39 @@ function pending(d) {
       "direct:2:pool",
       "查看",
     ]);
-  result.push(...airlinePending(d));
+  result.push(...airlinePending());
   if (
     isTrack("market") &&
-    fitOf("market") === 0 &&
+    fitOf("market") !== 2 &&
     !db.confirmed.includes("market") &&
     !db.skipped.includes("now") &&
     live("market")
   )
-    result.push([2, "bankcomm", "周五超市返现", "今天 12:00 报名截止", "direct:1:market:now", "本场"]);
-  if (isTrack("market") && fitOf("market") === 0 && !db.skipped.includes("next") && live("market"))
+    result.push([
+      2,
+      "bankcomm",
+      "周五超市返现",
+      fitOf("market") === 1 ? "今天 12:00 报名截止 · 需核对资格" : "今天 12:00 报名截止",
+      "direct:1:market:now",
+      fitOf("market") === 1 ? "核对" : "本场",
+    ]);
+  if (isTrack("market") && fitOf("market") !== 2 && !db.skipped.includes("next") && live("market"))
     result.push([2, "bankcomm", "周五超市返现", "12/25 10:00 开抢", "direct:1:market:next", "下场"]);
   if (
     isTrack("fly") &&
     !db.skipped.includes("fly") &&
-    fitOf("fly") === 0 &&
+    fitOf("fly") !== 2 &&
     !db.confirmed.includes("fly") &&
     live("fly")
   )
-    result.push([2, "cathaypacific", "冬季飞行加赠", "12/22 登记截止", "direct:1:fly", "查看"]);
-  if (
-    isTrack("fly") &&
-    !db.skipped.includes("fly") &&
-    fitOf("fly") === 1 &&
-    !db.confirmed.includes("fly") &&
-    live("fly")
-  )
-    result.push([3, "cathaypacific", "冬季飞行加赠", "需核对邀请 · 尚无报名任务", "direct:0:fly", "核对"]);
+    result.push([
+      2,
+      "cathaypacific",
+      "冬季飞行加赠",
+      fitOf("fly") === 1 ? "12/22 登记截止 · 需核对资格" : "12/22 登记截止",
+      "direct:1:fly",
+      fitOf("fly") === 1 ? "核对" : "查看",
+    ]);
   if (isTrack("trip") && live("trip"))
     result.push([
       3,
