@@ -66,7 +66,10 @@ public enum EvidenceGuard {
         let reward: RewardKind?
         let code: String?
         let payout: (officialDeadline: String?, estimatedDate: String?)
-        let key: String
+        let offset: Int?
+        let hasMultipleActions: Bool
+        let actionText: String
+        var key: String
 
         init(_ item: FactReadItem, source: SourceRecord) {
             self.source = source
@@ -74,7 +77,13 @@ public enum EvidenceGuard {
             let anchor = item.src.trimmingCharacters(in: .whitespacesAndNewlines)
             self.anchor = anchor
             block = source.evidenceBlocks.first { $0.id == anchor }
-            let text = block?.text ?? source.rawText
+            let original = block?.text ?? source.rawText
+            var multiple = false
+            let fragment = actionFragment(item, in: original, multiple: &multiple)
+            hasMultipleActions = multiple
+            offset = fragment?.offset
+            actionText = fragment?.text ?? original
+            let text = actionText
             let trimmed = item.credentialCode?.trimmingCharacters(in: .whitespacesAndNewlines)
             code = trimmed.flatMap { $0.isEmpty ? nil : $0 }
             progress = [.progress, .achievement].contains(item.category) ? resolveProgressKind(for: item, blockText: text) : nil
@@ -102,10 +111,34 @@ public enum EvidenceGuard {
                 amountKey, progress?.rawValue ?? "", cutoff?.isoString ?? "", code ?? "", expiry ?? "", payoutKey,
                 reward?.rawValue ?? "", item.cardLast4?.filter(\.isNumber) ?? "", quantity > 1 ? String(quantity) : ""
             ]
-            let digest = SHA256.hash(data: Data(CoreJSON.encode(parts).utf8))
+            let located = offset.map { parts + ["at:\($0)"] } ?? parts
+            let digest = SHA256.hash(data: Data(CoreJSON.encode(located).utf8))
             let fingerprint = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
             key = "\(source.id):\(anchor):\(item.category.rawValue):\(fingerprint)"
         }
+    }
+
+    /// Only verbatim evidence in a unique source clause can distinguish multiple actions.
+    /// Summaries are never identifiers. A paraphrase supplies no location.
+    private static func actionFragment(_ item: FactReadItem, in original: String, multiple: inout Bool) -> (offset: Int, text: String)? {
+        let parts = original.split(whereSeparator: { "，；;。！？!?\n\r".contains($0) })
+        guard parts.count > 1 else { return nil }
+        let needle = (item.evidenceQuote ?? item.summary).trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = parts.filter { !needle.isEmpty && $0.contains(needle) }
+        let cues: [String]
+        switch item.category {
+        case .enrollment: cues = ["报名成功", "已报名", "成功报名", "登记成功"]
+        case .awardDelivered: cues = ["已发放", "已到账", "已入账", "已发券", "现金返还"]
+        case .progress, .achievement: cues = ["累计", "新增", "还差", "达标"]
+        default: cues = []
+        }
+        let candidates = parts.filter { clause in cues.contains { clause.contains($0) } }
+        multiple = candidates.count > 1
+        let selected: Substring
+        if matches.count == 1 { selected = matches[0] }
+        else if candidates.count == 1 { selected = candidates[0] }
+        else { return nil }
+        return (original.utf8.distance(from: original.startIndex, to: selected.startIndex), String(selected))
     }
 
     /// Conservatively resolves active allowance-pool candidates for a `.usage` or `.balanceCheckpoint` fact.
@@ -125,6 +158,7 @@ public enum EvidenceGuard {
                 ent.deletedAt == nil
                     && ent.family == .allowancePool
                     && ent.state == .available
+                    && !ent.isFormerlyLimitedAllowancePool
                     && IssuerRegistry.canonicalName(for: ent.issuer) == canonicalIssuer
             }
             .sorted { $0.id < $1.id }
@@ -175,7 +209,7 @@ public enum EvidenceGuard {
                         .map(\.id)
                 )
                 cardCandidates = compatible.filter { pool in
-                    pool.linkedHoldingIds.isEmpty || !matchingHoldingIds.isDisjoint(with: pool.linkedHoldingIds)
+                    pool.isUnrestrictedAllowancePool || !matchingHoldingIds.isDisjoint(with: pool.linkedHoldingIds)
                 }
             } else {
                 cardCandidates = nil
@@ -268,7 +302,7 @@ public enum EvidenceGuard {
         )
     }
 
-    /// Validates a single 17-field `FactReadItem` against source authority, explicit-campaign gating,
+    /// Validates a single 18-field `FactReadItem` against source authority, explicit-campaign gating,
     /// airline mileage boundaries, category-enforced arithmetic sign, negation/future-expectation safety,
     /// future-cutoff clamping, anchor integrity, and ambiguous multi-candidate (offer or pool) routing.
     public static func validateFact(
@@ -286,6 +320,9 @@ public enum EvidenceGuard {
         candidateEntitlements: [EntitlementRecord]? = nil, holdings: [HoldingRecord] = []
     ) -> GuardedFactDecision {
         let item = fact.item, source = fact.source, anchor = fact.anchor, matchedBlock = fact.block
+        if let quote = item.evidenceQuote, !quote.isEmpty, matchedBlock?.text.contains(quote) != true {
+            return .rejected(reason: "unverified_evidence_quote")
+        }
         guard !anchor.isEmpty,
               matchedBlock != nil || source.visionCodes.contains(where: { $0.id == anchor }) else {
             return .rejected(reason: "invalid_anchor:\(anchor)")
@@ -589,6 +626,9 @@ public enum EvidenceGuard {
             return explicit
         }
         let combined = blockText.lowercased()
+        if cashCreditRewardIndicators.contains(where: { combined.contains($0) }),
+           ["已入账", "已到账", "已返现"].contains(where: { combined.contains($0) }),
+           !["券已到账", "券已发放", "已发券"].contains(where: { combined.contains($0) }) { return .cashCredit }
         if voucherRewardIndicators.contains(where: { combined.contains($0) }) {
             return .voucher
         }

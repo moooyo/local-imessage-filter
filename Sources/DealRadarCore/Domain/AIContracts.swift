@@ -47,7 +47,7 @@ public struct MatchChoice: Codable, Hashable, Sendable {
     }
 }
 
-// MARK: - 17-Field FactRead Contract
+// MARK: - 18-Field FactRead Contract
 
 public enum FactCategory: String, Codable, Hashable, CaseIterable, Sendable {
     case enrollment
@@ -100,6 +100,8 @@ public struct FactReadItem: Codable, Hashable, Sendable {
     public let cardLast4: String?
     public let rewardKind: RewardKind?
     public let payoutDeadline: String?
+    /// Verbatim, action-specific excerpt within the cited block. Validated against the original before use.
+    public let evidenceQuote: String?
 
     public init(
         src: String,
@@ -118,7 +120,8 @@ public struct FactReadItem: Codable, Hashable, Sendable {
         period: String? = nil,
         cardLast4: String? = nil,
         rewardKind: RewardKind? = nil,
-        payoutDeadline: String? = nil
+        payoutDeadline: String? = nil,
+        evidenceQuote: String? = nil
     ) {
         self.src = src
         self.category = category
@@ -137,6 +140,7 @@ public struct FactReadItem: Codable, Hashable, Sendable {
         self.cardLast4 = cardLast4
         self.rewardKind = rewardKind
         self.payoutDeadline = payoutDeadline
+        self.evidenceQuote = evidenceQuote
     }
 }
 

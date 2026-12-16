@@ -176,7 +176,7 @@ public enum CalendarPlanner {
                     occurrenceState: occ.effectiveState,
                     airlineEvent: nil,
                     isMuted: false,
-                    remindersEnabled: occ.remindersEnabled && !occ.requiresEnrollmentVerification
+                    remindersEnabled: occ.effectiveState == .notEnrolled && occ.remindersEnabled && !occ.requiresEnrollmentVerification
                 )
             )
         }
@@ -245,11 +245,13 @@ public enum CalendarPlanner {
         entitlement.deletedAt == nil && (entitlement.state == .available || entitlement.state == .claimable)
     }
 
-    /// Returns `true` when the user explicitly stopped tracking the campaign (`trackedAt` cleared
-    /// with a recorded `user_field_ts_json["tracked_at"]` timestamp). Direct test fixtures with an
-    /// empty timestamp map and `trackingEnabled == true` remain active.
+    /// Returns `true` when the user explicitly stopped tracking the campaign without a strictly
+    /// later explicit rejoin (ties resolve in favor of stop). Automatic tracking and undoing
+    /// automatic tracking never set an explicit stop timestamp.
     public static func isCampaignExplicitlyStopped(_ offer: OfferRecord) -> Bool {
-        offer.trackedAt == nil && offer.userFieldTimestamps["tracked_at"] != nil
+        guard let stoppedAt = offer.effectiveTrackingStoppedAt else { return false }
+        guard let joinedAt = offer.effectiveTrackingJoinedAt else { return true }
+        return FieldClock.key(stoppedAt) >= FieldClock.key(joinedAt)
     }
 
     static func parseDeadline(_ raw: String) -> ParsedDeadline? {

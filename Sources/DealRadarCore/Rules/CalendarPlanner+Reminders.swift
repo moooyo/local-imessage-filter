@@ -221,6 +221,7 @@ extension CalendarPlanner {
             uniqueKeysWithValues: offers.filter { $0.deletedAt == nil }.map { ($0.id, $0) }
         )
         var ruleFireDatesByParticipation: [String: [Date]] = [:]
+        var ruleFireDatesByOccurrenceKey: [String: [String: [Date]]] = [:]
 
         for occ in occurrences where occ.remindersEnabled {
             let eventID = ActionEventIdentity.trackedOccurrence(occ.identity)
@@ -266,6 +267,7 @@ extension CalendarPlanner {
                 }
                 for r in generated {
                     ruleFireDatesByParticipation[occ.participationID, default: []].append(r.fireDate)
+                    ruleFireDatesByOccurrenceKey[occ.participationID, default: [:]][occ.identity.stateKey, default: []].append(r.fireDate)
                 }
                 reminders.append(contentsOf: generated)
 
@@ -298,6 +300,7 @@ extension CalendarPlanner {
                     governingTimeZoneID: occ.governingTimeZoneID
                 ) {
                     ruleFireDatesByParticipation[occ.participationID, default: []].append(finalFire)
+                    ruleFireDatesByOccurrenceKey[occ.participationID, default: [:]][occ.identity.stateKey, default: []].append(finalFire)
                     reminders.append(reminder)
                 }
 
@@ -315,18 +318,15 @@ extension CalendarPlanner {
                 guard !isCampaignExplicitlyStopped(offer) else { continue }
 
                 let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
-                if fitStatus == .ineligible && part.enrollmentState != .enrolled {
+                if fitStatus == .ineligible {
                     continue
                 }
 
-                let govTZ = governingTimeZone(for: offer)
                 let effectiveCutoff = offerValidityCutoff(for: offer, periodKey: part.periodKey)
                 if let effectiveCutoff, now >= effectiveCutoff {
                     continue
                 }
 
-                let existingRuleFires = ruleFireDatesByParticipation[part.id] ?? []
-                var emittedPersonalFires: [Date] = []
                 let activePersonalReminders = part.personalReminders
                     .filter(\.isActive)
                     .sorted { lhs, rhs in
@@ -334,6 +334,22 @@ extension CalendarPlanner {
                         if left != right { return left < right }
                         return lhs.id < rhs.id
                     }
+                guard !activePersonalReminders.isEmpty else { continue }
+
+                let anchorDates = [now] + activePersonalReminders.compactMap { ISO8601Timestamp.date(from: $0.fireAt) }
+                let periodOccurrences = expandParticipationOccurrences(
+                    offer: offer,
+                    participation: part,
+                    holdings: holdings,
+                    profile: profile,
+                    anchorDates: anchorDates,
+                    localTimeZone: localTimeZone,
+                    quotaIndex: quotaIndex
+                )
+
+                let existingRuleFires = ruleFireDatesByParticipation[part.id] ?? []
+                let existingRuleFiresByKey = ruleFireDatesByOccurrenceKey[part.id] ?? [:]
+                var emittedPersonalFires: [Date] = []
                 for pr in activePersonalReminders {
                     guard let rawFire = ISO8601Timestamp.date(from: pr.fireAt),
                           TimeZone(identifier: pr.timeZone) != nil else {
@@ -359,18 +375,33 @@ extension CalendarPlanner {
                     finalFire <= horizonEnd else {
                         continue
                     }
-                    let fireCivil = civilDate(of: finalFire, in: govTZ)
-                    if quotaIndex.isExhausted(
-                        for: part,
-                        quota: offer.planningRules?.periodQuota,
-                        on: fireCivil
-                    ) {
+                    guard isPersonalReminderTargetOpen(
+                        pr,
+                        offer: offer,
+                        participation: part,
+                        rawFire: rawFire,
+                        finalFire: finalFire,
+                        periodOccurrences: periodOccurrences,
+                        profile: profile,
+                        localTimeZone: localTimeZone,
+                        quotaIndex: quotaIndex
+                    ) else {
                         continue
                     }
-                    // Deduplicate against final (post-quiet-hour) rule fire times within 10 minutes
-                    // and against colliding deferred personal reminders on the same participation.
-                    if existingRuleFires.contains(where: { abs($0.timeIntervalSince(finalFire)) <= 600 }) {
-                        continue
+                    // Deduplicate action-bound and unbound reminders against final (post-quiet-hour) rule fire times
+                    // within 10 minutes; preserve explicit independent memos as distinct reminders.
+                    switch pr.target {
+                    case .independentMemo:
+                        break
+                    case .occurrence(let stateKey):
+                        let targetRuleFires = existingRuleFiresByKey[stateKey] ?? []
+                        if targetRuleFires.contains(where: { abs($0.timeIntervalSince(finalFire)) <= 600 }) {
+                            continue
+                        }
+                    case nil:
+                        if existingRuleFires.contains(where: { abs($0.timeIntervalSince(finalFire)) <= 600 }) {
+                            continue
+                        }
                     }
                     if emittedPersonalFires.contains(where: { $0 == finalFire }) {
                         continue
@@ -426,6 +457,230 @@ extension CalendarPlanner {
         case .auto:
             // Default iPhone when paired (syncEnabled), Mac when sync is Off.
             return syncEnabled ? (device == .iphone) : (device == .mac)
+        }
+    }
+
+    // MARK: - Personal Reminder Target Binding Helpers (Shared with WalletRepository)
+
+    static func occurrenceDeadline(for occ: TrackedOccurrence, offer: OfferRecord) -> Date? {
+        let offerCutoff = offerValidityCutoff(for: offer, periodKey: occ.periodKey)
+        if let exact = occ.exactTime {
+            return offerCutoff.map { min(exact, $0) } ?? exact
+        }
+        let endOfDay = occ.localDate.addingDays(1).date(in: occ.governingTimeZoneID, hour: 0, minute: 0)
+        switch (endOfDay, offerCutoff) {
+        case (let a?, let b?): return min(a, b)
+        case (let a?, nil): return a
+        case (nil, let b?): return b
+        case (nil, nil): return nil
+        }
+    }
+
+    static func expandParticipationOccurrences(
+        offer: OfferRecord,
+        participation: ParticipationRecord,
+        holdings: [HoldingRecord],
+        profile: UserProfileRecord,
+        anchorDates: [Date],
+        localTimeZone: TimeZone,
+        quotaIndex: QuotaIndex
+    ) -> [TrackedOccurrence] {
+        let govTZ = governingTimeZone(for: offer)
+        let start: Date
+        let end: Date
+        if let bounds = periodBounds(for: participation.periodKey),
+           let bStart = bounds.start.addingDays(-1).date(in: govTZ.identifier, hour: 0, minute: 0),
+           let bEnd = bounds.end.addingDays(2).date(in: govTZ.identifier, hour: 0, minute: 0) {
+            start = bStart
+            end = bEnd
+        } else {
+            let minAnchor = anchorDates.min() ?? Date()
+            let maxAnchor = anchorDates.max() ?? minAnchor
+            let cutoffEnd = offerValidityCutoff(for: offer, periodKey: participation.periodKey)
+                .map { $0.addingTimeInterval(2 * 86_400) }
+            start = minAnchor.addingTimeInterval(-2 * 86_400)
+            end = max(maxAnchor.addingTimeInterval(60 * 86_400), cutoffEnd ?? maxAnchor)
+        }
+        return expandTrackedOccurrences(
+            offers: [offer],
+            participations: [participation],
+            holdings: holdings,
+            profile: profile,
+            from: start,
+            to: end,
+            localTimeZone: localTimeZone,
+            includeInactiveStates: true,
+            quotaIndex: quotaIndex
+        )
+    }
+
+    /// Computes post-quiet-hour rule-reminder fire instants for an occurrence regardless of its current
+    /// completion state, so deduplicated personal reminders can be matched to their intended action.
+    static func ruleFireDatesForOccurrence(
+        _ occ: TrackedOccurrence,
+        offer: OfferRecord,
+        profile: UserProfileRecord,
+        localTimeZone: TimeZone
+    ) -> [Date] {
+        let daytimeHour = max(0, min(23, profile.daytimeReminderHour))
+        switch occ.identity.kind {
+        case .enrollmentWindow, .campaignDeadline:
+            guard !occ.requiresEnrollmentVerification else { return [] }
+            if let deadline = occ.exactTime {
+                return [86_400.0, 3_600.0].compactMap { offset in
+                    let rawFire = deadline.addingTimeInterval(-offset)
+                    guard let finalFire = adjustOrdinaryReminderForQuietHours(
+                        fireDate: rawFire,
+                        deadline: deadline,
+                        profile: profile,
+                        localTimeZone: localTimeZone
+                    ), finalFire < deadline else {
+                        return nil
+                    }
+                    return finalFire
+                }
+            } else {
+                let endOfValidityDay = occurrenceDeadline(for: occ, offer: offer)
+                let reminderDate = occ.localDate.addingDays(-1)
+                guard let rawFire = reminderDate.date(in: localTimeZone.identifier, hour: daytimeHour, minute: 0),
+                      let finalFire = adjustOrdinaryReminderForQuietHours(
+                          fireDate: rawFire,
+                          deadline: endOfValidityDay,
+                          profile: profile,
+                          localTimeZone: localTimeZone
+                      ) else {
+                    return []
+                }
+                return [finalFire]
+            }
+
+        case .timedDrop:
+            guard let opening = occ.exactTime else { return [] }
+            let isMustGrab = occ.reminderLevel == .mustGrab
+            let rawFire = opening.addingTimeInterval(-600)
+            guard let finalFire = adjustTimedDropForQuietHours(
+                rawFireDate: rawFire,
+                opening: opening,
+                isMustGrab: isMustGrab,
+                profile: profile,
+                now: .distantPast,
+                localTimeZone: localTimeZone
+            ), finalFire < opening else {
+                return []
+            }
+            return [finalFire]
+
+        case .personalReminder:
+            return []
+        }
+    }
+
+    /// Resolves an unambiguous target when a caller saves a personal reminder without specifying `target`:
+    /// - Single open upcoming occurrence -> bind to that occurrence.
+    /// - Zero open upcoming occurrences -> bind as an independent memo (e.g. post-enrollment or unscheduled offer).
+    /// - Multiple open occurrences with a unique rule-reminder collision within 10 minutes -> bind to that occurrence.
+    /// - Otherwise leave unbound (`nil`).
+    static func resolvePersonalReminderTarget(
+        fireDate: Date,
+        offer: OfferRecord,
+        participation: ParticipationRecord,
+        periodOccurrences: [TrackedOccurrence],
+        holdings: [HoldingRecord],
+        profile: UserProfileRecord,
+        localTimeZone: TimeZone
+    ) -> PersonalReminderTarget? {
+        guard evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile) != .ineligible else {
+            return nil
+        }
+        let openOccurrences = periodOccurrences.filter { occ in
+            guard occ.effectiveState == .notEnrolled else { return false }
+            if let deadline = occurrenceDeadline(for: occ, offer: offer), fireDate >= deadline {
+                return false
+            }
+            return true
+        }
+        if openOccurrences.isEmpty {
+            return .independentMemo
+        }
+        if openOccurrences.count == 1 {
+            return .occurrence(stateKey: openOccurrences[0].identity.stateKey)
+        }
+        let cutoff = offerValidityCutoff(for: offer, periodKey: participation.periodKey)
+        let adjustedFire = adjustOrdinaryReminderForQuietHours(
+            fireDate: fireDate,
+            deadline: cutoff,
+            profile: profile,
+            localTimeZone: localTimeZone
+        ) ?? fireDate
+        let ruleMatches = openOccurrences.filter { occ in
+            let fires = ruleFireDatesForOccurrence(occ, offer: offer, profile: profile, localTimeZone: localTimeZone)
+            return fires.contains {
+                abs($0.timeIntervalSince(adjustedFire)) <= 600 || abs($0.timeIntervalSince(fireDate)) <= 600
+            }
+        }
+        if ruleMatches.count == 1 {
+            return .occurrence(stateKey: ruleMatches[0].identity.stateKey)
+        }
+        return nil
+    }
+
+    /// Evaluates whether a personal reminder's target is still open for scheduling/action.
+    static func isPersonalReminderTargetOpen(
+        _ reminder: PersonalReminderTime,
+        offer: OfferRecord,
+        participation: ParticipationRecord,
+        rawFire: Date,
+        finalFire: Date,
+        periodOccurrences: [TrackedOccurrence],
+        profile: UserProfileRecord,
+        localTimeZone: TimeZone,
+        quotaIndex: QuotaIndex
+    ) -> Bool {
+        switch reminder.target {
+        case .independentMemo:
+            return true
+
+        case .occurrence(let stateKey):
+            guard let targetOcc = periodOccurrences.first(where: { $0.identity.stateKey == stateKey }),
+                  targetOcc.effectiveState == .notEnrolled else {
+                return false
+            }
+            if let deadline = occurrenceDeadline(for: targetOcc, offer: offer),
+               rawFire >= deadline || finalFire >= deadline {
+                return false
+            }
+            return true
+
+        case nil:
+            let govTZ = governingTimeZone(for: offer)
+            let fireCivil = civilDate(of: finalFire, in: govTZ)
+            if quotaIndex.isExhausted(for: participation, quota: offer.planningRules?.periodQuota, on: fireCivil) {
+                return false
+            }
+            let relevant = periodOccurrences.filter { occ in
+                occurrenceDeadline(for: occ, offer: offer).map { rawFire < $0 } ?? true
+            }
+            if !relevant.isEmpty && relevant.allSatisfy({ $0.effectiveState != .notEnrolled }) {
+                return false
+            }
+            // Prevent unbound reminders that previously deduplicated against a now-completed occurrence's
+            // rule reminder from resurrecting once that occurrence is completed or skipped.
+            let matchesCompletedRule = periodOccurrences.contains { occ in
+                occ.effectiveState != .notEnrolled &&
+                ruleFireDatesForOccurrence(occ, offer: offer, profile: profile, localTimeZone: localTimeZone)
+                    .contains { abs($0.timeIntervalSince(finalFire)) <= 600 }
+            }
+            if matchesCompletedRule {
+                let matchesOpenRule = periodOccurrences.contains { occ in
+                    occ.effectiveState == .notEnrolled &&
+                    ruleFireDatesForOccurrence(occ, offer: offer, profile: profile, localTimeZone: localTimeZone)
+                        .contains { abs($0.timeIntervalSince(finalFire)) <= 600 }
+                }
+                if !matchesOpenRule {
+                    return false
+                }
+            }
+            return true
         }
     }
 
@@ -588,7 +843,7 @@ extension CalendarPlanner {
 
     /// Defers ordinary reminders inside quiet hours to `quietEndHour:00` only if still before `deadline`.
     /// Also rejects any raw fire date already at or after `deadline`.
-    private static func adjustOrdinaryReminderForQuietHours(
+    static func adjustOrdinaryReminderForQuietHours(
         fireDate: Date,
         deadline: Date?,
         profile: UserProfileRecord,

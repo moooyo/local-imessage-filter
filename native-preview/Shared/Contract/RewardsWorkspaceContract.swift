@@ -65,7 +65,7 @@ public enum TrackingStatusFilter: String, CaseIterable, Identifiable, Hashable, 
 /// Device-role capability boundary enforced by the shared contract.
 public struct WorkspaceDeviceCapabilities: Hashable, Sendable {
     public let isMac: Bool
-    /// Only Mac resolves ambiguous personal receipts (`pending_facts_json`).
+    /// Only Mac resolves ambiguous personal receipts (`receipt_facts`).
     public let canConfirmReceipts: Bool
 
     public init(isMac: Bool, canConfirmReceipts: Bool) {
@@ -151,7 +151,7 @@ public enum WorkspaceWriteError: Error, LocalizedError, Equatable, Sendable {
 }
 
 public enum ReceiptTargetKind: Hashable, Sendable {
-    case enrollmentCandidates(offerIds: [String])
+    case campaignCandidates(offerIds: [String])
     case sharedPoolUsage(quantity: ScaledQuantity)
 }
 
@@ -181,7 +181,7 @@ public struct SyntheticPendingReceipt: Identifiable, Hashable, Sendable {
 }
 
 public enum ReceiptConfirmationChoice: Hashable, Sendable {
-    case bindOffer(offerId: String)
+    case bindOffer(offerId: String, period: String? = nil, holdingID: String? = nil, slot: String? = nil)
     case applySharedPoolUsage(entitlementId: String)
     case ignore
 }

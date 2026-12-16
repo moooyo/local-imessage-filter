@@ -134,7 +134,7 @@ struct WalletBusinessCorrectnessTests {
         )
         let matchOutcome = try db.writer.write { rawDB in
             try ReceiptConfirmationService.ingestEntitlementReceipt(
-                matchFact, sourceId: matchSrc.id, now: t3, in: rawDB
+                matchFact, sourceId: matchSrc.id, now: t3, undoScope: db.undoScope, in: rawDB
             )
         }
         guard case .applied(let applied) = matchOutcome else {

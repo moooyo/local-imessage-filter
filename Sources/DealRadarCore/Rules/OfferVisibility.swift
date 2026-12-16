@@ -47,6 +47,97 @@ public enum OfferVisibility {
         Set(rawKeys.map(IssuerRegistry.canonicalKey).filter { !$0.isEmpty }).sorted()
     }
 
+    static func isBankIssuer(_ rawIssuer: String) -> Bool {
+        let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: trimmed) {
+            return known.domain == .bank
+        }
+        let lowered = trimmed.lowercased()
+        return trimmed.contains("银行") || trimmed.contains("銀行") || lowered.contains("bank")
+    }
+
+    /// Returns the effective `FitPredicate` for `offer`, neutralizing single-bank predicates that
+    /// conflict with a user-protected bank issuer unless independent co-brand or partner-bank
+    /// evidence supports that clause bank.
+    public static func effectiveFitPredicate(for offer: OfferRecord) -> FitPredicate? {
+        guard let predicate = offer.fitPredicate else { return nil }
+        return reconciledFitPredicate(predicate, for: offer, previousIssuerKey: nil).predicate
+    }
+
+    static func reconciledFitPredicate(
+        _ predicate: FitPredicate,
+        for offer: OfferRecord,
+        previousIssuerKey: String?
+    ) -> (predicate: FitPredicate, wasReconciled: Bool) {
+        guard offer.isFieldProtected("issuer"),
+              isBankIssuer(offer.issuer),
+              !predicate.clauses.isEmpty else {
+            return (predicate, false)
+        }
+        let issuerKey = IssuerRegistry.canonicalKey(for: offer.issuer)
+        guard !issuerKey.isEmpty else { return (predicate, false) }
+
+        let clauseBankKeys = Set(
+            predicate.clauses
+                .compactMap { $0.bank.map(IssuerRegistry.canonicalKey) }
+                .filter { !$0.isEmpty }
+        )
+        // Multi-bank predicates or predicates that already include the corrected bank represent
+        // joint / co-brand campaigns rather than a single misattributed issuer.
+        guard clauseBankKeys.count == 1, let clauseBankKey = clauseBankKeys.first, clauseBankKey != issuerKey else {
+            return (predicate, false)
+        }
+
+        // At edit time, only a predicate derived from the replaced issuer conflicts.
+        if let previousIssuerKey, !previousIssuerKey.isEmpty, clauseBankKey != previousIssuerKey {
+            return (predicate, false)
+        }
+
+        // At read/sync time, if historical entityKeys are populated and do not contain clauseBankKey,
+        // the clause bank was not derived from a replaced issuer.
+        if previousIssuerKey == nil, !offer.entityKeys.isEmpty, !offer.entityKeys.contains(clauseBankKey) {
+            return (predicate, false)
+        }
+
+        // Preserve explicit or evidenced co-brand / partner-bank associations.
+        if offer.providerKeysJSON != "[]", offer.providerKeys.contains(clauseBankKey) {
+            return (predicate, false)
+        }
+        let channel = offer.planningRules?.paymentChannel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let visibleTermKeys = Set(IssuerRegistry.extractEntityKeys(
+            issuer: "",
+            title: offer.title,
+            text: "\(offer.benefit) \(offer.path ?? "") \(channel)"
+        ))
+        if visibleTermKeys.contains(clauseBankKey) {
+            return (predicate, false)
+        }
+        let evidenceText = offer.evidence.map(\.note).joined(separator: " ")
+        if !evidenceText.isEmpty {
+            let evidenceKeys = Set(IssuerRegistry.extractEntityKeys(issuer: "", title: "", text: evidenceText))
+            if evidenceKeys.contains(clauseBankKey) && evidenceKeys.contains(issuerKey) {
+                return (predicate, false)
+            }
+        }
+
+        let banklessClauses = predicate.clauses.filter { ($0.bank.map(IssuerRegistry.canonicalKey) ?? "").isEmpty }
+        let correctedClause = SingleCardClause(
+            bank: offer.canonicalIssuer,
+            audience: offer.audience == .newCustomer ? .newCustomer : nil
+        )
+        var notes = predicate.unknownNotes
+        let marker = "issuer_corrected_fit_pending"
+        if !notes.contains(marker) { notes.append(marker) }
+        let sanitized = FitPredicate(
+            clauses: [correctedClause] + banklessClauses,
+            exclusions: [],
+            hasUnmodeledCondition: true,
+            unknownNotes: notes
+        )
+        return (sanitized, true)
+    }
+
     /// Unified current provider keys from visible fields, payment channel,
     /// eligibility clauses, and explicit persisted associations.
     /// Historical `entityKeys` remain dedicated to deduplication recall.
@@ -64,7 +155,7 @@ public enum OfferVisibility {
                 keys.insert(IssuerRegistry.canonicalKey(for: channel))
             }
         }
-        for clause in offer.fitPredicate?.clauses ?? [] {
+        for clause in effectiveFitPredicate(for: offer)?.clauses ?? [] {
             let bankKey = clause.bank.map(IssuerRegistry.canonicalKey) ?? ""
             if !bankKey.isEmpty {
                 keys.insert(bankKey)
@@ -87,7 +178,7 @@ public enum OfferVisibility {
     static func isAssociated(
         _ offer: OfferRecord, holdings: [HoldingRecord], providerKeys precomputed: Set<String>?
     ) -> Bool {
-        let clauses = offer.fitPredicate?.clauses ?? []
+        let clauses = effectiveFitPredicate(for: offer)?.clauses ?? []
         let providers = precomputed ?? providerKeys(for: offer)
         return holdings.contains { holding in
             guard holding.active, holding.kind != .region else { return false }

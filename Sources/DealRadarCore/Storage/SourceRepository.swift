@@ -6,15 +6,17 @@ public enum SourceRepositoryError: Error, Equatable, Sendable {
 }
 
 /// Manages Mac-local `sources` dual-lane queue, atomic stream cursors in `local_kv`,
-/// bounded `.icloud` attachment retries (max 2) and ambiguous `pending_facts_json` confirmation flow.
+/// bounded `.icloud` attachment retries (max 2) and ambiguous `receipt_facts` confirmation flow.
 public final class SourceRepository: Sendable {
     public static let maxAttachmentRetryAttempts = 2
 
     let db: any DatabaseWriter
+    let undoScope: UUID
     public let receipts: ReceiptConfirmationService
 
     public init(container: DatabaseContainer) {
         self.db = container.writer
+        undoScope = container.undoScope
         self.receipts = ReceiptConfirmationService(container: container)
     }
 
@@ -38,6 +40,9 @@ public final class SourceRepository: Sendable {
                 saved = existing
             } else {
                 try source.insert(db)
+                for item in source.pendingFacts {
+                    try ReceiptFact(source: source, review: item).insert(db)
+                }
                 saved = source
             }
 
@@ -180,6 +185,11 @@ public final class SourceRepository: Sendable {
             }
             if changedMaterial {
                 src.revision += 1
+                // Attachment-only changes leave the text blocks behind pending reviews intact.
+                try db.execute(sql: """
+                    UPDATE receipt_facts SET source_revision = ?, version = version + 1
+                    WHERE source_id = ? AND decision = 'pending'
+                    """, arguments: [src.revision, src.id])
                 src.discoverStatus = .pending
                 src.failureReason = nil
             }
@@ -196,18 +206,8 @@ public final class SourceRepository: Sendable {
         }
     }
 
-    // MARK: - Ambiguous Multi-Candidate Pending Facts (Mac Today "Needs Confirmation")
-
+    /// Read the original material and current reviews in a single snapshot.
     public func fetchSourcesWithPendingFacts() throws -> [SourceRecord] {
-        try db.read { db in
-            try SourceRecord.fetchAll(
-                db,
-                sql: """
-                    SELECT * FROM sources
-                    WHERE pending_facts_json != '[]'
-                    ORDER BY received_at DESC
-                """
-            )
-        }
+        try db.read { try ReceiptFact.pendingSources(in: $0) }
     }
 }

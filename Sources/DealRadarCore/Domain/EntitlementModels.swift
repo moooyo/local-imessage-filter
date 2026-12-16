@@ -121,6 +121,16 @@ public struct EntitlementBucket: Codable, Hashable, Sendable {
     }
 }
 
+/// Distinguishes a client-wide (unrestricted) allowance pool from a holding-limited pool,
+/// including a formerly limited pool whose linked holdings were all unlinked or deleted.
+public enum AllowancePoolEligibility: String, Codable, Hashable, Sendable {
+    /// Never limited to specific holdings, or explicitly set to client-wide shared scope.
+    case unrestricted
+    /// Limited to currently linked holdings (`linkedHoldingIds`); an empty `linkedHoldingIds`
+    /// indicates a formerly limited pool that must not match unrelated or unlinked cards.
+    case limitedToLinkedHoldings = "limited_to_linked_holdings"
+}
+
 public struct AirlineMetadata: Codable, Hashable, Sendable {
     public var programName: String?
     public var memberNumber: String?
@@ -132,12 +142,14 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
     // An official observation may change validity without changing the last successful reading.
     public var observationAt: String?
     public var redeemableVerifiedAt: String?
+    /// Timestamp of the latest balance observation that invalidated previously verified redeemable batches.
+    public var redeemableInvalidatedAt: String?
     public var calibratedAt: String?
     /// Explicit unified qualification evaluation cutoff (never auto-zeros progress; distinct from tier expiry).
     public var qualifyingEvaluationCutoff: CivilDate?
     /// Elite membership tier expiration date (strictly distinct from qualification evaluation cutoff).
     public var tierExpiresAt: CivilDate?
-    /// True after manual balance calibration until the next verified official refresh.
+    /// True after manual balance calibration or a conflicting balance refresh until the next verified batch refresh.
     public var redeemableBatchesPendingVerification: Bool
     /// Optional governing IANA time zone for the airline account's civil calendar dates.
     public var accountTimeZone: String?
@@ -182,6 +194,8 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
     public var fulfilledByIds: [String]?
     /// IDs of prior claimable/promised entitlements closed/fulfilled by this entitlement.
     public var fulfillsIds: [String]?
+    /// Explicit card-eligibility scope for `.allowancePool` entitlements.
+    public var allowanceEligibility: AllowancePoolEligibility?
 
     public init(
         rewardKind: RewardKind? = nil,
@@ -189,7 +203,8 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
         amountUnit: MeasureUnit? = nil,
         estimatedPayoutDate: String? = nil,
         fulfilledByIds: [String]? = nil,
-        fulfillsIds: [String]? = nil
+        fulfillsIds: [String]? = nil,
+        allowanceEligibility: AllowancePoolEligibility? = nil
     ) {
         self.rewardKind = rewardKind
         self.amountMinorUnits = amountMinorUnits
@@ -197,6 +212,7 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
         self.estimatedPayoutDate = estimatedPayoutDate
         self.fulfilledByIds = fulfilledByIds.flatMap { $0.isEmpty ? nil : Array(Set($0)).sorted() }
         self.fulfillsIds = fulfillsIds.flatMap { $0.isEmpty ? nil : Array(Set($0)).sorted() }
+        self.allowanceEligibility = allowanceEligibility
     }
 
     public var isEmpty: Bool {
@@ -207,6 +223,7 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
             && fulfilledFrom == nil
             && (fulfilledByIds ?? []).isEmpty
             && (fulfillsIds ?? []).isEmpty
+            && allowanceEligibility == nil
     }
 }
 
@@ -291,6 +308,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         entryURL: String? = nil,
         attachments: [AttachmentRef] = [],
         linkedHoldingIds: [String] = [],
+        allowanceEligibility: AllowancePoolEligibility? = nil,
         linkedOfferId: String? = nil,
         linkedParticipationId: String? = nil,
         periodKey: String? = nil,
@@ -328,7 +346,8 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         self.credentialCode = credentialCode
         self.entryURL = entryURL
         self.attachmentsJSON = CoreJSON.encode(attachments)
-        self.linkedHoldingIdsJSON = CoreJSON.encode(Array(Set(linkedHoldingIds)).sorted())
+        let normalizedHoldingIds = Array(Set(linkedHoldingIds)).sorted()
+        self.linkedHoldingIdsJSON = CoreJSON.encode(normalizedHoldingIds)
         self.linkedOfferId = linkedOfferId
         self.linkedParticipationId = linkedParticipationId
         self.periodKey = periodKey
@@ -338,10 +357,16 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         self.bucketsJSON = CoreJSON.encode(buckets)
         if let airlineMetadata {
             self.metadataJSON = CoreJSON.encode(airlineMetadata)
-        } else if let rewardMetadata, !rewardMetadata.isEmpty {
-            self.metadataJSON = CoreJSON.encode(rewardMetadata)
         } else {
-            self.metadataJSON = "{}"
+            var resolvedRewardMeta = rewardMetadata ?? RewardMetadata()
+            if family == .allowancePool {
+                if !normalizedHoldingIds.isEmpty {
+                    resolvedRewardMeta.allowanceEligibility = .limitedToLinkedHoldings
+                } else if let allowanceEligibility {
+                    resolvedRewardMeta.allowanceEligibility = allowanceEligibility
+                }
+            }
+            self.metadataJSON = resolvedRewardMeta.isEmpty ? "{}" : CoreJSON.encode(resolvedRewardMeta)
         }
         self.logsJSON = CoreJSON.encode(logs)
         self.state = state
@@ -363,7 +388,83 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
 
     public var linkedHoldingIds: [String] {
         get { CoreJSON.decode([String].self, from: linkedHoldingIdsJSON, default: []) }
-        set { linkedHoldingIdsJSON = CoreJSON.encode(Array(Set(newValue)).sorted()) }
+        set {
+            let normalized = Array(Set(newValue)).sorted()
+            linkedHoldingIdsJSON = CoreJSON.encode(normalized)
+            if family == .allowancePool && !normalized.isEmpty {
+                var meta = rewardMetadata
+                meta.allowanceEligibility = .limitedToLinkedHoldings
+                rewardMetadata = meta
+            }
+        }
+    }
+
+    /// Explicit card-eligibility scope for `.allowancePool` entitlements.
+    /// Non-empty `linkedHoldingIds` always implies `.limitedToLinkedHoldings`.
+    /// When `linkedHoldingIds` is empty, an explicit `.allowanceEligibility` value takes precedence;
+    /// otherwise any recorded `link:` tombstone indicates a formerly limited pool rather than a client-wide pool.
+    public var allowancePoolEligibility: AllowancePoolEligibility {
+        get {
+            guard family == .allowancePool else { return .unrestricted }
+            if !linkedHoldingIds.isEmpty {
+                return .limitedToLinkedHoldings
+            }
+            if let explicit = rewardMetadata.allowanceEligibility {
+                return explicit
+            }
+            if userFieldTimestamps.keys.contains(where: { $0.hasPrefix("link:") }) {
+                return .limitedToLinkedHoldings
+            }
+            return .unrestricted
+        }
+        set {
+            guard family == .allowancePool else { return }
+            var meta = rewardMetadata
+            meta.allowanceEligibility = newValue
+            rewardMetadata = meta
+        }
+    }
+
+    /// True when an `.allowancePool` is an unrestricted client-wide pool eligible for any holding of its issuer.
+    public var isUnrestrictedAllowancePool: Bool {
+        family == .allowancePool
+            && linkedHoldingIds.isEmpty
+            && allowancePoolEligibility == .unrestricted
+    }
+
+    /// True when an `.allowancePool` was restricted to specific holdings that have all been unlinked or deleted.
+    public var isFormerlyLimitedAllowancePool: Bool {
+        family == .allowancePool
+            && linkedHoldingIds.isEmpty
+            && allowancePoolEligibility == .limitedToLinkedHoldings
+    }
+
+    /// Total positive redeemable-expiry mileage across `.redeemableExpiry` buckets (`scale = 2`).
+    /// Strictly excludes qualifying miles/segments roll-offs and evaluation cutoffs.
+    public var totalPositiveRedeemableExpiryMinorUnits: Int64 {
+        guard family == .pointsMilesAccount else { return 0 }
+        return buckets.reduce(Int64(0)) { partial, bucket in
+            guard bucket.kind == .redeemableExpiry,
+                  bucket.quantity.unit == .miles,
+                  bucket.quantity.minorUnits > 0 else {
+                return partial
+            }
+            let (sum, overflow) = partial.addingReportingOverflow(bucket.quantity.minorUnits)
+            return overflow ? Int64.max : sum
+        }
+    }
+
+    /// True when a known ledger miles balance contradicts positive redeemable-expiry batches
+    /// (zero/negative balance, or balance strictly lower than total expiring redeemable miles).
+    /// A missing ledger measurement (`remainingBalance == nil`) is never treated as zero.
+    public var hasDisprovedRedeemableExpiryBatches: Bool {
+        guard family == .pointsMilesAccount else { return false }
+        let expiringMinorUnits = totalPositiveRedeemableExpiryMinorUnits
+        guard expiringMinorUnits > 0 else { return false }
+        guard let balance = BalanceCalculator.remainingBalance(from: logs), balance.unit == .miles else {
+            return false
+        }
+        return balance.minorUnits <= 0 || expiringMinorUnits > balance.minorUnits
     }
 
     public var buckets: [EntitlementBucket] {

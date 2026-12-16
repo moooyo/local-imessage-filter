@@ -247,6 +247,13 @@ struct ReceiptQueueAndEfficiencyTests {
             try sources.receipts.ingestEntitlementReceipt(fact, sourceId: src.id)
                 == .alreadyHandled(entitlementId: "pool-2", isTombstoned: false)
         )
+        let finalUndo = try #require(moved.undoHandle)
+        _ = try sources.receipts.undoEntitlementReceiptConfirmation(finalUndo, restorePendingFact: false)
+        let retired = try #require(try sources.receiptFacts(for: .source(src.id)).first)
+        #expect(retired.decision == .retired && retired.entitlementIDs == ["pool-2"])
+        #expect(try sources.receiptFacts(for: .log(finalUndo.logEntryId)) == [retired])
+        #expect(try sources.receipts.ingestEntitlementReceipt(fact, sourceId: src.id)
+            == .alreadyHandled(entitlementId: "pool-2", isTombstoned: true))
     }
 
     @Test("Fresh confirm revalidation rejects mutated source/unit and EvidenceGuard preserves standalone and targeted decisions")
