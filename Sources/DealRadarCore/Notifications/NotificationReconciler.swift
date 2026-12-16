@@ -6,12 +6,20 @@ public struct PendingNotificationSnapshot: Equatable, Hashable, Sendable {
     public let title: String
     public let body: String
     public let fireDate: Date?
+    public let isMustGrab: Bool
 
-    public init(identifier: String, title: String, body: String, fireDate: Date?) {
+    public init(
+        identifier: String,
+        title: String,
+        body: String,
+        fireDate: Date?,
+        isMustGrab: Bool = false
+    ) {
         self.identifier = identifier
         self.title = title
         self.body = body
         self.fireDate = fireDate
+        self.isMustGrab = isMustGrab
     }
 }
 
@@ -39,7 +47,8 @@ public final class LiveNotificationCenterClient: NotificationCenterClient, @unch
                 identifier: r.identifier,
                 title: r.content.title,
                 body: r.content.body,
-                fireDate: fire
+                fireDate: fire,
+                isMustGrab: r.content.interruptionLevel == .timeSensitive
             )
         }
     }
@@ -55,9 +64,7 @@ public final class LiveNotificationCenterClient: NotificationCenterClient, @unch
         content.body = reminder.body
         content.sound = .default
         content.userInfo = reminder.routingUserInfo
-        if reminder.isMustGrab {
-            content.interruptionLevel = .timeSensitive
-        }
+        content.interruptionLevel = reminder.isMustGrab ? .timeSensitive : .active
         let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: reminder.fireDate)
         let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
         let req = UNNotificationRequest(identifier: reminder.stableID, content: content, trigger: trigger)
@@ -151,6 +158,7 @@ public final class NotificationReconciler: Sendable {
             if let cur = existingByID[item.stableID],
                cur.title == item.title,
                cur.body == item.body,
+               cur.isMustGrab == item.isMustGrab,
                let curFire = cur.fireDate,
                abs(curFire.timeIntervalSince(item.fireDate)) < 60 {
                 unchanged += 1

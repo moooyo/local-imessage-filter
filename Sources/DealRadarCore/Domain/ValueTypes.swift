@@ -254,6 +254,20 @@ public struct AttachmentRef: Codable, Hashable, Sendable {
     public let ext: String
     public let role: AttachmentRole
     public let sourceId: String?
+    /// One stored asset can be attributed to more than one independently movable source.
+    private var otherSources: [String]?
+    var sourceIDs: Set<String> {
+        Set((otherSources ?? []) + [sourceId].compactMap { $0 })
+    }
+
+    func attributed(to ids: Set<String>) -> Self? {
+        guard !ids.isEmpty else { return sourceIDs.isEmpty ? self : nil }
+        let sorted = ids.sorted()
+        var result = Self(sha256: sha256, ext: ext, role: role, sourceId: sorted.first, caption: caption)
+        if sorted.count > 1 { result.otherSources = Array(sorted.dropFirst()) }
+        return result
+    }
+
     public let caption: String?
 
     public init(

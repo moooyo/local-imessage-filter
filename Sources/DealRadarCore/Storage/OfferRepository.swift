@@ -163,31 +163,46 @@ public final class OfferRepository: @unchecked Sendable {
             guard current.revision == source.revision else { throw WriteConflict.stale("source") }
             if current.discoverStatus == .done { return ([], []) }
             guard current.discoverStatus == .pending else { throw WriteConflict.stale("discovery") }
-            for target in plans.compactMap(\.target) {
-                guard target.deletedAt == nil, try OfferRecord.fetchOne(db, key: target.id) == target else {
-                    throw WriteConflict.stale("match")
-                }
-            }
-            var created: [String] = [], merged: [String] = []
+            // Resolve every owner against the same pre-write snapshot. Multiple cards may
+            // legitimately contribute evidence to one target within this transaction.
+            var work: [(draft: OfferRecord, owner: String?, known: Bool)] = []
             var applied: Set<String> = []
             for plan in plans {
                 var draft = discoveryDraft(plan.card, source: current, entries: entries, attachments: attachments, now: now)
                 guard applied.insert(draft.id).inserted else { continue }
                 draft.fitPredicate = plan.fit
-                // A later attachment revision may repeat the exact card. Add its new material
-                // to the same record without reviving trashed or explicitly split evidence.
-                if let prior = try OfferRecord.fetchOne(db, key: draft.id) {
-                    guard prior.deletedAt == nil, !prior.splitFromSourceIds.contains(source.id) else { continue }
-                    try absorbDiscovery(draft, into: prior.id, in: db, now: now)
-                    merged.append(prior.id)
-                } else if let target = plan.target {
-                    try absorbDiscovery(draft, into: target.id, in: db, now: now)
-                    merged.append(target.id)
+                if let result = try Row.fetchOne(db, sql: "SELECT offer_id FROM discovery_results WHERE result_id = ?",
+                                                arguments: [draft.id]) {
+                    // Deletion retires only this output. A later model guess cannot redirect it.
+                    guard let owner: String = result["offer_id"],
+                          let saved = try OfferRecord.fetchOne(db, key: owner), saved.deletedAt == nil else { continue }
+                    work.append((draft, owner, true))
+                } else {
+                    if let target = plan.target {
+                        guard let latest = try OfferRecord.fetchOne(db, key: target.id),
+                              latest.canStillAbsorb(matched: target) else { throw WriteConflict.stale("match") }
+                    }
+                    work.append((draft, plan.target?.id, false))
+                }
+            }
+            var created: [String] = [], merged: [String] = []
+            for (draft, owner, known) in work {
+                if let owner {
+                    var contribution = draft
+                    // On replay, the material belongs to the post-split owner, not the old draft ID.
+                    if known { contribution.id = owner }
+                    try absorbDiscovery(contribution, into: owner, in: db, now: now)
+                    merged.append(owner)
                 } else {
                     try draft.insert(db)
                     created.append(draft.id)
                 }
+                if !known {
+                    try db.execute(sql: "INSERT INTO discovery_results(result_id, source_id, offer_id) VALUES (?, ?, ?)",
+                                   arguments: [draft.id, current.id, owner ?? draft.id])
+                }
             }
+            if !work.isEmpty { try LocalKVStore.queueAssets(attachments, in: db, now: now) }
             current.discoverStatus = .done
             current.failureReason = nil
             current.updatedAt = now
@@ -237,7 +252,7 @@ public final class OfferRepository: @unchecked Sendable {
             guard var offer = try OfferRecord.fetchOne(db, key: offerId) else {
                 throw OfferRepositoryError.offerNotFound(offerId)
             }
-            let incoming = newEvidence.map(\.sourceId) + newEntries.compactMap(\.sourceId) + newAttachments.compactMap(\.sourceId)
+            let incoming = newEvidence.map(\.sourceId) + newEntries.compactMap(\.sourceId) + newAttachments.flatMap(\.sourceIDs)
             guard Set(offer.splitFromSourceIds).isDisjoint(with: incoming) else {
                 throw OfferRepositoryError.mergeBlockedByExplicitSplit
             }
@@ -254,6 +269,7 @@ public final class OfferRepository: @unchecked Sendable {
                 offer.entries = EntryNormalizer.mergeAndSort(offer.entries + newEntries)
             }
             if !newAttachments.isEmpty {
+                try LocalKVStore.queueAssets(newAttachments, in: db, now: now)
                 offer.attachments = deduplicateAttachments(offer.attachments + newAttachments)
             }
             if !newEvidence.isEmpty {
@@ -304,7 +320,9 @@ public final class OfferRepository: @unchecked Sendable {
             var ts = offer.userFieldTimestamps
             func apply<T: Equatable>(_ value: T?, _ key: String, _ path: WritableKeyPath<OfferRecord, T>) throws {
                 guard let value else { return }
-                if base.id != offer.id || base[keyPath: path] != offer[keyPath: path] {
+                if base.id != offer.id || base[keyPath: path] != offer[keyPath: path]
+                    || base.userFieldTimestamps[key] != ts[key]
+                    || base.userFieldTimestamps["unlock:" + key] != ts["unlock:" + key] {
                     throw WriteConflict.stale(key)
                 }
                 offer[keyPath: path] = value
@@ -332,13 +350,17 @@ public final class OfferRepository: @unchecked Sendable {
 
     @discardableResult
     public func unlockOfferField(
-        offerId: String, fieldKey: String, now: String = ISO8601Timestamp.string()
+        offerId: String, fieldKey: String, basedOn base: OfferRecord, now: String = ISO8601Timestamp.string()
     ) throws -> OfferRecord {
         try db.write { db in
             guard var offer = try OfferRecord.fetchOne(db, key: offerId) else {
                 throw OfferRepositoryError.offerNotFound(offerId)
             }
             var ts = offer.userFieldTimestamps
+            guard offer.deletedAt == nil, base.id == offer.id,
+                  let expected = base.userFieldTimestamps[fieldKey], expected == ts[fieldKey] else {
+                throw WriteConflict.stale(fieldKey)
+            }
             guard ["issuer", "title", "benefit", "category", "audience", "cadence", "deadline", "path", "planning_json"].contains(fieldKey),
                   let lock = ts.removeValue(forKey: fieldKey) else { return offer }
             ts["unlock:" + fieldKey] = FieldClock.next(now, after: lock)
@@ -446,13 +468,7 @@ public final class OfferRepository: @unchecked Sendable {
             offer.localRevision += 1
             try offer.update(db)
 
-            if queueRemoteUpload {
-                var pending = try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
-                if !pending.contains(attachment.filename) {
-                    pending.append(attachment.filename)
-                    try LocalKVStore.writeCodable(pending, key: LocalKVKey.pendingAssetUploads, in: db, now: now)
-                }
-            }
+            if queueRemoteUpload { try LocalKVStore.queueAssets([attachment], in: db, now: now) }
             return offer
         }
     }
@@ -564,6 +580,7 @@ public final class OfferRepository: @unchecked Sendable {
             }
 
             // 5. Hard-delete absorbed offer B and enqueue CloudKit deletions
+            try db.execute(sql: "UPDATE discovery_results SET offer_id = ? WHERE offer_id = ?", arguments: [aId, bId])
             try absorbed.delete(db)
             try LocalKVStore.appendPendingCKDeletes(ckDeletes, in: db, now: now)
             return target
@@ -659,8 +676,10 @@ public final class OfferRepository: @unchecked Sendable {
             let remainingEvidence = original.evidence.filter { !splitSourceIds.contains($0.sourceId) }
             let extractedEntries = original.entries.filter { $0.sourceId.map { splitSourceIds.contains($0) } ?? false }
             let remainingEntries = original.entries.filter { !($0.sourceId.map { splitSourceIds.contains($0) } ?? false) }
-            let extractedAttachments = original.attachments.filter { $0.sourceId.map { splitSourceIds.contains($0) } ?? false }
-            let remainingAttachments = original.attachments.filter { !($0.sourceId.map { splitSourceIds.contains($0) } ?? false) }
+            let extractedAttachments = original.attachments.compactMap { ref in
+                ref.sourceIDs.isEmpty ? nil : ref.attributed(to: ref.sourceIDs.intersection(splitSourceIds))
+            }
+            let remainingAttachments = original.attachments.compactMap { $0.attributed(to: $0.sourceIDs.subtracting(splitSourceIds)) }
 
             let newOfferID = UUID().uuidString
             let splitOffer = OfferRecord(
@@ -688,6 +707,10 @@ public final class OfferRepository: @unchecked Sendable {
                 aiUpdatedAt: now
             )
             try splitOffer.insert(db)
+            for sourceID in splitSourceIds {
+                try db.execute(sql: "UPDATE discovery_results SET offer_id = ? WHERE offer_id = ? AND source_id = ?",
+                               arguments: [newOfferID, offerId, sourceID])
+            }
 
             original.evidence = remainingEvidence
             original.entries = EntryNormalizer.mergeAndSort(remainingEntries)
@@ -809,12 +832,7 @@ public final class OfferRepository: @unchecked Sendable {
     // MARK: - Helpers
 
     private func deduplicateAttachments(_ list: [AttachmentRef]) -> [AttachmentRef] {
-        var seen = Set<String>()
-        var out: [AttachmentRef] = []
-        for item in list where seen.insert(item.sha256).inserted {
-            out.append(item)
-        }
-        return out
+        SyncMergeRules.mergeAttachments(list, [])
     }
 
     private func mergeEvidence(_ existing: [OfferEvidence], _ incoming: [OfferEvidence]) -> [OfferEvidence] {
@@ -827,5 +845,17 @@ public final class OfferRepository: @unchecked Sendable {
             byKey[item.dedupKey] = item
         }
         return keys.compactMap { byKey[$0] }.sorted { $0.observedAt < $1.observedAt }
+    }
+}
+
+private extension OfferRecord {
+    /// Ignore delivery bookkeeping and independent personal actions while a match is in flight.
+    func canStillAbsorb(matched base: OfferRecord) -> Bool {
+        deletedAt == nil && base.deletedAt == nil && issuer == base.issuer && title == base.title
+            && benefit == base.benefit && category == base.category && audience == base.audience
+            && cadence == base.cadence && deadline == base.deadline && path == base.path
+            && fitJSON == base.fitJSON && entriesJSON == base.entriesJSON && entityKeysJSON == base.entityKeysJSON
+            && splitFromIdsJSON == base.splitFromIdsJSON && splitFromSourceIdsJSON == base.splitFromSourceIdsJSON
+            && evidenceJSON == base.evidenceJSON && publishedAt == base.publishedAt
     }
 }

@@ -150,7 +150,8 @@ public final class ReceiptConfirmationService: Sendable {
     public func ingestEntitlementReceipt(
         _ fact: FactReadItem,
         sourceId: String,
-        now: String = ISO8601Timestamp.string()
+        now: String = ISO8601Timestamp.string(),
+        reprocessDismissed: Bool = false
     ) throws -> ReceiptIngestOutcome {
         try db.write { db in
             guard var source = try SourceRecord.fetchOne(db, key: sourceId) else {
@@ -188,6 +189,14 @@ public final class ReceiptConfirmationService: Sendable {
                 return .alreadyHandled(entitlementId: prior.entitlement.id, isTombstoned: isTombstoned)
             }
 
+            // Source-level dismissal persistence: retries neither rebuild pending nor auto-debit unless explicitly reprocessed.
+            if !reprocessDismissed, source.dismissedFactIds.contains(receiptKey) {
+                if Self.removePendingItem(id: receiptKey, from: &source, now: now) {
+                    try source.update(db)
+                }
+                return .rejected(reason: "receipt_dismissed")
+            }
+
             // Once queued as pending, keep awaiting explicit Mac decision even if a candidate pool later disappears.
             if let existingPending = source.pendingFacts.first(where: { $0.id == receiptKey }) {
                 return .queuedPending(existingPending)
@@ -208,7 +217,9 @@ public final class ReceiptConfirmationService: Sendable {
                 Self.applyLogEntry(entry, sourceId: source.id, to: &pool, now: now)
                 try pool.update(db)
 
-                if Self.removePendingItem(id: receiptKey, from: &source, now: now) {
+                let removedPending = Self.removePendingItem(id: receiptKey, from: &source, now: now)
+                let clearedDismissed = Self.removeDismissedId(receiptKey, from: &source, now: now)
+                if removedPending || clearedDismissed {
                     try source.update(db)
                 }
 
@@ -231,10 +242,17 @@ public final class ReceiptConfirmationService: Sendable {
 
             case .queueAmbiguousPendingFact(let pending):
                 var items = source.pendingFacts
+                var sourceChanged = false
                 if !items.contains(where: { $0.id == pending.id }) {
                     items.append(pending)
                     source.pendingFacts = items
                     source.updatedAt = now
+                    sourceChanged = true
+                }
+                if Self.removeDismissedId(pending.id, from: &source, now: now) {
+                    sourceChanged = true
+                }
+                if sourceChanged {
                     try source.update(db)
                 }
                 return .queuedPending(pending)
@@ -328,15 +346,15 @@ public final class ReceiptConfirmationService: Sendable {
                 )
             }
 
-            // Re-validate through EvidenceGuard targeting the explicitly selected pool.
-            let decision = EvidenceGuard.validateFact(
-                pending.fact,
-                source: source,
-                candidateEntitlements: [entitlement]
-            )
+            // Re-validate fact invariants through EvidenceGuard and verify unit compatibility on the chosen pool
+            // without re-running automatic card/service narrowing (explicit confirmation resolves conflicts).
+            let decision = EvidenceGuard.validateFact(pending.fact, source: source)
             let validatedEntry: EntitlementLogEntry
             switch decision {
-            case .appendTargetedEntitlementLog(let resolvedId, let entry) where resolvedId == entitlement.id:
+            case .appendEntitlementLog(_, _, let entry):
+                if !entitlement.logs.allSatisfy({ $0.deletedAt != nil || $0.unit == entry.unit }) {
+                    throw ReceiptConfirmationError.rejectedByEvidenceGuard("no_matching_allowance_pool")
+                }
                 validatedEntry = entry
             case .rejected(let reason):
                 throw ReceiptConfirmationError.rejectedByEvidenceGuard(reason)
@@ -354,6 +372,7 @@ public final class ReceiptConfirmationService: Sendable {
                 }
                 pendingItems.remove(at: pendingIdx)
                 source.pendingFacts = pendingItems
+                _ = Self.removeDismissedId(pendingFactId, from: &source, now: now)
                 source.updatedAt = now
                 try source.update(db)
 
@@ -377,6 +396,7 @@ public final class ReceiptConfirmationService: Sendable {
 
             pendingItems.remove(at: pendingIdx)
             source.pendingFacts = pendingItems
+            _ = Self.removeDismissedId(pendingFactId, from: &source, now: now)
             source.updatedAt = now
             try source.update(db)
 
@@ -396,7 +416,8 @@ public final class ReceiptConfirmationService: Sendable {
         }
     }
 
-    /// Atomically dismisses a pending ambiguous receipt from `sources.pending_facts_json` without mutating any entitlement.
+    /// Atomically dismisses a pending ambiguous receipt from `sources.pending_facts_json`
+    /// and records its stable key in `sources.dismissed_fact_ids_json` without mutating any entitlement.
     @discardableResult
     public func dismissEntitlementReceipt(
         sourceId: String,
@@ -413,6 +434,7 @@ public final class ReceiptConfirmationService: Sendable {
             }
             let removed = items.remove(at: idx)
             source.pendingFacts = items
+            source.dismissedFactIds = Array(Set(source.dismissedFactIds + [pendingFactId])).sorted()
             source.updatedAt = now
             try source.update(db)
             return removed
@@ -462,6 +484,7 @@ public final class ReceiptConfirmationService: Sendable {
                     var items = source.pendingFacts
                     items.append(pending)
                     source.pendingFacts = items
+                    _ = Self.removeDismissedId(pending.id, from: &source, now: now)
                     source.updatedAt = now
                     try source.update(db)
                     restored = true
@@ -516,6 +539,17 @@ public final class ReceiptConfirmationService: Sendable {
         items.removeAll { $0.id == id }
         guard items.count != beforeCount else { return false }
         source.pendingFacts = items
+        source.updatedAt = now
+        return true
+    }
+
+    @discardableResult
+    private static func removeDismissedId(_ id: String, from source: inout SourceRecord, now: String) -> Bool {
+        var ids = source.dismissedFactIds
+        let beforeCount = ids.count
+        ids.removeAll { $0 == id }
+        guard ids.count != beforeCount else { return false }
+        source.dismissedFactIds = ids
         source.updatedAt = now
         return true
     }

@@ -21,7 +21,25 @@ public enum GuardedPosterCodeDecision: Equatable, Sendable {
 
 /// Deterministic validation gate standing between every AI-originated proposal and SQLite persistence.
 public enum EvidenceGuard {
-    private static let reservationKeywords = ["预约已确认", "预约确认", "预约成功", "邀请评价", "服务评价"]
+    private static let reservationOrNonUsageIndicators = [
+        "预约", "预订", "预定",
+        "核销失败", "扣减失败", "使用失败", "尚未使用", "未实际核销",
+        "邀请评价", "服务评价",
+        "核销码", "核销券码", "核销凭证", "核销二维码",
+        "待核销", "未核销", "尚未核销", "暂未核销",
+        "到店核销", "扫码核销", "凭码核销", "现场核销", "出示核销",
+        "未扣减", "尚未扣减", "暂未扣减", "不扣减", "免扣减", "未扣除", "不扣除",
+        "未使用", "暂未使用", "待使用",
+    ]
+
+    private static let reservationSummaryIndicators = [
+        "预约", "预订", "邀请评价", "服务评价",
+        "核销码", "待核销", "未核销", "未扣减", "未使用", "待使用",
+    ]
+
+    private static let completedUsageRegex = try! NSRegularExpression(
+        pattern: "(?:(?:已(?:经)?(?:成功|完成|自动|为您|帮您)?(?:成功|完成)?|已完成|本次(?:已)?)(?:核销|扣减|扣除|使用|消耗)|已(?:从|在|于)[^，,。；;！!？?\\n]{1,16}(?:扣减|扣除|核销|使用)|(?:核销|扣减|扣除|使用)(?:成功|完成))"
+    )
 
     /// Builds a deterministic, array-index-independent origin/pending key for a fact emitted from `(sourceId, anchor)`.
     public static func stableFactKey(sourceId: String, anchor: String, item: FactReadItem) -> String {
@@ -57,8 +75,11 @@ public enum EvidenceGuard {
             }
         }
         let compatible = candidates
+        guard !compatible.isEmpty else { return [] }
 
-        // 1. Conservative cardLast4 narrowing when linked holdings distinguish pools.
+        // 1. Evaluate cardLast4 evidence independently: customer-wide unlinked pools remain eligible,
+        //    while pools linked exclusively to other cards (including unrecognized cardLast4) are excluded.
+        let cardCandidates: [EntitlementRecord]?
         if let rawLast4 = item.cardLast4 {
             let digits = rawLast4.filter(\.isNumber)
             if digits.count == 4 {
@@ -71,15 +92,17 @@ public enum EvidenceGuard {
                         }
                         .map(\.id)
                 )
-                if !matchingHoldingIds.isEmpty {
-                    let linked = candidates.filter { !matchingHoldingIds.isDisjoint(with: $0.linkedHoldingIds) }
-                    if linked.isEmpty { return candidates.count > 1 ? candidates : [] }
-                    candidates = linked
+                cardCandidates = compatible.filter { pool in
+                    pool.linkedHoldingIds.isEmpty || !matchingHoldingIds.isDisjoint(with: pool.linkedHoldingIds)
                 }
+            } else {
+                cardCandidates = nil
             }
+        } else {
+            cardCandidates = nil
         }
 
-        // 3. Conservative explicit title / campaignName containment (never guesses on shared generic words).
+        // 2. Evaluate explicit title / campaignName evidence independently across all compatible pools.
         let blockText = source.blocks.first(where: { $0.id == anchor })?.text ?? source.rawText
         let haystack = normalizeMatchText("\(item.campaignName ?? "") \(item.summary) \(blockText)")
 
@@ -87,24 +110,53 @@ public enum EvidenceGuard {
             let titleNorm = normalizeMatchText(pool.title)
             return titleNorm.count >= 2 && haystack.contains(titleNorm)
         }
-        if fullTitleMatches.count == 1 {
-            return candidates.contains(fullTitleMatches[0]) ? fullTitleMatches : compatible
-        }
-
+        let campaignMatches: [EntitlementRecord]
         if let rawCampaign = item.campaignName {
             let normCampaign = normalizeMatchText(rawCampaign)
             if normCampaign.count >= 2 {
-                let campaignMatches = candidates.filter { pool in
+                campaignMatches = compatible.filter { pool in
                     let titleNorm = normalizeMatchText(pool.title)
                     return titleNorm.count >= 2 && (titleNorm.contains(normCampaign) || normCampaign.contains(titleNorm))
                 }
-                if campaignMatches.count == 1 {
-                    return campaignMatches
-                }
+            } else {
+                campaignMatches = []
             }
+        } else {
+            campaignMatches = []
         }
 
-        return candidates
+        let serviceCandidates: [EntitlementRecord]?
+        if !fullTitleMatches.isEmpty && !campaignMatches.isEmpty {
+            let overlap = fullTitleMatches.filter { campaignMatches.contains($0) }
+            serviceCandidates = overlap.isEmpty
+                ? Array(Set(fullTitleMatches + campaignMatches)).sorted { $0.id < $1.id }
+                : overlap
+        } else if !fullTitleMatches.isEmpty {
+            serviceCandidates = fullTitleMatches
+        } else if !campaignMatches.isEmpty {
+            serviceCandidates = campaignMatches
+        } else {
+            serviceCandidates = nil
+        }
+
+        // 3. Reconcile card and service evidence without letting one silently drop conflicting evidence.
+        switch (cardCandidates, serviceCandidates) {
+        case (nil, nil):
+            return compatible
+        case (nil, let service?):
+            return service
+        case (let card?, nil):
+            return card
+        case (let card?, let service?):
+            let intersection = card.filter { service.contains($0) }
+            if !intersection.isEmpty {
+                return intersection
+            }
+            if card.isEmpty {
+                return []
+            }
+            return Array(Set(card + service)).sorted { $0.id < $1.id }
+        }
     }
 
     /// Validates a single 15-field `FactReadItem` against source authority, explicit-campaign gating,
@@ -171,13 +223,13 @@ public enum EvidenceGuard {
             return .rejected(reason: "airline_mileage_sms_excluded")
         }
 
-        // 5. Reservation vs. usage check: service reservations / rating invites never debit logs_json.
+        // 5. Reservation vs. usage check: reservations, redemption codes, future instructions,
+        //    negated usage clauses, and rating invites never debit logs_json unless completed usage is proven in source text.
         let blockText = source.blocks.first(where: { $0.id == anchor })?.text ?? source.rawText
         if item.category == .usage,
-           reservationKeywords.contains(where: { blockText.contains($0) || item.summary.contains($0) }),
-           !blockText.contains("核销"),
-           !blockText.contains("扣减"),
-           !blockText.contains("已使用") {
+           (reservationOrNonUsageIndicators.contains(where: { blockText.contains($0) })
+                || reservationSummaryIndicators.contains(where: { item.summary.contains($0) })),
+           !hasConfirmedUsageEvidence(in: blockText) {
             return .rejected(reason: "service_reservation_not_usage")
         }
 
@@ -492,6 +544,57 @@ public enum EvidenceGuard {
         let payload = CoreJSON.encode(parts)
         let digest = SHA256.hash(data: Data(payload.utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func hasConfirmedUsageEvidence(in text: String) -> Bool {
+        let clauseSeparators = CharacterSet(charactersIn: "，,。；;！!？?\n\r")
+        let clauses = text.components(separatedBy: clauseSeparators)
+        let clauseStartBlockers = ["如", "若", "当", "凡", "请", "凭", "待", "未", "不", "将", "可", "需", "须"]
+        let prefixMultiCharBlockers = [
+            "如果", "假如", "倘若", "一旦", "尚未", "暂未",
+            "不会", "不可", "不能", "不予", "无需", "未曾",
+            "将会", "将要", "即将", "需要", "可以",
+            "请凭", "请于", "请到", "请出示", "请扫码",
+            "到店", "出示", "扫码", "前往", "逾期", "免扣",
+        ]
+        let immediatePrefixBlockers = ["未", "不", "非", "免", "如", "若", "将", "待", "可", "需", "须", "请", "凭"]
+        let suffixBlockers = [
+            "码", "券码", "凭证", "二维码", "规则", "说明", "方式", "流程", "指南", "提醒", "失败",
+            "后", "前", "时", "之际", "之时", "之后", "之前", "以后", "以前",
+            "不可", "不能", "无法", "不予", "不支持", "不退", "不享", "则", "即", "将", "可", "请",
+        ]
+
+        for rawClause in clauses {
+            var clause = rawClause.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clause.isEmpty else { continue }
+            while clause.hasPrefix("【"), let closeIdx = clause.firstIndex(of: "】") {
+                clause = String(clause[clause.index(after: closeIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !clause.isEmpty else { continue }
+            if clauseStartBlockers.contains(where: { clause.hasPrefix($0) }) {
+                continue
+            }
+
+            let nsClause = clause as NSString
+            let matches = completedUsageRegex.matches(in: clause, range: NSRange(location: 0, length: nsClause.length))
+            for match in matches {
+                guard let range = Range(match.range, in: clause) else { continue }
+                let prefix = String(clause[..<range.lowerBound])
+                let suffix = String(clause[range.upperBound...])
+
+                if prefixMultiCharBlockers.contains(where: { prefix.contains($0) }) {
+                    continue
+                }
+                if immediatePrefixBlockers.contains(where: { prefix.hasSuffix($0) }) {
+                    continue
+                }
+                if suffixBlockers.contains(where: { suffix.hasPrefix($0) }) {
+                    continue
+                }
+                return true
+            }
+        }
+        return false
     }
 
     private static func normalizeMatchText(_ raw: String) -> String {

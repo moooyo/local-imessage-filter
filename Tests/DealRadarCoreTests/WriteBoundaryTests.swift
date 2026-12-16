@@ -57,7 +57,7 @@ struct WriteBoundaryTests {
             #expect(merged.attachments.isEmpty && merged.entries.isEmpty)
         }
         let locked = try offers.updateOfferFields(offerId: base.id, patch: .init(title: "Manual"), basedOn: base, now: t1)
-        let unlocked = try offers.unlockOfferField(offerId: base.id, fieldKey: "title")
+        let unlocked = try offers.unlockOfferField(offerId: base.id, fieldKey: "title", basedOn: locked)
         for (a, b) in [(locked, unlocked), (unlocked, locked)] {
             let merged = SyncMergeRules.mergeOffer(local: a, remote: b)
             #expect(!merged.isFieldProtected("title"))

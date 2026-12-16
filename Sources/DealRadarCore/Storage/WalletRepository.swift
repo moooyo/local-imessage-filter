@@ -118,6 +118,7 @@ public final class WalletRepository: Sendable {
             guard let existing = try HoldingRecord.fetchOne(db, key: id) else {
                 throw WalletRepositoryError.holdingNotFound(id)
             }
+            try Self.unlinkDeletedHolding(id, in: db, now: now)
             try existing.delete(db)
             try LocalKVStore.appendPendingCKDeletes(
                 [PendingCKDelete(recordType: "Holding", recordID: id)],
@@ -125,6 +126,31 @@ public final class WalletRepository: Sendable {
                 now: now
             )
         }
+    }
+
+    /// Remove relationships, never the owned balance or the immutable participation scope.
+    static func unlinkDeletedHolding(_ id: String, in db: Database, now: String) throws {
+        let affected = try EntitlementRecord.fetchAll(db, sql: """
+            SELECT * FROM entitlements WHERE EXISTS (
+                SELECT 1 FROM json_each(linked_holding_ids_json) WHERE value = ?
+            )
+            """, arguments: [id])
+        for var item in affected {
+            try persistMembership(&item, holdingId: id, linked: false, in: db, now: now)
+        }
+    }
+
+    private static func persistMembership(
+        _ item: inout EntitlementRecord, holdingId: String, linked: Bool, in db: Database, now: String
+    ) throws {
+        var members = Set(item.linkedHoldingIds)
+        if linked { members.insert(holdingId) } else { members.remove(holdingId) }
+        let key = "link:" + holdingId
+        item.linkedHoldingIds = members.sorted()
+        item.userFieldTimestamps[key] = FieldClock.next(now, after: item.userFieldTimestamps[key])
+        item.syncDirty = true
+        item.localRevision += 1
+        try item.update(db)
     }
 
     // MARK: - Participations (Deterministic UUIDv5 Scope ID)
@@ -196,22 +222,31 @@ public final class WalletRepository: Sendable {
             offer.syncDirty = true
             offer.localRevision += 1
             try offer.update(db)
-            let plans = try ParticipationRecord.filter(Column("offer_id") == offerId).fetchAll(db)
-            for var rec in plans where rec.trackingEnabled {
-                rec.trackingEnabled = false
-                rec.reminderLevel = .off
-                if let date = ISO8601Timestamp.date(from: now) {
-                    rec.clearUnexecutedPersonalReminders(after: date, now: now)
-                }
-                var stamps = rec.userFieldTimestamps
-                for key in ["tracking_enabled", "reminder_level"] {
-                    stamps[key] = FieldClock.next(now, after: stamps[key])
-                }
-                rec.userFieldTimestamps = stamps
-                rec.localRevision += 1
-                rec.syncDirty = true
-                try rec.update(db)
+            try Self.applyStopIfNeeded(offer, in: db)
+        }
+    }
+
+    /// Parent intent wins across independently arriving campaign and period records.
+    static func applyStopIfNeeded(_ offer: OfferRecord, in db: Database) throws {
+        guard offer.trackedAt == nil, let stoppedAt = offer.userFieldTimestamps["tracked_at"] else { return }
+        let plans = try ParticipationRecord.filter(Column("offer_id") == offer.id).fetchAll(db)
+        for var rec in plans {
+            // A newer explicit rejoin can arrive before its parent. Do not rewrite it
+            // with a synthetic timestamp that would outlive the pending parent update.
+            if FieldClock.key(rec.userFieldTimestamps["explicit_join"]) > FieldClock.key(stoppedAt) { continue }
+            let old = rec
+            rec.trackingEnabled = false
+            rec.reminderLevel = .off
+            if let date = ISO8601Timestamp.date(from: stoppedAt) {
+                rec.clearUnexecutedPersonalReminders(after: date, now: stoppedAt)
             }
+            guard old != rec else { continue }
+            for key in ["tracking_enabled", "reminder_level"] {
+                rec.userFieldTimestamps[key] = FieldClock.next(stoppedAt, after: rec.userFieldTimestamps[key])
+            }
+            rec.localRevision += 1
+            rec.syncDirty = true
+            try rec.update(db)
         }
     }
 
@@ -236,7 +271,7 @@ public final class WalletRepository: Sendable {
             }
             let explicitlyStopped = !rec.trackingEnabled && rec.userFieldTimestamps["tracking_enabled"] != nil
             if explicitlyStopped && isUserAction { throw WriteConflict.inactive }
-            if state == .enrolled && !explicitlyStopped && rec.enrollmentState != .stopped && rec.enrollmentState != .skipped {
+            if state == .enrolled && !rec.trackingEnabled && !explicitlyStopped && rec.enrollmentState != .stopped && rec.enrollmentState != .skipped {
                 rec.trackingEnabled = true
                 if isUserAction { rec.userFieldTimestamps["tracking_enabled"] = FieldClock.next(now, after: rec.userFieldTimestamps["tracking_enabled"]) }
             }
@@ -269,10 +304,21 @@ public final class WalletRepository: Sendable {
                   rec.enrollmentState != .stopped, status != .stopped, !identity.slotKey.isEmpty else {
                 throw WriteConflict.inactive
             }
-            if identity.kind == .timedDrop, let quota = offer.planningRules?.periodQuota,
-               rec.quotaUseIds.count >= quota.count, status != .notEnrolled { throw WriteConflict.inactive }
+            if identity.kind == .timedDrop, let quota = offer.planningRules?.periodQuota, status != .notEnrolled {
+                let periods = try ParticipationRecord.filter(Column("offer_id") == offer.id).fetchAll(db)
+                guard !CalendarPlanner.isQuotaExhausted(for: rec, quota: quota, participations: periods) else {
+                    throw WriteConflict.inactive
+                }
+            }
             let current = rec.occurrenceState(for: identity)
-            guard base.occurrenceState(for: identity) == current else { throw WriteConflict.stale(identity.stateKey) }
+            guard base.occurrenceState(for: identity) == current,
+                  base.userFieldTimestamps["tracking_enabled"] == rec.userFieldTimestamps["tracking_enabled"] else {
+                throw WriteConflict.stale(identity.stateKey)
+            }
+            // A period-level receipt can close a single enrollment even when no slot key changed.
+            if identity.kind == .enrollmentWindow && base.enrollmentState != rec.enrollmentState {
+                throw WriteConflict.stale(identity.stateKey)
+            }
             // Recheck the exact slot against the current terms, without enumerating years of history.
             guard let day = CivilDate(isoString: String(identity.slotKey.prefix(10))),
                   let start = day.addingDays(-1).date(), let end = day.addingDays(2).date(),
@@ -282,7 +328,9 @@ public final class WalletRepository: Sendable {
                 profile: try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID) ?? UserProfileRecord(),
                 from: max(start, instant), to: end, includeInactiveStates: true
             )
-            guard slots.contains(where: { $0.identity == identity && ($0.exactTime ?? end) >= instant }) else {
+            guard let slot = slots.first(where: { $0.identity == identity }),
+                  (slot.exactTime ?? end) >= instant,
+                  slot.effectiveState == .notEnrolled || (status == .notEnrolled && current != nil) else {
                 throw WriteConflict.stale(identity.stateKey)
             }
             rec.setOccurrenceState(status, for: identity, now: FieldClock.next(now, after: current?.updatedAt))
@@ -375,7 +423,10 @@ public final class WalletRepository: Sendable {
         ) { rec in
             if snapshot.isManualOverride || snapshot.origin == .manualMac || snapshot.origin == .manualIphone {
                 guard rec.trackingEnabled, rec.enrollmentState != .stopped else { throw WriteConflict.inactive }
-                guard let base, base.id == rec.id, base.logs == rec.logs else { throw WriteConflict.stale("progress") }
+                guard let base, base.id == rec.id, base.logs == rec.logs,
+                      base.userFieldTimestamps["tracking_enabled"] == rec.userFieldTimestamps["tracking_enabled"] else {
+                    throw WriteConflict.stale("progress")
+                }
             }
             rec.logs = SyncMergeRules.mergeProgressLogs(rec.logs, [snapshot])
             if let sid = snapshot.sourceId {
@@ -431,7 +482,10 @@ public final class WalletRepository: Sendable {
                 id: detID, offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId,
                 syncDirty: true, localRevision: 0, createdAt: now, aiUpdatedAt: now
             )
-            if !explicitJoin, offer.trackedAt == nil, offer.userFieldTimestamps["tracked_at"] != nil {
+            if !explicitJoin, offer.trackedAt == nil, let stoppedAt = offer.userFieldTimestamps["tracked_at"] {
+                guard FieldClock.key(rec.userFieldTimestamps["explicit_join"]) <= FieldClock.key(stoppedAt) else {
+                    throw WriteConflict.stale("tracking")
+                }
                 rec.trackingEnabled = false
                 rec.reminderLevel = .off
             }
@@ -448,6 +502,11 @@ public final class WalletRepository: Sendable {
                     offer.localRevision += 1
                     try offer.update(db)
                 }
+            }
+            if explicitJoin, rec.trackingEnabled, existing?.trackingEnabled != true {
+                let tracking = rec.userFieldTimestamps["tracking_enabled"]
+                let campaign = offer.userFieldTimestamps["tracked_at"]
+                rec.userFieldTimestamps["explicit_join"] = FieldClock.pick(tracking, campaign, at: tracking, campaign)
             }
             if rec != existing {
                 rec.syncDirty = true
@@ -492,7 +551,8 @@ public final class WalletRepository: Sendable {
                     if var existing = try EntitlementRecord.fetchOne(db, key: rec.id)
                         ?? EntitlementRecord.filter(Column("origin_key") == originKey).fetchOne(db) {
                         // Idempotent merge: never overwrite user-edited state/mute/code
-                        existing.logs = SyncMergeRules.mergeEntitlementLogs(existing.logs, rec.logs)
+                        existing.ledger = SyncMergeRules.mergeEntitlementLogs(existing.ledger, rec.ledger)
+                        existing.reconcileVoucherState()
                         existing.attachments = SyncMergeRules.mergeAttachments(existing.attachments, rec.attachments)
                         existing.sourceIds = Array(Set(existing.sourceIds + rec.sourceIds)).sorted()
                         if existing.userFieldTimestamps["expires_at"] == nil, existing.expiresAt == nil {
@@ -529,9 +589,12 @@ public final class WalletRepository: Sendable {
             guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId) else {
                 throw WalletRepositoryError.entitlementNotFound(entitlementId)
             }
-            if rec.logs.contains(where: { $0.mergeKey == entry.mergeKey }) { return rec }
+            if rec.ledger.contains(where: { $0.mergeKey == entry.mergeKey }) { return rec }
             guard rec.deletedAt == nil, rec.state == .available else { throw WriteConflict.inactive }
             guard entry.kind == .use, entry.deltaMinorUnits < 0, entry.deltaMinorUnits != .min, entry.deletedAt == nil else {
+                throw WriteConflict.invalidQuantity
+            }
+            if rec.family == .voucherInstance, entry.unit != .count || entry.deltaMinorUnits != -100 {
                 throw WriteConflict.invalidQuantity
             }
             if isUserAction, rec.family == .allowancePool {
@@ -540,7 +603,7 @@ public final class WalletRepository: Sendable {
                     throw WriteConflict.invalidQuantity
                 }
             }
-            rec.logs = SyncMergeRules.mergeEntitlementLogs(rec.logs, [entry])
+            rec.ledger = SyncMergeRules.mergeEntitlementLogs(rec.ledger, [entry])
             if let sid = entry.sourceId {
                 rec.sourceIds = Array(Set(rec.sourceIds + [sid])).sorted()
             }
@@ -575,12 +638,18 @@ public final class WalletRepository: Sendable {
                   rec.family == .pointsMilesAccount else { throw WriteConflict.inactive }
             guard rec.metadataJSON == base.metadataJSON, rec.buckets == base.buckets,
                   rec.logs == base.logs else { throw WriteConflict.stale("airline") }
+            let observation = FieldClock.next(now, after: rec.airlineMetadata.observationAt ?? rec.airlineMetadata.lastRefreshedAt)
             if var metadata = verifiedMetadata {
+                metadata.observationAt = observation
+                metadata.calibratedAt = rec.airlineMetadata.calibratedAt
+                metadata.redeemableVerifiedAt = rec.airlineMetadata.redeemableVerifiedAt
+                metadata.redeemableBatchesPendingVerification = rec.airlineMetadata.redeemableBatchesPendingVerification
                 metadata.sessionNeedsReauth = false
                 metadata.lastRefreshedAt = now
                 if let redeemableBatches {
                     rec.buckets = rec.buckets.filter { $0.kind != .redeemableExpiry } + redeemableBatches
-                    metadata.redeemableBatchesPendingVerification = false
+                    metadata.redeemableVerifiedAt = observation
+                    metadata.redeemableBatchesPendingVerification = FieldClock.key(metadata.calibratedAt) >= FieldClock.key(observation)
                 }
                 rec.airlineMetadata = metadata
                 if let quantity = availableMiles {
@@ -590,11 +659,12 @@ public final class WalletRepository: Sendable {
                         deltaMinorUnits: quantity.minorUnits, unit: .miles,
                         effectiveAt: now, origin: .airlineAPI, createdAt: now
                     )
-                    rec.logs = SyncMergeRules.mergeEntitlementLogs(rec.logs, [entry])
+                    rec.ledger = SyncMergeRules.mergeEntitlementLogs(rec.ledger, [entry])
                 }
             } else {
                 if rec.airlineMetadata.sessionNeedsReauth { return rec }
                 rec.airlineMetadata.sessionNeedsReauth = true
+                rec.airlineMetadata.observationAt = observation
             }
             rec.systemUpdatedAt = FieldClock.next(now, after: rec.systemUpdatedAt)
             rec.localRevision += 1
@@ -633,6 +703,7 @@ public final class WalletRepository: Sendable {
                 rec.sourceIds = Array(Set(rec.sourceIds + [sid])).sorted()
             }
             if (isUserCalibration || checkpoint.kind == .calibration) && rec.family == .pointsMilesAccount {
+                rec.airlineMetadata.calibratedAt = FieldClock.next(now, after: rec.airlineMetadata.calibratedAt)
                 rec.airlineMetadata.redeemableBatchesPendingVerification = true
             }
             rec.systemUpdatedAt = FieldClock.next(now, after: rec.systemUpdatedAt)
@@ -653,15 +724,15 @@ public final class WalletRepository: Sendable {
             guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId) else {
                 throw WalletRepositoryError.entitlementNotFound(entitlementId)
             }
-            var logs = rec.logs
+            var logs = rec.ledger
             guard let idx = logs.firstIndex(where: { $0.id == logId && $0.deletedAt == nil }) else { return rec }
             logs[idx].deletedAt = now
-            if logs[idx].kind == .use, rec.family == .voucherInstance, rec.state == .used,
-               !logs.contains(where: { $0.kind == .use && $0.deletedAt == nil }) {
-                rec.state = .available
+            rec.ledger = logs
+            let previous = rec.state
+            rec.reconcileVoucherState()
+            if rec.state != previous {
                 rec.userFieldTimestamps["state"] = FieldClock.next(now, after: rec.userFieldTimestamps["state"])
             }
-            rec.logs = logs
             rec.syncDirty = true
             rec.localRevision += 1
             try rec.update(db)
@@ -677,19 +748,10 @@ public final class WalletRepository: Sendable {
             guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId), rec.deletedAt == nil else {
                 throw WriteConflict.inactive
             }
-            var members = Set(rec.linkedHoldingIds)
             if linked {
                 guard try HoldingRecord.fetchOne(db, key: holdingId)?.active == true else { throw WriteConflict.inactive }
-                members.insert(holdingId)
-            } else {
-                members.remove(holdingId)
             }
-            let key = "link:" + holdingId
-            rec.linkedHoldingIds = members.sorted()
-            rec.userFieldTimestamps[key] = FieldClock.next(now, after: rec.userFieldTimestamps[key])
-            rec.syncDirty = true
-            rec.localRevision += 1
-            try rec.update(db)
+            try Self.persistMembership(&rec, holdingId: holdingId, linked: linked, in: db, now: now)
             return rec
         }
     }
@@ -731,13 +793,7 @@ public final class WalletRepository: Sendable {
             rec.localRevision += 1
             try rec.update(db)
 
-            if queueRemoteUpload {
-                var pending = try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
-                if !pending.contains(attachment.filename) {
-                    pending.append(attachment.filename)
-                    try LocalKVStore.writeCodable(pending, key: LocalKVKey.pendingAssetUploads, in: db, now: now)
-                }
-            }
+            if queueRemoteUpload { try LocalKVStore.queueAssets([attachment], in: db, now: now) }
             return rec
         }
     }
