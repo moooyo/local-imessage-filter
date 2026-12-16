@@ -103,7 +103,7 @@ public final class PipelineOrchestrator: Sendable {
                 }
                 let combinedEntries = EntryNormalizer.mergeAndSort(posterEntries + textEntries)
 
-                let existingOffers = try offerRepo.fetchActiveOffers()
+                let existingOffers = cards.isEmpty ? [] : try offerRepo.fetchActiveOffers()
                 var plans: [OfferRepository.DiscoveryPlan] = []
                 for card in cards {
                     let created = offerRepo.discoveryDraft(
@@ -174,7 +174,7 @@ public final class PipelineOrchestrator: Sendable {
                     let facts = try await queue.enqueue(priority: priority) { [transport] in
                         try await FactAndExtractCodec.runFactRead(source: source, transport: transport)
                     }
-                    let activeOffers = try offerRepo.fetchActiveOffers()
+                    let activeOffers = facts.contains { !$0.category.isPoolReceipt } ? try offerRepo.fetchActiveOffers() : []
                     for fact in facts {
                         let (applied, queued) = try await applyValidatedFact(
                             fact,
@@ -275,52 +275,7 @@ public final class PipelineOrchestrator: Sendable {
         activeOffers: [OfferRecord],
         priority: InferencePriority
     ) async throws -> (applied: Bool, queued: Bool) {
-        var matchedOfferIDs: [String] = []
-        var targetOffer: OfferRecord?
-        var existingPart: ParticipationRecord?
-
-        // Resolve campaign attribution when fact references a campaign or community report
-        let needsOfferMatch = [.enrollment, .progress, .achievement, .awardPromised, .claimUnlocked, .awardDelivered, .communityReport].contains(fact.category)
-        if needsOfferMatch {
-            let candTarget = CandidateTarget(
-                issuer: fact.issuer,
-                title: fact.campaignName ?? "",
-                text: fact.summary,
-                receivedAt: source.receivedAt,
-                sourceId: source.id
-            )
-            let pool = HardCandidateFilter.selectCandidates(for: candTarget, from: activeOffers, mode: .factAttribution)
-            if !pool.isEmpty {
-                let matchCands = pool.map {
-                    MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
-                }
-                let chosen = try await queue.enqueue(priority: priority) { [transport] in
-                    try await MatchCodec.match(
-                        targetKind: fact.category.rawValue,
-                        sourceKind: source.kind,
-                        receivedAt: source.receivedAt,
-                        targetText: "\(fact.issuer) \(fact.campaignName ?? "") \(fact.summary)",
-                        candidates: matchCands,
-                        transport: transport
-                    )
-                }
-                if let chosen {
-                    matchedOfferIDs = [chosen]
-                    targetOffer = pool.first(where: { $0.id == chosen })
-                } else if pool.count >= 2 && (fact.campaignName?.isEmpty == false) {
-                    // Explicit campaign receipt abstained among >=2 plausible offers -> route to PendingFactItem!
-                    matchedOfferIDs = pool.map(\.id)
-                }
-            }
-        }
-
-        if let oid = matchedOfferIDs.first, matchedOfferIDs.count == 1 {
-            let period = fact.period ?? ISO8601Timestamp.civilDate(from: source.receivedAt, timeZoneIdentifier: source.sourceTimezone)
-                .map { String(format: "%04d-%02d", $0.year, $0.month) } ?? "one_time"
-            existingPart = try walletRepo.fetchParticipation(offerId: oid, periodKey: period)
-        }
-
-        if fact.category == .usage || fact.category == .balanceCheckpoint {
+        if fact.category.isPoolReceipt {
             let outcome = try sourceRepo.receipts.ingestEntitlementReceipt(fact, sourceId: source.id)
             switch outcome {
             case .applied:
@@ -332,12 +287,45 @@ public final class PipelineOrchestrator: Sendable {
             }
         }
 
+        var matchedOfferIDs: [String] = []
+        var targetOffer: OfferRecord?
+
+        let candTarget = CandidateTarget(
+            issuer: fact.issuer,
+            title: fact.campaignName ?? "",
+            text: fact.summary,
+            receivedAt: source.receivedAt,
+            sourceId: source.id
+        )
+        let pool = HardCandidateFilter.selectCandidates(for: candTarget, from: activeOffers, mode: .factAttribution)
+        if !pool.isEmpty {
+            let matchCands = pool.map {
+                MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
+            }
+            let chosen = try await queue.enqueue(priority: priority) { [transport] in
+                try await MatchCodec.match(
+                    targetKind: fact.category.rawValue,
+                    sourceKind: source.kind,
+                    receivedAt: source.receivedAt,
+                    targetText: "\(fact.issuer) \(fact.campaignName ?? "") \(fact.summary)",
+                    candidates: matchCands,
+                    transport: transport
+                )
+            }
+            if let chosen {
+                matchedOfferIDs = [chosen]
+                targetOffer = pool.first(where: { $0.id == chosen })
+            } else if pool.count >= 2 && (fact.campaignName?.isEmpty == false) {
+                // Explicit campaign receipt abstained among >=2 plausible offers -> route to PendingFactItem!
+                matchedOfferIDs = pool.map(\.id)
+            }
+        }
+
         let decision = EvidenceGuard.validateFact(
             fact,
             source: source,
             matchedOfferIds: matchedOfferIDs,
-            targetOffer: targetOffer,
-            existingParticipation: existingPart
+            targetOffer: targetOffer
         )
 
         switch decision {
@@ -357,7 +345,7 @@ public final class PipelineOrchestrator: Sendable {
             return (true, false)
 
         case .recordProgress(let offerId, let periodKey, let snapshot):
-            _ = try walletRepo.recordProgressSnapshot(offerId: offerId, periodKey: periodKey, snapshot: snapshot)
+            _ = try walletRepo.recordOfficialProgress(offerId: offerId, periodKey: periodKey, snapshot: snapshot)
             return (true, false)
 
         case .grantEntitlements(let records):

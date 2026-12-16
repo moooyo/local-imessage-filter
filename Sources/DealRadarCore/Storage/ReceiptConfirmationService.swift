@@ -6,7 +6,7 @@ import GRDB
 public extension PendingFactItem {
     /// True when this pending item represents an ambiguous allowance-pool usage or balance-checkpoint receipt.
     var isAmbiguousEntitlementPoolReceipt: Bool {
-        fact.category == .usage || fact.category == .balanceCheckpoint
+        fact.category.isPoolReceipt
     }
 }
 
@@ -163,7 +163,7 @@ public final class ReceiptConfirmationService: Sendable {
             guard var source = try SourceRecord.fetchOne(db, key: sourceId) else {
                 throw ReceiptConfirmationError.sourceNotFound(sourceId)
             }
-            guard fact.category == .usage || fact.category == .balanceCheckpoint else {
+            guard fact.category.isPoolReceipt else {
                 throw ReceiptConfirmationError.unsupportedFactCategory(fact.category)
             }
 

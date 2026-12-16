@@ -194,7 +194,6 @@ public enum EvidenceGuard {
         source: SourceRecord,
         matchedOfferIds: [String] = [],
         targetOffer: OfferRecord? = nil,
-        existingParticipation: ParticipationRecord? = nil,
         candidateEntitlements: [EntitlementRecord]? = nil,
         holdings: [HoldingRecord] = []
     ) -> GuardedFactDecision {
@@ -268,9 +267,6 @@ public enum EvidenceGuard {
             guard let offerId = sortedOfferIds.first ?? targetOffer?.id else {
                 return .rejected(reason: "no_matched_campaign_offer")
             }
-            if let existing = existingParticipation, existing.enrollmentState == .stopped {
-                return .rejected(reason: "explicitly_stopped_participation")
-            }
 
             let sourceDate = ISO8601Timestamp.civilDate(from: source.receivedAt, timeZoneIdentifier: source.sourceTimezone)
             let clampedCutoff = clampFutureCutoff(rawCutoff: item.cutoffDate, receivedDate: sourceDate)
@@ -296,7 +292,6 @@ public enum EvidenceGuard {
                 isRemainingGap: isGap,
                 isAchieved: isAchieved,
                 cutoffDate: clampedCutoff,
-                isManualOverride: false,
                 origin: .official,
                 sourceId: source.id,
                 sourceBlock: anchor,

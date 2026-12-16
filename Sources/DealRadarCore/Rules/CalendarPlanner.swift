@@ -163,7 +163,7 @@ public enum CalendarPlanner {
             includeInactiveStates: true
         )
         for occ in occurrences where occ.localDate >= startCivil && occ.localDate <= endCivil {
-            guard occ.effectiveState != .skipped && occ.effectiveState != .stopped else { continue }
+            guard occ.effectiveState != .skipped else { continue }
             events.append(
                 CalendarEvent(
                     identity: .trackedOccurrence(occ.identity),

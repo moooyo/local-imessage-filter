@@ -367,7 +367,6 @@ struct DealRadarCoreKernelTests {
             label: "已消费 ¥2,400",
             value: ScaledQuantity(minorUnits: 240_000, unit: .cny),
             cutoffDate: CivilDate(year: 2026, month: 12, day: 14),
-            isManualOverride: true,
             origin: .manualIphone,
             createdAt: "2026-12-14T18:00:00Z"
         )
@@ -375,7 +374,6 @@ struct DealRadarCoreKernelTests {
             label: "截至12月12日已消费 ¥1,800",
             value: ScaledQuantity(minorUnits: 180_000, unit: .cny),
             cutoffDate: CivilDate(year: 2026, month: 12, day: 12),
-            isManualOverride: false,
             origin: .official,
             createdAt: "2026-12-15T09:00:00Z" // Arrived later, older cutoff!
         )
@@ -384,7 +382,6 @@ struct DealRadarCoreKernelTests {
             value: ScaledQuantity(minorUnits: 60_000, unit: .cny),
             isRemainingGap: true,
             cutoffDate: nil,
-            isManualOverride: false,
             origin: .official,
             createdAt: "2026-12-16T09:00:00Z" // Undated!
         )
@@ -398,7 +395,6 @@ struct DealRadarCoreKernelTests {
             value: nil,
             isAchieved: true,
             cutoffDate: CivilDate(year: 2026, month: 12, day: 16),
-            isManualOverride: false,
             origin: .official,
             createdAt: "2026-12-16T12:00:00Z"
         )

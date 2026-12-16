@@ -57,7 +57,7 @@ struct SyncDeliveryTests {
         let offers = OfferRepository(container: db)
         let row = try offers.insertOffer(.init(issuer: "Bank", title: "X", benefit: "1", category: .taskCampaign))
         let ref = AttachmentRef(sha256: "missing", ext: "jpg", role: .manualPhoto)
-        try offers.attachMedia(offerId: row.id, attachment: ref, queueRemoteUpload: true)
+        try offers.attachMedia(offerId: row.id, attachment: ref)
         let id = CKRecord.ID(recordName: "att:missing", zoneID: CloudKitRecordCodec.zoneID)
         do {
             try await engine.runSyncCycle(enqueue: {}, send: { _ = engine.buildCKRecord(for: id) }, fetch: {})

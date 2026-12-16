@@ -193,10 +193,6 @@ public final class WalletRepository: Sendable {
             explicitJoin: true
         ) { rec in
             guard !rec.trackingEnabled else { return }
-            if rec.enrollmentState == .stopped {
-                rec.enrollmentState = .notEnrolled
-                rec.userFieldTimestamps["enrollment_state"] = FieldClock.next(now, after: rec.userFieldTimestamps["enrollment_state"])
-            }
             rec.trackingEnabled = true
             rec.reminderLevel = reminderLevel
             var ts = rec.userFieldTimestamps
@@ -252,7 +248,7 @@ public final class WalletRepository: Sendable {
     ) throws -> ParticipationRecord {
         try upsertParticipation(offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId, now: now) { rec in
             var ts = rec.userFieldTimestamps
-            guard state != .stopped, rec.trackingEnabled || ts["tracking_enabled"] == nil else {
+            guard rec.trackingEnabled || ts["tracking_enabled"] == nil else {
                 throw WriteConflict.inactive
             }
             if state == .enrolled && !rec.trackingEnabled {
@@ -273,7 +269,7 @@ public final class WalletRepository: Sendable {
     ) throws -> ParticipationRecord {
         try upsertParticipation(offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId, now: now) { rec in
             rec.sourceIds = Array(Set(rec.sourceIds + [sourceId])).sorted()
-            if rec.enrollmentState != .stopped && rec.enrollmentState != .skipped {
+            if rec.enrollmentState != .skipped {
                 rec.enrollmentState = .enrolled
                 if rec.userFieldTimestamps["tracking_enabled"] == nil { rec.trackingEnabled = true }
             }
@@ -291,7 +287,7 @@ public final class WalletRepository: Sendable {
                   var rec = try ParticipationRecord.fetchOne(db, key: identity.participationID),
                   rec.offerId == offer.id, rec.periodKey == identity.periodKey else { throw WriteConflict.inactive }
             guard rec.trackingEnabled, rec.id == identity.participationID, rec.id == base.id,
-                  rec.enrollmentState != .stopped, status != .stopped, !identity.slotKey.isEmpty else {
+                  !identity.slotKey.isEmpty else {
                 throw WriteConflict.inactive
             }
             if identity.kind == .timedDrop, let quota = offer.planningRules?.periodQuota, status != .notEnrolled {
@@ -397,33 +393,52 @@ public final class WalletRepository: Sendable {
     }
 
     @discardableResult
-    public func recordProgressSnapshot(
-        offerId: String,
-        periodKey: String,
-        subjectHoldingId: String? = nil,
-        snapshot: ProgressSnapshot,
-        basedOn base: ParticipationRecord? = nil,
+    public func recordManualProgress(
+        _ snapshot: ProgressSnapshot,
+        basedOn base: ParticipationRecord,
         now: String = ISO8601Timestamp.string()
     ) throws -> ParticipationRecord {
-        try upsertParticipation(
-            offerId: offerId,
-            periodKey: periodKey,
-            subjectHoldingId: subjectHoldingId,
+        guard snapshot.origin.isUserConfirmed, snapshot.deletedAt == nil else {
+            throw WriteConflict.invalidQuantity
+        }
+        return try upsertParticipation(
+            offerId: base.offerId,
+            periodKey: base.periodKey,
+            subjectHoldingId: base.subjectHoldingId,
             now: now
         ) { rec in
-            if snapshot.isManualOverride || snapshot.origin == .manualMac || snapshot.origin == .manualIphone {
-                guard rec.trackingEnabled, rec.enrollmentState != .stopped else { throw WriteConflict.inactive }
-                guard let base, base.id == rec.id, base.logs == rec.logs,
-                      base.userFieldTimestamps["tracking_enabled"] == rec.userFieldTimestamps["tracking_enabled"] else {
-                    throw WriteConflict.stale("progress")
-                }
+            guard rec.trackingEnabled else { throw WriteConflict.inactive }
+            guard base.id == rec.id, base.logs == rec.logs,
+                  base.userFieldTimestamps["tracking_enabled"] == rec.userFieldTimestamps["tracking_enabled"] else {
+                throw WriteConflict.stale("progress")
             }
             rec.logs = SyncMergeRules.mergeProgressLogs(rec.logs, [snapshot])
             if let sid = snapshot.sourceId {
                 rec.sourceIds = Array(Set(rec.sourceIds + [sid])).sorted()
             }
-            if !snapshot.isManualOverride {
-                rec.aiUpdatedAt = now
+        }
+    }
+
+    @discardableResult
+    public func recordOfficialProgress(
+        offerId: String,
+        periodKey: String,
+        subjectHoldingId: String? = nil,
+        snapshot: ProgressSnapshot,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> ParticipationRecord {
+        guard snapshot.origin == .official, snapshot.deletedAt == nil else {
+            throw WriteConflict.invalidQuantity
+        }
+        return try upsertParticipation(
+            offerId: offerId,
+            periodKey: periodKey,
+            subjectHoldingId: subjectHoldingId,
+            now: now
+        ) { rec in
+            rec.logs = SyncMergeRules.mergeProgressLogs(rec.logs, [snapshot])
+            if let sid = snapshot.sourceId {
+                rec.sourceIds = Array(Set(rec.sourceIds + [sid])).sorted()
             }
         }
     }
@@ -533,6 +548,7 @@ public final class WalletRepository: Sendable {
     ) throws -> [EntitlementRecord] {
         try db.write { db in
             var result: [EntitlementRecord] = []
+            try LocalKVStore.queueAssets(records.flatMap(\.attachments), in: db, now: now)
             for raw in records {
                 var rec = raw
                 rec.canonicalIssuer = IssuerRegistry.canonicalName(for: rec.issuer)
@@ -747,6 +763,7 @@ public final class WalletRepository: Sendable {
             guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId) else {
                 throw WalletRepositoryError.entitlementNotFound(entitlementId)
             }
+            guard rec.deletedAt == nil else { throw WriteConflict.inactive }
             rec.muted = muted
             var ts = rec.userFieldTimestamps
             ts["muted"] = FieldClock.next(now, after: ts["muted"])
@@ -762,19 +779,21 @@ public final class WalletRepository: Sendable {
     public func attachEntitlementMedia(
         entitlementId: String,
         attachment: AttachmentRef,
-        queueRemoteUpload: Bool = false,
         now: String = ISO8601Timestamp.string()
     ) throws -> EntitlementRecord {
         try db.write { db in
             guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId) else {
                 throw WalletRepositoryError.entitlementNotFound(entitlementId)
             }
-            rec.attachments = SyncMergeRules.mergeAttachments(rec.attachments, [attachment])
+            guard rec.deletedAt == nil else { throw WriteConflict.inactive }
+            let merged = SyncMergeRules.mergeAttachments(rec.attachments, [attachment])
+            guard merged != rec.attachments else { return rec }
+            rec.attachments = merged
             rec.syncDirty = true
             rec.localRevision += 1
             try rec.update(db)
 
-            if queueRemoteUpload { try LocalKVStore.queueAssets([attachment], in: db, now: now) }
+            try LocalKVStore.queueAssets([attachment], in: db, now: now)
             return rec
         }
     }

@@ -11,12 +11,12 @@ public enum WriteConflict: Error, Equatable, Sendable {
 /// from separate devices may still tie; resolve those by canonical field bytes.
 enum FieldClock {
     static func next(_ now: String, after previous: String?) -> String {
-        guard let previous, let prior = ISO8601Timestamp.date(from: previous),
-              let date = ISO8601Timestamp.date(from: now), date <= prior else { return now }
+        guard let previous, key(now) <= key(previous),
+              let prior = ISO8601Timestamp.date(from: previous), ISO8601Timestamp.date(from: now) != nil else { return now }
         return ISO8601Timestamp.string(from: prior.addingTimeInterval(0.001))
     }
 
-    // The common UTC wire forms need no date formatter. Normalize offset inputs as instants.
+    // The common UTC wire forms need no date formatter. Normalize offset and variable-fraction inputs as instants.
     static func key(_ stamp: String?) -> String {
         guard let stamp else { return "" }
         if stamp.hasSuffix("Z") {
@@ -29,8 +29,34 @@ enum FieldClock {
 
     static func pick<T: Encodable & Equatable>(_ a: T, _ b: T, at left: String?, _ right: String?) -> T {
         if a == b { return a }
-        if key(left) != key(right) { return key(right) > key(left) ? b : a }
+        let l = key(left), r = key(right)
+        if l != r { return r > l ? b : a }
         return CoreJSON.encode(a).utf8.lexicographicallyPrecedes(CoreJSON.encode(b).utf8) ? b : a
+    }
+
+    static func earliest(_ a: String, _ b: String) -> String {
+        if a == b { return a }
+        let l = key(a), r = key(b)
+        if l != r { return l < r ? a : b }
+        return a.utf8.lexicographicallyPrecedes(b.utf8) ? a : b
+    }
+
+    static func earliest<S: Sequence>(_ stamps: S) -> String? where S.Element == String {
+        stamps.reduce(nil) { current, next in
+            current.map { earliest($0, next) } ?? next
+        }
+    }
+
+    static func latest(_ a: String, _ b: String) -> String {
+        pick(a, b, at: a, b)
+    }
+
+    static func latest(_ a: String?, _ b: String?) -> String? {
+        switch (a, b) {
+        case (nil, nil): return nil
+        case (let x?, nil), (nil, let x?): return x
+        case (let x?, let y?): return latest(x, y)
+        }
     }
 }
 

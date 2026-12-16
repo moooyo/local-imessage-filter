@@ -549,7 +549,7 @@ public enum SyntheticWorkspaceFixtures {
             state: .enrolled,
             now: "2026-12-15T03:01:00Z"
         )
-        try walletRepo.recordProgressSnapshot(
+        try walletRepo.recordOfficialProgress(
             offerId: OfferID.coffee,
             periodKey: "2026-12",
             subjectHoldingId: HoldingID.ccbDragon,
@@ -578,7 +578,7 @@ public enum SyntheticWorkspaceFixtures {
             state: .enrolled,
             now: "2026-12-17T04:01:00Z"
         )
-        let tripAfterOfficial = try walletRepo.recordProgressSnapshot(
+        let tripAfterOfficial = try walletRepo.recordOfficialProgress(
             offerId: OfferID.trip,
             periodKey: "2026-12",
             subjectHoldingId: HoldingID.cmbClassic,
@@ -592,16 +592,12 @@ public enum SyntheticWorkspaceFixtures {
             ),
             now: "2026-12-12T10:00:00Z"
         )
-        try walletRepo.recordProgressSnapshot(
-            offerId: OfferID.trip,
-            periodKey: "2026-12",
-            subjectHoldingId: HoldingID.cmbClassic,
-            snapshot: ProgressSnapshot(
+        try walletRepo.recordManualProgress(
+            ProgressSnapshot(
                 id: "prog-trip-manual-2",
                 label: "手动记录 · 已完成 2 / 5 笔",
                 value: ScaledQuantity(minorUnits: 200, unit: .count),
                 cutoffDate: CivilDate(year: 2026, month: 12, day: 17),
-                isManualOverride: true,
                 origin: .manualMac,
                 createdAt: "2026-12-17T14:20:00Z"
             ),

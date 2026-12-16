@@ -1,20 +1,6 @@
 import Foundation
 import GRDB
 
-public struct ProposedFieldDiff: Equatable, Hashable, Sendable {
-    public let fieldKey: String
-    public let currentValue: String?
-    public let proposedValue: String?
-    public let isProtected: Bool
-
-    public init(fieldKey: String, currentValue: String?, proposedValue: String?, isProtected: Bool) {
-        self.fieldKey = fieldKey
-        self.currentValue = currentValue
-        self.proposedValue = proposedValue
-        self.isProtected = isProtected
-    }
-}
-
 public enum SourceRepositoryError: Error, Equatable, Sendable {
     case sourceNotFound(String)
     case pendingFactNotFound(String)
@@ -22,8 +8,7 @@ public enum SourceRepositoryError: Error, Equatable, Sendable {
 }
 
 /// Manages Mac-local `sources` dual-lane queue, atomic stream cursors in `local_kv`,
-/// bounded `.icloud` attachment retries (max 2), ambiguous `pending_facts_json` confirmation flow,
-/// and dry-run diff previews for reanalysis & Mac import.
+/// bounded `.icloud` attachment retries (max 2) and ambiguous `pending_facts_json` confirmation flow.
 public final class SourceRepository: Sendable {
     public static let maxAttachmentRetryAttempts = 2
 
@@ -232,35 +217,5 @@ public final class SourceRepository: Sendable {
             try src.update(db)
             return removed
         }
-    }
-
-    // MARK: - Shared Dry-Run Diff Preview (D3 Reanalysis & Mac Import)
-
-    public static func previewProposedDiff(
-        existing: OfferRecord,
-        proposed: DiscoverCard
-    ) -> [ProposedFieldDiff] {
-        var diffs: [ProposedFieldDiff] = []
-        let checks: [(String, String?, String?)] = [
-            ("issuer", existing.issuer, proposed.issuer),
-            ("title", existing.title, proposed.title),
-            ("benefit", existing.benefit, proposed.benefit),
-            ("category", existing.category.rawValue, proposed.category.rawValue),
-            ("audience", existing.audience.rawValue, proposed.audience.rawValue),
-            ("cadence", existing.cadence, proposed.cadence),
-            ("deadline", existing.deadline, proposed.deadline),
-            ("path", existing.path, proposed.path),
-        ]
-        for (key, cur, prop) in checks where cur != prop {
-            diffs.append(
-                ProposedFieldDiff(
-                    fieldKey: key,
-                    currentValue: cur,
-                    proposedValue: prop,
-                    isProtected: existing.isFieldProtected(key)
-                )
-            )
-        }
-        return diffs
     }
 }

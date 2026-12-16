@@ -78,6 +78,7 @@ public enum CloudKitRecordCodec {
         r["issuer"] = offer.issuer as CKRecordValue
         r["canonical_issuer"] = offer.canonicalIssuer as CKRecordValue
         r["entity_keys_json"] = offer.entityKeysJSON as CKRecordValue
+        r["provider_keys_json"] = offer.providerKeysJSON as CKRecordValue
         r["title"] = offer.title as CKRecordValue
         r["benefit"] = offer.benefit as CKRecordValue
         r["category"] = offer.category.rawValue as CKRecordValue
@@ -144,6 +145,7 @@ public enum CloudKitRecordCodec {
             aiUpdatedAt: (r["ai_updated_at"] as? String) ?? now
         )
         rec.entityKeysJSON = (r["entity_keys_json"] as? String) ?? "[]"
+        rec.providerKeysJSON = (r["provider_keys_json"] as? String) ?? "[]"
         rec.fitJSON = r["fit_json"] as? String
         rec.planningJSON = r["planning_json"] as? String
         rec.entriesJSON = (r["entries_json"] as? String) ?? "[]"

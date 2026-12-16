@@ -25,75 +25,45 @@ public enum EntryNormalizer {
         return comps.string ?? trimmed
     }
 
-    public static func normalizedKey(for entry: OfferEntry) -> String {
-        switch entry.kind {
-        case .url:
-            return "url::\(normalizeURL(entry.value))"
-        case .passphrase:
-            return "pass::\(entry.value.trimmingCharacters(in: .whitespacesAndNewlines))"
+    /// Group only by the normalized destination. Rank distinct original contributions
+    /// without flattening their metadata into a synthetic source on every merge.
+    public static func mergeAndSort(_ entries: [OfferEntry]) -> [OfferEntry] {
+        struct Destination: Hashable {
+            let kind: EntryKind
+            let value: String
+        }
+        var groups: [Destination: Set<OfferEntry.SourceAttribution>] = [:]
+        for entry in entries {
+            let value = entry.kind == .url ? normalizeURL(entry.value) : entry.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else { continue }
+            groups[Destination(kind: entry.kind, value: value), default: []].formUnion(entry.attributions)
+        }
+        return groups.compactMap { destination, contributions in
+            OfferEntry(kind: destination.kind, value: destination.value, ranked: contributions.sorted(by: preferred))
+        }.sorted { lhs, rhs in
+            let lp = purposePriority(lhs.purpose), rp = purposePriority(rhs.purpose)
+            if lp != rp { return lp < rp }
+            if lhs.fromPoster != rhs.fromPoster { return lhs.fromPoster }
+            if lhs.value != rhs.value { return lhs.value < rhs.value }
+            return lhs.kind.rawValue < rhs.kind.rawValue
         }
     }
 
-    /// Merges and deduplicates entries across text links and Vision-decoded poster QR codes.
-    /// Identical URLs merge into a single row with `fromPoster = true` when corroborated by a poster QR,
-    /// retaining the highest-priority purpose and any OpenGraph preview metadata.
-    public static func mergeAndSort(_ entries: [OfferEntry]) -> [OfferEntry] {
-        var mergedByKey: [String: OfferEntry] = [:]
-        var order: [String] = []
-
-        for rawEntry in entries {
-            let normalizedValue: String
-            switch rawEntry.kind {
-            case .url:
-                normalizedValue = normalizeURL(rawEntry.value)
-            case .passphrase:
-                normalizedValue = rawEntry.value.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            guard !normalizedValue.isEmpty else { continue }
-            let clean = OfferEntry(
-                label: rawEntry.label,
-                kind: rawEntry.kind,
-                value: normalizedValue,
-                purpose: rawEntry.purpose,
-                fromPoster: rawEntry.fromPoster,
-                sourceId: rawEntry.sourceId,
-                previewTitle: rawEntry.previewTitle,
-                previewDescription: rawEntry.previewDescription,
-                previewImageHash: rawEntry.previewImageHash
-            )
-            let key = normalizedKey(for: clean)
-            if let existing = mergedByKey[key] {
-                let bestPurpose = purposePriority(clean.purpose) < purposePriority(existing.purpose)
-                    ? clean.purpose
-                    : existing.purpose
-                let bestLabel = (bestPurpose == clean.purpose && !clean.label.isEmpty)
-                    ? clean.label
-                    : existing.label
-                mergedByKey[key] = OfferEntry(
-                    label: bestLabel,
-                    kind: existing.kind,
-                    value: existing.value,
-                    purpose: bestPurpose,
-                    fromPoster: existing.fromPoster || clean.fromPoster,
-                    sourceId: existing.sourceId ?? clean.sourceId,
-                    previewTitle: existing.previewTitle ?? clean.previewTitle,
-                    previewDescription: existing.previewDescription ?? clean.previewDescription,
-                    previewImageHash: existing.previewImageHash ?? clean.previewImageHash
-                )
-            } else {
-                mergedByKey[key] = clean
-                order.append(key)
+    private static func preferred(_ lhs: OfferEntry.SourceAttribution, _ rhs: OfferEntry.SourceAttribution) -> Bool {
+        let lp = purposePriority(lhs.purpose), rp = purposePriority(rhs.purpose)
+        if lp != rp { return lp < rp }
+        if lhs.purpose != rhs.purpose { return lhs.purpose.rawValue < rhs.purpose.rawValue }
+        if lhs.fromPoster != rhs.fromPoster { return lhs.fromPoster }
+        if lhs.label.isEmpty != rhs.label.isEmpty { return !lhs.label.isEmpty }
+        if lhs.label != rhs.label { return lhs.label.utf8.lexicographicallyPrecedes(rhs.label.utf8) }
+        if lhs.sourceId != rhs.sourceId {
+            switch (lhs.sourceId, rhs.sourceId) {
+            case (let a?, let b?): return a < b
+            case (_?, nil): return true
+            case (nil, _): return false
             }
         }
-
-        let unique = order.compactMap { mergedByKey[$0] }
-        return unique.sorted { lhs, rhs in
-            let lp = purposePriority(lhs.purpose)
-            let rp = purposePriority(rhs.purpose)
-            if lp != rp { return lp < rp }
-            if lhs.fromPoster != rhs.fromPoster { return lhs.fromPoster && !rhs.fromPoster }
-            return lhs.value < rhs.value
-        }
+        return CoreJSON.encode(lhs).utf8.lexicographicallyPrecedes(CoreJSON.encode(rhs).utf8)
     }
 
     private static func purposePriority(_ purpose: QRPurpose) -> Int {
