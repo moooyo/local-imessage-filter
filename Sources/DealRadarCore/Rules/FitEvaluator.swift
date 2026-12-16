@@ -16,7 +16,7 @@ public enum FitEvaluator {
     public static func evaluate(
         predicate: FitPredicate, holdings: [HoldingRecord], catalogInitialized: Bool
     ) -> FitStatus {
-        let cards = holdings.filter { $0.active && ($0.kind == .card || $0.kind == .account) }
+        let cards = holdings.filter { $0.active && $0.kind != .region }
         let unknown = predicate.hasUnmodeledCondition || !predicate.unknownNotes.isEmpty
         if predicate.clauses.isEmpty && predicate.exclusions.isEmpty { return unknown ? .pending : .eligible }
         let clauses = predicate.clauses.isEmpty ? [SingleCardClause()] : predicate.clauses

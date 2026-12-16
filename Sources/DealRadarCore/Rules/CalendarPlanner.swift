@@ -1,8 +1,27 @@
 import Foundation
 
-enum ParsedDeadline: Equatable {
+public enum ParsedDeadline: Equatable, Hashable, Sendable {
     case timed(Date)
     case dateOnly(CivilDate)
+}
+
+/// Event sources included in `CalendarPlanner.planCalendarEvents`.
+public struct CalendarEventOptions: OptionSet, Hashable, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+
+    public static let trackedOccurrences = Self(rawValue: 1 << 0)
+    public static let walletExpiries = Self(rawValue: 1 << 1)
+    public static let airlineValidity = Self(rawValue: 1 << 2)
+    public static let personalReminders = Self(rawValue: 1 << 3)
+    public static let campaignDeadlines = Self(rawValue: 1 << 4)
+
+    /// Default unified projection preserving historical behavior.
+    public static let `default`: Self = [.trackedOccurrences, .walletExpiries, .airlineValidity]
+    /// Tracking-space calendar: tracked occurrences, distinct campaign deadlines, and active personal reminders.
+    public static let trackingWorkspace: Self = [.trackedOccurrences, .campaignDeadlines, .personalReminders]
+    /// All calendar sources combined.
+    public static let all: Self = [.trackedOccurrences, .walletExpiries, .airlineValidity, .personalReminders, .campaignDeadlines]
 }
 
 struct ProjectedWalletEvent: Equatable {
@@ -113,7 +132,8 @@ public enum CalendarPlanner {
         profile: UserProfileRecord = UserProfileRecord(),
         year: Int,
         month: Int,
-        localTimeZone: TimeZone = .current
+        localTimeZone: TimeZone = .current,
+        options: CalendarEventOptions = .default
     ) -> [CalendarEvent] {
         guard let range = monthBounds(year: year, month: month) else { return [] }
         return planCalendarEvents(
@@ -124,7 +144,8 @@ public enum CalendarPlanner {
             profile: profile,
             from: range.start,
             to: range.end,
-            localTimeZone: localTimeZone
+            localTimeZone: localTimeZone,
+            options: options
         )
     }
 
@@ -136,7 +157,8 @@ public enum CalendarPlanner {
         profile: UserProfileRecord = UserProfileRecord(),
         from startCivil: CivilDate,
         to endCivil: CivilDate,
-        localTimeZone: TimeZone = .current
+        localTimeZone: TimeZone = .current,
+        options: CalendarEventOptions = .default
     ) -> [CalendarEvent] {
         guard startCivil <= endCivil,
               let rawStart = startCivil.date(in: localTimeZone.identifier, hour: 0, minute: 0),
@@ -149,82 +171,206 @@ public enum CalendarPlanner {
         let endInstant = rawEnd.addingTimeInterval(2 * 86_400)
 
         var events: [CalendarEvent] = []
-
-        // Tracked campaign occurrences
-        let occurrences = expandTrackedOccurrences(
-            offers: offers,
-            participations: participations,
-            holdings: holdings,
-            profile: profile,
-            from: startInstant,
-            to: endInstant,
-            localTimeZone: localTimeZone,
-            includeInactiveStates: true
+        let activeOffersByID = Dictionary(
+            uniqueKeysWithValues: offers.filter { $0.deletedAt == nil }.map { ($0.id, $0) }
         )
-        for occ in occurrences where occ.localDate >= startCivil && occ.localDate <= endCivil {
-            guard occ.effectiveState != .skipped else { continue }
-            events.append(
-                CalendarEvent(
-                    identity: .trackedOccurrence(occ.identity),
-                    localDate: occ.localDate,
-                    exactTime: occ.exactTime,
-                    governingTimeZoneID: occ.governingTimeZoneID,
-                    title: "\(occ.issuer) · \(occ.offerTitle)",
-                    subtitle: occ.effectiveState == .enrolled ? "已报名" : occ.label,
-                    periodKey: occ.periodKey,
-                    occurrenceState: occ.effectiveState,
-                    airlineEvent: nil,
-                    isMuted: false,
-                    remindersEnabled: occ.effectiveState == .notEnrolled && occ.remindersEnabled && !occ.requiresEnrollmentVerification
-                )
-            )
-        }
+        var enrollmentDatesByParticipation: [String: Set<CivilDate>] = [:]
 
-        // Non-airline wallet expiries & official promised payout deadlines (shared projection)
-        for walletEvent in projectWalletEvents(entitlements: entitlements, localTimeZone: localTimeZone)
-        where walletEvent.localDate >= startCivil && walletEvent.localDate <= endCivil {
-            let subtitle: String
-            switch walletEvent.kind {
-            case .expiry(let isClaimable):
-                subtitle = isClaimable ? "待领取截止" : "权益到期"
-            case .promisedPayoutDeadline:
-                subtitle = "最晚发放截止"
+        // 1. Tracked campaign occurrences (enrollment windows & timed drops)
+        if options.contains(.trackedOccurrences) || options.contains(.campaignDeadlines) {
+            let occurrences = expandTrackedOccurrences(
+                offers: offers,
+                participations: participations,
+                holdings: holdings,
+                profile: profile,
+                from: startInstant,
+                to: endInstant,
+                localTimeZone: localTimeZone,
+                includeInactiveStates: true
+            )
+            for occ in occurrences {
+                if occ.identity.kind == .enrollmentWindow {
+                    enrollmentDatesByParticipation[occ.participationID, default: []].insert(occ.localDate)
+                }
+                guard options.contains(.trackedOccurrences),
+                      occ.localDate >= startCivil && occ.localDate <= endCivil,
+                      occ.effectiveState != .skipped else { continue }
+                events.append(
+                    CalendarEvent(
+                        identity: .trackedOccurrence(occ.identity),
+                        localDate: occ.localDate,
+                        exactTime: occ.exactTime,
+                        governingTimeZoneID: occ.governingTimeZoneID,
+                        issuer: occ.issuer,
+                        title: "\(occ.issuer) · \(occ.offerTitle)",
+                        subtitle: occ.effectiveState == .enrolled ? "已报名" : occ.label,
+                        periodKey: occ.periodKey,
+                        occurrenceState: occ.effectiveState,
+                        airlineEvent: nil,
+                        isMuted: false,
+                        remindersEnabled: occ.effectiveState == .notEnrolled && occ.remindersEnabled && !occ.requiresEnrollmentVerification
+                    )
+                )
             }
-            events.append(
-                CalendarEvent(
-                    identity: walletEvent.identity,
-                    localDate: walletEvent.localDate,
-                    exactTime: walletEvent.exactTime,
-                    governingTimeZoneID: localTimeZone.identifier,
-                    title: walletEvent.displayTitle,
-                    subtitle: subtitle,
-                    periodKey: walletEvent.periodKey,
-                    occurrenceState: nil,
-                    airlineEvent: nil,
-                    isMuted: walletEvent.isMuted,
-                    remindersEnabled: !walletEvent.isMuted
-                )
-            )
         }
 
-        // Airline validity events (Decision D)
-        let airlineEvents = planAirlineValidityEvents(entitlements: entitlements, localTimeZone: localTimeZone)
-        for air in airlineEvents where air.localDate >= startCivil && air.localDate <= endCivil {
-            events.append(
-                CalendarEvent(
-                    identity: .airlineValidity(air.identity),
-                    localDate: air.localDate,
-                    exactTime: nil,
-                    governingTimeZoneID: air.timeZoneIdentifier,
-                    title: air.title,
-                    subtitle: air.detailSummary,
-                    periodKey: nil,
-                    occurrenceState: nil,
-                    airlineEvent: air,
-                    isMuted: air.isMuted,
-                    remindersEnabled: !air.isMuted
+        // 2. Distinct tracked campaign deadlines (e.g., spend/travel cutoff after enrollment or auto-enrolled offers)
+        if options.contains(.campaignDeadlines) {
+            for part in participations where part.trackingEnabled && part.enrollmentState != .skipped {
+                guard let offer = activeOffersByID[part.offerId],
+                      !isCampaignExplicitlyStopped(offer),
+                      let rawDeadline = offer.deadline,
+                      let parsed = parseDeadline(rawDeadline) else { continue }
+                let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
+                guard fitStatus != .ineligible || part.enrollmentState == .enrolled else { continue }
+                let govTZ = governingTimeZone(for: offer)
+                let pBounds = periodBounds(for: part.periodKey)
+                let localDate: CivilDate
+                let exactTime: Date?
+                let slotKey: String
+                switch parsed {
+                case .dateOnly(let civil):
+                    localDate = civil
+                    exactTime = nil
+                    slotKey = OccurrenceIdentity.dateSlotKey(civil)
+                case .timed(let instant):
+                    let cal = ISO8601Timestamp.gregorianCalendar(for: govTZ)
+                    let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: instant)
+                    localDate = CivilDate(year: comps.year ?? 1970, month: comps.month ?? 1, day: comps.day ?? 1)
+                    exactTime = instant
+                    slotKey = OccurrenceIdentity.timedSlotKey(localDate, hour: comps.hour ?? 0, minute: comps.minute ?? 0)
+                }
+                if let pBounds, localDate < pBounds.start || localDate > pBounds.end { continue }
+                guard localDate >= startCivil && localDate <= endCivil else { continue }
+                if enrollmentDatesByParticipation[part.id]?.contains(localDate) == true { continue }
+
+                let identity = OccurrenceIdentity(
+                    participationID: part.id,
+                    offerID: offer.id,
+                    periodKey: part.periodKey,
+                    kind: .campaignDeadline,
+                    slotKey: slotKey
                 )
-            )
+                let occState = part.occurrenceState(for: identity)?.status ?? .notEnrolled
+                guard occState != .skipped else { continue }
+                events.append(
+                    CalendarEvent(
+                        identity: .trackedOccurrence(identity),
+                        localDate: localDate,
+                        exactTime: exactTime,
+                        governingTimeZoneID: govTZ.identifier,
+                        issuer: offer.issuer,
+                        title: "\(offer.issuer) · \(offer.title)",
+                        subtitle: occState == .enrolled ? "已完成" : "活动截止",
+                        periodKey: part.periodKey,
+                        occurrenceState: occState,
+                        airlineEvent: nil,
+                        isMuted: false,
+                        remindersEnabled: occState == .notEnrolled && part.reminderLevel != .off
+                    )
+                )
+            }
+        }
+
+        // 3. Active personal reminders on tracked participations
+        if options.contains(.personalReminders) {
+            for part in participations where part.trackingEnabled && part.enrollmentState != .skipped {
+                guard let offer = activeOffersByID[part.offerId],
+                      !isCampaignExplicitlyStopped(offer) else { continue }
+                let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
+                guard fitStatus != .ineligible else { continue }
+                let validityCutoff = offerValidityCutoff(for: offer, periodKey: part.periodKey)
+                let occStates = part.occurrenceStates
+                for pr in part.personalReminders where pr.isActive {
+                    guard let fireDate = ISO8601Timestamp.date(from: pr.fireAt),
+                          let prTZ = TimeZone(identifier: pr.timeZone) else { continue }
+                    if let validityCutoff, fireDate >= validityCutoff { continue }
+                    let localDate = civilDate(of: fireDate, in: prTZ)
+                    guard localDate >= startCivil && localDate <= endCivil else { continue }
+                    let identity = OccurrenceIdentity(
+                        participationID: part.id,
+                        offerID: offer.id,
+                        periodKey: part.periodKey,
+                        kind: .personalReminder,
+                        slotKey: pr.id
+                    )
+                    let occState = occStates[identity.stateKey]?.status ?? .notEnrolled
+                    guard occState != .skipped else { continue }
+                    let label = pr.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let subtitle = occState == .enrolled
+                        ? "已完成"
+                        : ((label?.isEmpty == false) ? label! : "个人提醒")
+                    events.append(
+                        CalendarEvent(
+                            identity: .trackedOccurrence(identity),
+                            localDate: localDate,
+                            exactTime: fireDate,
+                            governingTimeZoneID: prTZ.identifier,
+                            issuer: offer.issuer,
+                            title: "\(offer.issuer) · \(offer.title)",
+                            subtitle: subtitle,
+                            periodKey: part.periodKey,
+                            occurrenceState: occState,
+                            airlineEvent: nil,
+                            isMuted: false,
+                            remindersEnabled: occState == .notEnrolled
+                        )
+                    )
+                }
+            }
+        }
+
+        // 4. Non-airline wallet expiries & official promised payout deadlines (shared projection)
+        if options.contains(.walletExpiries) {
+            for walletEvent in projectWalletEvents(entitlements: entitlements, localTimeZone: localTimeZone)
+            where walletEvent.localDate >= startCivil && walletEvent.localDate <= endCivil {
+                let subtitle: String
+                switch walletEvent.kind {
+                case .expiry(let isClaimable):
+                    subtitle = isClaimable ? "待领取截止" : "权益到期"
+                case .promisedPayoutDeadline:
+                    subtitle = "最晚发放截止"
+                }
+                events.append(
+                    CalendarEvent(
+                        identity: walletEvent.identity,
+                        localDate: walletEvent.localDate,
+                        exactTime: walletEvent.exactTime,
+                        governingTimeZoneID: localTimeZone.identifier,
+                        issuer: walletEvent.issuer,
+                        title: walletEvent.displayTitle,
+                        subtitle: subtitle,
+                        periodKey: walletEvent.periodKey,
+                        occurrenceState: nil,
+                        airlineEvent: nil,
+                        isMuted: walletEvent.isMuted,
+                        remindersEnabled: !walletEvent.isMuted
+                    )
+                )
+            }
+        }
+
+        // 5. Airline validity events (Decision D)
+        if options.contains(.airlineValidity) {
+            let airlineEvents = planAirlineValidityEvents(entitlements: entitlements, localTimeZone: localTimeZone)
+            for air in airlineEvents where air.localDate >= startCivil && air.localDate <= endCivil {
+                events.append(
+                    CalendarEvent(
+                        identity: .airlineValidity(air.identity),
+                        localDate: air.localDate,
+                        exactTime: nil,
+                        governingTimeZoneID: air.timeZoneIdentifier,
+                        issuer: air.issuer,
+                        title: air.title,
+                        subtitle: air.detailSummary,
+                        periodKey: nil,
+                        occurrenceState: nil,
+                        airlineEvent: air,
+                        isMuted: air.isMuted,
+                        remindersEnabled: !air.isMuted
+                    )
+                )
+            }
         }
 
         return events.sorted { lhs, rhs in
@@ -262,7 +408,7 @@ public enum CalendarPlanner {
             || lowered == "ongoing"
     }
 
-    static func parseDeadline(_ raw: String) -> ParsedDeadline? {
+    public static func parseDeadline(_ raw: String) -> ParsedDeadline? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isLongTermDeadline(trimmed) else { return nil }
         if let instant = ISO8601Timestamp.date(from: trimmed) {
@@ -290,7 +436,7 @@ public enum CalendarPlanner {
         )
     }
 
-    static func governingTimeZone(for offer: OfferRecord) -> TimeZone {
+    public static func governingTimeZone(for offer: OfferRecord) -> TimeZone {
         governingTimeZone(for: offer.planningRules)
     }
 
@@ -311,7 +457,7 @@ public enum CalendarPlanner {
 
     /// Earliest applicable exclusive expiry instant from `offer.deadline` and optional `periodKey` bounds,
     /// evaluated in the offer's governing time zone.
-    static func offerValidityCutoff(for offer: OfferRecord, periodKey: String? = nil) -> Date? {
+    public static func offerValidityCutoff(for offer: OfferRecord, periodKey: String? = nil) -> Date? {
         let govTZ = governingTimeZone(for: offer)
         var cutoffs: [Date] = []
         if let deadline = offer.deadline.flatMap(parseDeadline),
@@ -326,13 +472,13 @@ public enum CalendarPlanner {
         return cutoffs.min()
     }
 
-    static func civilDate(of date: Date, in timeZone: TimeZone) -> CivilDate {
+    public static func civilDate(of date: Date, in timeZone: TimeZone) -> CivilDate {
         let cal = ISO8601Timestamp.gregorianCalendar(for: timeZone)
         let comps = cal.dateComponents([.year, .month, .day], from: date)
         return CivilDate(year: comps.year ?? 1970, month: comps.month ?? 1, day: comps.day ?? 1)
     }
 
-    static func periodBounds(for periodKey: String) -> (start: CivilDate, end: CivilDate)? {
+    public static func periodBounds(for periodKey: String) -> (start: CivilDate, end: CivilDate)? {
         let key = periodKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = key.split(separator: "-")
         // "YYYY-MM-DD" (explicit daily period)

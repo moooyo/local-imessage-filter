@@ -114,8 +114,8 @@ public struct OfferEvidence: Codable, Hashable, Sendable {
     public let regionBBox: [Double]?
     public let observedAt: String
     /// Current offer fields supported by this evidence source (nil when unattributed; never stores historical values).
-    var supportedFields: [String]?
-    var supportedFitClauses: [SingleCardClause]?
+    public internal(set) var supportedFields: [String]?
+    public internal(set) var supportedFitClauses: [SingleCardClause]?
 
     public init(
         sourceId: String,

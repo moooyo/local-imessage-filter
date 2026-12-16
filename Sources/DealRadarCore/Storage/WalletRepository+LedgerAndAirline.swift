@@ -1,6 +1,36 @@
 import Foundation
 import GRDB
 
+/// User field patch for local entitlement edits (`updateEntitlementFields`).
+/// Double-optional fields distinguish "not edited" (`nil`) from "explicitly cleared" (`.some(nil)`).
+public struct EntitlementFieldPatch: Sendable {
+    public var title: String?
+    public var valueDisplay: String?
+    public var credentialCode: String??
+    public var expiresAt: String??
+    public var expectedPayoutDeadline: String??
+    public var entryURL: String??
+    public var state: EntitlementState?
+
+    public init(
+        title: String? = nil,
+        valueDisplay: String? = nil,
+        credentialCode: String?? = nil,
+        expiresAt: String?? = nil,
+        expectedPayoutDeadline: String?? = nil,
+        entryURL: String?? = nil,
+        state: EntitlementState? = nil
+    ) {
+        self.title = title
+        self.valueDisplay = valueDisplay
+        self.credentialCode = credentialCode
+        self.expiresAt = expiresAt
+        self.expectedPayoutDeadline = expectedPayoutDeadline
+        self.entryURL = entryURL
+        self.state = state
+    }
+}
+
 extension WalletRepository {
     // MARK: - Usage Ledger, Airline Refresh & Entitlement Controls
 
@@ -295,6 +325,289 @@ extension WalletRepository {
             rec.attachments = merged
             try rec.update(db)
             return try Self.resolved(rec, in: db)
+        }
+    }
+
+    // MARK: - Manual Entitlement Field Editing, Lifecycle Transitions & Trash Listing
+
+    public func fetchTrashEntitlements() throws -> [EntitlementRecord] {
+        try db.read { db in
+            try EntitlementRecord
+                .filter(Column("deleted_at") != nil)
+                .order(Column("deleted_at").desc, Column("created_at").desc)
+                .fetchAll(db)
+        }
+    }
+
+    /// Updates user-edited entitlement fields with optimistic concurrency checks against `base`,
+    /// locking any modified AI-overwritable fields (`credential_code`, `expires_at`,
+    /// `expected_payout_deadline`, `value_display`, `state`) in `locked_fields_json`.
+    @discardableResult
+    public func updateEntitlementFields(
+        entitlementId: String,
+        patch: EntitlementFieldPatch,
+        basedOn base: EntitlementRecord,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> EntitlementRecord {
+        _ = now
+        return try db.write { db in
+            guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId) else {
+                throw WalletRepositoryError.entitlementNotFound(entitlementId)
+            }
+            guard rec.deletedAt == nil else { throw WriteConflict.inactive }
+            guard rec.lockedFieldsJSON == base.lockedFieldsJSON else {
+                throw WriteConflict.stale("locked_fields_json")
+            }
+
+            var locks = rec.lockedFields
+            var changed = false
+
+            if let newTitle = patch.title {
+                let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw WriteConflict.invalidQuantity }
+                guard rec.title == base.title else { throw WriteConflict.stale("title") }
+                if rec.title != trimmed {
+                    rec.title = trimmed
+                    changed = true
+                }
+            }
+            if let newValue = patch.valueDisplay {
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw WriteConflict.invalidQuantity }
+                guard rec.valueDisplay == base.valueDisplay else { throw WriteConflict.stale("value_display") }
+                if rec.valueDisplay != trimmed {
+                    rec.valueDisplay = trimmed
+                    locks.insert("value_display")
+                    changed = true
+                }
+            }
+            if let newCode = patch.credentialCode {
+                // Grouped anonymous vouchers must pair via `pairVoucherCode` so sibling snapshots stay atomic.
+                guard rec.rewardMetadata.voucherGroup == nil, base.voucherView == nil else {
+                    throw WriteConflict.stale("credential_code")
+                }
+                guard rec.storedCode == base.storedCode else { throw WriteConflict.stale("credential_code") }
+                let normalized = Self.nonEmpty(newCode)
+                if rec.storedCode != normalized {
+                    rec.storedCode = normalized
+                    locks.insert("credential_code")
+                    changed = true
+                }
+            }
+            if let newExpiry = patch.expiresAt {
+                guard rec.storedExpiry == base.storedExpiry else { throw WriteConflict.stale("expires_at") }
+                let normalized = Self.nonEmpty(newExpiry)
+                if rec.storedExpiry != normalized {
+                    rec.storedExpiry = normalized
+                    locks.insert("expires_at")
+                    changed = true
+                }
+            }
+            if let newPayout = patch.expectedPayoutDeadline {
+                guard rec.expectedPayoutDeadline == base.expectedPayoutDeadline else {
+                    throw WriteConflict.stale("expected_payout_deadline")
+                }
+                let normalized = Self.nonEmpty(newPayout)
+                if rec.expectedPayoutDeadline != normalized {
+                    rec.expectedPayoutDeadline = normalized
+                    locks.insert("expected_payout_deadline")
+                    changed = true
+                }
+            }
+            if let newEntryURL = patch.entryURL {
+                guard rec.entryURL == base.entryURL else { throw WriteConflict.stale("entry_url") }
+                let normalized = Self.nonEmpty(newEntryURL)
+                if rec.entryURL != normalized {
+                    rec.entryURL = normalized
+                    changed = true
+                }
+            }
+            if let newState = patch.state {
+                guard rec.state == base.state else { throw WriteConflict.stale("state") }
+                if rec.state != newState {
+                    rec.state = newState
+                    locks.insert("state")
+                    changed = true
+                }
+            }
+
+            if changed {
+                rec.lockedFields = locks
+                try rec.update(db)
+            }
+            return try Self.resolved(rec, in: db)
+        }
+    }
+
+    /// Removes a single field lock from `locked_fields_json`, allowing future AI refreshes to enrich that field.
+    @discardableResult
+    public func unlockEntitlementField(
+        entitlementId: String,
+        fieldKey: String,
+        basedOn base: EntitlementRecord
+    ) throws -> EntitlementRecord {
+        try db.write { db in
+            guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId) else {
+                throw WalletRepositoryError.entitlementNotFound(entitlementId)
+            }
+            guard rec.deletedAt == nil else { throw WriteConflict.inactive }
+            guard rec.isFieldLocked(fieldKey), base.isFieldLocked(fieldKey) else {
+                throw WriteConflict.stale(fieldKey)
+            }
+            var locks = rec.lockedFields
+            locks.remove(fieldKey)
+            rec.lockedFields = locks
+            try rec.update(db)
+            return try Self.resolved(rec, in: db)
+        }
+    }
+
+    /// Transitions a `.claimable` entitlement to `.promised` (waiting for delivery/payout) on Mac
+    /// and locks `"state"` so subsequent receipt replays never regress it back to `.claimable`.
+    @discardableResult
+    public func recordManualClaim(
+        entitlementId: String,
+        basedOn base: EntitlementRecord,
+        expectedPayoutDeadline: String? = nil,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> EntitlementRecord {
+        _ = now
+        return try db.write { db in
+            guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId) else {
+                throw WalletRepositoryError.entitlementNotFound(entitlementId)
+            }
+            guard rec.deletedAt == nil else { throw WriteConflict.inactive }
+            guard rec.state == .claimable, base.state == .claimable else {
+                throw WriteConflict.stale("state")
+            }
+            guard rec.lockedFieldsJSON == base.lockedFieldsJSON else {
+                throw WriteConflict.stale("locked_fields_json")
+            }
+            rec.state = .promised
+            var locks = rec.lockedFields
+            locks.insert("state")
+            if let deadline = Self.nonEmpty(expectedPayoutDeadline) {
+                rec.expectedPayoutDeadline = deadline
+                locks.insert("expected_payout_deadline")
+            }
+            rec.lockedFields = locks
+            try rec.update(db)
+            return try Self.resolved(rec, in: db)
+        }
+    }
+
+    /// Atomically closes a `.claimable` or `.promised` entitlement into `.fulfilled` and inserts the
+    /// delivered usable `.available` voucher or allowance pool (or `.credited` cash credit), working
+    /// identically for both campaign-linked and standalone manual entitlements.
+    @discardableResult
+    public func recordManualDelivery(
+        entitlementId: String,
+        basedOn base: EntitlementRecord,
+        deliveredFamily: WalletFamily = .voucherInstance,
+        isCashCredit: Bool = false,
+        credentialCode: String? = nil,
+        expiresAt: String? = nil,
+        valueDisplay: String? = nil,
+        title: String? = nil,
+        initialBalance: ScaledQuantity? = nil,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> (fulfilledSource: EntitlementRecord, delivered: EntitlementRecord) {
+        guard deliveredFamily == .voucherInstance || deliveredFamily == .allowancePool else {
+            throw WriteConflict.invalidQuantity
+        }
+        if isCashCredit && deliveredFamily != .voucherInstance {
+            throw WriteConflict.invalidQuantity
+        }
+        if let initialBalance, initialBalance.minorUnits < 0 {
+            throw WriteConflict.invalidQuantity
+        }
+
+        return try db.write { db in
+            guard var source = try EntitlementRecord.fetchOne(db, key: entitlementId) else {
+                throw WalletRepositoryError.entitlementNotFound(entitlementId)
+            }
+            guard source.deletedAt == nil else { throw WriteConflict.inactive }
+            guard source.state == .claimable || source.state == .promised,
+                  source.state == base.state else {
+                throw WriteConflict.stale("state")
+            }
+            guard source.lockedFieldsJSON == base.lockedFieldsJSON else {
+                throw WriteConflict.stale("locked_fields_json")
+            }
+
+            let resolvedTitle = Self.nonEmpty(title) ?? source.title
+            let resolvedValue = Self.nonEmpty(valueDisplay) ?? source.valueDisplay
+            let resolvedCode = Self.nonEmpty(credentialCode)
+            let resolvedExpiry = Self.nonEmpty(expiresAt)
+
+            let deliveredID = UUID().uuidString
+            var deliveredLogs: [EntitlementLogEntry] = []
+            if deliveredFamily == .allowancePool, let initialBalance {
+                deliveredLogs.append(
+                    EntitlementLogEntry(
+                        originKey: "manual-delivery:\(deliveredID):grant",
+                        kind: .grant,
+                        deltaMinorUnits: initialBalance.minorUnits,
+                        unit: initialBalance.unit,
+                        effectiveAt: now,
+                        origin: .manualMac,
+                        createdAt: now
+                    )
+                )
+            }
+
+            var deliveredMeta = RewardMetadata()
+            deliveredMeta.rewardKind = deliveredFamily == .voucherInstance
+                ? (isCashCredit ? .cashCredit : .voucher)
+                : nil
+            deliveredMeta.fulfillsIds = [source.id]
+
+            var deliveredLocks: Set<String> = []
+            if resolvedCode != nil { deliveredLocks.insert("credential_code") }
+            if resolvedExpiry != nil { deliveredLocks.insert("expires_at") }
+            if Self.nonEmpty(valueDisplay) != nil { deliveredLocks.insert("value_display") }
+
+            var delivered = EntitlementRecord(
+                id: deliveredID,
+                family: deliveredFamily,
+                issuer: source.issuer,
+                canonicalIssuer: source.canonicalIssuer,
+                title: resolvedTitle,
+                valueDisplay: resolvedValue,
+                credentialCode: resolvedCode,
+                entryURL: source.entryURL,
+                linkedHoldingIds: source.linkedHoldingIds,
+                linkedOfferId: source.linkedOfferId,
+                linkedParticipationId: source.linkedParticipationId,
+                periodKey: source.periodKey,
+                expiresAt: resolvedExpiry,
+                logs: deliveredLogs,
+                state: isCashCredit ? .credited : .available,
+                muted: source.muted,
+                sourceIds: source.sourceIds,
+                createdAt: now,
+                lockedFields: deliveredLocks
+            )
+            delivered.rewardMetadata = deliveredMeta
+            if deliveredFamily == .allowancePool {
+                delivered.allowancePoolEligibility = source.linkedHoldingIds.isEmpty
+                    ? .unrestricted
+                    : .limitedToLinkedHoldings
+            }
+            try delivered.insert(db)
+
+            var sourceMeta = source.rewardMetadata
+            sourceMeta.fulfilledFrom = sourceMeta.fulfilledFrom ?? source.state
+            sourceMeta.fulfilledByIds = Array(Set((sourceMeta.fulfilledByIds ?? []) + [delivered.id])).sorted()
+            source.rewardMetadata = sourceMeta
+            source.state = .fulfilled
+            source.lockedFields.insert("state")
+            try source.update(db)
+
+            return (
+                fulfilledSource: try Self.resolved(source, in: db),
+                delivered: try Self.resolved(delivered, in: db)
+            )
         }
     }
 }

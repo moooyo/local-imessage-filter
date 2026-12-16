@@ -45,7 +45,10 @@ public struct AirlineValidityEvent: Equatable, Hashable, Sendable {
                 rolloffs.append("定级里程 \(qm.formattedString)")
             }
             if let qs = qualifyingSegmentsRolloff {
-                rolloffs.append("定级航段 \(qs.formattedString)")
+                let segText = qs.unit == .count
+                    ? qs.formattedString.replacingOccurrences(of: "次", with: "航段")
+                    : qs.formattedString
+                rolloffs.append("定级航段 \(segText)")
             }
             if !rolloffs.isEmpty {
                 parts.append("\(rolloffs.joined(separator: "、"))不再计入")
@@ -136,6 +139,7 @@ public struct CalendarEvent: Equatable, Hashable, Sendable {
     public let localDate: CivilDate
     public let exactTime: Date?
     public let governingTimeZoneID: String
+    public let issuer: String?
     public let title: String
     public let subtitle: String
     public let periodKey: String?
@@ -143,6 +147,34 @@ public struct CalendarEvent: Equatable, Hashable, Sendable {
     public let airlineEvent: AirlineValidityEvent?
     public let isMuted: Bool
     public let remindersEnabled: Bool
+
+    public init(
+        identity: ActionEventIdentity,
+        localDate: CivilDate,
+        exactTime: Date?,
+        governingTimeZoneID: String,
+        issuer: String? = nil,
+        title: String,
+        subtitle: String,
+        periodKey: String?,
+        occurrenceState: EnrollmentState?,
+        airlineEvent: AirlineValidityEvent?,
+        isMuted: Bool,
+        remindersEnabled: Bool
+    ) {
+        self.identity = identity
+        self.localDate = localDate
+        self.exactTime = exactTime
+        self.governingTimeZoneID = governingTimeZoneID
+        self.issuer = issuer
+        self.title = title
+        self.subtitle = subtitle
+        self.periodKey = periodKey
+        self.occurrenceState = occurrenceState
+        self.airlineEvent = airlineEvent
+        self.isMuted = isMuted
+        self.remindersEnabled = remindersEnabled
+    }
 }
 
 /// Derives the 7-day Pending Actions summary and entry badge directly from business records (C10, S20).

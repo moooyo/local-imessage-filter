@@ -102,8 +102,8 @@ public struct PendingFactItem: Codable, Hashable, Sendable {
     enum Selection: String, Codable, Sendable { case offer, period, holding, slot }
     /// A candidate is not a user choice. The selected values live on the owning receipt.
     var selections: Set<Selection> = []
-    enum Correction: String, Codable, Sendable { case inferredScope, explicitScope, credential }
-    var correction: Correction?
+    public enum Correction: String, Codable, Sendable { case inferredScope, explicitScope, credential }
+    public internal(set) var correction: Correction?
     public var conflictsWithSelection: Bool { correction == .explicitScope }
     public internal(set) var candidateOfferIds: [String]
     public internal(set) var candidateEntitlementIds: [String]
