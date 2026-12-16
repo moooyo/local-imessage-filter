@@ -96,16 +96,13 @@ public final class NotificationReconciler: Sendable {
         "payout:",
     ]
 
-    private let offerRepo: OfferRepository
     private let walletRepo: WalletRepository
     private let client: any NotificationCenterClient
 
     public init(
-        offerRepository: OfferRepository,
         walletRepository: WalletRepository,
         client: any NotificationCenterClient = LiveNotificationCenterClient()
     ) {
-        self.offerRepo = offerRepository
         self.walletRepo = walletRepository
         self.client = client
     }

@@ -471,6 +471,19 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
         throw OMLXClientError.decodeFailed("no_valid_json_payload")
     }
 
+    /// Validates `finishReason == "stop"`, extracts JSON payload, and decodes `T` with normalized `OMLXClientError`.
+    public static func decodeJSONResponse<T: Decodable>(_ type: T.Type, from resp: AIChatResponse) throws -> T {
+        guard resp.finishReason == "stop" else {
+            throw OMLXClientError.truncatedResponse(finishReason: resp.finishReason)
+        }
+        let data = try extractJSONData(from: resp.content)
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            throw OMLXClientError.decodeFailed(error.localizedDescription)
+        }
+    }
+
     /// Executes a high-stakes thinking-budget call (`b512`) and automatically retries via
     /// `off + strict json_schema` if transport truncates or JSON decoding fails.
     public static func decodeWithThinkingFallback<T: Decodable>(
@@ -491,9 +504,7 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
             maxTokens: thinkingBudget + maxThinkingOutputTokens
         )
         if let resp = try? await transport.send(thinkingReq),
-           resp.finishReason == "stop",
-           let jsonData = try? extractJSONData(from: resp.content),
-           let decoded = try? JSONDecoder().decode(T.self, from: jsonData) {
+           let decoded = try? decodeJSONResponse(T.self, from: resp) {
             return decoded
         }
 
@@ -507,15 +518,7 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
             maxTokens: maxThinkingOutputTokens
         )
         let fbResp = try await transport.send(fallbackReq)
-        guard fbResp.finishReason == "stop" else {
-            throw OMLXClientError.truncatedResponse(finishReason: fbResp.finishReason)
-        }
-        let data = try extractJSONData(from: fbResp.content)
-        do {
-            return try JSONDecoder().decode(T.self, from: data)
-        } catch {
-            throw OMLXClientError.decodeFailed(error.localizedDescription)
-        }
+        return try decodeJSONResponse(T.self, from: fbResp)
     }
 
     /// Formats a `SourceRecord` into the canonical host-anchored prompt representation (`[B1]`, `[QUOTED]`).

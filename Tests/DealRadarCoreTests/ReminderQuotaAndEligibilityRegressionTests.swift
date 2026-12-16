@@ -45,7 +45,7 @@ struct ReminderQuotaAndEligibilityRegressionTests {
         let offerRepo = OfferRepository(container: db)
         let walletRepo = WalletRepository(container: db)
         let mock = RegressionMockNotificationClient()
-        let reconciler = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mock)
+        let reconciler = NotificationReconciler(walletRepository: walletRepo, client: mock)
 
         let profile = try walletRepo.updateUserProfile(
             quietStartHour: 23,

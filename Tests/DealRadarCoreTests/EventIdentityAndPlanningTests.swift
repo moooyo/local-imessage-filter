@@ -716,7 +716,7 @@ struct EventIdentityAndPlanningTests {
         let offerRepo = OfferRepository(container: db)
         let walletRepo = WalletRepository(container: db)
         let mockCenter = InMemoryNotificationCenter()
-        let reconciler = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mockCenter)
+        let reconciler = NotificationReconciler(walletRepository: walletRepo, client: mockCenter)
 
         let now = try #require(ISO8601Timestamp.date(from: "2026-12-16T01:00:00Z")) // 09:00 CST
         mockCenter.seed([

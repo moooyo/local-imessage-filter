@@ -164,15 +164,11 @@ public enum VisionPosterAnalyzer {
             maxTokens: 512
         )
         let resp = try await transport.send(req)
-        guard resp.finishReason == "stop" else {
-            throw OMLXClientError.truncatedResponse(finishReason: resp.finishReason)
-        }
-        let data = try OMLXClient.extractJSONData(from: resp.content)
         struct RawResp: Decodable {
             let offers: [String]
             let qrEntries: [PosterCodeAttribution]
         }
-        let decoded = try JSONDecoder().decode(RawResp.self, from: data)
+        let decoded = try OMLXClient.decodeJSONResponse(RawResp.self, from: resp)
         return sanitizeAttribution(decoded.offers, decoded.qrEntries, allowedCodes: visionCodes)
     }
 

@@ -16,11 +16,11 @@ public final class WxDBAdapter: SourceAdapter, Sendable {
         .unavailable(reason: "wx-db upstream API integration is not yet configured")
     }
 
-    public func pollLive(limit: Int, selectionGeneration: Int64) async throws -> SourcePageResult {
+    public func pollLive(limit: Int) async throws -> SourcePageResult {
         SourcePageResult(capturedSources: [], rawRowCount: 0, reachedEnd: true)
     }
 
-    public func stepBackfill(pageSize: Int, selectionGeneration: Int64) async throws -> SourcePageResult {
+    public func stepBackfill(pageSize: Int) async throws -> SourcePageResult {
         SourcePageResult(capturedSources: [], rawRowCount: 0, reachedEnd: true)
     }
 }

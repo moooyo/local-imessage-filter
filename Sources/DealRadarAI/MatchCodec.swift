@@ -138,11 +138,7 @@ public enum MatchCodec {
             maxTokens: 32
         )
         let resp = try await transport.send(req)
-        guard resp.finishReason == "stop" else {
-            throw OMLXClientError.truncatedResponse(finishReason: resp.finishReason)
-        }
-        let data = try OMLXClient.extractJSONData(from: resp.content)
-        let choice = try JSONDecoder().decode(MatchChoice.self, from: data)
+        let choice = try OMLXClient.decodeJSONResponse(MatchChoice.self, from: resp)
         if choice.isNone { return nil }
         let normalized = choice.match.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard let matchedID = labelToID[normalized] else {

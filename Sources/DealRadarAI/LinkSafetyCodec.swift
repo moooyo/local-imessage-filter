@@ -91,9 +91,7 @@ public enum LinkSafetyCodec {
         )
         do {
             let resp = try await transport.send(req)
-            guard resp.finishReason == "stop" else { return false }
-            let data = try OMLXClient.extractJSONData(from: resp.content)
-            let decision = try JSONDecoder().decode(LinkSafetyDecision.self, from: data)
+            let decision = try OMLXClient.decodeJSONResponse(LinkSafetyDecision.self, from: resp)
             return !decision.isOneTimeOrPersonal
         } catch {
             return false

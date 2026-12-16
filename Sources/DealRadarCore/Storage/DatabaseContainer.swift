@@ -258,8 +258,6 @@ public final class DatabaseContainer: Sendable {
 // MARK: - Local KV Keys & Helpers
 
 public enum LocalKVKey {
-    public static let selectionGeneration = "selection_generation"
-
     public static func streamLiveCursor(_ streamKey: String) -> String {
         "cursor:live:\(streamKey)"
     }
