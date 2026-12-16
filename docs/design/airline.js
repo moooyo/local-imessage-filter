@@ -4,7 +4,7 @@
 const AIR_TODAY = "2026-12-18";
 const AIR_UNITS = ["可兑换里程", "定级里程", "定级航段"];
 const AIR_ORGS = ["airchina", "cathaypacific"];
-const airRoot = (d) => (d.phone ? $("#phone") : $("#mac"));
+const airRoot = () => $("#mac");
 
 function airParseUTC(iso) {
   const [y, m, day] = iso.split("-").map(Number);
@@ -218,11 +218,11 @@ function airMissingMessage(acc, filter = 0) {
   return parts.join(" ");
 }
 
-function airTimeCaption(d, acc) {
+function airTimeCaption(acc) {
   if (acc.uninitialized) return "尚未同步";
   if (acc.stale) return `上次确认 ${acc.officialAt}`;
   if (acc.manual) return `手动校准 ${acc.calibratedAt} · 官方 ${acc.officialAt}`;
-  return `${d.phone ? "来自 Mac" : "官方刷新"} · ${acc.officialAt}`;
+  return `官方刷新 · ${acc.officialAt}`;
 }
 
 function airRenderTimeline(acc, filter = 0, focusDate = "", focusKind = "") {
@@ -314,7 +314,7 @@ function airlineBenefits() {
           : `${acc.tier} · 官方余额`;
       const when = acc.stale ? "登录失效 · 快照批次待核实" : first || "暂无已核实日期";
       const sameDay = next && second?.date === next.date;
-      // Keep the right-side expiry summary explicitly labeled as qualification and short enough for large-text iPhone.
+      // Keep the right-side expiry summary explicitly labeled as qualification and compact for large-text layout.
       const expiryValue = !next
         ? ""
         : next.kind === "redeem"
@@ -391,7 +391,7 @@ function airlineDetail(d, id) {
     ? `${airShortDate(next.date)} · ${next.detail}${next.kind === "qualification" ? "，不影响可兑换余额。" : ""}`
     : "暂无已核实日期";
   const callout = acc.stale
-    ? `<div class="airStaleBanner">${icon("info", 16)}<span>登录已失效。保留 ${acc.officialAt} 的余额与批次，尚未重新核实。${d.phone ? "请在 Mac 重新登录。" : ""}</span></div>`
+    ? `<div class="airStaleBanner">${icon("info", 16)}<span>登录已失效。保留 ${acc.officialAt} 的余额与批次，尚未重新核实。</span></div>`
     : `<div class="callout">${acc.manual ? "已手动校准，兑换批次待核实。" : nextText}</div>`;
 
   const staleTag = acc.stale ? "（上次确认）" : "";
@@ -433,10 +433,8 @@ function airlineDetail(d, id) {
 
   const actions =
     id === "miles"
-      ? action("calibrate:miles", "校准里程") +
-        (!d.phone ? actButton("air", "刷新里程") : action("validity:cx", "到期明细"))
-      : action("validity:ca", "到期明细") +
-        (!d.phone ? actButton("air", acc.stale ? "续签账户" : "刷新账户") : action("health", "查看状态"));
+      ? action("calibrate:miles", "校准里程") + actButton("air", "刷新里程")
+      : action("validity:ca", "到期明细") + actButton("air", acc.stale ? "续签账户" : "刷新账户");
 
   return sectionBody(
     d,
@@ -541,7 +539,7 @@ function showAirPanel(d) {
   const bankAccounts = airAccountsForBank(acc.bank);
   const label = detail ? "到期明细" : "会员账户";
   const headHtml =
-    `<div class="vHead">${detail ? tool("left", "backToAccount", "账户速览", 17) : logo(acc.bank)}<div class="grow"><b>${detail ? "到期明细" : esc(acc.name)}</b><small>${detail ? esc(acc.name) : acc.tier} · ${airTimeCaption(d, acc)}</small></div>${tool("close", "close", "关闭", 15)}</div>` +
+    `<div class="vHead">${detail ? tool("left", "backToAccount", "账户速览", 17) : logo(acc.bank)}<div class="grow"><b>${detail ? "到期明细" : esc(acc.name)}</b><small>${detail ? esc(acc.name) : acc.tier} · ${airTimeCaption(acc)}</small></div>${tool("close", "close", "关闭", 15)}</div>` +
     (bankAccounts.length > 1
       ? `<div class="airAccounts" role="tablist" aria-label="切换账户">${bankAccounts
           .map(
@@ -552,12 +550,12 @@ function showAirPanel(d) {
       : "");
 
   const lostHtml = acc.stale
-    ? `<div class="lostLogin">${icon("info", 16)}<span>登录失效，仅显示 ${acc.officialAt} 记录。${d.phone ? "请在 Mac 更新。" : ""}</span>${d.phone ? "" : button("air", "重新登录", "inlineLogin")}</div>`
+    ? `<div class="lostLogin">${icon("info", 16)}<span>登录失效，仅显示 ${acc.officialAt} 记录。</span>${button("air", "重新登录", "inlineLogin")}</div>`
     : "";
 
   const footerHtml = detail
     ? ""
-    : `<div class="vFooter">${db.cards?.[acc.key] ? button("card:" + acc.key, "账户资料", "text") : ""}${acc.key === "cx" ? button("calibrate:miles", "校准里程", "text") : ""}${d.phone || acc.stale ? "" : button("air", icon("reset", 14) + "刷新", "text")}</div>`;
+    : `<div class="vFooter">${db.cards?.[acc.key] ? button("card:" + acc.key, "账户资料", "text") : ""}${acc.key === "cx" ? button("calibrate:miles", "校准里程", "text") : ""}${acc.stale ? "" : button("air", icon("reset", 14) + "刷新", "text")}</div>`;
 
   const bodyHtml = `${lostHtml}${detail ? airValidityHtml(d, acc) : airSummaryHtml(acc)}${footerHtml}`;
 
@@ -568,21 +566,20 @@ function showAirPanel(d) {
     $(".overlay", root)?.remove();
     root.insertAdjacentHTML(
       "beforeend",
-      `<div class="overlay peekOverlay"><section role="dialog" aria-label="${label}" class="sheet memberPanel${detail ? " validityBox" : ""}${d.tall ? " tall" : ""}">${d.phone ? button("tall", "<span></span>", "grab", "展开或收起面板") : ""}<div class="peekClip"><div class="peekTop">${headHtml}</div><div class="peekBody scroll">${bodyHtml}</div></div></section></div>`,
+      `<div class="overlay peekOverlay"><section role="dialog" aria-label="${label}" class="sheet memberPanel${detail ? " validityBox" : ""}"><div class="peekClip"><div class="peekTop">${headHtml}</div><div class="peekBody scroll">${bodyHtml}</div></div></section></div>`,
     );
     overlay = $(".overlay.peekOverlay", root);
     panel = $(".sheet.memberPanel", overlay);
   } else {
     panel.setAttribute("aria-label", label);
     panel.classList.toggle("validityBox", detail);
-    panel.classList.toggle("tall", Boolean(d.tall));
     $(".peekTop", panel).innerHTML = headHtml;
     const bodyEl = $(".peekBody", panel);
     bodyEl.innerHTML = bodyHtml;
     bodyEl.scrollTop = 0;
   }
 
-  if (!d.phone) airPositionMacPanel(d, root, acc, overlay, panel);
+  airPositionMacPanel(d, root, acc, overlay, panel);
 
   if (detail && d.airDate) {
     const row = $(`[data-air-date="${d.airDate}"]`, panel);

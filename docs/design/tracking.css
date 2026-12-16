@@ -71,28 +71,6 @@ body.opaque .trackrow.stopped {
   border: 1px solid var(--line);
   color: var(--dim);
 }
-.phone .calNav {
-  width: 34px;
-  height: 34px;
-  background: var(--paper);
-}
-.phone .calMonthLabel {
-  font-size: 17px;
-  min-width: 114px;
-}
-.phone .month button {
-  min-height: 54px;
-  padding: 5px 2px;
-  gap: 3px;
-}
-.phone .month button span {
-  white-space: pre-line;
-  line-height: 1.2;
-  text-align: center;
-  padding: 0;
-  word-break: keep-all;
-  overflow-wrap: anywhere;
-}
 .large .device .calMonthLabel {
   font-size: 19px;
 }
@@ -102,11 +80,4 @@ body.opaque .trackrow.stopped {
 }
 .large .device .month button span {
   font-size: 11.5px;
-}
-.large .phone .month button {
-  min-height: 62px;
-}
-.large .phone .month button span {
-  font-size: 11px;
-  line-height: 1.2;
 }

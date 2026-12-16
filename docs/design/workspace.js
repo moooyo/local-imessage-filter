@@ -1,20 +1,10 @@
-// The two devices share fixtures while connected. Keep offline edits in a
-// separate copy and apply only non-conflicting fields on simulated reconnect.
-let library = db;
+// Single-Mac workspace state, field-scoped undo, and modal panel management.
 const notices = new WeakMap();
 const undoEntries = new WeakMap();
 const focusOrigins = new WeakMap();
 const isAccountPanel = (key) => ["memberPeek", "validity"].includes(key);
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-function onDevice(d, fn) {
-  const previous = db;
-  db = d.phone && detached ? detached.local : library;
-  try {
-    return fn();
-  } finally {
-    db = previous === library || previous === detached?.local ? previous : library;
-  }
-}
+
 function changes(before, after, path = []) {
   if (equal(before, after)) return [];
   // A card tuple has fixed fields. Editing the region must not also patch its suffix.
@@ -35,6 +25,7 @@ function changes(before, after, path = []) {
   }
   return [{ path, before: structuredClone(before), after: structuredClone(after) }];
 }
+
 // These lists represent membership, unlike the balance and progress ledgers.
 const recordLists = new Set([
   "used",
@@ -49,6 +40,7 @@ const recordLists = new Set([
   "trash",
   "custom",
 ]);
+
 function mergeMembership(current, from, to) {
   const id = (item) => item.id ?? item;
   const index = (items) => new Map(items.map((item) => [id(item), item]));
@@ -60,7 +52,6 @@ function mergeMembership(current, from, to) {
     if (live.has(key) && !equal(live.get(key), item)) return null;
     live.delete(key);
   }
-  // Insert adjacent to the original successor; never replace unrelated peer rows.
   const result = [...live.values()];
   for (let i = to.length - 1; i >= 0; i--) {
     const key = id(to[i]);
@@ -76,6 +67,7 @@ function mergeMembership(current, from, to) {
   }
   return result;
 }
+
 function applyChanges(target, edits, reverse = false) {
   const patches = [];
   for (const { path, before, after } of edits) {
@@ -98,39 +90,13 @@ function applyChanges(target, edits, reverse = false) {
   }
   return true;
 }
-function disconnect() {
-  if (!detached) detached = { base: structuredClone(library), local: structuredClone(library) };
-}
-function pendingEdits(d) {
-  return d.phone && detached
-    ? changes(detached.base, detached.local).filter((edit) => edit.path[0] !== "sync").length
-    : 0;
-}
-function reconnect(d) {
-  if (detached) {
-    const edits = changes(detached.base, detached.local).filter((edit) => edit.path[0] !== "sync");
-    const merged = structuredClone(library);
-    if (
-      !applyChanges(merged, edits) ||
-      merged.tracked.some((id) => merged.stopped.includes(id)) ||
-      merged.confirmed.some((id) => merged.skipped.includes(id === "market" ? "now" : id))
-    )
-      return notify(d, "两端有冲突，保留本机记录，暂不合并");
-    library = merged;
-  }
-  detached = null;
-  db = library;
-  library.sync = true;
-  phone.offline = false;
-  if (scenario === "offline") scenario = "normal";
-  render();
-  notify(d, "已恢复模拟同步");
-}
+
 function dismissNotice(d) {
   clearTimeout(notices.get(d));
   $(".toast", rootFor(d))?.remove();
   undoEntries.delete(d);
 }
+
 function notify(d, text, a = "", caption = "撤销") {
   const root = rootFor(d);
   clearTimeout(notices.get(d));
@@ -147,6 +113,7 @@ function notify(d, text, a = "", caption = "撤销") {
     }, 6500),
   );
 }
+
 function change(d, fn, msg, after) {
   const before = structuredClone(db);
   const view = {
@@ -168,6 +135,7 @@ function change(d, fn, msg, after) {
   render();
   notify(d, msg, edits.length ? "undo" : "");
 }
+
 function undo(d) {
   const op = undoEntries.get(d);
   if (!op) return;
@@ -184,13 +152,13 @@ function undo(d) {
   render();
   notify(d, "已撤销");
 }
+
 function remember() {
-  for (const d of [mac, phone]) {
-    const l = $(".listing", rootFor(d));
-    if (l) d.scroll = l.scrollTop;
-  }
+  const l = $(".listing", rootFor(mac));
+  if (l) mac.scroll = l.scrollTop;
 }
-// A still-open confirmation is not permission to overwrite newer facts.
+
+// Re-validate open panels before committing or restoring a stacked sheet.
 function validPanel(d) {
   const id = d.target;
   switch (d.sheet) {
@@ -229,6 +197,7 @@ function validPanel(d) {
       return true;
   }
 }
+
 function canEnroll(id) {
   return (
     !!offers[id]?.manual &&
@@ -239,97 +208,50 @@ function canEnroll(id) {
     !db.skipped.includes(id === "market" ? "now" : id)
   );
 }
+
 function focusPanel(d, retained = false) {
   const root = rootFor(d),
     overlay = $(".overlay", root);
   if (!overlay) return;
   if (retained) overlay.classList.add("retained");
-  if (root.hidden || root.closest("[hidden]") || (current !== d && !root.contains(document.activeElement)))
-    return;
+  if (root.hidden) return;
   const input = $("input,textarea", overlay);
-  const first = input || $("button:not(.grab):not([disabled]),select", overlay);
+  const first = input || $("button:not([disabled]),select", overlay);
   first?.focus({ preventScroll: true });
   if (input?.id === "q") input.setSelectionRange(input.value.length, input.value.length);
 }
-function triggerFor(d) {
-  return document.activeElement.closest("[data-action]")?.dataset.action || "";
+
+function triggerFor() {
+  return document.activeElement?.closest("[data-action]")?.dataset.action || "";
 }
+
 function restoreFocus(d, action) {
   const root = rootFor(d);
   const target =
     (action && $(`[data-action="${CSS.escape(action)}"]`, root)) ||
     $(".item.selected", root) ||
     $(".article button,.listing .item,.icon", root);
-  if (current === d) target?.focus({ preventScroll: true });
+  target?.focus({ preventScroll: true });
 }
-// Keep the record seen on entry separate from the values in a live editor.
-function formSnapshot(key, id) {
-  if (key === "card") return { tail: db.cards[id]?.[2], region: db.cards[id]?.[4] };
-  if (key === "calibrate")
-    return { balance: db[id], entries: id === "pool" ? db.ledger.length : db.calibrated };
-  if (key === "progress") return { qty: db.quant, cut: db.cutoff };
-  return null;
-}
-function reviewForm(d) {
-  const { sheet: key, target: id, formBase: base } = d;
-  if (!base || !validPanel(d)) return false;
-  const root = rootFor(d),
-    body = $(".sheetbody", root);
-  if (!body) return false;
-  const latest = formSnapshot(key, id);
-  let warning = "";
-  if (key === "card") {
-    for (const [k, label] of [
-      ["tail", "尾号"],
-      ["region", "地区"],
-    ]) {
-      const input = $("#" + k, body);
-      if (latest[k] === base[k]) continue;
-      if (field(d, k) === base[k] || field(d, k) === latest[k]) {
-        input.value = latest[k];
-        base[k] = latest[k];
-      } else warning += `${label}已更新为「${latest[k] || "未填写"}」。`;
-    }
-  } else if (!equal(base, latest)) {
-    if (key === "calibrate")
-      warning = `余额已更新为 ${number(latest.balance)} ${id === "pool" ? "点" : "里"}。`;
-    if (key === "progress") warning = `最新记录为 12/${latest.cut} 的 ${latest.qty} 笔。`;
-  }
-  const old = $(".revisionNotice", body);
-  if (!warning) {
-    old?.remove();
-    return false;
-  }
-  if (old?.dataset.message === warning) return true;
-  old?.remove();
-  const bar = $(".savebar", body);
-  const notice = document.createElement("div");
-  notice.className = "revisionNotice callout";
-  notice.setAttribute("role", "alert");
-  notice.dataset.message = warning;
-  notice.innerHTML = `${esc(warning)}草稿尚未保存。<div class="inlineactions">${button("reloadForm", "使用最新值", "text")}${button("keepForm", "保留草稿并核对", "text")}</div>`;
-  bar.before(notice);
-  return true;
-}
+
 function panelState(d) {
   return {
     sheet: d.sheet,
     target: d.target,
-    tall: d.tall,
     metric: d.metric,
     airKey: d.airKey,
     airDate: d.airDate,
     airKind: d.airKind,
-    formBase: d.formBase,
     term: d.term,
     global: d.global,
   };
 }
+
 function sheet(d, key, target = "") {
   if (d.sheet && d.sheet !== key) {
-    d.panels.push({ ...panelState(d), trigger: triggerFor(d) });
-  } else if (!d.sheet) focusOrigins.set(d, triggerFor(d));
-  Object.assign(d, { sheet: key, target, tall: false, formBase: formSnapshot(key, target) });
+    d.panels.push({ ...panelState(d), trigger: triggerFor() });
+  } else if (!d.sheet) focusOrigins.set(d, triggerFor());
+  Object.assign(d, { sheet: key, target });
   if (key === "progress") d.qty = db.quant;
   if (key === "search") {
     d.term = d.query;
@@ -337,6 +259,7 @@ function sheet(d, key, target = "") {
   }
   showSheet(d);
 }
+
 function close(d, all = false) {
   if (!all && d.panels.length) {
     const { trigger, ...previous } = d.panels.pop();
@@ -349,13 +272,13 @@ function close(d, all = false) {
   const wasOpen = !!d.sheet;
   d.panels = [];
   d.sheet = "";
-  d.formBase = null;
   d.target = "";
-  d.tall = false;
   $(".overlay", rootFor(d))?.remove();
   if (wasOpen) restoreFocus(d, focusOrigins.get(d));
 }
+
 const draftPanels = new Set(["draft", "note", "edit", "card", "reprocess", "progress", "use", "calibrate"]);
+
 function renderDevice(d) {
   const root = rootFor(d),
     prior = $(".overlay", root),
@@ -366,14 +289,13 @@ function renderDevice(d) {
   const reminderDraft = d.sheet === "reminder" ? $("#personal", root)?.value : undefined;
   const active = document.activeElement,
     focused = root.contains(active),
-    trigger = focused ? triggerFor(d) : "";
+    trigger = focused ? triggerFor() : "";
   if (stale) close(d, true);
   drawDevice(d);
   if (d.sheet) {
     if (retainDraft) {
       prior.classList.add("retained");
       root.append(prior);
-      reviewForm(d);
       if (d.sheet === "use") {
         $(".sheetbody h3", root).textContent = `贵宾厅 · 两卡共享 ${number(db.pool)} 点`;
         previewDebit(d);
@@ -389,9 +311,10 @@ function renderDevice(d) {
   if (focused && active.isConnected) active.focus({ preventScroll: true });
   else if (focused && !d.sheet) restoreFocus(d, trigger);
 }
+
 function render() {
   studio();
   // Scale before positioning anchored popovers, even on the first render.
   fit();
-  for (const d of [mac, phone]) onDevice(d, () => renderDevice(d));
+  renderDevice(mac);
 }
