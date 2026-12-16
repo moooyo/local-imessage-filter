@@ -17,6 +17,10 @@ function onDevice(d, fn) {
 }
 function changes(before, after, path = []) {
   if (equal(before, after)) return [];
+  // A card tuple has fixed fields. Editing the region must not also patch its suffix.
+  if (path[0] === "cards" && path.length === 2 && before && after) {
+    return before.flatMap((value, index) => changes(value, after[index], [...path, index]));
+  }
   if (
     before &&
     after &&
@@ -31,19 +35,63 @@ function changes(before, after, path = []) {
   }
   return [{ path, before: structuredClone(before), after: structuredClone(after) }];
 }
+// These lists represent membership, unlike the balance and progress ledgers.
+const recordLists = new Set([
+  "used",
+  "skipped",
+  "confirmed",
+  "order",
+  "tracked",
+  "stopped",
+  "favorites",
+  "mute",
+  "hidden",
+  "trash",
+  "custom",
+]);
+function mergeMembership(current, from, to) {
+  const id = (item) => item.id ?? item;
+  const index = (items) => new Map(items.map((item) => [id(item), item]));
+  const old = index(from),
+    desired = index(to),
+    live = index(current);
+  for (const [key, item] of old) {
+    if (desired.has(key)) continue;
+    if (live.has(key) && !equal(live.get(key), item)) return null;
+    live.delete(key);
+  }
+  // Insert adjacent to the original successor; never replace unrelated peer rows.
+  const result = [...live.values()];
+  for (let i = to.length - 1; i >= 0; i--) {
+    const key = id(to[i]);
+    if (old.has(key)) continue;
+    if (live.has(key)) {
+      if (!equal(live.get(key), to[i])) return null;
+      continue;
+    }
+    const next = to.slice(i + 1).find((item) => live.has(id(item)));
+    const at = next === undefined ? result.length : result.findIndex((item) => id(item) === id(next));
+    result.splice(at, 0, to[i]);
+    live.set(key, to[i]);
+  }
+  return result;
+}
 function applyChanges(target, edits, reverse = false) {
-  const patches = edits.map(({ path, before, after }) => ({
-    parent: path.slice(0, -1).reduce((obj, k) => obj?.[k], target),
-    key: path.at(-1),
-    from: reverse ? after : before,
-    to: reverse ? before : after,
-  }));
-  if (
-    patches.some(
-      ({ parent, key, from, to }) => !parent || (!equal(parent[key], from) && !equal(parent[key], to)),
-    )
-  )
-    return false;
+  const patches = [];
+  for (const { path, before, after } of edits) {
+    const parent = path.slice(0, -1).reduce((obj, k) => obj?.[k], target),
+      key = path.at(-1);
+    if (!parent) return false;
+    const from = reverse ? after : before;
+    let to = reverse ? before : after;
+    if (equal(parent[key], to)) continue;
+    if (!equal(parent[key], from)) {
+      if (path.length !== 1 || !recordLists.has(key)) return false;
+      to = mergeMembership(parent[key], from, to);
+      if (!to) return false;
+    }
+    patches.push({ parent, key, to });
+  }
   for (const { parent, key, to } of patches) {
     if (to === undefined) delete parent[key];
     else parent[key] = structuredClone(to);
@@ -61,7 +109,14 @@ function pendingEdits(d) {
 function reconnect(d) {
   if (detached) {
     const edits = changes(detached.base, detached.local).filter((edit) => edit.path[0] !== "sync");
-    if (!applyChanges(library, edits)) return notify(d, "两端有冲突，保留本机记录，暂不合并");
+    const merged = structuredClone(library);
+    if (
+      !applyChanges(merged, edits) ||
+      merged.tracked.some((id) => merged.stopped.includes(id)) ||
+      merged.confirmed.some((id) => merged.skipped.includes(id === "market" ? "now" : id))
+    )
+      return notify(d, "两端有冲突，保留本机记录，暂不合并");
+    library = merged;
   }
   detached = null;
   db = library;
@@ -70,6 +125,11 @@ function reconnect(d) {
   if (scenario === "offline") scenario = "normal";
   render();
   notify(d, "已恢复模拟同步");
+}
+function dismissNotice(d) {
+  clearTimeout(notices.get(d));
+  $(".toast", rootFor(d))?.remove();
+  undoEntries.delete(d);
 }
 function notify(d, text, a = "", caption = "撤销") {
   const root = rootFor(d);
@@ -103,7 +163,8 @@ function change(d, fn, msg, after) {
     d.panels.some((panel) => isAccountPanel(panel.sheet)) && ["card", "calibrate"].includes(d.sheet);
   close(d, !returnToAccount);
   if (after) after();
-  undoEntries.set(d, { edits, view });
+  const newlyTracked = db.tracked.filter((id) => !before.tracked.includes(id) && !db.confirmed.includes(id));
+  undoEntries.set(d, { edits, view, newlyTracked });
   render();
   notify(d, msg, edits.length ? "undo" : "");
 }
@@ -111,6 +172,8 @@ function undo(d) {
   const op = undoEntries.get(d);
   if (!op) return;
   undoEntries.delete(d);
+  if (op.newlyTracked.some((id) => db.confirmed.includes(id)))
+    return notify(d, "已确认报名，保留跟踪。可在跟踪中停止后续安排。");
   // An award that has since been claimed or consumed must not be withdrawn by an old toast.
   const advanced = op.edits.some(
     ({ path }) =>
@@ -134,6 +197,13 @@ function validPanel(d) {
     case "memberPeek":
     case "validity":
       return !!db.cards[d.airKey || id];
+    case "progress":
+      return live("trip") && isTrack("trip");
+    case "paid":
+      return live("trip") && !db.paid;
+    case "trackMenu":
+      return live(id) && (isTrack(id) || db.stopped.includes(id));
+    case "markUsed":
     case "credential":
       return benefit(id)?.status === 1 && !!benefit(id).code;
     case "confirm":
@@ -146,8 +216,6 @@ function validPanel(d) {
       return db.paid && db.transfer === 0;
     case "transferGrant":
       return db.paid && db.transfer === 1;
-    case "paid":
-      return !db.paid;
     case "bind":
       return db.receipts;
     case "stop":
@@ -194,6 +262,55 @@ function restoreFocus(d, action) {
     $(".article button,.listing .item,.icon", root);
   if (current === d) target?.focus({ preventScroll: true });
 }
+// Keep the record seen on entry separate from the values in a live editor.
+function formSnapshot(key, id) {
+  if (key === "card") return { tail: db.cards[id]?.[2], region: db.cards[id]?.[4] };
+  if (key === "calibrate")
+    return { balance: db[id], entries: id === "pool" ? db.ledger.length : db.calibrated };
+  if (key === "progress") return { qty: db.quant, cut: db.cutoff };
+  return null;
+}
+function reviewForm(d) {
+  const { sheet: key, target: id, formBase: base } = d;
+  if (!base || !validPanel(d)) return false;
+  const root = rootFor(d),
+    body = $(".sheetbody", root);
+  if (!body) return false;
+  const latest = formSnapshot(key, id);
+  let warning = "";
+  if (key === "card") {
+    for (const [k, label] of [
+      ["tail", "尾号"],
+      ["region", "地区"],
+    ]) {
+      const input = $("#" + k, body);
+      if (latest[k] === base[k]) continue;
+      if (field(d, k) === base[k] || field(d, k) === latest[k]) {
+        input.value = latest[k];
+        base[k] = latest[k];
+      } else warning += `${label}已更新为「${latest[k] || "未填写"}」。`;
+    }
+  } else if (!equal(base, latest)) {
+    if (key === "calibrate")
+      warning = `余额已更新为 ${number(latest.balance)} ${id === "pool" ? "点" : "里"}。`;
+    if (key === "progress") warning = `最新记录为 12/${latest.cut} 的 ${latest.qty} 笔。`;
+  }
+  const old = $(".revisionNotice", body);
+  if (!warning) {
+    old?.remove();
+    return false;
+  }
+  if (old?.dataset.message === warning) return true;
+  old?.remove();
+  const bar = $(".savebar", body);
+  const notice = document.createElement("div");
+  notice.className = "revisionNotice callout";
+  notice.setAttribute("role", "alert");
+  notice.dataset.message = warning;
+  notice.innerHTML = `${esc(warning)}草稿尚未保存。<div class="inlineactions">${button("reloadForm", "使用最新值", "text")}${button("keepForm", "保留草稿并核对", "text")}</div>`;
+  bar.before(notice);
+  return true;
+}
 function panelState(d) {
   return {
     sheet: d.sheet,
@@ -202,6 +319,8 @@ function panelState(d) {
     metric: d.metric,
     airKey: d.airKey,
     airDate: d.airDate,
+    airKind: d.airKind,
+    formBase: d.formBase,
     term: d.term,
     global: d.global,
   };
@@ -210,7 +329,7 @@ function sheet(d, key, target = "") {
   if (d.sheet && d.sheet !== key) {
     d.panels.push({ ...panelState(d), trigger: triggerFor(d) });
   } else if (!d.sheet) focusOrigins.set(d, triggerFor(d));
-  Object.assign(d, { sheet: key, target, tall: false });
+  Object.assign(d, { sheet: key, target, tall: false, formBase: formSnapshot(key, target) });
   if (key === "progress") d.qty = db.quant;
   if (key === "search") {
     d.term = d.query;
@@ -230,6 +349,7 @@ function close(d, all = false) {
   const wasOpen = !!d.sheet;
   d.panels = [];
   d.sheet = "";
+  d.formBase = null;
   d.target = "";
   d.tall = false;
   $(".overlay", rootFor(d))?.remove();
@@ -251,7 +371,9 @@ function renderDevice(d) {
   drawDevice(d);
   if (d.sheet) {
     if (retainDraft) {
+      prior.classList.add("retained");
       root.append(prior);
+      reviewForm(d);
       if (d.sheet === "use") {
         $(".sheetbody h3", root).textContent = `贵宾厅 · 两卡共享 ${number(db.pool)} 点`;
         previewDebit(d);

@@ -469,6 +469,8 @@ const session = (phone) => ({
   metric: 0,
   airKey: "",
   airDate: "",
+  airKind: "",
+  formBase: null,
   panels: [],
   term: "",
   articleScroll: 0,
@@ -512,6 +514,14 @@ const hasOrg = (o, k) => !k || o.bank === k || o.other === k;
 const live = (id) => !db.trash.includes(id);
 const hidden = (id) => !live(id) || db.hidden.includes(id);
 const isTrack = (id) => db.tracked.includes(id);
+// Skipping a slot changes its plan, not the preference shared with other slots.
+function reminderLevel(id) {
+  const level = db.rem[id] || "关";
+  if (!isTrack(id) || !live(id) || fitOf(id) === 2 || db.skipped.includes(id)) return "关";
+  if (id !== "market" || !db.skipped.includes("next")) return level;
+  if (db.skipped.includes("now") || db.confirmed.includes(id)) return "关";
+  return level === "必抢" ? "开" : level;
+}
 const matchText = (x) =>
   [
     x.name,

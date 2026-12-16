@@ -373,7 +373,7 @@ function offerDetail(d, id) {
       : action("track:" + id, "加入跟踪");
   return sectionBody(
     d,
-    `${head}<div class="eyebrow">${x.type}　·　${x.date} ${x.at} 发布 ${db.edits[id] ? tag("已锁定", "muted") : ""}</div><h1>${esc(db.edits[id] || x.value)}</h1><div class="deadline">${icon("clock", 16)} ${when} <span>·</span> ${x.pace}</div>${x.change ? `<div class="change">${x.change}</div>` : ""}<section class="matchbox"><div class="flex">${fitPill(fit)}<b class="grow">${db.fit[id] !== undefined ? "手动判断" : x.match}</b>${button("fit:" + id, "调整", "text")}</div>${db.fit[id] === undefined ? `<p>${x.why}</p>` : disclosure("原自动判断 · " + fitNames[x.fit], `<p>${x.why}</p>`, "automatic")}</section>${st ? `<div class="tracklink">${button("direct:1:" + id, icon("track", 16) + (joined ? "本期已报名" : "已跟踪") + icon("right", 12), "text")}${button("reminder:" + id, "提醒 · " + (db.rem[id] || "关"), "text")}</div>` : ""}${heading("活动规则")}${facts}${extras}`,
+    `${head}<div class="eyebrow">${x.type}　·　${x.date} ${x.at} 发布 ${db.edits[id] ? tag("已锁定", "muted") : ""}</div><h1>${esc(db.edits[id] || x.value)}</h1><div class="deadline">${icon("clock", 16)} ${when} <span>·</span> ${x.pace}</div>${x.change ? `<div class="change">${x.change}</div>` : ""}<section class="matchbox"><div class="flex">${fitPill(fit)}<b class="grow">${db.fit[id] !== undefined ? "手动判断" : x.match}</b>${button("fit:" + id, "调整", "text")}</div>${db.fit[id] === undefined ? `<p>${x.why}</p>` : disclosure("原自动判断 · " + fitNames[x.fit], `<p>${x.why}</p>`, "automatic")}</section>${st ? `<div class="tracklink">${button("direct:1:" + id, icon("track", 16) + (joined ? "本期已报名" : "已跟踪") + icon("right", 12), "text")}${button("reminder:" + id, "提醒 · " + reminderLevel(id), "text")}</div>` : ""}${heading("活动规则")}${facts}${extras}`,
     main + other,
   );
 }
@@ -427,7 +427,7 @@ function benefitDetail(d, id) {
             `共 2 张 · 剩余 ${["couponA", "couponB"].filter((k) => !db.used.includes(k)).length} 张`,
           ));
     if (x.status === 1)
-      actions = actButton("credential:" + id, "查看券码") + action("used:" + id, "标记已用");
+      actions = actButton("credential:" + id, "查看券码") + action("markUsed:" + id, "标记已用");
   } else
     info =
       kv("有效期", esc(x.when)) +
@@ -479,7 +479,9 @@ function drawDevice(d) {
         : walletList(d).map((x) => x.id);
   if (d.space === 2 && !d.detail && !listIds.includes(d.selected))
     d.selected = firstWalletItem(d, walletList(d)) || "";
-  if (d.space !== 2 && !listIds.includes(d.selected) && !d.detail) d.selected = listIds[0] || "";
+  const deletedTracking = d.space === 1 && d.selected && !live(d.selected);
+  if (d.space !== 2 && !listIds.includes(d.selected) && !d.detail && !deletedTracking)
+    d.selected = listIds[0] || "";
   if (d.detail && ((d.space === 2 && !benefit(d.selected)) || (d.space !== 2 && !offers[d.selected]))) {
     d.detail = false;
     d.selected = listIds[0] || "";
@@ -495,9 +497,14 @@ function drawDevice(d) {
         ? blank("暂无选择", "选择一项查看详细信息。")
         : d.space === 0
           ? offerDetail(d, d.selected)
-          : d.space === 1
-            ? trackDetail(d, d.selected)
-            : benefitDetail(d, d.selected);
+          : deletedTracking
+            ? sectionBody(
+                d,
+                blank("活动已移入回收站", "恢复活动后才能继续操作。", "", action("trash", "查看回收站")),
+              )
+            : d.space === 1
+              ? trackDetail(d, d.selected)
+              : benefitDetail(d, d.selected);
   const contents = `<div class="content ${d.space === 1 && d.mode ? "calendarMode" : ""}">${narrow(d) ? (d.detail ? detail : list(d)) : list(d) + detail}</div>`;
 
   root.innerHTML = d.phone
