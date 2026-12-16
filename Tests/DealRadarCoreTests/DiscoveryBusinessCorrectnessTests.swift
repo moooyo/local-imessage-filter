@@ -758,14 +758,15 @@ struct DiscoveryBusinessCorrectnessTests {
         #expect(merged.isFavorite == false)
         #expect(merged.planningRules == planB)
         #expect(merged.trackedAt == nil)
+        #expect(merged.trackingState == .explicitStopped)
         #expect(merged.userFieldTimestamps["is_dismissed"] == t2)
         #expect(merged.userFieldTimestamps["is_favorite"] == t2)
         #expect(merged.userFieldTimestamps["planning_json"] == t2)
-        #expect(merged.userFieldTimestamps["tracked_at"] == t2)
 
         let mergedParts = try wallet.fetchParticipations(offerId: rawA.id)
         #expect(mergedParts.count == 1)
         #expect(mergedParts[0].trackingEnabled == false)
+        #expect(mergedParts[0].trackingSource == .stopped)
         #expect(mergedParts[0].reminderLevel == .off)
 
         // Stopped tracking on absorbed offer must not be wiped out by default untracked target
@@ -776,6 +777,6 @@ struct DiscoveryBusinessCorrectnessTests {
 
         let preservedStop = try repo.mergeOffers(sourceOfferId: stoppedSource.id, into: defaultUntracked.id, now: t2)
         #expect(preservedStop.trackedAt == nil)
-        #expect(preservedStop.userFieldTimestamps["tracked_at"] != nil)
+        #expect(preservedStop.trackingState == .explicitStopped)
     }
 }

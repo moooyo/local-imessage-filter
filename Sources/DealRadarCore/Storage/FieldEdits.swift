@@ -157,46 +157,30 @@ public enum LocalMerge {
         _ local: ParticipationRecord,
         _ incoming: ParticipationRecord
     ) -> ParticipationRecord {
-        let localTS = local.userFieldTimestamps
-        let incomingTS = incoming.userFieldTimestamps
-        var mergedTS = localTS
-        for (k, v) in incomingTS {
-            mergedTS[k] = mergedTS[k].map { FieldClock.latest($0, v) } ?? v
-        }
-
         var merged = local
-        if localTS["enrollment_state"] != nil || incomingTS["enrollment_state"] != nil {
-            merged.enrollmentState = FieldClock.pick(
-                local.enrollmentState, incoming.enrollmentState,
-                at: localTS["enrollment_state"], incomingTS["enrollment_state"]
-            )
-        } else if localTS["enrollment_evidence"] != nil || incomingTS["enrollment_evidence"] != nil {
-            merged.enrollmentState = FieldClock.pick(
-                local.enrollmentState, incoming.enrollmentState,
-                at: localTS["enrollment_evidence"], incomingTS["enrollment_evidence"]
-            )
+        if local.enrollmentLocked != incoming.enrollmentLocked {
+            merged.enrollmentState = local.enrollmentLocked ? local.enrollmentState : incoming.enrollmentState
         } else if local.enrollmentState != incoming.enrollmentState,
                   local.enrollmentState == .notEnrolled || incoming.enrollmentState == .notEnrolled {
             merged.enrollmentState = local.enrollmentState == .notEnrolled ? incoming.enrollmentState : local.enrollmentState
         }
+        merged.enrollmentLocked = local.enrollmentLocked || incoming.enrollmentLocked
 
-        if localTS["tracking_enabled"] != nil || incomingTS["tracking_enabled"] != nil {
-            let l = FieldClock.key(localTS["tracking_enabled"]), r = FieldClock.key(incomingTS["tracking_enabled"])
-            if l != r {
-                merged.trackingEnabled = r > l ? incoming.trackingEnabled : local.trackingEnabled
+        if local.trackingEnabled || incoming.trackingEnabled {
+            merged.trackingEnabled = true
+            if local.trackingSource == .explicit || incoming.trackingSource == .explicit {
+                merged.trackingSource = .explicit
             } else {
-                merged.trackingEnabled = local.trackingEnabled && incoming.trackingEnabled
+                merged.trackingSource = .auto
             }
-        } else if mergedTS["auto_tracked_at"] != nil || mergedTS["auto_track_cleared_at"] != nil {
-            merged.trackingEnabled = FieldClock.key(mergedTS["auto_tracked_at"]) > FieldClock.key(mergedTS["auto_track_cleared_at"])
+            if !local.trackingEnabled {
+                merged.reminderLevel = incoming.reminderLevel
+            }
         } else {
-            merged.trackingEnabled = local.trackingEnabled || incoming.trackingEnabled
+            merged.trackingEnabled = false
+            merged.trackingSource = (local.trackingSource == .stopped || incoming.trackingSource == .stopped) ? .stopped : .none
+            merged.reminderLevel = .off
         }
-
-        merged.reminderLevel = FieldClock.pick(
-            local.reminderLevel, incoming.reminderLevel,
-            at: localTS["reminder_level"], incomingTS["reminder_level"]
-        )
 
         var occStates = local.occurrenceStates
         for (k, rVal) in incoming.occurrenceStates {
@@ -223,7 +207,6 @@ public enum LocalMerge {
         merged.logs = mergeProgressLogs(local.logs, incoming.logs)
         merged.sourceIds = Array(Set(local.sourceIds + incoming.sourceIds)).sorted()
         merged.createdAt = FieldClock.earliest(local.createdAt, incoming.createdAt)
-        merged.userFieldTimestamps = mergedTS
         return merged
     }
 }

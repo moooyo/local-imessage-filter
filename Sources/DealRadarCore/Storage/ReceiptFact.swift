@@ -137,7 +137,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                 if category == .enrollment {
                     let proofs = try Self.filter(Column("participation_id") == participationID && Column("id") != id
                         && Column("category") == FactCategory.enrollment.rawValue && Column("decision") == "applied").fetchAll(db)
-                    if !proofs.contains(where: { $0.slot == slot }), row.userFieldTimestamps["enrollment_state"] == nil {
+                    if !proofs.contains(where: { $0.slot == slot }), !row.enrollmentLocked {
                         if let slot {
                             let key = "enrollment:" + slot
                             if row.occurrenceStates[key]?.status == .enrolled {
@@ -146,7 +146,6 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                             }
                         } else if row.enrollmentState == .enrolled {
                             row.enrollmentState = .notEnrolled
-                            row.userFieldTimestamps["enrollment_evidence"] = FieldClock.next(now, after: row.userFieldTimestamps["enrollment_evidence"])
                         }
                     }
                     if !proofs.contains(where: { $0.sourceID == sourceID }), !row.logs.contains(where: { $0.sourceId == sourceID }) {

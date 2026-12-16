@@ -776,7 +776,7 @@ struct EventIdentityAndPlanningTests {
         let profile = UserProfileRecord(quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 10)
         let now = try #require(ISO8601Timestamp.date(from: "2026-12-16T01:00:00Z")) // 09:00 CST
 
-        // 1) Explicitly stopped campaign (trackedAt == nil && userFieldTs["tracked_at"] != nil):
+        // 1) Explicitly stopped campaign (`trackingState == .explicitStopped`):
         // even if a late receipt kept trackingEnabled == true on a participation, future occurrences are suppressed!
         let stoppedOffer = OfferRecord(
             id: "o-stopped",
@@ -791,7 +791,7 @@ struct EventIdentityAndPlanningTests {
                 dropSchedule: DropSchedule(cadence: .weekly, hour: 10, minute: 0, timezone: "Asia/Shanghai", weekdays: [5])
             ),
             trackedAt: nil,
-            userFieldTs: ["tracked_at": "2026-12-15T10:00:00Z"]
+            trackingState: .explicitStopped
         )
         let latePart = ParticipationRecord(
             offerId: stoppedOffer.id,

@@ -136,6 +136,13 @@ public struct ProgressSnapshot: Codable, Hashable, Sendable {
     }
 }
 
+public enum ParticipationTrackingSource: String, Codable, Hashable, CaseIterable, Sendable {
+    case none
+    case auto
+    case explicit
+    case stopped
+}
+
 public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "participations"
 
@@ -144,7 +151,10 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
     public var periodKey: String
     public var subjectHoldingId: String?
     public var enrollmentState: EnrollmentState
+    public var enrollmentLocked: Bool
     public var trackingEnabled: Bool
+    public var trackingSource: ParticipationTrackingSource
+    public var trackingGeneration: Int64
     public var reminderLevel: ReminderLevel
     public var occurrenceStatesJSON: String
     public var personalRemindersJSON: String
@@ -152,7 +162,6 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
     public var logsJSON: String
     public var sourceIdsJSON: String
     public var createdAt: String
-    public var userFieldTsJSON: String
 
     public enum CodingKeys: String, CodingKey {
         case id
@@ -160,7 +169,10 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         case periodKey = "period_key"
         case subjectHoldingId = "subject_holding_id"
         case enrollmentState = "enrollment_state"
+        case enrollmentLocked = "enrollment_locked"
         case trackingEnabled = "tracking_enabled"
+        case trackingSource = "tracking_source"
+        case trackingGeneration = "tracking_generation"
         case reminderLevel = "reminder_level"
         case occurrenceStatesJSON = "occurrence_states_json"
         case personalRemindersJSON = "personal_reminders_json"
@@ -168,7 +180,6 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         case logsJSON = "logs_json"
         case sourceIdsJSON = "source_ids_json"
         case createdAt = "created_at"
-        case userFieldTsJSON = "user_field_ts_json"
     }
 
     public init(
@@ -177,15 +188,17 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         periodKey: String,
         subjectHoldingId: String? = nil,
         enrollmentState: EnrollmentState = .notEnrolled,
+        enrollmentLocked: Bool = false,
         trackingEnabled: Bool = false,
+        trackingSource: ParticipationTrackingSource? = nil,
+        trackingGeneration: Int64 = 0,
         reminderLevel: ReminderLevel = .off,
         occurrenceStates: [String: OccurrenceState] = [:],
         personalReminders: [PersonalReminderTime] = [],
         quotaUseIds: [String] = [],
         logs: [ProgressSnapshot] = [],
         sourceIds: [String] = [],
-        createdAt: String = ISO8601Timestamp.string(),
-        userFieldTs: [String: String] = [:]
+        createdAt: String = ISO8601Timestamp.string()
     ) {
         self.id = id ?? DeterministicUUID.participationID(
             offerId: offerId,
@@ -196,7 +209,10 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         self.periodKey = periodKey
         self.subjectHoldingId = subjectHoldingId
         self.enrollmentState = enrollmentState
+        self.enrollmentLocked = enrollmentLocked
         self.trackingEnabled = trackingEnabled
+        self.trackingSource = trackingSource ?? (trackingEnabled ? .explicit : .none)
+        self.trackingGeneration = trackingGeneration
         self.reminderLevel = reminderLevel
         self.occurrenceStatesJSON = CoreJSON.encode(occurrenceStates)
         self.personalRemindersJSON = CoreJSON.encode(personalReminders)
@@ -204,15 +220,6 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         self.logsJSON = CoreJSON.encode(logs)
         self.sourceIdsJSON = CoreJSON.encode(Array(Set(sourceIds)).sorted())
         self.createdAt = createdAt
-        self.userFieldTsJSON = CoreJSON.encode(userFieldTs)
-    }
-
-    static let trackingFields = ["explicit_join", "tracking_enabled", "reminder_level", "auto_tracked_at",
-                                 "auto_track_cleared_at", "campaign_join_at"]
-
-    var latestPlanClock: String? {
-        let stamps = userFieldTimestamps
-        return Self.trackingFields.compactMap { stamps[$0] }.reduce(nil as String?, FieldClock.latest)
     }
 
     public var occurrenceStates: [String: OccurrenceState] {
@@ -320,11 +327,6 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
     public var sourceIds: [String] {
         get { CoreJSON.decode([String].self, from: sourceIdsJSON, default: []) }
         set { sourceIdsJSON = CoreJSON.encode(Array(Set(newValue)).sorted()) }
-    }
-
-    public var userFieldTimestamps: [String: String] {
-        get { CoreJSON.decode([String: String].self, from: userFieldTsJSON, default: [:]) }
-        set { userFieldTsJSON = CoreJSON.encode(newValue) }
     }
 }
 

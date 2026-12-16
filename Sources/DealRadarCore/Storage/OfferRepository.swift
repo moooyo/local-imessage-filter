@@ -646,20 +646,15 @@ public final class OfferRepository: Sendable {
             }
 
             // 4. Reconcile campaign tracking intent and participations (B -> A under A's deterministic UUIDv5 scope ID)
-            let aParts = try ParticipationRecord
-                .filter(Column("offer_id") == aId)
-                .fetchAll(db)
             let bParts = try ParticipationRecord
                 .filter(Column("offer_id") == bId)
                 .fetchAll(db)
-            let latestPlanClock = (aParts + bParts).compactMap(\.latestPlanClock).reduce(nil as String?, FieldClock.latest)
-            let hadTrackingConflict = (target.campaignTrackingState.isExplicitlyStopped && absorbed.campaignTrackingState.isTracked)
-                || (absorbed.campaignTrackingState.isExplicitlyStopped && target.campaignTrackingState.isTracked)
+            let hadTrackingConflict = (target.trackingState.isExplicitlyStopped && absorbed.trackingState.isTracked)
+                || (absorbed.trackingState.isExplicitlyStopped && target.trackingState.isTracked)
             let trackingChoice: MergeFieldChoice? = hadTrackingConflict ? resolution?.fieldChoices["tracked_at"] : nil
             target.applyMergedTracking(
                 from: absorbed,
                 keepTargetOnConflict: trackingChoice.map { $0 == .keepTarget },
-                latestParticipationClock: latestPlanClock,
                 now: now
             )
             try target.update(db)
@@ -671,7 +666,7 @@ public final class OfferRepository: Sendable {
                     subjectHoldingId: bPart.subjectHoldingId
                 )
                 let existing = try ParticipationRecord.fetchOne(db, key: targetPartID)
-                var moved = Self.consolidatePeriod(existing, with: bPart, offer: target, choice: trackingChoice, now: now)
+                var moved = Self.consolidatePeriod(existing, with: bPart, offer: target, choice: trackingChoice)
                 moved.id = targetPartID
                 moved.offerId = target.id
                 try moved.save(db)
@@ -682,7 +677,9 @@ public final class OfferRepository: Sendable {
                 )
                 try bPart.delete(db)
             }
-            try WalletRepository.reconcileCampaignTracking(target, in: db)
+            if target.trackingState.isExplicitlyStopped {
+                try WalletRepository.stopAllParticipations(for: target.id, now: now, in: db)
+            }
             target = try OfferRecord.fetchOne(db, key: aId) ?? target
 
             // 5. Reassign local receipt facts, discovery results and hard-delete absorbed offer B
@@ -693,18 +690,14 @@ public final class OfferRepository: Sendable {
         }
     }
 
-    /// Move and collision use one rule. Merge unrelated data normally, but retain the selected
-    /// active plan as a unit: a reminder from the losing stop cannot mute the selected period.
+    /// Move and collision use one rule: merge unrelated data normally while retaining the selected
+    /// active plan's tracking and reminder choice as a unit.
     private static func consolidatePeriod(
         _ existing: ParticipationRecord?, with incoming: ParticipationRecord,
-        offer: OfferRecord, choice: MergeFieldChoice?, now: String
+        offer: OfferRecord, choice: MergeFieldChoice?
     ) -> ParticipationRecord {
         var result = existing.map { LocalMerge.consolidateParticipation($0, incoming) } ?? incoming
-        guard offer.campaignTrackingState.isTracked else { return result }
-        let boundary = FieldClock.latest(offer.effectiveTrackingStoppedAt, offer.effectiveTrackingJoinedAt)
-        let latest = FieldClock.latest(result.latestPlanClock, boundary)
-        var stamps = result.userFieldTimestamps
-        var selectedIncoming = false
+        guard offer.trackingState.isTracked else { return result }
         if let existing {
             let selected: ParticipationRecord?
             switch choice {
@@ -715,36 +708,13 @@ public final class OfferRepository: Sendable {
             }
             if let selected, selected.trackingEnabled {
                 result.trackingEnabled = true
+                result.trackingSource = selected.trackingSource == .none ? .explicit : selected.trackingSource
                 result.reminderLevel = selected.reminderLevel
-                let selectedStamps = selected.userFieldTimestamps
-                for key in ParticipationRecord.trackingFields { stamps[key] = selectedStamps[key] }
-                selectedIncoming = selected.id == incoming.id
-                result.userFieldTimestamps = stamps
             }
         }
-        guard result.trackingEnabled else { return result }
-        let join = offer.campaignTrackingState.explicitJoin
-        let stopped = offer.effectiveTrackingStoppedAt
-        let needsRecovery = stopped.map {
-            !WalletRepository.participationSurvivesStop(result, stoppedAt: $0, resumedAt: join)
-        } ?? false
-        if selectedIncoming || needsRecovery || (existing == nil && stopped != nil) {
-            let resolved = FieldClock.next(now, after: latest)
-            if stamps["explicit_join"] != nil || choice != nil {
-                stamps["explicit_join"] = resolved
-                stamps["tracking_enabled"] = resolved
-            } else if stamps["tracking_enabled"] != nil || existing?.userFieldTimestamps["tracking_enabled"] != nil {
-                stamps["tracking_enabled"] = resolved
-            } else {
-                stamps["auto_tracked_at"] = resolved
-            }
-            if existing != nil { stamps["reminder_level"] = resolved }
+        if result.trackingEnabled && choice != nil {
+            result.trackingSource = .explicit
         }
-        if let join, stamps["explicit_join"] == nil,
-           FieldClock.key(FieldClock.latest(stamps["tracking_enabled"], stamps["auto_tracked_at"])) >= FieldClock.key(join) {
-            stamps["campaign_join_at"] = FieldClock.latest(stamps["campaign_join_at"], join)
-        }
-        result.userFieldTimestamps = stamps
         return result
     }
 

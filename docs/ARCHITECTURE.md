@@ -140,11 +140,11 @@ The Mac maintains one private GRDB `DatabasePool` at `~/Library/Application Supp
 
 The clean-slate schema (`v1_mac_local`) defines **9 local Mac SQLite tables**: `sources`, `receipt_facts`, `offers`, `discovery_results`, `holdings`, `participations`, `entitlements`, `user_profile`, and `local_kv`. Progress snapshots and entitlement ledgers remain embedded on their parent records.
 
-All multi-writer and cloud synchronization metadata has been removed from the schema and models: there are no `ck_system_fields`, `sync_dirty`, `local_revision`, `ai_updated_at`, `system_updated_at`, `holdings.user_field_ts_json`, `user_profile.user_field_ts_json`, `entitlements.user_field_ts_json`, `user_profile.primary_reminder_device`, `unlock:<field>` tombstones, `enrollment_source:<id>` clocks, `pending_ck_deletes`, `pending_asset_uploads`, or `ck_sync_engine_state`.
+All multi-writer and cloud synchronization metadata has been removed from the schema and models: there are no `ck_system_fields`, `sync_dirty`, `local_revision`, `ai_updated_at`, `system_updated_at`, `holdings.user_field_ts_json`, `user_profile.user_field_ts_json`, `participations.user_field_ts_json`, `entitlements.user_field_ts_json`, `user_profile.primary_reminder_device`, `unlock:<field>` tombstones, `enrollment_source:<id>` clocks, 4-clock campaign tracking maps, `pending_ck_deletes`, `pending_asset_uploads`, or `ck_sync_engine_state`.
 
-Local edit protection is now explicit per table:
-- **`offers` (`user_field_ts_json`):** slimmed strictly to per-field AI-overwrite locks (the 10 AI-editable fields, unlocked simply by deleting the key), explicit merge-conflict markers for `is_favorite`/`is_dismissed`, and canonical campaign tracking clocks (`tracking_joined_at`, `tracking_stopped_at`, `auto_tracked_at`, `auto_track_cleared_at`, `tracked_at`). Pure user fields (`user_notes`, `fit_override`, `deleted_at`) carry no redundant timestamp map entries.
-- **`participations` (`user_field_ts_json`):** local optimistic concurrency (`WriteConflict`) and per-participation tracking/enrollment locks (`enrollment_state`, `tracking_enabled`, `explicit_join`, `reminder_level`, `auto_tracked_at`, `auto_track_cleared_at`, `campaign_join_at`).
+Local edit protection and tracking state are explicit per table:
+- **`offers` (`tracking_state` + slimmed `user_field_ts_json`):** explicit `tracking_state` enum (`untracked | auto_tracked | explicit_tracked | explicit_stopped`) alongside `tracked_at`; `user_field_ts_json` holds strictly per-field AI-overwrite locks (the 10 AI-editable fields, unlocked by deleting the key) and explicit merge-conflict markers for `is_favorite`/`is_dismissed`.
+- **`participations` (`tracking_source` + `enrollment_locked`):** `user_field_ts_json` is removed completely and replaced by explicit `tracking_source` (`none | auto | explicit | stopped`) and `enrollment_locked` (`0 | 1`).
 - **`entitlements` (`locked_fields_json` + `unlinked_holding_ids_json`):** `user_field_ts_json` is removed completely and replaced by two typed non-timestamp sets: `locked_fields_json` (AI-lock protection on `credential_code`, `expires_at`, `expected_payout_deadline`, `value_display`, `state`) and `unlinked_holding_ids_json` (explicit holding-unlink history distinguishing formerly limited allowance pools from client-wide pools and blocking unwanted auto-relinking).
 
 The `discovery_results` table addresses a reproduced replay failure: after a merge, split, or purge, a delayed poster must follow the individual discovery result, not its original draft ID or a second model guess. A source can have several independent outputs. A result stores its current owner, not a chain of aliases. Retiring an output sets `offer_id = NULL` and keeps only the local result key and source association until the source is removed.
@@ -311,10 +311,11 @@ CREATE TABLE offers (
     is_dismissed               INTEGER NOT NULL DEFAULT 0, -- suppress only this offer, preserve favorite
     is_favorite                INTEGER NOT NULL DEFAULT 0, -- Preserved even while dismissed; restored dismissal returns to Favorites
     tracked_at                 TEXT,                       -- First-added-to-Tracking UTC instant for stable newest-first Tracking sort (G7)
+    tracking_state             TEXT NOT NULL DEFAULT 'untracked', -- untracked | auto_tracked | explicit_tracked | explicit_stopped
     published_at               TEXT NOT NULL, -- Pinned to original publication time (never bumped by material updates, reposts, or reanalysis)
     deleted_at                 TEXT,          -- non-null => 30-day trash; hard-deleted on expiry/manual purge
     created_at                 TEXT NOT NULL,
-    user_field_ts_json         TEXT NOT NULL DEFAULT '{}'  -- Per-field AI-overwrite lock, local WriteConflict & campaign tracking clocks
+    user_field_ts_json         TEXT NOT NULL DEFAULT '{}'  -- Per-field AI-overwrite locks & explicit favorite/dismissed merge markers
     -- Target: change_history_json TEXT NOT NULL DEFAULT '[]' -- [OfferFieldChange]: in-place material-change date & before/after values (G4)
 );
 CREATE INDEX idx_offers_feed ON offers(deleted_at, category, published_at DESC);
@@ -353,15 +354,17 @@ CREATE TABLE participations (
     period_key              TEXT NOT NULL,    -- e.g. "2026-12", "2026-Q4", "one_time"
     subject_holding_id      TEXT,             -- optional logical ref to holdings.id
     enrollment_state        TEXT NOT NULL DEFAULT 'not_enrolled', -- not_enrolled | enrolled | skipped
+    enrollment_locked       INTEGER NOT NULL DEFAULT 0,           -- 1 => user confirmed/locked enrollment against automatic override
     tracking_enabled        INTEGER NOT NULL DEFAULT 0,           -- one-tap Track sets 1 immediately (reminders stay off)
+    tracking_source         TEXT NOT NULL DEFAULT 'none',         -- none | auto | explicit | stopped
+    tracking_generation     INTEGER NOT NULL DEFAULT 0,           -- Monotonic counter invalidating stale drafts across stop/rejoin
     reminder_level          TEXT NOT NULL DEFAULT 'off',          -- off | normal | must_grab (drops only)
     occurrence_states_json  TEXT NOT NULL DEFAULT '{}',           -- [occurrenceKey: OccurrenceState] independent confirm/skip per occurrence in period
     personal_reminders_json TEXT NOT NULL DEFAULT '[]',           -- [PersonalReminderTime] optional local personal reminder instants (C3)
     quota_use_ids_json      TEXT NOT NULL DEFAULT '[]',           -- Unique actions; YYYY-MM-DD::action for date-scoped quota use
     logs_json               TEXT NOT NULL DEFAULT '[]',           -- [ProgressSnapshot], soft-deletable by deletedAt
     source_ids_json         TEXT NOT NULL DEFAULT '[]',
-    created_at              TEXT NOT NULL,
-    user_field_ts_json      TEXT NOT NULL DEFAULT '{}'            -- Local tracking clocks, enrollment-source undo stamps & WriteConflict checks
+    created_at              TEXT NOT NULL
 );
 CREATE UNIQUE INDEX idx_participations_scope
     ON participations(offer_id, period_key, COALESCE(subject_holding_id, ''));

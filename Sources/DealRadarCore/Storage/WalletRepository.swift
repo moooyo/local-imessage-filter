@@ -221,12 +221,10 @@ public final class WalletRepository: Sendable {
             now: now,
             explicitJoin: true
         ) { rec in
-            guard !rec.trackingEnabled || rec.userFieldTimestamps["explicit_join"] == nil else { return }
+            guard !rec.trackingEnabled || rec.trackingSource != .explicit else { return }
             rec.trackingEnabled = true
+            rec.trackingSource = .explicit
             rec.reminderLevel = reminderLevel
-            var ts = rec.userFieldTimestamps
-            ts["reminder_level"] = FieldClock.next(now, after: ts["reminder_level"])
-            rec.userFieldTimestamps = ts
         }
     }
 
@@ -236,113 +234,29 @@ public final class WalletRepository: Sendable {
             guard var offer = try OfferRecord.fetchOne(db, key: offerId), offer.deletedAt == nil else {
                 throw WriteConflict.inactive
             }
-            let plans = try ParticipationRecord.filter(Column("offer_id") == offer.id).fetchAll(db)
-            let latestOfferClock = FieldClock.latest(
-                FieldClock.latest(offer.effectiveTrackingStoppedAt, offer.effectiveTrackingJoinedAt),
-                offer.userFieldTimestamps["tracked_at"]
-            )
-            let latestPlanClock = plans.compactMap(\.latestPlanClock).reduce(nil as String?, FieldClock.latest)
-            let stopTS = FieldClock.next(now, after: FieldClock.latest(latestOfferClock, latestPlanClock))
-            offer.applyCanonicalTrackingState(
-                joinedAt: offer.effectiveTrackingJoinedAt,
-                stoppedAt: stopTS,
-                autoTrackedAt: offer.effectiveAutoTrackedAt,
-                autoTrackClearedAt: offer.autoTrackClearedAt
-            )
+            offer.trackingState = .explicitStopped
+            offer.trackedAt = nil
             try offer.update(db)
-            try Self.reconcileCampaignTracking(offer, in: db)
+            try Self.stopAllParticipations(for: offer.id, now: now, in: db)
         }
     }
 
-    static func participationSurvivesStop(
-        _ rec: ParticipationRecord,
-        stoppedAt: String,
-        resumedAt: String?
-    ) -> Bool {
-        if let childExplicitJoin = rec.userFieldTimestamps["explicit_join"],
-           FieldClock.key(childExplicitJoin) > FieldClock.key(stoppedAt) {
-            return true
-        }
-        guard rec.trackingEnabled else { return false }
-        let childAutoTrack = rec.userFieldTimestamps["auto_tracked_at"]
-        let childManualTrack = rec.userFieldTimestamps["tracking_enabled"]
-        if let postStopTrack = FieldClock.latest(childAutoTrack, childManualTrack),
-           FieldClock.key(postStopTrack) > FieldClock.key(stoppedAt) {
-            if let campaignJoin = rec.userFieldTimestamps["campaign_join_at"],
-               FieldClock.key(campaignJoin) > FieldClock.key(stoppedAt),
-               FieldClock.key(postStopTrack) >= FieldClock.key(campaignJoin) {
-                return true
-            }
-            if let resumedAt,
-               FieldClock.key(postStopTrack) > FieldClock.key(resumedAt) {
-                return true
-            }
-        }
-        return false
-    }
-
-    /// Reconciles campaign-level and period-level tracking so parent and children stay consistent.
-    /// A strictly later explicit join resumes the campaign and only its chosen period; ties resolve to stop.
-    static func reconcileCampaignTracking(
-        _ initialOffer: OfferRecord,
-        in db: Database
-    ) throws {
-        var offer = initialOffer
-        let plans = try ParticipationRecord.filter(Column("offer_id") == offer.id).fetchAll(db)
-
-        let currentStoppedAt = offer.effectiveTrackingStoppedAt
-        let earliestPostStopChildJoin = FieldClock.earliest(
-            plans.compactMap { rec -> String? in
-                let join: String?
-                if let explicit = rec.userFieldTimestamps["explicit_join"] {
-                    join = explicit
-                } else if rec.trackingEnabled, let campaignJoin = rec.userFieldTimestamps["campaign_join_at"] {
-                    join = campaignJoin
-                } else {
-                    join = nil
-                }
-                guard let join else { return nil }
-                return (currentStoppedAt == nil || FieldClock.key(join) > FieldClock.key(currentStoppedAt)) ? join : nil
-            }
-        )
-        if offer.campaignTrackingState.explicitJoin == nil, let promoteJoin = earliestPostStopChildJoin {
-            let offerBefore = offer
-            offer.applyCanonicalTrackingState(
-                joinedAt: promoteJoin,
-                stoppedAt: currentStoppedAt,
-                autoTrackedAt: offer.effectiveAutoTrackedAt,
-                autoTrackClearedAt: offer.autoTrackClearedAt
-            )
-            if offer != offerBefore {
-                try offer.update(db)
-            }
-        }
-
-        guard let stoppedAt = offer.effectiveTrackingStoppedAt else { return }
-        let campaignResumedAt: String?
-        if case .explicitlyTracked(let since) = offer.campaignTrackingState {
-            campaignResumedAt = earliestPostStopChildJoin.map { FieldClock.earliest(since, $0) } ?? since
-        } else {
-            campaignResumedAt = nil
-        }
-
+    /// Disables tracking, clears reminders, and soft-deletes unexecuted future personal reminders
+    /// across all participations of a stopped campaign in one transaction.
+    static func stopAllParticipations(for offerID: String, now: String, in db: Database) throws {
+        let plans = try ParticipationRecord.filter(Column("offer_id") == offerID).fetchAll(db)
+        let stopDate = ISO8601Timestamp.date(from: now)
         for var rec in plans {
-            if Self.participationSurvivesStop(rec, stoppedAt: stoppedAt, resumedAt: campaignResumedAt) {
-                continue
-            }
             let old = rec
             rec.trackingEnabled = false
+            rec.trackingSource = .stopped
             rec.reminderLevel = .off
-            if let date = ISO8601Timestamp.date(from: stoppedAt) {
-                rec.clearUnexecutedPersonalReminders(after: date, now: stoppedAt)
+            if let stopDate {
+                rec.clearUnexecutedPersonalReminders(after: stopDate, now: now)
             }
-            var ts = rec.userFieldTimestamps
-            for key in ["tracking_enabled", "reminder_level"] {
-                if ts[key] == nil || FieldClock.key(ts[key]) < FieldClock.key(stoppedAt) {
-                    ts[key] = stoppedAt
-                }
+            if old.trackingEnabled != rec.trackingEnabled || old.trackingSource != rec.trackingSource {
+                rec.trackingGeneration += 1
             }
-            rec.userFieldTimestamps = ts
             guard old != rec else { continue }
             try rec.update(db)
         }
@@ -363,27 +277,19 @@ public final class WalletRepository: Sendable {
         guard row.reminderLevel == confirmed.reminderLevel,
               row.personalReminders == confirmed.personalReminders,
               row.logs == confirmed.logs,
-              row.userFieldTimestamps["tracking_enabled"] == nil,
-              row.userFieldTimestamps["explicit_join"] == nil,
-              row.userFieldTimestamps["tracking_enabled"] == confirmed.userFieldTimestamps["tracking_enabled"],
-              row.userFieldTimestamps["explicit_join"] == confirmed.userFieldTimestamps["explicit_join"],
-              row.userFieldTimestamps["auto_tracked_at"] == confirmed.userFieldTimestamps["auto_tracked_at"]
+              row.trackingSource == .auto,
+              confirmed.trackingSource == .auto
         else { throw WriteConflict.stale("tracking") }
 
         row.trackingEnabled = false
-        var rowTS = row.userFieldTimestamps
-        rowTS["auto_track_cleared_at"] = FieldClock.next(
-            now,
-            after: FieldClock.latest(rowTS["auto_tracked_at"], rowTS["auto_track_cleared_at"])
-        )
-        row.userFieldTimestamps = rowTS
+        row.trackingSource = .none
+        row.trackingGeneration += 1
 
         let others = try ParticipationRecord
             .filter(Column("offer_id") == offer.id && Column("id") != row.id && Column("tracking_enabled") == true)
             .fetchCount(db)
-        if others == 0 && previousOfferTrackedAt == nil,
-           case .automaticallyTracked = offer.campaignTrackingState {
-            offer.clearAutomaticTracking(now: now)
+        if others == 0 && previousOfferTrackedAt == nil && offer.trackingState == .autoTracked {
+            offer.clearAutomaticTracking()
             try offer.update(db)
         }
     }
@@ -394,17 +300,15 @@ public final class WalletRepository: Sendable {
         state: EnrollmentState = .enrolled, now: String = ISO8601Timestamp.string()
     ) throws -> ParticipationRecord {
         try upsertParticipation(offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId, now: now) { rec in
-            var ts = rec.userFieldTimestamps
-            guard rec.trackingEnabled || ts["tracking_enabled"] == nil else {
+            guard rec.trackingEnabled || rec.trackingSource != .stopped else {
                 throw WriteConflict.inactive
             }
             if state == .enrolled && !rec.trackingEnabled {
                 rec.trackingEnabled = true
-                ts["tracking_enabled"] = FieldClock.next(now, after: ts["tracking_enabled"])
+                rec.trackingSource = .explicit
             }
             rec.enrollmentState = state
-            ts["enrollment_state"] = FieldClock.next(now, after: ts["enrollment_state"])
-            rec.userFieldTimestamps = ts
+            rec.enrollmentLocked = true
         }
     }
 
@@ -418,7 +322,7 @@ public final class WalletRepository: Sendable {
                                 now: now, in: db) { rec in
             rec.setEnrollmentSource(sourceId, present: true, now: now)
             guard rec.enrollmentState != .skipped,
-                  rec.enrollmentState == .enrolled || rec.userFieldTimestamps["enrollment_state"] == nil else { return }
+                  rec.enrollmentState == .enrolled || !rec.enrollmentLocked else { return }
             if let slot {
                 let id = OccurrenceIdentity(participationID: rec.id, offerID: offerId, periodKey: periodKey,
                                             kind: .enrollmentWindow, slotKey: slot)
@@ -426,9 +330,11 @@ public final class WalletRepository: Sendable {
                 rec.setOccurrenceState(.enrolled, for: id, now: now)
             } else {
                 rec.enrollmentState = .enrolled
-                rec.userFieldTimestamps["enrollment_evidence"] = FieldClock.next(now, after: rec.userFieldTimestamps["enrollment_evidence"])
             }
-            if rec.userFieldTimestamps["tracking_enabled"] == nil { rec.trackingEnabled = true }
+            if rec.trackingSource == .none {
+                rec.trackingEnabled = true
+                rec.trackingSource = .auto
+            }
         }
     }
 
@@ -468,7 +374,9 @@ public final class WalletRepository: Sendable {
             }
             let current = rec.occurrenceState(for: identity)
             guard base.occurrenceState(for: identity) == current,
-                  base.userFieldTimestamps["tracking_enabled"] == rec.userFieldTimestamps["tracking_enabled"] else {
+                  base.trackingEnabled == rec.trackingEnabled,
+                  base.trackingSource == rec.trackingSource,
+                  base.trackingGeneration == rec.trackingGeneration else {
                 throw WriteConflict.stale(identity.stateKey)
             }
             if identity.kind == .personalReminder {
@@ -678,9 +586,6 @@ public final class WalletRepository: Sendable {
         ) { rec in
             guard rec.trackingEnabled else { throw WriteConflict.inactive }
             rec.reminderLevel = level
-            var ts = rec.userFieldTimestamps
-            ts["reminder_level"] = FieldClock.next(now, after: ts["reminder_level"])
-            rec.userFieldTimestamps = ts
         }
     }
 
@@ -739,7 +644,9 @@ public final class WalletRepository: Sendable {
         ) { rec in
             guard rec.trackingEnabled else { throw WriteConflict.inactive }
             guard base.id == rec.id, base.logs == rec.logs,
-                  base.userFieldTimestamps["tracking_enabled"] == rec.userFieldTimestamps["tracking_enabled"] else {
+                  base.trackingEnabled == rec.trackingEnabled,
+                  base.trackingSource == rec.trackingSource,
+                  base.trackingGeneration == rec.trackingGeneration else {
                 throw WriteConflict.stale("progress")
             }
             rec.appendProgress(snapshot)
@@ -809,40 +716,20 @@ public final class WalletRepository: Sendable {
             id: detID, offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId,
             createdAt: now
         )
-        let campaignStopped = CalendarPlanner.isCampaignExplicitlyStopped(offer)
-        if !explicitJoin, campaignStopped, let stoppedAt = offer.effectiveTrackingStoppedAt {
-            guard FieldClock.key(rec.userFieldTimestamps["explicit_join"]) <= FieldClock.key(stoppedAt) else {
-                throw WriteConflict.stale("tracking")
-            }
+        let campaignStopped = offer.trackingState.isExplicitlyStopped
+        if !explicitJoin && campaignStopped {
             rec.trackingEnabled = false
             rec.reminderLevel = .off
         }
         try mutate(&rec)
         if explicitJoin {
-            if rec.trackingEnabled,
-               existing?.trackingEnabled != true
-                || existing?.userFieldTimestamps["explicit_join"] == nil
-                || campaignStopped {
-                let prevOfferClock = FieldClock.latest(
-                    FieldClock.latest(offer.effectiveTrackingStoppedAt, offer.effectiveTrackingJoinedAt),
-                    offer.userFieldTimestamps["tracked_at"]
-                )
-                let prevRecClock = FieldClock.latest(
-                    existing?.userFieldTimestamps["tracking_enabled"],
-                    existing?.userFieldTimestamps["explicit_join"]
-                )
-                let joinTS = FieldClock.next(now, after: FieldClock.latest(prevOfferClock, prevRecClock))
-                var recTS = rec.userFieldTimestamps
-                recTS["tracking_enabled"] = joinTS
-                recTS["explicit_join"] = joinTS
-                rec.userFieldTimestamps = recTS
-                if offer.campaignTrackingState.explicitJoin == nil {
-                    offer.applyCanonicalTrackingState(
-                        joinedAt: joinTS,
-                        stoppedAt: offer.effectiveTrackingStoppedAt,
-                        autoTrackedAt: offer.effectiveAutoTrackedAt,
-                        autoTrackClearedAt: offer.autoTrackClearedAt
-                    )
+            if rec.trackingEnabled {
+                rec.trackingSource = .explicit
+                if offer.trackingState != .explicitTracked {
+                    offer.trackingState = .explicitTracked
+                    if offer.trackedAt == nil {
+                        offer.trackedAt = now
+                    }
                     try offer.update(db)
                 }
             }
@@ -850,51 +737,30 @@ public final class WalletRepository: Sendable {
             if campaignStopped {
                 // A receipt for another period is history, not permission to restart planning.
                 rec.trackingEnabled = false
+                rec.trackingSource = .stopped
                 rec.reminderLevel = .off
             } else {
-                let newlyTracked = existing?.trackingEnabled != true
-                if newlyTracked && rec.userFieldTimestamps["tracking_enabled"] == nil {
-                    let prevRecAuto = FieldClock.latest(
-                        FieldClock.latest(
-                            existing?.userFieldTimestamps["auto_tracked_at"],
-                            existing?.userFieldTimestamps["auto_track_cleared_at"]
-                        ),
-                        offer.effectiveTrackingJoinedAt
-                    )
-                    var recTS = rec.userFieldTimestamps
-                    recTS["auto_tracked_at"] = FieldClock.next(now, after: prevRecAuto)
-                    if let campaignJoin = offer.campaignTrackingState.explicitJoin {
-                        recTS["campaign_join_at"] = FieldClock.latest(recTS["campaign_join_at"], campaignJoin)
-                    }
-                    rec.userFieldTimestamps = recTS
-                } else if newlyTracked {
-                    var recTS = rec.userFieldTimestamps
-                    if let resumedAt = offer.effectiveTrackingJoinedAt,
-                       let currentTrackTS = recTS["tracking_enabled"],
-                       FieldClock.key(currentTrackTS) <= FieldClock.key(resumedAt) {
-                        recTS["tracking_enabled"] = FieldClock.next(now, after: resumedAt)
-                    }
-                    if let campaignJoin = offer.campaignTrackingState.explicitJoin {
-                        recTS["campaign_join_at"] = FieldClock.latest(recTS["campaign_join_at"], campaignJoin)
-                    }
-                    rec.userFieldTimestamps = recTS
+                if rec.trackingSource == .none {
+                    rec.trackingSource = .auto
                 }
-                if offer.effectiveTrackingJoinedAt == nil && (newlyTracked || offer.trackedAt == nil) {
-                    let autoTS = FieldClock.next(
-                        now,
-                        after: FieldClock.latest(offer.effectiveAutoTrackedAt, offer.autoTrackClearedAt)
-                    )
-                    offer.applyCanonicalTrackingState(
-                        joinedAt: nil,
-                        stoppedAt: offer.effectiveTrackingStoppedAt,
-                        autoTrackedAt: autoTS,
-                        autoTrackClearedAt: offer.autoTrackClearedAt
-                    )
+                if offer.trackingState == .untracked || offer.trackedAt == nil {
+                    if offer.trackingState == .untracked {
+                        offer.trackingState = .autoTracked
+                    }
+                    if offer.trackedAt == nil {
+                        offer.trackedAt = now
+                    }
                     try offer.update(db)
                 }
             }
         }
         if rec != existing {
+            if let existing,
+               existing.trackingEnabled != rec.trackingEnabled || existing.trackingSource != rec.trackingSource {
+                rec.trackingGeneration += 1
+            } else if existing == nil && (rec.trackingEnabled || rec.trackingSource != .none) {
+                rec.trackingGeneration += 1
+            }
             try rec.save(db)
         }
         return rec
