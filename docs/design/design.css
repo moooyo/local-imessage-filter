@@ -173,11 +173,6 @@ small,
 .heading,
 .listtools,
 .cardhead,
-.phoneHeading,
-.phoneStatus,
-.phonebar,
-.dock,
-.tabs,
 .sheethead,
 .savebar,
 .actions,
@@ -198,8 +193,6 @@ small,
 .studio,
 .heading,
 .sheethead,
-.phoneStatus,
-.phoneHeading,
 .tracklink {
   justify-content: space-between;
 }
@@ -301,10 +294,6 @@ body.night.opaque .segment .on {
 }
 body.night .chips .active {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
-}
-.device[hidden],
-.shell[hidden] {
-  display: none !important;
 }
 /* Prototype controls stay outside the product. */
 .studio,
@@ -453,25 +442,6 @@ body.night .chips .active {
   border-radius: inherit;
   box-shadow: inset 0 0 0 1px var(--rim);
   pointer-events: none;
-}
-.shell {
-  width: 402px;
-  height: 852px;
-  padding: 9px;
-  border-radius: 61px;
-  background: #0b0c0f;
-  box-shadow:
-    0 0 0 1px #181921,
-    0 0 0 3px #a3a6ac,
-    0 0 0 4px #343841,
-    0 24px 53px -12px #0f1c3857,
-    0 7px 12px #10204326;
-}
-.phone {
-  height: 100%;
-  flex-direction: column;
-  background: var(--page);
-  border-radius: 53px;
 }
 .compact .mac {
   width: 696px;
@@ -824,6 +794,9 @@ body.night .chips .active {
 }
 .offer .fitIssue {
   color: var(--gold);
+}
+.offer .benefit {
+  margin-top: 3px;
 }
 .offer .desc {
   margin-top: 2px;
@@ -1360,437 +1333,6 @@ body.night .chips .active {
   font-size: 12.5px;
   flex: none;
 }
-/* Phone: pushed screens, one-handed controls, no desktop columns */
-.phoneStatus {
-  height: 53px;
-  position: relative;
-  padding: 0 29px 0 38px;
-  font-size: 16px;
-  flex: none;
-}
-.island {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-  top: 10px;
-  width: 116px;
-  height: 33px;
-  background: black;
-  border-radius: 32px;
-}
-.battery {
-  width: 23px;
-  height: 11px;
-  background: var(--ink);
-  border-radius: 3px;
-  border: 1.5px solid var(--page);
-  outline: 1px solid var(--dim);
-  position: relative;
-}
-.battery:after {
-  position: absolute;
-  content: "";
-  width: 2px;
-  height: 5px;
-  background: var(--dim);
-  right: -5px;
-  top: 2px;
-  border-radius: 2px;
-}
-.phonebar {
-  min-height: 50px;
-  flex: none;
-  padding: 0 18px;
-  gap: 7px;
-}
-.phonebar .icon {
-  width: 44px;
-  height: 44px;
-}
-.phonebar .back {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 10px 15px 10px 10px;
-  gap: 4px;
-  font-size: 15px;
-  font-weight: 550;
-  max-width: 180px;
-  overflow: hidden;
-}
-.phone .counter {
-  right: 0;
-  top: -1px;
-}
-.phoneHeading {
-  margin: 13px 10px 8px 20px;
-}
-.phoneHeading h1 {
-  font-size: 33px;
-  letter-spacing: -1px;
-  font-weight: 720;
-}
-.phone .phoneHeading .text {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 6px 10px;
-  margin: -6px 0;
-}
-.phone .orgswitch {
-  padding: 2px 17px 8px;
-}
-.phone .listtools {
-  padding: 2px 11px 10px 17px;
-  gap: 6px;
-}
-.phone .listtools .segment {
-  background: var(--line);
-}
-.phone .segment button {
-  min-height: 38px;
-  padding: 6px 14px;
-  font-size: 14px;
-}
-.phone .listtools .subtle {
-  font-size: 14px;
-  min-height: 44px;
-  padding: 6px 8px;
-}
-.phone .listtools .icon {
-  width: 44px;
-  height: 44px;
-}
-.phone .listtools .text {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 6px 10px;
-}
-.phone .listing {
-  padding: 0 14px 122px;
-}
-.phone .listing > .heading {
-  font-size: 13.5px;
-  margin: 14px 6px 7px;
-}
-.phone .listing > .heading:first-child,
-.phone .listing > .arrival + .heading {
-  margin-top: 3px;
-}
-.phone .arrival .primary {
-  min-height: 44px;
-  padding: 9px 18px;
-  font-size: 13px;
-}
-.phone .item {
-  background: var(--paper);
-  padding: 16px 13px;
-  gap: 10px;
-  border-radius: 20px;
-  box-shadow: 0 1px 4px #172b4210;
-  transition: transform 0.17s;
-}
-.phone .swipewrap {
-  border-radius: 20px;
-  overflow: hidden;
-  margin-bottom: 10px;
-  position: relative;
-  background: var(--paper);
-  box-shadow: 0 1px 4px #172b4210;
-}
-.phone .offer {
-  touch-action: pan-y;
-  user-select: none;
-  padding-block: 13px;
-  border-radius: 0;
-  box-shadow: none;
-}
-.swipeactions {
-  position: absolute;
-  inset: 0 0 0 auto;
-  display: flex;
-  clip-path: inset(0 0 0 100%);
-  transition: clip-path 0.17s;
-}
-.swiped .swipeactions,
-.swipeactions:focus-within {
-  clip-path: inset(0);
-}
-.swipeactions button {
-  flex-direction: column;
-  gap: 6px;
-  font-size: 13px;
-  width: 66px;
-  border-radius: 0;
-  color: white;
-  background: #1265c6;
-}
-.swipeactions button:first-child {
-  background: #99600c;
-}
-.phone .swiped .offer,
-.phone .swipeactions:focus-within + .offer {
-  transform: translateX(-132px);
-}
-.phone .item .logo,
-.phone .item .fallback {
-  width: 29px;
-  height: 29px;
-}
-.phone .meta {
-  font-size: 12.5px;
-  gap: 5px;
-}
-.phone .benefit {
-  font-size: 16.5px;
-  margin-top: 7px;
-}
-.phone .item .desc {
-  font-size: 13px;
-}
-.phone .item .statuses {
-  font-size: 12.5px;
-}
-.offer .benefit {
-  margin-top: 3px;
-}
-.phone .reader {
-  background: var(--page);
-}
-.phone .article {
-  padding: 19px 19px 118px;
-}
-.phone .article h1 {
-  font-size: 24px;
-}
-.phone .eyebrow {
-  margin-top: 20px;
-}
-.phone .identity {
-  gap: 8px;
-}
-.phone .identity .orgname {
-  font-size: 14px;
-}
-.phone .identity .icon {
-  height: 44px;
-  width: 44px;
-  background: var(--paper);
-}
-.phone .matchbox {
-  margin-top: 17px;
-  padding: 14px 10px 14px 16px;
-}
-.phone .article .text,
-.phone .sheet .text {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 8px 6px;
-}
-.phone .matchbox .text {
-  margin: -6px 0;
-}
-.phone .tracklink {
-  margin-top: 2px;
-}
-.phone .disclosed .text {
-  margin: 2px 0 -4px;
-  padding: 8px 6px 8px 0;
-  justify-content: flex-start;
-}
-.phone .bottomlink {
-  margin: 8px 0 0;
-  padding: 8px 6px 8px 0;
-  justify-content: flex-start;
-}
-.phone .article .heading {
-  margin: 20px 0 9px 3px;
-}
-.phone .article .heading .text {
-  margin: -8px 0;
-}
-.phone .factlinks,
-.phone .period {
-  background: var(--paper);
-  border-radius: 18px;
-  padding: 3px 15px;
-}
-.phone .article .fact {
-  font-size: 14px;
-  grid-template-columns: minmax(5.5em, max-content) minmax(0, 1fr) 14px;
-  padding: 13px 0;
-  gap: 8px;
-}
-.phone .article .period {
-  padding: 15px;
-}
-.phone .actiondock {
-  padding: 18px 18px 24px;
-  background: linear-gradient(transparent, var(--page) 89%);
-}
-.phone .actionbar {
-  width: 100%;
-}
-.phone .actionbar button {
-  min-height: 45px;
-  flex: 1;
-  padding: 10px 9px;
-  font-size: 15px;
-}
-.phone .article details {
-  border: none;
-  background: var(--paper);
-  padding: 0 14px;
-  margin-bottom: 9px;
-  border-radius: 16px;
-}
-.phone .trackrow,
-.phone .walletrow {
-  margin-bottom: 9px;
-}
-.phone .item + .item:before {
-  display: none;
-}
-.phone .previous {
-  font-size: 12px;
-  min-height: 40px;
-  padding: 8px 11px;
-}
-.phone .trackrow .secondary {
-  min-height: 40px;
-  padding: 7px 14px;
-}
-.phone .chips {
-  flex-wrap: nowrap;
-  overflow: auto;
-  scrollbar-width: none;
-  gap: 6px;
-  padding: 0 15px 11px;
-  flex: none;
-}
-.phone .chips button {
-  font-size: 13px;
-  min-height: 44px;
-  min-width: 44px;
-  padding: 8px 12px;
-}
-.phone .chips .active {
-  background: var(--tint);
-}
-.phone .calendar .between button {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 6px 10px;
-}
-.phone .month button {
-  min-height: 45px;
-  padding: 4px 1px;
-  gap: 2px;
-  font-size: 14px;
-  background: var(--paper);
-}
-.phone .month button.chosen {
-  background: var(--tint);
-}
-.phone .month button span {
-  font-size: 10px;
-  white-space: normal;
-}
-.phone .cardhead {
-  background: transparent;
-  padding: 2px 0 2px 4px;
-  min-height: 44px;
-}
-.phone .cardtitle {
-  min-height: 44px;
-  align-items: center;
-  padding: 4px 0;
-}
-.phone .cardhead .text {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 6px 10px;
-}
-.phone .cardtitle b {
-  font-size: 15px;
-}
-.phone .walletrow .between {
-  font-size: 14.5px;
-}
-.phone .walletrow {
-  padding: 13px;
-}
-.phone .dock {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  padding: 22px 15px 22px;
-  pointer-events: none;
-  background: linear-gradient(transparent, var(--page) 46%);
-  gap: 10px;
-}
-.tabs {
-  flex: 1;
-  gap: 1px;
-  height: 65px;
-  padding: 4px;
-  pointer-events: auto;
-}
-.tabs button {
-  height: 55px;
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 3px;
-  font-size: 11.5px;
-  font-weight: 550;
-  border-radius: 29px;
-}
-.tabs button.active {
-  color: var(--accent);
-  background: var(--tint);
-}
-.dock .create {
-  pointer-events: auto;
-  width: 56px;
-  height: 56px;
-  color: var(--accent);
-  justify-content: center;
-}
-.tabs,
-.create {
-  box-shadow:
-    0 5px 18px #122b4820,
-    inset 0 0 0 1px var(--line);
-}
-.homebar {
-  position: absolute;
-  bottom: 7px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 122px;
-  height: 5px;
-  background: var(--ink);
-  border-radius: 6px;
-  pointer-events: none;
-  z-index: 18;
-}
-.phone .warning {
-  margin: 7px 15px 2px;
-  padding: 2px 4px 2px 11px;
-  min-height: 44px;
-  border-radius: 14px;
-  font-size: 12px;
-  gap: 2px;
-}
-.phone .warning .icon {
-  width: 44px;
-  height: 44px;
-}
-.phone .warning .text {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 6px 10px;
-}
 
 /* Transient detail, sheets, forms and the review guide */
 .overlay {
@@ -2114,129 +1656,6 @@ blockquote {
   padding: 6px;
   min-height: 44px;
 }
-.phone .sheet {
-  align-self: end;
-  width: 100%;
-  border-radius: 32px 32px 0 0;
-  border: none;
-  max-height: 80%;
-  padding-bottom: 8px;
-}
-.phone .sheet.tall,
-.phone .sheet.search,
-.phone .sheet.credential {
-  height: 92%;
-  max-height: 92%;
-}
-.phone .overlay {
-  background: #10172a45;
-  backdrop-filter: blur(3px);
-}
-.phone .sheetbody {
-  padding: 4px 18px 26px;
-}
-.phone .sheethead {
-  padding: 0 12px 10px 20px;
-}
-.phone .sheethead h2 {
-  font-size: 19px;
-}
-.phone .sheethead .icon {
-  width: 44px;
-  height: 44px;
-}
-.phone .sheet .menurow {
-  padding: 15px 13px;
-}
-.phone .sheet .menurow b {
-  font-size: 15px;
-}
-.phone .sheet .menurow small {
-  font-size: 13px;
-}
-.phone .sheet .menurow .blueText {
-  font-size: 13px;
-}
-.phone .sheet .heading {
-  margin-top: 17px;
-}
-.grab {
-  width: 100%;
-  height: 22px;
-  flex: none;
-  touch-action: none;
-}
-.phone .grab {
-  height: 44px;
-  align-items: center;
-}
-.grab span {
-  background: var(--dim);
-  opacity: 0.42;
-  width: 39px;
-  border-radius: 8px;
-  height: 5px;
-}
-.phone .stepper .icon {
-  width: 44px;
-  height: 44px;
-}
-.phone .sheet .input input,
-.phone .sheet textarea,
-.phone .sheet select,
-.phone .searchbox input {
-  font-size: 16px;
-  min-height: 27px;
-}
-.phone .sheet .primary,
-.phone .sheet .neutral,
-.phone .sheet .secondary,
-.phone .period button {
-  font-size: 14px;
-  min-height: 43px;
-}
-.phone .sheet .savebar button {
-  flex: 1;
-}
-.phone .sheet .qr {
-  width: 275px;
-}
-.phone .sheet.credential {
-  color-scheme: light;
-  --paper: #fff;
-  --ink: #19202e;
-  --dim: #596378;
-  --accent: #155fbc;
-  --solid: #086ad9;
-  --page: #f3f5f7;
-  --hover: #20355612;
-  --line: #1828441f;
-  --rim: #18284418;
-  --tint: #e5f0ff;
-  color: var(--ink);
-  background: var(--paper);
-}
-body.opaque .phone .sheet.credential {
-  --dim: var(--ink);
-  --line: color-mix(in srgb, var(--ink) 40%, transparent);
-  --rim: var(--line);
-}
-.phone .sheet.credential .sheethead .icon {
-  background: var(--page);
-  border: 1px solid var(--line);
-  color: var(--ink);
-}
-.phone .sheet.credential .sheethead .icon:hover {
-  background: color-mix(in srgb, var(--ink) 12%, var(--paper));
-}
-.phone .credential .sheetbody {
-  display: flex;
-  flex-direction: column;
-  justify-content: safe center;
-}
-.phone .credential .sheetbody h3 {
-  font-size: 22px;
-}
 .toast {
   position: absolute;
   bottom: 88px;
@@ -2262,22 +1681,6 @@ body.opaque .phone .sheet.credential {
 }
 .toast > svg {
   color: var(--good);
-}
-.phone .toast {
-  bottom: 100px;
-  gap: 4px;
-  padding: 4px 6px 4px 14px;
-  min-height: 44px;
-}
-.phone .toast,
-.phone .toast .text {
-  font-size: 12px;
-}
-.phone .toast .text {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 8px 10px;
-  margin: -4px 0;
 }
 .toast ~ .overlay {
   z-index: 21;
@@ -2372,9 +1775,6 @@ body.opaque .phone .sheet.credential {
     flex: 1;
     min-height: 27px;
     padding: 4px 10px;
-  }
-  #devices button:first-child {
-    display: none;
   }
   #studioFooter {
     height: 51px;
@@ -2487,9 +1887,6 @@ body.opaque .phone .sheet.credential {
   border-radius: 8px;
   pointer-events: none;
 }
-.phone .posterFrame {
-  max-height: 380px;
-}
 
 .filterset {
   display: flex;
@@ -2501,11 +1898,6 @@ body.opaque .phone .sheet.credential {
   font-size: 13px;
   border-radius: 19px;
   background: var(--page);
-}
-.phone .filterset button {
-  min-height: 44px;
-  min-width: 44px;
-  padding: 9px 14px;
 }
 .filterset .active {
   color: var(--accent);
@@ -2519,19 +1911,9 @@ body.opaque .phone .sheet.credential {
   padding: 13px 0;
   border-top: 1px solid var(--line);
 }
-.phone .filters .savebar {
-  bottom: -26px;
-}
 .tokens {
   max-height: 84px;
   overflow: auto;
-}
-.phone .tokens {
-  max-height: 92px;
-}
-.phone .token {
-  min-height: 38px;
-  padding: 6px 10px;
 }
 .mac .macbar .counter {
   top: 0;
@@ -2580,17 +1962,6 @@ body.opaque .phone .sheet.credential {
   ) {
   font-size: 15.5px;
 }
-.large .phone .item .desc,
-.large .phone .item .statuses,
-.large .phone .meta,
-.large .phone .previous,
-.large .phone .warning,
-.large .phone .warning .text,
-.large .phone .toast,
-.large .phone .toast .text,
-.large .phone .article .fact,
-.large .phone .sheet .menurow small,
-.large .phone .sheet .menurow .blueText,
 .large .device .sheetbody .helptext,
 .large .device .sheetbody .kv,
 .large .device .article .fine,
@@ -2616,22 +1987,7 @@ body.opaque .phone .sheet.credential {
     .primary,
     .secondary,
     .neutral,
-    .actionbar button,
-    .swipeactions button
-  ),
-.large
-  .phone
-  :is(
-    .chips button,
-    .token,
-    .filterset button,
-    .segment button,
-    .arrival .primary,
-    .actionbar button,
-    .sheet .primary,
-    .sheet .secondary,
-    .sheet .neutral,
-    .period button
+    .actionbar button
   ) {
   font-size: 15px;
 }
@@ -2642,26 +1998,17 @@ body.opaque .phone .sheet.credential {
 }
 .large
   .device
-  :is(.benefit, .heading, .menurow b, .orgname, .cardtitle b, .walletrow .between, .trackrow .between),
-.large .phone :is(.benefit, .identity .orgname, .cardtitle b, .walletrow .between, .sheet .menurow b) {
+  :is(.benefit, .heading, .menurow b, .orgname, .cardtitle b, .walletrow .between, .trackrow .between) {
   font-size: 18px;
 }
-.large .device .listing > .heading,
-.large .phone .listing > .heading {
+.large .device .listing > .heading {
   font-size: 15px;
 }
-.large .device .sheethead h2,
-.large .phone .sheethead h2 {
+.large .device .sheethead h2 {
   font-size: 20px;
 }
 .large .device .article h1 {
   font-size: 28px;
-}
-.large .phone .article h1 {
-  font-size: 26px;
-}
-.large .device .tabs button {
-  font-size: 13px;
 }
 .large .device .counter {
   font-size: 12px;
@@ -2671,39 +2018,30 @@ body.opaque .phone .sheet.credential {
 .large .device .month small {
   font-size: 14px;
 }
-.large .device .month button,
-.large .phone .month button {
+.large .device .month button {
   font-size: 15.5px;
   min-height: 72px;
 }
-.large .phone .month button {
-  min-height: 56px;
-}
-.large .device .month button span,
-.large .phone .month button span {
+.large .device .month button span {
   font-size: 12.5px;
   line-height: 1.25;
 }
 .large .device .fact {
   grid-template-columns: minmax(5.6em, max-content) minmax(0, 1fr) 14px;
 }
-.large .phone .article .fact,
 .large .compact .mac .article .fact {
   grid-template-columns: minmax(0, 1fr) 14px;
   row-gap: 3px;
   align-items: center;
 }
-.large .phone .article .fact > span:first-child,
 .large .compact .mac .article .fact > span:first-child {
   grid-column: 1;
   font-size: 14px;
   line-height: 1.35;
 }
-.large .phone .article .fact > span:nth-child(2),
 .large .compact .mac .article .fact > span:nth-child(2) {
   grid-column: 1;
 }
-.large .phone .article .fact > svg,
 .large .compact .mac .article .fact > svg {
   grid-column: 2;
   grid-row: 1 / span 2;
@@ -2713,7 +2051,6 @@ body.opaque .phone .sheet.credential {
 .large .device .sheetbody .kv {
   grid-template-columns: minmax(5.6em, max-content) minmax(0, 1fr);
 }
-.large .device .tokens,
-.large .phone .tokens {
+.large .device .tokens {
   max-height: 108px;
 }
