@@ -302,9 +302,6 @@ public final class AirlineMileageRefreshService: Sendable {
             if let qs = snapshot.qualifyingSegments {
                 meta.qualifyingSegments = ScaledQuantity(double: qs, unit: .count)
             }
-            meta.lastRefreshedAt = nowISO
-            meta.sessionNeedsReauth = false
-
             let buckets: [EntitlementBucket] = snapshot.expiringBatches.map { b in
                 let expCivil = ISO8601Timestamp.civilDate(from: ISO8601Timestamp.string(from: b.expireDate))
                 let label = b.note.isEmpty ? "\(expCivil?.isoString ?? "") 到期里程" : b.note
@@ -315,46 +312,15 @@ public final class AirlineMileageRefreshService: Sendable {
                 )
             }
 
-            let checkpointMinor = snapshot.availableBalance.map {
-                ScaledQuantity(double: $0, unit: .miles).minorUnits
-            } ?? (BalanceCalculator.remainingBalance(from: existing.logs)?.minorUnits ?? 0)
-
-            let ckpt = EntitlementLogEntry(
-                kind: .balanceCheckpoint,
-                deltaMinorUnits: checkpointMinor,
-                unit: .miles,
-                effectiveAt: nowISO,
-                origin: .airlineAPI,
-                createdAt: nowISO
-            )
-            _ = try walletRepo.recordBalanceCheckpoint(
-                entitlementId: entitlementId,
-                checkpoint: ckpt,
-                buckets: buckets,
-                airlineMetadata: meta,
-                isUserCalibration: false,
+            _ = try walletRepo.recordAirlineRefresh(
+                basedOn: existing, verifiedMetadata: meta,
+                redeemableBatches: buckets.isEmpty ? nil : buckets,
+                availableMiles: snapshot.availableBalance.map { ScaledQuantity(double: $0, unit: .miles) },
                 now: nowISO
             )
 
         case .tokenExpired, .needsWebLogin:
-            meta.sessionNeedsReauth = true
-            let currentMinor = BalanceCalculator.remainingBalance(from: existing.logs)?.minorUnits ?? 0
-            let ckpt = EntitlementLogEntry(
-                kind: .balanceCheckpoint,
-                deltaMinorUnits: currentMinor,
-                unit: .miles,
-                effectiveAt: nowISO,
-                origin: .airlineAPI,
-                createdAt: nowISO
-            )
-            _ = try walletRepo.recordBalanceCheckpoint(
-                entitlementId: entitlementId,
-                checkpoint: ckpt,
-                buckets: nil,
-                airlineMetadata: meta,
-                isUserCalibration: false,
-                now: nowISO
-            )
+            _ = try walletRepo.recordAirlineRefresh(basedOn: existing, verifiedMetadata: nil, now: nowISO)
 
         case .failed:
             break

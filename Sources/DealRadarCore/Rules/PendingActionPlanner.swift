@@ -1,0 +1,374 @@
+import Foundation
+
+// MARK: - Airline Validity Projection (Shared by Wallet, Member Account, Calendar, Pending & Notifications)
+
+/// Single verified projection of an airline validity event under Decision D.
+public struct AirlineValidityEvent: Equatable, Hashable, Sendable {
+    public let identity: AirlineEventIdentity
+    public let entitlementID: String
+    public let issuer: String
+    public let accountTitle: String
+    public let programName: String?
+    public let localDate: CivilDate
+    public let timeZoneIdentifier: String
+    public let kind: AirlineEventKind
+    public let isMuted: Bool
+    public let redeemableMiles: ScaledQuantity?
+    public let qualifyingMilesRolloff: ScaledQuantity?
+    public let qualifyingSegmentsRolloff: ScaledQuantity?
+    public let hasEvaluationCutoff: Bool
+    public let sourceBuckets: [EntitlementBucket]
+
+    public init(
+        identity: AirlineEventIdentity,
+        entitlementID: String,
+        issuer: String,
+        accountTitle: String,
+        programName: String? = nil,
+        localDate: CivilDate,
+        timeZoneIdentifier: String = "Asia/Shanghai",
+        kind: AirlineEventKind,
+        isMuted: Bool = false,
+        redeemableMiles: ScaledQuantity? = nil,
+        qualifyingMilesRolloff: ScaledQuantity? = nil,
+        qualifyingSegmentsRolloff: ScaledQuantity? = nil,
+        hasEvaluationCutoff: Bool = false,
+        sourceBuckets: [EntitlementBucket] = []
+    ) {
+        self.identity = identity
+        self.entitlementID = entitlementID
+        self.issuer = issuer
+        self.accountTitle = accountTitle
+        self.programName = programName
+        self.localDate = localDate
+        self.timeZoneIdentifier = timeZoneIdentifier
+        self.kind = kind
+        self.isMuted = isMuted
+        self.redeemableMiles = redeemableMiles
+        self.qualifyingMilesRolloff = qualifyingMilesRolloff
+        self.qualifyingSegmentsRolloff = qualifyingSegmentsRolloff
+        self.hasEvaluationCutoff = hasEvaluationCutoff
+        self.sourceBuckets = sourceBuckets
+    }
+
+    public var title: String {
+        switch kind {
+        case .redeemableExpiry:
+            return "\(issuer) · 可兑换里程到期"
+        case .qualification:
+            return hasEvaluationCutoff ? "\(issuer) · 本期考核截止" : "\(issuer) · 定级变化"
+        }
+    }
+
+    public var detailSummary: String {
+        switch kind {
+        case .redeemableExpiry:
+            if let miles = redeemableMiles {
+                return "\(miles.formattedString)可兑换里程到期"
+            }
+            return "可兑换里程即将到期"
+        case .qualification:
+            var parts: [String] = []
+            if hasEvaluationCutoff {
+                parts.append("本期考核截止")
+            }
+            var rolloffs: [String] = []
+            if let qm = qualifyingMilesRolloff {
+                rolloffs.append("定级里程 \(qm.formattedString)")
+            }
+            if let qs = qualifyingSegmentsRolloff {
+                rolloffs.append("定级航段 \(qs.formattedString)")
+            }
+            if !rolloffs.isEmpty {
+                parts.append("\(rolloffs.joined(separator: "、"))不再计入")
+            }
+            return parts.joined(separator: " · ")
+        }
+    }
+}
+
+// MARK: - Pending Action Summary (Business-Record Derived, Decoupled from OS Notifications)
+
+public enum PendingActionSection: Int, Codable, Hashable, Comparable, CaseIterable, Sendable {
+    case needsConfirmation = 0
+    case expiringWallet = 1
+    case trackedDeadlinesAndDrops = 2
+
+    public static func < (lhs: PendingActionSection, rhs: PendingActionSection) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+public struct PendingActionItem: Equatable, Hashable, Sendable {
+    public let identity: ActionEventIdentity
+    public let section: PendingActionSection
+    public let targetRecordID: String
+    public let title: String
+    public let detail: String
+    public let localDate: CivilDate
+    public let exactTime: Date?
+    public let governingTimeZoneID: String
+    public let isMuted: Bool
+    public let remindersEnabled: Bool
+    public let requiresFitVerification: Bool
+    public let airlineEvent: AirlineValidityEvent?
+
+    public init(
+        identity: ActionEventIdentity,
+        section: PendingActionSection,
+        targetRecordID: String,
+        title: String,
+        detail: String,
+        localDate: CivilDate,
+        exactTime: Date? = nil,
+        governingTimeZoneID: String = "Asia/Shanghai",
+        isMuted: Bool = false,
+        remindersEnabled: Bool = false,
+        requiresFitVerification: Bool = false,
+        airlineEvent: AirlineValidityEvent? = nil
+    ) {
+        self.identity = identity
+        self.section = section
+        self.targetRecordID = targetRecordID
+        self.title = title
+        self.detail = detail
+        self.localDate = localDate
+        self.exactTime = exactTime
+        self.governingTimeZoneID = governingTimeZoneID
+        self.isMuted = isMuted
+        self.remindersEnabled = remindersEnabled
+        self.requiresFitVerification = requiresFitVerification
+        self.airlineEvent = airlineEvent
+    }
+}
+
+public struct PendingActionSummary: Equatable, Sendable {
+    public let items: [PendingActionItem]
+
+    public init(items: [PendingActionItem]) {
+        self.items = items
+    }
+
+    public var badgeCount: Int {
+        items.count
+    }
+
+    public func items(in section: PendingActionSection) -> [PendingActionItem] {
+        items.filter { $0.section == section }
+    }
+}
+
+// MARK: - Calendar Projection Model
+
+public struct CalendarEvent: Equatable, Hashable, Sendable {
+    public let identity: ActionEventIdentity
+    public let targetRecordID: String
+    public let localDate: CivilDate
+    public let exactTime: Date?
+    public let governingTimeZoneID: String
+    public let title: String
+    public let subtitle: String
+    public let periodKey: String?
+    public let occurrenceState: EnrollmentState?
+    public let airlineEvent: AirlineValidityEvent?
+    public let isMuted: Bool
+    public let remindersEnabled: Bool
+
+    public init(
+        identity: ActionEventIdentity,
+        targetRecordID: String,
+        localDate: CivilDate,
+        exactTime: Date? = nil,
+        governingTimeZoneID: String = "Asia/Shanghai",
+        title: String,
+        subtitle: String,
+        periodKey: String? = nil,
+        occurrenceState: EnrollmentState? = nil,
+        airlineEvent: AirlineValidityEvent? = nil,
+        isMuted: Bool = false,
+        remindersEnabled: Bool = false
+    ) {
+        self.identity = identity
+        self.targetRecordID = targetRecordID
+        self.localDate = localDate
+        self.exactTime = exactTime
+        self.governingTimeZoneID = governingTimeZoneID
+        self.title = title
+        self.subtitle = subtitle
+        self.periodKey = periodKey
+        self.occurrenceState = occurrenceState
+        self.airlineEvent = airlineEvent
+        self.isMuted = isMuted
+        self.remindersEnabled = remindersEnabled
+    }
+}
+
+/// Derives the 7-day Pending Actions summary and entry badge directly from business records (C10, S20).
+/// Decoupled from OS notification state: muting an entitlement, disabling reminders, changing primary device,
+/// denying OS permission, or hitting the iOS 60-request cap never hides a real pending action.
+public enum PendingActionPlanner {
+    public static let defaultWindowDays = 7
+
+    public static func plan(
+        offers: [OfferRecord],
+        participations: [ParticipationRecord],
+        entitlements: [EntitlementRecord],
+        sourcesWithPendingFacts: [SourceRecord] = [],
+        holdings: [HoldingRecord] = [],
+        profile: UserProfileRecord = UserProfileRecord(),
+        device: ReminderDeviceRole,
+        now: Date = Date(),
+        windowDays: Int = PendingActionPlanner.defaultWindowDays,
+        localTimeZone: TimeZone = .current
+    ) -> PendingActionSummary {
+        let today = CalendarPlanner.civilDate(of: now, in: localTimeZone)
+        let windowEndCivil = today.addingDays(windowDays)
+        let windowEndInstant = now.addingTimeInterval(TimeInterval(windowDays) * 86_400)
+
+        var byIdentity: [ActionEventIdentity: PendingActionItem] = [:]
+
+        // MARK: Section 1 — Needs Confirmation (Mac Only: sources.pending_facts_json)
+        if device == .mac {
+            for source in sourcesWithPendingFacts {
+                for pendingFact in source.pendingFacts {
+                    let identity = ActionEventIdentity.pendingFactConfirmation(
+                        sourceID: source.id,
+                        pendingFactID: pendingFact.id
+                    )
+                    let obsDate = ISO8601Timestamp.civilDate(
+                        from: pendingFact.createdAt,
+                        timeZoneIdentifier: localTimeZone.identifier
+                    ) ?? today
+                    let title = "\(pendingFact.fact.issuer) · \(pendingFact.fact.campaignName ?? pendingFact.fact.summary)"
+                    byIdentity[identity] = PendingActionItem(
+                        identity: identity,
+                        section: .needsConfirmation,
+                        targetRecordID: source.id,
+                        title: title,
+                        detail: pendingFact.fact.summary,
+                        localDate: obsDate,
+                        exactTime: ISO8601Timestamp.date(from: pendingFact.createdAt),
+                        governingTimeZoneID: localTimeZone.identifier,
+                        isMuted: false,
+                        remindersEnabled: false,
+                        requiresFitVerification: false,
+                        airlineEvent: nil
+                    )
+                }
+            }
+        }
+
+        // MARK: Section 2A — Expiring Wallet Items, Claim Deadlines & Overdue Official Payouts
+        // Shares `CalendarPlanner.projectWalletEvents` with Calendar & Notifications; visibility ignores `muted` (Q1, C10).
+        for walletEvent in CalendarPlanner.projectWalletEvents(entitlements: entitlements, localTimeZone: localTimeZone) {
+            switch walletEvent.kind {
+            case .expiry(let isClaimable):
+                let inWindow: Bool
+                switch walletEvent.deadline {
+                case .dateOnly(let civil):
+                    inWindow = civil >= today && civil <= windowEndCivil
+                case .timed(let instant):
+                    inWindow = instant > now && instant <= windowEndInstant
+                }
+                guard inWindow else { continue }
+                byIdentity[walletEvent.identity] = PendingActionItem(
+                    identity: walletEvent.identity,
+                    section: .expiringWallet,
+                    targetRecordID: walletEvent.entitlementID,
+                    title: walletEvent.displayTitle,
+                    detail: isClaimable ? "待领取权益即将截止" : "卡包权益即将到期",
+                    localDate: walletEvent.localDate,
+                    exactTime: walletEvent.exactTime,
+                    governingTimeZoneID: localTimeZone.identifier,
+                    isMuted: walletEvent.isMuted,
+                    remindersEnabled: !walletEvent.isMuted,
+                    requiresFitVerification: false,
+                    airlineEvent: nil
+                )
+
+            case .promisedPayoutDeadline:
+                // D+1/D+8 checks belong to scheduling, not the forward-looking action badge.
+                continue
+            }
+        }
+
+        // MARK: Section 2B — Verified Airline Validity Events (Decision D)
+        // Same-account same-local-date qualifying miles & segments merge into 1 item / 1 badge count;
+        // redeemable mile expiry counts separately; stale logins & manual calibrations excluded; mute NEVER hides!
+        let airlineEvents = CalendarPlanner.planAirlineValidityEvents(
+            entitlements: entitlements,
+            localTimeZone: localTimeZone
+        )
+        for air in airlineEvents {
+            let accountTZ = TimeZone(identifier: air.timeZoneIdentifier) ?? localTimeZone
+            let accountToday = CalendarPlanner.civilDate(of: now, in: accountTZ)
+            let accountWindowEnd = accountToday.addingDays(windowDays)
+            guard air.localDate >= accountToday && air.localDate <= accountWindowEnd else { continue }
+
+            let identity = ActionEventIdentity.airlineValidity(air.identity)
+            byIdentity[identity] = PendingActionItem(
+                identity: identity,
+                section: .expiringWallet,
+                targetRecordID: air.entitlementID,
+                title: air.title,
+                detail: air.detailSummary,
+                localDate: air.localDate,
+                exactTime: nil,
+                governingTimeZoneID: air.timeZoneIdentifier,
+                isMuted: air.isMuted,
+                remindersEnabled: !air.isMuted,
+                requiresFitVerification: false,
+                airlineEvent: air
+            )
+        }
+
+        // MARK: Section 3 — Tracked Enrollment Deadlines & Timed Drops Within 7 Days
+        // Visibility is strictly independent of `participation.reminderLevel` (C10).
+        let occurrences = CalendarPlanner.expandTrackedOccurrences(
+            offers: offers,
+            participations: participations,
+            holdings: holdings,
+            profile: profile,
+            from: now,
+            to: windowEndInstant,
+            localTimeZone: localTimeZone,
+            includeInactiveStates: false
+        )
+        for occ in occurrences {
+            let isWithinWindow: Bool
+            if let exact = occ.exactTime {
+                isWithinWindow = exact > now && exact <= windowEndInstant
+            } else {
+                let govTZ = TimeZone(identifier: occ.governingTimeZoneID) ?? localTimeZone
+                let govToday = CalendarPlanner.civilDate(of: now, in: govTZ)
+                let govEnd = govToday.addingDays(windowDays)
+                isWithinWindow = occ.localDate >= govToday && occ.localDate <= govEnd
+            }
+            guard isWithinWindow else { continue }
+
+            let identity = ActionEventIdentity.trackedOccurrence(occ.identity)
+            byIdentity[identity] = PendingActionItem(
+                identity: identity,
+                section: .trackedDeadlinesAndDrops,
+                targetRecordID: occ.offerID,
+                title: "\(occ.issuer) · \(occ.offerTitle)",
+                detail: occ.label,
+                localDate: occ.localDate,
+                exactTime: occ.exactTime,
+                governingTimeZoneID: occ.governingTimeZoneID,
+                isMuted: false,
+                remindersEnabled: occ.remindersEnabled,
+                requiresFitVerification: occ.requiresFitVerification,
+                airlineEvent: nil
+            )
+        }
+
+        let sorted = byIdentity.values.sorted { lhs, rhs in
+            if lhs.section != rhs.section { return lhs.section < rhs.section }
+            if lhs.localDate != rhs.localDate { return lhs.localDate < rhs.localDate }
+            if let lt = lhs.exactTime, let rt = rhs.exactTime, lt != rt { return lt < rt }
+            return lhs.identity.stableID < rhs.identity.stableID
+        }
+        return PendingActionSummary(items: sorted)
+    }
+}

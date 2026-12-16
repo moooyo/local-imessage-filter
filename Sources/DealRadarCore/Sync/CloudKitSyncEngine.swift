@@ -10,22 +10,92 @@ public enum SyncMode: String, Codable, Hashable, Sendable {
     case cloudKit = "cloudkit"
 }
 
+public enum CloudKitSyncPauseReason: String, Codable, Hashable, Sendable {
+    case remoteZoneDeleted = "remote_zone_deleted"
+    case remoteZoneNotFound = "remote_zone_not_found"
+    case userDeletedZone = "user_deleted_zone"
+}
+
+public struct CloudKitSyncPauseState: Codable, Equatable, Hashable, Sendable {
+    public let reason: CloudKitSyncPauseReason
+    public let detail: String
+    public let zoneName: String
+    public let pausedAt: String
+
+    public init(
+        reason: CloudKitSyncPauseReason,
+        detail: String,
+        zoneName: String = CloudKitRecordCodec.zoneID.zoneName,
+        pausedAt: String = ISO8601Timestamp.string()
+    ) {
+        self.reason = reason
+        self.detail = detail
+        self.zoneName = zoneName
+        self.pausedAt = pausedAt
+    }
+}
+
 public enum CloudKitSyncStatus: Equatable, Sendable {
     case off
     case idle(lastSyncedAt: String?)
     case syncing
+    case paused(CloudKitSyncPauseState)
     case unavailable(String)
     case error(String)
 }
 
+public struct CloudKitSyncFailure: Equatable, Hashable, Sendable {
+    public let stage: String
+    public let recordType: String?
+    public let recordID: String?
+    public let message: String
+
+    public init(stage: String, recordType: String? = nil, recordID: String? = nil, message: String) {
+        self.stage = stage
+        self.recordType = recordType
+        self.recordID = recordID
+        self.message = message
+    }
+}
+
+public enum CloudKitSyncError: Error, LocalizedError, Equatable, Sendable {
+    case entitlementMissing(String)
+    case accountUnavailable(String)
+    case notStarted
+    case syncPaused(CloudKitSyncPauseState)
+    case recordDecodeFailed(recordType: String, recordID: String)
+    case remoteDeleteConflicts([RemoteDeleteConflict])
+    case syncFailed([CloudKitSyncFailure])
+
+    public var errorDescription: String? {
+        switch self {
+        case .entitlementMissing(let reason), .accountUnavailable(let reason): return reason
+        case .notStarted: return "CloudKit sync engine is not started"
+        case .syncPaused(let state): return "CloudKit sync is paused (\(state.reason.rawValue)): \(state.detail)"
+        case .recordDecodeFailed(let type, let id): return "Failed to decode CloudKit \(type) record '\(id)'"
+        case .remoteDeleteConflicts(let conflicts):
+            return "CloudKit sync preserved \(conflicts.count) dirty local record(s) deleted remotely; upload blocked"
+        case .syncFailed(let failures):
+            return "CloudKit sync failed with \(failures.count) error(s): \(failures.first?.message ?? "unknown")"
+        }
+    }
+}
+
 /// Native `CKSyncEngine` coordinator over a single Private Database zone (`RewardsFilterZone`).
-/// Features:
-/// - Durable, race-free `sync_dirty` + `local_revision` outbox replay across crashes.
-/// - Uniform per-field `user_field_ts_json` LWW + set-union conflict merge on `serverRecordChanged`.
-/// - Topological batch import (`SyncApplier`) and native `zoneDeleted` / `zoneNotFound` wipe & re-pull.
-/// - Content-addressed immutable `CKAsset` attachment upload and lazy on-demand download into `AttachmentStore`.
+/// Plan B stop-loss guarantees:
+/// - Missing/deleted remote zone persistently pauses sync in `local_kv` without wiping local data.
+/// - Remote deletion of dirty local rows preserves local data with durable conflicts and blocked upload.
+/// - All sync/delegate/decode/budget failures are surfaced (never reported as `.idle` success).
+/// - Upload acks are guarded by tracked in-flight saves/deletes and `local_revision` + `sync_dirty`.
 public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecked Sendable {
     public static let defaultContainerIdentifier = "iCloud.com.dealradar.sync"
+    public static let syncPauseStateKVKey = "ck_sync_pause_state"
+
+    private struct InFlightSave: Sendable {
+        let tableName: String
+        let recordType: String
+        let revision: Int64
+    }
 
     public let containerIdentifier: String
     private let container: DatabaseContainer
@@ -35,14 +105,20 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
     private let lock = NSLock()
     private var engine: CKSyncEngine?
     private var _status: CloudKitSyncStatus = .off
-    private var inFlightRevisions: [CKRecord.ID: (tableName: String, revision: Int64)] = [:]
+    private var inFlightSaves: [CKRecord.ID: [InFlightSave]] = [:]
+    private var inFlightDeletes: [CKRecord.ID: PendingCKDelete] = [:]
     private var inFlightRecordTypes: [CKRecord.ID: String] = [:]
+    private var inFlightAssetUploads: Set<String> = []
+    private var isRunningSyncCycle = false
+    private var cycleFailures: [CloudKitSyncFailure] = []
+    private var cycleConflicts: [RemoteDeleteConflict] = []
+    private var cyclePausedState: CloudKitSyncPauseState?
+    private var _recentFailures: [CloudKitSyncFailure] = []
     private var onRemoteChangesApplied: (@Sendable () -> Void)?
     private var onStatusChanged: (@Sendable (CloudKitSyncStatus) -> Void)?
 
-    public var status: CloudKitSyncStatus {
-        lock.withLock { _status }
-    }
+    public var status: CloudKitSyncStatus { lock.withLock { _status } }
+    public var recentFailures: [CloudKitSyncFailure] { lock.withLock { _recentFailures } }
 
     public init(
         databaseContainer: DatabaseContainer,
@@ -57,6 +133,9 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
         self.containerIdentifier = containerIdentifier
         self.onRemoteChangesApplied = onRemoteChangesApplied
         self.onStatusChanged = onStatusChanged
+        if let persisted = try? Self.loadPersistedPauseState(from: databaseContainer) {
+            self._status = .paused(persisted)
+        }
         super.init()
     }
 
@@ -72,11 +151,51 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
         #endif
     }
 
+    // MARK: - Stop-Loss State Inspection & Missing-Zone Pause
+
+    public func persistedPauseState() throws -> CloudKitSyncPauseState? {
+        try Self.loadPersistedPauseState(from: container)
+    }
+
+    public func fetchRemoteDeleteConflicts() throws -> [RemoteDeleteConflict] {
+        try syncApplier.fetchRemoteDeleteConflicts()
+    }
+
+    /// Persistently pauses sync in `local_kv` without wiping any local synced tables.
+    public func handleRemoteZoneReset() throws {
+        _ = try pauseSyncForMissingZone(
+            reason: .remoteZoneDeleted,
+            detail: "Remote CloudKit zone '\(CloudKitRecordCodec.zoneID.zoneName)' was deleted or reset; local data preserved"
+        )
+    }
+
+    @discardableResult
+    public func pauseSyncForMissingZone(
+        reason: CloudKitSyncPauseReason,
+        detail: String,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> CloudKitSyncPauseState {
+        let state = CloudKitSyncPauseState(reason: reason, detail: detail, pausedAt: now)
+        try container.writer.write { db in
+            try LocalKVStore.writeCodable(state, key: Self.syncPauseStateKVKey, in: db, now: now)
+        }
+        lock.withLock {
+            self.engine = nil
+            self.clearInFlightLocked()
+            if self.isRunningSyncCycle { self.cyclePausedState = state }
+        }
+        updateStatus(.paused(state))
+        return state
+    }
+
+    // MARK: - Lifecycle
+
     public func start() async throws {
+        try ensureNotPaused()
         guard Self.hasCloudKitEntitlement() else {
             let reason = "CloudKit entitlement missing (sign via Xcode target with iCloud container)"
             updateStatus(.unavailable(reason))
-            throw NSError(domain: "DealRadar.CloudKit", code: 403, userInfo: [NSLocalizedDescriptionKey: reason])
+            throw CloudKitSyncError.entitlementMissing(reason)
         }
 
         let ckContainer = CKContainer(identifier: containerIdentifier)
@@ -84,23 +203,26 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
         guard accStatus == .available else {
             let reason = "iCloud account unavailable (status=\(accStatus.rawValue))"
             updateStatus(.unavailable(reason))
-            throw NSError(domain: "DealRadar.CloudKit", code: 401, userInfo: [NSLocalizedDescriptionKey: reason])
+            throw CloudKitSyncError.accountUnavailable(reason)
         }
 
         let savedState: CKSyncEngine.State.Serialization? = try await container.writer.read { db in
             try LocalKVStore.readCodable(CKSyncEngine.State.Serialization.self, key: LocalKVKey.ckSyncEngineState, in: db)
         }
-
-        let config = CKSyncEngine.Configuration(
+        let syncEngine = CKSyncEngine(CKSyncEngine.Configuration(
             database: ckContainer.privateCloudDatabase,
             stateSerialization: savedState,
             delegate: self
-        )
-        let syncEngine = CKSyncEngine(config)
-        lock.withLock { self.engine = syncEngine }
-
-        // Ensure fixed private zone exists & replay any crash-surviving dirty rows immediately.
-        syncEngine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: CloudKitRecordCodec.zoneID))])
+        ))
+        lock.withLock {
+            self.engine = syncEngine
+            self.clearInFlightLocked()
+        }
+        // Provision only on first setup. A returning library must observe missing-zone
+        // errors rather than recreating the zone before it has a chance to fetch them.
+        if savedState == nil {
+            syncEngine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: CloudKitRecordCodec.zoneID))])
+        }
         try enqueueAllDirtyRecordsAndDeletes()
         updateStatus(.idle(lastSyncedAt: nil))
     }
@@ -108,100 +230,36 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
     public func stop() {
         lock.withLock {
             self.engine = nil
-            self.inFlightRevisions.removeAll()
-            self.inFlightRecordTypes.removeAll()
+            self.clearInFlightLocked()
         }
-        updateStatus(.off)
+        if let pauseState = try? persistedPauseState() {
+            updateStatus(.paused(pauseState))
+        } else {
+            updateStatus(.off)
+        }
     }
 
-    /// Scans `sync_dirty = 1`, `pending_ck_deletes`, and `pending_asset_uploads` and schedules them with `CKSyncEngine`.
     public func enqueueAllDirtyRecordsAndDeletes() throws {
+        try ensureNotPaused()
         guard let syncEngine = lock.withLock({ self.engine }) else { return }
-        let dirty = try syncApplier.fetchDirtyRecords()
-
-        var changes: [CKSyncEngine.PendingRecordZoneChange] = []
-        var typeMap: [CKRecord.ID: String] = [:]
-
-        func queueSave(id: String, recordType: String) {
-            let rid = CKRecord.ID(recordName: id, zoneID: CloudKitRecordCodec.zoneID)
-            changes.append(.saveRecord(rid))
-            typeMap[rid] = recordType
-        }
-
-        for r in dirty.userProfiles { queueSave(id: r.id, recordType: CloudKitRecordCodec.RecordType.userProfile) }
-        for r in dirty.holdings { queueSave(id: r.id, recordType: CloudKitRecordCodec.RecordType.holding) }
-        for r in dirty.offers { queueSave(id: r.id, recordType: CloudKitRecordCodec.RecordType.offer) }
-        for r in dirty.participations { queueSave(id: r.id, recordType: CloudKitRecordCodec.RecordType.participation) }
-        for r in dirty.entitlements { queueSave(id: r.id, recordType: CloudKitRecordCodec.RecordType.entitlement) }
-
-        for del in dirty.pendingDeletes {
-            let rid = CKRecord.ID(recordName: del.recordID, zoneID: CloudKitRecordCodec.zoneID)
-            changes.append(.deleteRecord(rid))
-            typeMap[rid] = del.recordType
-        }
-
-        // Queue offline-created attachment uploads (e.g. iPhone manual photos)
-        let pendingAssets: [String] = (try? container.writer.read { db in
-            try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db)
-        }) ?? []
-        for filename in pendingAssets {
-            let parts = filename.split(separator: ".", maxSplits: 1)
-            guard parts.count == 2 else { continue }
-            let rid = CKRecord.ID(recordName: "att:\(String(parts[0]).lowercased())", zoneID: CloudKitRecordCodec.zoneID)
-            changes.append(.saveRecord(rid))
-            typeMap[rid] = CloudKitRecordCodec.RecordType.attachment
-        }
-
+        let changes = try preparePendingChangesAndTrack()
         if !changes.isEmpty {
-            lock.withLock {
-                for (k, v) in typeMap { self.inFlightRecordTypes[k] = v }
-            }
             syncEngine.state.add(pendingRecordZoneChanges: changes)
         }
     }
 
     public func syncNow() async throws {
-        guard let syncEngine = lock.withLock({ self.engine }) else { return }
-        updateStatus(.syncing)
-        do {
-            try enqueueAllDirtyRecordsAndDeletes()
-            try await syncEngine.sendChanges()
-            try await syncEngine.fetchChanges()
-            updateStatus(.idle(lastSyncedAt: ISO8601Timestamp.string()))
-        } catch {
-            updateStatus(.error(error.localizedDescription))
-            throw error
+        try ensureNotPaused()
+        guard let syncEngine = lock.withLock({ self.engine }) else {
+            throw CloudKitSyncError.notStarted
         }
+        try await runSyncCycle(
+            enqueue: { try self.enqueueAllDirtyRecordsAndDeletes() },
+            send: { try await syncEngine.sendChanges() },
+            fetch: { try await syncEngine.fetchChanges() }
+        )
     }
 
-    /// Mac-only full-replace restore / library reset: deletes remote `RewardsFilterZone`, recreates it empty,
-    /// clears all local `ck_system_fields` & sync state, marks all synced rows `sync_dirty = 1`, and pushes cleanly.
-    public func resetRemoteZoneAndRepushAll() async throws {
-        guard Self.hasCloudKitEntitlement() else { return }
-        updateStatus(.syncing)
-        let ckContainer = CKContainer(identifier: containerIdentifier)
-        let privateDB = ckContainer.privateCloudDatabase
-
-        do {
-            try await privateDB.deleteRecordZone(withID: CloudKitRecordCodec.zoneID)
-        } catch {
-            // Ignore zoneNotFound if remote zone was not yet created.
-        }
-        _ = try await privateDB.save(CKRecordZone(zoneID: CloudKitRecordCodec.zoneID))
-
-        try await container.writer.write { db in
-            for table in ["offers", "holdings", "participations", "entitlements", "user_profile"] {
-                try db.execute(sql: "UPDATE \(table) SET ck_system_fields = NULL, sync_dirty = 1, local_revision = local_revision + 1")
-            }
-            try db.execute(sql: "DELETE FROM local_kv WHERE key IN (?, ?)", arguments: [LocalKVKey.ckSyncEngineState, LocalKVKey.pendingCKDeletes])
-        }
-
-        stop()
-        try await start()
-        try await syncNow()
-    }
-
-    /// Lazy-fetches a remote immutable `CKAsset` attachment on first view (iPhone) and caches it in `AttachmentStore`.
     public func fetchAttachmentIfNeeded(_ ref: AttachmentRef) async throws -> URL? {
         guard let attachmentStore else { return nil }
         if attachmentStore.exists(sha256: ref.sha256, ext: ref.ext) {
@@ -217,117 +275,9 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
         return attachmentStore.fileURL(for: stored)
     }
 
-    // MARK: - Conflict Resolution Helper (Also Directly Testable Without Live CloudKit)
-
-    /// Resolves a `serverRecordChanged` conflict by decoding `serverRecord`, merging it with the local SQLite row
-    /// using `SyncMergeRules`, persisting the converged result (with `serverRecord`'s `ck_system_fields` & `sync_dirty = 1`),
-    /// and returning the re-encoded `CKRecord` ready for retry push.
+    /// Unified `serverRecordChanged` conflict merge via `SyncApplier.mergeServerRecordChanged`.
     public func resolveServerRecordChanged(serverRecord: CKRecord) throws -> CKRecord? {
-        let now = ISO8601Timestamp.string()
-        return try container.writer.write { db in
-            switch serverRecord.recordType {
-            case CloudKitRecordCodec.RecordType.offer:
-                guard let remote = CloudKitRecordCodec.decodeOffer(from: serverRecord) else { return nil }
-                var merged: OfferRecord
-                if let local = try OfferRecord.fetchOne(db, key: remote.id) {
-                    merged = SyncMergeRules.mergeOffer(local: local, remote: remote)
-                    merged.localRevision = local.localRevision + 1
-                } else {
-                    merged = remote
-                    merged.localRevision = 1
-                }
-                merged.ckSystemFields = CloudKitRecordCodec.encodeSystemFields(of: serverRecord)
-                merged.syncDirty = true
-                try merged.save(db)
-                return CloudKitRecordCodec.encode(merged)
-
-            case CloudKitRecordCodec.RecordType.participation:
-                guard let remote = CloudKitRecordCodec.decodeParticipation(from: serverRecord) else { return nil }
-                var merged: ParticipationRecord
-                if let local = try ParticipationRecord.fetchOne(db, key: remote.id) {
-                    merged = SyncMergeRules.mergeParticipation(local: local, remote: remote)
-                    merged.localRevision = local.localRevision + 1
-                } else {
-                    merged = remote
-                    merged.localRevision = 1
-                }
-                merged.ckSystemFields = CloudKitRecordCodec.encodeSystemFields(of: serverRecord)
-                merged.syncDirty = true
-                try merged.save(db)
-                return CloudKitRecordCodec.encode(merged)
-
-            case CloudKitRecordCodec.RecordType.entitlement:
-                guard let remote = CloudKitRecordCodec.decodeEntitlement(from: serverRecord) else { return nil }
-                var merged: EntitlementRecord
-                if let local = try EntitlementRecord.fetchOne(db, key: remote.id) {
-                    merged = SyncMergeRules.mergeEntitlement(local: local, remote: remote)
-                    merged.localRevision = local.localRevision + 1
-                } else {
-                    merged = remote
-                    merged.localRevision = 1
-                }
-                merged.ckSystemFields = CloudKitRecordCodec.encodeSystemFields(of: serverRecord)
-                merged.syncDirty = true
-                try merged.save(db)
-                return CloudKitRecordCodec.encode(merged)
-
-            case CloudKitRecordCodec.RecordType.holding:
-                guard let remote = CloudKitRecordCodec.decodeHolding(from: serverRecord) else { return nil }
-                var merged: HoldingRecord
-                if let local = try HoldingRecord.fetchOne(db, key: remote.id) {
-                    merged = SyncMergeRules.mergeHolding(local: local, remote: remote)
-                    merged.localRevision = local.localRevision + 1
-                } else {
-                    merged = remote
-                    merged.localRevision = 1
-                }
-                merged.ckSystemFields = CloudKitRecordCodec.encodeSystemFields(of: serverRecord)
-                merged.syncDirty = true
-                try merged.save(db)
-                return CloudKitRecordCodec.encode(merged)
-
-            case CloudKitRecordCodec.RecordType.userProfile:
-                guard let remote = CloudKitRecordCodec.decodeUserProfile(from: serverRecord) else { return nil }
-                var merged: UserProfileRecord
-                if let local = try UserProfileRecord.fetchOne(db, key: remote.id) {
-                    merged = SyncMergeRules.mergeUserProfile(local: local, remote: remote)
-                    merged.localRevision = local.localRevision + 1
-                } else {
-                    merged = remote
-                    merged.localRevision = 1
-                }
-                merged.ckSystemFields = CloudKitRecordCodec.encodeSystemFields(of: serverRecord)
-                merged.syncDirty = true
-                merged.updatedAt = max(merged.updatedAt, now)
-                try merged.save(db)
-                return CloudKitRecordCodec.encode(merged)
-
-            default:
-                return nil
-            }
-        }
-    }
-
-    /// Handles CloudKit's native `zoneDeleted` / `zoneNotFound` signal (e.g. after Mac full-replace restore):
-    /// wipes all local synced tables and sync engine state so the next fetch re-pulls cleanly from scratch.
-    public func handleRemoteZoneReset() throws {
-        try container.writer.write { db in
-            for table in ["entitlements", "participations", "offers", "holdings", "user_profile"] {
-                try db.execute(sql: "DELETE FROM \(table)")
-            }
-            try db.execute(sql: "DELETE FROM local_kv WHERE key IN (?, ?)", arguments: [LocalKVKey.ckSyncEngineState, LocalKVKey.pendingCKDeletes])
-            let now = ISO8601Timestamp.string()
-            try db.execute(
-                sql: """
-                    INSERT INTO user_profile (
-                        id, catalog_initialized, interest_rules_json, primary_reminder_device,
-                        quiet_start_hour, quiet_end_hour, sync_dirty, local_revision, user_field_ts_json, updated_at
-                    ) VALUES ('default', 0, '[]', 'auto', 23, 8, 0, 0, '{}', ?)
-                """,
-                arguments: [now]
-            )
-        }
-        onRemoteChangesApplied?()
+        try resolveServerRecordChangedWithOrphans(serverRecord: serverRecord)?.record
     }
 
     // MARK: - CKSyncEngineDelegate
@@ -335,105 +285,56 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
     public func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) {
         switch event {
         case .stateUpdate(let update):
-            try? container.writer.write { db in
-                try LocalKVStore.writeCodable(update.stateSerialization, key: LocalKVKey.ckSyncEngineState, in: db)
+            runDelegateStep("state_update") {
+                if try persistedPauseState() != nil { return }
+                try container.writer.write { db in
+                    try LocalKVStore.writeCodable(update.stateSerialization, key: LocalKVKey.ckSyncEngineState, in: db)
+                }
             }
 
         case .fetchedDatabaseChanges(let dbChanges):
-            let zoneWasDeleted = dbChanges.deletions.contains { $0.zoneID == CloudKitRecordCodec.zoneID }
-            if zoneWasDeleted {
-                try? handleRemoteZoneReset()
+            runDelegateStep("fetch_database") {
+                try applyFetchedDatabaseDeletions(dbChanges.deletions.map(\.zoneID))
             }
 
         case .fetchedRecordZoneChanges(let zoneChanges):
-            var batch = CloudKitInboundBatch()
-            for mod in zoneChanges.modifications {
-                let r = mod.record
-                switch r.recordType {
-                case CloudKitRecordCodec.RecordType.userProfile:
-                    if let rec = CloudKitRecordCodec.decodeUserProfile(from: r) { batch.userProfiles.append(rec) }
-                case CloudKitRecordCodec.RecordType.holding:
-                    if let rec = CloudKitRecordCodec.decodeHolding(from: r) { batch.holdings.append(rec) }
-                case CloudKitRecordCodec.RecordType.offer:
-                    if let rec = CloudKitRecordCodec.decodeOffer(from: r) { batch.offers.append(rec) }
-                case CloudKitRecordCodec.RecordType.participation:
-                    if let rec = CloudKitRecordCodec.decodeParticipation(from: r) { batch.participations.append(rec) }
-                case CloudKitRecordCodec.RecordType.entitlement:
-                    if let rec = CloudKitRecordCodec.decodeEntitlement(from: r) { batch.entitlements.append(rec) }
-                case CloudKitRecordCodec.RecordType.attachment:
-                    if let attachmentStore,
-                       let decoded = CloudKitRecordCodec.decodeAttachmentAsset(from: r),
-                       !attachmentStore.exists(sha256: decoded.sha256, ext: decoded.ext),
-                       let data = try? Data(contentsOf: decoded.assetFileURL) {
-                        _ = try? attachmentStore.store(data: data, ext: decoded.ext, role: .poster)
-                    }
-                default:
-                    break
-                }
-            }
-            for del in zoneChanges.deletions {
-                batch.deletedRecordIDs.append(PendingCKDelete(recordType: del.recordType, recordID: del.recordID.recordName))
-            }
-            if !batch.userProfiles.isEmpty || !batch.holdings.isEmpty || !batch.offers.isEmpty
-                || !batch.participations.isEmpty || !batch.entitlements.isEmpty || !batch.deletedRecordIDs.isEmpty {
-                try? syncApplier.applyCloudKitBatch(batch)
-                onRemoteChangesApplied?()
+            runDelegateStep("fetch_zone") {
+                let deletions = zoneChanges.deletions.map { PendingCKDelete(recordType: $0.recordType, recordID: $0.recordID.recordName) }
+                _ = try applyFetchedZoneChanges(modifications: zoneChanges.modifications.map(\.record), deletions: deletions)
             }
 
         case .sentRecordZoneChanges(let sent):
-            var acks: [SyncedRecordAck] = []
-            var uploadedHashes = Set<String>()
-            for saved in sent.savedRecords {
-                if saved.recordType == CloudKitRecordCodec.RecordType.attachment,
-                   let sha = saved["sha256"] as? String {
-                    uploadedHashes.insert(sha.lowercased())
-                    continue
-                }
-                if let info = lock.withLock({ self.inFlightRevisions.removeValue(forKey: saved.recordID) }) {
-                    acks.append(
-                        SyncedRecordAck(
-                            tableName: info.tableName,
-                            id: saved.recordID.recordName,
-                            sentLocalRevision: info.revision,
-                            ckSystemFields: CloudKitRecordCodec.encodeSystemFields(of: saved)
-                        )
-                    )
-                }
-            }
-            var ackedDeletes: [PendingCKDelete] = []
-            for delID in sent.deletedRecordIDs {
-                if let rType = lock.withLock({ self.inFlightRecordTypes.removeValue(forKey: delID) }) {
-                    ackedDeletes.append(PendingCKDelete(recordType: rType, recordID: delID.recordName))
-                }
-            }
-            if !acks.isEmpty || !ackedDeletes.isEmpty {
-                try? syncApplier.markSyncedIfRevisionMatches(acks: acks, acknowledgedDeletes: ackedDeletes)
-            }
-            if !uploadedHashes.isEmpty {
-                try? container.writer.write { db in
-                    let pending = try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
-                    let remaining = pending.filter { fname in
-                        let hash = String(fname.split(separator: ".").first ?? "").lowercased()
-                        return !uploadedHashes.contains(hash)
-                    }
-                    try LocalKVStore.writeCodable(remaining, key: LocalKVKey.pendingAssetUploads, in: db)
+            runDelegateStep("send_zone") {
+                let retries = try applySentZoneChanges(
+                    savedRecords: sent.savedRecords,
+                    deletedRecordIDs: sent.deletedRecordIDs,
+                    failedRecordSaves: sent.failedRecordSaves.map { ($0.record, $0.error) },
+                    failedRecordDeletes: sent.failedRecordDeletes
+                )
+                if !retries.isEmpty, (try? persistedPauseState()) == nil {
+                    syncEngine.state.add(pendingRecordZoneChanges: retries)
                 }
             }
 
-            // Handle serverRecordChanged conflicts & zoneNotFound errors
-            var retryIDs: [CKSyncEngine.PendingRecordZoneChange] = []
-            for failure in sent.failedRecordSaves {
-                let err = failure.error
-                if err.code == .serverRecordChanged, let serverRec = err.serverRecord {
-                    if (try? resolveServerRecordChanged(serverRecord: serverRec)) != nil {
-                        retryIDs.append(.saveRecord(serverRec.recordID))
-                    }
-                } else if err.code == .zoneNotFound {
-                    try? handleRemoteZoneReset()
-                }
+        case .sentDatabaseChanges(let sent):
+            runDelegateStep("send_database") {
+                try applySentDatabaseChanges(
+                    deletedZoneIDs: sent.deletedZoneIDs,
+                    failedZoneSaves: sent.failedZoneSaves.map { ($0.zone.zoneID, $0.error) },
+                    failedZoneDeletes: sent.failedZoneDeletes
+                )
             }
-            if !retryIDs.isEmpty {
-                syncEngine.state.add(pendingRecordZoneChanges: retryIDs)
+
+        case .accountChange(let accountChange):
+            switch accountChange.changeType {
+            case .signOut:
+                stop()
+                updateStatus(.unavailable("iCloud account signed out; local data preserved"))
+            case .switchAccounts:
+                stop()
+                updateStatus(.unavailable("iCloud account switched; local data preserved"))
+            case .signIn: break
+            @unknown default: break
             }
 
         default:
@@ -445,56 +346,490 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
         _ context: CKSyncEngine.SendChangesContext,
         syncEngine: CKSyncEngine
     ) async -> CKSyncEngine.RecordZoneChangeBatch? {
+        if (try? persistedPauseState()) != nil { return nil }
         let scope = context.options.scope
         let pending = syncEngine.state.pendingRecordZoneChanges.filter { scope.contains($0) }
         guard !pending.isEmpty else { return nil }
+        return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending) { self.buildCKRecord(for: $0) }
+    }
 
-        return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending) { recordID in
-            self.buildCKRecord(for: recordID)
+    // MARK: - Internal Engine Primitives (Offline-Testable via @testable)
+
+    internal func runSyncCycle(
+        enqueue: () throws -> Void,
+        send: () async throws -> Void,
+        fetch: () async throws -> Void
+    ) async throws {
+        try ensureNotPaused()
+        lock.withLock {
+            self.isRunningSyncCycle = true
+            self.cycleFailures.removeAll()
+            self.cycleConflicts.removeAll()
+            self.cyclePausedState = nil
+        }
+        defer { lock.withLock { self.isRunningSyncCycle = false } }
+
+        updateStatus(.syncing)
+        do {
+            try enqueue()
+            try await send()
+            if let pause = try lock.withLock({ self.cyclePausedState }) ?? persistedPauseState() {
+                updateStatus(.paused(pause))
+                throw CloudKitSyncError.syncPaused(pause)
+            }
+            try await fetch()
+
+            let (pausedAfterFetch, failures, conflicts) = lock.withLock {
+                (self.cyclePausedState, self.cycleFailures, self.cycleConflicts)
+            }
+            if let pause = try pausedAfterFetch ?? persistedPauseState() {
+                updateStatus(.paused(pause))
+                throw CloudKitSyncError.syncPaused(pause)
+            }
+            if !failures.isEmpty {
+                let err = CloudKitSyncError.syncFailed(failures)
+                updateStatus(.error(err.localizedDescription))
+                throw err
+            }
+            if !conflicts.isEmpty {
+                let err = CloudKitSyncError.remoteDeleteConflicts(conflicts)
+                updateStatus(.error(err.localizedDescription))
+                throw err
+            }
+            updateStatus(.idle(lastSyncedAt: ISO8601Timestamp.string()))
+        } catch let ckError as CKError where ckError.code == .zoneNotFound || ckError.code == .userDeletedZone {
+            let state = try pauseForZoneError(ckError)
+            throw CloudKitSyncError.syncPaused(state)
+        } catch let syncErr as CloudKitSyncError {
+            if case .syncPaused(let state) = syncErr { updateStatus(.paused(state)) }
+            else { updateStatus(.error(syncErr.localizedDescription)) }
+            throw syncErr
+        } catch {
+            updateStatus(.error(error.localizedDescription))
+            throw error
         }
     }
 
-    private func buildCKRecord(for recordID: CKRecord.ID) -> CKRecord? {
-        let name = recordID.recordName
-        if name.hasPrefix("att:") {
-            guard let attachmentStore else { return nil }
-            let sha = String(name.dropFirst(4)).lowercased()
-            let pending: [String] = (try? container.writer.read { db in
-                try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db)
-            }) ?? []
-            if let fname = pending.first(where: { $0.lowercased().hasPrefix("\(sha).") }) {
+    internal func preparePendingChangesAndTrack() throws -> [CKSyncEngine.PendingRecordZoneChange] {
+        try ensureNotPaused()
+        let dirty = try syncApplier.fetchDirtyRecords()
+        var changes: [CKSyncEngine.PendingRecordZoneChange] = []
+        var saveTypes: [CKRecord.ID: String] = [:]
+        var deleteMap: [CKRecord.ID: PendingCKDelete] = [:]
+
+        func queueSave(_ id: String, _ type: String) {
+            let rid = CKRecord.ID(recordName: id, zoneID: CloudKitRecordCodec.zoneID)
+            changes.append(.saveRecord(rid))
+            saveTypes[rid] = type
+        }
+
+        dirty.userProfiles.forEach { queueSave($0.id, CloudKitRecordCodec.RecordType.userProfile) }
+        dirty.holdings.forEach { queueSave($0.id, CloudKitRecordCodec.RecordType.holding) }
+        dirty.offers.forEach { queueSave($0.id, CloudKitRecordCodec.RecordType.offer) }
+        dirty.participations.forEach { queueSave($0.id, CloudKitRecordCodec.RecordType.participation) }
+        dirty.entitlements.forEach { queueSave($0.id, CloudKitRecordCodec.RecordType.entitlement) }
+        for del in dirty.pendingDeletes {
+            let rid = CKRecord.ID(recordName: del.recordID, zoneID: CloudKitRecordCodec.zoneID)
+            changes.append(.deleteRecord(rid))
+            deleteMap[rid] = del
+        }
+
+        let pendingAssets = try container.writer.read { db in
+            try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
+        }
+        for filename in pendingAssets {
+            let parts = filename.split(separator: ".", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            queueSave("att:\(String(parts[0]).lowercased())", CloudKitRecordCodec.RecordType.attachment)
+        }
+
+        if !changes.isEmpty {
+            lock.withLock {
+                for (k, v) in saveTypes { self.inFlightRecordTypes[k] = v }
+                for (k, v) in deleteMap { self.inFlightDeletes[k] = v }
+            }
+        }
+        return changes
+    }
+
+    internal func applyFetchedDatabaseDeletions(_ deletedZoneIDs: [CKRecordZone.ID], now: String = ISO8601Timestamp.string()) throws {
+        guard deletedZoneIDs.contains(CloudKitRecordCodec.zoneID) else { return }
+        _ = try pauseSyncForMissingZone(
+            reason: .remoteZoneDeleted,
+            detail: "CloudKit reported deletion of zone '\(CloudKitRecordCodec.zoneID.zoneName)'; local data preserved",
+            now: now
+        )
+    }
+
+    @discardableResult
+    internal func applyFetchedZoneChanges(
+        modifications: [CKRecord],
+        deletions: [PendingCKDelete],
+        now: String = ISO8601Timestamp.string()
+    ) throws -> CloudKitBatchApplyResult {
+        try ensureNotPaused()
+        var batch = CloudKitInboundBatch(deletedRecordIDs: deletions)
+        var failures: [CloudKitSyncFailure] = []
+
+        func failDecode(_ r: CKRecord) {
+            failures.append(CloudKitSyncFailure(stage: "decode_record", recordType: r.recordType, recordID: r.recordID.recordName, message: "Failed to decode \(r.recordType)"))
+        }
+
+        for r in modifications {
+            switch r.recordType {
+            case CloudKitRecordCodec.RecordType.userProfile:
+                if let rec = CloudKitRecordCodec.decodeUserProfile(from: r) { batch.userProfiles.append(rec) } else { failDecode(r) }
+            case CloudKitRecordCodec.RecordType.holding:
+                if let rec = CloudKitRecordCodec.decodeHolding(from: r) { batch.holdings.append(rec) } else { failDecode(r) }
+            case CloudKitRecordCodec.RecordType.offer:
+                if let rec = CloudKitRecordCodec.decodeOffer(from: r) { batch.offers.append(rec) } else { failDecode(r) }
+            case CloudKitRecordCodec.RecordType.participation:
+                if let rec = CloudKitRecordCodec.decodeParticipation(from: r) { batch.participations.append(rec) } else { failDecode(r) }
+            case CloudKitRecordCodec.RecordType.entitlement:
+                if let rec = CloudKitRecordCodec.decodeEntitlement(from: r) { batch.entitlements.append(rec) } else { failDecode(r) }
+            case CloudKitRecordCodec.RecordType.attachment:
+                guard let attachmentStore else { continue }
+                guard let decoded = CloudKitRecordCodec.decodeAttachmentAsset(from: r) else { failDecode(r); continue }
+                if !attachmentStore.exists(sha256: decoded.sha256, ext: decoded.ext) {
+                    do {
+                        let data = try Data(contentsOf: decoded.assetFileURL)
+                        _ = try attachmentStore.store(data: data, ext: decoded.ext, role: .poster)
+                    } catch {
+                        failures.append(CloudKitSyncFailure(stage: "asset_store", recordType: r.recordType, recordID: r.recordID.recordName, message: error.localizedDescription))
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        var result = CloudKitBatchApplyResult()
+        if !batch.userProfiles.isEmpty || !batch.holdings.isEmpty || !batch.offers.isEmpty
+            || !batch.participations.isEmpty || !batch.entitlements.isEmpty || !batch.deletedRecordIDs.isEmpty {
+            result = try syncApplier.applyCloudKitBatch(batch, now: now)
+            if result.appliedModifications > 0 || result.appliedDeletes > 0 { onRemoteChangesApplied?() }
+        }
+        recordOutcome(failures: failures, conflicts: result.remoteDeleteConflicts)
+        return result
+    }
+
+    @discardableResult
+    internal func applySentZoneChanges(
+        savedRecords: [CKRecord],
+        deletedRecordIDs: [CKRecord.ID],
+        failedRecordSaves: [(record: CKRecord, error: CKError)],
+        failedRecordDeletes: [CKRecord.ID: CKError] = [:],
+        now: String = ISO8601Timestamp.string()
+    ) throws -> [CKSyncEngine.PendingRecordZoneChange] {
+        var acks: [SyncedRecordAck] = []
+        var ackedDeletes: [PendingCKDelete] = []
+        var uploadedHashes = Set<String>()
+        var failures: [CloudKitSyncFailure] = []
+        var conflicts: [RemoteDeleteConflict] = []
+        var paused = false
+
+        for saved in savedRecords {
+            if saved.recordType == CloudKitRecordCodec.RecordType.attachment {
+                if let sha = (saved["sha256"] as? String)?.lowercased(), lock.withLock({ self.inFlightAssetUploads.remove(sha) != nil }) {
+                    uploadedHashes.insert(sha)
+                } else {
+                    failures.append(CloudKitSyncFailure(stage: "ack_upload", recordType: saved.recordType, recordID: saved.recordID.recordName, message: "Rejected untracked attachment ack"))
+                }
+            } else if let info = popInFlightSave(for: saved.recordID, recordType: saved.recordType) {
+                acks.append(SyncedRecordAck(
+                    tableName: info.tableName,
+                    id: saved.recordID.recordName,
+                    sentLocalRevision: info.revision,
+                    ckSystemFields: CloudKitRecordCodec.encodeSystemFields(of: saved)
+                ))
+            } else {
+                failures.append(CloudKitSyncFailure(stage: "ack_upload", recordType: saved.recordType, recordID: saved.recordID.recordName, message: "Rejected unguarded upload ack"))
+            }
+        }
+
+        for delID in deletedRecordIDs {
+            if let pending = lock.withLock({ self.inFlightDeletes.removeValue(forKey: delID) }) {
+                ackedDeletes.append(pending)
+            } else {
+                failures.append(CloudKitSyncFailure(stage: "ack_delete", recordID: delID.recordName, message: "Rejected untracked delete ack"))
+            }
+        }
+
+        for (delID, delErr) in failedRecordDeletes {
+            let pending = lock.withLock { self.inFlightDeletes.removeValue(forKey: delID) }
+            if try pauseIfZoneMissing(delErr, now: now) {
+                paused = true
+            } else if delErr.code == .unknownItem {
+                if let pending { ackedDeletes.append(pending) }
+            } else {
+                failures.append(CloudKitSyncFailure(stage: "delete_record", recordType: pending?.recordType, recordID: delID.recordName, message: delErr.localizedDescription))
+            }
+        }
+
+        if !acks.isEmpty || !ackedDeletes.isEmpty {
+            _ = try syncApplier.markSyncedIfRevisionMatches(acks: acks, acknowledgedDeletes: ackedDeletes, now: now)
+        }
+        if !uploadedHashes.isEmpty {
+            try container.writer.write { db in
+                let pending = try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
+                let remaining = pending.filter { !uploadedHashes.contains(String($0.split(separator: ".").first ?? "").lowercased()) }
+                try LocalKVStore.writeCodable(remaining, key: LocalKVKey.pendingAssetUploads, in: db, now: now)
+            }
+        }
+
+        var retryChanges: [CKSyncEngine.PendingRecordZoneChange] = []
+        for (record, err) in failedRecordSaves {
+            _ = popInFlightSave(for: record.recordID, recordType: record.recordType)
+            if try pauseIfZoneMissing(err, now: now) {
+                paused = true
+            } else if err.code == .serverRecordChanged {
+                guard let serverRec = err.serverRecord else {
+                    failures.append(CloudKitSyncFailure(stage: "resolve_conflict", recordType: record.recordType, recordID: record.recordID.recordName, message: "serverRecordChanged missing serverRecord"))
+                    continue
+                }
+                do {
+                    if let resolved = try resolveServerRecordChangedWithOrphans(serverRecord: serverRec, now: now) {
+                        retryChanges.append(.saveRecord(resolved.record.recordID))
+                        lock.withLock { self.inFlightRecordTypes[resolved.record.recordID] = resolved.record.recordType }
+                        for orphan in resolved.orphanDeletes {
+                            let orphanID = CKRecord.ID(recordName: orphan.recordID, zoneID: CloudKitRecordCodec.zoneID)
+                            retryChanges.append(.deleteRecord(orphanID))
+                            lock.withLock { self.inFlightDeletes[orphanID] = orphan }
+                        }
+                    } else {
+                        failures.append(CloudKitSyncFailure(stage: "resolve_conflict", recordType: serverRec.recordType, recordID: serverRec.recordID.recordName, message: "Unsupported recordType in serverRecordChanged"))
+                    }
+                } catch {
+                    failures.append(CloudKitSyncFailure(stage: "resolve_conflict", recordType: serverRec.recordType, recordID: serverRec.recordID.recordName, message: error.localizedDescription))
+                }
+            } else if err.code == .unknownItem,
+                      let conflict = try syncApplier.recordRemoteDeleteConflictIfDirty(recordType: record.recordType, recordID: record.recordID.recordName, now: now) {
+                conflicts.append(conflict)
+            } else {
+                failures.append(CloudKitSyncFailure(stage: "save_record", recordType: record.recordType, recordID: record.recordID.recordName, message: err.localizedDescription))
+            }
+        }
+
+        if paused { retryChanges.removeAll() }
+        recordOutcome(failures: failures, conflicts: conflicts)
+        return retryChanges
+    }
+
+    internal func applySentDatabaseChanges(
+        deletedZoneIDs: [CKRecordZone.ID],
+        failedZoneSaves: [(zoneID: CKRecordZone.ID, error: CKError)],
+        failedZoneDeletes: [CKRecordZone.ID: CKError],
+        now: String = ISO8601Timestamp.string()
+    ) throws {
+        if deletedZoneIDs.contains(CloudKitRecordCodec.zoneID) {
+            _ = try pauseSyncForMissingZone(reason: .remoteZoneDeleted, detail: "Remote zone was deleted", now: now)
+            return
+        }
+        var failures: [CloudKitSyncFailure] = []
+        for (zoneID, err) in failedZoneSaves where zoneID == CloudKitRecordCodec.zoneID {
+            if err.code == .userDeletedZone {
+                _ = try pauseSyncForMissingZone(reason: .userDeletedZone, detail: err.localizedDescription, now: now)
+                return
+            }
+            failures.append(CloudKitSyncFailure(stage: "save_zone", recordID: zoneID.zoneName, message: err.localizedDescription))
+        }
+        for (zoneID, err) in failedZoneDeletes where zoneID == CloudKitRecordCodec.zoneID {
+            failures.append(CloudKitSyncFailure(stage: "delete_zone", recordID: zoneID.zoneName, message: err.localizedDescription))
+        }
+        recordOutcome(failures: failures, conflicts: [])
+    }
+
+    internal func buildCKRecord(for recordID: CKRecord.ID) -> CKRecord? {
+        do {
+            guard try persistedPauseState() == nil else { return nil }
+            let name = recordID.recordName
+
+            if name.hasPrefix("att:") {
+                guard let attachmentStore else { return nil }
+                let sha = String(name.dropFirst(4)).lowercased()
+                let pending = try container.writer.read { db in
+                    try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
+                }
+                guard let fname = pending.first(where: { $0.lowercased().hasPrefix("\(sha).") }) else { return nil }
                 let parts = fname.split(separator: ".", maxSplits: 1)
                 let ext = parts.count == 2 ? String(parts[1]) : "png"
                 let url = attachmentStore.fileURL(sha256: sha, ext: ext)
-                if FileManager.default.fileExists(atPath: url.path) {
-                    return CloudKitRecordCodec.encodeAttachment(sha256: sha, ext: ext, fileURL: url)
-                }
+                guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+                let record = CloudKitRecordCodec.encodeAttachment(sha256: sha, ext: ext, fileURL: url)
+                try CloudKitRecordCodec.checkPayloadBudget(record)
+                lock.withLock { _ = self.inFlightAssetUploads.insert(sha) }
+                return record
             }
+
+            let preferredType = lock.withLock { self.inFlightRecordTypes[recordID] }
+            let built: (record: CKRecord, tableName: String, revision: Int64)? = try container.writer.read { db in
+                let conflicts = try LocalKVStore.readCodable([RemoteDeleteConflict].self, key: SyncApplier.remoteDeleteConflictsKVKey, in: db) ?? []
+                let blockedTables = Set(conflicts.filter { $0.recordID == name }.map(\.tableName))
+                let order = [
+                    CloudKitRecordCodec.RecordType.offer,
+                    CloudKitRecordCodec.RecordType.participation,
+                    CloudKitRecordCodec.RecordType.entitlement,
+                    CloudKitRecordCodec.RecordType.holding,
+                    CloudKitRecordCodec.RecordType.userProfile
+                ]
+                let types = preferredType.map { preferred in [preferred] + order.filter { $0 != preferred } } ?? order
+
+                for type in types {
+                    switch type {
+                    case CloudKitRecordCodec.RecordType.offer:
+                        if !blockedTables.contains(OfferRecord.databaseTableName), let r = try OfferRecord.fetchOne(db, key: name), r.syncDirty {
+                            return (CloudKitRecordCodec.encode(r), OfferRecord.databaseTableName, r.localRevision)
+                        }
+                    case CloudKitRecordCodec.RecordType.participation:
+                        if !blockedTables.contains(ParticipationRecord.databaseTableName), let r = try ParticipationRecord.fetchOne(db, key: name), r.syncDirty {
+                            return (CloudKitRecordCodec.encode(r), ParticipationRecord.databaseTableName, r.localRevision)
+                        }
+                    case CloudKitRecordCodec.RecordType.entitlement:
+                        if !blockedTables.contains(EntitlementRecord.databaseTableName), let r = try EntitlementRecord.fetchOne(db, key: name), r.syncDirty {
+                            return (CloudKitRecordCodec.encode(r), EntitlementRecord.databaseTableName, r.localRevision)
+                        }
+                    case CloudKitRecordCodec.RecordType.holding:
+                        if !blockedTables.contains(HoldingRecord.databaseTableName), let r = try HoldingRecord.fetchOne(db, key: name), r.syncDirty {
+                            return (CloudKitRecordCodec.encode(r), HoldingRecord.databaseTableName, r.localRevision)
+                        }
+                    case CloudKitRecordCodec.RecordType.userProfile:
+                        if !blockedTables.contains(UserProfileRecord.databaseTableName), let r = try UserProfileRecord.fetchOne(db, key: name), r.syncDirty {
+                            return (CloudKitRecordCodec.encode(r), UserProfileRecord.databaseTableName, r.localRevision)
+                        }
+                    default: break
+                    }
+                }
+                return nil
+            }
+
+            guard let built else { return nil }
+            try CloudKitRecordCodec.checkPayloadBudget(built.record)
+            lock.withLock {
+                self.inFlightSaves[recordID, default: []].append(
+                    InFlightSave(tableName: built.tableName, recordType: built.record.recordType, revision: built.revision)
+                )
+            }
+            return built.record
+        } catch let budgetErr as CloudKitRecordCodec.PayloadTooLarge {
+            recordOutcome(failures: [CloudKitSyncFailure(
+                stage: "payload_budget",
+                recordType: budgetErr.recordType,
+                recordID: budgetErr.recordID,
+                message: "Record \(budgetErr.recordType)/\(budgetErr.recordID) exceeds CloudKit payload budget (\(budgetErr.estimatedBytes) bytes)"
+            )], conflicts: [])
+            return nil
+        } catch {
+            recordOutcome(failures: [CloudKitSyncFailure(stage: "build_record", recordID: recordID.recordName, message: error.localizedDescription)], conflicts: [])
             return nil
         }
+    }
 
-        return try? container.writer.read { db in
-            if let offer = try OfferRecord.fetchOne(db, key: name) {
-                lock.withLock { self.inFlightRevisions[recordID] = (OfferRecord.databaseTableName, offer.localRevision) }
-                return CloudKitRecordCodec.encode(offer)
+    // MARK: - Private Helpers
+
+    private func ensureNotPaused() throws {
+        if let pauseState = try persistedPauseState() {
+            updateStatus(.paused(pauseState))
+            throw CloudKitSyncError.syncPaused(pauseState)
+        }
+    }
+
+    private func pauseForZoneError(_ err: CKError, now: String = ISO8601Timestamp.string()) throws -> CloudKitSyncPauseState {
+        let reason: CloudKitSyncPauseReason = err.code == .userDeletedZone ? .userDeletedZone : .remoteZoneNotFound
+        return try pauseSyncForMissingZone(reason: reason, detail: err.localizedDescription, now: now)
+    }
+
+    private func pauseIfZoneMissing(_ err: CKError, now: String) throws -> Bool {
+        guard err.code == .zoneNotFound || err.code == .userDeletedZone else { return false }
+        _ = try pauseForZoneError(err, now: now)
+        return true
+    }
+
+    private func runDelegateStep(_ stage: String, _ work: () throws -> Void) {
+        do {
+            try work()
+        } catch CloudKitSyncError.syncPaused {
+            // Pause state is already persisted and surfaced via status.
+        } catch {
+            recordOutcome(failures: [CloudKitSyncFailure(stage: stage, message: error.localizedDescription)], conflicts: [])
+        }
+    }
+
+    private func resolveServerRecordChangedWithOrphans(
+        serverRecord: CKRecord,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> (record: CKRecord, orphanDeletes: [PendingCKDelete])? {
+        func requireDecoded<T>(_ value: T?) throws -> T {
+            guard let value else {
+                throw CloudKitSyncError.recordDecodeFailed(recordType: serverRecord.recordType, recordID: serverRecord.recordID.recordName)
             }
-            if let part = try ParticipationRecord.fetchOne(db, key: name) {
-                lock.withLock { self.inFlightRevisions[recordID] = (ParticipationRecord.databaseTableName, part.localRevision) }
-                return CloudKitRecordCodec.encode(part)
+            return value
+        }
+
+        let input: ServerRecordConflictInput
+        switch serverRecord.recordType {
+        case CloudKitRecordCodec.RecordType.offer: input = .offer(try requireDecoded(CloudKitRecordCodec.decodeOffer(from: serverRecord)))
+        case CloudKitRecordCodec.RecordType.participation: input = .participation(try requireDecoded(CloudKitRecordCodec.decodeParticipation(from: serverRecord)))
+        case CloudKitRecordCodec.RecordType.entitlement: input = .entitlement(try requireDecoded(CloudKitRecordCodec.decodeEntitlement(from: serverRecord)))
+        case CloudKitRecordCodec.RecordType.holding: input = .holding(try requireDecoded(CloudKitRecordCodec.decodeHolding(from: serverRecord)))
+        case CloudKitRecordCodec.RecordType.userProfile: input = .userProfile(try requireDecoded(CloudKitRecordCodec.decodeUserProfile(from: serverRecord)))
+        default: return nil
+        }
+
+        let resolution = try syncApplier.mergeServerRecordChanged(input, now: now)
+        let encoded: CKRecord
+        switch resolution.output {
+        case .offer(let rec): encoded = CloudKitRecordCodec.encode(rec)
+        case .participation(let rec): encoded = CloudKitRecordCodec.encode(rec)
+        case .entitlement(let rec): encoded = CloudKitRecordCodec.encode(rec)
+        case .holding(let rec): encoded = CloudKitRecordCodec.encode(rec)
+        case .userProfile(let rec): encoded = CloudKitRecordCodec.encode(rec)
+        }
+        return (encoded, resolution.orphanDeletes)
+    }
+
+    private func popInFlightSave(for recordID: CKRecord.ID, recordType: String) -> InFlightSave? {
+        lock.withLock {
+            if recordType == CloudKitRecordCodec.RecordType.attachment {
+                self.inFlightAssetUploads.remove(String(recordID.recordName.dropFirst(4)).lowercased())
+                return nil
             }
-            if let ent = try EntitlementRecord.fetchOne(db, key: name) {
-                lock.withLock { self.inFlightRevisions[recordID] = (EntitlementRecord.databaseTableName, ent.localRevision) }
-                return CloudKitRecordCodec.encode(ent)
+            guard var attempts = self.inFlightSaves[recordID],
+                  let idx = attempts.firstIndex(where: { $0.recordType == recordType }) else {
+                return nil
             }
-            if let holding = try HoldingRecord.fetchOne(db, key: name) {
-                lock.withLock { self.inFlightRevisions[recordID] = (HoldingRecord.databaseTableName, holding.localRevision) }
-                return CloudKitRecordCodec.encode(holding)
+            let matched = attempts.remove(at: idx)
+            if attempts.isEmpty { self.inFlightSaves.removeValue(forKey: recordID) }
+            else { self.inFlightSaves[recordID] = attempts }
+            return matched
+        }
+    }
+
+    private func clearInFlightLocked() {
+        self.inFlightSaves.removeAll()
+        self.inFlightDeletes.removeAll()
+        self.inFlightRecordTypes.removeAll()
+        self.inFlightAssetUploads.removeAll()
+    }
+
+    private func recordOutcome(failures: [CloudKitSyncFailure], conflicts: [RemoteDeleteConflict]) {
+        guard !failures.isEmpty || !conflicts.isEmpty else { return }
+        let immediateError: String? = lock.withLock {
+            if !failures.isEmpty { self._recentFailures = failures }
+            if self.isRunningSyncCycle {
+                self.cycleFailures.append(contentsOf: failures)
+                self.cycleConflicts.append(contentsOf: conflicts)
+                return nil
             }
-            if let profile = try UserProfileRecord.fetchOne(db, key: name) {
-                lock.withLock { self.inFlightRevisions[recordID] = (UserProfileRecord.databaseTableName, profile.localRevision) }
-                return CloudKitRecordCodec.encode(profile)
-            }
-            return nil
+            if case .paused = self._status { return nil }
+            if !failures.isEmpty { return CloudKitSyncError.syncFailed(failures).localizedDescription }
+            return CloudKitSyncError.remoteDeleteConflicts(conflicts).localizedDescription
+        }
+        if let immediateError { updateStatus(.error(immediateError)) }
+    }
+
+    private static func loadPersistedPauseState(from container: DatabaseContainer) throws -> CloudKitSyncPauseState? {
+        try container.writer.read { db in
+            try LocalKVStore.readCodable(CloudKitSyncPauseState.self, key: syncPauseStateKVKey, in: db)
         }
     }
 

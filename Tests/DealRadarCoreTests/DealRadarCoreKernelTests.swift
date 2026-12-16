@@ -17,6 +17,10 @@ struct DealRadarCoreKernelTests {
 
         let offerId = "offer-dec-challenge"
 
+        let campaign = OfferRecord(id: offerId, issuer: "Sample", title: "Enrollment", benefit: "10", category: .taskCampaign)
+        try OfferRepository(container: macDB).insertOffer(campaign)
+        try OfferRepository(container: iosDB).insertOffer(campaign)
+
         // Offline iPhone enrolls & logs manual progress
         let iosPart = try iosWallet.confirmEnrollment(
             offerId: offerId,
@@ -108,15 +112,17 @@ struct DealRadarCoreKernelTests {
                 deadline: .some("2026-12-31"),
                 planningRules: .some(OfferPlanningRules(enrollmentMode: .manual, enrollmentDeadline: "2026-12-25"))
             ),
+            basedOn: base,
             now: "2026-12-10T10:00:00Z"
         )
-        _ = try iosOffers.updateUserNotes(offerId: "offer-1", notes: "客服确认需先绑卡", now: "2026-12-10T10:00:00Z")
+        _ = try iosOffers.updateUserNotes(offerId: "offer-1", notes: "客服确认需先绑卡", basedOn: base, now: "2026-12-10T10:00:00Z")
 
         // Mac at 10:05: favorites, edits title, sets fitOverride, AND runs AI Fit enrichment trying to overwrite deadline
         _ = try macOffers.setFavorite(offerId: "offer-1", isFavorite: true, now: "2026-12-10T10:05:00Z")
         _ = try macOffers.updateOfferFields(
             offerId: "offer-1",
             patch: OfferFieldPatch(title: "招行年末十元风暴"),
+            basedOn: base,
             now: "2026-12-10T10:05:00Z"
         )
         _ = try macOffers.setFitOverride(offerId: "offer-1", override: .eligible, now: "2026-12-10T10:05:00Z")
@@ -248,8 +254,8 @@ struct DealRadarCoreKernelTests {
         let usageFact = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: "工行", summary: "已核销1次", amount: 1.0, unit: .count)
         let ckptFact = FactReadItem(src: "B1", category: .balanceCheckpoint, polarity: .confirmed, issuer: "工行", summary: "剩余5次", amount: 5.0, unit: .count)
 
-        guard case .appendEntitlementLog(_, _, let usageEntry) = EvidenceGuard.validateFact(usageFact, source: src, itemIndex: 0),
-              case .appendEntitlementLog(_, _, let ckptEntry) = EvidenceGuard.validateFact(ckptFact, source: src, itemIndex: 1) else {
+        guard case .appendEntitlementLog(_, _, let usageEntry) = EvidenceGuard.validateFact(usageFact, source: src),
+              case .appendEntitlementLog(_, _, let ckptEntry) = EvidenceGuard.validateFact(ckptFact, source: src) else {
             Issue.record("Expected both usage and checkpoint to pass EvidenceGuard")
             return
         }
@@ -430,8 +436,8 @@ struct DealRadarCoreKernelTests {
         let f1 = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "星海银行", campaignName: "12月消费达标礼", summary: "25元代金券", quantity: 1, amount: 25, unit: .cny, credentialCode: "CODE-A", expiresAt: "2027-02-28", period: "2026-12")
         let f2 = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "星海银行", campaignName: "12月消费达标礼", summary: "25元代金券", quantity: 1, amount: 25, unit: .cny, credentialCode: "CODE-B", expiresAt: "2027-02-28", period: "2026-12")
 
-        guard case .grantEntitlements(let r1) = EvidenceGuard.validateFact(f1, source: src, matchedOfferIds: [offer.id], itemIndex: 0),
-              case .grantEntitlements(let r2) = EvidenceGuard.validateFact(f2, source: src, matchedOfferIds: [offer.id], itemIndex: 1) else {
+        guard case .grantEntitlements(let r1) = EvidenceGuard.validateFact(f1, source: src, matchedOfferIds: [offer.id]),
+              case .grantEntitlements(let r2) = EvidenceGuard.validateFact(f2, source: src, matchedOfferIds: [offer.id]) else {
             Issue.record("Expected two voucher grants")
             return
         }

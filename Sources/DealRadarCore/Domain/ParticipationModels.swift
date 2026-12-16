@@ -17,6 +17,11 @@ public struct HoldingRecord: Codable, Hashable, Sendable, FetchableRecord, Persi
     public var last4: String?
     public var region: String?
     public var metadataJSON: String
+    public var userFieldTsJSON: String = "{}"
+    public var userFieldTimestamps: [String: String] {
+        get { CoreJSON.decode([String: String].self, from: userFieldTsJSON, default: [:]) }
+        set { userFieldTsJSON = CoreJSON.encode(newValue) }
+    }
     public var active: Bool
     public var ckSystemFields: Data?
     public var syncDirty: Bool
@@ -36,6 +41,7 @@ public struct HoldingRecord: Codable, Hashable, Sendable, FetchableRecord, Persi
         case last4
         case region
         case metadataJSON = "metadata_json"
+        case userFieldTsJSON = "user_field_ts_json"
         case active
         case ckSystemFields = "ck_system_fields"
         case syncDirty = "sync_dirty"
@@ -158,6 +164,8 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
     public var enrollmentState: EnrollmentState
     public var trackingEnabled: Bool
     public var reminderLevel: ReminderLevel
+    public var occurrenceStatesJSON: String
+    public var personalRemindersJSON: String
     public var quotaUseIdsJSON: String
     public var logsJSON: String
     public var sourceIdsJSON: String
@@ -176,6 +184,8 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         case enrollmentState = "enrollment_state"
         case trackingEnabled = "tracking_enabled"
         case reminderLevel = "reminder_level"
+        case occurrenceStatesJSON = "occurrence_states_json"
+        case personalRemindersJSON = "personal_reminders_json"
         case quotaUseIdsJSON = "quota_use_ids_json"
         case logsJSON = "logs_json"
         case sourceIdsJSON = "source_ids_json"
@@ -195,6 +205,8 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         enrollmentState: EnrollmentState = .notEnrolled,
         trackingEnabled: Bool = false,
         reminderLevel: ReminderLevel = .off,
+        occurrenceStates: [String: OccurrenceState] = [:],
+        personalReminders: [PersonalReminderTime] = [],
         quotaUseIds: [String] = [],
         logs: [ProgressSnapshot] = [],
         sourceIds: [String] = [],
@@ -216,6 +228,8 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         self.enrollmentState = enrollmentState
         self.trackingEnabled = trackingEnabled
         self.reminderLevel = reminderLevel
+        self.occurrenceStatesJSON = CoreJSON.encode(occurrenceStates)
+        self.personalRemindersJSON = CoreJSON.encode(personalReminders)
         self.quotaUseIdsJSON = CoreJSON.encode(Array(Set(quotaUseIds)).sorted())
         self.logsJSON = CoreJSON.encode(logs)
         self.sourceIdsJSON = CoreJSON.encode(Array(Set(sourceIds)).sorted())
@@ -225,6 +239,47 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         self.createdAt = createdAt
         self.aiUpdatedAt = aiUpdatedAt
         self.userFieldTsJSON = CoreJSON.encode(userFieldTs)
+    }
+
+    public var occurrenceStates: [String: OccurrenceState] {
+        get { CoreJSON.decode([String: OccurrenceState].self, from: occurrenceStatesJSON, default: [:]) }
+        set { occurrenceStatesJSON = CoreJSON.encode(newValue) }
+    }
+
+    public var personalReminders: [PersonalReminderTime] {
+        get { CoreJSON.decode([PersonalReminderTime].self, from: personalRemindersJSON, default: []) }
+        set { personalRemindersJSON = CoreJSON.encode(newValue) }
+    }
+
+    public func occurrenceState(for identity: OccurrenceIdentity) -> OccurrenceState? {
+        occurrenceStates[identity.stateKey]
+    }
+
+    public mutating func setOccurrenceState(
+        _ status: EnrollmentState,
+        for identity: OccurrenceIdentity,
+        now: String = ISO8601Timestamp.string()
+    ) {
+        var states = occurrenceStates
+        states[identity.stateKey] = OccurrenceState(status: status, updatedAt: now)
+        occurrenceStates = states
+    }
+
+    /// Soft-deletes any unexecuted future personal reminders (e.g. when stopping tracking, C3).
+    public mutating func clearUnexecutedPersonalReminders(
+        after nowDate: Date = Date(),
+        now: String = ISO8601Timestamp.string()
+    ) {
+        var items = personalReminders
+        for idx in items.indices {
+            guard items[idx].deletedAt == nil else { continue }
+            if let fireDate = ISO8601Timestamp.date(from: items[idx].fireAt), fireDate > nowDate {
+                items[idx].enabled = false
+                items[idx].deletedAt = now
+                items[idx].updatedAt = now
+            }
+        }
+        personalReminders = items
     }
 
     public var quotaUseIds: [String] {
@@ -287,6 +342,7 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var primaryReminderDevice: PrimaryReminderDevice
     public var quietStartHour: Int
     public var quietEndHour: Int
+    public var daytimeReminderHour: Int
     public var ckSystemFields: Data?
     public var syncDirty: Bool
     public var localRevision: Int64
@@ -300,6 +356,7 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
         case primaryReminderDevice = "primary_reminder_device"
         case quietStartHour = "quiet_start_hour"
         case quietEndHour = "quiet_end_hour"
+        case daytimeReminderHour = "daytime_reminder_hour"
         case ckSystemFields = "ck_system_fields"
         case syncDirty = "sync_dirty"
         case localRevision = "local_revision"
@@ -314,6 +371,7 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
         primaryReminderDevice: PrimaryReminderDevice = .auto,
         quietStartHour: Int = 23,
         quietEndHour: Int = 8,
+        daytimeReminderHour: Int = 10,
         ckSystemFields: Data? = nil,
         syncDirty: Bool = true,
         localRevision: Int64 = 1,
@@ -326,6 +384,7 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
         self.primaryReminderDevice = primaryReminderDevice
         self.quietStartHour = quietStartHour
         self.quietEndHour = quietEndHour
+        self.daytimeReminderHour = max(0, min(23, daytimeReminderHour))
         self.ckSystemFields = ckSystemFields
         self.syncDirty = syncDirty
         self.localRevision = localRevision

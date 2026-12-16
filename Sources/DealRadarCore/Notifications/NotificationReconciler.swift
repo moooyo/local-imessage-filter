@@ -21,7 +21,9 @@ public protocol NotificationCenterClient: Sendable {
     func schedule(_ reminder: ScheduledReminder) async throws
 }
 
-/// Live `UNUserNotificationCenter` implementation (tap opens target record via `userInfo["targetRecordID"]`).
+/// Live `UNUserNotificationCenter` implementation.
+/// Embeds typed routing metadata (`eventStableID`, `targetRecordID`, `periodKey`, `occurrenceStateKey`,
+/// `airlineLocalDate`, `airlineEventKind`, `governingTimeZoneID`) for direct tap-to-open navigation (C9, R22).
 public final class LiveNotificationCenterClient: NotificationCenterClient, @unchecked Sendable {
     private let center: UNUserNotificationCenter
 
@@ -52,10 +54,7 @@ public final class LiveNotificationCenterClient: NotificationCenterClient, @unch
         content.title = reminder.title
         content.body = reminder.body
         content.sound = .default
-        content.userInfo = [
-            "kind": reminder.kind.rawValue,
-            "targetRecordID": reminder.targetRecordID,
-        ]
+        content.userInfo = reminder.routingUserInfo
         if reminder.isMustGrab {
             content.interruptionLevel = .timeSensitive
         }
@@ -71,12 +70,24 @@ public struct NotificationReconcileSummary: Equatable, Sendable {
     public let addedCount: Int
     public let removedCount: Int
     public let unchangedCount: Int
+
+    public init(desiredCount: Int, addedCount: Int, removedCount: Int, unchangedCount: Int) {
+        self.desiredCount = desiredCount
+        self.addedCount = addedCount
+        self.removedCount = removedCount
+        self.unchangedCount = unchangedCount
+    }
 }
 
-/// Stable-ID diff reconciler for the pragmatic 3-trigger notification model (`wallet:`, `bucket:`, `track:`, `drop:`).
+/// Stable-ID diff reconciler for scheduled notifications (`wallet:`, `airline:`, `occ:`, `payout:`).
 /// Runs deterministically on foreground launch, sync commit, and local mutations; enforces iOS 60-request cap.
 public final class NotificationReconciler: Sendable {
-    private static let managedPrefixes = ["wallet:", "bucket:", "track:", "drop:"]
+    public static let managedPrefixes = [
+        "wallet:",
+        "airline:",
+        "occ:",
+        "payout:",
+    ]
 
     private let offerRepo: OfferRepository
     private let walletRepo: WalletRepository
@@ -103,12 +114,14 @@ public final class NotificationReconciler: Sendable {
         let offers = try offerRepo.fetchActiveOffers()
         let participations = try walletRepo.fetchParticipations()
         let entitlements = try walletRepo.fetchActiveEntitlements()
+        let holdings = try walletRepo.fetchHoldings(activeOnly: true)
         let profile = try walletRepo.fetchUserProfile()
 
         let desired = CalendarPlanner.planReminders(
             offers: offers,
             participations: participations,
             entitlements: entitlements,
+            holdings: holdings,
             profile: profile,
             device: device,
             syncEnabled: syncEnabled,
@@ -124,7 +137,7 @@ public final class NotificationReconciler: Sendable {
         let existingByID = Dictionary(uniqueKeysWithValues: existingManaged.map { ($0.identifier, $0) })
         let desiredByID = Dictionary(uniqueKeysWithValues: desired.map { ($0.stableID, $0) })
 
-        // Remove stale, completed, muted, or expired managed reminders
+        // Remove stale, completed, skipped, muted, or expired managed reminders
         let toRemove = existingManaged
             .map(\.identifier)
             .filter { desiredByID[$0] == nil }

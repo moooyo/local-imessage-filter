@@ -18,6 +18,30 @@ public enum CloudKitRecordCodec {
         public static let attachment = "Attachment"
     }
 
+    public struct PayloadTooLarge: Error, Sendable, Equatable {
+        public let recordType: String
+        public let recordID: String
+        public let estimatedBytes: Int
+    }
+
+    /// A local policy, not a wire-size measurement. Leave headroom for service metadata.
+    /// The codec emits strings, integers and separate CKAssets; never truncate history to fit.
+    public static func checkPayloadBudget(_ record: CKRecord) throws {
+        var bytes = 0
+        for key in record.allKeys() {
+            bytes += key.utf8.count
+            switch record[key] {
+            case let text as String: bytes += text.utf8.count
+            case let data as Data: bytes += data.count
+            case is CKAsset: break
+            default: bytes += 8
+            }
+        }
+        guard bytes <= 900 * 1024 else {
+            throw PayloadTooLarge(recordType: record.recordType, recordID: record.recordID.recordName, estimatedBytes: bytes)
+        }
+    }
+
     // MARK: - System Fields Encoding
 
     public static func encodeSystemFields(of record: CKRecord) -> Data {
@@ -74,6 +98,7 @@ public enum CloudKitRecordCodec {
         r["source_ids_json"] = offer.sourceIdsJSON as CKRecordValue
         r["follow_override"] = offer.followOverride?.rawValue as CKRecordValue?
         r["is_favorite"] = (offer.isFavorite ? 1 : 0) as CKRecordValue
+        r["tracked_at"] = offer.trackedAt as CKRecordValue?
         r["published_at"] = offer.publishedAt as CKRecordValue
         r["deleted_at"] = offer.deletedAt as CKRecordValue?
         r["created_at"] = offer.createdAt as CKRecordValue
@@ -109,6 +134,7 @@ public enum CloudKitRecordCodec {
             aiSummaryMarkdown: r["ai_summary_markdown"] as? String,
             followOverride: (r["follow_override"] as? String).flatMap(FollowOverride.init(rawValue:)),
             isFavorite: ((r["is_favorite"] as? Int64) ?? (r["is_favorite"] as? Int).map(Int64.init) ?? 0) != 0,
+            trackedAt: r["tracked_at"] as? String,
             publishedAt: (r["published_at"] as? String) ?? now,
             deletedAt: r["deleted_at"] as? String,
             ckSystemFields: encodeSystemFields(of: r),
@@ -147,6 +173,7 @@ public enum CloudKitRecordCodec {
         r["active"] = (holding.active ? 1 : 0) as CKRecordValue
         r["created_at"] = holding.createdAt as CKRecordValue
         r["updated_at"] = holding.updatedAt as CKRecordValue
+        r["user_field_ts_json"] = holding.userFieldTsJSON as CKRecordValue
         return r
     }
 
@@ -159,7 +186,7 @@ public enum CloudKitRecordCodec {
             return nil
         }
         let now = ISO8601Timestamp.string()
-        return HoldingRecord(
+        var holding = HoldingRecord(
             id: r.recordID.recordName,
             kind: kind,
             institution: inst,
@@ -178,6 +205,8 @@ public enum CloudKitRecordCodec {
             createdAt: (r["created_at"] as? String) ?? now,
             updatedAt: (r["updated_at"] as? String) ?? now
         )
+        holding.userFieldTsJSON = (r["user_field_ts_json"] as? String) ?? "{}"
+        return holding
     }
 
     // MARK: - Participation
@@ -190,6 +219,8 @@ public enum CloudKitRecordCodec {
         r["enrollment_state"] = part.enrollmentState.rawValue as CKRecordValue
         r["tracking_enabled"] = (part.trackingEnabled ? 1 : 0) as CKRecordValue
         r["reminder_level"] = part.reminderLevel.rawValue as CKRecordValue
+        r["occurrence_states_json"] = part.occurrenceStatesJSON as CKRecordValue
+        r["personal_reminders_json"] = part.personalRemindersJSON as CKRecordValue
         r["quota_use_ids_json"] = part.quotaUseIdsJSON as CKRecordValue
         r["logs_json"] = part.logsJSON as CKRecordValue
         r["source_ids_json"] = part.sourceIdsJSON as CKRecordValue
@@ -220,6 +251,8 @@ public enum CloudKitRecordCodec {
             createdAt: (r["created_at"] as? String) ?? now,
             aiUpdatedAt: (r["ai_updated_at"] as? String) ?? now
         )
+        rec.occurrenceStatesJSON = (r["occurrence_states_json"] as? String) ?? "{}"
+        rec.personalRemindersJSON = (r["personal_reminders_json"] as? String) ?? "[]"
         rec.quotaUseIdsJSON = (r["quota_use_ids_json"] as? String) ?? "[]"
         rec.logsJSON = (r["logs_json"] as? String) ?? "[]"
         rec.sourceIdsJSON = (r["source_ids_json"] as? String) ?? "[]"
@@ -245,6 +278,7 @@ public enum CloudKitRecordCodec {
         r["linked_participation_id"] = ent.linkedParticipationId as CKRecordValue?
         r["period_key"] = ent.periodKey as CKRecordValue?
         r["issuance_batch_id"] = ent.issuanceBatchId as CKRecordValue?
+        r["expected_payout_deadline"] = ent.expectedPayoutDeadline as CKRecordValue?
         r["expires_at"] = ent.expiresAt as CKRecordValue?
         r["buckets_json"] = ent.bucketsJSON as CKRecordValue
         r["metadata_json"] = ent.metadataJSON as CKRecordValue
@@ -284,6 +318,7 @@ public enum CloudKitRecordCodec {
             periodKey: r["period_key"] as? String,
             issuanceBatchId: r["issuance_batch_id"] as? String,
             expiresAt: r["expires_at"] as? String,
+            expectedPayoutDeadline: r["expected_payout_deadline"] as? String,
             state: (r["state"] as? String).flatMap(EntitlementState.init(rawValue:)) ?? .available,
             muted: ((r["muted"] as? Int64) ?? (r["muted"] as? Int).map(Int64.init) ?? 0) != 0,
             deletedAt: r["deleted_at"] as? String,
@@ -311,6 +346,7 @@ public enum CloudKitRecordCodec {
         r["interest_rules_json"] = profile.interestRulesJSON as CKRecordValue
         r["primary_reminder_device"] = profile.primaryReminderDevice.rawValue as CKRecordValue
         r["quiet_start_hour"] = profile.quietStartHour as CKRecordValue
+        r["daytime_reminder_hour"] = profile.daytimeReminderHour as CKRecordValue
         r["quiet_end_hour"] = profile.quietEndHour as CKRecordValue
         r["user_field_ts_json"] = profile.userFieldTsJSON as CKRecordValue
         r["updated_at"] = profile.updatedAt as CKRecordValue
@@ -326,6 +362,7 @@ public enum CloudKitRecordCodec {
             primaryReminderDevice: (r["primary_reminder_device"] as? String).flatMap(PrimaryReminderDevice.init(rawValue:)) ?? .auto,
             quietStartHour: (r["quiet_start_hour"] as? Int) ?? (r["quiet_start_hour"] as? Int64).map(Int.init) ?? 23,
             quietEndHour: (r["quiet_end_hour"] as? Int) ?? (r["quiet_end_hour"] as? Int64).map(Int.init) ?? 8,
+            daytimeReminderHour: (r["daytime_reminder_hour"] as? NSNumber)?.intValue ?? 10,
             ckSystemFields: encodeSystemFields(of: r),
             syncDirty: false,
             localRevision: 0,

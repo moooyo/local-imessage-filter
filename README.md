@@ -32,7 +32,9 @@ swift build
 swift test
 ```
 
-These commands do not build either native app. Step 4 still requires a Mac executable and replacement of stale dependencies in the [iOS project](ios/project.yml). Do not treat older app packaging scripts, old iOS screens or snapshot-related kernel tests as release evidence. The target scope excludes built-in backup and whole-library restore. Code and tests for retired behavior may still exist until the implementation is reconciled.
+These commands do not build either native app. The [isolated SwiftUI preview](native-preview/README.md) includes Mac and iPhone targets backed only by synthetic data. It exercises the UI contract, not a signed CloudKit deployment. Use fresh, disposable libraries for kernel tests: the unreleased clean schema has changed, with no legacy migration. Step 4 still requires a production Mac executable and replacement of stale dependencies in the [iOS project](ios/project.yml).
+
+Do not treat older app packaging scripts, old iOS screens or snapshot-related kernel tests as release evidence. The target scope excludes built-in backup and whole-library restore. Code and tests for retired behavior may still exist until the implementation is reconciled.
 
 ## Archived historical designs
 

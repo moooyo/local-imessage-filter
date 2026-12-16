@@ -3,44 +3,37 @@ import GRDB
 
 // MARK: - Pure Field-Level LWW + Set-Union Conflict Merge Rules
 
-/// Deterministic, commutative, associative, idempotent CloudKit conflict merger.
+/// Pure field and collection policies; transport metadata is handled by the importer.
 public enum SyncMergeRules {
     /// Merges two `OfferRecord` copies (local vs. remote) using per-field `user_field_ts_json` LWW,
     /// deterministic set union on embedded arrays, and `ai_updated_at` on AI-owned fields.
     public static func mergeOffer(local: OfferRecord, remote: OfferRecord) -> OfferRecord {
         let localTS = local.userFieldTimestamps
         let remoteTS = remote.userFieldTimestamps
-        let mergedTS = mergeTimestamps(localTS, remoteTS)
-        let remoteAINewer = remote.aiUpdatedAt > local.aiUpdatedAt
-
-        func pickUserOrAI<T>(_ key: String, _ lv: T, _ rv: T) -> T {
-            let lts = localTS[key]
-            let rts = remoteTS[key]
-            switch (lts, rts) {
-            case let (l?, r?):
-                return r > l ? rv : lv
-            case (nil, _?):
-                return rv
-            case (_?, nil):
-                return lv
-            case (nil, nil):
-                return remoteAINewer ? rv : lv
+        var mergedTS = mergeTimestamps(localTS, remoteTS)
+        for (marker, stamp) in mergedTS where marker.hasPrefix("unlock:") {
+            let key = String(marker.dropFirst("unlock:".count))
+            if FieldClock.key(mergedTS[key]) <= FieldClock.key(stamp) {
+                mergedTS.removeValue(forKey: key)
+            } else {
+                mergedTS.removeValue(forKey: marker)
             }
         }
 
-        func pickUserOnly<T>(_ key: String, _ lv: T, _ rv: T) -> T {
-            let lts = localTS[key]
-            let rts = remoteTS[key]
-            switch (lts, rts) {
-            case let (l?, r?):
-                return r > l ? rv : lv
-            case (nil, _?):
-                return rv
-            case (_?, nil):
-                return lv
-            case (nil, nil):
-                return lv
+        func pickUserOrAI<T: Encodable & Equatable>(_ key: String, _ lv: T, _ rv: T) -> T {
+            if mergedTS[key] != nil { return FieldClock.pick(lv, rv, at: localTS[key], remoteTS[key]) }
+            // An older protected copy must not supply a value after the lock was released.
+            if localTS[key] != nil { return rv }
+            if remoteTS[key] != nil { return lv }
+            let marker = "unlock:" + key
+            if FieldClock.key(localTS[marker]) != FieldClock.key(remoteTS[marker]) {
+                return FieldClock.pick(lv, rv, at: localTS[marker], remoteTS[marker])
             }
+            return FieldClock.pick(lv, rv, at: local.aiUpdatedAt, remote.aiUpdatedAt)
+        }
+
+        func pickUserOnly<T: Encodable & Equatable>(_ key: String, _ lv: T, _ rv: T) -> T {
+            FieldClock.pick(lv, rv, at: localTS[key], remoteTS[key])
         }
 
         var merged = local
@@ -55,29 +48,31 @@ public enum SyncMergeRules {
         merged.path = pickUserOrAI("path", local.path, remote.path)
 
         // Split AI fit_json vs. user-owned fit_override & planning_json
-        merged.fitJSON = remoteAINewer ? (remote.fitJSON ?? local.fitJSON) : (local.fitJSON ?? remote.fitJSON)
+        merged.fitJSON = FieldClock.pick(local.fitJSON, remote.fitJSON, at: local.aiUpdatedAt, remote.aiUpdatedAt)
         merged.fitOverride = pickUserOnly("fit_override", local.fitOverride, remote.fitOverride)
-        merged.planningJSON = pickUserOnly("planning_json", local.planningJSON, remote.planningJSON)
+        merged.planningJSON = pickUserOrAI("planning_json", local.planningJSON, remote.planningJSON)
 
         // Pure user-owned metadata fields
         merged.userNotes = pickUserOnly("user_notes", local.userNotes, remote.userNotes)
         merged.followOverride = pickUserOnly("follow_override", local.followOverride, remote.followOverride)
+        merged.trackedAt = pickUserOnly("tracked_at", local.trackedAt, remote.trackedAt)
         merged.isFavorite = pickUserOnly("is_favorite", local.isFavorite, remote.isFavorite)
         merged.deletedAt = pickUserOnly("deleted_at", local.deletedAt, remote.deletedAt)
 
         // Pure AI-owned summary
-        merged.aiSummaryMarkdown = remoteAINewer
-            ? (remote.aiSummaryMarkdown ?? local.aiSummaryMarkdown)
-            : (local.aiSummaryMarkdown ?? remote.aiSummaryMarkdown)
-
-        // Append / embedded array set unions
+        merged.aiSummaryMarkdown = FieldClock.pick(local.aiSummaryMarkdown, remote.aiSummaryMarkdown,
+                                                   at: local.aiUpdatedAt, remote.aiUpdatedAt)
         merged.entityKeys = Array(Set(local.entityKeys + remote.entityKeys)).sorted()
-        merged.entries = EntryNormalizer.mergeAndSort(local.entries + remote.entries)
-        merged.attachments = mergeAttachments(local.attachments, remote.attachments)
-        merged.evidence = mergeEvidence(local.evidence, remote.evidence)
         merged.splitFromIds = Array(Set(local.splitFromIds + remote.splitFromIds)).sorted()
-        merged.splitFromSourceIds = Array(Set(local.splitFromSourceIds + remote.splitFromSourceIds)).sorted()
-        merged.sourceIds = Array(Set(local.sourceIds + remote.sourceIds)).sorted()
+        let removed = Set(local.splitFromSourceIds + remote.splitFromSourceIds)
+        merged.splitFromSourceIds = removed.sorted()
+        merged.sourceIds = Set(local.sourceIds + remote.sourceIds).subtracting(removed).sorted()
+        func retained(_ id: String?) -> Bool { id.map { !removed.contains($0) } ?? true }
+        let entries = (local.entries + remote.entries).filter { retained($0.sourceId) }
+        merged.entries = EntryNormalizer.mergeAndSort(entries.sorted { CoreJSON.encode($0) < CoreJSON.encode($1) })
+        merged.attachments = mergeAttachments(local.attachments.filter { retained($0.sourceId) },
+                                              remote.attachments.filter { retained($0.sourceId) })
+        merged.evidence = mergeEvidence(local.evidence, remote.evidence).filter { retained($0.sourceId) }
 
         merged.publishedAt = min(local.publishedAt, remote.publishedAt)
         merged.createdAt = min(local.createdAt, remote.createdAt)
@@ -91,21 +86,26 @@ public enum SyncMergeRules {
         let localTS = local.userFieldTimestamps
         let remoteTS = remote.userFieldTimestamps
         let mergedTS = mergeTimestamps(localTS, remoteTS)
-        let remoteAINewer = remote.aiUpdatedAt > local.aiUpdatedAt
 
-        func pickUserOrAI<T>(_ key: String, _ lv: T, _ rv: T) -> T {
-            switch (localTS[key], remoteTS[key]) {
-            case let (l?, r?): return r > l ? rv : lv
-            case (nil, _?): return rv
-            case (_?, nil): return lv
-            case (nil, nil): return remoteAINewer ? rv : lv
-            }
-        }
-
+        let pickUserOrAI = FieldMerge(left: localTS, right: remoteTS, leftSystem: local.aiUpdatedAt, rightSystem: remote.aiUpdatedAt)
         var merged = local
         merged.enrollmentState = pickUserOrAI("enrollment_state", local.enrollmentState, remote.enrollmentState)
         merged.trackingEnabled = pickUserOrAI("tracking_enabled", local.trackingEnabled, remote.trackingEnabled)
         merged.reminderLevel = pickUserOrAI("reminder_level", local.reminderLevel, remote.reminderLevel)
+        merged.occurrenceStates = local.occurrenceStates.merging(remote.occurrenceStates) { a, b in
+            FieldClock.pick(a, b, at: a.updatedAt, b.updatedAt)
+        }
+        var reminders: [String: PersonalReminderTime] = [:]
+        for item in local.personalReminders + remote.personalReminders {
+            if let old = reminders[item.id] {
+                var value = FieldClock.pick(old, item, at: old.updatedAt, item.updatedAt)
+                value.deletedAt = [old.deletedAt, item.deletedAt].compactMap { $0 }.max()
+                reminders[item.id] = value
+            } else {
+                reminders[item.id] = item
+            }
+        }
+        merged.personalReminders = reminders.values.sorted { $0.id < $1.id }
         merged.quotaUseIds = Array(Set(local.quotaUseIds + remote.quotaUseIds)).sorted()
         merged.logs = mergeProgressLogs(local.logs, remote.logs)
         merged.sourceIds = Array(Set(local.sourceIds + remote.sourceIds)).sorted()
@@ -120,17 +120,8 @@ public enum SyncMergeRules {
         let localTS = local.userFieldTimestamps
         let remoteTS = remote.userFieldTimestamps
         let mergedTS = mergeTimestamps(localTS, remoteTS)
-        let remoteSysNewer = remote.systemUpdatedAt > local.systemUpdatedAt
 
-        func pickUserOrSys<T>(_ key: String, _ lv: T, _ rv: T) -> T {
-            switch (localTS[key], remoteTS[key]) {
-            case let (l?, r?): return r > l ? rv : lv
-            case (nil, _?): return rv
-            case (_?, nil): return lv
-            case (nil, nil): return remoteSysNewer ? rv : lv
-            }
-        }
-
+        let pickUserOrSys = FieldMerge(left: localTS, right: remoteTS, leftSystem: local.systemUpdatedAt, rightSystem: remote.systemUpdatedAt)
         var merged = local
         merged.originKey = local.originKey ?? remote.originKey
         merged.issuer = pickUserOrSys("issuer", local.issuer, remote.issuer)
@@ -139,25 +130,37 @@ public enum SyncMergeRules {
         merged.valueDisplay = pickUserOrSys("value_display", local.valueDisplay, remote.valueDisplay)
         merged.credentialCode = pickUserOrSys("credential_code", local.credentialCode, remote.credentialCode)
         merged.entryURL = pickUserOrSys("entry_url", local.entryURL, remote.entryURL)
+        merged.expectedPayoutDeadline = pickUserOrSys("expected_payout_deadline", local.expectedPayoutDeadline, remote.expectedPayoutDeadline)
         merged.expiresAt = pickUserOrSys("expires_at", local.expiresAt, remote.expiresAt)
         merged.state = pickUserOrSys("state", local.state, remote.state)
         merged.muted = pickUserOrSys("muted", local.muted, remote.muted)
         merged.deletedAt = pickUserOrSys("deleted_at", local.deletedAt, remote.deletedAt)
 
         // Airline API system-owned fields
-        merged.bucketsJSON = remoteSysNewer ? remote.bucketsJSON : local.bucketsJSON
-        merged.metadataJSON = remoteSysNewer ? remote.metadataJSON : local.metadataJSON
+        merged.bucketsJSON = FieldClock.pick(local.bucketsJSON, remote.bucketsJSON, at: local.systemUpdatedAt, remote.systemUpdatedAt)
+        merged.metadataJSON = FieldClock.pick(local.metadataJSON, remote.metadataJSON, at: local.systemUpdatedAt, remote.systemUpdatedAt)
 
         // Set unions
         merged.attachments = mergeAttachments(local.attachments, remote.attachments)
-        merged.linkedHoldingIds = Array(Set(local.linkedHoldingIds + remote.linkedHoldingIds)).sorted()
+        let left = Set(local.linkedHoldingIds), right = Set(remote.linkedHoldingIds)
+        merged.linkedHoldingIds = left.union(right).filter { id in
+            let key = "link:" + id
+            let l = localTS[key], r = remoteTS[key]
+            if l == nil && r == nil { return true }
+            if FieldClock.key(l) == FieldClock.key(r) { return left.contains(id) && right.contains(id) }
+            return FieldClock.key(l) > FieldClock.key(r) ? left.contains(id) : right.contains(id)
+        }.sorted()
         merged.logs = mergeEntitlementLogs(local.logs, remote.logs)
+        if merged.family == .voucherInstance, merged.state == .available,
+           merged.logs.contains(where: { $0.kind == .use && $0.deletedAt == nil }) {
+            merged.state = .used
+        }
         merged.sourceIds = Array(Set(local.sourceIds + remote.sourceIds)).sorted()
 
-        merged.linkedOfferId = local.linkedOfferId ?? remote.linkedOfferId
-        merged.linkedParticipationId = local.linkedParticipationId ?? remote.linkedParticipationId
-        merged.periodKey = local.periodKey ?? remote.periodKey
-        merged.issuanceBatchId = local.issuanceBatchId ?? remote.issuanceBatchId
+        merged.linkedOfferId = FieldClock.pick(local.linkedOfferId, remote.linkedOfferId, at: local.systemUpdatedAt, remote.systemUpdatedAt)
+        merged.linkedParticipationId = FieldClock.pick(local.linkedParticipationId, remote.linkedParticipationId, at: local.systemUpdatedAt, remote.systemUpdatedAt)
+        merged.periodKey = FieldClock.pick(local.periodKey, remote.periodKey, at: local.systemUpdatedAt, remote.systemUpdatedAt)
+        merged.issuanceBatchId = FieldClock.pick(local.issuanceBatchId, remote.issuanceBatchId, at: local.systemUpdatedAt, remote.systemUpdatedAt)
         merged.createdAt = min(local.createdAt, remote.createdAt)
         merged.systemUpdatedAt = max(local.systemUpdatedAt, remote.systemUpdatedAt)
         merged.userFieldTimestamps = mergedTS
@@ -166,29 +169,41 @@ public enum SyncMergeRules {
     }
 
     public static func mergeHolding(local: HoldingRecord, remote: HoldingRecord) -> HoldingRecord {
-        remote.updatedAt > local.updatedAt ? remote : local
+        let left = local.userFieldTimestamps, right = remote.userFieldTimestamps
+        func pick<T: Encodable & Equatable>(_ key: String, _ a: T, _ b: T) -> T {
+            FieldClock.pick(a, b, at: left[key], right[key])
+        }
+        var merged = local
+        merged.kind = pick("kind", local.kind, remote.kind)
+        merged.institution = pick("institution", local.institution, remote.institution)
+        merged.canonicalInstitution = IssuerRegistry.canonicalName(for: merged.institution)
+        merged.name = pick("name", local.name, remote.name)
+        merged.network = pick("network", local.network, remote.network)
+        merged.tier = pick("tier", local.tier, remote.tier)
+        merged.cardType = pick("card_type", local.cardType, remote.cardType)
+        merged.last4 = pick("last4", local.last4, remote.last4)
+        merged.region = pick("region", local.region, remote.region)
+        merged.metadataJSON = pick("metadata_json", local.metadataJSON, remote.metadataJSON)
+        merged.active = pick("active", local.active, remote.active)
+        merged.userFieldTimestamps = mergeTimestamps(left, right)
+        merged.updatedAt = max(local.updatedAt, remote.updatedAt)
+        merged.createdAt = min(local.createdAt, remote.createdAt)
+        merged.ckSystemFields = remote.ckSystemFields ?? local.ckSystemFields
+        return merged
     }
 
     public static func mergeUserProfile(local: UserProfileRecord, remote: UserProfileRecord) -> UserProfileRecord {
         let localTS = local.userFieldTimestamps
         let remoteTS = remote.userFieldTimestamps
         let mergedTS = mergeTimestamps(localTS, remoteTS)
-        let remoteNewer = remote.updatedAt > local.updatedAt
 
-        func pick<T>(_ key: String, _ lv: T, _ rv: T) -> T {
-            switch (localTS[key], remoteTS[key]) {
-            case let (l?, r?): return r > l ? rv : lv
-            case (nil, _?): return rv
-            case (_?, nil): return lv
-            case (nil, nil): return remoteNewer ? rv : lv
-            }
-        }
-
+        let pick = FieldMerge(left: localTS, right: remoteTS, leftSystem: local.updatedAt, rightSystem: remote.updatedAt)
         var merged = local
         merged.catalogInitialized = pick("catalog_initialized", local.catalogInitialized, remote.catalogInitialized)
         merged.interestRulesJSON = pick("interest_rules_json", local.interestRulesJSON, remote.interestRulesJSON)
         merged.primaryReminderDevice = pick("primary_reminder_device", local.primaryReminderDevice, remote.primaryReminderDevice)
         merged.quietStartHour = pick("quiet_start_hour", local.quietStartHour, remote.quietStartHour)
+        merged.daytimeReminderHour = pick("daytime_reminder_hour", local.daytimeReminderHour, remote.daytimeReminderHour)
         merged.quietEndHour = pick("quiet_end_hour", local.quietEndHour, remote.quietEndHour)
         merged.userFieldTimestamps = mergedTS
         merged.updatedAt = max(local.updatedAt, remote.updatedAt)
@@ -202,19 +217,10 @@ public enum SyncMergeRules {
         var byKey: [String: ProgressSnapshot] = [:]
         for item in a + b {
             let key = item.mergeKey
-            if var existing = byKey[key] {
-                // Soft-delete tombstone dominance: non-nil deletedAt ALWAYS wins over an active copy.
-                if let incomingDel = item.deletedAt {
-                    if existing.deletedAt == nil || incomingDel > existing.deletedAt! {
-                        existing.deletedAt = incomingDel
-                    }
-                    byKey[key] = existing
-                } else if existing.deletedAt != nil {
-                    // Preserve tombstone; never resurrect!
-                    byKey[key] = existing
-                } else if item.createdAt > existing.createdAt {
-                    byKey[key] = item
-                }
+            if let existing = byKey[key] {
+                var value = FieldClock.pick(existing, item, at: existing.createdAt, item.createdAt)
+                value.deletedAt = [existing.deletedAt, item.deletedAt].compactMap { $0 }.max()
+                byKey[key] = value
             } else {
                 byKey[key] = item
             }
@@ -229,18 +235,10 @@ public enum SyncMergeRules {
         var byKey: [String: EntitlementLogEntry] = [:]
         for item in a + b {
             let key = item.mergeKey
-            if var existing = byKey[key] {
-                // Soft-delete tombstone dominance: non-nil deletedAt ALWAYS wins over an active copy.
-                if let incomingDel = item.deletedAt {
-                    if existing.deletedAt == nil || incomingDel > existing.deletedAt! {
-                        existing.deletedAt = incomingDel
-                    }
-                    byKey[key] = existing
-                } else if existing.deletedAt != nil {
-                    byKey[key] = existing
-                } else if item.createdAt > existing.createdAt {
-                    byKey[key] = item
-                }
+            if let existing = byKey[key] {
+                var value = FieldClock.pick(existing, item, at: existing.createdAt, item.createdAt)
+                value.deletedAt = [existing.deletedAt, item.deletedAt].compactMap { $0 }.max()
+                byKey[key] = value
             } else {
                 byKey[key] = item
             }
@@ -254,22 +252,24 @@ public enum SyncMergeRules {
 
     public static func mergeAttachments(_ a: [AttachmentRef], _ b: [AttachmentRef]) -> [AttachmentRef] {
         var byHash: [String: AttachmentRef] = [:]
-        var order: [String] = []
         for item in a + b {
-            if byHash[item.sha256] == nil {
-                order.append(item.sha256)
-                byHash[item.sha256] = item
-            } else if let cur = byHash[item.sha256], cur.caption == nil, item.caption != nil {
+            if let old = byHash[item.sha256] {
+                byHash[item.sha256] = FieldClock.pick(old, item, at: old.caption == nil ? nil : "caption", item.caption == nil ? nil : "caption")
+            } else {
                 byHash[item.sha256] = item
             }
         }
-        return order.compactMap { byHash[$0] }
+        return byHash.values.sorted { $0.sha256 < $1.sha256 }
     }
 
     public static func mergeEvidence(_ a: [OfferEvidence], _ b: [OfferEvidence]) -> [OfferEvidence] {
         var byKey: [String: OfferEvidence] = [:]
         for item in a + b {
-            byKey[item.dedupKey] = item
+            if let old = byKey[item.dedupKey] {
+                byKey[item.dedupKey] = FieldClock.pick(old, item, at: old.observedAt, item.observedAt)
+            } else {
+                byKey[item.dedupKey] = item
+            }
         }
         return byKey.values.sorted {
             if $0.observedAt != $1.observedAt { return $0.observedAt < $1.observedAt }
@@ -281,7 +281,7 @@ public enum SyncMergeRules {
         var out = a
         for (k, v) in b {
             if let cur = out[k] {
-                out[k] = max(cur, v)
+                out[k] = FieldClock.pick(cur, v, at: cur, v)
             } else {
                 out[k] = v
             }
@@ -348,188 +348,588 @@ public final class SyncApplier: Sendable {
         self.db = container.writer
     }
 
+    public static let remoteDeleteConflictsKVKey = "ck_remote_delete_conflicts"
+
+    private enum MergeMode {
+        case inboundRemote
+        case serverRecordChanged
+    }
+
+    public static func tableName(forRecordType recordType: String) -> String? {
+        switch recordType {
+        case "Offer": return OfferRecord.databaseTableName
+        case "Holding": return HoldingRecord.databaseTableName
+        case "Participation": return ParticipationRecord.databaseTableName
+        case "Entitlement": return EntitlementRecord.databaseTableName
+        case "UserProfile": return UserProfileRecord.databaseTableName
+        default: return nil
+        }
+    }
+
     /// Imports an inbound CloudKit batch in topological order (`user_profile` -> `holdings` -> `offers` ->
     /// `participations` -> `entitlements`) inside one atomic GRDB transaction.
-    /// Clean remote updates keep `sync_dirty = 0`; merged dirty local rows stay `sync_dirty = 1` so the
-    /// converged result is pushed back to CloudKit.
-    public func applyCloudKitBatch(_ batch: CloudKitInboundBatch, now: String = ISO8601Timestamp.string()) throws {
+    /// Clean remote updates keep `sync_dirty = 0`; merged dirty local rows stay `sync_dirty = 1` (and only
+    /// increment `local_revision` when the merged payload actually changed, avoiding invalidating a pending ACK
+    /// on repeated idempotent replays).
+    /// Remote deletions targeting dirty local rows are preserved with durable conflicts in `local_kv`
+    /// and blocked from upload instead of silently discarded.
+    @discardableResult
+    public func applyCloudKitBatch(
+        _ batch: CloudKitInboundBatch,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> CloudKitBatchApplyResult {
         try db.write { db in
             var orphanDeletes: [PendingCKDelete] = []
-
-            // 1. user_profile
-            for remote in batch.userProfiles {
-                if let local = try UserProfileRecord.fetchOne(db, key: remote.id) {
-                    var merged = SyncMergeRules.mergeUserProfile(local: local, remote: remote)
-                    merged.localRevision = local.localRevision
-                    merged.syncDirty = local.syncDirty
-                    try merged.update(db)
-                } else {
-                    var clean = remote
-                    clean.syncDirty = false
-                    clean.localRevision = 0
-                    try clean.insert(db)
-                }
+            var appliedModifications = 0
+            // A queued local purge outranks late deliveries. Reuse the outbox only until
+            // CloudKit acknowledges the deletion; never retain a permanent purge journal.
+            let queued = Set(try LocalKVStore.readCodable([PendingCKDelete].self, key: LocalKVKey.pendingCKDeletes, in: db) ?? [])
+            func pending(_ type: String, _ id: String) -> Bool {
+                queued.contains(PendingCKDelete(recordType: type, recordID: id))
             }
 
-            // 2. holdings
-            for remote in batch.holdings {
-                if let local = try HoldingRecord.fetchOne(db, key: remote.id) {
-                    var merged = SyncMergeRules.mergeHolding(local: local, remote: remote)
-                    merged.localRevision = local.localRevision
-                    merged.syncDirty = local.syncDirty
-                    try merged.update(db)
-                } else {
-                    var clean = remote
-                    clean.syncDirty = false
-                    clean.localRevision = 0
-                    try clean.insert(db)
-                }
+            for remote in batch.userProfiles where !pending("UserProfile", remote.id) {
+                _ = try mergeAndPersist(remote, mode: .inboundRemote, in: db, merge: SyncMergeRules.mergeUserProfile, orphanDeletes: &orphanDeletes)
+                appliedModifications += 1
+            }
+            for remote in batch.holdings where !pending("Holding", remote.id) {
+                _ = try mergeAndPersist(remote, mode: .inboundRemote, in: db, merge: SyncMergeRules.mergeHolding, orphanDeletes: &orphanDeletes)
+                appliedModifications += 1
+            }
+            for remote in batch.offers where !pending("Offer", remote.id) {
+                _ = try mergeAndPersist(remote, mode: .inboundRemote, in: db, merge: SyncMergeRules.mergeOffer, orphanDeletes: &orphanDeletes)
+                appliedModifications += 1
+            }
+            for remote in batch.participations where !pending("Participation", remote.id) {
+                _ = try mergeAndPersist(
+                    remote,
+                    mode: .inboundRemote,
+                    in: db,
+                    merge: SyncMergeRules.mergeParticipation,
+                    fallbackMatch: Self.matchParticipationScope,
+                    orphanDeletes: &orphanDeletes
+                )
+                appliedModifications += 1
+            }
+            for remote in batch.entitlements where !pending("Entitlement", remote.id) {
+                _ = try mergeAndPersist(
+                    remote,
+                    mode: .inboundRemote,
+                    in: db,
+                    merge: SyncMergeRules.mergeEntitlement,
+                    fallbackMatch: Self.matchEntitlementOriginKey,
+                    orphanDeletes: &orphanDeletes
+                )
+                appliedModifications += 1
             }
 
-            // 3. offers
-            for remote in batch.offers {
-                if let local = try OfferRecord.fetchOne(db, key: remote.id) {
-                    var merged = SyncMergeRules.mergeOffer(local: local, remote: remote)
-                    merged.localRevision = local.localRevision
-                    merged.syncDirty = local.syncDirty
-                    try merged.update(db)
-                } else {
-                    var clean = remote
-                    clean.syncDirty = false
-                    clean.localRevision = 0
-                    try clean.insert(db)
-                }
+            // Remote deletions: preserve dirty local rows with durable conflicts and blocked upload.
+            var existingConflicts = try loadRemoteDeleteConflicts(in: db)
+            var conflictIndexByKey: [String: Int] = [:]
+            for (idx, c) in existingConflicts.enumerated() {
+                conflictIndexByKey[Self.conflictKey(tableName: c.tableName, recordID: c.recordID)] = idx
             }
+            var conflictsDirty = false
+            var newOrUpdatedConflicts: [RemoteDeleteConflict] = []
+            var appliedDeletes = 0
+            var deletesToClearFromOutbox: [PendingCKDelete] = []
 
-            // 4. participations (with logical-scope upsert safety net for mismatched legacy/merged IDs)
-            for remote in batch.participations {
-                if let local = try ParticipationRecord.fetchOne(db, key: remote.id) {
-                    var merged = SyncMergeRules.mergeParticipation(local: local, remote: remote)
-                    merged.localRevision = local.localRevision
-                    merged.syncDirty = local.syncDirty
-                    try merged.update(db)
-                } else if let scopeMatch = try ParticipationRecord.fetchOne(
-                    db,
-                    sql: """
-                        SELECT * FROM participations
-                        WHERE offer_id = ? AND period_key = ? AND COALESCE(subject_holding_id, '') = ?
-                    """,
-                    arguments: [remote.offerId, remote.periodKey, remote.subjectHoldingId ?? ""]
-                ) {
-                    var merged = SyncMergeRules.mergeParticipation(local: scopeMatch, remote: remote)
-                    merged.id = scopeMatch.id
-                    merged.syncDirty = true
-                    merged.localRevision = scopeMatch.localRevision + 1
-                    try merged.update(db)
-                    if remote.id != scopeMatch.id {
-                        orphanDeletes.append(PendingCKDelete(recordType: "Participation", recordID: remote.id))
-                    }
-                } else {
-                    var clean = remote
-                    clean.syncDirty = false
-                    clean.localRevision = 0
-                    try clean.insert(db)
-                }
-            }
-
-            // 5. entitlements (with origin_key upsert safety net)
-            for remote in batch.entitlements {
-                if let local = try EntitlementRecord.fetchOne(db, key: remote.id) {
-                    var merged = SyncMergeRules.mergeEntitlement(local: local, remote: remote)
-                    merged.localRevision = local.localRevision
-                    merged.syncDirty = local.syncDirty
-                    try merged.update(db)
-                } else if let ok = remote.originKey, !ok.isEmpty,
-                          let originMatch = try EntitlementRecord.filter(Column("origin_key") == ok).fetchOne(db) {
-                    var merged = SyncMergeRules.mergeEntitlement(local: originMatch, remote: remote)
-                    merged.id = originMatch.id
-                    merged.syncDirty = true
-                    merged.localRevision = originMatch.localRevision + 1
-                    try merged.update(db)
-                    if remote.id != originMatch.id {
-                        orphanDeletes.append(PendingCKDelete(recordType: "Entitlement", recordID: remote.id))
-                    }
-                } else {
-                    var clean = remote
-                    clean.syncDirty = false
-                    clean.localRevision = 0
-                    try clean.insert(db)
-                }
-            }
-
-            // 6. Remote deletions
             for del in batch.deletedRecordIDs {
-                switch del.recordType {
-                case "Offer":
-                    try db.execute(sql: "DELETE FROM offers WHERE id = ?", arguments: [del.recordID])
-                case "Holding":
-                    try db.execute(sql: "DELETE FROM holdings WHERE id = ?", arguments: [del.recordID])
-                case "Participation":
-                    try db.execute(sql: "DELETE FROM participations WHERE id = ?", arguments: [del.recordID])
-                case "Entitlement":
-                    try db.execute(sql: "DELETE FROM entitlements WHERE id = ?", arguments: [del.recordID])
-                default:
-                    break
+                guard let tableName = Self.tableName(forRecordType: del.recordType) else { continue }
+                let cKey = Self.conflictKey(tableName: tableName, recordID: del.recordID)
+                let row = try Row.fetchOne(
+                    db,
+                    sql: "SELECT sync_dirty, local_revision FROM \(tableName) WHERE id = ?",
+                    arguments: [del.recordID]
+                )
+
+                if let row {
+                    let isDirty: Bool = row["sync_dirty"]
+                    let localRevision: Int64 = row["local_revision"]
+                    let alreadyConflicted = conflictIndexByKey[cKey] != nil
+
+                    if isDirty || alreadyConflicted {
+                        let conflict = RemoteDeleteConflict(
+                            recordType: del.recordType,
+                            tableName: tableName,
+                            recordID: del.recordID,
+                            localRevision: localRevision,
+                            detectedAt: now,
+                            reason: "remote_deleted_dirty_local_row"
+                        )
+                        if let existingIdx = conflictIndexByKey[cKey] {
+                            existingConflicts[existingIdx] = conflict
+                        } else {
+                            conflictIndexByKey[cKey] = existingConflicts.count
+                            existingConflicts.append(conflict)
+                        }
+                        conflictsDirty = true
+                        newOrUpdatedConflicts.append(conflict)
+                        continue
+                    }
+
+                    if tableName == UserProfileRecord.databaseTableName && del.recordID == UserProfileRecord.defaultID {
+                        try db.execute(
+                            sql: "UPDATE user_profile SET ck_system_fields = NULL WHERE id = ?",
+                            arguments: [del.recordID]
+                        )
+                    } else {
+                        try db.execute(sql: "DELETE FROM \(tableName) WHERE id = ?", arguments: [del.recordID])
+                        appliedDeletes += 1
+                    }
+                    deletesToClearFromOutbox.append(del)
+                } else {
+                    deletesToClearFromOutbox.append(del)
+                }
+            }
+
+            if conflictsDirty {
+                try saveRemoteDeleteConflicts(existingConflicts, in: db, now: now)
+            }
+
+            if !deletesToClearFromOutbox.isEmpty {
+                let existingPending = try LocalKVStore.readCodable([PendingCKDelete].self, key: LocalKVKey.pendingCKDeletes, in: db) ?? []
+                if !existingPending.isEmpty {
+                    let clearSet = Set(deletesToClearFromOutbox)
+                    let remaining = existingPending.filter { !clearSet.contains($0) }
+                    if remaining.count != existingPending.count {
+                        try LocalKVStore.writeCodable(remaining, key: LocalKVKey.pendingCKDeletes, in: db, now: now)
+                    }
                 }
             }
 
             if !orphanDeletes.isEmpty {
                 try LocalKVStore.appendPendingCKDeletes(orphanDeletes, in: db, now: now)
             }
+
+            return CloudKitBatchApplyResult(
+                appliedModifications: appliedModifications,
+                appliedDeletes: appliedDeletes,
+                remoteDeleteConflicts: newOrUpdatedConflicts,
+                orphanDeletesQueued: orphanDeletes
+            )
+        }
+    }
+
+    /// Unified `serverRecordChanged` conflict merge sharing the exact same entity merge rules and
+    /// logical-scope / `origin_key` safety nets as `applyCloudKitBatch`.
+    public func mergeServerRecordChanged(
+        _ remote: ServerRecordConflictInput,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> ServerRecordConflictResolutionResult {
+        try db.write { db in
+            var orphanDeletes: [PendingCKDelete] = []
+            let output: ServerRecordConflictOutput
+
+            switch remote {
+            case .userProfile(let rec):
+                output = .userProfile(try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, merge: SyncMergeRules.mergeUserProfile, orphanDeletes: &orphanDeletes))
+            case .holding(let rec):
+                output = .holding(try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, merge: SyncMergeRules.mergeHolding, orphanDeletes: &orphanDeletes))
+            case .offer(let rec):
+                output = .offer(try mergeAndPersist(rec, mode: .serverRecordChanged, in: db, merge: SyncMergeRules.mergeOffer, orphanDeletes: &orphanDeletes))
+            case .participation(let rec):
+                output = .participation(try mergeAndPersist(
+                    rec,
+                    mode: .serverRecordChanged,
+                    in: db,
+                    merge: SyncMergeRules.mergeParticipation,
+                    fallbackMatch: Self.matchParticipationScope,
+                    orphanDeletes: &orphanDeletes
+                ))
+            case .entitlement(let rec):
+                output = .entitlement(try mergeAndPersist(
+                    rec,
+                    mode: .serverRecordChanged,
+                    in: db,
+                    merge: SyncMergeRules.mergeEntitlement,
+                    fallbackMatch: Self.matchEntitlementOriginKey,
+                    orphanDeletes: &orphanDeletes
+                ))
+            }
+
+            if !orphanDeletes.isEmpty {
+                try LocalKVStore.appendPendingCKDeletes(orphanDeletes, in: db, now: now)
+            }
+
+            return ServerRecordConflictResolutionResult(output: output, orphanDeletes: orphanDeletes)
         }
     }
 
     public func fetchDirtyRecords() throws -> DirtyRecordsSnapshot {
         try db.read { db in
-            DirtyRecordsSnapshot(
-                userProfiles: try UserProfileRecord.filter(Column("sync_dirty") == true).fetchAll(db),
-                holdings: try HoldingRecord.filter(Column("sync_dirty") == true).fetchAll(db),
-                offers: try OfferRecord.filter(Column("sync_dirty") == true).fetchAll(db),
-                participations: try ParticipationRecord.filter(Column("sync_dirty") == true).fetchAll(db),
-                entitlements: try EntitlementRecord.filter(Column("sync_dirty") == true).fetchAll(db),
-                pendingDeletes: try LocalKVStore.readCodable([PendingCKDelete].self, key: LocalKVKey.pendingCKDeletes, in: db) ?? []
+            let conflicts = try loadRemoteDeleteConflicts(in: db)
+            let blockedKeys = Set(conflicts.map { Self.conflictKey(tableName: $0.tableName, recordID: $0.recordID) })
+            let blockedDeletes = Set(conflicts.map { PendingCKDelete(recordType: $0.recordType, recordID: $0.recordID) })
+
+            func isAllowed(_ table: String, _ id: String) -> Bool {
+                !blockedKeys.contains(Self.conflictKey(tableName: table, recordID: id))
+            }
+
+            let pendingDeletes = try LocalKVStore.readCodable([PendingCKDelete].self, key: LocalKVKey.pendingCKDeletes, in: db) ?? []
+
+            return DirtyRecordsSnapshot(
+                userProfiles: try UserProfileRecord.filter(Column("sync_dirty") == true).fetchAll(db)
+                    .filter { isAllowed(UserProfileRecord.databaseTableName, $0.id) },
+                holdings: try HoldingRecord.filter(Column("sync_dirty") == true).fetchAll(db)
+                    .filter { isAllowed(HoldingRecord.databaseTableName, $0.id) },
+                offers: try OfferRecord.filter(Column("sync_dirty") == true).fetchAll(db)
+                    .filter { isAllowed(OfferRecord.databaseTableName, $0.id) },
+                participations: try ParticipationRecord.filter(Column("sync_dirty") == true).fetchAll(db)
+                    .filter { isAllowed(ParticipationRecord.databaseTableName, $0.id) },
+                entitlements: try EntitlementRecord.filter(Column("sync_dirty") == true).fetchAll(db)
+                    .filter { isAllowed(EntitlementRecord.databaseTableName, $0.id) },
+                pendingDeletes: pendingDeletes.filter { !blockedDeletes.contains($0) }
             )
         }
     }
 
-    /// Race-free CloudKit send acknowledgment: clears `sync_dirty = 0` ONLY when `local_revision`
-    /// still matches `sentLocalRevision`, guaranteeing edits made while a batch was in flight are never lost.
+    public func fetchRemoteDeleteConflicts() throws -> [RemoteDeleteConflict] {
+        try db.read { db in
+            try loadRemoteDeleteConflicts(in: db)
+        }
+    }
+
+    public func isUploadBlocked(tableName: String, recordID: String) throws -> Bool {
+        try db.read { db in
+            let conflicts = try loadRemoteDeleteConflicts(in: db)
+            return conflicts.contains { $0.tableName == tableName && $0.recordID == recordID }
+        }
+    }
+
+    public func isUploadBlocked(recordType: String, recordID: String) throws -> Bool {
+        guard let tableName = Self.tableName(forRecordType: recordType) else { return false }
+        return try isUploadBlocked(tableName: tableName, recordID: recordID)
+    }
+
+    /// Records a durable remote-delete conflict when an outbound save discovers the remote record no longer exists
+    /// (e.g., `CKError.unknownItem`) while local dirty changes are still present.
+    @discardableResult
+    public func recordRemoteDeleteConflictIfDirty(
+        recordType: String,
+        recordID: String,
+        reason: String = "remote_unknown_item_on_save",
+        now: String = ISO8601Timestamp.string()
+    ) throws -> RemoteDeleteConflict? {
+        guard let tableName = Self.tableName(forRecordType: recordType) else { return nil }
+        return try db.write { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT sync_dirty, local_revision FROM \(tableName) WHERE id = ?",
+                arguments: [recordID]
+            ) else {
+                return nil
+            }
+            let isDirty: Bool = row["sync_dirty"]
+            let localRevision: Int64 = row["local_revision"]
+            var conflicts = try loadRemoteDeleteConflicts(in: db)
+            let existingIdx = conflicts.firstIndex { $0.tableName == tableName && $0.recordID == recordID }
+            guard isDirty || existingIdx != nil else { return nil }
+
+            let conflict = RemoteDeleteConflict(
+                recordType: recordType,
+                tableName: tableName,
+                recordID: recordID,
+                localRevision: localRevision,
+                detectedAt: now,
+                reason: reason
+            )
+            if let idx = existingIdx {
+                conflicts[idx] = conflict
+            } else {
+                conflicts.append(conflict)
+            }
+            try saveRemoteDeleteConflicts(conflicts, in: db, now: now)
+            return conflict
+        }
+    }
+
+    /// Race-free CloudKit send acknowledgment: updates `ck_system_fields` and clears `sync_dirty = 0`
+    /// ONLY when `local_revision` still matches `sentLocalRevision`, `sync_dirty = 1`, and the row has
+    /// no active durable remote-delete conflict.
+    @discardableResult
     public func markSyncedIfRevisionMatches(
         acks: [SyncedRecordAck],
         acknowledgedDeletes: [PendingCKDelete] = [],
         now: String = ISO8601Timestamp.string()
-    ) throws {
+    ) throws -> SyncAckApplyResult {
         let allowedTables: Set<String> = ["offers", "holdings", "participations", "entitlements", "user_profile"]
-        try db.write { db in
+        return try db.write { db in
+            let conflicts = try loadRemoteDeleteConflicts(in: db)
+            let blockedKeys = Set(conflicts.map { Self.conflictKey(tableName: $0.tableName, recordID: $0.recordID) })
+            let blockedDeletes = Set(conflicts.map { PendingCKDelete(recordType: $0.recordType, recordID: $0.recordID) })
+
+            var appliedCount = 0
+            var skippedRevisionMismatchCount = 0
+            var skippedBlockedConflictCount = 0
+
             for ack in acks where allowedTables.contains(ack.tableName) {
+                if blockedKeys.contains(Self.conflictKey(tableName: ack.tableName, recordID: ack.id)) {
+                    skippedBlockedConflictCount += 1
+                    continue
+                }
                 if let sysFields = ack.ckSystemFields {
                     try db.execute(
                         sql: """
                             UPDATE \(ack.tableName)
                             SET ck_system_fields = ?,
-                                sync_dirty = CASE WHEN local_revision = ? THEN 0 ELSE sync_dirty END
-                            WHERE id = ?
+                                sync_dirty = 0
+                            WHERE id = ? AND local_revision = ? AND sync_dirty = 1
                         """,
-                        arguments: [sysFields, ack.sentLocalRevision, ack.id]
+                        arguments: [sysFields, ack.id, ack.sentLocalRevision]
                     )
                 } else {
                     try db.execute(
                         sql: """
                             UPDATE \(ack.tableName)
                             SET sync_dirty = 0
-                            WHERE id = ? AND local_revision = ?
+                            WHERE id = ? AND local_revision = ? AND sync_dirty = 1
                         """,
                         arguments: [ack.id, ack.sentLocalRevision]
                     )
                 }
+                if db.changesCount > 0 {
+                    appliedCount += 1
+                } else {
+                    skippedRevisionMismatchCount += 1
+                }
             }
 
+            var acknowledgedDeleteCount = 0
             if !acknowledgedDeletes.isEmpty {
                 let existing = try LocalKVStore.readCodable([PendingCKDelete].self, key: LocalKVKey.pendingCKDeletes, in: db) ?? []
-                let ackSet = Set(acknowledgedDeletes)
-                let remaining = existing.filter { !ackSet.contains($0) }
-                try LocalKVStore.writeCodable(remaining, key: LocalKVKey.pendingCKDeletes, in: db, now: now)
+                let allowedAckSet = Set(acknowledgedDeletes.filter { !blockedDeletes.contains($0) })
+                let remaining = existing.filter { !allowedAckSet.contains($0) }
+                acknowledgedDeleteCount = existing.count - remaining.count
+                if remaining.count != existing.count {
+                    try LocalKVStore.writeCodable(remaining, key: LocalKVKey.pendingCKDeletes, in: db, now: now)
+                }
+            }
+
+            return SyncAckApplyResult(
+                appliedCount: appliedCount,
+                skippedRevisionMismatchCount: skippedRevisionMismatchCount,
+                skippedBlockedConflictCount: skippedBlockedConflictCount,
+                acknowledgedDeleteCount: acknowledgedDeleteCount
+            )
+        }
+    }
+
+    // MARK: - Unified Generic Merge & Persist Helper
+
+    private func mergeAndPersist<Record: SyncMergeableRecord>(
+        _ remote: Record,
+        mode: MergeMode,
+        in db: Database,
+        merge: (Record, Record) -> Record,
+        fallbackMatch: ((Database, Record) throws -> (match: Record, orphanRecordType: String)?)? = nil,
+        orphanDeletes: inout [PendingCKDelete]
+    ) throws -> Record {
+        if mode == .serverRecordChanged {
+            let deletes = try LocalKVStore.readCodable([PendingCKDelete].self, key: LocalKVKey.pendingCKDeletes, in: db) ?? []
+            if deletes.contains(where: { $0.recordID == remote.id && Self.tableName(forRecordType: $0.recordType) == Record.databaseTableName }) {
+                throw WriteConflict.inactive
             }
         }
+        if let local = try Record.fetchOne(db, key: remote.id) {
+            var merged = merge(local, remote)
+            merged.ckSystemFields = remote.ckSystemFields ?? merged.ckSystemFields ?? local.ckSystemFields
+            let payloadChanged = !Self.hasEqualPayload(local, merged)
+            switch mode {
+            case .inboundRemote:
+                merged.syncDirty = local.syncDirty
+                merged.localRevision = (local.syncDirty && payloadChanged) ? local.localRevision + 1 : local.localRevision
+            case .serverRecordChanged:
+                merged.syncDirty = true
+                merged.localRevision = local.localRevision + 1
+            }
+            try merged.update(db)
+            return merged
+        } else if let fallback = try fallbackMatch?(db, remote) {
+            var merged = merge(fallback.match, remote)
+            merged.id = fallback.match.id
+            // Keep canonical local record's ckSystemFields (not the orphan remote record's system fields).
+            merged.ckSystemFields = fallback.match.ckSystemFields
+            let payloadChanged = !Self.hasEqualPayload(fallback.match, merged)
+            merged.syncDirty = true
+            merged.localRevision = (payloadChanged || !fallback.match.syncDirty || mode == .serverRecordChanged)
+                ? fallback.match.localRevision + 1
+                : fallback.match.localRevision
+            try merged.update(db)
+            if remote.id != fallback.match.id {
+                orphanDeletes.append(PendingCKDelete(recordType: fallback.orphanRecordType, recordID: remote.id))
+            }
+            return merged
+        } else {
+            var rec = remote
+            switch mode {
+            case .inboundRemote:
+                rec.syncDirty = false
+                rec.localRevision = 0
+            case .serverRecordChanged:
+                rec.syncDirty = true
+                rec.localRevision = 1
+            }
+            try rec.insert(db)
+            return rec
+        }
+    }
+
+    private static func hasEqualPayload<Record: SyncMergeableRecord>(_ lhs: Record, _ rhs: Record) -> Bool {
+        var a = lhs
+        var b = rhs
+        a.ckSystemFields = nil
+        b.ckSystemFields = nil
+        a.syncDirty = false
+        b.syncDirty = false
+        a.localRevision = 0
+        b.localRevision = 0
+        return a == b
+    }
+
+    private static func matchParticipationScope(
+        _ db: Database,
+        _ remote: ParticipationRecord
+    ) throws -> (match: ParticipationRecord, orphanRecordType: String)? {
+        guard let scopeMatch = try ParticipationRecord.fetchOne(
+            db,
+            sql: """
+                SELECT * FROM participations
+                WHERE offer_id = ? AND period_key = ? AND COALESCE(subject_holding_id, '') = ?
+            """,
+            arguments: [remote.offerId, remote.periodKey, remote.subjectHoldingId ?? ""]
+        ) else {
+            return nil
+        }
+        return (scopeMatch, "Participation")
+    }
+
+    private static func matchEntitlementOriginKey(
+        _ db: Database,
+        _ remote: EntitlementRecord
+    ) throws -> (match: EntitlementRecord, orphanRecordType: String)? {
+        guard let ok = remote.originKey, !ok.isEmpty,
+              let originMatch = try EntitlementRecord.filter(Column("origin_key") == ok).fetchOne(db) else {
+            return nil
+        }
+        return (originMatch, "Entitlement")
+    }
+
+    private func loadRemoteDeleteConflicts(in db: Database) throws -> [RemoteDeleteConflict] {
+        try LocalKVStore.readCodable([RemoteDeleteConflict].self, key: Self.remoteDeleteConflictsKVKey, in: db) ?? []
+    }
+
+    private func saveRemoteDeleteConflicts(_ conflicts: [RemoteDeleteConflict], in db: Database, now: String) throws {
+        if conflicts.isEmpty {
+            try db.execute(sql: "DELETE FROM local_kv WHERE key = ?", arguments: [Self.remoteDeleteConflictsKVKey])
+        } else {
+            try LocalKVStore.writeCodable(conflicts, key: Self.remoteDeleteConflictsKVKey, in: db, now: now)
+        }
+    }
+
+    private static func conflictKey(tableName: String, recordID: String) -> String {
+        "\(tableName):\(recordID)"
+    }
+}
+
+private protocol SyncMergeableRecord: FetchableRecord, MutablePersistableRecord, Equatable {
+    var id: String { get set }
+    var ckSystemFields: Data? { get set }
+    var syncDirty: Bool { get set }
+    var localRevision: Int64 { get set }
+}
+
+extension UserProfileRecord: SyncMergeableRecord {}
+extension HoldingRecord: SyncMergeableRecord {}
+extension OfferRecord: SyncMergeableRecord {}
+extension ParticipationRecord: SyncMergeableRecord {}
+extension EntitlementRecord: SyncMergeableRecord {}
+
+public struct RemoteDeleteConflict: Codable, Equatable, Hashable, Sendable {
+    public let recordType: String
+    public let tableName: String
+    public let recordID: String
+    public let localRevision: Int64
+    public let detectedAt: String
+    public let reason: String
+
+    public init(
+        recordType: String,
+        tableName: String,
+        recordID: String,
+        localRevision: Int64,
+        detectedAt: String,
+        reason: String
+    ) {
+        self.recordType = recordType
+        self.tableName = tableName
+        self.recordID = recordID
+        self.localRevision = localRevision
+        self.detectedAt = detectedAt
+        self.reason = reason
+    }
+}
+
+public struct CloudKitBatchApplyResult: Equatable, Sendable {
+    public let appliedModifications: Int
+    public let appliedDeletes: Int
+    public let remoteDeleteConflicts: [RemoteDeleteConflict]
+    public let orphanDeletesQueued: [PendingCKDelete]
+
+    public init(
+        appliedModifications: Int = 0,
+        appliedDeletes: Int = 0,
+        remoteDeleteConflicts: [RemoteDeleteConflict] = [],
+        orphanDeletesQueued: [PendingCKDelete] = []
+    ) {
+        self.appliedModifications = appliedModifications
+        self.appliedDeletes = appliedDeletes
+        self.remoteDeleteConflicts = remoteDeleteConflicts
+        self.orphanDeletesQueued = orphanDeletesQueued
+    }
+}
+
+public struct SyncAckApplyResult: Equatable, Sendable {
+    public let appliedCount: Int
+    public let skippedRevisionMismatchCount: Int
+    public let skippedBlockedConflictCount: Int
+    public let acknowledgedDeleteCount: Int
+
+    public init(
+        appliedCount: Int = 0,
+        skippedRevisionMismatchCount: Int = 0,
+        skippedBlockedConflictCount: Int = 0,
+        acknowledgedDeleteCount: Int = 0
+    ) {
+        self.appliedCount = appliedCount
+        self.skippedRevisionMismatchCount = skippedRevisionMismatchCount
+        self.skippedBlockedConflictCount = skippedBlockedConflictCount
+        self.acknowledgedDeleteCount = acknowledgedDeleteCount
+    }
+}
+
+public enum ServerRecordConflictInput: Sendable {
+    case userProfile(UserProfileRecord)
+    case holding(HoldingRecord)
+    case offer(OfferRecord)
+    case participation(ParticipationRecord)
+    case entitlement(EntitlementRecord)
+}
+
+public enum ServerRecordConflictOutput: Sendable {
+    case userProfile(UserProfileRecord)
+    case holding(HoldingRecord)
+    case offer(OfferRecord)
+    case participation(ParticipationRecord)
+    case entitlement(EntitlementRecord)
+}
+
+public struct ServerRecordConflictResolutionResult: Sendable {
+    public let output: ServerRecordConflictOutput
+    public let orphanDeletes: [PendingCKDelete]
+
+    public init(output: ServerRecordConflictOutput, orphanDeletes: [PendingCKDelete] = []) {
+        self.output = output
+        self.orphanDeletes = orphanDeletes
     }
 }

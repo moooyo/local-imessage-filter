@@ -27,9 +27,11 @@ public final class SourceRepository: Sendable {
     public static let maxAttachmentRetryAttempts = 2
 
     private let db: any DatabaseWriter
+    public let receipts: ReceiptConfirmationService
 
     public init(container: DatabaseContainer) {
         self.db = container.writer
+        self.receipts = ReceiptConfirmationService(container: container)
     }
 
     // MARK: - Capture & Atomic Stream Cursors
@@ -80,7 +82,8 @@ public final class SourceRepository: Sendable {
                 db,
                 sql: """
                     SELECT * FROM sources
-                    WHERE discover_status = 'pending' OR fact_status = 'pending'
+                    WHERE discover_status = 'pending'
+                       OR (discover_status IN ('done', 'skipped') AND fact_status = 'pending')
                     ORDER BY received_at DESC
                     LIMIT ?
                 """,
@@ -94,12 +97,16 @@ public final class SourceRepository: Sendable {
         discoverStatus: LaneStatus? = nil,
         factStatus: LaneStatus? = nil,
         failureReason: String? = nil,
+        expectedRevision: Int? = nil,
         now: String = ISO8601Timestamp.string()
     ) throws {
         try db.write { db in
             guard var src = try SourceRecord.fetchOne(db, key: sourceId) else {
                 throw SourceRepositoryError.sourceNotFound(sourceId)
             }
+            if let expectedRevision, src.revision != expectedRevision { return }
+            if discoverStatus == .failed && src.discoverStatus != .pending { return }
+            if factStatus == .failed && src.factStatus != .pending { return }
             if let d = discoverStatus { src.discoverStatus = d }
             if let f = factStatus { src.factStatus = f }
             src.failureReason = failureReason

@@ -1,0 +1,86 @@
+name: DealRadarPreview
+options:
+  bundleIdPrefix: dev.dealradar.preview
+  deploymentTarget:
+    macOS: "26.0"
+    iOS: "26.0"
+  developmentLanguage: zh-Hans
+  createIntermediateGroups: true
+packages:
+  DealRadarPackage:
+    path: ..
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+    GENERATE_INFOPLIST_FILE: "YES"
+targets:
+  DealRadarMacPreview:
+    type: application
+    platform: macOS
+    sources:
+      - path: Shared
+      - path: MacApp
+    dependencies:
+      - package: DealRadarPackage
+        product: DealRadarCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.dealradar.preview.mac
+        INFOPLIST_KEY_CFBundleDisplayName: Rewards Filter Preview (Mac)
+        MACOSX_DEPLOYMENT_TARGET: "26.0"
+
+  DealRadarIOSPreview:
+    type: application
+    platform: iOS
+    sources:
+      - path: Shared
+      - path: IOSApp
+    dependencies:
+      - package: DealRadarPackage
+        product: DealRadarCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.dealradar.preview.ios
+        INFOPLIST_KEY_CFBundleDisplayName: Rewards Filter Preview
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: "YES"
+        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait"
+        TARGETED_DEVICE_FAMILY: "1"
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+
+  DealRadarPreviewTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Shared
+      - path: Tests
+    dependencies:
+      - package: DealRadarPackage
+        product: DealRadarCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.dealradar.preview.tests
+        MACOSX_DEPLOYMENT_TARGET: "26.0"
+
+schemes:
+  DealRadarMacPreview:
+    build:
+      targets:
+        DealRadarMacPreview: all
+  DealRadarIOSPreview:
+    build:
+      targets:
+        DealRadarIOSPreview: all
+  DealRadarPreviewTests:
+    build:
+      targets:
+        DealRadarPreviewTests: [testing]
+    test:
+      targets:
+        - DealRadarPreviewTests
