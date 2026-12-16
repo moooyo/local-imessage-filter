@@ -171,11 +171,40 @@ public enum PendingActionPlanner {
 
         // MARK: Section 1 — Needs Confirmation (Mac Only: receipt_facts)
         if device == .mac {
+            let hasLinkedEntitlements = entitlements.contains { !$0.linkedHoldingIds.isEmpty }
             for source in sourcesWithPendingFacts {
                 for pendingFact in source.pendingFacts where pendingFact.fact.category != .progress {
-                    let hasActionableTarget = pendingFact.isAmbiguousEntitlementPoolReceipt
-                        ? !pendingFact.candidateEntitlementIds.isEmpty
-                        : !pendingFact.candidateOfferIds.isEmpty
+                    let hasActionableTarget: Bool
+                    if pendingFact.isAmbiguousEntitlementPoolReceipt {
+                        let missingHoldingsContext = pendingFact.fact.cardLast4?.filter(\.isNumber).count == 4
+                            && holdings.isEmpty
+                            && hasLinkedEntitlements
+                        if missingHoldingsContext {
+                            let availableIDs = Set(
+                                entitlements
+                                    .filter {
+                                        $0.deletedAt == nil
+                                            && $0.family == .allowancePool
+                                            && $0.state == .available
+                                            && !$0.isFormerlyLimitedAllowancePool
+                                    }
+                                    .map(\.id)
+                            )
+                            hasActionableTarget = pendingFact.candidateEntitlementIds.contains { availableIDs.contains($0) }
+                        } else {
+                            let anchor = pendingFact.fact.src.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let eligible = EvidenceGuard.resolveAllowancePoolCandidates(
+                                for: pendingFact.fact,
+                                source: source,
+                                anchor: anchor,
+                                candidateEntitlements: entitlements,
+                                holdings: holdings
+                            )
+                            hasActionableTarget = !eligible.isEmpty
+                        }
+                    } else {
+                        hasActionableTarget = !pendingFact.candidateOfferIds.isEmpty || !pendingFact.candidateEntitlementIds.isEmpty
+                    }
                     guard hasActionableTarget else { continue }
                     let identity = ActionEventIdentity.pendingFactConfirmation(
                         sourceID: source.id,

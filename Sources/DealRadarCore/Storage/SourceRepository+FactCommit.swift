@@ -35,9 +35,11 @@ extension SourceRepository {
             if current.factStatus == .done { return (0, 0) }
             guard current.factStatus == .pending else { throw WriteConflict.stale("facts") }
             // Validate all matches before modifying any of them. Favorites and delivery ACKs are independent.
+            var matched: [String: OfferRecord] = [:]
             for plan in plans {
                 for base in plan.unresolved + [plan.target].compactMap({ $0 }) {
-                    guard let saved = try OfferRecord.fetchOne(db, key: base.id), saved.canStillAbsorb(matched: base),
+                    if matched[base.id] == nil { matched[base.id] = try OfferRecord.fetchOne(db, key: base.id) }
+                    guard let saved = matched[base.id], saved.canStillAbsorb(matched: base),
                           saved.planningJSON == base.planningJSON else { throw WriteConflict.stale("match") }
                 }
             }
@@ -51,13 +53,13 @@ extension SourceRepository {
             }
             // Enrollment first: a receipt-only campaign can own progress and rewards in the same batch.
             let candidates = plans.filter { !$0.fact.category.isPoolReceipt }
-            let ordered = try Self.observations(candidates, source: current, in: db)
+            let ordered = try Self.observations(candidates, source: current, now: now, in: db)
             var batchOwners: [String: Set<String>] = [:]
             var grants: [EntitlementRecord] = []
             var grantFacts: [String] = []
             for observation in ordered {
                 let plan = observation.plan, previous = observation.previous
-                let evidence = observation.evidence
+                var evidence = observation.evidence
                 let campaign = evidence.campaign
                 let ownerKey = IssuerRegistry.canonicalKey(for: plan.fact.issuer) + ":" + campaign.lowercased()
                 if let previous {
@@ -75,18 +77,33 @@ extension SourceRepository {
                         try previous.enrich(evidence, target: plan.target, now: now, in: db)
                         continue
                     case .pending:
-                        // A weaker read must not resurrect an inferred enrollment under dispute.
-                        if previous.category == .enrollment, previous.offerID != nil,
-                           previous.review.fact.cardLast4 != nil, evidence.item.cardLast4 == nil { continue }
+                        let combined = previous.review.fact.fillingMissing(from: evidence.item)
+                        let weakerScope = (previous.review.fact.cardLast4 != nil && evidence.item.cardLast4 == nil)
+                            || (previous.review.fact.period != nil && evidence.period == nil)
+                        if previous.review.correction != nil || weakerScope {
+                            if combined != previous.review.fact {
+                                var updated = previous
+                                updated.review.fact = combined
+                                try updated.transition(to: .pending, in: db)
+                            }
+                            continue
+                        }
+                        evidence = EvidenceGuard.ResolvedFact(combined, source: current)
+                        evidence.key = previous.id
                     }
                 }
                 let key = evidence.key
-                var record = ReceiptFact(source: current, review: .init(id: key, fact: plan.fact, createdAt: current.receivedAt))
+                var record = ReceiptFact(source: current, review: .init(id: key, fact: evidence.item, createdAt: current.receivedAt))
                 record.version = (previous?.version ?? 0) + 1
                 record.entitlementIDs = previous?.entitlementIDs ?? []
                 record.evidenceOffset = evidence.offset ?? previous?.evidenceOffset
                 var target = try plan.target.flatMap { try OfferRecord.fetchOne(db, key: $0.id) }
                 var ids = plan.unresolved.map(\.id)
+                if observation.conflictingValue, let selected = target {
+                    ids = [selected.id]
+                    target = nil
+                }
+                if target == nil && ids.isEmpty, let previous { ids = previous.review.candidateOfferIds }
                 if target == nil, ids.isEmpty, !campaign.isEmpty, let owners = batchOwners[ownerKey] {
                     if owners.count == 1, let owner = owners.first { target = try OfferRecord.fetchOne(db, key: owner) }
                     else { ids = owners.sorted() }
@@ -98,13 +115,18 @@ extension SourceRepository {
                     && !plan.fact.issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let stubID = seed ? DeterministicUUID.make(name: "receipt-offer:" + ownerKey) : nil
                 let match: EvidenceGuard.OfferMatch = (target?.id ?? stubID).map { .selected($0) } ?? .unresolved(ids)
-                let decision = EvidenceGuard.validate(evidence, match: match)
+                var decision = EvidenceGuard.validate(evidence, match: match)
                 if case .rejected = decision { continue }
                 if let stubID {
                     switch decision {
                     case .confirmEnrollment, .recordProgress, .grantEntitlements:
                         target = try Self.receiptOffer(id: stubID, evidence: evidence, now: now, in: db)
-                        guard target?.deletedAt == nil else { continue }
+                        if target?.deletedAt != nil {
+                            // A trashed campaign cannot own new activity, but an actual delivery still exists.
+                            guard evidence.item.category == .awardDelivered else { continue }
+                            target = nil
+                            decision = EvidenceGuard.validate(evidence, match: .unresolved([]))
+                        }
                     default: continue
                     }
                 }
@@ -150,7 +172,7 @@ extension SourceRepository {
                             try WalletRepository.reconcileRewards(offerId: offer.id, periodKey: period, now: now, in: db)
                         }
                     } else {
-                        record.review = .init(id: key, fact: plan.fact, candidateOfferIds: [offer.id],
+                        record.review = .init(id: key, fact: evidence.item, candidateOfferIds: [offer.id],
                             candidatePeriodKeys: scope.period.map { [$0] } ?? scope.periods, candidateHoldingIds: scope.holdingIDs,
                             candidateSlots: scope.slots, createdAt: current.receivedAt)
                     }
@@ -174,12 +196,23 @@ extension SourceRepository {
                 try record.save(db)
             }
             if !grants.isEmpty {
-                let saved = try WalletRepository.grantEntitlements(grants, in: db, now: now)
-                guard saved.count == grantFacts.count else { throw WriteConflict.stale("grant_batch") }
-                for (key, group) in Dictionary(grouping: zip(grantFacts, saved), by: { $0.0 }) {
+                let outcomes = try WalletRepository.grantEntitlementsResolvingAmbiguity(grants, in: db, now: now)
+                guard outcomes.count == grantFacts.count else { throw WriteConflict.stale("grant_batch") }
+                for (key, group) in Dictionary(grouping: zip(grantFacts, outcomes), by: { $0.0 }) {
                     guard var record = try ReceiptFact.fetchOne(db, key: key) else { throw WriteConflict.stale("receipt") }
-                    record.entitlementIDs = group.map { $0.1.id }
-                    if record.decision == .applied, let saved = group.first?.1 {
+                    var savedRows: [EntitlementRecord] = []
+                    for (_, outcome) in group {
+                        switch outcome {
+                        case .applied(let row): savedRows.append(row)
+                        case .ambiguous(let candidates):
+                            if record.decision == .applied { applied -= 1; queued += 1 }
+                            record.decision = .pending
+                            record.review.correction = .credential
+                            record.review.candidateEntitlementIds = candidates.map(\.id)
+                        }
+                    }
+                    record.entitlementIDs = savedRows.map(\.id)
+                    if record.decision == .applied, let saved = savedRows.first {
                         record.participationID = saved.linkedParticipationId
                         if saved.linkedHoldingIds.count == 1 { record.holdingID = saved.linkedHoldingIds.first }
                     }
@@ -230,15 +263,23 @@ struct CampaignScope {
         }
         periods = periodSet.sorted()
         if let explicit = evidence.period {
-            guard CalendarPlanner.isValidReceiptPeriod(explicit, for: offer) else { needsReview = true; return }
+            guard CalendarPlanner.isValidReceiptPeriod(explicit, for: offer, category: fact.category) else { needsReview = true; return }
             period = explicit
-        } else if let day = ISO8601Timestamp.civilDate(from: source.receivedAt, timeZoneIdentifier: source.sourceTimezone) {
-            // Never invent a new month from a delivery timestamp. Only an existing single
+        } else {
+            // Never invent a new month from a delivery timestamp. Only an existing single valid
             // period containing that day, or a genuinely one-time offer, is safe to infer.
-            if let key = periods.first, periods.count == 1,
+            let effectiveCycle = offer.planningRules?.enrollmentCycle
+            if let day = ISO8601Timestamp.civilDate(from: source.receivedAt, timeZoneIdentifier: source.sourceTimezone),
+               let key = periods.first, periods.count == 1,
+               CalendarPlanner.isValidReceiptPeriod(key, for: offer, category: fact.category),
                let bounds = CalendarPlanner.periodBounds(for: key), day >= bounds.start, day <= bounds.end {
                 period = key
-            } else if periods == ["one_time"] || (periods.isEmpty && offer.cadence == nil && offer.deadline == nil) {
+            } else if periods == ["one_time"],
+                      CalendarPlanner.isValidReceiptPeriod("one_time", for: offer, category: fact.category) {
+                period = "one_time"
+            } else if periods.isEmpty,
+                      (fact.category == .enrollment && effectiveCycle == .oneTime)
+                        || (effectiveCycle == nil && offer.cadence == nil && offer.deadline == nil && offer.planningRules?.periodQuota == nil) {
                 period = "one_time"
             }
         }
@@ -287,12 +328,79 @@ struct CampaignScope {
 }
 
 extension CalendarPlanner {
-    public static func isValidReceiptPeriod(_ key: String, for offer: OfferRecord) -> Bool {
-        if key == "one_time" { return offer.cadence == nil || offer.cadence == "one_time" }
-        guard key == key.trimmingCharacters(in: .whitespacesAndNewlines), !key.contains("--"),
-              !key.hasSuffix("-"), !key.hasPrefix("-"), let bounds = CalendarPlanner.periodBounds(for: key) else { return false }
-        if let deadline = offer.deadline, let end = CivilDate(isoString: String(deadline.prefix(10))) {
-            return bounds.start <= end
+    /// Returns the canonical granularity of a receipt period key, or `nil` when malformed.
+    public static func periodGranularity(for key: String) -> EnrollmentCycle? {
+        guard key == key.trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty,
+              !key.contains("--"),
+              !key.hasSuffix("-"),
+              !key.hasPrefix("-") else {
+            return nil
+        }
+        if key == "one_time" { return .oneTime }
+        guard periodBounds(for: key) != nil else { return nil }
+        let parts = key.split(separator: "-")
+        if parts.count == 3 { return .daily }
+        if parts.count == 2 {
+            if parts[1].hasPrefix("Q") { return .quarterly }
+            if parts[1].hasPrefix("W") { return .weekly }
+            if parts[1].allSatisfy({ $0.isASCII && $0.isNumber }) { return .monthly }
+            return nil
+        }
+        if parts.count == 1, key.count == 4, key.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            return .yearly
+        }
+        return nil
+    }
+
+    /// True when an undated enrollment receipt targets an offer that only has free-text marketing
+    /// `cadence` (no verified signup cycle or structured enrollment rule) and no existing participation.
+    public static func requiresVerifiedEnrollmentCycle(
+        for offer: OfferRecord,
+        explicitPeriod: String?,
+        hasExistingParticipation: Bool = false,
+        category: FactCategory = .enrollment
+    ) -> Bool {
+        guard category == .enrollment else { return false }
+        guard !hasExistingParticipation else { return false }
+        if let rawExplicit = explicitPeriod?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawExplicit.isEmpty {
+            return false
+        }
+        let hasVerifiedRule = offer.planningRules?.enrollmentCycle != nil
+            || (offer.planningRules?.enrollmentMode != nil && offer.planningRules?.enrollmentDeadline != nil)
+        guard !hasVerifiedRule else { return false }
+        let cadence = offer.cadence?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !cadence.isEmpty || offer.planningRules?.periodQuota != nil
+    }
+
+    public static func isValidReceiptPeriod(
+        _ key: String,
+        for offer: OfferRecord,
+        category: FactCategory = .enrollment
+    ) -> Bool {
+        guard let granularity = periodGranularity(for: key) else { return false }
+        if granularity != .oneTime {
+            guard let bounds = periodBounds(for: key) else { return false }
+            if let deadline = offer.deadline,
+               let end = CivilDate(isoString: String(deadline.prefix(10))),
+               bounds.start > end {
+                return false
+            }
+        }
+        if let verifiedCycle = offer.planningRules?.enrollmentCycle {
+            if category == .enrollment {
+                return granularity == verifiedCycle
+            }
+            if verifiedCycle == .oneTime {
+                return true
+            }
+            guard granularity != .oneTime else { return false }
+            return granularity.granularityRank <= verifiedCycle.granularityRank
+        }
+        if granularity == .oneTime {
+            let cadence = offer.cadence?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return cadence.isEmpty || cadence == "one_time"
         }
         return true
     }

@@ -116,6 +116,11 @@ public struct PersonalReminderTime: Codable, Hashable, Sendable {
         deletedAt == nil && enabled
     }
 
+    public var isBoundToOccurrence: Bool {
+        if case .occurrence = target { return true }
+        return false
+    }
+
     /// Validates that a personal reminder is a future instant in a valid IANA time zone.
     public static func isValidFutureInstant(
         fireDate: Date,

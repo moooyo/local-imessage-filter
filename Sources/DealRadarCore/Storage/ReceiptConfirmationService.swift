@@ -111,7 +111,8 @@ public final class ReceiptConfirmationService: Sendable {
         self.undoScope = container.undoScope
     }
 
-    /// Returns all pending ambiguous allowance-pool receipts ordered deterministically by `(received_at DESC, id ASC)`.
+    /// Returns all pending ambiguous allowance-pool receipts ordered deterministically by `(received_at DESC, id ASC)`,
+    /// recomputing currently eligible allowance pools on load so UI and callers never see stale candidates.
     public func fetchPendingEntitlementReceipts() throws -> [PendingEntitlementReceipt] {
         try db.read { db in
             let sources = try ReceiptFact.pendingSources(in: db)
@@ -206,7 +207,28 @@ public final class ReceiptConfirmationService: Sendable {
                 return .alreadyHandled(entitlementId: id, isTombstoned: entry.deletedAt != nil)
             }
             if priorFact.decision == .retired { return .rejected(reason: "receipt_retired") }
-            if priorFact.decision == .pending { return .queuedPending(priorFact.review) }
+            if priorFact.decision == .pending {
+                // Only an unlocated initial pending stub receiving newly located multi-action evidence
+                // may re-route through candidate resolution; any other pending receipt refreshes live
+                // eligibility without auto-charging after manual review was required.
+                let canUpgradeUnlocatedPending = priorFact.evidenceOffset == nil
+                    && evidence.offset != nil
+                    && priorFact.version == 1
+                    && priorFact.entitlementIDs.isEmpty
+                if !canUpgradeUnlocatedPending {
+                    var cache: [String: (pools: [EntitlementRecord], holdings: [HoldingRecord])] = [:]
+                    let refreshed = try Self.refreshedPendingPoolItem(
+                        priorFact.review, source: source, cache: &cache, in: db
+                    )
+                    if refreshed != priorFact.review {
+                        var updated = priorFact
+                        updated.review = refreshed
+                        updated.version += 1
+                        try updated.update(db)
+                    }
+                    return .queuedPending(refreshed)
+                }
+            }
             if priorFact.decision == .applied { return .rejected(reason: "receipt_effect_unavailable") }
         }
         if let prior = try Self.findPriorEffect(for: receiptKey, in: db) {
@@ -214,7 +236,7 @@ public final class ReceiptConfirmationService: Sendable {
         }
 
         let (candidatePools, activeHoldings) = try Self.fetchCurrentCandidatePoolsAndHoldings(
-            for: fact, canonicalIssuer: canonicalIssuer, in: db
+            canonicalIssuer: canonicalIssuer, in: db
         )
         guard !candidatePools.isEmpty else { return .rejected(reason: "no_matching_allowance_pool") }
 
@@ -231,8 +253,10 @@ public final class ReceiptConfirmationService: Sendable {
             let mergedLogs = Self.applyLogEntry(entry, sourceId: source.id, to: &pool, now: now)
             try pool.update(db)
 
-            let review = PendingFactItem(id: receiptKey, fact: fact, createdAt: source.receivedAt)
+            let createdAt = priorFact?.review.createdAt ?? source.receivedAt
+            let review = PendingFactItem(id: receiptKey, fact: fact, createdAt: createdAt)
             var record = priorFact ?? ReceiptFact(source: source, review: review)
+            record.review = review
             record.entitlementIDs = [pool.id]
             record.logID = entry.id
             record.decision = .applied
@@ -246,11 +270,19 @@ public final class ReceiptConfirmationService: Sendable {
             ))
 
         case .queueAmbiguousPendingFact(let pending):
-            var record = ReceiptFact(source: source, review: pending)
+            let queuedPending = PendingFactItem(
+                id: pending.id,
+                fact: pending.fact,
+                candidateEntitlementIds: pending.candidateEntitlementIds,
+                createdAt: priorFact?.review.createdAt ?? pending.createdAt
+            )
+            var record = priorFact ?? ReceiptFact(source: source, review: queuedPending)
+            record.review = queuedPending
+            record.decision = .pending
             record.version = (priorFact?.version ?? 0) + 1
             record.evidenceOffset = evidence.offset
             try record.save(db)
-            return .queuedPending(pending)
+            return .queuedPending(queuedPending)
 
         case .rejected(let reason):
             return .rejected(reason: reason)
@@ -340,7 +372,7 @@ public final class ReceiptConfirmationService: Sendable {
             // candidates stay refreshed, while genuine multi-pool conflicts remain manually resolvable.
             let anchor = validatedEntry.sourceBlock ?? pending.fact.src.trimmingCharacters(in: .whitespacesAndNewlines)
             let (candidatePools, activeHoldings) = try Self.fetchCurrentCandidatePoolsAndHoldings(
-                for: pending.fact, canonicalIssuer: canonicalIssuer, in: db
+                canonicalIssuer: canonicalIssuer, in: db
             )
             let currentCandidateIDs = EvidenceGuard.resolveAllowancePoolCandidates(
                 for: pending.fact,
@@ -416,8 +448,7 @@ public final class ReceiptConfirmationService: Sendable {
     public func dismissCampaignFact(
         sourceId: String, pending: PendingFactItem, now: String = ISO8601Timestamp.string()
     ) throws -> CampaignDismissalUndo {
-        guard !pending.isAmbiguousEntitlementPoolReceipt, pending.candidateEntitlementIds.isEmpty,
-              pending.fact.category != .communityReport else {
+        guard !pending.isAmbiguousEntitlementPoolReceipt, pending.fact.category != .communityReport else {
             throw ReceiptConfirmationError.unsupportedFactCategory(pending.fact.category)
         }
         let reviewed = try dismiss(sourceId: sourceId, id: pending.id, campaign: pending, now: now)
@@ -553,8 +584,46 @@ public final class ReceiptConfirmationService: Sendable {
         return merged
     }
 
+    /// Recomputes live eligible allowance-pool candidates for pending pool `ReceiptFact` rows.
+    static func refreshPendingPoolReviews(_ facts: inout [ReceiptFact], sources loaded: [SourceRecord]? = nil, in db: Database) throws {
+        let pendingPoolIndices = facts.indices.filter {
+            facts[$0].decision == .pending && facts[$0].review.isAmbiguousEntitlementPoolReceipt
+        }
+        guard !pendingPoolIndices.isEmpty else { return }
+        let sourceIDs = Array(Set(pendingPoolIndices.map { facts[$0].sourceID }))
+        let records = try loaded ?? SourceRecord.filter(keys: sourceIDs).fetchAll(db)
+        let sources = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
+        var cache: [String: (pools: [EntitlementRecord], holdings: [HoldingRecord])] = [:]
+        for idx in pendingPoolIndices {
+            guard let source = sources[facts[idx].sourceID] else { continue }
+            facts[idx].review = try refreshedPendingPoolItem(facts[idx].review, source: source, cache: &cache, in: db)
+        }
+    }
+
+    private static func refreshedPendingPoolItem(
+        _ item: PendingFactItem,
+        source: SourceRecord,
+        cache: inout [String: (pools: [EntitlementRecord], holdings: [HoldingRecord])],
+        in db: Database
+    ) throws -> PendingFactItem {
+        let canonicalIssuer = IssuerRegistry.canonicalName(for: item.fact.issuer)
+        let (candidatePools, activeHoldings): ([EntitlementRecord], [HoldingRecord])
+        if let cached = cache[canonicalIssuer] {
+            (candidatePools, activeHoldings) = cached
+        } else {
+            let fetched = try fetchCurrentCandidatePoolsAndHoldings(canonicalIssuer: canonicalIssuer, in: db)
+            cache[canonicalIssuer] = fetched
+            (candidatePools, activeHoldings) = fetched
+        }
+        let anchor = item.fact.src.trimmingCharacters(in: .whitespacesAndNewlines)
+        var result = item
+        result.candidateEntitlementIds = EvidenceGuard.resolveAllowancePoolCandidates(
+            for: item.fact, source: source, anchor: anchor, candidateEntitlements: candidatePools, holdings: activeHoldings
+        ).map(\.id)
+        return result
+    }
+
     private static func fetchCurrentCandidatePoolsAndHoldings(
-        for fact: FactReadItem,
         canonicalIssuer: String,
         in db: Database
     ) throws -> (pools: [EntitlementRecord], holdings: [HoldingRecord]) {
@@ -568,7 +637,6 @@ public final class ReceiptConfirmationService: Sendable {
             )
             .order(Column("id").asc)
             .fetchAll(db)
-        guard fact.cardLast4?.filter(\.isNumber).count == 4 else { return (candidatePools, []) }
         let linkedIds = Set(candidatePools.flatMap(\.linkedHoldingIds))
         guard !linkedIds.isEmpty else { return (candidatePools, []) }
         let holdings = try HoldingRecord.filter(keys: Array(linkedIds)).filter(Column("active") == true).fetchAll(db)

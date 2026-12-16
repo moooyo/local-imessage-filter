@@ -660,7 +660,7 @@ extension CalendarPlanner {
 
         case nil:
             let govTZ = governingTimeZone(for: offer)
-            let checkCivil = civilDate(of: max(now, finalFire), in: govTZ)
+            let checkCivil = civilDate(of: finalFire, in: govTZ)
             if quotaIndex.isExhausted(for: participation, quota: offer.planningRules?.periodQuota, on: checkCivil) {
                 return false
             }

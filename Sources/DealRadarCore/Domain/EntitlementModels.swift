@@ -183,6 +183,14 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
 
 /// Structured reward metadata persisted in `entitlements.metadata_json` for non-airline entitlements.
 public struct RewardMetadata: Codable, Hashable, Sendable {
+    /// Candidate credentials are not redeemable codes. Keep only the unresolved units of one issuance.
+    public struct VoucherPairing: Codable, Hashable, Sendable {
+        public let entitlementIDs: [String]
+        public let codes: [String]
+    }
+    public internal(set) var pairing: VoucherPairing?
+    /// A common tie-break for every unit in a manual pairing, even on two offline devices.
+    var pairingDecisionID: String?
     public var rewardKind: RewardKind?
     public var amountMinorUnits: Int64?
     public var amountUnit: MeasureUnit?
@@ -216,7 +224,7 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
     }
 
     public var isEmpty: Bool {
-        rewardKind == nil
+        pairing == nil && pairingDecisionID == nil && rewardKind == nil
             && amountMinorUnits == nil
             && amountUnit == nil
             && estimatedPayoutDate == nil
@@ -471,21 +479,39 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     }
 
     /// A refresh without batches cannot verify how a decrease affected the last known batches.
-    /// Compare official checkpoints separately from reversible uses; calibrations are not observations.
+    /// Recompute the official balance chronologically across checkpoints and active grants;
+    /// reversible uses are tracked separately and manual calibrations are not observations.
     var redeemableDrops: (official: String?, use: String?) {
-        guard family == .pointsMilesAccount, totalPositiveRedeemableExpiryMinorUnits > 0,
-              let verifiedAt = airlineMetadata.redeemableVerifiedAt else { return (nil, nil) }
-        let verified = FieldClock.key(verifiedAt)
-        var previous: Int64?, official: String?, use: String?, checkpointSource: String?
+        guard family == .pointsMilesAccount, totalPositiveRedeemableExpiryMinorUnits > 0 else { return (nil, nil) }
+        let verified = FieldClock.key(airlineMetadata.redeemableVerifiedAt)
+        var officialBalance: Int64?
+        var official: String?
+        var use: String?
+        var checkpointSource: String?
         for entry in ledger.sorted(by: EntitlementLogEntry.chronological) where entry.deletedAt == nil && entry.unit == .miles {
             let key = FieldClock.key(entry.effectiveAt)
-            if entry.kind == .balanceCheckpoint, entry.origin == .airlineAPI || entry.origin == .official {
-                if key > verified, let previous, entry.deltaMinorUnits < previous { official = entry.effectiveAt }
-                previous = entry.deltaMinorUnits
+            switch entry.kind {
+            case .balanceCheckpoint where entry.origin == .airlineAPI || entry.origin == .official:
+                if key > verified, let running = officialBalance, entry.deltaMinorUnits < running {
+                    official = entry.effectiveAt
+                }
+                officialBalance = entry.deltaMinorUnits
                 checkpointSource = entry.sourceId
-            } else if entry.kind == .use, key >= verified, entry.deltaMinorUnits < 0,
-                      checkpointSource == nil || checkpointSource != entry.sourceId {
-                use = entry.effectiveAt
+            case .grant where entry.deltaMinorUnits > 0:
+                if checkpointSource == nil || checkpointSource != entry.sourceId {
+                    if let running = officialBalance {
+                        let (sum, overflow) = running.addingReportingOverflow(entry.deltaMinorUnits)
+                        officialBalance = overflow ? Int64.max : sum
+                    } else {
+                        officialBalance = entry.deltaMinorUnits
+                    }
+                }
+            case .use where entry.deltaMinorUnits < 0:
+                if key >= verified, checkpointSource == nil || checkpointSource != entry.sourceId {
+                    use = entry.effectiveAt
+                }
+            default:
+                break
             }
         }
         return (official, use)

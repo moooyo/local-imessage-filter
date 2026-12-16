@@ -196,6 +196,152 @@ struct ReceiptObservationTests {
         #expect(try wallet.fetchActiveEntitlements().compactMap(\.credentialCode) == ["X"])
     }
 
+    @Test func oneVerbCanCoverTwoPeriods() throws {
+        let (_, repo, wallet, offer, msg) = try seed("Winter 11月和12月均报名成功，分别新增20元和30元")
+        let plans = ["2026-11", period].flatMap { key in
+            [Plan(fact: signup(period: key), target: offer), Plan(fact: .init(src: "B1", category: .progress,
+                polarity: .confirmed, issuer: "Bank", campaignName: "Winter", summary: "Progress",
+                amount: key == period ? 30 : 20, unit: .cny, progressKind: .delta, period: key), target: offer)]
+        }
+        try read(Array(plans.prefix(2)), repo, msg)
+        try read(plans.reversed(), repo, msg)
+        let rows = try wallet.fetchParticipations().sorted { $0.periodKey < $1.periodKey }
+        #expect(rows.filter { $0.enrollmentState == .enrolled }.map(\.periodKey) == ["2026-11", period])
+        #expect(rows.flatMap(\.logs).compactMap { $0.value?.minorUnits } == [2000, 3000])
+    }
+
+    private func gift(_ offer: OfferRecord, code: String? = nil, count: Int = 1, date: String? = nil,
+                      key: String = "2026-12", quote: String? = nil, card: String? = nil) -> Plan {
+        .init(fact: .init(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "Bank", campaignName: "Winter",
+            summary: "Gift", quantity: count, amount: 10, unit: .cny, credentialCode: code, expiresAt: date,
+            period: key, cardLast4: card, rewardKind: .voucher, evidenceQuote: quote), target: offer)
+    }
+
+    @Test(arguments: [true, false]) func separateTermsDoNotOverwriteEachOther(_ grouped: Bool) throws {
+        let (_, repo, wallet, offer, msg) = try seed("Winter 已发放两张券，第一张12月21日到期，第二张12月31日到期")
+        if grouped { try read([gift(offer, count: 2)], repo, msg) }
+        let a = gift(offer, date: "2026-12-21", quote: "第一张12月21日到期")
+        let b = gift(offer, date: "2026-12-31", quote: "第二张12月31日到期")
+        try read([b, a], repo, msg)
+        try read([a], repo, msg)
+        #expect(try wallet.fetchActiveEntitlements().compactMap(\.expiresAt).sorted() == ["2026-12-21", "2026-12-31"])
+    }
+
+    @Test(arguments: [true, false]) func correctedOrIgnoredMonthSurvivesReanalysis(_ ignore: Bool) throws {
+        let (_, repo, wallet, offer, msg) = try seed("Winter 12月已发放一张券")
+        let invalid = gift(offer, key: "2026-13")
+        try read([invalid], repo, msg)
+        let pending = try #require(repo.fetchSourcesWithPendingFacts().first?.pendingFacts.first)
+        if ignore { _ = try repo.receipts.dismissCampaignFact(sourceId: msg.id, pending: pending) }
+        else { try repo.confirmPendingCampaignFact(sourceId: msg.id, pending: pending, offer: offer, periodKey: period) }
+        try read([gift(offer)], repo, msg)
+        try read([invalid], repo, msg)
+        #expect(try wallet.fetchActiveEntitlements().count == (ignore ? 0 : 1))
+        #expect(try repo.receiptFacts(for: .source(msg.id)).count == 1)
+    }
+
+    @Test func weakerObservationCannotRemoveReviewConstraints() throws {
+        let (_, repo, _, offer, msg) = try seed("Winter 11月尾号6789报名成功")
+        try read([.init(fact: signup("6789", period: "2026-11"), unresolved: [offer])], repo, msg)
+        try read([.init(fact: signup(period: "2026-11"), unresolved: [offer])], repo, msg)
+        let item = try #require(repo.fetchSourcesWithPendingFacts().first?.pendingFacts.first)
+        #expect(item.fact.cardLast4 == "6789")
+        #expect(throws: WriteConflict.stale("holding")) {
+            try repo.confirmPendingEnrollment(sourceId: msg.id, pending: item, offer: offer, periodKey: "2026-11")
+        }
+    }
+
+    @Test(arguments: [true, false]) func usedAnonymousUnitRequiresExplicitPairing(_ reverse: Bool) throws {
+        let (_, repo, wallet, offer, msg) = try seed("Winter 已发放两张券，券码AAA和BBB")
+        try read([gift(offer, count: 2)], repo, msg)
+        let first = try #require(wallet.fetchActiveEntitlements().first)
+        _ = try wallet.recordEntitlementUse(entitlementId: first.id, entry: .init(kind: .use, deltaMinorUnits: -100,
+            unit: .count, effectiveAt: time, origin: .manualIphone))
+        for code in (reverse ? ["BBB", "AAA"] : ["AAA", "BBB"]) { try read([gift(offer, code: code)], repo, msg) }
+        let units = try wallet.fetchActiveEntitlements()
+        #expect(units.count == 2 && units.allSatisfy { $0.credentialCode == nil && $0.rewardMetadata.pairing?.codes == ["AAA", "BBB"] })
+        #expect(try repo.fetchSourcesWithPendingFacts().isEmpty)
+        let available = try #require(units.first { $0.isRedeemableVoucher })
+        try wallet.pairVoucherCode("BBB", basedOn: available)
+        #expect(throws: WriteConflict.stale("credential")) { try wallet.pairVoucherCode("AAA", basedOn: available) }
+        try read([gift(offer, code: "AAA"), gift(offer, code: "BBB")], repo, msg)
+        let after = try wallet.fetchActiveEntitlements()
+        #expect(after.count == 2 && after.allSatisfy { $0.rewardMetadata.pairing == nil })
+        #expect(after.first { $0.id == first.id }?.credentialCode == "AAA")
+        let saved = try #require(after.first { $0.isRedeemableVoucher })
+        #expect(saved.credentialCode == "BBB")
+        let synced = SyncMergeRules.mergeEntitlement(local: saved, remote: available)
+        #expect(synced.credentialCode == "BBB" && synced.rewardMetadata.pairing == nil)
+    }
+
+    @Test func incomparableCredentialScopesDoNotAbortSiblings() throws {
+        let (_, repo, wallet, offer, msg) = try seed("Winter 已发放两张10元券，同码X和独立Y")
+        for card in ["1234", "6789"] {
+            try wallet.saveHolding(.init(id: card, kind: .card, institution: "Bank", name: card, last4: card))
+            _ = try wallet.grantEntitlements([.init(id: card, family: .voucherInstance, issuer: "Bank", title: "Winter",
+                valueDisplay: "10", credentialCode: "X", linkedHoldingIds: [card], state: .available)])
+        }
+        let plans = [gift(offer, code: "X"), gift(offer, code: "Y")]
+        try read(plans, repo, msg)
+        let pending = try #require(repo.fetchSourcesWithPendingFacts().first?.pendingFacts.first)
+        #expect(pending.candidateEntitlementIds.sorted() == ["1234", "6789"])
+        #expect(try wallet.fetchActiveEntitlements().compactMap(\.credentialCode).sorted() == ["X", "X", "Y"])
+        let chosen = try #require(try wallet.fetchEntitlement(id: "6789"))
+        try repo.confirmVoucherMatch(pending, basedOn: chosen)
+        #expect(throws: WriteConflict.stale("receipt")) { try repo.confirmVoucherMatch(pending, basedOn: chosen) }
+        try read(plans.reversed(), repo, msg)
+        #expect(try wallet.fetchActiveEntitlements().count == 3)
+        #expect(try repo.receiptFacts(for: .entitlement(chosen.id)).map(\.decision) == [.applied])
+        #expect(try repo.fetchSourcesWithPendingFacts().isEmpty)
+    }
+
+    @Test func sharedCodeCanBeSupplementedOnDistinctCards() throws {
+        let (_, repo, wallet, offer, msg) = try seed("Winter 尾号1234获赠10元券X，尾号6789获赠10元券X")
+        let cards = ["1234", "6789"]
+        for id in cards { try wallet.saveHolding(.init(id: id, kind: .card, institution: "Bank", name: id, last4: id)) }
+        try read(cards.map { gift(offer, card: $0) }, repo, msg)
+        try read(cards.reversed().map { gift(offer, code: "X", card: $0) }, repo, msg)
+        let grants = try wallet.fetchActiveEntitlements()
+        #expect(grants.compactMap(\.credentialCode) == ["X", "X"])
+        #expect(grants.flatMap(\.linkedHoldingIds).sorted() == cards)
+    }
+
+    @Test func correctionWithdrawsOnlyAffectedPosting() throws {
+        let (_, repo, wallet, offer, msg) = try seed("Winter 尾号6789 报名成功，新增40元，获赠10元券")
+        for id in ["1234", "6789"] { try wallet.saveHolding(.init(id: id, kind: .card, institution: "Bank", name: id, last4: id)) }
+        try wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: period, subjectHoldingId: "1234")
+        func actions(_ card: String?) -> [Plan] {
+            [.init(fact: signup(card), target: offer), gift(offer, card: card),
+             .init(fact: .init(src: "B1", category: .progress, polarity: .confirmed, issuer: "Bank", campaignName: "Winter",
+                 summary: "Delta", amount: 40, unit: .cny, progressKind: .delta, period: period, cardLast4: card), target: offer)]
+        }
+        try read(actions(nil), repo, msg)
+        let stale = try #require(wallet.fetchParticipations().first)
+        let id = try #require(wallet.fetchActiveEntitlements().first?.id)
+        try read(actions("6789"), repo, msg)
+        try read(actions(nil), repo, msg)
+        let old = try #require(wallet.fetchParticipations().first)
+        #expect(old.enrollmentState == .notEnrolled && old.logs.allSatisfy { $0.deletedAt != nil })
+        #expect(old.userFieldTimestamps["enrollment_state"] == nil)
+        #expect(SyncMergeRules.mergeParticipation(local: stale, remote: old).enrollmentState == .notEnrolled)
+        let pending = try #require(repo.fetchSourcesWithPendingFacts().first?.pendingFacts)
+        #expect(pending.count == 3 && pending.allSatisfy { $0.fact.cardLast4 == "6789" })
+        for item in pending {
+            let base = try wallet.fetchParticipation(offerId: offer.id, periodKey: period, subjectHoldingId: "6789")
+            if item.fact.category == .enrollment {
+                try repo.confirmPendingEnrollment(sourceId: msg.id, pending: item, offer: offer, periodKey: period, holdingID: "6789", basedOn: base)
+            } else {
+                try repo.confirmPendingCampaignFact(sourceId: msg.id, pending: item, offer: offer, periodKey: period, holdingID: "6789", basedOn: base)
+            }
+        }
+        try read(actions("6789"), repo, msg)
+        let parts = try wallet.fetchParticipations()
+        #expect(parts.filter { $0.enrollmentState == .enrolled }.map(\.subjectHoldingId) == ["6789"])
+        #expect(parts.flatMap(\.logs).filter { $0.deletedAt == nil }.count == 1)
+        let grants = try wallet.fetchActiveEntitlements()
+        #expect(grants.map(\.id) == [id] && grants.first?.linkedHoldingIds == ["6789"])
+    }
+
     @Test func ambiguousAchievementNeverSeedsAnotherCampaign() throws {
         let (db, repo, wallet, a, msg) = try seed("1111 已报名 Winter；2222 已报名 Winter；已达标")
         let offers = OfferRepository(container: db)

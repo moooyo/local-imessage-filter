@@ -142,4 +142,73 @@ struct DiscoverySplitRevisionPipelineTests {
         #expect(enriched.path == "掌上生活App搜索年底返现报名")
         #expect(FitEvaluator.evaluate(offer: enriched, holdings: [cmbDebit], catalogInitialized: true) == .pending)
     }
+
+    @Test("#23 E2E: PipelineOrchestrator delayed poster updates arbitrary draft title and category without placeholder heuristics")
+    func pipelineDelayedPosterUpdatesDraftTitleAndCategory() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let container = try DatabaseContainer(databaseURL: dir.appendingPathComponent("library.sqlite"))
+        let offerRepo = OfferRepository(container: container)
+        let sourceRepo = SourceRepository(container: container)
+        let attachStore = try AttachmentStore(libraryRoot: dir.appendingPathComponent("attachments", isDirectory: true))
+        let transport = ScriptedTransport()
+        let pipeline = PipelineOrchestrator(
+            offerRepository: offerRepo,
+            sourceRepository: sourceRepo,
+            attachmentStore: attachStore,
+            transport: transport
+        )
+
+        let t1 = "2026-12-10T10:00:00.000Z"
+        let t2 = "2026-12-10T10:05:00.000Z"
+
+        let savedSrc1 = try sourceRepo.captureSource(
+            SourceRecord(
+                id: "src-wx-23", kind: .wxGroup, streamKey: "wx:g1", upstreamId: "wx-23",
+                senderId: "alice", revision: 1, receivedAt: t1, discoverStatus: .pending, factStatus: .done,
+                attachmentRetryAttempts: 1, rawText: "转发招行活动海报"
+            ),
+            now: t1
+        )
+        transport.enqueue(schema: "discover_offers", json: """
+        [{
+          "issuer": "招商银行",
+          "title": "招行活动海报",
+          "benefit": "详见附件海报图片，具体金额待加载",
+          "category": "task_campaign",
+          "audience": "all"
+        }]
+        """)
+        transport.enqueue(schema: "fit_predicate", json: #"{"clauses":[],"exclusions":[],"hasUnmodeledCondition":false}"#)
+
+        let out1 = try await pipeline.processSource(savedSrc1)
+        let offerId = try #require(out1.discoveredOfferIds.first)
+
+        let posterRef = try attachStore.store(data: makeMinimalPNG(), ext: "png", role: .poster, sourceId: savedSrc1.id)
+        let refreshed = try sourceRepo.updateAttachmentRetry(
+            sourceId: savedSrc1.id, materializedHashes: [posterRef.filename], stillMissing: false, now: t2
+        )
+
+        transport.enqueue(schema: "discover_offers", json: """
+        [{
+          "issuer": "招商银行",
+          "title": "招商银行周五满100返20",
+          "benefit": "每周五消费满100返20元刷卡金",
+          "category": "direct_discount",
+          "audience": "all"
+        }]
+        """)
+        transport.enqueue(schema: "match_enum", json: #"{"match":"A"}"#)
+        transport.enqueue(schema: "fit_predicate", json: #"{"clauses":[],"exclusions":[],"hasUnmodeledCondition":false}"#)
+
+        let out2 = try await pipeline.processSource(refreshed)
+        #expect(out2.mergedIntoOfferIds == [offerId])
+
+        let updated = try #require(try offerRepo.fetchOffer(id: offerId))
+        #expect(updated.title == "招商银行周五满100返20")
+        #expect(updated.benefit == "每周五消费满100返20元刷卡金")
+        #expect(updated.category == .directDiscount)
+        #expect(updated.attachments.count == 1)
+    }
 }

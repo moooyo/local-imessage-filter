@@ -10,9 +10,22 @@ extension FactReadItem {
               amount: amount ?? other.amount, unit: unit ?? other.unit,
               progressKind: progressKind ?? other.progressKind, cutoffDate: cutoffDate ?? other.cutoffDate,
               credentialCode: credentialCode ?? other.credentialCode, expiresAt: expiresAt ?? other.expiresAt,
-              period: period ?? other.period, cardLast4: cardLast4 ?? other.cardLast4,
+              period: usablePeriod ?? other.usablePeriod ?? period ?? other.period, cardLast4: cardLast4 ?? other.cardLast4,
               rewardKind: rewardKind ?? other.rewardKind, payoutDeadline: payoutDeadline ?? other.payoutDeadline,
               evidenceQuote: evidenceQuote ?? other.evidenceQuote)
+    }
+
+    private var usablePeriod: String? {
+        guard let key = period?.trimmingCharacters(in: .whitespacesAndNewlines),
+              key == "one_time" || CalendarPlanner.periodBounds(for: key) != nil else { return nil }
+        return key
+    }
+
+    private static func mentions(_ key: String, in text: String) -> Bool {
+        if text.contains(key) { return true }
+        guard let day = CalendarPlanner.periodBounds(for: key)?.start else { return false }
+        let date = key.count == 7 ? "月" : "月0?\(day.day)日"
+        return text.range(of: "(?<![0-9])0?\(day.month)" + date, options: .regularExpression) != nil
     }
 
     /// Compare independent evidence, not model phrasing. An issuer's description of an
@@ -32,9 +45,13 @@ extension FactReadItem {
            let second = text.range(of: observation.campaign, options: .caseInsensitive), !first.overlaps(second) { return false }
         if let progressKind, let kind = other.progressKind, progressKind != kind { return false }
         if let rewardKind, let kind = other.rewardKind, rewardKind != kind { return false }
+        let text = observation.block?.text ?? observation.source.rawText
+        if let prior = usablePeriod, let next = other.usablePeriod, prior != next,
+           Self.mentions(prior, in: text), Self.mentions(next, in: text) { return false }
         if category != .progress && category != .enrollment && category != .achievement {
             if let amount, let value = other.amount, abs(amount) != abs(value) { return false }
-            if let period, let key = observation.period, period.trimmingCharacters(in: .whitespacesAndNewlines) != key { return false }
+            if let old = expiresAt, let new = observation.expiry, old != new,
+               Self.mentions(old, in: text), Self.mentions(new, in: text) { return false }
         }
         return true
     }
@@ -45,8 +62,10 @@ extension SourceRepository {
         var plan: FactPlan
         var evidence: EvidenceGuard.ResolvedFact
         var previous: ReceiptFact?
+        var conflictingValue = false
 
         mutating func combine(_ other: FactPlan) {
+            if let a = plan.fact.amount, let b = other.fact.amount, abs(a) != abs(b) { conflictingValue = true }
             let fact = plan.fact.fillingMissing(from: other.fact)
             let targets = [plan.target, other.target].compactMap { $0 }
             if plan.unresolved.isEmpty, other.unresolved.isEmpty, let owner = targets.first,
@@ -64,17 +83,19 @@ extension SourceRepository {
 
     /// Combine duplicate proposals before looking up prior decisions. Distinct codes occupy
     /// separate units of the same issuance, not additional units on top of its stated count.
-    static func observations(_ plans: [FactPlan], source: SourceRecord, in db: Database) throws -> [Observation] {
+    static func observations(_ plans: [FactPlan], source: SourceRecord, now: String, in db: Database) throws -> [Observation] {
         guard !plans.isEmpty else { return [] }
         let stored = try ReceiptFact.filter(Column("source_id") == source.id).order(Column("id")).fetchAll(db)
         var result: [Observation] = []
+        var byCode: [String: [Int]] = [:]
         let inputs = plans.map { ($0, EvidenceGuard.ResolvedFact($0.fact, source: source)) }
-            .sorted { ($0.1.code == nil ? 1 : 0, $0.1.key) < ($1.1.code == nil ? 1 : 0, $1.1.key) }
+            .sorted { (priority($0.1), $0.1.key) < (priority($1.1), $1.1.key) }
         for (plan, input) in inputs {
             guard input.item.polarity != .negatedOrFailed, input.hasValidQuote else { continue }
             let batch = input.item.category == .awardDelivered && input.reward != .cashCredit && input.code == nil
             let count = batch ? max(1, input.item.quantity ?? 1) : 1
-            let slots = result.indices.filter { i in
+            let indices = input.code.map { byCode[$0, default: []] } ?? Array(result.indices)
+            let slots = indices.filter { i in
                 let old = result[i]
                 return old.plan.fact.polarity == plan.fact.polarity
                     && (old.evidence.campaign == input.campaign || (plan.target != nil && plan.target?.id == old.plan.target?.id))
@@ -87,13 +108,17 @@ extension SourceRepository {
             for index in slots.count..<count {
                 var evidence = count > 1 ? EvidenceGuard.ResolvedFact(unit, source: source) : input
                 if index > 0 { evidence.key += ":unit:\(index)" }
+                if let code = input.code { byCode[code, default: []].append(result.count) }
                 result.append(Observation(plan: proposal, evidence: evidence))
             }
         }
         // Reserve exact identities for the entire batch first. A renamed sibling cannot
         // consume a dismissed row before that row's own observation is visited.
         var remaining = Dictionary(uniqueKeysWithValues: stored.map { ($0.id, $0) })
-        for i in result.indices { result[i].previous = remaining.removeValue(forKey: result[i].evidence.key) }
+        for i in result.indices where result[i].evidence.code != nil || result[i].plan.fact.category != .awardDelivered {
+            result[i].previous = remaining.removeValue(forKey: result[i].evidence.key)
+        }
+        var deferred = Set<Int>()
         for i in result.indices where result[i].previous == nil && !remaining.isEmpty {
             let evidence = result[i].evidence, target = result[i].plan.target?.id
             let candidates = remaining.values.filter { $0.review.fact.matches(evidence, offset: $0.evidenceOffset) }
@@ -102,11 +127,60 @@ extension SourceRepository {
                 return row.offerID == target || row.review.candidateOfferIds.contains(target)
             }
             let compatible = scoped.isEmpty ? candidates : scoped
-            if let match = compatible.min(by: { $0.id < $1.id }) {
-                result[i].previous = remaining.removeValue(forKey: match.id)
-                result[i].evidence.key = match.id
+            guard !compatible.isEmpty else { continue }
+            let match: ReceiptFact?
+            if compatible.count == 1 { match = compatible[0] }
+            else if let code = evidence.code {
+                match = try matchVoucher(code, among: compatible, now: now, in: db)
+            } else {
+                let precise = compatible.filter { $0.evidenceOffset == evidence.offset && $0.review.fact.expiresAt == evidence.expiry }
+                if let exact = compatible.first(where: { $0.id == evidence.key }) { match = exact }
+                else if precise.count == 1 { match = precise[0] }
+                else if compatible.allSatisfy({ $0.review.fact == compatible[0].review.fact && $0.decision == compatible[0].decision &&
+                    $0.review.selections == compatible[0].review.selections && $0.holdingID == compatible[0].holdingID &&
+                    $0.periodKey == compatible[0].periodKey && $0.offerID == compatible[0].offerID }) {
+                    match = compatible.min { $0.id < $1.id }
+                } else { match = nil }
             }
+            guard let match else { deferred.insert(i); continue }
+            result[i].previous = remaining.removeValue(forKey: match.id)
+            result[i].evidence.key = match.id
         }
-        return result.filter { $0.plan.fact.category == .enrollment } + result.filter { $0.plan.fact.category != .enrollment }
+        let resolved = result.indices.filter { !deferred.contains($0) }.map { result[$0] }
+        return resolved.filter { $0.plan.fact.category == .enrollment } + resolved.filter { $0.plan.fact.category != .enrollment }
+    }
+
+    private static func priority(_ evidence: EvidenceGuard.ResolvedFact) -> Int {
+        if evidence.code != nil { return 0 }
+        return evidence.offset != nil || evidence.expiry != nil ? 1 : 2
+    }
+
+    /// A quantity establishes inventory, not which of the anonymous units was consumed.
+    private static func matchVoucher(_ code: String, among facts: [ReceiptFact], now: String, in db: Database) throws -> ReceiptFact? {
+        let ids = facts.flatMap(\.entitlementIDs).sorted()
+        let rows = try EntitlementRecord.fetchAll(db, keys: ids)
+        if let assigned = rows.first(where: { $0.credentialCode == code }) {
+            return facts.first { $0.entitlementIDs.contains(assigned.id) }
+        }
+        let unassigned = rows.filter { $0.credentialCode == nil && $0.deletedAt == nil }
+        let options = facts.filter { fact in fact.entitlementIDs.isEmpty || unassigned.contains { fact.entitlementIDs.contains($0.id) } }
+        guard let first = options.first else { return nil }
+        let equivalent = options.allSatisfy { $0.decision == first.decision && $0.offerID == first.offerID &&
+            $0.periodKey == first.periodKey && $0.holdingID == first.holdingID && $0.review.fact == first.review.fact &&
+            $0.review.selections == first.review.selections } && unassigned.allSatisfy {
+                $0.state == unassigned.first?.state && $0.expiresAt == unassigned.first?.expiresAt &&
+                $0.logs == unassigned.first?.logs && $0.rewardMetadata.pairing == nil
+            }
+        if equivalent { return options.min { $0.id < $1.id } }
+        let candidates = Set(unassigned.flatMap { $0.rewardMetadata.pairing?.codes ?? [] } + [code]).sorted()
+        let group = RewardMetadata.VoucherPairing(entitlementIDs: unassigned.map(\.id).sorted(), codes: candidates)
+        for var row in unassigned where row.rewardMetadata.pairing != group {
+            row.rewardMetadata.pairing = group
+            row.systemUpdatedAt = FieldClock.next(now, after: row.systemUpdatedAt)
+            row.syncDirty = true
+            row.localRevision += 1
+            try row.update(db)
+        }
+        return nil
     }
 }

@@ -153,6 +153,7 @@ public enum WorkspaceWriteError: Error, LocalizedError, Equatable, Sendable {
 public enum ReceiptTargetKind: Hashable, Sendable {
     case campaignCandidates(offerIds: [String])
     case sharedPoolUsage(quantity: ScaledQuantity)
+    case sharedPoolBalanceCheckpoint(balance: ScaledQuantity)
 }
 
 /// Mac-only pending receipt projection backed by `DealRadarCore.PendingFactItem`.
@@ -181,7 +182,8 @@ public struct SyntheticPendingReceipt: Identifiable, Hashable, Sendable {
 }
 
 public enum ReceiptConfirmationChoice: Hashable, Sendable {
-    case bindOffer(offerId: String, period: String? = nil, holdingID: String? = nil, slot: String? = nil)
+    case bindOffer(offerId: String, period: String? = nil, holdingID: String? = nil, slot: String? = nil, verifiedCycle: EnrollmentCycle? = nil)
+    case matchVoucher(entitlementId: String)
     case applySharedPoolUsage(entitlementId: String)
     case ignore
 }
@@ -386,6 +388,7 @@ public protocol RewardsWorkspaceContract: AnyObject {
     func deductSharedPool(entitlementId: String, minorUnits: Int64) throws -> TargetedUndoToken
     @discardableResult
     func markVoucherUsed(entitlementId: String) throws -> TargetedUndoToken
+    func pairVoucherCode(_ code: String, basedOn voucher: EntitlementRecord) throws
     @discardableResult
     func confirmReceipt(receiptId: String, choice: ReceiptConfirmationChoice) throws -> TargetedUndoToken?
     @discardableResult

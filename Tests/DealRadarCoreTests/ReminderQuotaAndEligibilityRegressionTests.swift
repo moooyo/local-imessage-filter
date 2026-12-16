@@ -659,4 +659,154 @@ struct ReminderQuotaAndEligibilityRegressionTests {
             holdings: [otherBankHolding], profile: profile, device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH
         ).isEmpty)
     }
+
+    // MARK: - Audit #20 + Decision 3A: Unbound Personal Reminders Are Memos, Never Mark Business Complete
+
+    @Test("Audit #20 / 3A: unbound personal reminders are editable/closable memos, never mark business complete even with open quota, while bound reminders and real occurrences still work")
+    func testUnboundPersonalReminderMemoSemanticsAndNoCrossWeekResurrection() throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: db)
+        let walletRepo = WalletRepository(container: db)
+
+        let rules = OfferPlanningRules(
+            periodQuota: PeriodQuota(count: 1, period: .weekly),
+            dropSchedule: DropSchedule(cadence: .weekly, hour: 10, minute: 0, timezone: "Asia/Shanghai", weekdays: [5])
+        )
+        let offer = try offerRepo.insertOffer(OfferRecord(
+            id: "offer-audit20-weekly",
+            issuer: "CMB",
+            title: "Weekly Friday Drop",
+            benefit: "CNY 10",
+            category: .directDiscount,
+            deadline: "2026-04-30",
+            planningRules: rules,
+            createdAt: "2026-04-01T00:00:00Z",
+            aiUpdatedAt: "2026-04-01T00:00:00Z"
+        ))
+
+        let base = try walletRepo.enableTrackingAndReminders(
+            offerId: offer.id, periodKey: "2026-04", reminderLevel: .normal, now: "2026-04-01T00:00:00Z"
+        )
+        let prW1 = PersonalReminderTime(
+            id: "pr-w1",
+            fireAt: "2026-04-03T01:00:00Z", // Fri Apr 3 09:00+08:00 (not matching 09:50 rule -> unbound)
+            timeZone: "Asia/Shanghai",
+            label: "Friday memo",
+            target: nil,
+            updatedAt: "2026-04-01T01:00:00Z"
+        )
+        let saved = try walletRepo.savePersonalReminder(prW1, basedOn: base, now: "2026-04-01T01:00:00Z")
+        let storedW1 = try #require(saved.personalReminders.first { $0.id == "pr-w1" })
+        #expect(storedW1.target == nil)
+        #expect(!storedW1.isBoundToOccurrence)
+
+        let occW1 = OccurrenceIdentity(
+            participationID: saved.id, offerID: offer.id, periodKey: "2026-04",
+            kind: .personalReminder, slotKey: "pr-w1"
+        )
+
+        // Decision 3A: Even before Week 1 quota is exhausted, an unbound reminder cannot directly mark business .enrolled.
+        #expect(throws: WriteConflict.stale(occW1.stateKey)) {
+            try walletRepo.changeOccurrence(occW1, to: .enrolled, basedOn: saved, now: "2026-04-03T01:05:00Z")
+        }
+
+        // Exhaust Week 1 quota on Apr 3.
+        let exhausted = try walletRepo.recordPeriodQuotaUse(
+            offerId: offer.id,
+            periodKey: "2026-04",
+            occurredOn: CivilDate(year: 2026, month: 4, day: 3),
+            now: "2026-04-03T01:10:00Z"
+        )
+
+        // Both Week 1 (exhausted) and Week 2 (new quota) reject .enrolled on the old unbound reminder.
+        #expect(throws: WriteConflict.stale(occW1.stateKey)) {
+            try walletRepo.changeOccurrence(occW1, to: .enrolled, basedOn: exhausted, now: "2026-04-03T01:30:00Z")
+        }
+        #expect(throws: WriteConflict.stale(occW1.stateKey)) {
+            try walletRepo.changeOccurrence(occW1, to: .enrolled, basedOn: exhausted, now: "2026-04-10T01:30:00Z")
+        }
+
+        // Planner target-open check evaluates the reminder's own fire date (Week 1), never borrowing Week 2 quota.
+        let quotaIndex = CalendarPlanner.makeQuotaIndex(offers: [offer], participations: [exhausted])
+        let apr3Fire = try iso("2026-04-03T01:00:00Z")
+        let apr10Now = try iso("2026-04-10T01:30:00Z")
+        let periodOcc = CalendarPlanner.expandParticipationOccurrences(
+            offer: offer, participation: exhausted, holdings: [], profile: UserProfileRecord(),
+            anchorDates: [apr10Now, apr3Fire], localTimeZone: tzSH, quotaIndex: quotaIndex
+        )
+        #expect(!CalendarPlanner.isPersonalReminderTargetOpen(
+            storedW1, offer: offer, participation: exhausted,
+            rawFire: apr3Fire, finalFire: apr3Fire, at: apr10Now,
+            periodOccurrences: periodOcc, profile: UserProfileRecord(),
+            localTimeZone: tzSH, quotaIndex: quotaIndex
+        ))
+
+        // Decision 3A: Unbound memo is closable (.skipped), undoable (.notEnrolled), and editable/disableable via savePersonalReminder.
+        let closedMemo = try walletRepo.changeOccurrence(occW1, to: .skipped, basedOn: exhausted, now: "2026-04-03T01:30:00Z")
+        #expect(closedMemo.occurrenceState(for: occW1)?.status == .skipped)
+        let reopenedMemo = try walletRepo.changeOccurrence(occW1, to: .notEnrolled, basedOn: closedMemo, now: "2026-04-03T01:35:00Z")
+        #expect(reopenedMemo.occurrenceState(for: occW1)?.status == .notEnrolled)
+
+        var editedPR = try #require(reopenedMemo.personalReminders.first { $0.id == "pr-w1" })
+        editedPR.label = "Moved to next week"
+        editedPR.fireAt = "2026-04-10T01:00:00Z"
+        let rescheduled = try walletRepo.savePersonalReminder(editedPR, basedOn: reopenedMemo, now: "2026-04-03T01:40:00Z")
+        #expect(rescheduled.personalReminders.first { $0.id == "pr-w1" }?.label == "Moved to next week")
+
+        var disabledPR = try #require(rescheduled.personalReminders.first { $0.id == "pr-w1" })
+        disabledPR.enabled = false
+        let afterDisable = try walletRepo.savePersonalReminder(disabledPR, basedOn: rescheduled, now: "2026-04-03T01:45:00Z")
+        #expect(afterDisable.personalReminders.first { $0.id == "pr-w1" }?.enabled == false)
+
+        // Explicit .independentMemo also rejects .enrolled while allowing .skipped.
+        let memoSaved = try walletRepo.savePersonalReminder(
+            PersonalReminderTime(
+                id: "pr-explicit-memo",
+                fireAt: "2026-04-10T01:00:00Z",
+                timeZone: "Asia/Shanghai",
+                label: "Explicit memo",
+                target: .independentMemo
+            ),
+            basedOn: afterDisable,
+            now: "2026-04-03T01:50:00Z"
+        )
+        let explicitMemoOcc = OccurrenceIdentity(
+            participationID: memoSaved.id, offerID: offer.id, periodKey: "2026-04",
+            kind: .personalReminder, slotKey: "pr-explicit-memo"
+        )
+        #expect(throws: WriteConflict.stale(explicitMemoOcc.stateKey)) {
+            try walletRepo.changeOccurrence(explicitMemoOcc, to: .enrolled, basedOn: memoSaved, now: "2026-04-10T01:05:00Z")
+        }
+        let explicitMemoClosed = try walletRepo.changeOccurrence(explicitMemoOcc, to: .skipped, basedOn: memoSaved, now: "2026-04-10T01:05:00Z")
+        #expect(explicitMemoClosed.occurrenceState(for: explicitMemoOcc)?.status == .skipped)
+
+        // Bound personal reminder AND selecting the real occurrence in Week 2 both still work!
+        let week2Drop = OccurrenceIdentity(
+            participationID: explicitMemoClosed.id, offerID: offer.id, periodKey: "2026-04",
+            kind: .timedDrop, slotKey: "2026-04-10@10:00"
+        )
+        let boundSaved = try walletRepo.savePersonalReminder(
+            PersonalReminderTime(
+                id: "pr-w2-bound",
+                fireAt: "2026-04-10T01:30:00Z",
+                timeZone: "Asia/Shanghai",
+                label: "Week 2 drop",
+                target: .occurrence(week2Drop)
+            ),
+            basedOn: explicitMemoClosed,
+            now: "2026-04-03T02:00:00Z"
+        )
+        #expect(boundSaved.personalReminders.first { $0.id == "pr-w2-bound" }?.isBoundToOccurrence == true)
+        let boundOcc = OccurrenceIdentity(
+            participationID: boundSaved.id, offerID: offer.id, periodKey: "2026-04",
+            kind: .personalReminder, slotKey: "pr-w2-bound"
+        )
+        let boundDone = try walletRepo.changeOccurrence(boundOcc, to: .enrolled, basedOn: boundSaved, now: "2026-04-10T01:35:00Z")
+        #expect(boundDone.occurrenceState(for: boundOcc)?.status == .enrolled)
+        let boundUndone = try walletRepo.changeOccurrence(boundOcc, to: .notEnrolled, basedOn: boundDone, now: "2026-04-10T01:36:00Z")
+        #expect(boundUndone.occurrenceState(for: boundOcc)?.status == .notEnrolled)
+
+        let realDone = try walletRepo.changeOccurrence(week2Drop, to: .enrolled, basedOn: boundUndone, now: "2026-04-10T01:40:00Z")
+        #expect(realDone.occurrenceState(for: week2Drop)?.status == .enrolled)
+    }
 }

@@ -124,37 +124,56 @@ public final class WalletRepository: Sendable {
     }
 
     /// Remove relationships, never the owned balance or the immutable participation scope.
-    static func unlinkDeletedHolding(_ id: String, in db: Database, now: String) throws {
+    static func unlinkDeletedHolding(
+        _ id: String,
+        in db: Database,
+        now: String,
+        fromRemoteDelete: Bool = false
+    ) throws {
         let affected = try EntitlementRecord.fetchAll(db, sql: """
             SELECT * FROM entitlements WHERE EXISTS (
                 SELECT 1 FROM json_each(linked_holding_ids_json) WHERE value = ?
             )
             """, arguments: [id])
         for var item in affected {
-            try persistMembership(&item, holdingId: id, linked: false, in: db, now: now)
+            try persistMembership(&item, holdingId: id, linked: false, fromRemoteDelete: fromRemoteDelete, in: db, now: now)
         }
     }
 
     private static func persistMembership(
-        _ item: inout EntitlementRecord, holdingId: String, linked: Bool, in db: Database, now: String
+        _ item: inout EntitlementRecord,
+        holdingId: String,
+        linked: Bool,
+        fromRemoteDelete: Bool = false,
+        in db: Database,
+        now: String
     ) throws {
         var members = Set(item.linkedHoldingIds)
         guard linked || members.contains(holdingId) else { return }
         if linked { members.insert(holdingId) } else { members.remove(holdingId) }
         let key = "link:" + holdingId
         item.linkedHoldingIds = members.sorted()
-        item.userFieldTimestamps[key] = FieldClock.next(now, after: item.userFieldTimestamps[key])
+        if fromRemoteDelete {
+            // Preserve the historical link marker without fabricating a receive-side user clock.
+            item.userFieldTimestamps[key] = item.userFieldTimestamps[key] ?? item.createdAt
+        } else {
+            item.userFieldTimestamps[key] = FieldClock.next(now, after: item.userFieldTimestamps[key])
+        }
         if item.family == .allowancePool {
             item.allowancePoolEligibility = .limitedToLinkedHoldings
-            item.userFieldTimestamps["allowance_eligibility"] = FieldClock.next(
-                now,
-                after: FieldClock.latest(
-                    item.userFieldTimestamps["allowance_eligibility"],
-                    item.userFieldTimestamps[key]
+            if linked {
+                item.userFieldTimestamps["allowance_eligibility"] = FieldClock.next(
+                    now,
+                    after: FieldClock.latest(
+                        item.userFieldTimestamps["allowance_eligibility"],
+                        item.userFieldTimestamps[key]
+                    )
                 )
-            )
+            }
         }
-        item.syncDirty = true
+        if !fromRemoteDelete {
+            item.syncDirty = true
+        }
         item.localRevision += 1
         try item.update(db)
     }
@@ -223,14 +242,7 @@ public final class WalletRepository: Sendable {
                 FieldClock.latest(offer.effectiveTrackingStoppedAt, offer.effectiveTrackingJoinedAt),
                 offer.userFieldTimestamps["tracked_at"]
             )
-            let latestPlanClock = plans.reduce(nil as String?) { acc, rec in
-                let ts = rec.userFieldTimestamps
-                let recClock = FieldClock.latest(
-                    FieldClock.latest(ts["explicit_join"], ts["tracking_enabled"]),
-                    FieldClock.latest(ts["reminder_level"], ts["auto_tracked_at"])
-                )
-                return FieldClock.latest(acc, recClock)
-            }
+            let latestPlanClock = plans.compactMap(\.latestPlanClock).reduce(nil as String?, FieldClock.latest)
             let stopTS = FieldClock.next(now, after: FieldClock.latest(latestOfferClock, latestPlanClock))
             offer.applyCanonicalTrackingState(
                 joinedAt: offer.effectiveTrackingJoinedAt,
@@ -254,11 +266,18 @@ public final class WalletRepository: Sendable {
            FieldClock.key(childExplicitJoin) > FieldClock.key(stoppedAt) {
             return true
         }
-        if let resumedAt {
-            let childAutoTrack = rec.userFieldTimestamps["auto_tracked_at"]
-            let childManualTrack = rec.trackingEnabled ? rec.userFieldTimestamps["tracking_enabled"] : nil
-            if let postResumeTrack = FieldClock.latest(childAutoTrack, childManualTrack),
-               FieldClock.key(postResumeTrack) > FieldClock.key(resumedAt) {
+        guard rec.trackingEnabled else { return false }
+        let childAutoTrack = rec.userFieldTimestamps["auto_tracked_at"]
+        let childManualTrack = rec.userFieldTimestamps["tracking_enabled"]
+        if let postStopTrack = FieldClock.latest(childAutoTrack, childManualTrack),
+           FieldClock.key(postStopTrack) > FieldClock.key(stoppedAt) {
+            if let campaignJoin = rec.userFieldTimestamps["campaign_join_at"],
+               FieldClock.key(campaignJoin) > FieldClock.key(stoppedAt),
+               FieldClock.key(postStopTrack) >= FieldClock.key(campaignJoin) {
+                return true
+            }
+            if let resumedAt,
+               FieldClock.key(postStopTrack) > FieldClock.key(resumedAt) {
                 return true
             }
         }
@@ -268,17 +287,31 @@ public final class WalletRepository: Sendable {
     /// Reconciles campaign-level and period-level tracking across independently arriving
     /// offer and participation records so parent and children never enter a split-brain state.
     /// A strictly later explicit join resumes the campaign and only its chosen period; ties resolve to stop.
-    static func reconcileCampaignTracking(_ initialOffer: OfferRecord, in db: Database) throws {
+    static func reconcileCampaignTracking(
+        _ initialOffer: OfferRecord,
+        in db: Database,
+        isInbound: Bool = false
+    ) throws {
         var offer = initialOffer
         let plans = try ParticipationRecord.filter(Column("offer_id") == offer.id).fetchAll(db)
 
-        // A child's explicit_join may arrive before (or without) its updated parent OfferRecord.
+        // A child's explicit_join (or post-resume campaign_join_at carried on an active child)
+        // may arrive before (or without) its updated parent OfferRecord.
         // Only promote the earliest post-stop join when the campaign is not already actively
         // explicitly tracked, so later period additions never advance the resume boundary.
         let currentStoppedAt = offer.effectiveTrackingStoppedAt
         let earliestPostStopChildJoin = FieldClock.earliest(
-            plans.compactMap { $0.userFieldTimestamps["explicit_join"] }.filter { joinTS in
-                currentStoppedAt == nil || FieldClock.key(joinTS) > FieldClock.key(currentStoppedAt)
+            plans.compactMap { rec -> String? in
+                let join: String?
+                if let explicit = rec.userFieldTimestamps["explicit_join"] {
+                    join = explicit
+                } else if rec.trackingEnabled, let campaignJoin = rec.userFieldTimestamps["campaign_join_at"] {
+                    join = campaignJoin
+                } else {
+                    join = nil
+                }
+                guard let join else { return nil }
+                return (currentStoppedAt == nil || FieldClock.key(join) > FieldClock.key(currentStoppedAt)) ? join : nil
             }
         )
         if offer.campaignTrackingState.explicitJoin == nil, let promoteJoin = earliestPostStopChildJoin {
@@ -309,6 +342,17 @@ public final class WalletRepository: Sendable {
                 continue
             }
             let old = rec
+            let manualTrackTS = old.userFieldTimestamps["tracking_enabled"]
+            let inboundLacksStopDominance = isInbound
+                && manualTrackTS != nil
+                && FieldClock.key(manualTrackTS) > FieldClock.key(stoppedAt)
+            if inboundLacksStopDominance && old.userFieldTimestamps["campaign_join_at"] == nil {
+                // During inbound sync, a manual tracking write strictly newer than `stoppedAt`
+                // without a pre-stop `campaign_join_at` may belong to a post-resume parent/sibling
+                // that has not arrived yet; never overwrite it or echo back a forged stop at its
+                // own timestamp.
+                continue
+            }
             rec.trackingEnabled = false
             rec.reminderLevel = .off
             if let date = ISO8601Timestamp.date(from: stoppedAt) {
@@ -323,7 +367,9 @@ public final class WalletRepository: Sendable {
             rec.userFieldTimestamps = ts
             guard old != rec else { continue }
             rec.localRevision += 1
-            rec.syncDirty = true
+            if !inboundLacksStopDominance {
+                rec.syncDirty = true
+            }
             try rec.update(db)
         }
     }
@@ -408,6 +454,7 @@ public final class WalletRepository: Sendable {
                 rec.setOccurrenceState(.enrolled, for: id, now: now)
             } else {
                 rec.enrollmentState = .enrolled
+                rec.userFieldTimestamps["enrollment_evidence"] = FieldClock.next(now, after: rec.userFieldTimestamps["enrollment_evidence"])
                 rec.aiUpdatedAt = FieldClock.latest(rec.aiUpdatedAt, now)
             }
             if rec.userFieldTimestamps["tracking_enabled"] == nil { rec.trackingEnabled = true }
@@ -473,39 +520,42 @@ public final class WalletRepository: Sendable {
                 if let cutoff, instant >= cutoff {
                     throw WriteConflict.stale(identity.stateKey)
                 }
-                guard let finalFire = CalendarPlanner.adjustOrdinaryReminderForQuietHours(
-                    fireDate: rawFire,
-                    deadline: cutoff,
-                    profile: profile,
-                    localTimeZone: prTZ
-                ) else {
+                let effectiveCurrent = current?.status ?? .notEnrolled
+                let validTransition = effectiveCurrent == .notEnrolled || (status == .notEnrolled && current != nil)
+                guard validTransition, pr.isBoundToOccurrence || status != .enrolled else {
                     throw WriteConflict.stale(identity.stateKey)
                 }
-                let periodOccurrences = CalendarPlanner.expandParticipationOccurrences(
-                    offer: offer,
-                    participation: rec,
-                    holdings: holdings,
-                    profile: profile,
-                    anchorDates: [instant, rawFire],
-                    localTimeZone: prTZ,
-                    quotaIndex: quotaIndex
-                )
-                let isTargetOpen = CalendarPlanner.isPersonalReminderTargetOpen(
-                    pr,
-                    offer: offer,
-                    participation: rec,
-                    rawFire: rawFire,
-                    finalFire: finalFire,
-                    at: instant,
-                    periodOccurrences: periodOccurrences,
-                    profile: profile,
-                    localTimeZone: prTZ,
-                    quotaIndex: quotaIndex
-                )
-                let effectiveCurrent = current?.status ?? .notEnrolled
-                guard isTargetOpen,
-                      effectiveCurrent == .notEnrolled || (status == .notEnrolled && current != nil) else {
-                    throw WriteConflict.stale(identity.stateKey)
+                if pr.isBoundToOccurrence {
+                    guard let finalFire = CalendarPlanner.adjustOrdinaryReminderForQuietHours(
+                        fireDate: rawFire,
+                        deadline: cutoff,
+                        profile: profile,
+                        localTimeZone: prTZ
+                    ) else {
+                        throw WriteConflict.stale(identity.stateKey)
+                    }
+                    let periodOccurrences = CalendarPlanner.expandParticipationOccurrences(
+                        offer: offer,
+                        participation: rec,
+                        holdings: holdings,
+                        profile: profile,
+                        anchorDates: [instant, rawFire],
+                        localTimeZone: prTZ,
+                        quotaIndex: quotaIndex
+                    )
+                    let isTargetOpen = CalendarPlanner.isPersonalReminderTargetOpen(
+                        pr,
+                        offer: offer,
+                        participation: rec,
+                        rawFire: rawFire,
+                        finalFire: finalFire,
+                        at: instant,
+                        periodOccurrences: periodOccurrences,
+                        profile: profile,
+                        localTimeZone: prTZ,
+                        quotaIndex: quotaIndex
+                    )
+                    guard isTargetOpen else { throw WriteConflict.stale(identity.stateKey) }
                 }
                 rec.setOccurrenceState(status, for: identity, now: FieldClock.next(now, after: current?.updatedAt))
                 rec.localRevision += 1
@@ -849,13 +899,20 @@ public final class WalletRepository: Sendable {
                     )
                     var recTS = rec.userFieldTimestamps
                     recTS["auto_tracked_at"] = FieldClock.next(now, after: prevRecAuto)
+                    if let campaignJoin = offer.campaignTrackingState.explicitJoin {
+                        recTS["campaign_join_at"] = FieldClock.latest(recTS["campaign_join_at"], campaignJoin)
+                    }
                     rec.userFieldTimestamps = recTS
-                } else if newlyTracked,
-                          let resumedAt = offer.effectiveTrackingJoinedAt,
-                          let currentTrackTS = rec.userFieldTimestamps["tracking_enabled"],
-                          FieldClock.key(currentTrackTS) <= FieldClock.key(resumedAt) {
+                } else if newlyTracked {
                     var recTS = rec.userFieldTimestamps
-                    recTS["tracking_enabled"] = FieldClock.next(now, after: resumedAt)
+                    if let resumedAt = offer.effectiveTrackingJoinedAt,
+                       let currentTrackTS = recTS["tracking_enabled"],
+                       FieldClock.key(currentTrackTS) <= FieldClock.key(resumedAt) {
+                        recTS["tracking_enabled"] = FieldClock.next(now, after: resumedAt)
+                    }
+                    if let campaignJoin = offer.campaignTrackingState.explicitJoin {
+                        recTS["campaign_join_at"] = FieldClock.latest(recTS["campaign_join_at"], campaignJoin)
+                    }
                     rec.userFieldTimestamps = recTS
                 }
                 if offer.effectiveTrackingJoinedAt == nil && (newlyTracked || offer.trackedAt == nil) {
@@ -900,6 +957,26 @@ public final class WalletRepository: Sendable {
         }
     }
 
+    enum CredentialMatch: Equatable, Sendable {
+        case none
+        case unique(EntitlementRecord)
+        case ambiguous([EntitlementRecord])
+    }
+
+    enum GrantOutcome: Equatable, Sendable {
+        case applied(EntitlementRecord)
+        case ambiguous([EntitlementRecord])
+    }
+
+    private struct CredentialEvidence: OptionSet {
+        let rawValue: Int
+        static let holding = Self(rawValue: 1 << 0)
+        static let participation = Self(rawValue: 1 << 1)
+        static let offer = Self(rawValue: 1 << 2)
+        static let period = Self(rawValue: 1 << 3)
+        static let amount = Self(rawValue: 1 << 4)
+    }
+
     /// Idempotent entitlement grant: AI grants share deterministic `origin_key` and UUIDv5 `id`
     /// so re-running analysis or late attachments never creates duplicate vouchers.
     @discardableResult
@@ -913,38 +990,136 @@ public final class WalletRepository: Sendable {
     static func grantEntitlements(
         _ records: [EntitlementRecord], in db: Database, now: String
     ) throws -> [EntitlementRecord] {
-        var result: [EntitlementRecord] = []
-        try LocalKVStore.queueAssets(records.flatMap(\.attachments), in: db, now: now)
+        try grantEntitlementsResolvingAmbiguity(records, in: db, now: now).map { outcome in
+            guard case .applied(let row) = outcome else { throw WriteConflict.stale("credential") }
+            return row
+        }
+    }
+
+    /// Grants entitlements one-by-one without rolling back the batch when a record hits an
+    /// ambiguous credential match; returns `.ambiguous(candidates)` for that slot while
+    /// persisting and reconciling all unambiguous grants.
+    static func grantEntitlementsResolvingAmbiguity(
+        _ records: [EntitlementRecord],
+        in db: Database,
+        now: String
+    ) throws -> [GrantOutcome] {
+        var outcomes: [GrantOutcome] = []
+        var appliedRows: [EntitlementRecord] = []
+        var appliedIndices: [Int] = []
+        outcomes.reserveCapacity(records.count)
+
         for raw in records {
             var rec = raw
             rec.canonicalIssuer = IssuerRegistry.canonicalName(for: rec.issuer)
             rec.credentialCode = nonEmpty(rec.credentialCode)
             rec.periodKey = nonEmpty(rec.periodKey)
-
             if let originKey = rec.originKey, !originKey.isEmpty {
                 rec.id = DeterministicUUID.entitlementID(originKey: originKey)
-                if var existing = try EntitlementRecord.fetchOne(db, key: rec.id)
-                    ?? EntitlementRecord.filter(Column("origin_key") == originKey).fetchOne(db) {
-                    try mergeGrantedEntitlement(&existing, from: rec, in: db, now: now)
-                    result.append(existing)
-                    continue
-                }
             }
-
-            if var existing = try findMatchingCredentialEntitlement(for: rec, in: db) {
-                try mergeGrantedEntitlement(&existing, from: rec, in: db, now: now)
-                result.append(existing)
-                continue
+            let outcome = try applySingleGrant(rec, in: db, now: now)
+            if case .applied(let saved) = outcome {
+                try LocalKVStore.queueAssets(rec.attachments, in: db, now: now)
+                appliedIndices.append(outcomes.count)
+                appliedRows.append(saved)
             }
-
-            rec.syncDirty = true
-            rec.localRevision = max(1, rec.localRevision)
-            try rec.insert(db)
-            result.append(rec)
+            outcomes.append(outcome)
         }
 
-        try reconcileRewardLifecycle(for: &result, in: db, now: now)
-        return result
+        if !appliedRows.isEmpty {
+            try reconcileRewardLifecycle(for: &appliedRows, in: db, now: now)
+            for (idx, row) in zip(appliedIndices, appliedRows) {
+                outcomes[idx] = .applied(row)
+            }
+        }
+        return outcomes
+    }
+
+    /// Checks whether assigning a late `credentialCode` from `incoming` onto `existing`
+    /// conflicts with another compatible voucher under the exact same scope rules as grant matching.
+    /// Returns `.none` when legal (e.g., different card or different amount sharing the same code).
+    static func lateCredentialMatch(
+        applying incoming: EntitlementRecord,
+        to existing: EntitlementRecord,
+        in db: Database
+    ) throws -> CredentialMatch {
+        guard existing.userFieldTimestamps["credential_code"] == nil,
+              nonEmpty(existing.credentialCode) == nil,
+              let code = nonEmpty(incoming.credentialCode) else {
+            return .none
+        }
+        var proposed = existing
+        proposed.canonicalIssuer = IssuerRegistry.canonicalName(for: existing.issuer)
+        proposed.credentialCode = code
+        fillMissingScopeFields(&proposed, from: incoming)
+        return try matchCredentialEntitlement(for: proposed, excludingId: existing.id, in: db)
+    }
+
+    private static func fillMissingScopeFields(_ target: inout EntitlementRecord, from incoming: EntitlementRecord) {
+        if target.linkedOfferId == nil { target.linkedOfferId = nonEmpty(incoming.linkedOfferId) }
+        if target.linkedParticipationId == nil { target.linkedParticipationId = nonEmpty(incoming.linkedParticipationId) }
+        if target.periodKey == nil { target.periodKey = nonEmpty(incoming.periodKey) }
+        if target.linkedHoldingIds.isEmpty, !incoming.linkedHoldingIds.isEmpty {
+            let hasHistoricalLinks = target.userFieldTimestamps.keys.contains { $0.hasPrefix("link:") }
+            let poolScopeLocked = target.family == .allowancePool
+                && (target.userFieldTimestamps["allowance_eligibility"] != nil
+                    || target.rewardMetadata.allowanceEligibility != nil)
+            if !hasHistoricalLinks && !poolScopeLocked {
+                let unblocked = incoming.linkedHoldingIds.compactMap(nonEmpty)
+                if !unblocked.isEmpty {
+                    target.linkedHoldingIds = Array(Set(unblocked)).sorted()
+                }
+            }
+        }
+        if target.family != .pointsMilesAccount {
+            var meta = target.rewardMetadata
+            let incMeta = incoming.rewardMetadata
+            if meta.rewardKind == nil { meta.rewardKind = incMeta.rewardKind }
+            if meta.amountMinorUnits == nil && meta.amountUnit == nil,
+               let minor = incMeta.amountMinorUnits, let unit = incMeta.amountUnit {
+                meta.amountMinorUnits = minor
+                meta.amountUnit = unit
+                if target.userFieldTimestamps["value_display"] == nil {
+                    target.valueDisplay = ScaledQuantity(minorUnits: minor, unit: unit).formattedString
+                }
+            }
+            target.rewardMetadata = meta
+        }
+    }
+
+    private static func applySingleGrant(
+        _ rec: EntitlementRecord,
+        in db: Database,
+        now: String
+    ) throws -> GrantOutcome {
+        if let originKey = rec.originKey, !originKey.isEmpty {
+            if var existing = try EntitlementRecord.fetchOne(db, key: rec.id)
+                ?? EntitlementRecord.filter(Column("origin_key") == originKey).fetchOne(db) {
+                switch try lateCredentialMatch(applying: rec, to: existing, in: db) {
+                case .none:
+                    try mergeGrantedEntitlement(&existing, from: rec, in: db, now: now)
+                    return .applied(existing)
+                case .unique(let conflict):
+                    return .ambiguous([existing, conflict].sorted { $0.id < $1.id })
+                case .ambiguous(let conflicts):
+                    return .ambiguous(([existing] + conflicts).sorted { $0.id < $1.id })
+                }
+            }
+        }
+
+        switch try matchCredentialEntitlement(for: rec, excludingId: nil, in: db) {
+        case .unique(var existing):
+            try mergeGrantedEntitlement(&existing, from: rec, in: db, now: now)
+            return .applied(existing)
+        case .ambiguous(let candidates):
+            return .ambiguous(candidates)
+        case .none:
+            var inserted = rec
+            inserted.syncDirty = true
+            inserted.localRevision = max(1, inserted.localRevision)
+            try inserted.insert(db)
+            return .applied(inserted)
+        }
     }
 
     private static func nonEmpty(_ raw: String?) -> String? {
@@ -963,6 +1138,9 @@ public final class WalletRepository: Sendable {
         let previousParticipationId = nonEmpty(existing.linkedParticipationId)
         existing.ledger = SyncMergeRules.mergeEntitlementLogs(existing.ledger, incoming.ledger)
         existing.reconcileVoucherState()
+        if existing.family == .pointsMilesAccount {
+            Self.reconcileAirlineCalibrationMetadata(&existing)
+        }
         existing.attachments = SyncMergeRules.mergeAttachments(existing.attachments, incoming.attachments)
         existing.sourceIds = Array(Set(existing.sourceIds + incoming.sourceIds)).sorted()
         if existing.userFieldTimestamps["expires_at"] == nil, existing.expiresAt == nil {
@@ -974,33 +1152,10 @@ public final class WalletRepository: Sendable {
         if existing.userFieldTimestamps["credential_code"] == nil, existing.credentialCode == nil {
             existing.credentialCode = incoming.credentialCode
         }
-        if existing.linkedOfferId == nil { existing.linkedOfferId = incoming.linkedOfferId }
-        if existing.linkedParticipationId == nil { existing.linkedParticipationId = incoming.linkedParticipationId }
-        if existing.periodKey == nil { existing.periodKey = incoming.periodKey }
-        if existing.linkedHoldingIds.isEmpty, !incoming.linkedHoldingIds.isEmpty {
-            let hasHistoricalLinks = existing.userFieldTimestamps.keys.contains { $0.hasPrefix("link:") }
-            let poolScopeLocked = existing.family == .allowancePool
-                && (existing.userFieldTimestamps["allowance_eligibility"] != nil
-                    || existing.rewardMetadata.allowanceEligibility != nil)
-            if !hasHistoricalLinks && !poolScopeLocked {
-                let unblocked = incoming.linkedHoldingIds.compactMap(nonEmpty)
-                if !unblocked.isEmpty {
-                    existing.linkedHoldingIds = Array(Set(unblocked)).sorted()
-                }
-            }
-        }
+        fillMissingScopeFields(&existing, from: incoming)
         if existing.family != .pointsMilesAccount {
             var meta = existing.rewardMetadata
             let incMeta = incoming.rewardMetadata
-            if meta.rewardKind == nil { meta.rewardKind = incMeta.rewardKind }
-            if meta.amountMinorUnits == nil && meta.amountUnit == nil,
-               let minor = incMeta.amountMinorUnits, let unit = incMeta.amountUnit {
-                meta.amountMinorUnits = minor
-                meta.amountUnit = unit
-                if existing.userFieldTimestamps["value_display"] == nil {
-                    existing.valueDisplay = ScaledQuantity(minorUnits: minor, unit: unit).formattedString
-                }
-            }
             if meta.estimatedPayoutDate == nil { meta.estimatedPayoutDate = incMeta.estimatedPayoutDate }
             if let incBy = incMeta.fulfilledByIds, !incBy.isEmpty {
                 meta.fulfilledByIds = Array(Set((meta.fulfilledByIds ?? []) + incBy)).sorted()
@@ -1019,23 +1174,37 @@ public final class WalletRepository: Sendable {
         }
     }
 
-    private static func findMatchingCredentialEntitlement(
-        for incoming: EntitlementRecord,
+    /// Resolves compatible credential-code voucher candidates using the unique strict evidence-superset rule.
+    /// Incomparable candidates (e.g., one matches only holding or offer while another matches only period)
+    /// return `.ambiguous` for review instead of ranking by field order.
+    static func matchCredentialEntitlement(
+        for raw: EntitlementRecord,
+        excludingId: String? = nil,
         in db: Database
-    ) throws -> EntitlementRecord? {
+    ) throws -> CredentialMatch {
+        var incoming = raw
+        incoming.canonicalIssuer = IssuerRegistry.canonicalName(for: incoming.issuer)
+        incoming.credentialCode = nonEmpty(incoming.credentialCode)
+        incoming.periodKey = nonEmpty(incoming.periodKey)
+
+        let allowedState = excludingId == nil
+            ? incoming.state == .available
+            : (incoming.state == .available || incoming.state == .used)
         guard incoming.family == .voucherInstance,
               !incoming.isCashCredit,
-              incoming.state == .available,
-              let code = incoming.credentialCode,
-              !code.isEmpty else {
-            return nil
+              allowedState,
+              let code = incoming.credentialCode else {
+            return .none
         }
 
         let incomingHoldings = try effectiveHoldings(for: incoming, in: db)
         let incomingMeta = incoming.rewardMetadata
         let incomingAmount = structuredAmount(incomingMeta)
+        let incomingOffer = nonEmpty(incoming.linkedOfferId)
+        let incomingPeriod = nonEmpty(incoming.periodKey)
+        let incomingPart = nonEmpty(incoming.linkedParticipationId)
 
-        let candidates: [(record: EntitlementRecord, holdings: Set<String>)] = try EntitlementRecord
+        let candidates: [(record: EntitlementRecord, evidence: CredentialEvidence)] = try EntitlementRecord
             .filter(
                 Column("canonical_issuer") == incoming.canonicalIssuer
                     && Column("family") == WalletFamily.voucherInstance.rawValue
@@ -1043,42 +1212,50 @@ public final class WalletRepository: Sendable {
             )
             .fetchAll(db)
             .compactMap { cand in
+                if let excludingId, cand.id == excludingId { return nil }
                 guard !cand.isCashCredit,
-                      scopeCompatible(cand.linkedOfferId, incoming.linkedOfferId),
-                      scopeCompatible(cand.periodKey, incoming.periodKey),
-                      scopeCompatible(cand.linkedParticipationId, incoming.linkedParticipationId) else {
+                      scopeCompatible(cand.linkedOfferId, incomingOffer),
+                      scopeCompatible(cand.periodKey, incomingPeriod),
+                      scopeCompatible(cand.linkedParticipationId, incomingPart) else {
                     return nil
                 }
                 let candHoldings = try effectiveHoldings(for: cand, in: db)
                 guard holdingsCompatible(candHoldings, incomingHoldings) else { return nil }
                 // Never swallow a card-scoped available voucher into an unscoped non-available (e.g. used) voucher.
-                if cand.state != .available, candHoldings.isEmpty, !incomingHoldings.isEmpty {
+                if (cand.state != .available && candHoldings.isEmpty && !incomingHoldings.isEmpty)
+                    || (incoming.state != .available && incomingHoldings.isEmpty && !candHoldings.isEmpty) {
                     return nil
                 }
                 let candMeta = cand.rewardMetadata
                 if let lhsKind = candMeta.rewardKind, let rhsKind = incomingMeta.rewardKind, lhsKind != rhsKind {
                     return nil
                 }
-                if let lhsAmount = structuredAmount(candMeta), let rhsAmount = incomingAmount, lhsAmount != rhsAmount {
+                let candAmount = structuredAmount(candMeta)
+                if let lhsAmount = candAmount, let rhsAmount = incomingAmount, lhsAmount != rhsAmount {
                     return nil
                 }
-                return (cand, candHoldings)
+                var evidence: CredentialEvidence = []
+                if !incomingHoldings.isEmpty && !candHoldings.isEmpty { evidence.insert(.holding) }
+                if incomingPart != nil && nonEmpty(cand.linkedParticipationId) != nil { evidence.insert(.participation) }
+                if incomingOffer != nil && nonEmpty(cand.linkedOfferId) != nil { evidence.insert(.offer) }
+                if incomingPeriod != nil && nonEmpty(cand.periodKey) != nil { evidence.insert(.period) }
+                if incomingAmount != nil && candAmount != nil { evidence.insert(.amount) }
+                return (cand, evidence)
             }
 
-        // An exact scope beats a wildcard, never break an ambiguity by insertion time.
         let active = candidates.filter { $0.record.deletedAt == nil }
-        var pool = active.isEmpty ? candidates : active
-        if pool.count > 1, !incomingHoldings.isEmpty {
-            let exact = pool.filter { !$0.holdings.isEmpty }
-            if !exact.isEmpty { pool = exact }
+        let pool = active.isEmpty ? candidates : active
+        guard !pool.isEmpty else { return .none }
+        if pool.count == 1 { return .unique(pool[0].record) }
+
+        // Select a candidate only when its matched evidence is a strict superset of every other candidate's.
+        let maximal = pool.filter { cand in
+            !pool.contains { other in other.evidence.isStrictSuperset(of: cand.evidence) }
         }
-        for key in [\EntitlementRecord.linkedParticipationId, \.linkedOfferId, \.periodKey]
-            where pool.count > 1 && nonEmpty(incoming[keyPath: key]) != nil {
-            let exact = pool.filter { nonEmpty($0.record[keyPath: key]) != nil }
-            if !exact.isEmpty { pool = exact }
+        if maximal.count == 1 {
+            return .unique(maximal[0].record)
         }
-        guard pool.count <= 1 else { throw WriteConflict.stale("credential") }
-        return pool.first?.record
+        return .ambiguous(maximal.map(\.record).sorted { $0.id < $1.id })
     }
 
     private static func scopeCompatible(_ lhs: String?, _ rhs: String?) -> Bool {
@@ -1377,6 +1554,37 @@ public final class WalletRepository: Sendable {
         }
     }
 
+    /// A user can identify a voucher from its detail without changing the usage ledger.
+    public func pairVoucherCode(_ code: String, basedOn base: EntitlementRecord,
+                                now: String = ISO8601Timestamp.string()) throws {
+        try db.write { db in
+            guard let group = base.rewardMetadata.pairing, group.codes.contains(code), group.entitlementIDs.contains(base.id)
+            else { throw WriteConflict.stale("credential") }
+            let rows = try EntitlementRecord.fetchAll(db, keys: group.entitlementIDs)
+            guard rows.count == group.entitlementIDs.count, rows.allSatisfy({
+                $0.deletedAt == nil && $0.family == .voucherInstance && $0.credentialCode == nil &&
+                $0.rewardMetadata.pairing == group && $0.issuanceBatchId == base.issuanceBatchId
+            }), rows.first(where: { $0.id == base.id })?.state == base.state else { throw WriteConflict.stale("credential") }
+            let ids = group.entitlementIDs.filter { $0 != base.id }
+            let codes = group.codes.filter { $0 != code }
+            let decision = UUID().uuidString
+            let stamp = FieldClock.next(now, after: rows.compactMap { $0.userFieldTimestamps["voucher_pairing"] }
+                .max { FieldClock.key($0) < FieldClock.key($1) })
+            for var row in rows {
+                var meta = row.rewardMetadata
+                row.credentialCode = row.id == base.id ? code : (ids.count == 1 && codes.count == 1 ? codes[0] : nil)
+                meta.pairing = row.credentialCode == nil && !codes.isEmpty ? .init(entitlementIDs: ids, codes: codes) : nil
+                meta.pairingDecisionID = decision
+                row.rewardMetadata = meta
+                row.userFieldTimestamps["voucher_pairing"] = stamp
+                if row.credentialCode != nil { row.userFieldTimestamps["credential_code"] = stamp }
+                row.localRevision += 1
+                row.syncDirty = true
+                try row.update(db)
+            }
+        }
+    }
+
     @discardableResult
     public func recordEntitlementUse(
         entitlementId: String,
@@ -1432,17 +1640,26 @@ public final class WalletRepository: Sendable {
                   rec.family == .pointsMilesAccount else { throw WriteConflict.inactive }
             guard rec.metadataJSON == base.metadataJSON, rec.buckets == base.buckets,
                   rec.logs == base.logs else { throw WriteConflict.stale("airline") }
-            let observation = FieldClock.next(now, after: rec.airlineMetadata.observationAt ?? rec.airlineMetadata.lastRefreshedAt)
+            let latestPrior = [
+                rec.airlineMetadata.observationAt,
+                rec.airlineMetadata.lastRefreshedAt,
+                rec.airlineMetadata.redeemableVerifiedAt,
+                rec.airlineMetadata.calibratedAt,
+                rec.airlineMetadata.redeemableInvalidatedAt,
+                rec.ledger
+                    .filter { $0.deletedAt == nil && $0.unit == .miles }
+                    .map(\.effectiveAt)
+                    .max { FieldClock.key($0) < FieldClock.key($1) },
+            ].compactMap { $0 }.reduce(nil as String?) { FieldClock.latest($0, $1) }
+            let observation = FieldClock.next(now, after: latestPrior)
             if var metadata = verifiedMetadata {
-                let priorOfficialBalance = rec.airlineMetadata.redeemableVerifiedAt == nil && redeemableBatches == nil
-                    ? BalanceCalculator.remainingBalance(from: rec.ledger.filter { $0.kind != .calibration }) : nil
                 metadata.observationAt = observation
                 metadata.calibratedAt = rec.airlineMetadata.calibratedAt
                 metadata.redeemableVerifiedAt = rec.airlineMetadata.redeemableVerifiedAt
                 metadata.redeemableInvalidatedAt = rec.airlineMetadata.redeemableInvalidatedAt
                 metadata.redeemableBatchesPendingVerification = rec.airlineMetadata.redeemableBatchesPendingVerification
                 metadata.sessionNeedsReauth = false
-                metadata.lastRefreshedAt = now
+                metadata.lastRefreshedAt = observation
                 if let redeemableBatches {
                     rec.buckets = rec.buckets.filter { $0.kind != .redeemableExpiry } + redeemableBatches
                     metadata.redeemableVerifiedAt = observation
@@ -1450,21 +1667,17 @@ public final class WalletRepository: Sendable {
                 if let quantity = availableMiles {
                     guard quantity.unit == .miles, quantity.minorUnits >= 0 else { throw WriteConflict.invalidQuantity }
                     let entry = EntitlementLogEntry(
-                        originKey: "airline:\(rec.id):\(now)", kind: .balanceCheckpoint,
+                        originKey: "airline:\(rec.id):\(observation)", kind: .balanceCheckpoint,
                         deltaMinorUnits: quantity.minorUnits, unit: .miles,
-                        effectiveAt: now, origin: .airlineAPI, createdAt: now
+                        effectiveAt: observation, origin: .airlineAPI, createdAt: observation
                     )
                     rec.ledger = SyncMergeRules.mergeEntitlementLogs(rec.ledger, [entry])
                 }
                 rec.airlineMetadata = metadata
-                let unverifiedDrop = priorOfficialBalance.map { prior in
-                    prior.unit == .miles && availableMiles.map { $0.minorUnits < prior.minorUnits } == true
-                        && rec.totalPositiveRedeemableExpiryMinorUnits > 0
-                } ?? false
-                if rec.hasDisprovedRedeemableExpiryBatches || unverifiedDrop {
+                if rec.hasDisprovedRedeemableExpiryBatches {
                     metadata.redeemableInvalidatedAt = FieldClock.latest(metadata.redeemableInvalidatedAt, observation)
+                    rec.airlineMetadata = metadata
                 }
-                rec.airlineMetadata = metadata
                 Self.reconcileAirlineCalibrationMetadata(&rec)
             } else {
                 if rec.airlineMetadata.sessionNeedsReauth { return rec }
@@ -1556,6 +1769,7 @@ public final class WalletRepository: Sendable {
         guard entitlement.family == .pointsMilesAccount else { return }
         let calibrations = entitlement.ledger.filter { $0.kind == .calibration }
         let hasTombstonedCalibration = calibrations.contains { $0.deletedAt != nil }
+        let hasTombstonedUse = entitlement.ledger.contains { $0.kind == .use && $0.deletedAt != nil }
         var metadata = entitlement.airlineMetadata
         var changed = false
 
@@ -1586,7 +1800,7 @@ public final class WalletRepository: Sendable {
             expectedPending = true
         } else if let latestInvalidation {
             expectedPending = FieldClock.key(latestInvalidation) >= FieldClock.key(metadata.redeemableVerifiedAt)
-        } else if metadata.redeemableVerifiedAt != nil || hasTombstonedCalibration {
+        } else if metadata.redeemableVerifiedAt != nil || hasTombstonedCalibration || hasTombstonedUse {
             expectedPending = false
         } else {
             expectedPending = metadata.redeemableBatchesPendingVerification

@@ -195,7 +195,7 @@ public final class OfferRepository: Sendable {
             assetHash: attachments.first?.sha256,
             observedAt: source.receivedAt
         )
-        return OfferRecord(
+        var draft = OfferRecord(
             id: Self.discoveryResultID(sourceID: source.id, card: card),
             issuer: card.issuer,
             entityKeys: entityKeys,
@@ -208,7 +208,6 @@ public final class OfferRepository: Sendable {
             path: card.path,
             entries: EntryNormalizer.mergeAndSort(entries),
             attachments: SyncMergeRules.mergeAttachments(attachments, []),
-            evidence: [initialEvidence],
             sourceIds: [source.id],
             publishedAt: source.receivedAt,
             syncDirty: true,
@@ -216,6 +215,8 @@ public final class OfferRepository: Sendable {
             createdAt: now,
             aiUpdatedAt: now
         )
+        draft.evidence = [initialEvidence.withSupport(fields: Array(draft.evidenceFields.keys), providers: draft.providerKeys)]
+        return draft
     }
 
     public struct DiscoveryChange: Sendable {
@@ -292,6 +293,12 @@ public final class OfferRepository: Sendable {
             let resultID = draft.id
             guard applied.insert(resultID).inserted else { continue }
             draft.fitPredicate = plan.fit
+            if let fit = plan.fit {
+                draft.evidence = draft.evidence.map { ev in
+                    let fields = (ev.supportedFields ?? []) + ["fit_json"]
+                    return ev.withSupport(fields: fields, providers: ev.supportedProviders, fitClauses: fit.clauses)
+                }
+            }
             let result = try Row.fetchOne(db, sql: "SELECT offer_id FROM discovery_results WHERE result_id = ?",
                                           arguments: [resultID])
             let owner: OfferRecord?
@@ -507,18 +514,15 @@ public final class OfferRepository: Sendable {
             try apply(patch.planningRules, "planning_json", \.planningRules)
             offer.userFieldTimestamps = ts
 
-            let shouldReconcileFit = patch.issuer != nil
-                || (offer.isFieldProtected("issuer")
-                    && (patch.title != nil || patch.benefit != nil || patch.path != nil
-                        || patch.providerKeys != nil || patch.planningRules != nil))
-            if shouldReconcileFit, let existingFit = offer.fitPredicate {
+            if patch.issuer != nil, let existingFit = offer.fitPredicate {
                 let (reconciledFit, wasReconciled) = OfferVisibility.reconciledFitPredicate(
                     existingFit,
                     for: offer,
-                    previousIssuer: patch.issuer != nil ? previousIssuer : nil
+                    previousIssuer: previousIssuer
                 )
                 if wasReconciled {
                     offer.fitPredicate = reconciledFit
+                    offer.evidence = offer.supportedEvidence(from: offer)
                     offer.aiUpdatedAt = FieldClock.next(now, after: offer.aiUpdatedAt)
                 }
             }
@@ -678,19 +682,13 @@ public final class OfferRepository: Sendable {
             let bParts = try ParticipationRecord
                 .filter(Column("offer_id") == bId)
                 .fetchAll(db)
-            let latestPlanClock = (aParts + bParts).reduce(nil as String?) { acc, rec in
-                let ts = rec.userFieldTimestamps
-                let recClock = FieldClock.latest(
-                    FieldClock.latest(ts["explicit_join"], ts["tracking_enabled"]),
-                    FieldClock.latest(ts["reminder_level"], ts["auto_tracked_at"])
-                )
-                return FieldClock.latest(acc, recClock)
-            }
+            let latestPlanClock = (aParts + bParts).compactMap(\.latestPlanClock).reduce(nil as String?, FieldClock.latest)
             let hadTrackingConflict = (target.campaignTrackingState.isExplicitlyStopped && absorbed.campaignTrackingState.isTracked)
                 || (absorbed.campaignTrackingState.isExplicitlyStopped && target.campaignTrackingState.isTracked)
+            let trackingChoice: MergeFieldChoice? = hadTrackingConflict ? resolution?.fieldChoices["tracked_at"] : nil
             target.applyMergedTracking(
                 from: absorbed,
-                keepTargetOnConflict: resolution?.fieldChoices["tracked_at"].map { $0 == .keepTarget },
+                keepTargetOnConflict: trackingChoice.map { $0 == .keepTarget },
                 latestParticipationClock: latestPlanClock,
                 now: now
             )
@@ -702,44 +700,15 @@ public final class OfferRepository: Sendable {
                     periodKey: bPart.periodKey,
                     subjectHoldingId: bPart.subjectHoldingId
                 )
-                var incomingB = bPart
-                if target.campaignTrackingState.isTracked, incomingB.trackingEnabled,
-                   let stoppedAt = target.effectiveTrackingStoppedAt {
-                    var ts = incomingB.userFieldTimestamps
-                    let boundary = FieldClock.latest(stoppedAt, target.effectiveTrackingJoinedAt)
-                    let curClock = FieldClock.latest(
-                        FieldClock.latest(ts["explicit_join"], ts["tracking_enabled"]),
-                        ts["auto_tracked_at"]
-                    )
-                    let migratedTS = FieldClock.next(now, after: FieldClock.latest(boundary, curClock))
-                    if ts["explicit_join"] != nil || hadTrackingConflict {
-                        ts["explicit_join"] = migratedTS
-                        ts["tracking_enabled"] = migratedTS
-                    } else if ts["tracking_enabled"] != nil {
-                        ts["tracking_enabled"] = migratedTS
-                    } else {
-                        ts["auto_tracked_at"] = migratedTS
-                    }
-                    incomingB.userFieldTimestamps = ts
-                }
-                if var existingA = try ParticipationRecord.fetchOne(db, key: targetPartID) {
-                    let systemFields = existingA.ckSystemFields
-                    existingA = SyncMergeRules.mergeParticipation(local: existingA, remote: incomingB)
-                    existingA.ckSystemFields = systemFields
-                    existingA.aiUpdatedAt = now
-                    existingA.syncDirty = true
-                    existingA.localRevision += 1
-                    try existingA.update(db)
-                } else {
-                    var moved = incomingB
-                    moved.id = targetPartID
-                    moved.offerId = aId
-                    moved.ckSystemFields = nil
-                    moved.aiUpdatedAt = now
-                    moved.syncDirty = true
-                    moved.localRevision = 1
-                    try moved.insert(db)
-                }
+                let existing = try ParticipationRecord.fetchOne(db, key: targetPartID)
+                var moved = Self.consolidatePeriod(existing, with: bPart, offer: target, choice: trackingChoice, now: now)
+                moved.id = targetPartID
+                moved.offerId = target.id
+                moved.ckSystemFields = existing?.ckSystemFields
+                moved.aiUpdatedAt = now
+                moved.syncDirty = true
+                moved.localRevision = (existing?.localRevision ?? 0) + 1
+                try moved.save(db)
                 // Re-point any entitlements referencing B's old participation ID
                 try db.execute(
                     sql: "UPDATE entitlements SET linked_participation_id = ?, system_updated_at = ?, sync_dirty = 1, local_revision = local_revision + 1 WHERE linked_participation_id = ?",
@@ -758,6 +727,61 @@ public final class OfferRepository: Sendable {
             try LocalKVStore.appendPendingCKDeletes(ckDeletes, in: db, now: now)
             return target
         }
+    }
+
+    /// Move and collision use one rule. Merge unrelated data normally, but retain the selected
+    /// active plan as a unit: a reminder from the losing stop cannot mute the selected period.
+    private static func consolidatePeriod(
+        _ existing: ParticipationRecord?, with incoming: ParticipationRecord,
+        offer: OfferRecord, choice: MergeFieldChoice?, now: String
+    ) -> ParticipationRecord {
+        var result = existing.map { SyncMergeRules.mergeParticipation(local: $0, remote: incoming) } ?? incoming
+        guard offer.campaignTrackingState.isTracked else { return result }
+        let boundary = FieldClock.latest(offer.effectiveTrackingStoppedAt, offer.effectiveTrackingJoinedAt)
+        let latest = FieldClock.latest(result.latestPlanClock, boundary)
+        var stamps = result.userFieldTimestamps
+        var selectedIncoming = false
+        if let existing {
+            let selected: ParticipationRecord?
+            switch choice {
+            case .keepTarget: selected = existing
+            case .keepAbsorbed: selected = incoming
+            case nil: selected = existing.trackingEnabled == incoming.trackingEnabled ? nil
+                : (existing.trackingEnabled ? existing : incoming)
+            }
+            if let selected, selected.trackingEnabled {
+                result.trackingEnabled = true
+                result.reminderLevel = selected.reminderLevel
+                let selectedStamps = selected.userFieldTimestamps
+                for key in ParticipationRecord.trackingFields { stamps[key] = selectedStamps[key] }
+                selectedIncoming = selected.id == incoming.id
+                result.userFieldTimestamps = stamps
+            }
+        }
+        guard result.trackingEnabled else { return result }
+        let join = offer.campaignTrackingState.explicitJoin
+        let stopped = offer.effectiveTrackingStoppedAt
+        let needsRecovery = stopped.map {
+            !WalletRepository.participationSurvivesStop(result, stoppedAt: $0, resumedAt: join)
+        } ?? false
+        if selectedIncoming || needsRecovery || (existing == nil && stopped != nil) {
+            let resolved = FieldClock.next(now, after: latest)
+            if stamps["explicit_join"] != nil || choice != nil {
+                stamps["explicit_join"] = resolved
+                stamps["tracking_enabled"] = resolved
+            } else if stamps["tracking_enabled"] != nil || existing?.userFieldTimestamps["tracking_enabled"] != nil {
+                stamps["tracking_enabled"] = resolved
+            } else {
+                stamps["auto_tracked_at"] = resolved
+            }
+            if existing != nil { stamps["reminder_level"] = resolved }
+        }
+        if let join, stamps["explicit_join"] == nil,
+           FieldClock.key(FieldClock.latest(stamps["tracking_enabled"], stamps["auto_tracked_at"])) >= FieldClock.key(join) {
+            stamps["campaign_join_at"] = FieldClock.latest(stamps["campaign_join_at"], join)
+        }
+        result.userFieldTimestamps = stamps
+        return result
     }
 
     private static func ensureNotExplicitlySplit(_ target: OfferRecord, _ absorbed: OfferRecord) throws {
@@ -941,13 +965,17 @@ public final class OfferRepository: Sendable {
         // Honor explicit user splits
         try ensureNotExplicitlySplit(target, absorbed)
 
-        let targetLatestOfficial = latestTimestamp(in: target.evidence.filter { $0.kind == .official })
-        let absorbedLatestOfficial = latestTimestamp(in: absorbed.evidence.filter { $0.kind == .official })
+        let existingEvidence = target.evidence
+        let incomingEvidence = absorbed.evidence
+        let targetBefore = target
+
+        let targetLatestOfficial = latestTimestamp(in: existingEvidence.filter { $0.kind == .official })
+        let absorbedLatestOfficial = latestTimestamp(in: incomingEvidence.filter { $0.kind == .official })
         let targetHasOfficial = targetLatestOfficial != nil
         let absorbedHasOfficial = absorbedLatestOfficial != nil
-        let targetIsCommunityOnly = !target.evidence.isEmpty && target.evidence.allSatisfy { $0.kind == .community }
-        let targetIsPersonalOnly = !target.evidence.isEmpty && target.evidence.allSatisfy { $0.kind == .personal }
-        let absorbedIsCommunityOnly = !absorbedHasOfficial && absorbed.evidence.contains { $0.kind == .community }
+        let targetIsCommunityOnly = !existingEvidence.isEmpty && existingEvidence.allSatisfy { $0.kind == .community }
+        let targetIsPersonalOnly = !existingEvidence.isEmpty && existingEvidence.allSatisfy { $0.kind == .personal }
+        let absorbedIsCommunityOnly = !absorbedHasOfficial && incomingEvidence.contains { $0.kind == .community }
 
         // Community-only reports stay traceable in evidence/entries/attachments
         // without filling or overwriting official or personal-stub terms.
@@ -960,21 +988,20 @@ public final class OfferRepository: Sendable {
         let sameSourceOfficialRevision = Self.isSameSourceRevision(
             revisionSourceID: sameSourceRevisionSourceID,
             kind: .official,
-            targetEvidence: target.evidence,
-            absorbedEvidence: absorbed.evidence
+            targetEvidence: existingEvidence,
+            absorbedEvidence: incomingEvidence
         )
         let sameSourceCommunityRevision = targetIsCommunityOnly && absorbedIsCommunityOnly
             && Self.isSameSourceRevision(
                 revisionSourceID: sameSourceRevisionSourceID,
                 kind: .community,
-                targetEvidence: target.evidence,
-                absorbedEvidence: absorbed.evidence
+                targetEvidence: existingEvidence,
+                absorbedEvidence: incomingEvidence
             )
         let sameSourceRevisionAmendment = sameSourceOfficialRevision || sameSourceCommunityRevision
         let preferAbsorbedTerms = upgradeNonOfficial || newerOfficialAmendment || sameSourceRevisionAmendment
 
-        // 1. Absorb arrays via deterministic set union
-        target.evidence = SyncMergeRules.mergeEvidence(target.evidence, absorbed.evidence)
+        // 1. Absorb arrays via deterministic set union (evidence support is reconciled after field promotion)
         target.entries = EntryNormalizer.mergeAndSort(target.entries + absorbed.entries)
         target.attachments = SyncMergeRules.mergeAttachments(target.attachments, absorbed.attachments)
         target.sourceIds = Array(Set(target.sourceIds + absorbed.sourceIds)).sorted()
@@ -986,9 +1013,6 @@ public final class OfferRepository: Sendable {
         // 2. Promote richer non-user-locked display fields (filling missing terms, upgrading
         //    community/personal-stub cards with official evidence, or applying newer official / same-source revision amendments)
         if allowTermPromotion {
-            let hadPlaceholderTitle = Self.isPlaceholderTitle(target.title, issuer: target.issuer)
-            let hadPlaceholderBenefit = Self.isPlaceholderBenefit(target.benefit)
-
             func applyPromoted<T: Equatable>(
                 _ key: String,
                 _ path: WritableKeyPath<OfferRecord, T>,
@@ -1035,12 +1059,15 @@ public final class OfferRepository: Sendable {
                     applyPromoted("title", \.title, value: absorbed.title) { $0 }
                 }
             } else if sameSourceRevisionAmendment {
-                if hadPlaceholderTitle, !absorbed.title.isEmpty,
-                   !Self.isPlaceholderTitle(absorbed.title, issuer: absorbed.issuer) {
+                if !absorbed.title.isEmpty,
+                   Self.isExclusivelySupportedByRevisionSource(
+                    "title", revisionSourceID: sameSourceRevisionSourceID, in: existingEvidence
+                   ) {
                     applyPromoted("title", \.title, value: absorbed.title) { $0 }
                 }
-                if (hadPlaceholderTitle || hadPlaceholderBenefit),
-                   !absorbed.benefit.isEmpty, !Self.isPlaceholderBenefit(absorbed.benefit) {
+                if Self.isExclusivelySupportedByRevisionSource(
+                    "category", revisionSourceID: sameSourceRevisionSourceID, in: existingEvidence
+                ) {
                     applyPromoted("category", \.category, value: absorbed.category) { $0.rawValue }
                 }
             }
@@ -1085,12 +1112,34 @@ public final class OfferRepository: Sendable {
             Self.refreshEntityKeys(on: &target)
         }
 
+        target.evidence = SyncMergeRules.mergeEvidence(
+            target.supportedEvidence(from: targetBefore),
+            target.supportedEvidence(from: absorbed, promote: allowTermPromotion)
+        )
+
         target.publishedAt = FieldClock.earliest(target.publishedAt, absorbed.publishedAt)
 
         target.aiUpdatedAt = now
         target.syncDirty = true
         target.localRevision += 1
         return sameSourceRevisionAmendment
+    }
+
+    private static func isExclusivelySupportedByRevisionSource(
+        _ field: String,
+        revisionSourceID: String?,
+        in evidence: [OfferEvidence]
+    ) -> Bool {
+        guard let revisionSourceID else { return false }
+        if evidence.contains(where: { $0.sourceId != revisionSourceID && $0.supportedFields?.contains(field) == true }) {
+            return false
+        }
+        let forSource = evidence.filter { $0.sourceId == revisionSourceID }
+        guard !forSource.isEmpty else { return false }
+        if forSource.contains(where: { $0.supportedFields != nil }) {
+            return forSource.contains { $0.supportedFields?.contains(field) == true }
+        }
+        return evidence.allSatisfy { $0.sourceId == revisionSourceID }
     }
 
     private static func isSameSourceRevision(
@@ -1124,19 +1173,6 @@ public final class OfferRepository: Sendable {
             .reduce(nil as String?) { current, next in
                 FieldClock.latest(current, next)
             }
-    }
-
-    private static func isPlaceholderBenefit(_ raw: String) -> Bool {
-        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return t.isEmpty || (t.count <= 12 && ["详见海报", "详见图片", "详见群图片", "图片加载中", "待补充"].contains { t.contains($0) })
-    }
-
-    private static func isPlaceholderTitle(_ raw: String, issuer: String) -> Bool {
-        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return true }
-        let bases = Set([issuer.trimmingCharacters(in: .whitespacesAndNewlines), IssuerRegistry.canonicalName(for: issuer), ""])
-        let suffixes = ["", "活动", "新活动", "优惠活动"]
-        return bases.contains { base in suffixes.contains { t == base + $0 } }
     }
 
     private static func refreshEntityKeys(on offer: inout OfferRecord) {
@@ -1428,7 +1464,8 @@ public final class OfferRepository: Sendable {
                 entitlements: stayingEnts
             )
             let origChannel = original.planningRules?.paymentChannel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            // Only traceable remaining-side evidence and user-locked fields prove remaining ownership;
+            let origIssuerKey = IssuerRegistry.canonicalKey(for: original.issuer)
+            // Traceable remaining-side evidence, field-level support, and user locks prove remaining ownership;
             // unlocked generated terms copied from a mis-merged source must not circularly justify themselves.
             let lockedText = [
                 original.isFieldProtected("benefit") ? original.benefit : "",
@@ -1440,8 +1477,20 @@ public final class OfferRepository: Sendable {
                 title: original.isFieldProtected("title") ? original.title : "",
                 text: lockedText
             ))
+            remainingSupportedKeys.formUnion(remainingEvidence.compactMap(\.supportedProviders).flatMap { $0 })
             if original.isFieldProtected("provider_keys_json") {
                 remainingSupportedKeys.formUnion(original.providerKeys)
+            }
+            if !origIssuerKey.isEmpty {
+                let remainingHasExplicitIssuerSupport = remainingEvidence.contains { $0.supportedFields?.contains("issuer") == true }
+                let remainingHasVisualMedia = remainingSources.contains { $0.kind == .poster || !$0.assetHashes.isEmpty }
+                    || remainingEvidence.contains { $0.assetHash != nil }
+                    || !remainingAttachments.isEmpty
+                let remainingContradictsIssuer = !remainingEvidenceKeys.isEmpty && !remainingEvidenceKeys.contains(origIssuerKey)
+                if remainingHasExplicitIssuerSupport
+                    || ((remainingEvidenceKeys.isEmpty || remainingHasVisualMedia) && !remainingContradictsIssuer) {
+                    remainingSupportedKeys.insert(origIssuerKey)
+                }
             }
             let splitExclusiveKeys = splitMaterialKeys.subtracting(remainingSupportedKeys)
 
@@ -1454,7 +1503,6 @@ public final class OfferRepository: Sendable {
                 movingEntitlements: movingEnts
             )
             let splitCanonicalIssuer = IssuerRegistry.canonicalName(for: splitIssuer)
-            let origIssuerKey = IssuerRegistry.canonicalKey(for: original.issuer)
             let splitIssuerKey = IssuerRegistry.canonicalKey(for: splitIssuer)
 
             let splitTitle = newTitle ?? original.title
@@ -1509,6 +1557,7 @@ public final class OfferRepository: Sendable {
                 aiUpdatedAt: now,
                 userFieldTs: [:]
             )
+            splitOffer.evidence = splitOffer.supportedEvidence(from: splitOffer)
             OfferRecord.applySplitTrackingState(
                 remaining: &original,
                 splitOff: &splitOffer,
@@ -1522,26 +1571,48 @@ public final class OfferRepository: Sendable {
                                arguments: [newOfferID, offerId, sourceID])
             }
 
-            // Rederive remaining offer terms and eligibility using only remaining evidence and user locks,
-            // resetting any unlocked terms or fit predicate tied exclusively to split-off sources.
+            // Rederive remaining offer terms and eligibility using current-source field support, remaining evidence,
+            // and user locks, removing only fields and qualification branches exclusively tied to split-off sources.
+            let allRemainingTracked = remainingEvidence.allSatisfy { $0.supportedFields != nil }
+            func remainingSupportsField(_ key: String) -> Bool {
+                remainingEvidence.contains { $0.supportedFields?.contains(key) == true }
+            }
+            func splitExclusivelySupportsField(_ key: String) -> Bool {
+                allRemainingTracked
+                    && !remainingSupportsField(key)
+                    && extractedEvidence.contains { $0.supportedFields?.contains(key) == true }
+            }
+
             var remainingAICleaned = false
-            if !splitExclusiveKeys.isEmpty {
-                if !original.isFieldProtected("benefit") {
-                    let benefitKeys = Set(IssuerRegistry.extractEntityKeys(issuer: "", title: "", text: original.benefit))
-                    if !benefitKeys.isDisjoint(with: splitExclusiveKeys),
-                       let fallback = remainingEvidence.first(where: { $0.kind == .official && !$0.note.isEmpty })?.note
-                        ?? remainingEvidence.first(where: { !$0.note.isEmpty })?.note {
-                        original.benefit = fallback
-                        remainingAICleaned = true
-                    }
+            if !original.isFieldProtected("benefit") {
+                let splitExclusiveBenefitKey = !remainingSupportsField("benefit") && !splitExclusiveKeys.isEmpty
+                    && !Set(IssuerRegistry.extractEntityKeys(issuer: "", title: "", text: original.benefit)).isDisjoint(with: splitExclusiveKeys)
+                if (splitExclusivelySupportsField("benefit") || splitExclusiveBenefitKey),
+                   let fallback = remainingEvidence.first(where: { $0.kind == .official && !$0.note.isEmpty })?.note
+                    ?? remainingEvidence.first(where: { !$0.note.isEmpty })?.note {
+                    original.benefit = fallback
+                    remainingAICleaned = true
                 }
-                if !original.isFieldProtected("path"), let path = original.path {
-                    let pathKeys = Set(IssuerRegistry.extractEntityKeys(issuer: "", title: "", text: path))
-                    if !pathKeys.isDisjoint(with: splitExclusiveKeys) {
-                        original.path = nil
-                        remainingAICleaned = true
-                    }
+            }
+            if !original.isFieldProtected("path"), let path = original.path {
+                let splitExclusivePathKey = !remainingSupportsField("path") && !splitExclusiveKeys.isEmpty
+                    && !Set(IssuerRegistry.extractEntityKeys(issuer: "", title: "", text: path)).isDisjoint(with: splitExclusiveKeys)
+                if splitExclusivelySupportsField("path") || splitExclusivePathKey {
+                    original.path = nil
+                    remainingAICleaned = true
                 }
+            }
+            if !original.isFieldProtected("cadence"), original.cadence != nil, splitExclusivelySupportsField("cadence") {
+                original.cadence = nil
+                remainingAICleaned = true
+            }
+            if !original.isFieldProtected("deadline"), original.deadline != nil, splitExclusivelySupportsField("deadline") {
+                original.deadline = nil
+                remainingAICleaned = true
+            }
+            if !original.isFieldProtected("audience"), original.audience != .unknown, splitExclusivelySupportsField("audience") {
+                original.audience = .unknown
+                remainingAICleaned = true
             }
             if !original.isFieldProtected("provider_keys_json"), !original.providerKeys.isEmpty {
                 let filtered = original.providerKeys.filter { remainingSupportedKeys.contains($0) }
@@ -1550,15 +1621,43 @@ public final class OfferRepository: Sendable {
                     remainingAICleaned = true
                 }
             }
-            if !splitExclusiveKeys.isEmpty, let existingFit = original.fitPredicate, !existingFit.clauses.isEmpty {
-                let fitBankKeys = Set(
-                    existingFit.clauses
-                        .compactMap { $0.bank.map(IssuerRegistry.canonicalKey) }
-                        .filter { !$0.isEmpty }
-                )
-                if !fitBankKeys.isEmpty && !fitBankKeys.isDisjoint(with: splitExclusiveKeys) {
-                    original.fitPredicate = nil
-                    remainingAICleaned = true
+            if let existingFit = original.fitPredicate {
+                if existingFit.clauses.isEmpty {
+                    if splitExclusivelySupportsField("fit_json") {
+                        original.fitPredicate = nil
+                        remainingAICleaned = true
+                    }
+                } else {
+                    let keptClauses = existingFit.clauses.filter { clause in
+                        if remainingEvidence.contains(where: { $0.supportedFitClauses?.contains(clause) == true }) {
+                            return true
+                        }
+                        if allRemainingTracked,
+                           extractedEvidence.contains(where: { $0.supportedFitClauses?.contains(clause) == true }) {
+                            return false
+                        }
+                        if !splitExclusiveKeys.isEmpty {
+                            let bankKey = clause.bank.map(IssuerRegistry.canonicalKey) ?? ""
+                            if !bankKey.isEmpty {
+                                return !splitExclusiveKeys.contains(bankKey)
+                            }
+                            if let net = clause.network {
+                                return !splitExclusiveKeys.contains(net.rawValue)
+                            }
+                        }
+                        return !splitExclusivelySupportsField("fit_json")
+                    }
+                    if keptClauses != existingFit.clauses {
+                        original.fitPredicate = keptClauses.isEmpty
+                            ? nil
+                            : FitPredicate(
+                                clauses: keptClauses,
+                                exclusions: existingFit.exclusions,
+                                hasUnmodeledCondition: existingFit.hasUnmodeledCondition,
+                                unknownNotes: existingFit.unknownNotes
+                            )
+                        remainingAICleaned = true
+                    }
                 }
             }
             if remainingAICleaned {
@@ -1566,6 +1665,7 @@ public final class OfferRepository: Sendable {
             }
 
             original.evidence = remainingEvidence
+            original.evidence = original.supportedEvidence(from: original)
             original.entries = EntryNormalizer.mergeAndSort(remainingEntries)
             original.attachments = SyncMergeRules.mergeAttachments(remainingAttachments, [])
             original.sourceIds = remainingSourceIds

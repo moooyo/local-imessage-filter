@@ -49,13 +49,14 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
     }
 
     static func pendingSources(in db: Database) throws -> [SourceRecord] {
-        let pending = try Self.filter(sql: "decision = 'pending'").order(sql: "rowid").fetchAll(db)
+        var pending = try Self.filter(sql: "decision = 'pending'").order(sql: "rowid").fetchAll(db)
         guard !pending.isEmpty else { return [] }
-        let bySource = Dictionary(grouping: pending, by: \.sourceID)
         var sources = try SourceRecord.fetchAll(db, sql: """
             SELECT * FROM sources WHERE id IN (SELECT source_id FROM receipt_facts WHERE decision = 'pending')
             ORDER BY julianday(received_at) DESC, id
             """)
+        try ReceiptConfirmationService.refreshPendingPoolReviews(&pending, sources: sources, in: db)
+        let bySource = Dictionary(grouping: pending, by: \.sourceID)
         for i in sources.indices { sources[i].pendingFacts = bySource[sources[i].id]?.map(\.review) ?? [] }
         return sources
     }
@@ -99,43 +100,77 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                              offer, period, row.linkedParticipationId, row.id])
     }
 
-    /// A newly identified card can invalidate an inferred enrollment, never a user decision.
-    /// Withdraw only this source's unsupported automatic effect; keep explicit tracking and other proofs.
+    /// Withdraw only the unsupported automatic effect. A log is not enrollment proof,
+    /// and a delivered asset survives loss of its campaign association.
     func needsCorrection(_ evidence: EvidenceGuard.ResolvedFact, now: String, in db: Database) throws -> Bool {
-        guard category == .enrollment, let offerID, let participationID, review.candidateOfferIds.isEmpty,
-              evidence.item != review.fact, let offer = try OfferRecord.fetchOne(db, key: offerID),
-              case .confirmEnrollment = EvidenceGuard.validate(evidence, match: .selected(offerID)),
-              var row = try ParticipationRecord.fetchOne(db, key: participationID) else { return false }
-        let scope = try CampaignScope(evidence, offer: offer, in: db)
-        let newCard = evidence.item.cardLast4 != nil && (scope.holdingID == nil || scope.holdingID != holdingID)
-        guard newCard || (evidence.period != nil && evidence.period != periodKey) else { return false }
-        guard row.userFieldTimestamps["enrollment_state"] == nil else { return false }
-        let shared = try Self.filter(Column("participation_id") == participationID && Column("id") != id
-            && Column("category") == FactCategory.enrollment.rawValue && Column("decision") == "applied").fetchCount(db) > 0
-        if !shared, row.sourceIds == [sourceID] {
-            if let slot {
-                let key = "enrollment:" + slot
-                if row.occurrenceStates[key]?.status == .enrolled {
-                    row.occurrenceStates[key] = .init(status: .notEnrolled, updatedAt: FieldClock.next(now, after: row.occurrenceStates[key]?.updatedAt))
+        guard let offerID, evidence.item != review.fact,
+              let offer = try OfferRecord.fetchOne(db, key: offerID), offer.deletedAt == nil else { return false }
+        let combined = review.fact.fillingMissing(from: evidence.item)
+        let resolved = EvidenceGuard.ResolvedFact(combined, source: evidence.source)
+        if case .rejected = EvidenceGuard.validate(resolved, match: .selected(offerID)) { return false }
+        let newCard = review.fact.cardLast4 == nil && combined.cardLast4 != nil
+        let newPeriod = review.fact.period == nil && resolved.period != nil && resolved.period != periodKey
+        guard newCard || newPeriod else { return false }
+        let scope = try CampaignScope(resolved, offer: offer, in: db)
+        let cardChanged = newCard && (scope.holdingID == nil || scope.holdingID != holdingID)
+        guard cardChanged || newPeriod else { return false }
+        var pending = self
+        pending.review = .init(id: id, fact: combined, candidateOfferIds: [offerID],
+            candidatePeriodKeys: scope.period.map { [$0] } ?? scope.periods, candidateHoldingIds: scope.holdingIDs,
+            candidateSlots: scope.slots, createdAt: review.createdAt)
+        pending.review.selections = review.selections
+        pending.sourceRevision = evidence.source.revision
+        let protected = (cardChanged && review.selections.contains(.holding)) || (newPeriod && review.selections.contains(.period))
+        pending.review.correction = protected ? .explicitScope : .inferredScope
+        if !protected {
+            if let participationID, var row = try ParticipationRecord.fetchOne(db, key: participationID) {
+                if category == .enrollment {
+                    let proofs = try Self.filter(Column("participation_id") == participationID && Column("id") != id
+                        && Column("category") == FactCategory.enrollment.rawValue && Column("decision") == "applied").fetchAll(db)
+                    if !proofs.contains(where: { $0.slot == slot }), row.userFieldTimestamps["enrollment_state"] == nil {
+                        if let slot {
+                            let key = "enrollment:" + slot
+                            if row.occurrenceStates[key]?.status == .enrolled {
+                                row.occurrenceStates[key] = .init(status: .notEnrolled,
+                                    updatedAt: FieldClock.next(now, after: row.occurrenceStates[key]?.updatedAt))
+                            }
+                        } else if row.enrollmentState == .enrolled {
+                            row.enrollmentState = .notEnrolled
+                            row.userFieldTimestamps["enrollment_evidence"] = FieldClock.next(now, after: row.userFieldTimestamps["enrollment_evidence"])
+                        }
+                    }
+                    if !proofs.contains(where: { $0.sourceID == sourceID }), !row.logs.contains(where: { $0.sourceId == sourceID }) {
+                        row.setEnrollmentSource(sourceID, present: false, now: now)
+                    }
+                } else if let logID, let index = row.logs.firstIndex(where: { $0.id == logID && $0.origin == .official }) {
+                    guard row.logs[index].deletedAt == nil else { return false }
+                    row.logs[index].deletedAt = now
+                    pending.logID = nil
                 }
-            } else if row.enrollmentState == .enrolled {
-                row.enrollmentState = .notEnrolled
-                row.userFieldTimestamps["enrollment_state"] = FieldClock.next(now, after: row.aiUpdatedAt)
+                if category == .enrollment || logID != nil {
+                    row.syncDirty = true
+                    row.localRevision += 1
+                    try row.update(db)
+                }
             }
-            if !row.logs.contains(where: { $0.sourceId == sourceID }) {
-                row.setEnrollmentSource(sourceID, present: false, now: now)
+            for var asset in try EntitlementRecord.fetchAll(db, keys: entitlementIDs) where asset.deletedAt == nil {
+                if let holdingID, asset.userFieldTimestamps["link:" + holdingID] == nil {
+                    asset.linkedHoldingIds.removeAll { $0 == holdingID }
+                    asset.userFieldTimestamps["link:" + holdingID] = now
+                }
+                asset.linkedParticipationId = nil
+                if newPeriod { asset.periodKey = nil }
+                asset.systemUpdatedAt = FieldClock.next(now, after: asset.systemUpdatedAt)
+                asset.syncDirty = true
+                asset.localRevision += 1
+                try asset.update(db)
             }
-            row.syncDirty = true
-            row.localRevision += 1
-            try row.update(db)
+            pending.participationID = nil
+            pending.holdingID = nil
+            pending.periodKey = nil
+            pending.slot = nil
         }
-        var review = ReceiptFact(source: evidence.source, review: .init(id: id, fact: evidence.item,
-            candidateOfferIds: [offerID], candidatePeriodKeys: scope.periods, candidateHoldingIds: scope.holdingIDs,
-            candidateSlots: scope.slots, createdAt: self.review.createdAt))
-        review.version = version
-        review.offerID = offerID
-        review.evidenceOffset = evidenceOffset
-        try review.transition(to: .pending, in: db)
+        try pending.transition(to: .pending, in: db)
         return true
     }
 
@@ -147,7 +182,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
         let enriched = review.fact.fillingMissing(from: evidence.item)
         var resolved = EvidenceGuard.ResolvedFact(enriched, source: evidence.source)
         resolved.key = id
-        if offerID == nil, !entitlementIDs.isEmpty, review.candidateOfferIds.isEmpty,
+        if offerID == nil, !entitlementIDs.isEmpty, !review.selections.contains(.offer),
            !resolved.campaign.isEmpty, let target, !target.splitFromSourceIds.contains(sourceID) {
             let scope = try CampaignScope(resolved, offer: target, in: db)
             if !scope.needsReview, let period = scope.period {
@@ -165,10 +200,15 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
             updated.bind(&grants)
             for (target, incoming) in zip(entitlementIDs, grants) {
                 guard var row = try EntitlementRecord.fetchOne(db, key: target), row.deletedAt == nil else { continue }
-                if let code = incoming.credentialCode, row.credentialCode == nil,
-                   try EntitlementRecord.filter(Column("credential_code") == code && Column("id") != target
-                    && Column("canonical_issuer") == row.canonicalIssuer).fetchCount(db) > 0 { return }
-                try WalletRepository.mergeGrantedEntitlement(&row, from: incoming, in: db, now: now)
+                guard case .none = try WalletRepository.lateCredentialMatch(applying: incoming, to: row, in: db) else {
+                    updated.review.fact = enriched
+                    updated.review.candidateOfferIds = updated.offerID.map { [$0] } ?? review.candidateOfferIds
+                    updated.review.correction = .credential
+                    try updated.transition(to: .pending, in: db)
+                    return
+                }
+                try WalletRepository.mergeGrantedEntitlement(&row, from: incoming, in: db,
+                    now: FieldClock.next(now, after: row.systemUpdatedAt))
             }
             if let offer = updated.offerID, let period = updated.periodKey {
                 try WalletRepository.reconcileRewards(offerId: offer, periodKey: period, now: now, in: db)
@@ -190,7 +230,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
         }
         if evidenceOffset == nil { updated.evidenceOffset = evidence.offset }
         updated.sourceRevision = evidence.source.revision
-        updated.review = review.withFact(enriched)
+        updated.review.fact = enriched
         if updated != self {
             updated.version += 1
             try updated.update(db)
@@ -218,7 +258,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                     row.participationID = DeterministicUUID.participationID(offerId: new, periodKey: period, subjectHoldingId: row.holdingID)
                 }
             }
-            row.review = item.replacingOffers(Set(item.candidateOfferIds.map { $0 == old ? new : $0 }).sorted())
+            row.review.candidateOfferIds = Set(item.candidateOfferIds.map { $0 == old ? new : $0 }).sorted()
             row.version += 1
             try row.update(db)
             if let period = row.periodKey { periods.insert(period) }
@@ -233,7 +273,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
     static func retire(offerID: String, in db: Database) throws {
         let rows = try referencing(offerID, in: db)
         for var row in rows where row.offerID == offerID || row.review.candidateOfferIds.contains(offerID) {
-            row.review = row.review.replacingOffers(row.review.candidateOfferIds.filter { $0 != offerID })
+            row.review.candidateOfferIds.removeAll { $0 == offerID }
             if row.offerID == offerID {
                 row.offerID = nil
                 row.participationID = nil
@@ -245,20 +285,6 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
             }
             try row.transition(to: row.decision, in: db)
         }
-    }
-}
-
-extension PendingFactItem {
-    func withFact(_ item: FactReadItem) -> Self {
-        .init(id: id, fact: item, candidateOfferIds: candidateOfferIds, candidateEntitlementIds: candidateEntitlementIds,
-              candidatePeriodKeys: candidatePeriodKeys, candidateHoldingIds: candidateHoldingIds,
-              candidateSlots: candidateSlots, createdAt: createdAt)
-    }
-
-    func replacingOffers(_ ids: [String]) -> Self {
-        .init(id: id, fact: fact, candidateOfferIds: ids, candidateEntitlementIds: candidateEntitlementIds,
-              candidatePeriodKeys: candidatePeriodKeys, candidateHoldingIds: candidateHoldingIds,
-              candidateSlots: candidateSlots, createdAt: createdAt)
     }
 }
 
@@ -282,7 +308,9 @@ extension SourceRepository {
                     AND EXISTS (SELECT 1 FROM json_each(entitlement_ids) WHERE value = ?)
                     """, arguments: [id, id])
             }
-            return try query.order(Column("id")).fetchAll(db)
+            var facts = try query.order(Column("id")).fetchAll(db)
+            try ReceiptConfirmationService.refreshPendingPoolReviews(&facts, in: db)
+            return facts
         }
     }
 }

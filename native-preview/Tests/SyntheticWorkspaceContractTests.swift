@@ -249,6 +249,34 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertTrue(peer.performUndo(otherUndo))
     }
 
+    func testUnpairedCodesStayInWalletUntilUserChooses() throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let repo = SourceRepository(container: db), wallet = WalletRepository(container: db)
+        let time = "2026-12-11T08:00:00Z"
+        let source = try repo.captureSource(.init(id: "pair", kind: .messages, streamKey: "test", receivedAt: time,
+                                                  discoverStatus: .done, rawText: "已发放两张10元券，券码AAA和BBB"))
+        func plan(_ code: String?) -> SourceRepository.FactPlan {
+            .init(fact: .init(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "Bank", summary: "Gift",
+                quantity: code == nil ? 2 : 1, amount: 10, unit: .cny, credentialCode: code, rewardKind: .voucher))
+        }
+        _ = try repo.commitFacts([plan(nil)], source: source)
+        let first = try XCTUnwrap(wallet.fetchActiveEntitlements().first)
+        _ = try wallet.recordEntitlementUse(entitlementId: first.id, entry: .init(kind: .use, deltaMinorUnits: -100,
+            unit: .count, effectiveAt: time, origin: .manualMac))
+        try repo.markSourceLaneStatus(sourceId: source.id, factStatus: .pending)
+        _ = try repo.commitFacts([plan("BBB"), plan("AAA")], source: source)
+        let store = SyntheticWorkspaceStore(capabilities: .mac, container: db)
+        XCTAssertEqual(store.walletSummaryMetrics().availableVoucherCount, 1)
+        XCTAssertTrue(store.pendingReceipts().isEmpty)
+        let id = try XCTUnwrap(wallet.fetchActiveEntitlements().first { $0.state == .available }?.id)
+        let available = try XCTUnwrap(store.entitlementDetail(entitlementId: id, contextHoldingId: nil)?.entitlement)
+        XCTAssertNil(available.credentialCode)
+        XCTAssertEqual(available.rewardMetadata.pairing?.codes, ["AAA", "BBB"])
+        try store.pairVoucherCode("BBB", basedOn: available)
+        XCTAssertEqual(store.entitlementDetail(entitlementId: id, contextHoldingId: nil)?.entitlement.credentialCode, "BBB")
+        XCTAssertEqual(store.walletSummaryMetrics().availableVoucherCount, 1)
+    }
+
     func testWalletTargetedUndoPreservesIndependentPeerActions() throws {
         let store = SyntheticWorkspaceStore(capabilities: .iphone)
         let voucherA = SyntheticWorkspaceFixtures.EntitlementID.coffeeVoucherA
@@ -452,7 +480,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         let dining = try XCTUnwrap(try offerRepo.fetchOffer(id: SyntheticWorkspaceFixtures.OfferID.winterDining))
 
         // Valid explicit model period cannot be overwritten by manual input.
-        let validResolved = PendingPanelView.resolvedReceiptPeriod(
+        let validResolved = PendingPanelView.periodControlState(
             modelPeriod: "2026-12",
             manualInput: "2026-11",
             for: dining
@@ -461,7 +489,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertEqual(validResolved.effectivePeriod, "2026-12")
 
         // Invalid model period requires manual input and passes only the corrected period.
-        let invalidWithoutManual = PendingPanelView.resolvedReceiptPeriod(
+        let invalidWithoutManual = PendingPanelView.periodControlState(
             modelPeriod: "2026-13",
             manualInput: "",
             for: dining
@@ -469,7 +497,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertTrue(invalidWithoutManual.needsManualInput)
         XCTAssertNil(invalidWithoutManual.effectivePeriod)
 
-        let invalidWithCorrection = PendingPanelView.resolvedReceiptPeriod(
+        let invalidWithCorrection = PendingPanelView.periodControlState(
             modelPeriod: "2026-13",
             manualInput: " 2026-12 ",
             for: dining
@@ -517,5 +545,208 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
             choice: .bindOffer(offerId: dining.id, period: "2026-12")
         )
         XCTAssertEqual(store.offerDetail(offerId: dining.id)?.openOccurrence?.enrollmentState, .enrolled)
+    }
+
+    func testPoolBalanceCheckpointVsUsageAndRebindCandidateRefresh() throws {
+        let t = "2026-12-17T06:15:00Z"
+        let bank = "招商银行"
+
+        // 1. Balance checkpoint vs usage project distinct targetKind, button titles, ledger results, and toasts (#13).
+        for kind in [FactCategory.balanceCheckpoint, .usage] {
+            let db = try DatabaseContainer(inMemory: true)
+            let sources = SourceRepository(container: db)
+            let wallet = WalletRepository(container: db)
+            for id in ["3333", "4444"] {
+                try wallet.saveHolding(.init(id: id, kind: .card, institution: bank, name: id, last4: id))
+            }
+            for service in ["贵宾厅", "专车"] {
+                _ = try wallet.grantEntitlements([.init(
+                    id: service, family: .allowancePool, issuer: bank, title: service,
+                    valueDisplay: "6次", linkedHoldingIds: ["3333"],
+                    logs: [.init(kind: .grant, deltaMinorUnits: 600, unit: .count, effectiveAt: "2026-12-01T00:00:00Z", origin: .manualMac)]
+                )], now: t)
+            }
+
+            let store = SyntheticWorkspaceStore(capabilities: .mac, container: db)
+            let text = kind == .usage ? "您尾号3333卡本次已核销2次权益" : "您尾号3333卡本期权益剩余2次"
+            let src = try sources.captureSource(.init(
+                id: "s-\(kind.rawValue)", kind: .messages, streamKey: "sim", receivedAt: t, discoverStatus: .done, rawText: text
+            ))
+            let item = FactReadItem(
+                src: "B1", category: kind, polarity: .confirmed, issuer: bank,
+                summary: text, amount: 2, unit: .count, cardLast4: "3333"
+            )
+            _ = try sources.commitFacts([.init(fact: item)], source: src, now: t)
+            store.reload()
+
+            let view = store.pendingProjection()
+            XCTAssertEqual(view.badgeCount, 1)
+            let receipt = try XCTUnwrap(view.receipts.first)
+            XCTAssertEqual(receipt.pendingFact.candidateEntitlementIds.sorted(), ["专车", "贵宾厅"])
+
+            let expectedQty = ScaledQuantity(minorUnits: 200, unit: .count)
+            let buttonTitle = PendingPanelView.poolReceiptButtonTitle(poolTitle: "贵宾厅", target: receipt.targetKind)
+            if kind == .balanceCheckpoint {
+                XCTAssertEqual(receipt.targetKind, .sharedPoolBalanceCheckpoint(balance: expectedQty))
+                XCTAssertTrue(buttonTitle.contains("余额更新为 2次"))
+                XCTAssertFalse(buttonTitle.contains("−"))
+                XCTAssertFalse(buttonTitle.contains("扣减"))
+            } else {
+                XCTAssertEqual(receipt.targetKind, .sharedPoolUsage(quantity: expectedQty))
+                XCTAssertTrue(buttonTitle.contains("扣减 2次"))
+
+                // 2. Unbind both pools -> rejected click immediately clears stale visible choices (#11).
+                for service in ["贵宾厅", "专车"] {
+                    try wallet.setHoldingLink(entitlementId: service, holdingId: "3333", linked: false)
+                }
+                XCTAssertThrowsError(try store.confirmReceipt(
+                    receiptId: receipt.id,
+                    choice: .applySharedPoolUsage(entitlementId: "贵宾厅")
+                ))
+                let afterReject = store.pendingProjection()
+                XCTAssertEqual(afterReject.badgeCount, 0)
+                XCTAssertEqual(afterReject.receipts.first?.pendingFact.candidateEntitlementIds, [])
+
+                // 3. Rebind 贵宾厅 -> reload & replay refresh choices and badge without auto-debiting (#11).
+                try wallet.setHoldingLink(entitlementId: "贵宾厅", holdingId: "3333", linked: true)
+                store.reload()
+                let afterRebind = store.pendingProjection()
+                XCTAssertEqual(afterRebind.badgeCount, 1)
+                XCTAssertEqual(afterRebind.receipts.first?.pendingFact.candidateEntitlementIds, ["贵宾厅"])
+                XCTAssertEqual(
+                    BalanceCalculator.remainingBalance(from: try XCTUnwrap(try wallet.fetchEntitlement(id: "贵宾厅")).logs)?.minorUnits,
+                    600
+                )
+
+                try sources.markSourceLaneStatus(sourceId: src.id, factStatus: .pending)
+                _ = try sources.commitFacts([.init(fact: item)], source: src, now: t)
+                store.reload()
+                let afterReplay = store.pendingProjection()
+                XCTAssertEqual(afterReplay.badgeCount, 1)
+                XCTAssertEqual(afterReplay.receipts.first?.pendingFact.candidateEntitlementIds, ["贵宾厅"])
+                XCTAssertEqual(
+                    BalanceCalculator.remainingBalance(from: try XCTUnwrap(try wallet.fetchEntitlement(id: "贵宾厅")).logs)?.minorUnits,
+                    600
+                )
+            }
+
+            _ = try store.confirmReceipt(receiptId: receipt.id, choice: .applySharedPoolUsage(entitlementId: "贵宾厅"))
+            let pool = try XCTUnwrap(try wallet.fetchEntitlement(id: "贵宾厅"))
+            let finalBalance = BalanceCalculator.remainingBalance(from: pool.logs)?.minorUnits
+            let toast = try XCTUnwrap(store.activeToast?.message)
+            if kind == .balanceCheckpoint {
+                XCTAssertEqual(finalBalance, 200)
+                XCTAssertFalse(toast.contains("核销"))
+                XCTAssertTrue(toast.contains("余额"))
+            } else {
+                XCTAssertEqual(finalBalance, 400)
+                XCTAssertTrue(toast.contains("核销"))
+            }
+        }
+    }
+
+    func testMacCycleVerificationAndPeriodControlInPendingReview() throws {
+        let now = "2026-12-18T02:20:00Z"
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        let walletRepo = WalletRepository(container: container)
+        let sourceRepo = SourceRepository(container: container)
+
+        let fuzzyOffer = try offerRepo.insertOffer(OfferRecord(
+            id: "offer-fuzzy-cycle",
+            issuer: "招商银行",
+            title: "茶饮季享",
+            benefit: "达标赠券",
+            category: .taskCampaign,
+            cadence: "每月有礼",
+            deadline: "2026-12-31",
+            publishedAt: "2026-10-01T00:00:00Z"
+        ))
+        let src = try sourceRepo.captureSource(
+            SourceRecord(
+                id: "src-fuzzy-enroll",
+                kind: .messages,
+                streamKey: "synthetic:messages",
+                receivedAt: now,
+                discoverStatus: .done,
+                factStatus: .pending,
+                rawText: "【招商银行】茶饮季享您已报名本期活动。"
+            ),
+            now: now
+        )
+        let fact = FactReadItem(
+            src: "B1",
+            category: .enrollment,
+            polarity: .confirmed,
+            issuer: "招商银行",
+            campaignName: "茶饮季享",
+            summary: "已报名本期活动",
+            period: nil
+        )
+        let commit = try sourceRepo.commitFacts([.init(fact: fact, target: fuzzyOffer)], source: src, now: now)
+        XCTAssertEqual(commit.queued, 1)
+
+        // UI state requires verifying the real signup cycle before submitting an undated enrollment.
+        let beforeState = PendingPanelView.periodControlState(
+            modelPeriod: nil,
+            manualInput: "2026-12",
+            selectedCycle: nil,
+            for: fuzzyOffer
+        )
+        XCTAssertTrue(beforeState.needsCycleVerification)
+        XCTAssertTrue(beforeState.needsManualInput)
+        XCTAssertFalse(beforeState.isPeriodValid)
+
+        // Selecting quarterly validates YYYY-Q# and rejects monthly; selecting one_time resolves "one_time" directly.
+        let quarterlyWrong = PendingPanelView.periodControlState(
+            modelPeriod: nil,
+            manualInput: "2026-12",
+            selectedCycle: .quarterly,
+            for: fuzzyOffer
+        )
+        XCTAssertFalse(quarterlyWrong.isPeriodValid)
+        let quarterlyRight = PendingPanelView.periodControlState(
+            modelPeriod: nil,
+            manualInput: "2026-Q4",
+            selectedCycle: .quarterly,
+            for: fuzzyOffer
+        )
+        XCTAssertTrue(quarterlyRight.isPeriodValid)
+        XCTAssertEqual(quarterlyRight.effectivePeriod, "2026-Q4")
+
+        let oneTimeState = PendingPanelView.periodControlState(
+            modelPeriod: nil,
+            manualInput: nil,
+            selectedCycle: .oneTime,
+            for: fuzzyOffer
+        )
+        XCTAssertFalse(oneTimeState.needsManualInput)
+        XCTAssertEqual(oneTimeState.effectivePeriod, "one_time")
+        XCTAssertTrue(oneTimeState.isPeriodValid)
+
+        let store = SyntheticWorkspaceStore(capabilities: .mac, container: container)
+        let receipt = try XCTUnwrap(store.pendingReceipts().first)
+
+        // Unverified bind is rejected; mismatched cycle+period rolls back cleanly.
+        XCTAssertThrowsError(try store.confirmReceipt(
+            receiptId: receipt.id,
+            choice: .bindOffer(offerId: fuzzyOffer.id, period: "2026-12")
+        ))
+        XCTAssertThrowsError(try store.confirmReceipt(
+            receiptId: receipt.id, choice: .bindOffer(offerId: fuzzyOffer.id, period: "2026-12", verifiedCycle: .quarterly)
+        ))
+        XCTAssertNil(try offerRepo.fetchOffer(id: fuzzyOffer.id)?.planningRules?.enrollmentCycle)
+
+        // Atomic Mac confirmation with verified quarterly cycle + matching period succeeds and supports undo.
+        let undo = try XCTUnwrap(try store.confirmReceipt(
+            receiptId: receipt.id, choice: .bindOffer(offerId: fuzzyOffer.id, period: "2026-Q4", verifiedCycle: .quarterly)
+        ))
+        XCTAssertEqual(try offerRepo.fetchOffer(id: fuzzyOffer.id)?.planningRules?.enrollmentCycle, .quarterly)
+        XCTAssertEqual(try walletRepo.fetchParticipations().map(\.periodKey), ["2026-Q4"])
+        XCTAssertTrue(store.pendingReceipts().isEmpty)
+
+        XCTAssertTrue(store.performUndo(undo))
+        XCTAssertEqual(store.pendingReceipts().count, 1)
+        XCTAssertEqual(try offerRepo.fetchOffer(id: fuzzyOffer.id)?.planningRules?.enrollmentCycle, .quarterly)
     }
 }

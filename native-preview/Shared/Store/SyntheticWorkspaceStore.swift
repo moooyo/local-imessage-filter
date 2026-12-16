@@ -193,9 +193,18 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
 
         func project(_ item: PendingFactItem, source: SourceRecord?, target: ReceiptTargetKind) -> SyntheticPendingReceipt {
             let meta = catalog.receiptMeta[item.id]
+            let defaultHeadline: String
+            switch target {
+            case .sharedPoolBalanceCheckpoint:
+                defaultHeadline = "\(item.fact.issuer) · 待核对余额回执"
+            case .sharedPoolUsage:
+                defaultHeadline = "\(item.fact.issuer) · 待核对核销回执"
+            case .campaignCandidates:
+                defaultHeadline = "\(item.fact.issuer) · 待核对回执"
+            }
             return SyntheticPendingReceipt(
                 pendingFact: item,
-                headline: meta?.headline ?? "\(item.fact.issuer) · 待核对回执",
+                headline: meta?.headline ?? defaultHeadline,
                 rawExcerpt: source?.rawText ?? item.fact.summary,
                 receivedDisplay: meta?.receivedDisplay ?? String(item.createdAt.prefix(10)),
                 targetKind: target
@@ -205,11 +214,14 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         for pending in pendingEntitlementReceipts {
             guard let amount = pending.item.fact.amount, let unit = pending.item.fact.unit else { continue }
             let quantity = ScaledQuantity(double: abs(amount), unit: unit)
-            result.append(project(pending.item, source: sourceById[pending.sourceId],
-                                  target: .sharedPoolUsage(quantity: quantity)))
+            let target: ReceiptTargetKind = pending.item.fact.category == .balanceCheckpoint
+                ? .sharedPoolBalanceCheckpoint(balance: quantity)
+                : .sharedPoolUsage(quantity: quantity)
+            result.append(project(pending.item, source: sourceById[pending.sourceId], target: target))
         }
         for source in pendingSources {
-            for item in source.pendingFacts where !item.isAmbiguousEntitlementPoolReceipt && !item.candidateOfferIds.isEmpty {
+            for item in source.pendingFacts where !item.isAmbiguousEntitlementPoolReceipt &&
+                (!item.candidateOfferIds.isEmpty || !item.candidateEntitlementIds.isEmpty) {
                 result.append(project(item, source: source, target: .campaignCandidates(offerIds: item.candidateOfferIds)))
             }
         }
@@ -327,6 +339,11 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         return token
     }
 
+    public func pairVoucherCode(_ code: String, basedOn voucher: EntitlementRecord) throws {
+        defer { reload() }
+        try walletRepo.pairVoucherCode(code, basedOn: voucher)
+    }
+
     @discardableResult
     public func markVoucherUsed(entitlementId: String) throws -> TargetedUndoToken {
         guard let item = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }) else {
@@ -370,57 +387,123 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             } catch { throw mapCoreError(error, defaultMessage: "这条回执已处理。") }
             message = "已忽略该回执"
 
-        case .bindOffer(let offerId, let chosenPeriod, let chosenHolding, let slot):
-            guard pending.candidateOfferIds.contains(offerId),
-                  let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
-                throw WorkspaceWriteError.recordNotFound("所选活动不可用。")
-            }
-            let trimmedChosen = chosenPeriod?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let explicitChosen = trimmedChosen?.isEmpty == false ? trimmedChosen : nil
-            let rawModelPeriod = pending.fact.period?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let validModelPeriod = rawModelPeriod.flatMap {
-                !$0.isEmpty && CalendarPlanner.isValidReceiptPeriod($0, for: offer) ? $0 : nil
-            }
-            guard let periodKey = explicitChosen ?? validModelPeriod else {
-                throw WorkspaceWriteError.staleState("请先核对回执期次。")
-            }
-            let matches = participations.filter { $0.offerId == offerId && $0.periodKey == periodKey }
-            guard chosenHolding != nil || matches.count <= 1 else {
-                throw WorkspaceWriteError.staleState("请先核对回执对应的卡片。")
-            }
-            let existing = matches.first { chosenHolding == nil || $0.subjectHoldingId == chosenHolding }
-            let holdingID = chosenHolding ?? existing?.subjectHoldingId
-            do {
-                if pending.fact.category != .enrollment {
-                    _ = try sourceRepo.confirmPendingCampaignFact(sourceId: source.id, pending: pending, offer: offer,
-                        periodKey: periodKey, holdingID: holdingID, basedOn: existing, now: now)
-                    reload()
-                    activeToast = WorkspaceToast(message: "已将回执归属到「\(offer.title)」")
-                    return nil
-                }
-                let undo = try sourceRepo.confirmPendingEnrollment(
-                    sourceId: source.id, pending: pending, offer: offer, periodKey: periodKey,
-                    holdingID: holdingID, slot: slot, basedOn: existing, now: now
-                )
-                effect = .boundOffer(undo)
-            } catch { throw mapCoreError(error, defaultMessage: "回执归属失败。") }
-            message = "已将回执归属到「\(offer.title)」"
-
+        case .bindOffer(let offerId, let period, let holdingID, let slot, let cycle):
+            return try confirmCampaignReceipt(source: source, pending: pending, offerId: offerId, period: period,
+                holdingID: holdingID, slot: slot, verifiedEnrollmentCycle: cycle, now: now)
+        case .matchVoucher(let id):
+            guard let unit = entitlements.first(where: { $0.id == id }) else { throw WorkspaceWriteError.recordNotFound("券已移除。") }
+            defer { reload() }
+            try sourceRepo.confirmVoucherMatch(pending, basedOn: unit, now: now)
+            activeToast = WorkspaceToast(message: "已关联原有券，使用状态不变")
+            return nil
         case .applySharedPoolUsage(let entitlementId):
+            let isCheckpoint = pending.fact.category == .balanceCheckpoint
             let result: ReceiptMutationResult
             do {
                 result = try sourceRepo.receipts.confirmEntitlementReceipt(
                     sourceId: source.id, pendingFactId: receiptId, targetEntitlementId: entitlementId, now: now
                 )
-            } catch { throw mapCoreError(error, defaultMessage: "回执核销失败。") }
+            } catch {
+                reload()
+                throw mapCoreError(error, defaultMessage: isCheckpoint ? "回执余额更新失败。" : "回执核销失败。")
+            }
             guard let handle = result.undoHandle else { throw WorkspaceWriteError.staleState("这条回执已处理。") }
             effect = .appliedSharedPoolUsage(handle: handle)
-            message = "已确认共享池核销，剩余 \(result.remainingBalance?.formattedString ?? "0")"
+            let remainder = result.remainingBalance?.formattedString ?? "0"
+            message = isCheckpoint
+                ? "已确认共享池余额更新，当前剩余 \(remainder)"
+                : "已确认共享池核销，剩余 \(remainder)"
         }
 
         reload()
         let token = TargetedUndoToken(kind: .receiptConfirmation(effect))
         activeToast = WorkspaceToast(message: message, undoToken: token)
+        return token
+    }
+
+    public func hasParticipation(offerId: String, periodKey: String) -> Bool {
+        participations.contains { $0.offerId == offerId && $0.periodKey == periodKey }
+    }
+
+    /// Mac-only campaign receipt confirmation that can atomically persist a newly verified signup cycle.
+    private func confirmCampaignReceipt(
+        source: SourceRecord, pending: PendingFactItem, offerId: String, period: String?,
+        holdingID chosenHolding: String?, slot: String?, verifiedEnrollmentCycle: EnrollmentCycle?, now: String
+    ) throws -> TargetedUndoToken? {
+        guard pending.candidateOfferIds.contains(offerId),
+              let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("所选活动不可用。")
+        }
+
+        var previewOffer = offer
+        if let verifiedEnrollmentCycle {
+            var rules = previewOffer.planningRules ?? OfferPlanningRules()
+            rules.enrollmentCycle = verifiedEnrollmentCycle
+            previewOffer.planningRules = rules
+        }
+        let category = pending.fact.category
+        let trimmedChosen = period?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitChosen = trimmedChosen?.isEmpty == false ? trimmedChosen : nil
+        let rawModelPeriod = pending.fact.period?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validModelPeriod = rawModelPeriod.flatMap {
+            !$0.isEmpty && CalendarPlanner.isValidReceiptPeriod($0, for: previewOffer, category: category) ? $0 : nil
+        }
+        let autoOneTime: String? = (category == .enrollment
+            && previewOffer.planningRules?.enrollmentCycle == .oneTime
+            && explicitChosen == nil && validModelPeriod == nil) ? "one_time" : nil
+        guard let periodKey = explicitChosen ?? validModelPeriod ?? autoOneTime else {
+            if CalendarPlanner.requiresVerifiedEnrollmentCycle(
+                for: previewOffer,
+                explicitPeriod: rawModelPeriod,
+                hasExistingParticipation: false,
+                category: category
+            ) {
+                throw WorkspaceWriteError.staleState("请先核实活动报名周期并填写匹配期次。")
+            }
+            throw WorkspaceWriteError.staleState("请先核对回执期次。")
+        }
+
+        let matches = participations.filter { $0.offerId == offerId && $0.periodKey == periodKey }
+        guard chosenHolding != nil || matches.count <= 1 else {
+            throw WorkspaceWriteError.staleState("请先核对回执对应的卡片。")
+        }
+        let existing = matches.first { chosenHolding == nil || $0.subjectHoldingId == chosenHolding }
+        let holdingID = chosenHolding ?? existing?.subjectHoldingId
+        let effect: ReceiptAppliedEffect
+
+        do {
+            if category != .enrollment {
+                _ = try sourceRepo.confirmPendingCampaignFact(
+                    sourceId: source.id, pending: pending, offer: offer,
+                    periodKey: periodKey, holdingID: holdingID, basedOn: existing, now: now
+                )
+                reload()
+                activeToast = WorkspaceToast(message: "已将回执归属到「\(offer.title)」")
+                return nil
+            }
+            let undo = try sourceRepo.confirmPendingEnrollment(
+                sourceId: source.id, pending: pending, offer: offer, periodKey: periodKey,
+                holdingID: holdingID, slot: slot, basedOn: existing,
+                verifiedEnrollmentCycle: verifiedEnrollmentCycle, now: now
+            )
+            effect = .boundOffer(undo)
+        } catch WriteConflict.stale("period") {
+            if CalendarPlanner.requiresVerifiedEnrollmentCycle(
+                for: previewOffer,
+                explicitPeriod: rawModelPeriod,
+                hasExistingParticipation: existing != nil,
+                category: category
+            ) {
+                throw WorkspaceWriteError.staleState("活动仅标有营销周期文案，请先在 Mac 核实真实报名周期。")
+            }
+            throw WorkspaceWriteError.staleState("回执期次与活动报名周期或截止日期不符。")
+        } catch {
+            throw mapCoreError(error, defaultMessage: "回执归属失败。")
+        }
+
+        reload()
+        let token = TargetedUndoToken(kind: .receiptConfirmation(effect))
+        activeToast = WorkspaceToast(message: "已将回执归属到「\(offer.title)」", undoToken: token)
         return token
     }
 

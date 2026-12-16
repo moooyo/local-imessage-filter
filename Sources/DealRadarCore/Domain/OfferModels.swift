@@ -113,6 +113,10 @@ public struct OfferEvidence: Codable, Hashable, Sendable {
     public let assetHash: String?
     public let regionBBox: [Double]?
     public let observedAt: String
+    /// Current offer fields supported by this evidence source (nil when unattributed; never stores historical values).
+    var supportedFields: [String]?
+    var supportedProviders: [String]?
+    var supportedFitClauses: [SingleCardClause]?
 
     public init(
         sourceId: String,
@@ -132,6 +136,28 @@ public struct OfferEvidence: Codable, Hashable, Sendable {
         self.assetHash = assetHash
         self.regionBBox = regionBBox
         self.observedAt = observedAt
+        self.supportedFields = nil
+        self.supportedProviders = nil
+        self.supportedFitClauses = nil
+    }
+
+    func withSupport(
+        fields: [String]?,
+        providers: [String]? = nil,
+        fitClauses: [SingleCardClause]? = nil
+    ) -> OfferEvidence {
+        var copy = self
+        copy.supportedFields = fields.map { Array(Set($0)).sorted() }
+        copy.supportedProviders = providers.flatMap { list in
+            let normalized = OfferVisibility.normalizeProviderKeys(list)
+            return normalized.isEmpty ? nil : normalized
+        }
+        copy.supportedFitClauses = fitClauses.flatMap { list in
+            var unique: [SingleCardClause] = []
+            for clause in list where !unique.contains(clause) { unique.append(clause) }
+            return unique.isEmpty ? nil : unique
+        }
+        return copy
     }
 
     public var dedupKey: String {
@@ -208,6 +234,28 @@ public enum EnrollmentMode: String, Codable, Hashable, CaseIterable, Sendable {
     case unknown
 }
 
+/// Verified signup cycle granularity stored in user-owned `planning_json`,
+/// distinct from free-text marketing `OfferRecord.cadence`.
+public enum EnrollmentCycle: String, Codable, Hashable, CaseIterable, Sendable {
+    case daily
+    case weekly
+    case monthly
+    case quarterly
+    case yearly
+    case oneTime = "one_time"
+
+    var granularityRank: Int {
+        switch self {
+        case .daily: return 1
+        case .weekly: return 2
+        case .monthly: return 3
+        case .quarterly: return 4
+        case .yearly: return 5
+        case .oneTime: return 6
+        }
+    }
+}
+
 public enum QuotaPeriod: String, Codable, Hashable, CaseIterable, Sendable {
     case daily
     case weekly
@@ -243,6 +291,8 @@ public struct SpendTier: Codable, Hashable, Sendable {
 
 public struct OfferPlanningRules: Codable, Hashable, Sendable {
     public var enrollmentMode: EnrollmentMode?
+    /// Explicit verified signup cycle (separate from free-text marketing `cadence`).
+    public var enrollmentCycle: EnrollmentCycle?
     public var enrollmentDeadline: String? // ISO civil date or UTC instant
     /// Explicit additional windows only; never infer them from a drop schedule.
     public var additionalEnrollmentDeadlines: [String]?
@@ -254,6 +304,7 @@ public struct OfferPlanningRules: Codable, Hashable, Sendable {
 
     public init(
         enrollmentMode: EnrollmentMode? = nil,
+        enrollmentCycle: EnrollmentCycle? = nil,
         enrollmentDeadline: String? = nil,
         additionalEnrollmentDeadlines: [String]? = nil,
         paymentChannel: String? = nil,
@@ -263,6 +314,7 @@ public struct OfferPlanningRules: Codable, Hashable, Sendable {
         tiers: [SpendTier]? = nil
     ) {
         self.enrollmentMode = enrollmentMode
+        self.enrollmentCycle = enrollmentCycle
         self.enrollmentDeadline = enrollmentDeadline
         self.additionalEnrollmentDeadlines = additionalEnrollmentDeadlines
         self.paymentChannel = paymentChannel
@@ -702,6 +754,39 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         if case .automaticallyTracked = remaining.campaignTrackingState,
            !stayingParts.contains(where: \.trackingEnabled) {
             remaining.clearAutomaticTracking(now: now)
+        }
+    }
+}
+
+extension OfferRecord {
+    /// Only current values can confer support. A source losing a field cannot later
+    /// remove the replacement value when split from the campaign.
+    var evidenceFields: [String: String] {
+        let values: [String: String?] = [
+            "issuer": IssuerRegistry.canonicalKey(for: issuer), "title": title, "benefit": benefit,
+            "category": category.rawValue, "audience": audience == .unknown ? nil : audience.rawValue,
+            "cadence": cadence, "deadline": deadline, "path": path, "fit_json": fitJSON,
+            "provider_keys_json": providerKeys.isEmpty ? nil : providerKeysJSON
+        ]
+        return values.compactMapValues { value in
+            value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? value : nil
+        }
+    }
+
+    /// Shared by editing, absorption and peer merge. Filter individual branches even
+    /// when the combined eligibility predicate differs from the source predicate.
+    func supportedEvidence(from source: OfferRecord, promote: Bool = true) -> [OfferEvidence] {
+        let evidence = source.evidence
+        guard promote else { return evidence.map { $0.withSupport(fields: []) } }
+        guard evidence.contains(where: { $0.supportedFields != nil }) else { return evidence }
+        let current = evidenceFields, original = source.evidenceFields
+        let supported = Set(current.keys.filter { current[$0] == original[$0] })
+        let providers = Set(providerKeys), clauses = fitPredicate?.clauses ?? []
+        return evidence.map { item in
+            guard let fields = item.supportedFields else { return item }
+            return item.withSupport(fields: fields.filter(supported.contains),
+                providers: item.supportedProviders?.filter(providers.contains),
+                fitClauses: item.supportedFitClauses?.filter(clauses.contains))
         }
     }
 }

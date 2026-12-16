@@ -205,7 +205,8 @@ public final class SourceRepository: Sendable {
         }
     }
 
-    /// Read the original material and current reviews in a single snapshot.
+    /// Read the original material and current reviews in a single snapshot,
+    /// recomputing live allowance-pool candidates for pending pool receipts.
     public func fetchSourcesWithPendingFacts() throws -> [SourceRecord] {
         try db.read { try ReceiptFact.pendingSources(in: $0) }
     }
