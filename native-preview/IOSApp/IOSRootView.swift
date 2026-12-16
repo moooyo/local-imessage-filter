@@ -238,7 +238,7 @@ struct IOSRootView: View {
             Button {
                 showPendingSheet = true
             } label: {
-                let count = store.pendingProjection().totalCount
+                let count = store.pendingProjection().badgeCount
                 HStack(spacing: 4) {
                     Image(systemName: "bell.badge")
                     if count > 0 {

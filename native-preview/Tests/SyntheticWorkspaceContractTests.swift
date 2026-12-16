@@ -116,9 +116,18 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertEqual(emptyCardGroup?.rows.count, 0, "Empty cards should remain visible inline.")
         XCTAssertEqual(independentGroup?.rows.first?.entitlement.id, SyntheticWorkspaceFixtures.EntitlementID.independentCinema)
 
-        // Shared pool holds 3.50 points (350 minorUnits) and must be counted ONCE across both cards.
+        // Shared pool holds 3.50 points (350 minorUnits) counted ONCE across both cards,
+        // plus classic-only lounge pool (2.00 points = 200 minorUnits) -> 550 total deduplicated points.
         let metrics = store.walletSummaryMetrics()
-        XCTAssertEqual(metrics.deduplicatedPoolPoints.minorUnits, 350)
+        XCTAssertEqual(metrics.deduplicatedPoolPoints.minorUnits, 550)
+        XCTAssertEqual(
+            store.entitlementDetail(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool, contextHoldingId: nil)?.remainingBalance?.minorUnits,
+            350
+        )
+        XCTAssertEqual(
+            store.entitlementDetail(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.classicLoungePool, contextHoldingId: nil)?.remainingBalance?.minorUnits,
+            200
+        )
         XCTAssertEqual(metrics.availableVoucherCount, 2)
         XCTAssertEqual(metrics.redeemableMiles.minorUnits, 2_864_000)
     }
@@ -128,6 +137,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         let iphoneStore = SyntheticWorkspaceStore(capabilities: .iphone)
         XCTAssertTrue(iphoneStore.pendingReceipts().isEmpty)
         XCTAssertTrue(iphoneStore.pendingProjection().receipts.isEmpty)
+        XCTAssertEqual(iphoneStore.pendingProjection().badgeCount, 5)
         XCTAssertThrowsError(
             try iphoneStore.confirmReceipt(
                 receiptId: SyntheticWorkspaceFixtures.ReceiptID.sharedPoolUsage,
@@ -142,31 +152,73 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         // Mac exposes and resolves both shared-pool usage receipt and ambiguous enrollment receipt.
         let macStore = SyntheticWorkspaceStore(capabilities: .mac)
         XCTAssertEqual(macStore.pendingReceipts().count, 2)
+        XCTAssertEqual(macStore.pendingProjection().badgeCount, 7)
 
         let poolReceiptId = SyntheticWorkspaceFixtures.ReceiptID.sharedPoolUsage
+        let poolReceipt = try XCTUnwrap(macStore.pendingReceipts().first(where: { $0.id == poolReceiptId }))
+        XCTAssertEqual(
+            Set(poolReceipt.pendingFact.candidateEntitlementIds),
+            Set([
+                SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool,
+                SyntheticWorkspaceFixtures.EntitlementID.classicLoungePool,
+            ])
+        )
         XCTAssertThrowsError(try macStore.confirmReceipt(
             receiptId: poolReceiptId,
             choice: .applySharedPoolUsage(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.coffeeVoucherA)
         ))
         XCTAssertEqual(macStore.pendingReceipts().count, 2)
-        XCTAssertEqual(macStore.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 350)
+        XCTAssertEqual(macStore.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 550)
         let poolReceiptUndo = try XCTUnwrap(macStore.confirmReceipt(
             receiptId: poolReceiptId,
             choice: .applySharedPoolUsage(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool)
         ))
-        XCTAssertEqual(macStore.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 300)
+        XCTAssertEqual(macStore.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 500)
+        XCTAssertEqual(
+            macStore.entitlementDetail(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool, contextHoldingId: nil)?.remainingBalance?.minorUnits,
+            300
+        )
+        XCTAssertEqual(
+            macStore.entitlementDetail(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.classicLoungePool, contextHoldingId: nil)?.remainingBalance?.minorUnits,
+            200
+        )
         XCTAssertEqual(macStore.pendingReceipts().count, 1)
 
-        // Perform an independent subsequent manual deduction of 0.50 points (balance -> 2.50).
+        // Perform an independent subsequent manual deduction of 0.50 points (balance -> 2.50 on shared pool).
         _ = try macStore.deductSharedPool(
             entitlementId: SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool,
             minorUnits: 50
         )
-        XCTAssertEqual(macStore.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 250)
+        XCTAssertEqual(macStore.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 450)
 
         // Undoing ONLY the receipt confirmation must revert the receipt's -0.50 entry while keeping the manual -0.50 entry!
         XCTAssertTrue(macStore.performUndo(poolReceiptUndo))
-        XCTAssertEqual(macStore.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 300)
+        XCTAssertEqual(macStore.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 500)
+        XCTAssertEqual(
+            macStore.entitlementDetail(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool, contextHoldingId: nil)?.remainingBalance?.minorUnits,
+            300
+        )
+        XCTAssertEqual(macStore.pendingReceipts().count, 2)
+
+        // After undo, choosing the alternate candidate pool debits only that pool and supports targeted undo too.
+        let alternatePoolUndo = try XCTUnwrap(macStore.confirmReceipt(
+            receiptId: poolReceiptId,
+            choice: .applySharedPoolUsage(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.classicLoungePool)
+        ))
+        XCTAssertEqual(
+            macStore.entitlementDetail(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool, contextHoldingId: nil)?.remainingBalance?.minorUnits,
+            300
+        )
+        XCTAssertEqual(
+            macStore.entitlementDetail(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.classicLoungePool, contextHoldingId: nil)?.remainingBalance?.minorUnits,
+            150
+        )
+        XCTAssertEqual(macStore.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 450)
+        XCTAssertTrue(macStore.performUndo(alternatePoolUndo))
+        XCTAssertEqual(
+            macStore.entitlementDetail(entitlementId: SyntheticWorkspaceFixtures.EntitlementID.classicLoungePool, contextHoldingId: nil)?.remainingBalance?.minorUnits,
+            200
+        )
         XCTAssertEqual(macStore.pendingReceipts().count, 2)
 
         // Confirm ambiguous enrollment receipt onto Winter Dining challenge.
@@ -224,9 +276,9 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         let undoPool = try store.deductSharedPool(entitlementId: poolId, minorUnits: 50)
         _ = try store.markVoucherUsed(entitlementId: voucherA)
 
-        XCTAssertEqual(store.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 300)
+        XCTAssertEqual(store.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 500)
         XCTAssertTrue(store.performUndo(undoPool))
-        XCTAssertEqual(store.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 350)
+        XCTAssertEqual(store.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 550)
         XCTAssertEqual(
             store.entitlementDetail(entitlementId: voucherA, contextHoldingId: nil)?.entitlement.state,
             .used,
@@ -245,7 +297,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
                 return XCTFail("Expected WorkspaceWriteError.invalidQuantity, got \(error)")
             }
         }
-        XCTAssertEqual(storeA.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 350)
+        XCTAssertEqual(storeA.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 550)
 
         // Dismissing the shared-pool receipt uses real ReceiptConfirmationService without mutating pool balance.
         XCTAssertNil(try storeA.confirmReceipt(
@@ -254,7 +306,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         ))
         XCTAssertNil(storeA.activeToast?.undoToken)
         XCTAssertEqual(storeA.pendingReceipts().count, 1)
-        XCTAssertEqual(storeA.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 350)
+        XCTAssertEqual(storeA.walletSummaryMetrics().deduplicatedPoolPoints.minorUnits, 550)
 
         // Separate store instances keep isolated in-memory containers.
         XCTAssertEqual(storeB.pendingReceipts().count, 2)
@@ -262,5 +314,208 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         // Reset restores a clean synthetic in-memory container.
         storeA.resetSyntheticLibrary()
         XCTAssertEqual(storeA.pendingReceipts().count, 2)
+    }
+
+    func testPendingBadgeMirrorsKernelCountAndProgressReviewKeepsPanelNonEmpty() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        let walletRepo = WalletRepository(container: container)
+        let sourceRepo = SourceRepository(container: container)
+        try SyntheticWorkspaceFixtures.seed(offerRepo: offerRepo, walletRepo: walletRepo, sourceRepo: sourceRepo)
+
+        let store = SyntheticWorkspaceStore(capabilities: .mac, container: container)
+        XCTAssertEqual(store.pendingProjection().badgeCount, 7)
+        XCTAssertEqual(store.pendingProjection().receipts.count, 2)
+
+        // Commit a pending progress review: visible receipts grow to 3, but badgeCount stays at kernel count 7.
+        let dining = try XCTUnwrap(try offerRepo.fetchOffer(id: SyntheticWorkspaceFixtures.OfferID.winterDining))
+        let travel = try XCTUnwrap(try offerRepo.fetchOffer(id: SyntheticWorkspaceFixtures.OfferID.winterTravel))
+        let progressSource = try sourceRepo.captureSource(
+            SourceRecord(
+                id: "src-progress-review",
+                kind: .messages,
+                streamKey: "synthetic:messages",
+                receivedAt: "2026-12-18T02:00:00Z",
+                discoverStatus: .done,
+                factStatus: .pending,
+                rawText: "【招商银行】冬日加赠活动新增消费 100 元。"
+            ),
+            now: "2026-12-18T02:00:00Z"
+        )
+        let progressFact = FactReadItem(
+            src: "B1",
+            category: .progress,
+            polarity: .confirmed,
+            issuer: "招商银行",
+            campaignName: "冬日加赠",
+            summary: "新增消费 100 元",
+            amount: 100,
+            unit: .cny,
+            progressKind: .delta,
+            cutoffDate: "2026-12-18",
+            period: "2026-12"
+        )
+        let commit = try sourceRepo.commitFacts(
+            [.init(fact: progressFact, unresolved: [dining, travel])],
+            source: progressSource,
+            now: "2026-12-18T02:00:00Z"
+        )
+        XCTAssertEqual(commit.queued, 1)
+        store.reload()
+
+        let projection = store.pendingProjection()
+        XCTAssertEqual(projection.badgeCount, 7)
+        XCTAssertEqual(projection.receipts.count, 3)
+        XCTAssertFalse(projection.isEmpty)
+
+        // Panel with ONLY a progress review: badgeCount == 0 while isEmpty == false so the review remains visible.
+        let soloContainer = try DatabaseContainer(inMemory: true)
+        let soloOffers = OfferRepository(container: soloContainer)
+        let soloSources = SourceRepository(container: soloContainer)
+        let soloOffer = try soloOffers.insertOffer(OfferRecord(
+            id: "o-solo-progress", issuer: "招商银行", title: "消费礼", benefit: "50元",
+            category: .taskCampaign, deadline: "2026-12-31", publishedAt: "2026-12-18T00:00:00Z"
+        ))
+        let soloSrc = try soloSources.captureSource(
+            SourceRecord(
+                id: "src-solo-progress", kind: .messages, streamKey: "synthetic:messages",
+                receivedAt: "2026-12-18T02:00:00Z", discoverStatus: .done, factStatus: .pending,
+                rawText: "【招商银行】消费礼新增 100 元。"
+            ),
+            now: "2026-12-18T02:00:00Z"
+        )
+        _ = try soloSources.commitFacts(
+            [.init(fact: progressFact, unresolved: [soloOffer])],
+            source: soloSrc,
+            now: "2026-12-18T02:00:00Z"
+        )
+        let soloStore = SyntheticWorkspaceStore(capabilities: .mac, container: soloContainer)
+        let soloProjection = soloStore.pendingProjection()
+        XCTAssertEqual(soloProjection.badgeCount, 0)
+        XCTAssertEqual(soloProjection.receipts.count, 1)
+        XCTAssertFalse(soloProjection.isEmpty)
+    }
+
+    func testPurgingSoleCandidateClosesPendingAwardReviewAndKeepsIndependentVoucher() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        let walletRepo = WalletRepository(container: container)
+        let sourceRepo = SourceRepository(container: container)
+        try SyntheticWorkspaceFixtures.seed(offerRepo: offerRepo, walletRepo: walletRepo, sourceRepo: sourceRepo)
+
+        let tempOffer = try offerRepo.insertOffer(OfferRecord(
+            id: "offer-temp-award", issuer: "招商银行", title: "临时咖啡券活动", benefit: "20元券",
+            category: .taskCampaign, cadence: "每月 1 次", deadline: "2026-12-31", publishedAt: "2026-12-18T00:00:00Z"
+        ))
+        let awardSrc = try sourceRepo.captureSource(
+            SourceRecord(
+                id: "src-temp-award", kind: .messages, streamKey: "synthetic:messages",
+                receivedAt: "2026-12-18T02:05:00Z", discoverStatus: .done, factStatus: .pending,
+                rawText: "【招商银行】临时咖啡券活动已发券 TEMP-9988。"
+            ),
+            now: "2026-12-18T02:05:00Z"
+        )
+        let awardFact = FactReadItem(
+            src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "招商银行",
+            campaignName: "临时咖啡券活动", summary: "已发券 TEMP-9988", amount: 20, unit: .cny,
+            credentialCode: "TEMP-9988", rewardKind: .voucher
+        )
+        let commit = try sourceRepo.commitFacts(
+            [.init(fact: awardFact, unresolved: [tempOffer])],
+            source: awardSrc,
+            now: "2026-12-18T02:05:00Z"
+        )
+        XCTAssertEqual(commit.queued, 1)
+
+        let store = SyntheticWorkspaceStore(capabilities: .mac, container: container)
+        XCTAssertEqual(store.pendingProjection().badgeCount, 8)
+        XCTAssertEqual(store.pendingReceipts().count, 3)
+
+        _ = try offerRepo.softDeleteOffer(offerId: tempOffer.id, now: "2026-11-01T00:00:00Z")
+        let cutoff = try XCTUnwrap(ISO8601Timestamp.date(from: "2026-12-18T02:10:00Z"))
+        XCTAssertEqual(try offerRepo.purgeExpiredTrash(olderThan: cutoff, now: "2026-12-18T02:10:00Z"), 1)
+
+        store.reload()
+        XCTAssertEqual(store.pendingProjection().badgeCount, 7)
+        XCTAssertEqual(store.pendingReceipts().count, 2)
+        XCTAssertTrue(try walletRepo.fetchActiveEntitlements().contains { $0.credentialCode == "TEMP-9988" })
+        XCTAssertEqual(try sourceRepo.receiptFacts(for: .source(awardSrc.id)).first?.decision, .applied)
+    }
+
+    func testPendingPeriodResolutionAllowsCorrectingInvalidModelPeriodWithoutOverwritingValidOne() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        let walletRepo = WalletRepository(container: container)
+        let sourceRepo = SourceRepository(container: container)
+        try SyntheticWorkspaceFixtures.seed(offerRepo: offerRepo, walletRepo: walletRepo, sourceRepo: sourceRepo)
+
+        let dining = try XCTUnwrap(try offerRepo.fetchOffer(id: SyntheticWorkspaceFixtures.OfferID.winterDining))
+
+        // Valid explicit model period cannot be overwritten by manual input.
+        let validResolved = PendingPanelView.resolvedReceiptPeriod(
+            modelPeriod: "2026-12",
+            manualInput: "2026-11",
+            for: dining
+        )
+        XCTAssertFalse(validResolved.needsManualInput)
+        XCTAssertEqual(validResolved.effectivePeriod, "2026-12")
+
+        // Invalid model period requires manual input and passes only the corrected period.
+        let invalidWithoutManual = PendingPanelView.resolvedReceiptPeriod(
+            modelPeriod: "2026-13",
+            manualInput: "",
+            for: dining
+        )
+        XCTAssertTrue(invalidWithoutManual.needsManualInput)
+        XCTAssertNil(invalidWithoutManual.effectivePeriod)
+
+        let invalidWithCorrection = PendingPanelView.resolvedReceiptPeriod(
+            modelPeriod: "2026-13",
+            manualInput: " 2026-12 ",
+            for: dining
+        )
+        XCTAssertTrue(invalidWithCorrection.needsManualInput)
+        XCTAssertEqual(invalidWithCorrection.effectivePeriod, "2026-12")
+
+        // End-to-end: commit a pending enrollment with invalid period "2026-13", reject blank, accept corrected "2026-12".
+        let badSrc = try sourceRepo.captureSource(
+            SourceRecord(
+                id: "src-bad-period", kind: .messages, streamKey: "synthetic:messages",
+                receivedAt: "2026-12-18T02:15:00Z", discoverStatus: .done, factStatus: .pending,
+                rawText: "【招商银行】冬日加赠餐饮挑战已成功报名。"
+            ),
+            now: "2026-12-18T02:15:00Z"
+        )
+        let badFact = FactReadItem(
+            src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招商银行",
+            campaignName: "冬日加赠 · 餐饮挑战", summary: "已成功报名", period: "2026-13"
+        )
+        let badCommit = try sourceRepo.commitFacts(
+            [.init(fact: badFact, target: dining)],
+            source: badSrc,
+            now: "2026-12-18T02:15:00Z"
+        )
+        XCTAssertEqual(badCommit.queued, 1)
+
+        let store = SyntheticWorkspaceStore(capabilities: .mac, container: container)
+        let badReceipt = try XCTUnwrap(store.pendingReceipts().first(where: { $0.pendingFact.fact.period == "2026-13" }))
+        XCTAssertThrowsError(try store.confirmReceipt(
+            receiptId: badReceipt.id,
+            choice: .bindOffer(offerId: dining.id, period: nil)
+        ))
+        XCTAssertThrowsError(try store.confirmReceipt(
+            receiptId: badReceipt.id,
+            choice: .bindOffer(offerId: dining.id, period: "2026-13")
+        ))
+        // Valid explicit model period on winterEnrollment must reject overwriting with another period.
+        XCTAssertThrowsError(try store.confirmReceipt(
+            receiptId: SyntheticWorkspaceFixtures.ReceiptID.winterEnrollment,
+            choice: .bindOffer(offerId: dining.id, period: "2026-11")
+        ))
+        _ = try store.confirmReceipt(
+            receiptId: badReceipt.id,
+            choice: .bindOffer(offerId: dining.id, period: "2026-12")
+        )
+        XCTAssertEqual(store.offerDetail(offerId: dining.id)?.openOccurrence?.enrollmentState, .enrolled)
     }
 }

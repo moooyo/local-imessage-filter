@@ -39,11 +39,10 @@ public final class SourceRepository: Sendable {
                 .fetchOne(db) {
                 saved = existing
             } else {
-                try source.insert(db)
-                for item in source.pendingFacts {
-                    try ReceiptFact(source: source, review: item).insert(db)
-                }
-                saved = source
+                var inserted = source
+                inserted.pendingFacts = []
+                try inserted.insert(db)
+                saved = inserted
             }
 
             if let cursorKey, let cursorValue {

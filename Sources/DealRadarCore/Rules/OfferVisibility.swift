@@ -57,97 +57,77 @@ public enum OfferVisibility {
         return trimmed.contains("银行") || trimmed.contains("銀行") || lowered.contains("bank")
     }
 
-    /// Returns the effective `FitPredicate` for `offer`, neutralizing single-bank predicates that
-    /// conflict with a user-protected bank issuer unless independent co-brand or partner-bank
-    /// evidence supports that clause bank.
-    public static func effectiveFitPredicate(for offer: OfferRecord) -> FitPredicate? {
-        guard let predicate = offer.fitPredicate else { return nil }
-        return reconciledFitPredicate(predicate, for: offer, previousIssuerKey: nil).predicate
+    private static let issuerCorrectedFitMarker = "issuer_corrected_fit_pending"
+
+    private static func cardNetwork(for rawIssuer: String) -> CardNetwork? {
+        guard let known = IssuerRegistry.matchKnownIssuer(rawIssuer: rawIssuer), known.domain == .cardNetwork else { return nil }
+        return CardNetwork(rawValue: known.key)
     }
 
     static func reconciledFitPredicate(
         _ predicate: FitPredicate,
         for offer: OfferRecord,
-        previousIssuerKey: String?
+        previousIssuer: String? = nil,
+        requireIssuerLock: Bool = true
     ) -> (predicate: FitPredicate, wasReconciled: Bool) {
-        guard offer.isFieldProtected("issuer"),
-              isBankIssuer(offer.issuer),
-              !predicate.clauses.isEmpty else {
+        guard (!requireIssuerLock || offer.isFieldProtected("issuer")), !predicate.clauses.isEmpty else {
             return (predicate, false)
         }
+        let targetIsBank = isBankIssuer(offer.issuer), targetNetwork = cardNetwork(for: offer.issuer)
         let issuerKey = IssuerRegistry.canonicalKey(for: offer.issuer)
-        guard !issuerKey.isEmpty else { return (predicate, false) }
+        guard (targetIsBank || targetNetwork != nil), !issuerKey.isEmpty else { return (predicate, false) }
 
-        let clauseBankKeys = Set(
-            predicate.clauses
-                .compactMap { $0.bank.map(IssuerRegistry.canonicalKey) }
-                .filter { !$0.isEmpty }
-        )
-        // Multi-bank predicates or predicates that already include the corrected bank represent
-        // joint / co-brand campaigns rather than a single misattributed issuer.
+        let audience: AudienceScope? = offer.audience == .newCustomer ? .newCustomer : nil
+        let targetClause = targetIsBank
+            ? SingleCardClause(bank: offer.canonicalIssuer, audience: audience)
+            : SingleCardClause(network: targetNetwork, audience: audience)
+
+        func buildReconciled(keeping other: [SingleCardClause]) -> FitPredicate {
+            var clauses = [targetClause]
+            for c in other where !clauses.contains(c) { clauses.append(c) }
+            var notes = predicate.unknownNotes
+            if !notes.contains(issuerCorrectedFitMarker) { notes.append(issuerCorrectedFitMarker) }
+            return FitPredicate(clauses: clauses, exclusions: [], hasUnmodeledCondition: true, unknownNotes: notes)
+        }
+
+        let clauseBankKeys = Set(predicate.clauses.compactMap { $0.bank.map(IssuerRegistry.canonicalKey) }.filter { !$0.isEmpty })
+
+        // Re-reconcile a clause synthesized by an earlier issuer edit (e.g. bank -> network -> bank).
+        if clauseBankKeys.isEmpty, predicate.unknownNotes.contains(issuerCorrectedFitMarker) {
+            let prevNet = previousIssuer.flatMap(cardNetwork(for:))
+            guard let idx = predicate.clauses.firstIndex(where: { c in
+                c.bank == nil && c.cardType == nil && c.minTier == nil && c.specificProduct == nil && c.region == nil
+                    && c.network.map { net in prevNet.map { net == $0 } ?? (net != targetNetwork) } == true
+            }), predicate.clauses[idx] != targetClause else { return (predicate, false) }
+            var remaining = predicate.clauses
+            remaining.remove(at: idx)
+            return (buildReconciled(keeping: remaining), true)
+        }
+
         guard clauseBankKeys.count == 1, let clauseBankKey = clauseBankKeys.first, clauseBankKey != issuerKey else {
             return (predicate, false)
         }
 
-        // At edit time, only a predicate derived from the replaced issuer conflicts.
-        if let previousIssuerKey, !previousIssuerKey.isEmpty, clauseBankKey != previousIssuerKey {
-            return (predicate, false)
-        }
-
-        // At read/sync time, if historical entityKeys are populated and do not contain clauseBankKey,
-        // the clause bank was not derived from a replaced issuer.
-        if previousIssuerKey == nil, !offer.entityKeys.isEmpty, !offer.entityKeys.contains(clauseBankKey) {
-            return (predicate, false)
-        }
+        // Preserve designated partner banks that were never the replaced issuer.
+        let prevBankKey = previousIssuer.flatMap { isBankIssuer($0) ? IssuerRegistry.canonicalKey(for: $0) : nil }
+        if let prevBankKey, !prevBankKey.isEmpty, clauseBankKey != prevBankKey { return (predicate, false) }
+        if prevBankKey == nil, !offer.entityKeys.isEmpty, !offer.entityKeys.contains(clauseBankKey) { return (predicate, false) }
 
         // Preserve explicit or evidenced co-brand / partner-bank associations.
-        if offer.providerKeysJSON != "[]", offer.providerKeys.contains(clauseBankKey) {
+        if (offer.providerKeysJSON != "[]" && offer.providerKeys.contains(clauseBankKey))
+            || visibleTermKeys(for: offer).contains(clauseBankKey) {
             return (predicate, false)
         }
-        let channel = offer.planningRules?.paymentChannel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let visibleTermKeys = Set(IssuerRegistry.extractEntityKeys(
-            issuer: "",
-            title: offer.title,
-            text: "\(offer.benefit) \(offer.path ?? "") \(channel)"
-        ))
-        if visibleTermKeys.contains(clauseBankKey) {
-            return (predicate, false)
-        }
-        let evidenceText = offer.evidence.map(\.note).joined(separator: " ")
-        if !evidenceText.isEmpty {
-            let evidenceKeys = Set(IssuerRegistry.extractEntityKeys(issuer: "", title: "", text: evidenceText))
-            if evidenceKeys.contains(clauseBankKey) && evidenceKeys.contains(issuerKey) {
-                return (predicate, false)
-            }
-        }
+        let evidenceKeys = evidenceEntityKeys(for: offer.evidence)
+        if evidenceKeys.contains(clauseBankKey) && evidenceKeys.contains(issuerKey) { return (predicate, false) }
 
-        let banklessClauses = predicate.clauses.filter { ($0.bank.map(IssuerRegistry.canonicalKey) ?? "").isEmpty }
-        let correctedClause = SingleCardClause(
-            bank: offer.canonicalIssuer,
-            audience: offer.audience == .newCustomer ? .newCustomer : nil
-        )
-        var notes = predicate.unknownNotes
-        let marker = "issuer_corrected_fit_pending"
-        if !notes.contains(marker) { notes.append(marker) }
-        let sanitized = FitPredicate(
-            clauses: [correctedClause] + banklessClauses,
-            exclusions: [],
-            hasUnmodeledCondition: true,
-            unknownNotes: notes
-        )
-        return (sanitized, true)
+        let bankless = predicate.clauses.filter { ($0.bank.map(IssuerRegistry.canonicalKey) ?? "").isEmpty }
+        return (buildReconciled(keeping: bankless), true)
     }
 
-    /// Unified current provider keys from visible fields, payment channel,
-    /// eligibility clauses, and explicit persisted associations.
-    /// Historical `entityKeys` remain dedicated to deduplication recall.
-    public static func providerKeys(for offer: OfferRecord) -> Set<String> {
+    private static func visibleTermKeys(for offer: OfferRecord) -> Set<String> {
         let channel = offer.planningRules?.paymentChannel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        var keys = Set(IssuerRegistry.extractEntityKeys(
-            issuer: offer.issuer,
-            title: offer.title,
-            text: "\(offer.benefit) \(offer.path ?? "") \(channel)"
-        ))
+        var keys = Set(IssuerRegistry.extractEntityKeys(issuer: "", title: offer.title, text: "\(offer.benefit) \(offer.path ?? "") \(channel)"))
         if !channel.isEmpty {
             if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: channel) {
                 keys.insert(known.key)
@@ -155,17 +135,30 @@ public enum OfferVisibility {
                 keys.insert(IssuerRegistry.canonicalKey(for: channel))
             }
         }
-        for clause in effectiveFitPredicate(for: offer)?.clauses ?? [] {
+        keys.remove("")
+        return keys
+    }
+
+    private static func evidenceEntityKeys(for evidence: [OfferEvidence]) -> Set<String> {
+        var keys = Set(evidence.compactMap { $0.speaker.flatMap(IssuerRegistry.matchSenderShortcode)?.key })
+        let notes = evidence.map(\.note).joined(separator: " ")
+        if !notes.isEmpty { keys.formUnion(IssuerRegistry.extractEntityKeys(issuer: "", title: "", text: notes)) }
+        keys.remove("")
+        return keys
+    }
+
+    /// Unified current provider keys from visible fields, payment channel,
+    /// eligibility clauses, and explicit persisted associations.
+    /// Historical `entityKeys` remain dedicated to deduplication recall.
+    public static func providerKeys(for offer: OfferRecord) -> Set<String> {
+        var keys = visibleTermKeys(for: offer)
+        keys.formUnion(IssuerRegistry.extractEntityKeys(issuer: offer.issuer, title: "", text: ""))
+        for clause in offer.fitPredicate?.clauses ?? [] {
             let bankKey = clause.bank.map(IssuerRegistry.canonicalKey) ?? ""
-            if !bankKey.isEmpty {
-                keys.insert(bankKey)
-            } else if let network = clause.network {
-                keys.insert(network.rawValue)
-            }
+            if !bankKey.isEmpty { keys.insert(bankKey) }
+            else if let network = clause.network { keys.insert(network.rawValue) }
         }
-        if offer.providerKeysJSON != "[]" {
-            keys.formUnion(offer.providerKeys)
-        }
+        if offer.providerKeysJSON != "[]" { keys.formUnion(offer.providerKeys) }
         keys.remove("")
         return keys
     }
@@ -178,7 +171,7 @@ public enum OfferVisibility {
     static func isAssociated(
         _ offer: OfferRecord, holdings: [HoldingRecord], providerKeys precomputed: Set<String>?
     ) -> Bool {
-        let clauses = effectiveFitPredicate(for: offer)?.clauses ?? []
+        let clauses = offer.fitPredicate?.clauses ?? []
         let providers = precomputed ?? providerKeys(for: offer)
         return holdings.contains { holding in
             guard holding.active, holding.kind != .region else { return false }

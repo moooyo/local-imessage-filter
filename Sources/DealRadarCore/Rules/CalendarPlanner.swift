@@ -249,9 +249,7 @@ public enum CalendarPlanner {
     /// later explicit rejoin (ties resolve in favor of stop). Automatic tracking and undoing
     /// automatic tracking never set an explicit stop timestamp.
     public static func isCampaignExplicitlyStopped(_ offer: OfferRecord) -> Bool {
-        guard let stoppedAt = offer.effectiveTrackingStoppedAt else { return false }
-        guard let joinedAt = offer.effectiveTrackingJoinedAt else { return true }
-        return FieldClock.key(stoppedAt) >= FieldClock.key(joinedAt)
+        offer.campaignTrackingState.isExplicitlyStopped
     }
 
     static func parseDeadline(_ raw: String) -> ParsedDeadline? {

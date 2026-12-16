@@ -179,7 +179,12 @@ public final class ReceiptConfirmationService: Sendable {
         let canonicalIssuer: String
         let validatedEntry: EntitlementLogEntry
         var evidence = EvidenceGuard.ResolvedFact(fact, source: source)
-        let priorFact = try ReceiptFact.previous(evidence, in: db)
+        let priorFact: ReceiptFact?
+        do { priorFact = try ReceiptFact.previous(evidence, in: db) }
+        catch WriteConflict.stale("ambiguous_evidence") {
+            // A summary spanning previously recorded uses cannot be a new debit.
+            return .rejected(reason: "ambiguous_evidence")
+        }
         if let priorFact { evidence.key = priorFact.id }
         switch EvidenceGuard.validate(evidence, match: .unresolved([])) {
         case .appendEntitlementLog(_, let issuer, let entry):
@@ -208,36 +213,10 @@ public final class ReceiptConfirmationService: Sendable {
             return .alreadyHandled(entitlementId: prior.entitlementId, isTombstoned: prior.isTombstoned)
         }
 
-        guard !canonicalIssuer.isEmpty else { return .rejected(reason: "no_matching_allowance_pool") }
-
-        let candidatePools = try EntitlementRecord
-            .filter(
-                Column("deleted_at") == nil
-                    && Column("state") == EntitlementState.available.rawValue
-                    && Column("family") == WalletFamily.allowancePool.rawValue
-                    && Column("canonical_issuer") == canonicalIssuer
-            )
-            .order(Column("id").asc)
-            .fetchAll(db)
+        let (candidatePools, activeHoldings) = try Self.fetchCurrentCandidatePoolsAndHoldings(
+            for: fact, canonicalIssuer: canonicalIssuer, in: db
+        )
         guard !candidatePools.isEmpty else { return .rejected(reason: "no_matching_allowance_pool") }
-
-        let activeHoldings: [HoldingRecord]
-        if fact.cardLast4?.filter(\.isNumber).count == 4 {
-            let linkedIds = Array(Set(candidatePools.flatMap(\.linkedHoldingIds)))
-            if linkedIds.isEmpty {
-                activeHoldings = []
-            } else {
-                // Fetch active holdings explicitly linked to candidate pools so card-network and
-                // third-party provider pools can match cards issued by a different bank.
-                activeHoldings = try HoldingRecord
-                    .filter(keys: linkedIds)
-                    .filter(Column("active") == true)
-                    .order(Column("id").asc)
-                    .fetchAll(db)
-            }
-        } else {
-            activeHoldings = []
-        }
 
         let decision = EvidenceGuard.routeValidatedEntitlementLog(
             for: fact, source: source, anchor: anchor, entry: validatedEntry,
@@ -288,7 +267,7 @@ public final class ReceiptConfirmationService: Sendable {
         sourceId: String, pendingFactId: String, targetEntitlementId: String,
         now: String = ISO8601Timestamp.string()
     ) throws -> ReceiptMutationResult {
-        try db.write { db in
+        let outcome: Result<ReceiptMutationResult, ReceiptConfirmationError> = try db.write { db in
             guard let source = try SourceRecord.fetchOne(db, key: sourceId) else {
                 throw ReceiptConfirmationError.sourceNotFound(sourceId)
             }
@@ -309,23 +288,21 @@ public final class ReceiptConfirmationService: Sendable {
                             pendingFactId: pendingFactId, targetEntitlementId: targetEntitlementId
                         )
                     }
-                    return Self.mutationResult(
+                    return .success(Self.mutationResult(
                         scope: undoScope, version: previous?.version ?? 0, sourceId: sourceId, pending: nil, entitlement: entitlement,
                         entry: existing, logs: targetLogs, originKey: pendingFactId, wasNoOp: true
-                    )
+                    ))
                 }
-                if let prior = try Self.findPriorEffect(for: pendingFactId, excluding: targetEntitlementId, in: db),
-                   !prior.isTombstoned {
+                if let existingID = try Self.findPriorEffect(
+                    for: pendingFactId, excluding: targetEntitlementId, activeOnly: true, in: db
+                )?.entitlementId {
                     throw ReceiptConfirmationError.alreadyConfirmedOnAnotherEntitlement(
-                        pendingFactId: pendingFactId, existingEntitlementId: prior.entitlementId
+                        pendingFactId: pendingFactId, existingEntitlementId: existingID
                     )
                 }
                 throw ReceiptConfirmationError.pendingFactNotFound(sourceId: sourceId, pendingFactId: pendingFactId)
             }
 
-            guard !entitlement.isFormerlyLimitedAllowancePool else {
-                throw ReceiptConfirmationError.rejectedByEvidenceGuard("no_matching_allowance_pool")
-            }
             let pending = record.review
             guard pending.isAmbiguousEntitlementPoolReceipt else {
                 throw ReceiptConfirmationError.unsupportedFactCategory(pending.fact.category)
@@ -336,32 +313,60 @@ public final class ReceiptConfirmationService: Sendable {
             guard expectedIssuer == actualIssuer else {
                 throw ReceiptConfirmationError.issuerMismatch(expected: expectedIssuer, actual: actualIssuer)
             }
-            if !pending.candidateEntitlementIds.isEmpty, !pending.candidateEntitlementIds.contains(targetEntitlementId) {
-                throw ReceiptConfirmationError.targetNotInCandidates(
-                    targetId: targetEntitlementId, candidateIds: pending.candidateEntitlementIds
-                )
-            }
-            if let prior = try Self.findPriorEffect(for: pendingFactId, excluding: targetEntitlementId, in: db),
-               !prior.isTombstoned {
+            if let existingID = try Self.findPriorEffect(
+                for: pendingFactId, excluding: targetEntitlementId, activeOnly: true, in: db
+            )?.entitlementId {
                 throw ReceiptConfirmationError.alreadyConfirmedOnAnotherEntitlement(
-                    pendingFactId: pendingFactId, existingEntitlementId: prior.entitlementId
+                    pendingFactId: pendingFactId, existingEntitlementId: existingID
                 )
             }
 
             // Re-validate fact invariants against fresh source/pool state (explicit confirm resolves conflicts).
+            let canonicalIssuer: String
             let validatedEntry: EntitlementLogEntry
             var evidence = EvidenceGuard.ResolvedFact(pending.fact, source: source)
             evidence.key = record.id
             switch EvidenceGuard.validate(evidence, match: .unresolved([])) {
-            case .appendEntitlementLog(_, _, let entry):
-                guard targetLogs.allSatisfy({ $0.deletedAt != nil || $0.unit == entry.unit }) else {
-                    throw ReceiptConfirmationError.rejectedByEvidenceGuard("no_matching_allowance_pool")
-                }
+            case .appendEntitlementLog(_, let issuer, let entry):
+                canonicalIssuer = issuer
                 validatedEntry = entry
             case .rejected(let reason):
                 throw ReceiptConfirmationError.rejectedByEvidenceGuard(reason)
             default:
                 throw ReceiptConfirmationError.rejectedByEvidenceGuard("unexpected_guard_decision")
+            }
+
+            // Reuse current pool eligibility resolution so unbound/ineligible pools are rejected and
+            // candidates stay refreshed, while genuine multi-pool conflicts remain manually resolvable.
+            let anchor = validatedEntry.sourceBlock ?? pending.fact.src.trimmingCharacters(in: .whitespacesAndNewlines)
+            let (candidatePools, activeHoldings) = try Self.fetchCurrentCandidatePoolsAndHoldings(
+                for: pending.fact, canonicalIssuer: canonicalIssuer, in: db
+            )
+            let currentCandidateIDs = EvidenceGuard.resolveAllowancePoolCandidates(
+                for: pending.fact,
+                source: source,
+                anchor: anchor,
+                candidateEntitlements: candidatePools,
+                holdings: activeHoldings
+            ).map(\.id)
+
+            let refreshedPending = PendingFactItem(id: pending.id, fact: pending.fact,
+                candidateEntitlementIds: currentCandidateIDs, createdAt: pending.createdAt)
+
+            guard currentCandidateIDs.contains(targetEntitlementId) else {
+                if refreshedPending != pending {
+                    record.review = refreshedPending
+                    record.version += 1
+                    try record.update(db)
+                }
+                if currentCandidateIDs.isEmpty {
+                    return .failure(.rejectedByEvidenceGuard("no_matching_allowance_pool"))
+                }
+                return .failure(.targetNotInCandidates(targetId: targetEntitlementId, candidateIds: currentCandidateIDs))
+            }
+
+            guard targetLogs.allSatisfy({ $0.deletedAt != nil || $0.unit == validatedEntry.unit }) else {
+                throw ReceiptConfirmationError.rejectedByEvidenceGuard("no_matching_allowance_pool")
             }
 
             // Enforce single stable identity on target: active -> idempotent no-op; tombstone -> never resurrect.
@@ -386,16 +391,18 @@ public final class ReceiptConfirmationService: Sendable {
                 wasNoOp = false
             }
 
+            record.review = refreshedPending
             record.entitlementIDs = [entitlement.id]
             record.logID = resultEntry.id
             try record.transition(to: .applied, in: db)
             try db.execute(sql: "UPDATE sources SET updated_at = ? WHERE id = ?", arguments: [now, source.id])
 
-            return Self.mutationResult(
-                scope: undoScope, version: record.version, sourceId: sourceId, pending: pending, entitlement: entitlement,
+            return .success(Self.mutationResult(
+                scope: undoScope, version: record.version, sourceId: sourceId, pending: refreshedPending, entitlement: entitlement,
                 entry: resultEntry, logs: resultLogs, originKey: pendingFactId, wasNoOp: wasNoOp
-            )
+            ))
         }
+        return try outcome.get()
     }
 
     @discardableResult
@@ -485,7 +492,10 @@ public final class ReceiptConfirmationService: Sendable {
                 try entitlement.update(db)
 
                 if restorePendingFact, let pending = handle.pendingFact,
-                   try Self.findPriorEffect(for: pending.id, in: db)?.isTombstoned != false {
+                   !logs.contains(where: { $0.originKey == pending.id && $0.deletedAt == nil }),
+                   try Self.findPriorEffect(
+                       for: pending.id, excluding: handle.entitlementId, activeOnly: true, in: db
+                   ) == nil {
                     record.review = pending
                     restored = true
                 }
@@ -543,11 +553,47 @@ public final class ReceiptConfirmationService: Sendable {
         return merged
     }
 
+    private static func fetchCurrentCandidatePoolsAndHoldings(
+        for fact: FactReadItem,
+        canonicalIssuer: String,
+        in db: Database
+    ) throws -> (pools: [EntitlementRecord], holdings: [HoldingRecord]) {
+        guard !canonicalIssuer.isEmpty else { return ([], []) }
+        let candidatePools = try EntitlementRecord
+            .filter(
+                Column("deleted_at") == nil
+                    && Column("state") == EntitlementState.available.rawValue
+                    && Column("family") == WalletFamily.allowancePool.rawValue
+                    && Column("canonical_issuer") == canonicalIssuer
+            )
+            .order(Column("id").asc)
+            .fetchAll(db)
+        guard fact.cardLast4?.filter(\.isNumber).count == 4 else { return (candidatePools, []) }
+        let linkedIds = Set(candidatePools.flatMap(\.linkedHoldingIds))
+        guard !linkedIds.isEmpty else { return (candidatePools, []) }
+        let holdings = try HoldingRecord.filter(keys: Array(linkedIds)).filter(Column("active") == true).fetchAll(db)
+        return (candidatePools, holdings)
+    }
+
+    /// Extracts the trailing ASCII hex fingerprint (`:<16-hex>"`) from a deterministic `receiptKey`
+    /// so SQLite `instr()` skips `json_each()` on unrelated pools without allocating a JSON encoder;
+    /// returns `""` to bypass the pre-filter for non-standard keys.
+    private static func jsonFingerprintNeedle(for receiptKey: String) -> String {
+        guard let colon = receiptKey.lastIndex(of: ":") else { return "" }
+        let suffix = receiptKey[receiptKey.index(after: colon)...]
+        guard suffix.count == 16, suffix.allSatisfy(\.isHexDigit) else { return "" }
+        return ":\(suffix)\""
+    }
+
     /// Finds any prior effect across all allowance pools (including soft-deleted/other-issuer rows),
     /// ordering active entries before tombstones so active-only callers can simply check `!isTombstoned`.
     private static func findPriorEffect(
-        for receiptKey: String, excluding excludedEntitlementId: String? = nil, in db: Database
+        for receiptKey: String,
+        excluding excludedEntitlementId: String? = nil,
+        activeOnly: Bool = false,
+        in db: Database
     ) throws -> (entitlementId: String, isTombstoned: Bool)? {
+        let needle = jsonFingerprintNeedle(for: receiptKey)
         guard let row = try Row.fetchOne(
             db,
             sql: """
@@ -558,11 +604,21 @@ public final class ReceiptConfirmationService: Sendable {
                 WHERE e.family = ?
                   AND (? IS NULL OR e.id != ?)
                   AND e.logs_json != '[]'
+                  AND (? = '' OR instr(e.logs_json, ?) > 0 OR instr(e.logs_json, '\\u') > 0)
                   AND json_extract(log.value, '$.originKey') = ?
+                  AND (? = 0 OR json_extract(log.value, '$.deletedAt') IS NULL)
                 ORDER BY is_tombstoned ASC, e.id ASC
                 LIMIT 1
             """,
-            arguments: [WalletFamily.allowancePool.rawValue, excludedEntitlementId, excludedEntitlementId, receiptKey]
+            arguments: [
+                WalletFamily.allowancePool.rawValue,
+                excludedEntitlementId,
+                excludedEntitlementId,
+                needle,
+                needle,
+                receiptKey,
+                activeOnly ? 1 : 0,
+            ]
         ) else {
             return nil
         }

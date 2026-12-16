@@ -33,8 +33,8 @@ public struct PendingPanelView: View {
             HStack {
                 Text("7 日内待办")
                     .font(.headline)
-                if projection.totalCount > 0 {
-                    SemanticTag("\(projection.totalCount) 项", tone: .accent)
+                if projection.badgeCount > 0 {
+                    SemanticTag("\(projection.badgeCount) 项", tone: .accent)
                 }
                 Spacer()
                 if let onClose {
@@ -119,6 +119,23 @@ public struct PendingPanelView: View {
         }
     }
 
+    /// Resolves whether a campaign receipt needs manual period input and which period to submit
+    /// for a candidate offer. Valid explicit model periods are preserved without overwriting.
+    static func resolvedReceiptPeriod(
+        modelPeriod: String?,
+        manualInput: String?,
+        for offer: OfferRecord
+    ) -> (needsManualInput: Bool, effectivePeriod: String?) {
+        let trimmedModel = modelPeriod?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitModel = trimmedModel?.isEmpty == false ? trimmedModel : nil
+        if let explicitModel, CalendarPlanner.isValidReceiptPeriod(explicitModel, for: offer) {
+            return (false, explicitModel)
+        }
+        let trimmedManual = manualInput?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let corrected = trimmedManual?.isEmpty == false ? trimmedManual : nil
+        return (true, corrected)
+    }
+
     private func selection(_ entries: Binding<[String: String]>, for id: String) -> Binding<String> {
         Binding(get: { entries.wrappedValue[id] ?? "" }, set: { entries.wrappedValue[id] = $0 })
     }
@@ -152,8 +169,19 @@ public struct PendingPanelView: View {
                     card.canonicalInstitution == IssuerRegistry.canonicalName(for: item.fact.issuer)) &&
                     (item.fact.cardLast4 == nil || card.last4 == item.fact.cardLast4)
             }
+            let candidateDetails = offerIds.compactMap { store.offerDetail(offerId: $0) }
+            let trimmedModelPeriod = item.fact.period?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawModelPeriod = trimmedModelPeriod?.isEmpty == false ? trimmedModelPeriod : nil
+            let needsManualPeriod = candidateDetails.contains {
+                Self.resolvedReceiptPeriod(modelPeriod: rawModelPeriod, manualInput: nil, for: $0.offer).needsManualInput
+            }
             VStack(alignment: .leading, spacing: 6) {
-                if item.fact.period == nil {
+                if needsManualPeriod {
+                    if let invalidPeriod = rawModelPeriod {
+                        Text("原提取期次「\(invalidPeriod)」对候选活动无效，请手动填写有效期次。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                     TextField("回执期次，例如 2026-12", text: selection($periods, for: receipt.id))
                     if !item.candidatePeriodKeys.isEmpty {
                         Text("已有期次：" + item.candidatePeriodKeys.joined(separator: "、")).font(.caption)
@@ -167,36 +195,40 @@ public struct PendingPanelView: View {
                         }
                     }
                 }
-                ForEach(offerIds, id: \.self) { offerId in
-                    if let detail = store.offerDetail(offerId: offerId) {
-                        let period = item.fact.period ?? periods[receipt.id] ?? ""
-                        let slotKey = receipt.id + ":" + offerId + ":" + period
-                        let choices = item.fact.category == .enrollment && !period.isEmpty
-                            ? CalendarPlanner.enrollmentSlots(for: detail.offer, period: period) : []
-                        if choices.count > 1 {
-                            Picker("\(detail.offer.title) · 报名场次", selection: selection($slots, for: slotKey)) {
-                                Text("选择场次").tag("")
-                                ForEach(choices, id: \.self) { Text($0).tag($0) }
-                            }
+                ForEach(candidateDetails) { detail in
+                    let offerId = detail.id
+                    let resolved = Self.resolvedReceiptPeriod(
+                        modelPeriod: rawModelPeriod,
+                        manualInput: periods[receipt.id],
+                        for: detail.offer
+                    )
+                    let period = resolved.effectivePeriod ?? ""
+                    let slotKey = receipt.id + ":" + offerId + ":" + period
+                    let choices = item.fact.category == .enrollment && !period.isEmpty
+                        ? CalendarPlanner.enrollmentSlots(for: detail.offer, period: period) : []
+                    if choices.count > 1 {
+                        Picker("\(detail.offer.title) · 报名场次", selection: selection($slots, for: slotKey)) {
+                            Text("选择场次").tag("")
+                            ForEach(choices, id: \.self) { Text($0).tag($0) }
                         }
-                        Button {
-                            let card = holdings[receipt.id].flatMap { $0.isEmpty ? nil : $0 }
-                            let slot = slots[slotKey].flatMap { $0.isEmpty ? nil : $0 }
-                            confirm(receiptId: receipt.id, choice: .bindOffer(offerId: offerId,
-                                period: item.fact.period ?? periods[receipt.id], holdingID: card, slot: slot))
-                        } label: {
-                            HStack {
-                                Image(systemName: "checkmark.circle")
-                                Text("归属：\(detail.offer.title)")
-                                Spacer()
-                                Text(item.fact.period ?? periods[receipt.id] ?? "核对期次")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
+                    Button {
+                        let card = holdings[receipt.id].flatMap { $0.isEmpty ? nil : $0 }
+                        let slot = slots[slotKey].flatMap { $0.isEmpty ? nil : $0 }
+                        confirm(receiptId: receipt.id, choice: .bindOffer(offerId: offerId,
+                            period: resolved.effectivePeriod, holdingID: card, slot: slot))
+                    } label: {
+                        HStack {
+                            Image(systemName: "checkmark.circle")
+                            Text("归属：\(detail.offer.title)")
+                            Spacer()
+                            Text(resolved.effectivePeriod ?? "核对期次")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 Button("忽略这条回执") {
                     confirm(receiptId: receipt.id, choice: .ignore)

@@ -1,4 +1,4 @@
-import DealRadarCore
+@testable import DealRadarCore
 import Foundation
 import Testing
 
@@ -452,21 +452,21 @@ struct EventIdentityAndPlanningTests {
             reminderLevel: .normal
         )
 
-        // Mac-only pending fact confirmation
-        let srcWithPendingFact = SourceRecord(
+        // Mac-only pending fact confirmation (query-only projection for planner tests)
+        var srcWithPendingFact = SourceRecord(
             id: "src-1",
             kind: .messages,
             streamKey: "messages",
-            receivedAt: "2026-12-16T00:00:00Z",
-            pendingFacts: [
-                PendingFactItem(
-                    id: "pf-ambig",
-                    fact: FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招行", campaignName: "消费礼", summary: "已报名"),
-                    candidateOfferIds: ["o1", "o2"],
-                    createdAt: "2026-12-16T00:00:00Z"
-                )
-            ]
+            receivedAt: "2026-12-16T00:00:00Z"
         )
+        srcWithPendingFact.pendingFacts = [
+            PendingFactItem(
+                id: "pf-ambig",
+                fact: FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招行", campaignName: "消费礼", summary: "已报名"),
+                candidateOfferIds: ["o1", "o2"],
+                createdAt: "2026-12-16T00:00:00Z"
+            )
+        ]
 
         // OS notifications: 0 (pool is muted, trackedOffer has reminders off, ineligibleOffer is ineligible, waitingPayout has no deadline)
         let reminders = CalendarPlanner.planReminders(
@@ -1044,5 +1044,140 @@ struct EventIdentityAndPlanningTests {
         )
         #expect(plannedPayouts.map(\.stableID) == ["payout:ent-pay-plan:d+1", "payout:ent-pay-plan:d+8"])
         #expect(plannedPayouts.allSatisfy { $0.routingUserInfo["periodKey"] == "2026-11" })
+    }
+
+    // MARK: - 10. Capture Boundary, Actionable Receipt Filtering & Purged Candidate Retirement
+
+    @Test("captureSource never persists projected pendingFacts and purging sole candidate closes orphaned award review while preserving independent asset")
+    func testCaptureBoundaryAndPurgedCandidateRetirement() throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let offers = OfferRepository(container: db)
+        let wallet = WalletRepository(container: db)
+        let sources = SourceRepository(container: db)
+        let now = "2026-12-18T02:00:00Z"
+        let planNow = try #require(ISO8601Timestamp.date(from: now))
+
+        // 1) captureSource must ignore any projected pendingFacts rather than persisting forged receipt decisions.
+        var projected = SourceRecord(id: "src-forged", kind: .messages, streamKey: "messages", receivedAt: now, rawText: "报名成功")
+        projected.pendingFacts = [
+            PendingFactItem(
+                id: "forged-fact",
+                fact: FactReadItem(src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招行", campaignName: "测试", summary: "已报名"),
+                candidateOfferIds: ["o-none"],
+                createdAt: now
+            )
+        ]
+        let saved = try sources.captureSource(projected, now: now)
+        #expect(saved.pendingFacts.isEmpty)
+        #expect(try sources.fetchSourcesWithPendingFacts().isEmpty)
+        #expect(try sources.receiptFacts(for: .source("src-forged")).isEmpty)
+
+        // 2) PendingActionPlanner excludes progress reviews and candidate-less pending items from badge count.
+        var plannerSrc = SourceRecord(id: "src-plan", kind: .messages, streamKey: "messages", receivedAt: now)
+        plannerSrc.pendingFacts = [
+            PendingFactItem(
+                id: "pf-progress",
+                fact: FactReadItem(src: "B1", category: .progress, polarity: .confirmed, issuer: "招行", campaignName: "消费礼", summary: "新增100元"),
+                candidateOfferIds: ["o1"],
+                createdAt: now
+            ),
+            PendingFactItem(
+                id: "pf-empty",
+                fact: FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "招行", campaignName: "消费礼", summary: "已发券"),
+                candidateOfferIds: [],
+                createdAt: now
+            ),
+        ]
+        let filteredSummary = PendingActionPlanner.plan(
+            offers: [], participations: [], entitlements: [],
+            sourcesWithPendingFacts: [plannerSrc],
+            device: .mac, now: planNow, localTimeZone: shanghaiTZ
+        )
+        #expect(filteredSummary.badgeCount == 0)
+
+        // 3) Purging sole candidate closes coded awardDelivered review as .applied (keeping independent voucher)
+        //    and retires enrollment review as .retired; purging one of two candidates keeps the review .pending.
+        let soleOffer = try offers.insertOffer(OfferRecord(
+            id: "o-sole", issuer: "招商银行", title: "咖啡活动", benefit: "25元券",
+            category: .taskCampaign, cadence: "每月1次", deadline: "2026-12-31", publishedAt: now
+        ))
+        let keepOffer = try offers.insertOffer(OfferRecord(
+            id: "o-keep", issuer: "招商银行", title: "备用活动", benefit: "25元券",
+            category: .taskCampaign, cadence: "每月1次", deadline: "2026-12-31", publishedAt: now
+        ))
+
+        let awardSrc = try sources.captureSource(SourceRecord(
+            id: "src-award", kind: .messages, streamKey: "messages", receivedAt: now,
+            discoverStatus: .done, factStatus: .pending, rawText: "【招商银行】咖啡活动已发券 CODE-SOLO。"
+        ), now: now)
+        let awardFact = FactReadItem(
+            src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "招商银行",
+            campaignName: "咖啡活动", summary: "已发券 CODE-SOLO", amount: 25, unit: .cny,
+            credentialCode: "CODE-SOLO", rewardKind: .voucher
+        )
+        let awardCommit = try sources.commitFacts([.init(fact: awardFact, unresolved: [soleOffer])], source: awardSrc, now: now)
+        #expect(awardCommit.queued == 1)
+
+        let enrollSrc = try sources.captureSource(SourceRecord(
+            id: "src-enroll", kind: .messages, streamKey: "messages", receivedAt: now,
+            discoverStatus: .done, factStatus: .pending, rawText: "【招商银行】咖啡活动已报名成功。"
+        ), now: now)
+        let enrollFact = FactReadItem(
+            src: "B1", category: .enrollment, polarity: .confirmed, issuer: "招商银行",
+            campaignName: "咖啡活动", summary: "已报名成功", period: "2026-12"
+        )
+        let enrollCommit = try sources.commitFacts([.init(fact: enrollFact, unresolved: [soleOffer])], source: enrollSrc, now: now)
+        #expect(enrollCommit.queued == 1)
+
+        let multiSrc = try sources.captureSource(SourceRecord(
+            id: "src-multi", kind: .messages, streamKey: "messages", receivedAt: now,
+            discoverStatus: .done, factStatus: .pending, rawText: "【招商银行】活动已发券 CODE-MULTI。"
+        ), now: now)
+        let multiFact = FactReadItem(
+            src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "招商银行",
+            campaignName: "咖啡活动", summary: "已发券 CODE-MULTI", amount: 25, unit: .cny,
+            credentialCode: "CODE-MULTI", rewardKind: .voucher
+        )
+        let multiCommit = try sources.commitFacts([.init(fact: multiFact, unresolved: [soleOffer, keepOffer])], source: multiSrc, now: now)
+        #expect(multiCommit.queued == 1)
+
+        let beforePurge = PendingActionPlanner.plan(
+            offers: try offers.fetchActiveOffers(), participations: [], entitlements: try wallet.fetchActiveEntitlements(),
+            sourcesWithPendingFacts: try sources.fetchSourcesWithPendingFacts(),
+            device: .mac, now: planNow, localTimeZone: shanghaiTZ
+        )
+        #expect(beforePurge.badgeCount == 3)
+
+        _ = try offers.softDeleteOffer(offerId: soleOffer.id, now: "2026-11-01T00:00:00Z")
+        #expect(try offers.purgeExpiredTrash(olderThan: planNow, now: now) == 1)
+
+        let afterAward = try #require(try sources.receiptFacts(for: .source(awardSrc.id)).first)
+        #expect(afterAward.decision == .applied)
+        #expect(afterAward.offerID == nil && afterAward.participationID == nil)
+        #expect(afterAward.review.candidateOfferIds.isEmpty)
+        #expect(afterAward.entitlementIDs.count == 1)
+
+        let afterEnroll = try #require(try sources.receiptFacts(for: .source(enrollSrc.id)).first)
+        #expect(afterEnroll.decision == .retired)
+        #expect(afterEnroll.review.candidateOfferIds.isEmpty)
+
+        let afterMulti = try #require(try sources.receiptFacts(for: .source(multiSrc.id)).first)
+        #expect(afterMulti.decision == .pending)
+        #expect(afterMulti.review.candidateOfferIds == [keepOffer.id])
+
+        // Both independent vouchers survive and only the remaining multi-candidate review counts in badge.
+        let vouchers = try wallet.fetchActiveEntitlements()
+        #expect(Set(vouchers.compactMap(\.credentialCode)) == ["CODE-SOLO", "CODE-MULTI"])
+        let afterPurge = PendingActionPlanner.plan(
+            offers: try offers.fetchActiveOffers(), participations: [], entitlements: vouchers,
+            sourcesWithPendingFacts: try sources.fetchSourcesWithPendingFacts(),
+            device: .mac, now: planNow, localTimeZone: shanghaiTZ
+        )
+        #expect(afterPurge.badgeCount == 1)
+
+        // Replaying the closed award source must not reissue a duplicate voucher.
+        try sources.markSourceLaneStatus(sourceId: awardSrc.id, factStatus: .pending, now: now)
+        _ = try sources.commitFacts([.init(fact: awardFact)], source: awardSrc, now: now)
+        #expect(try wallet.fetchActiveEntitlements().filter { $0.credentialCode == "CODE-SOLO" }.count == 1)
     }
 }

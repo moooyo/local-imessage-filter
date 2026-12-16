@@ -60,32 +60,13 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
         return sources
     }
 
-    /// The extraction fingerprint seeds a new identity. It is never the only way to recover an existing one.
+    /// A fingerprint is a fast path, not evidence of an additional action.
     static func previous(_ evidence: EvidenceGuard.ResolvedFact, in db: Database) throws -> ReceiptFact? {
         if let exact = try fetchOne(db, key: evidence.key) { return exact }
-        let item = evidence.item
         let rows = try filter(Column("source_id") == evidence.source.id && Column("anchor") == evidence.anchor
-                              && Column("category") == item.category.rawValue).fetchAll(db)
-        let matches = rows.filter { row in
-            let old = row.review.fact
-            if let offset = evidence.offset, let prior = row.evidenceOffset, prior != offset { return false }
-            if let code = old.credentialCode, let other = item.credentialCode, code != other { return false }
-            if let amount = old.amount, let other = item.amount, abs(amount) != abs(other) { return false }
-            if let unit = old.unit, let other = item.unit, unit != other { return false }
-            if let kind = old.progressKind, let other = item.progressKind, kind != other { return false }
-            if let kind = old.rewardKind, let other = item.rewardKind, kind != other { return false }
-            if let card = old.cardLast4, let other = item.cardLast4, card != other { return false }
-            if let period = old.period, let other = item.period, period != other { return false }
-            if let name = old.campaignName, let other = item.campaignName,
-               name.caseInsensitiveCompare(other) != .orderedSame, row.evidenceOffset == nil { return false }
-            return IssuerRegistry.canonicalKey(for: old.issuer) == IssuerRegistry.canonicalKey(for: item.issuer)
-        }
+                              && Column("category") == evidence.item.category.rawValue).fetchAll(db)
+        let matches = rows.filter { $0.review.fact.matches(evidence, offset: $0.evidenceOffset) }
         guard matches.count <= 1 else { throw WriteConflict.stale("ambiguous_evidence") }
-        if let existing = matches.first, existing.evidenceOffset == nil, evidence.offset != nil,
-           evidence.hasMultipleActions {
-            // An earlier unlocated action cannot safely choose between several original clauses.
-            throw WriteConflict.stale("ambiguous_evidence")
-        }
         return matches.first
     }
 
@@ -118,67 +99,115 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                              offer, period, row.linkedParticipationId, row.id])
     }
 
-    /// Reanalysis may fill missing details on the original effect, never create a second effect.
-    func enrich(_ evidence: EvidenceGuard.ResolvedFact, now: String, in db: Database) throws {
-        guard evidence.key == id, evidence.item != review.fact,
-              evidence.period == nil || periodKey == nil || evidence.period == periodKey else { return }
-        if let holdingID, let suffix = evidence.item.cardLast4,
-           try HoldingRecord.fetchOne(db, key: holdingID)?.last4 != suffix { throw WriteConflict.stale("holding") }
-        let match = offerID.map(EvidenceGuard.OfferMatch.selected) ?? .unresolved([])
-        switch EvidenceGuard.validate(evidence, match: match) {
-        case .grantEntitlements(let grants):
-            guard grants.count == entitlementIDs.count else { throw WriteConflict.stale("reward_quantity") }
+    /// A newly identified card can invalidate an inferred enrollment, never a user decision.
+    /// Withdraw only this source's unsupported automatic effect; keep explicit tracking and other proofs.
+    func needsCorrection(_ evidence: EvidenceGuard.ResolvedFact, now: String, in db: Database) throws -> Bool {
+        guard category == .enrollment, let offerID, let participationID, review.candidateOfferIds.isEmpty,
+              evidence.item != review.fact, let offer = try OfferRecord.fetchOne(db, key: offerID),
+              case .confirmEnrollment = EvidenceGuard.validate(evidence, match: .selected(offerID)),
+              var row = try ParticipationRecord.fetchOne(db, key: participationID) else { return false }
+        let scope = try CampaignScope(evidence, offer: offer, in: db)
+        let newCard = evidence.item.cardLast4 != nil && (scope.holdingID == nil || scope.holdingID != holdingID)
+        guard newCard || (evidence.period != nil && evidence.period != periodKey) else { return false }
+        guard row.userFieldTimestamps["enrollment_state"] == nil else { return false }
+        let shared = try Self.filter(Column("participation_id") == participationID && Column("id") != id
+            && Column("category") == FactCategory.enrollment.rawValue && Column("decision") == "applied").fetchCount(db) > 0
+        if !shared, row.sourceIds == [sourceID] {
+            if let slot {
+                let key = "enrollment:" + slot
+                if row.occurrenceStates[key]?.status == .enrolled {
+                    row.occurrenceStates[key] = .init(status: .notEnrolled, updatedAt: FieldClock.next(now, after: row.occurrenceStates[key]?.updatedAt))
+                }
+            } else if row.enrollmentState == .enrolled {
+                row.enrollmentState = .notEnrolled
+                row.userFieldTimestamps["enrollment_state"] = FieldClock.next(now, after: row.aiUpdatedAt)
+            }
+            if !row.logs.contains(where: { $0.sourceId == sourceID }) {
+                row.setEnrollmentSource(sourceID, present: false, now: now)
+            }
+            row.syncDirty = true
+            row.localRevision += 1
+            try row.update(db)
+        }
+        var review = ReceiptFact(source: evidence.source, review: .init(id: id, fact: evidence.item,
+            candidateOfferIds: [offerID], candidatePeriodKeys: scope.periods, candidateHoldingIds: scope.holdingIDs,
+            candidateSlots: scope.slots, createdAt: self.review.createdAt))
+        review.version = version
+        review.offerID = offerID
+        review.evidenceOffset = evidenceOffset
+        try review.transition(to: .pending, in: db)
+        return true
+    }
+
+    /// Applying supplemental evidence must preserve the posting identity and all user changes.
+    func enrich(_ evidence: EvidenceGuard.ResolvedFact, target: OfferRecord?, now: String, in db: Database) throws {
+        guard evidence.key == id, evidence.period == nil || periodKey == nil || evidence.period == periodKey,
+              evidence.item != review.fact || (offerID == nil && target != nil) else { return }
+        var updated = self
+        let enriched = review.fact.fillingMissing(from: evidence.item)
+        var resolved = EvidenceGuard.ResolvedFact(enriched, source: evidence.source)
+        resolved.key = id
+        if offerID == nil, !entitlementIDs.isEmpty, review.candidateOfferIds.isEmpty,
+           !resolved.campaign.isEmpty, let target, !target.splitFromSourceIds.contains(sourceID) {
+            let scope = try CampaignScope(resolved, offer: target, in: db)
+            if !scope.needsReview, let period = scope.period {
+                updated.offerID = target.id
+                updated.periodKey = period
+                updated.participationID = scope.participation?.id
+                updated.holdingID = scope.holdingID
+            }
+        }
+        guard enriched != review.fact || evidence.offset != evidenceOffset || updated.offerID != offerID else { return }
+        let match = updated.offerID.map(EvidenceGuard.OfferMatch.selected) ?? .unresolved([])
+        switch EvidenceGuard.validate(resolved, match: match) {
+        case .grantEntitlements(var grants):
+            guard grants.count == entitlementIDs.count else { return }
+            updated.bind(&grants)
             for (target, incoming) in zip(entitlementIDs, grants) {
                 guard var row = try EntitlementRecord.fetchOne(db, key: target), row.deletedAt == nil else { continue }
-                let before = row
-                if row.credentialCode == nil, row.userFieldTimestamps["credential_code"] == nil,
-                   let code = incoming.credentialCode {
-                    let collision = try EntitlementRecord.filter(Column("credential_code") == code && Column("id") != target
-                        && Column("canonical_issuer") == row.canonicalIssuer).fetchCount(db)
-                    guard collision == 0 else { throw WriteConflict.stale("credential") }
-                    row.credentialCode = code
-                }
-                if row.expiresAt == nil && row.userFieldTimestamps["expires_at"] == nil { row.expiresAt = incoming.expiresAt }
-                if row.expectedPayoutDeadline == nil && row.userFieldTimestamps["expected_payout_deadline"] == nil {
-                    row.expectedPayoutDeadline = incoming.expectedPayoutDeadline
-                }
-                guard before != row else { continue }
-                row.systemUpdatedAt = FieldClock.latest(row.systemUpdatedAt, now)
-                row.syncDirty = true
-                row.localRevision += 1
-                try row.update(db)
+                if let code = incoming.credentialCode, row.credentialCode == nil,
+                   try EntitlementRecord.filter(Column("credential_code") == code && Column("id") != target
+                    && Column("canonical_issuer") == row.canonicalIssuer).fetchCount(db) > 0 { return }
+                try WalletRepository.mergeGrantedEntitlement(&row, from: incoming, in: db, now: now)
             }
-        case .recordProgress(let fresh):
-            if fresh.cutoffDate != nil, let participationID, var row = try ParticipationRecord.fetchOne(db, key: participationID),
-               let index = row.logs.firstIndex(where: { $0.id == logID && $0.deletedAt == nil }), row.logs[index].cutoffDate == nil {
-                row.logs[index] = fresh
-                row.localRevision += 1
-                row.syncDirty = true
-                try row.update(db)
+            if let offer = updated.offerID, let period = updated.periodKey {
+                try WalletRepository.reconcileRewards(offerId: offer, periodKey: period, now: now, in: db)
+            }
+        case .recordProgress(let snapshot):
+            if let participationID, var row = try ParticipationRecord.fetchOne(db, key: participationID),
+               row.logs.contains(where: { $0.id == logID && $0.deletedAt == nil }) {
+                let before = row.logs
+                let merged = SyncMergeRules.mergeProgressLogs(before, [snapshot])
+                if merged != before {
+                    row.logs = merged
+                    row.localRevision += 1
+                    row.syncDirty = true
+                    try row.update(db)
+                }
             }
         case .confirmEnrollment: break
         default: return
         }
-        // Retain any newly located evidence, but never degrade an earlier, richer observation.
-        var updated = self
         if evidenceOffset == nil { updated.evidenceOffset = evidence.offset }
         updated.sourceRevision = evidence.source.revision
-        let old = review.fact, fresh = evidence.item
-        let enriched = FactReadItem(src: old.src, category: old.category, polarity: old.polarity, issuer: old.issuer,
-            campaignName: old.campaignName ?? fresh.campaignName, summary: old.summary, quantity: old.quantity,
-            amount: old.amount, unit: old.unit, progressKind: old.progressKind, cutoffDate: old.cutoffDate ?? fresh.cutoffDate,
-            credentialCode: old.credentialCode ?? fresh.credentialCode, expiresAt: old.expiresAt ?? fresh.expiresAt,
-            period: old.period ?? fresh.period, cardLast4: old.cardLast4 ?? fresh.cardLast4, rewardKind: old.rewardKind,
-            payoutDeadline: old.payoutDeadline ?? fresh.payoutDeadline, evidenceQuote: old.evidenceQuote ?? fresh.evidenceQuote)
-        if enriched != old { updated.review = .init(id: id, fact: enriched, createdAt: review.createdAt) }
+        updated.review = review.withFact(enriched)
         if updated != self {
             updated.version += 1
             try updated.update(db)
         }
     }
 
+    /// Narrow both actual ownership and unresolved candidates before decoding review payloads.
+    static func referencing(_ offerID: String, in db: Database) throws -> [ReceiptFact] {
+        try filter(sql: """
+            offer_id = ? OR (decision = 'pending' AND EXISTS (
+                SELECT 1 FROM json_each(review_json, '$.candidateOfferIds') WHERE value = ?
+            ))
+            """, arguments: [offerID, offerID]).fetchAll(db)
+    }
+
     static func reassign(from old: String, to new: String, sourceIDs: Set<String>?, now: String, in db: Database) throws {
-        let rows = try filter(sql: "offer_id = ? OR decision = 'pending'", arguments: [old]).fetchAll(db)
+        let rows = try referencing(old, in: db)
         var periods = Set<String>()
         for var row in rows where sourceIDs?.contains(row.sourceID) != false {
             let item = row.review
@@ -202,20 +231,30 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
     }
 
     static func retire(offerID: String, in db: Database) throws {
-        let rows = try filter(sql: "offer_id = ? OR decision = 'pending'", arguments: [offerID]).fetchAll(db)
+        let rows = try referencing(offerID, in: db)
         for var row in rows where row.offerID == offerID || row.review.candidateOfferIds.contains(offerID) {
             row.review = row.review.replacingOffers(row.review.candidateOfferIds.filter { $0 != offerID })
             if row.offerID == offerID {
                 row.offerID = nil
                 row.participationID = nil
             }
-            let retire = row.entitlementIDs.isEmpty && row.review.candidateOfferIds.isEmpty
-            try row.transition(to: retire ? .retired : row.decision, in: db)
+            // Close an orphaned review without retiring a separately granted asset.
+            if row.review.candidateOfferIds.isEmpty && row.review.candidateEntitlementIds.isEmpty {
+                if row.entitlementIDs.isEmpty { row.decision = .retired }
+                else if row.decision == .pending { row.decision = .applied }
+            }
+            try row.transition(to: row.decision, in: db)
         }
     }
 }
 
-private extension PendingFactItem {
+extension PendingFactItem {
+    func withFact(_ item: FactReadItem) -> Self {
+        .init(id: id, fact: item, candidateOfferIds: candidateOfferIds, candidateEntitlementIds: candidateEntitlementIds,
+              candidatePeriodKeys: candidatePeriodKeys, candidateHoldingIds: candidateHoldingIds,
+              candidateSlots: candidateSlots, createdAt: createdAt)
+    }
+
     func replacingOffers(_ ids: [String]) -> Self {
         .init(id: id, fact: fact, candidateOfferIds: ids, candidateEntitlementIds: candidateEntitlementIds,
               candidatePeriodKeys: candidatePeriodKeys, candidateHoldingIds: candidateHoldingIds,

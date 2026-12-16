@@ -325,16 +325,27 @@ public struct PreviewPendingItem: Identifiable, Hashable, Sendable {
 }
 
 public struct PendingProjection: Hashable, Sendable {
+    /// Action badge count mirrored directly from `PendingActionPlanner.plan(...).badgeCount`.
+    public let badgeCount: Int
     public let receipts: [SyntheticPendingReceipt]
     public let deadlineItems: [PreviewPendingItem]
     public let expiryItems: [PreviewPendingItem]
 
-    public var totalCount: Int {
-        receipts.count + deadlineItems.count + expiryItems.count
+    public init(
+        badgeCount: Int,
+        receipts: [SyntheticPendingReceipt],
+        deadlineItems: [PreviewPendingItem],
+        expiryItems: [PreviewPendingItem]
+    ) {
+        self.badgeCount = badgeCount
+        self.receipts = receipts
+        self.deadlineItems = deadlineItems
+        self.expiryItems = expiryItems
     }
 
+    /// Panel empty state checks displayable entries independently of badge count.
     public var isEmpty: Bool {
-        totalCount == 0
+        receipts.isEmpty && deadlineItems.isEmpty && expiryItems.isEmpty
     }
 }
 

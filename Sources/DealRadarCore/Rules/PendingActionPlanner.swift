@@ -173,6 +173,10 @@ public enum PendingActionPlanner {
         if device == .mac {
             for source in sourcesWithPendingFacts {
                 for pendingFact in source.pendingFacts where pendingFact.fact.category != .progress {
+                    let hasActionableTarget = pendingFact.isAmbiguousEntitlementPoolReceipt
+                        ? !pendingFact.candidateEntitlementIds.isEmpty
+                        : !pendingFact.candidateOfferIds.isEmpty
+                    guard hasActionableTarget else { continue }
                     let identity = ActionEventIdentity.pendingFactConfirmation(
                         sourceID: source.id,
                         pendingFactID: pendingFact.id

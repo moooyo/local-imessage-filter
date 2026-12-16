@@ -419,6 +419,9 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         }
         set {
             guard family == .allowancePool else { return }
+            if newValue == .unrestricted {
+                linkedHoldingIdsJSON = "[]"
+            }
             var meta = rewardMetadata
             meta.allowanceEligibility = newValue
             rewardMetadata = meta
@@ -465,6 +468,27 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
             return false
         }
         return balance.minorUnits <= 0 || expiringMinorUnits > balance.minorUnits
+    }
+
+    /// A refresh without batches cannot verify how a decrease affected the last known batches.
+    /// Compare official checkpoints separately from reversible uses; calibrations are not observations.
+    var redeemableDrops: (official: String?, use: String?) {
+        guard family == .pointsMilesAccount, totalPositiveRedeemableExpiryMinorUnits > 0,
+              let verifiedAt = airlineMetadata.redeemableVerifiedAt else { return (nil, nil) }
+        let verified = FieldClock.key(verifiedAt)
+        var previous: Int64?, official: String?, use: String?, checkpointSource: String?
+        for entry in ledger.sorted(by: EntitlementLogEntry.chronological) where entry.deletedAt == nil && entry.unit == .miles {
+            let key = FieldClock.key(entry.effectiveAt)
+            if entry.kind == .balanceCheckpoint, entry.origin == .airlineAPI || entry.origin == .official {
+                if key > verified, let previous, entry.deltaMinorUnits < previous { official = entry.effectiveAt }
+                previous = entry.deltaMinorUnits
+                checkpointSource = entry.sourceId
+            } else if entry.kind == .use, key >= verified, entry.deltaMinorUnits < 0,
+                      checkpointSource == nil || checkpointSource != entry.sourceId {
+                use = entry.effectiveAt
+            }
+        }
+        return (official, use)
     }
 
     public var buckets: [EntitlementBucket] {
