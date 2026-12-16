@@ -318,6 +318,30 @@ public struct OfferPlanningRules: Codable, Hashable, Sendable {
     }
 }
 
+// MARK: - Offer Field Change History (In-Place Material Change Annotations)
+
+public struct OfferFieldChange: Codable, Hashable, Sendable {
+    public let field: String
+    public let previous: String
+    public let current: String
+    public let changedAt: String
+    public let sourceId: String?
+
+    public init(
+        field: String,
+        previous: String,
+        current: String,
+        changedAt: String,
+        sourceId: String? = nil
+    ) {
+        self.field = field
+        self.previous = previous
+        self.current = current
+        self.changedAt = changedAt
+        self.sourceId = sourceId
+    }
+}
+
 // MARK: - OfferRecord (GRDB Table: offers)
 
 public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, PersistableRecord {
@@ -358,6 +382,9 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
 
     public var createdAt: String
     public var userFieldTsJSON: String
+    public var seriesKey: String?
+    public var isManual: Bool
+    public var changeHistoryJSON: String
 
     public enum CodingKeys: String, CodingKey {
         case id
@@ -391,6 +418,9 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         case deletedAt = "deleted_at"
         case createdAt = "created_at"
         case userFieldTsJSON = "user_field_ts_json"
+        case seriesKey = "series_key"
+        case isManual = "is_manual"
+        case changeHistoryJSON = "change_history_json"
     }
 
     public init(
@@ -424,7 +454,10 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         publishedAt: String = ISO8601Timestamp.string(),
         deletedAt: String? = nil,
         createdAt: String = ISO8601Timestamp.string(),
-        userFieldTs: [String: String] = [:]
+        userFieldTs: [String: String] = [:],
+        seriesKey: String? = nil,
+        isManual: Bool = false,
+        changeHistory: [OfferFieldChange] = []
     ) {
         self.id = id
         self.issuer = issuer
@@ -457,6 +490,10 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         self.deletedAt = deletedAt
         self.createdAt = createdAt
         self.userFieldTsJSON = CoreJSON.encode(userFieldTs)
+        let trimmedSeries = seriesKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.seriesKey = (trimmedSeries?.isEmpty == false) ? trimmedSeries : nil
+        self.isManual = isManual
+        self.changeHistoryJSON = CoreJSON.encode(changeHistory)
     }
 
     // MARK: Typed Accessors
@@ -514,6 +551,66 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
     public var userFieldTimestamps: [String: String] {
         get { CoreJSON.decode([String: String].self, from: userFieldTsJSON, default: [:]) }
         set { userFieldTsJSON = CoreJSON.encode(newValue) }
+    }
+
+    public var effectiveSeriesKey: String {
+        if let raw = seriesKey?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        return "\(IssuerRegistry.canonicalKey(for: canonicalIssuer))::\(title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+
+    public var changeHistory: [OfferFieldChange] {
+        get { CoreJSON.decode([OfferFieldChange].self, from: changeHistoryJSON, default: []) }
+        set { changeHistoryJSON = CoreJSON.encode(newValue) }
+    }
+
+    mutating func appendFieldChange(
+        field: String,
+        previous: String?,
+        current: String?,
+        changedAt: String,
+        sourceId: String?
+    ) {
+        guard let prev = previous?.trimmingCharacters(in: .whitespacesAndNewlines), !prev.isEmpty,
+              let curr = current?.trimmingCharacters(in: .whitespacesAndNewlines), !curr.isEmpty,
+              prev != curr else { return }
+        var history = changeHistory
+        let duplicate = history.contains {
+            $0.field == field && $0.previous == prev && $0.current == curr && $0.sourceId == sourceId
+        }
+        guard !duplicate else { return }
+        history.append(
+            OfferFieldChange(
+                field: field,
+                previous: prev,
+                current: curr,
+                changedAt: changedAt,
+                sourceId: sourceId
+            )
+        )
+        changeHistory = history
+    }
+
+    mutating func mergeChangeHistory(from incoming: [OfferFieldChange]) {
+        guard !incoming.isEmpty else { return }
+        var history = changeHistory
+        var changed = false
+        for item in incoming {
+            let duplicate = history.contains {
+                $0.field == item.field
+                    && $0.previous == item.previous
+                    && $0.current == item.current
+                    && $0.sourceId == item.sourceId
+            }
+            if !duplicate {
+                history.append(item)
+                changed = true
+            }
+        }
+        if changed {
+            changeHistory = history
+        }
     }
 
     public func isFieldProtected(_ fieldKey: String) -> Bool {

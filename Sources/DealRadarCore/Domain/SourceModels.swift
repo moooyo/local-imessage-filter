@@ -133,6 +133,62 @@ public struct PendingFactItem: Codable, Hashable, Sendable {
     }
 }
 
+// MARK: - Consumed Message Log & Error-Case Tagging
+
+public enum SourceErrorCategory: String, Codable, Hashable, CaseIterable, Sendable {
+    case falseNegative = "false_negative"
+    case falsePositive = "false_positive"
+    case extractionError = "extraction_error"
+    case mergeOrRoutingError = "merge_or_routing_error"
+    case receiptOrProgressError = "receipt_or_progress_error"
+    case other = "other"
+}
+
+public enum ConsumedSourceChannel: String, Codable, Hashable, CaseIterable, Sendable {
+    case sms
+    case wechat
+    case manualImport = "manual_import"
+}
+
+public extension SourceKind {
+    var consumedChannel: ConsumedSourceChannel {
+        switch self {
+        case .messages: return .sms
+        case .wxGroup, .wxOfficial: return .wechat
+        case .manual, .poster: return .manualImport
+        }
+    }
+}
+
+public enum SourceConsumptionOutcome: String, Codable, Hashable, CaseIterable, Sendable {
+    case ingested
+    case filteredOut = "filtered_out"
+    case failed
+    case pending
+}
+
+public struct ConsumedSourceSummary: Equatable, Hashable, Sendable {
+    public let source: SourceRecord
+    public let channel: ConsumedSourceChannel
+    public let outcome: SourceConsumptionOutcome
+    public let linkedOfferIds: [String]
+    public let linkedReceiptFactIds: [String]
+
+    public init(
+        source: SourceRecord,
+        channel: ConsumedSourceChannel,
+        outcome: SourceConsumptionOutcome,
+        linkedOfferIds: [String] = [],
+        linkedReceiptFactIds: [String] = []
+    ) {
+        self.source = source
+        self.channel = channel
+        self.outcome = outcome
+        self.linkedOfferIds = linkedOfferIds
+        self.linkedReceiptFactIds = linkedReceiptFactIds
+    }
+}
+
 public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "sources"
 
@@ -155,6 +211,10 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
     public var assetHashesJSON: String
     /// Query projection only. The source row itself never persists receipt decisions.
     public internal(set) var pendingFacts: [PendingFactItem] = []
+    public var errorFlag: Bool
+    public var errorCategory: SourceErrorCategory?
+    public var errorNote: String?
+    public var flaggedAt: String?
     public var createdAt: String
     public var updatedAt: String
 
@@ -176,6 +236,10 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         case blocksJSON = "blocks_json"
         case visionCodesJSON = "vision_codes_json"
         case assetHashesJSON = "asset_hashes_json"
+        case errorFlag = "error_flag"
+        case errorCategory = "error_category"
+        case errorNote = "error_note"
+        case flaggedAt = "flagged_at"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
@@ -198,7 +262,11 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         visionCodes: [VisionCodeRegion] = [],
         assetHashes: [String] = [],
         createdAt: String = ISO8601Timestamp.string(),
-        updatedAt: String = ISO8601Timestamp.string()
+        updatedAt: String = ISO8601Timestamp.string(),
+        errorFlag: Bool = false,
+        errorCategory: SourceErrorCategory? = nil,
+        errorNote: String? = nil,
+        flaggedAt: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -216,6 +284,10 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         self.blocksJSON = CoreJSON.encode(blocks)
         self.visionCodesJSON = CoreJSON.encode(visionCodes)
         self.assetHashesJSON = CoreJSON.encode(assetHashes)
+        self.errorFlag = errorFlag
+        self.errorCategory = errorCategory
+        self.errorNote = errorNote
+        self.flaggedAt = flaggedAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

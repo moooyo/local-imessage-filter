@@ -213,6 +213,8 @@ public enum ActionEventIdentity: Codable, Hashable, Sendable {
     case airlineValidity(AirlineEventIdentity)
     case overduePayoutCheck(entitlementID: String)
     case pendingFactConfirmation(sourceID: String, pendingFactID: String)
+    case activeProgress(participationID: String)
+    case estimatedPayout(entitlementID: String)
 
     public var stableID: String {
         switch self {
@@ -226,6 +228,10 @@ public enum ActionEventIdentity: Codable, Hashable, Sendable {
             return "payout:\(entitlementID)"
         case .pendingFactConfirmation(let sourceID, let pendingFactID):
             return "pending_fact:\(sourceID):\(pendingFactID)"
+        case .activeProgress(let participationID):
+            return "progress:\(participationID)"
+        case .estimatedPayout(let entitlementID):
+            return "est_payout:\(entitlementID)"
         }
     }
 
@@ -241,6 +247,10 @@ public enum ActionEventIdentity: Codable, Hashable, Sendable {
             return entitlementID
         case .pendingFactConfirmation(let sourceID, _):
             return sourceID
+        case .activeProgress(let participationID):
+            return participationID
+        case .estimatedPayout(let entitlementID):
+            return entitlementID
         }
     }
 
@@ -255,7 +265,7 @@ public enum ActionEventIdentity: Codable, Hashable, Sendable {
         case .walletExpiry: .walletExpiry
         case .airlineValidity: .airlineValidity
         case .overduePayoutCheck: .overduePayoutCheck
-        case .pendingFactConfirmation: nil
+        case .pendingFactConfirmation, .activeProgress, .estimatedPayout: nil
         }
     }
 

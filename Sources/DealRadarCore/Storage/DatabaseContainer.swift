@@ -72,6 +72,10 @@ public final class DatabaseContainer: Sendable {
                     blocks_json               TEXT NOT NULL DEFAULT '[]',
                     vision_codes_json         TEXT NOT NULL DEFAULT '[]',
                     asset_hashes_json         TEXT NOT NULL DEFAULT '[]',
+                    error_flag                INTEGER NOT NULL DEFAULT 0,
+                    error_category            TEXT,
+                    error_note                TEXT,
+                    flagged_at                TEXT,
                     created_at                TEXT NOT NULL,
                     updated_at                TEXT NOT NULL,
                     UNIQUE(stream_key, upstream_id)
@@ -137,7 +141,10 @@ public final class DatabaseContainer: Sendable {
                     published_at               TEXT NOT NULL,
                     deleted_at                 TEXT,
                     created_at                 TEXT NOT NULL,
-                    user_field_ts_json         TEXT NOT NULL DEFAULT '{}'
+                    user_field_ts_json         TEXT NOT NULL DEFAULT '{}',
+                    series_key                 TEXT,
+                    is_manual                  INTEGER NOT NULL DEFAULT 0,
+                    change_history_json        TEXT NOT NULL DEFAULT '[]'
                 );
                 CREATE INDEX idx_offers_feed ON offers(deleted_at, category, published_at DESC);
                 CREATE INDEX idx_offers_issuer ON offers(deleted_at, canonical_issuer);
@@ -229,6 +236,7 @@ public final class DatabaseContainer: Sendable {
                     quiet_start_hour      INTEGER NOT NULL DEFAULT 23,
                     quiet_end_hour        INTEGER NOT NULL DEFAULT 8,
                     daytime_reminder_hour INTEGER NOT NULL DEFAULT 10,
+                    ignored_series_json   TEXT NOT NULL DEFAULT '[]',
                     updated_at            TEXT NOT NULL
                 );
 
@@ -245,8 +253,8 @@ public final class DatabaseContainer: Sendable {
             try db.execute(
                 sql: """
                     INSERT OR IGNORE INTO user_profile (
-                        id, catalog_initialized, quiet_start_hour, quiet_end_hour, daytime_reminder_hour, updated_at
-                    ) VALUES ('default', 0, 23, 8, 10, ?)
+                        id, catalog_initialized, quiet_start_hour, quiet_end_hour, daytime_reminder_hour, ignored_series_json, updated_at
+                    ) VALUES ('default', 0, 23, 8, 10, '[]', ?)
                 """,
                 arguments: [now]
             )

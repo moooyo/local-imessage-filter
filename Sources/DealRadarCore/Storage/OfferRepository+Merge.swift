@@ -344,9 +344,15 @@ extension OfferRepository {
         target.attachments = LocalMerge.mergeAttachments(target.attachments, absorbed.attachments)
         target.sourceIds = Array(Set(target.sourceIds + absorbed.sourceIds)).sorted()
         target.entityKeys = Array(Set(target.entityKeys + absorbed.entityKeys)).sorted()
+        target.mergeChangeHistory(from: absorbed.changeHistory)
         if allowTermPromotion, !target.isFieldProtected("provider_keys_json"), !absorbed.providerKeys.isEmpty {
             target.providerKeys = target.providerKeys + absorbed.providerKeys
         }
+
+        let changeSourceId = sameSourceRevisionSourceID
+            ?? incomingEvidence.first(where: { $0.kind == .official })?.sourceId
+            ?? absorbed.sourceIds.first
+            ?? incomingEvidence.first?.sourceId
 
         // 2. Promote richer non-user-locked display fields (filling missing terms, upgrading
         //    community/personal-stub cards with official evidence, or applying newer official / same-source revision amendments)
@@ -357,9 +363,9 @@ extension OfferRepository {
                 value: T,
                 display: (T) -> String?
             ) {
+                let existing = target[keyPath: path]
                 if target.isFieldProtected(key) {
                     if let onBlockedUpdate {
-                        let existing = target[keyPath: path]
                         if existing != value {
                             onBlockedUpdate(DiscoveryFieldChange(
                                 field: key,
@@ -371,7 +377,18 @@ extension OfferRepository {
                     }
                     return
                 }
-                target[keyPath: path] = value
+                if existing != value {
+                    let prevDisplay = display(existing)
+                    let nextDisplay = display(value)
+                    target[keyPath: path] = value
+                    target.appendFieldChange(
+                        field: key,
+                        previous: prevDisplay,
+                        current: nextDisplay,
+                        changedAt: now,
+                        sourceId: changeSourceId
+                    )
+                }
             }
 
             func promoteOptional(_ key: String, _ path: WritableKeyPath<OfferRecord, String?>) {
@@ -388,7 +405,7 @@ extension OfferRepository {
             }
 
             if absorbed.audience != .unknown, target.audience == .unknown || preferAbsorbedTerms {
-                applyPromoted("audience", \.audience, value: absorbed.audience) { $0.rawValue }
+                applyPromoted("audience", \.audience, value: absorbed.audience) { $0 == .unknown ? nil : $0.rawValue }
             }
 
             if targetIsPersonalOnly && absorbedHasOfficial {

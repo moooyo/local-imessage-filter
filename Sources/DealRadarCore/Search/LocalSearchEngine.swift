@@ -18,6 +18,65 @@ public struct SearchHit: Equatable, Sendable {
     }
 }
 
+public struct TrackingSearchHit: Equatable, Sendable {
+    public let participation: ParticipationRecord
+    public let offer: OfferRecord
+    public let score: Double
+
+    public init(participation: ParticipationRecord, offer: OfferRecord, score: Double) {
+        self.participation = participation
+        self.offer = offer
+        self.score = score
+    }
+}
+
+public struct EntitlementSearchHit: Equatable, Sendable {
+    public let entitlement: EntitlementRecord
+    public let score: Double
+
+    public init(entitlement: EntitlementRecord, score: Double) {
+        self.entitlement = entitlement
+        self.score = score
+    }
+}
+
+public struct HoldingSearchHit: Equatable, Sendable {
+    public let holding: HoldingRecord
+    public let score: Double
+
+    public init(holding: HoldingRecord, score: Double) {
+        self.holding = holding
+        self.score = score
+    }
+}
+
+public struct WorkspaceSearchResults: Equatable, Sendable {
+    public let offers: [SearchHit]
+    public let tracking: [TrackingSearchHit]
+    public let entitlements: [EntitlementSearchHit]
+    public let holdings: [HoldingSearchHit]
+
+    public init(
+        offers: [SearchHit] = [],
+        tracking: [TrackingSearchHit] = [],
+        entitlements: [EntitlementSearchHit] = [],
+        holdings: [HoldingSearchHit] = []
+    ) {
+        self.offers = offers
+        self.tracking = tracking
+        self.entitlements = entitlements
+        self.holdings = holdings
+    }
+
+    public var isEmpty: Bool {
+        offers.isEmpty && tracking.isEmpty && entitlements.isEmpty && holdings.isEmpty
+    }
+
+    public var totalCount: Int {
+        offers.count + tracking.count + entitlements.count + holdings.count
+    }
+}
+
 /// Offline in-memory search engine for personal libraries (1,000–5,000 offers in 1–3 ms).
 /// Combines Apple `NLTokenizer`, `CFStringTransform` Pinyin (full + initials) and Simplified/Traditional
 /// normalization, `IssuerRegistry` alias expansion, and a compact domain synonym table.
@@ -52,8 +111,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
         let isPinyinEligible: Bool
     }
 
-    private struct IndexedOffer {
-        let offer: OfferRecord
+    private struct IndexedText {
         let simplifiedLower: String
         let pinyinFull: String
         let pinyinInitials: String
@@ -62,8 +120,33 @@ public final class LocalSearchEngine: @unchecked Sendable {
         let providerKeys: Set<String>
     }
 
+    private struct IndexedOffer {
+        let offer: OfferRecord
+        let text: IndexedText
+    }
+
+    private struct IndexedTracking {
+        let participation: ParticipationRecord
+        let offer: OfferRecord
+        let text: IndexedText
+    }
+
+    private struct IndexedEntitlement {
+        let entitlement: EntitlementRecord
+        let text: IndexedText
+    }
+
+    private struct IndexedHolding {
+        let holding: HoldingRecord
+        let text: IndexedText
+    }
+
     private let lock = NSLock()
     private var index: [IndexedOffer] = []
+    private var trackingIndex: [IndexedTracking] = []
+    private var entitlementIndex: [IndexedEntitlement] = []
+    private var holdingIndex: [IndexedHolding] = []
+    private var holdingsSnapshot: [HoldingRecord] = []
 
     public init(offers: [OfferRecord] = []) {
         rebuild(with: offers)
@@ -78,6 +161,40 @@ public final class LocalSearchEngine: @unchecked Sendable {
         }
     }
 
+    public func rebuildWorkspace(
+        offers: [OfferRecord],
+        participations: [ParticipationRecord],
+        entitlements: [EntitlementRecord],
+        holdings: [HoldingRecord]
+    ) {
+        let activeOffers = offers.filter { $0.deletedAt == nil }
+        let activeOffersByID = Dictionary(uniqueKeysWithValues: activeOffers.map { ($0.id, $0) })
+        let activeHoldings = holdings.filter(\.active)
+        let holdingsByID = Dictionary(uniqueKeysWithValues: activeHoldings.map { ($0.id, $0) })
+
+        let builtOffers = activeOffers.map { buildEntry(for: $0) }
+        let builtTracking: [IndexedTracking] = participations.compactMap { part in
+            guard part.enrollmentState != .skipped,
+                  part.trackingEnabled || part.enrollmentState == .enrolled,
+                  let offer = activeOffersByID[part.offerId],
+                  !offer.trackingState.isExplicitlyStopped else { return nil }
+            let linkedHolding = part.subjectHoldingId.flatMap { holdingsByID[$0] }
+            return buildTrackingEntry(participation: part, offer: offer, holding: linkedHolding)
+        }
+        let builtEntitlements = entitlements
+            .filter { $0.deletedAt == nil }
+            .map { buildEntitlementEntry(for: $0, holdingsByID: holdingsByID) }
+        let builtHoldings = activeHoldings.map { buildHoldingEntry(for: $0) }
+
+        lock.withLock {
+            self.index = builtOffers
+            self.trackingIndex = builtTracking
+            self.entitlementIndex = builtEntitlements
+            self.holdingIndex = builtHoldings
+            self.holdingsSnapshot = activeHoldings
+        }
+    }
+
     public func search(
         query: String,
         tokens: [SearchTokenFilter] = [],
@@ -85,11 +202,133 @@ public final class LocalSearchEngine: @unchecked Sendable {
         holdings: [HoldingRecord] = [],
         catalogInitialized: Bool = false,
         includeIneligible: Bool = false,
+        ignoredSeriesKeys: Set<String> = [],
         now: Date = Date()
     ) -> [SearchHit] {
         let snapshot = lock.withLock { self.index }
+        let queryTerms = prepareQueryTerms(query)
+        return searchOffers(
+            snapshot: snapshot,
+            queryTerms: queryTerms,
+            tokens: tokens,
+            scope: scope,
+            holdings: holdings,
+            catalogInitialized: catalogInitialized,
+            includeIneligible: includeIneligible,
+            ignoredSeriesKeys: ignoredSeriesKeys,
+            now: now
+        )
+    }
+
+    public func searchWorkspace(
+        query: String,
+        tokens: [SearchTokenFilter] = [],
+        scope: OfferScope = .global,
+        catalogInitialized: Bool = false,
+        includeIneligible: Bool = false,
+        ignoredSeriesKeys: Set<String> = [],
+        now: Date = Date()
+    ) -> WorkspaceSearchResults {
+        let (offersSnap, trackingSnap, entitlementsSnap, holdingsSnap, rawHoldings) = lock.withLock {
+            (self.index, self.trackingIndex, self.entitlementIndex, self.holdingIndex, self.holdingsSnapshot)
+        }
+        let queryTerms = prepareQueryTerms(query)
+
+        let offerHits = searchOffers(
+            snapshot: offersSnap,
+            queryTerms: queryTerms,
+            tokens: tokens,
+            scope: scope,
+            holdings: rawHoldings,
+            catalogInitialized: catalogInitialized,
+            includeIneligible: includeIneligible,
+            ignoredSeriesKeys: ignoredSeriesKeys,
+            now: now
+        )
+
+        var trackingHits: [TrackingSearchHit] = []
+        for entry in trackingSnap {
+            guard matchesOfferTokenFilters(
+                offer: entry.offer,
+                providerKeys: entry.text.providerKeys,
+                tokens: tokens,
+                holdings: rawHoldings,
+                catalogInitialized: catalogInitialized,
+                evaluatedFit: nil
+            ) else { continue }
+            guard let score = scoreAllTerms(queryTerms, against: entry.text) else { continue }
+            trackingHits.append(TrackingSearchHit(participation: entry.participation, offer: entry.offer, score: score))
+        }
+        trackingHits.sort { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if lhs.participation.periodKey != rhs.participation.periodKey {
+                return lhs.participation.periodKey > rhs.participation.periodKey
+            }
+            let left = FieldClock.key(lhs.participation.createdAt), right = FieldClock.key(rhs.participation.createdAt)
+            return left == right ? lhs.participation.id < rhs.participation.id : left > right
+        }
+
+        let hasOfferOnlyTokens = tokens.contains {
+            switch $0 {
+            case .issuer: return false
+            case .category, .favoriteOnly, .fitStatus: return true
+            }
+        }
+        let issuerFilterKeys: [String] = tokens.compactMap {
+            if case .issuer(let raw) = $0 { return IssuerRegistry.canonicalKey(for: raw) }
+            return nil
+        }
+
+        var entitlementHits: [EntitlementSearchHit] = []
+        var holdingHits: [HoldingSearchHit] = []
+        if !hasOfferOnlyTokens {
+            for entry in entitlementsSnap {
+                guard issuerFilterKeys.allSatisfy({ !$0.isEmpty && entry.text.providerKeys.contains($0) }) else {
+                    continue
+                }
+                guard let score = scoreAllTerms(queryTerms, against: entry.text) else { continue }
+                entitlementHits.append(EntitlementSearchHit(entitlement: entry.entitlement, score: score))
+            }
+            entitlementHits.sort { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                switch (lhs.entitlement.expiresAt, rhs.entitlement.expiresAt) {
+                case let (l?, r?) where l != r: return l < r
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: break
+                }
+                let left = FieldClock.key(lhs.entitlement.createdAt), right = FieldClock.key(rhs.entitlement.createdAt)
+                return left == right ? lhs.entitlement.id < rhs.entitlement.id : left > right
+            }
+
+            for entry in holdingsSnap {
+                guard issuerFilterKeys.allSatisfy({ !$0.isEmpty && entry.text.providerKeys.contains($0) }) else {
+                    continue
+                }
+                guard let score = scoreAllTerms(queryTerms, against: entry.text) else { continue }
+                holdingHits.append(HoldingSearchHit(holding: entry.holding, score: score))
+            }
+            holdingHits.sort { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                if lhs.holding.canonicalInstitution != rhs.holding.canonicalInstitution {
+                    return lhs.holding.canonicalInstitution < rhs.holding.canonicalInstitution
+                }
+                if lhs.holding.name != rhs.holding.name { return lhs.holding.name < rhs.holding.name }
+                return lhs.holding.id < rhs.holding.id
+            }
+        }
+
+        return WorkspaceSearchResults(
+            offers: offerHits,
+            tracking: trackingHits,
+            entitlements: entitlementHits,
+            holdings: holdingHits
+        )
+    }
+
+    private func prepareQueryTerms(_ query: String) -> [PreparedQueryTerm] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let queryTerms: [PreparedQueryTerm] = tokenizeQuery(trimmed).map { term in
+        return tokenizeQuery(trimmed).map { term in
             PreparedQueryTerm(
                 text: term,
                 providerKey: IssuerRegistry.canonicalKey(for: term),
@@ -97,6 +336,19 @@ public final class LocalSearchEngine: @unchecked Sendable {
                 isPinyinEligible: term.allSatisfy(\.isASCII) && term.count >= 2
             )
         }
+    }
+
+    private func searchOffers(
+        snapshot: [IndexedOffer],
+        queryTerms: [PreparedQueryTerm],
+        tokens: [SearchTokenFilter],
+        scope: OfferScope,
+        holdings: [HoldingRecord],
+        catalogInitialized: Bool,
+        includeIneligible: Bool,
+        ignoredSeriesKeys: Set<String>,
+        now: Date
+    ) -> [SearchHit] {
         let hasFitToken = tokens.contains {
             if case .fitStatus = $0 { return true }
             return false
@@ -119,12 +371,14 @@ public final class LocalSearchEngine: @unchecked Sendable {
                 holdings: holdings,
                 catalogInitialized: catalogInitialized,
                 includeIneligible: includeIneligible,
-                providerKeys: entry.providerKeys,
+                ignoredSeriesKeys: ignoredSeriesKeys,
+                providerKeys: entry.text.providerKeys,
                 now: now,
                 evaluatedFit: precomputedFit
             ) else { continue }
-            if !matchesTokenFilters(
-                entry: entry,
+            if !matchesOfferTokenFilters(
+                offer: offer,
+                providerKeys: entry.text.providerKeys,
                 tokens: tokens,
                 holdings: holdings,
                 catalogInitialized: catalogInitialized,
@@ -133,26 +387,11 @@ public final class LocalSearchEngine: @unchecked Sendable {
                 continue
             }
 
-            if queryTerms.isEmpty {
-                hits.append(SearchHit(offer: offer, score: 1.0))
-                continue
+            guard var totalScore = scoreAllTerms(queryTerms, against: entry.text) else { continue }
+            if !queryTerms.isEmpty && offer.isFavorite {
+                totalScore += 2.0
             }
-
-            var totalScore = 0.0
-            var matchedAll = true
-            for term in queryTerms {
-                let termScore = scoreTerm(term, against: entry)
-                if termScore <= 0 {
-                    matchedAll = false
-                    break
-                }
-                totalScore += termScore
-            }
-
-            if matchedAll {
-                if offer.isFavorite { totalScore += 2.0 }
-                hits.append(SearchHit(offer: offer, score: totalScore))
-            }
+            hits.append(SearchHit(offer: offer, score: totalScore))
         }
 
         return hits.sorted { lhs, rhs in
@@ -160,6 +399,17 @@ public final class LocalSearchEngine: @unchecked Sendable {
             let left = FieldClock.key(lhs.offer.publishedAt), right = FieldClock.key(rhs.offer.publishedAt)
             return left == right ? lhs.offer.id < rhs.offer.id : left > right
         }
+    }
+
+    private func scoreAllTerms(_ queryTerms: [PreparedQueryTerm], against text: IndexedText) -> Double? {
+        if queryTerms.isEmpty { return 1.0 }
+        var total = 0.0
+        for term in queryTerms {
+            let score = scoreTerm(term, against: text)
+            if score <= 0 { return nil }
+            total += score
+        }
+        return total
     }
 
     // MARK: - Normalization & Tokenization
@@ -224,12 +474,209 @@ public final class LocalSearchEngine: @unchecked Sendable {
 
         return IndexedOffer(
             offer: offer,
-            simplifiedLower: simplified,
-            pinyinFull: py.full,
-            pinyinInitials: py.initials,
-            titleLower: titleSimple,
-            issuerLower: issuerSimple,
-            providerKeys: providerKeys
+            text: IndexedText(
+                simplifiedLower: simplified,
+                pinyinFull: py.full,
+                pinyinInitials: py.initials,
+                titleLower: titleSimple,
+                issuerLower: issuerSimple,
+                providerKeys: providerKeys
+            )
+        )
+    }
+
+    private func buildTrackingEntry(
+        participation: ParticipationRecord,
+        offer: OfferRecord,
+        holding: HoldingRecord?
+    ) -> IndexedTracking {
+        let currentCanonicalIssuer = IssuerRegistry.canonicalName(for: offer.issuer)
+        var providerKeys = OfferVisibility.providerKeys(for: offer)
+        if let holding {
+            let instKey = IssuerRegistry.canonicalKey(for: holding.institution)
+            if !instKey.isEmpty { providerKeys.insert(instKey) }
+            if let net = holding.network { providerKeys.insert(net.rawValue) }
+        }
+        let aliasStrings = IssuerRegistry.aliases(for: currentCanonicalIssuer).joined(separator: " ")
+        let providerNames = providerKeys
+            .compactMap { IssuerRegistry.matchKnownIssuer(rawIssuer: $0)?.canonicalName }
+            .sorted()
+            .joined(separator: " ")
+        let logLabels = participation.logs
+            .filter { $0.deletedAt == nil }
+            .map { log in
+                if let val = log.value { return "\(log.label) \(val.formattedString)" }
+                return log.label
+            }
+            .joined(separator: " ")
+        let reminderLabels = participation.personalReminders
+            .filter { $0.deletedAt == nil }
+            .compactMap(\.label)
+            .joined(separator: " ")
+        let holdingBlob = holding.map { "\($0.institution) \($0.canonicalInstitution) \($0.name) \($0.last4 ?? "")" } ?? ""
+        let rawBlob = [
+            offer.issuer,
+            currentCanonicalIssuer,
+            aliasStrings,
+            providerNames,
+            offer.title,
+            offer.benefit,
+            participation.periodKey,
+            holdingBlob,
+            logLabels,
+            reminderLabels,
+            offer.userNotes ?? "",
+        ].joined(separator: " ")
+
+        let simplified = Self.toSimplifiedLower(rawBlob)
+        let titleSimple = Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer) \(offer.title) \(participation.periodKey)")
+        let issuerSimple = Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer) \(aliasStrings)")
+        let py = Self.toPinyin(
+            "\(offer.issuer) \(currentCanonicalIssuer) \(aliasStrings) \(providerNames) \(offer.title) \(offer.benefit) \(holdingBlob) \(logLabels)"
+        )
+        return IndexedTracking(
+            participation: participation,
+            offer: offer,
+            text: IndexedText(
+                simplifiedLower: simplified,
+                pinyinFull: py.full,
+                pinyinInitials: py.initials,
+                titleLower: titleSimple,
+                issuerLower: issuerSimple,
+                providerKeys: providerKeys
+            )
+        )
+    }
+
+    private func buildEntitlementEntry(
+        for entitlement: EntitlementRecord,
+        holdingsByID: [String: HoldingRecord]
+    ) -> IndexedEntitlement {
+        let currentCanonicalIssuer = IssuerRegistry.canonicalName(for: entitlement.issuer)
+        let aliasStrings = IssuerRegistry.aliases(for: currentCanonicalIssuer).joined(separator: " ")
+        var providerKeys = Set(
+            [
+                IssuerRegistry.canonicalKey(for: entitlement.issuer),
+                IssuerRegistry.canonicalKey(for: entitlement.canonicalIssuer),
+                IssuerRegistry.canonicalKey(for: currentCanonicalIssuer),
+            ].filter { !$0.isEmpty }
+        )
+        providerKeys.formUnion(
+            IssuerRegistry.extractEntityKeys(
+                issuer: entitlement.issuer,
+                title: entitlement.title,
+                text: entitlement.valueDisplay
+            )
+        )
+        let linkedHoldingsBlob = entitlement.linkedHoldingIds
+            .compactMap { holdingsByID[$0] }
+            .map { "\($0.institution) \($0.canonicalInstitution) \($0.name) \($0.last4 ?? "")" }
+            .joined(separator: " ")
+        let airlineBlob: String
+        if entitlement.family == .pointsMilesAccount {
+            let meta = entitlement.airlineMetadata
+            let bucketText = entitlement.buckets.map(\.label).joined(separator: " ")
+            airlineBlob = [meta.programName ?? "", meta.eliteTier ?? "", meta.memberNumber ?? "", bucketText].joined(separator: " ")
+        } else {
+            airlineBlob = ""
+        }
+        let rawBlob = [
+            entitlement.issuer,
+            entitlement.canonicalIssuer,
+            currentCanonicalIssuer,
+            aliasStrings,
+            entitlement.title,
+            entitlement.valueDisplay,
+            entitlement.credentialCode ?? "",
+            entitlement.periodKey ?? "",
+            entitlement.family.rawValue,
+            entitlement.state.rawValue,
+            airlineBlob,
+            linkedHoldingsBlob,
+        ].joined(separator: " ")
+
+        let simplified = Self.toSimplifiedLower(rawBlob)
+        let titleSimple = Self.toSimplifiedLower("\(entitlement.issuer) \(currentCanonicalIssuer) \(entitlement.title) \(entitlement.valueDisplay)")
+        let issuerSimple = Self.toSimplifiedLower("\(entitlement.issuer) \(entitlement.canonicalIssuer) \(currentCanonicalIssuer) \(aliasStrings)")
+        let py = Self.toPinyin(
+            "\(entitlement.issuer) \(currentCanonicalIssuer) \(aliasStrings) \(entitlement.title) \(entitlement.valueDisplay) \(airlineBlob) \(linkedHoldingsBlob)"
+        )
+        return IndexedEntitlement(
+            entitlement: entitlement,
+            text: IndexedText(
+                simplifiedLower: simplified,
+                pinyinFull: py.full,
+                pinyinInitials: py.initials,
+                titleLower: titleSimple,
+                issuerLower: issuerSimple,
+                providerKeys: providerKeys
+            )
+        )
+    }
+
+    private func buildHoldingEntry(for holding: HoldingRecord) -> IndexedHolding {
+        let currentCanonicalInstitution = IssuerRegistry.canonicalName(for: holding.institution)
+        let aliasStrings = IssuerRegistry.aliases(for: currentCanonicalInstitution).joined(separator: " ")
+        var providerKeys = Set(
+            [
+                IssuerRegistry.canonicalKey(for: holding.institution),
+                IssuerRegistry.canonicalKey(for: holding.canonicalInstitution),
+                IssuerRegistry.canonicalKey(for: currentCanonicalInstitution),
+            ].filter { !$0.isEmpty }
+        )
+        if let network = holding.network {
+            providerKeys.insert(network.rawValue)
+        }
+        let networkLabel: String = switch holding.network {
+        case .unionpay: "银联 unionpay"
+        case .visa: "visa 维萨"
+        case .mastercard: "mastercard 万事达"
+        case .amex: "amex 运通 美国运通"
+        case .jcb: "jcb"
+        case nil: ""
+        }
+        let tierLabel: String = switch holding.tier {
+        case .classic: "普卡 classic"
+        case .gold: "金卡 gold"
+        case .platinum: "白金 白金卡 platinum"
+        case .infinite: "无限 无限卡 钻石 infinite"
+        case nil: ""
+        }
+        let cardTypeLabel: String = switch holding.cardType {
+        case .credit: "信用卡 credit"
+        case .debit: "借记卡 储蓄卡 debit"
+        case nil: ""
+        }
+        let rawBlob = [
+            holding.institution,
+            holding.canonicalInstitution,
+            currentCanonicalInstitution,
+            aliasStrings,
+            holding.name,
+            holding.kind.rawValue,
+            networkLabel,
+            tierLabel,
+            cardTypeLabel,
+            holding.last4 ?? "",
+            holding.region ?? "",
+        ].joined(separator: " ")
+
+        let simplified = Self.toSimplifiedLower(rawBlob)
+        let titleSimple = Self.toSimplifiedLower("\(holding.institution) \(currentCanonicalInstitution) \(holding.name)")
+        let issuerSimple = Self.toSimplifiedLower("\(holding.institution) \(holding.canonicalInstitution) \(currentCanonicalInstitution) \(aliasStrings)")
+        let py = Self.toPinyin(
+            "\(holding.institution) \(currentCanonicalInstitution) \(aliasStrings) \(holding.name) \(networkLabel) \(tierLabel) \(cardTypeLabel)"
+        )
+        return IndexedHolding(
+            holding: holding,
+            text: IndexedText(
+                simplifiedLower: simplified,
+                pinyinFull: py.full,
+                pinyinInitials: py.initials,
+                titleLower: titleSimple,
+                issuerLower: issuerSimple,
+                providerKeys: providerKeys
+            )
         )
     }
 
@@ -262,7 +709,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
         return terms
     }
 
-    private func scoreTerm(_ term: PreparedQueryTerm, against entry: IndexedOffer) -> Double {
+    private func scoreTerm(_ term: PreparedQueryTerm, against entry: IndexedText) -> Double {
         var best = 0.0
 
         // 1. Direct substring match (title / issuer / full text)
@@ -304,19 +751,19 @@ public final class LocalSearchEngine: @unchecked Sendable {
         return best
     }
 
-    private func matchesTokenFilters(
-        entry: IndexedOffer,
+    private func matchesOfferTokenFilters(
+        offer: OfferRecord,
+        providerKeys: Set<String>,
         tokens: [SearchTokenFilter],
         holdings: [HoldingRecord],
         catalogInitialized: Bool,
         evaluatedFit: FitStatus?
     ) -> Bool {
-        let offer = entry.offer
         for token in tokens {
             switch token {
             case .issuer(let raw):
                 let key = IssuerRegistry.canonicalKey(for: raw)
-                if key.isEmpty || !entry.providerKeys.contains(key) {
+                if key.isEmpty || !providerKeys.contains(key) {
                     return false
                 }
             case .category(let cat):

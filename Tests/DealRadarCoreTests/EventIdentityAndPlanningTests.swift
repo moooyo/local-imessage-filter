@@ -486,7 +486,8 @@ struct EventIdentityAndPlanningTests {
             localTimeZone: shanghaiTZ
         )
         #expect(macPending.badgeCount == 3)
-        #expect(macPending.items.map(\.section) == [.needsConfirmation, .expiringWallet, .trackedDeadlinesAndDrops])
+        #expect(macPending.actionableItems.map(\.section) == [.needsConfirmation, .expiringWallet, .trackedDeadlinesAndDrops])
+        #expect(macPending.items.map(\.section) == [.needsConfirmation, .expiringWallet, .trackedDeadlinesAndDrops, .activeProgress])
         #expect(macPending.items(in: .expiringWallet).first?.isMuted == true)
         #expect(macPending.items(in: .trackedDeadlinesAndDrops).first?.remindersEnabled == false)
     }
