@@ -47,10 +47,48 @@ public struct OfferFieldPatch: Sendable {
     }
 }
 
+public struct OfferMergeConflict: Equatable, Hashable, Sendable {
+    public let field: String
+    public let targetValue: String?
+    public let absorbedValue: String?
+
+    public init(field: String, targetValue: String?, absorbedValue: String?) {
+        self.field = field
+        self.targetValue = targetValue
+        self.absorbedValue = absorbedValue
+    }
+}
+
+public enum MergeFieldChoice: Equatable, Hashable, Sendable {
+    case keepTarget
+    case keepAbsorbed
+}
+
+public enum MergeNotesChoice: Equatable, Hashable, Sendable {
+    case keepTarget
+    case keepAbsorbed
+    case combine(separator: String = "\n\n")
+    case custom(String?)
+}
+
+public struct OfferMergeResolution: Equatable, Hashable, Sendable {
+    public var userNotes: MergeNotesChoice?
+    public var fieldChoices: [String: MergeFieldChoice]
+
+    public init(
+        userNotes: MergeNotesChoice? = nil,
+        fieldChoices: [String: MergeFieldChoice] = [:]
+    ) {
+        self.userNotes = userNotes
+        self.fieldChoices = fieldChoices
+    }
+}
+
 public enum OfferRepositoryError: Error, Equatable, Sendable {
     case offerNotFound(String)
     case cannotMergeSameOffer
     case mergeBlockedByExplicitSplit
+    case mergePersonalFieldConflict([OfferMergeConflict])
     case noEvidenceSelectedForSplit
     case undoExpiredOrUnknown
 }
@@ -85,7 +123,7 @@ public final class OfferRepository: Sendable {
         try db.read { db in
             try OfferRecord
                 .filter(Column("deleted_at") == nil)
-                .order(Column("published_at").desc)
+                .order(sql: "julianday(published_at) DESC, id ASC")
                 .fetchAll(db)
         }
     }
@@ -94,7 +132,7 @@ public final class OfferRepository: Sendable {
         try db.read { db in
             try OfferRecord
                 .filter(Column("deleted_at") != nil)
-                .order(Column("deleted_at").desc)
+                .order(sql: "julianday(deleted_at) DESC, id ASC")
                 .fetchAll(db)
         }
     }
@@ -103,14 +141,35 @@ public final class OfferRepository: Sendable {
 
     /// A plan is transient: inference, matching and attachment work never hold the writer.
     public struct DiscoveryPlan: Sendable {
-        let card: DiscoverCard
-        let target: OfferRecord?
-        let fit: FitPredicate?
+        public let card: DiscoverCard
+        public let target: OfferRecord?
+        public let fit: FitPredicate?
+        public let scopedEntries: [OfferEntry]?
 
-        public init(card: DiscoverCard, target: OfferRecord?, fit: FitPredicate?) {
+        public init(
+            card: DiscoverCard,
+            target: OfferRecord?,
+            fit: FitPredicate?,
+            scopedEntries: [OfferEntry]? = nil
+        ) {
             self.card = card
             self.target = target
             self.fit = fit
+            self.scopedEntries = scopedEntries
+        }
+    }
+
+    public struct DiscoveryFieldChange: Equatable, Hashable, Sendable {
+        public let field: String
+        public let previous: String?
+        public let proposed: String?
+        public let blockedByUserLock: Bool
+
+        public init(field: String, previous: String?, proposed: String?, blockedByUserLock: Bool = false) {
+            self.field = field
+            self.previous = previous
+            self.proposed = proposed
+            self.blockedByUserLock = blockedByUserLock
         }
     }
 
@@ -133,7 +192,7 @@ public final class OfferRepository: Sendable {
             observedAt: source.receivedAt
         )
         return OfferRecord(
-            id: DeterministicUUID.make(name: "discovery:" + CoreJSON.encode([source.id, CoreJSON.encode(card)])),
+            id: Self.discoveryResultID(sourceID: source.id, card: card),
             issuer: card.issuer,
             entityKeys: entityKeys,
             title: card.title,
@@ -158,7 +217,15 @@ public final class OfferRepository: Sendable {
     public struct DiscoveryChange: Sendable {
         public let previous: OfferRecord?
         public fileprivate(set) var proposed: OfferRecord
+        public fileprivate(set) var termChanges: [DiscoveryFieldChange] = []
         fileprivate var newResultIDs: [String] = []
+
+        /// True when an existing offer receives an official replacement for an existing term
+        /// or an official update blocked by a user-locked field.
+        public var requiresConfirmation: Bool {
+            guard previous != nil else { return false }
+            return termChanges.contains { $0.blockedByUserLock || ($0.previous != nil && $0.previous != $0.proposed) }
+        }
     }
 
     /// A read-only projection. Commit repeats the same calculation against its own transaction snapshot.
@@ -182,10 +249,17 @@ public final class OfferRepository: Sendable {
         if current.discoverStatus == .done { return (current, []) }
         guard current.discoverStatus == .pending else { throw WriteConflict.stale("discovery") }
         var changes: [DiscoveryChange] = []
+        var blockedByIndex: [Int: [String: DiscoveryFieldChange]] = [:]
         var positions: [String: Int] = [:]
         var applied: Set<String> = []
         for plan in plans {
-            var draft = discoveryDraft(plan.card, source: current, entries: entries, attachments: attachments, now: now)
+            var draft = discoveryDraft(
+                plan.card,
+                source: current,
+                entries: plan.scopedEntries ?? entries,
+                attachments: attachments,
+                now: now
+            )
             let resultID = draft.id
             guard applied.insert(resultID).inserted else { continue }
             draft.fitPredicate = plan.fit
@@ -202,6 +276,8 @@ public final class OfferRepository: Sendable {
                 guard let saved = try OfferRecord.fetchOne(db, key: target.id),
                       saved.canStillAbsorb(matched: target) else { throw WriteConflict.stale("match") }
                 owner = saved
+            } else if let stub = try Self.matchingPersonalReceiptStub(for: plan.card, sourceID: current.id, in: db) {
+                owner = stub
             } else {
                 owner = nil
             }
@@ -213,8 +289,21 @@ public final class OfferRepository: Sendable {
                 positions[id] = index
                 changes.append(DiscoveryChange(previous: owner, proposed: owner ?? draft))
             }
-            if owner != nil { try Self.absorb(draft, into: &changes[index].proposed, now: now) }
+            if owner != nil {
+                var blocked = blockedByIndex[index] ?? [:]
+                try Self.absorb(draft, into: &changes[index].proposed, now: now, blockedUpdates: &blocked)
+                blockedByIndex[index] = blocked
+            }
             if result == nil { changes[index].newResultIDs.append(resultID) }
+        }
+        for idx in changes.indices {
+            if let previous = changes[idx].previous {
+                changes[idx].termChanges = Self.computeTermChanges(
+                    previous: previous,
+                    proposed: changes[idx].proposed,
+                    blocked: blockedByIndex[idx] ?? [:]
+                )
+            }
         }
         return (current, changes)
     }
@@ -305,6 +394,7 @@ public final class OfferRepository: Sendable {
             if let v = updatedCadence, !offer.isFieldProtected("cadence") { offer.cadence = v }
             if let v = updatedDeadline, !offer.isFieldProtected("deadline") { offer.deadline = v }
             if let v = updatedPath, !offer.isFieldProtected("path") { offer.path = v }
+            Self.refreshEntityKeys(on: &offer)
 
             if !newEntries.isEmpty {
                 offer.entries = EntryNormalizer.mergeAndSort(offer.entries + newEntries)
@@ -378,6 +468,7 @@ public final class OfferRepository: Sendable {
             try apply(patch.deadline, "deadline", \.deadline)
             try apply(patch.path, "path", \.path)
             try apply(patch.planningRules, "planning_json", \.planningRules)
+            Self.refreshEntityKeys(on: &offer)
 
             offer.userFieldTimestamps = ts
             offer.syncDirty = true
@@ -482,10 +573,13 @@ public final class OfferRepository: Sendable {
     /// Mac-only flat evidence absorption: absorbs Offer B into Offer A, promotes richer non-user-locked fields,
     /// reconciles `entitlements.linked_offer_id` and `participations` (under A's deterministic UUIDv5 ID),
     /// and hard-deletes B (enqueueing CloudKit deletion).
+    /// Surfaces conflicting non-empty personal decisions explicitly via `OfferRepositoryError.mergePersonalFieldConflict`
+    /// unless an explicit `resolution` is supplied.
     @discardableResult
     public func mergeOffers(
         sourceOfferId bId: String,
         into aId: String,
+        resolution: OfferMergeResolution? = nil,
         now: String = ISO8601Timestamp.string()
     ) throws -> OfferRecord {
         guard bId != aId else { throw OfferRepositoryError.cannotMergeSameOffer }
@@ -494,33 +588,26 @@ public final class OfferRepository: Sendable {
             var target = try Self.activeOffer(aId, in: db)
             let absorbed = try Self.activeOffer(bId, in: db)
 
-            // This is an explicit merge of distinct IDs, not a replay of an AI draft.
-            let reconciled = SyncMergeRules.mergeOffer(local: target, remote: absorbed)
-            // Never replace unstamped terms just because the other card was extracted later.
-            // Carry explicit field decisions, including an unlock on a previously protected field.
-            func carry<T>(_ key: String, _ path: WritableKeyPath<OfferRecord, T>) {
-                if reconciled.isFieldProtected(key) { target[keyPath: path] = reconciled[keyPath: path] }
+            // Check explicit splits before reconciling personal decisions.
+            if target.splitFromIds.contains(absorbed.id) || absorbed.splitFromIds.contains(target.id)
+                || !Set(target.splitFromSourceIds).isDisjoint(with: absorbed.sourceIds)
+                || !Set(absorbed.splitFromSourceIds).isDisjoint(with: target.sourceIds) {
+                throw OfferRepositoryError.mergeBlockedByExplicitSplit
             }
-            carry("issuer", \.issuer)
-            carry("provider_keys_json", \.providerKeysJSON)
-            target.canonicalIssuer = IssuerRegistry.canonicalName(for: target.issuer)
-            carry("title", \.title)
-            carry("benefit", \.benefit)
-            carry("category", \.category)
-            carry("audience", \.audience)
-            carry("deadline", \.deadline)
-            carry("cadence", \.cadence)
-            carry("path", \.path)
-            target.trackedAt = reconciled.trackedAt
-            target.isFavorite = reconciled.isFavorite
-            target.userNotes = reconciled.userNotes
-            target.isDismissed = reconciled.isDismissed
-            target.fitOverride = reconciled.fitOverride
-            target.planningJSON = reconciled.planningJSON
-            target.userFieldTimestamps = reconciled.userFieldTimestamps
-            target.splitFromIds = reconciled.splitFromIds
-            target.splitFromSourceIds = reconciled.splitFromSourceIds
-            try Self.absorb(absorbed, into: &target, now: now)
+
+            // Reconcile distinct-offer personal decisions without silently dropping a conflicting choice.
+            try Self.reconcilePersonalFieldsForMerge(
+                absorbed: absorbed,
+                into: &target,
+                resolution: resolution,
+                now: now
+            )
+
+            target.splitFromIds = Array(Set(target.splitFromIds + absorbed.splitFromIds)).sorted()
+            target.splitFromSourceIds = Array(Set(target.splitFromSourceIds + absorbed.splitFromSourceIds)).sorted()
+            Self.refreshEntityKeys(on: &target)
+            var ignoredBlocked: [String: DiscoveryFieldChange] = [:]
+            try Self.absorb(absorbed, into: &target, now: now, blockedUpdates: &ignoredBlocked)
             try target.update(db)
 
             // 3. Reconcile entitlements.linked_offer_id (B -> A)
@@ -589,7 +676,224 @@ public final class OfferRepository: Sendable {
         }
     }
 
-    private static func absorb(_ absorbed: OfferRecord, into target: inout OfferRecord, now: String) throws {
+    private static func reconcilePersonalFieldsForMerge(
+        absorbed: OfferRecord,
+        into target: inout OfferRecord,
+        resolution: OfferMergeResolution?,
+        now: String
+    ) throws {
+        let aTS = target.userFieldTimestamps
+        let bTS = absorbed.userFieldTimestamps
+        var mergedTS = aTS
+        var conflicts: [OfferMergeConflict] = []
+
+        func choice(for key: String) -> MergeFieldChoice? {
+            resolution?.fieldChoices[key]
+        }
+
+        func advanceStamp(_ key: String) -> String {
+            FieldClock.next(now, after: FieldClock.latest(aTS[key], bTS[key]))
+        }
+
+        func reconcileLockedField<T: Equatable>(
+            _ key: String,
+            _ path: WritableKeyPath<OfferRecord, T>,
+            display: (OfferRecord) -> String?
+        ) {
+            let aLocked = target.isFieldProtected(key)
+            let bLocked = absorbed.isFieldProtected(key)
+            let unlockKey = "unlock:" + key
+            switch (aLocked, bLocked) {
+            case (true, true):
+                mergedTS.removeValue(forKey: unlockKey)
+                if target[keyPath: path] == absorbed[keyPath: path] {
+                    mergedTS[key] = FieldClock.latest(aTS[key], bTS[key])
+                } else if let picked = choice(for: key) {
+                    if picked == .keepAbsorbed { target[keyPath: path] = absorbed[keyPath: path] }
+                    mergedTS[key] = advanceStamp(key)
+                } else {
+                    conflicts.append(OfferMergeConflict(
+                        field: key,
+                        targetValue: display(target),
+                        absorbedValue: display(absorbed)
+                    ))
+                }
+            case (true, false):
+                mergedTS.removeValue(forKey: unlockKey)
+                mergedTS[key] = aTS[key]
+            case (false, true):
+                mergedTS.removeValue(forKey: unlockKey)
+                target[keyPath: path] = absorbed[keyPath: path]
+                mergedTS[key] = advanceStamp(key)
+            case (false, false):
+                if let latestUnlock = FieldClock.latest(aTS[unlockKey], bTS[unlockKey]) {
+                    mergedTS[unlockKey] = latestUnlock
+                }
+            }
+        }
+
+        reconcileLockedField("issuer", \.issuer) { $0.issuer }
+        reconcileLockedField("provider_keys_json", \.providerKeysJSON) { $0.providerKeysJSON }
+        target.canonicalIssuer = IssuerRegistry.canonicalName(for: target.issuer)
+        reconcileLockedField("title", \.title) { $0.title }
+        reconcileLockedField("benefit", \.benefit) { $0.benefit }
+        reconcileLockedField("category", \.category) { $0.category.rawValue }
+        reconcileLockedField("audience", \.audience) { $0.audience.rawValue }
+        reconcileLockedField("deadline", \.deadline) { $0.deadline }
+        reconcileLockedField("cadence", \.cadence) { $0.cadence }
+        reconcileLockedField("path", \.path) { $0.path }
+
+        // User-confirmed planning rules
+        if target.planningRules == absorbed.planningRules {
+            if let latest = FieldClock.latest(aTS["planning_json"], bTS["planning_json"]) {
+                mergedTS["planning_json"] = latest
+            }
+        } else if target.planningRules != nil && absorbed.planningRules == nil {
+            if aTS["planning_json"] != nil || bTS["planning_json"] != nil {
+                mergedTS["planning_json"] = advanceStamp("planning_json")
+            }
+        } else if target.planningRules == nil && absorbed.planningRules != nil {
+            target.planningRules = absorbed.planningRules
+            mergedTS["planning_json"] = advanceStamp("planning_json")
+        } else if let picked = choice(for: "planning_json") {
+            if picked == .keepAbsorbed { target.planningRules = absorbed.planningRules }
+            mergedTS["planning_json"] = advanceStamp("planning_json")
+        } else {
+            conflicts.append(OfferMergeConflict(
+                field: "planning_json",
+                targetValue: target.planningJSON,
+                absorbedValue: absorbed.planningJSON
+            ))
+        }
+
+        // Personal notes: distinct non-empty notes across two offers require explicit resolution
+        let aTrim = target.userNotes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bTrim = absorbed.userNotes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let aHasNote = (aTrim?.isEmpty == false)
+        let bHasNote = (bTrim?.isEmpty == false)
+        if !aHasNote && !bHasNote {
+            if let latest = FieldClock.latest(aTS["user_notes"], bTS["user_notes"]) {
+                mergedTS["user_notes"] = latest
+            }
+        } else if aHasNote && !bHasNote {
+            mergedTS["user_notes"] = advanceStamp("user_notes")
+        } else if !aHasNote && bHasNote {
+            target.userNotes = absorbed.userNotes
+            mergedTS["user_notes"] = advanceStamp("user_notes")
+        } else if aTrim == bTrim {
+            mergedTS["user_notes"] = advanceStamp("user_notes")
+        } else {
+            let notesChoice: MergeNotesChoice? = resolution?.userNotes ?? choice(for: "user_notes").map {
+                $0 == .keepTarget ? .keepTarget : .keepAbsorbed
+            }
+            switch notesChoice {
+            case .keepTarget:
+                mergedTS["user_notes"] = advanceStamp("user_notes")
+            case .keepAbsorbed:
+                target.userNotes = absorbed.userNotes
+                mergedTS["user_notes"] = advanceStamp("user_notes")
+            case .combine(let separator):
+                target.userNotes = "\(aTrim!)\(separator)\(bTrim!)"
+                mergedTS["user_notes"] = advanceStamp("user_notes")
+            case .custom(let custom):
+                target.userNotes = custom
+                mergedTS["user_notes"] = advanceStamp("user_notes")
+            case nil:
+                conflicts.append(OfferMergeConflict(
+                    field: "user_notes",
+                    targetValue: target.userNotes,
+                    absorbedValue: absorbed.userNotes
+                ))
+            }
+        }
+
+        // Fit override
+        if target.fitOverride == absorbed.fitOverride {
+            if let latest = FieldClock.latest(aTS["fit_override"], bTS["fit_override"]) {
+                mergedTS["fit_override"] = latest
+            }
+        } else if target.fitOverride != nil && absorbed.fitOverride == nil {
+            mergedTS["fit_override"] = advanceStamp("fit_override")
+        } else if target.fitOverride == nil && absorbed.fitOverride != nil {
+            target.fitOverride = absorbed.fitOverride
+            mergedTS["fit_override"] = advanceStamp("fit_override")
+        } else if let picked = choice(for: "fit_override") {
+            if picked == .keepAbsorbed { target.fitOverride = absorbed.fitOverride }
+            mergedTS["fit_override"] = advanceStamp("fit_override")
+        } else {
+            conflicts.append(OfferMergeConflict(
+                field: "fit_override",
+                targetValue: target.fitOverride?.rawValue,
+                absorbedValue: absorbed.fitOverride?.rawValue
+            ))
+        }
+
+        // Boolean user decisions: favorite & dismissal
+        func reconcileBoolDecision(_ key: String, _ path: WritableKeyPath<OfferRecord, Bool>) {
+            if target[keyPath: path] == absorbed[keyPath: path] {
+                if let latest = FieldClock.latest(aTS[key], bTS[key]) {
+                    mergedTS[key] = latest
+                }
+            } else if aTS[key] != nil && bTS[key] != nil {
+                if let picked = choice(for: key) {
+                    if picked == .keepAbsorbed { target[keyPath: path] = absorbed[keyPath: path] }
+                    mergedTS[key] = advanceStamp(key)
+                } else {
+                    conflicts.append(OfferMergeConflict(
+                        field: key,
+                        targetValue: String(target[keyPath: path]),
+                        absorbedValue: String(absorbed[keyPath: path])
+                    ))
+                }
+            } else {
+                // Non-conflicting: preserve explicit true from whichever offer carried it.
+                target[keyPath: path] = true
+                mergedTS[key] = advanceStamp(key)
+            }
+        }
+        reconcileBoolDecision("is_favorite", \.isFavorite)
+        reconcileBoolDecision("is_dismissed", \.isDismissed)
+
+        // Tracking state
+        if target.trackedAt == absorbed.trackedAt {
+            if let latest = FieldClock.latest(aTS["tracked_at"], bTS["tracked_at"]) {
+                mergedTS["tracked_at"] = latest
+            }
+        } else if let aTracked = target.trackedAt, let bTracked = absorbed.trackedAt {
+            target.trackedAt = FieldClock.earliest(aTracked, bTracked)
+            mergedTS["tracked_at"] = advanceStamp("tracked_at")
+        } else {
+            let nilSideStopped = (target.trackedAt == nil && aTS["tracked_at"] != nil)
+                || (absorbed.trackedAt == nil && bTS["tracked_at"] != nil)
+            if nilSideStopped {
+                if let picked = choice(for: "tracked_at") {
+                    if picked == .keepAbsorbed { target.trackedAt = absorbed.trackedAt }
+                    mergedTS["tracked_at"] = advanceStamp("tracked_at")
+                } else {
+                    conflicts.append(OfferMergeConflict(
+                        field: "tracked_at",
+                        targetValue: target.trackedAt,
+                        absorbedValue: absorbed.trackedAt
+                    ))
+                }
+            } else {
+                target.trackedAt = target.trackedAt ?? absorbed.trackedAt
+                mergedTS["tracked_at"] = advanceStamp("tracked_at")
+            }
+        }
+
+        if !conflicts.isEmpty {
+            throw OfferRepositoryError.mergePersonalFieldConflict(conflicts.sorted { $0.field < $1.field })
+        }
+        target.userFieldTimestamps = mergedTS
+    }
+
+    private static func absorb(
+        _ absorbed: OfferRecord,
+        into target: inout OfferRecord,
+        now: String,
+        blockedUpdates: inout [String: DiscoveryFieldChange]
+    ) throws {
         // Honor explicit user splits
         if target.splitFromIds.contains(absorbed.id) || absorbed.splitFromIds.contains(target.id) {
             throw OfferRepositoryError.mergeBlockedByExplicitSplit
@@ -600,9 +904,23 @@ public final class OfferRepository: Sendable {
             throw OfferRepositoryError.mergeBlockedByExplicitSplit
         }
 
-        let absorbedHasOfficial = absorbed.evidence.contains { $0.kind == .official }
-        let targetHasOfficial = target.evidence.contains { $0.kind == .official }
-        let preferAbsorbed = absorbedHasOfficial && !targetHasOfficial
+        let targetLatestOfficial = latestOfficialTimestamp(in: target.evidence)
+        let absorbedLatestOfficial = latestOfficialTimestamp(in: absorbed.evidence)
+        let targetHasOfficial = targetLatestOfficial != nil
+        let absorbedHasOfficial = absorbedLatestOfficial != nil
+        let targetIsCommunityOnly = !target.evidence.isEmpty && target.evidence.allSatisfy { $0.kind == .community }
+        let targetIsPersonalOnly = !target.evidence.isEmpty && target.evidence.allSatisfy { $0.kind == .personal }
+        let absorbedIsCommunityOnly = !absorbedHasOfficial && absorbed.evidence.contains { $0.kind == .community }
+
+        // Community-only reports stay traceable in evidence/entries/attachments
+        // without filling or overwriting official or personal-stub terms.
+        let allowTermPromotion = !absorbedIsCommunityOnly || targetIsCommunityOnly
+        let upgradeNonOfficial = absorbedHasOfficial && !targetHasOfficial
+        let newerOfficialAmendment: Bool = {
+            guard let incoming = absorbedLatestOfficial, let existing = targetLatestOfficial else { return false }
+            return FieldClock.key(incoming) > FieldClock.key(existing)
+        }()
+        let preferAbsorbedOfficial = upgradeNonOfficial || newerOfficialAmendment
 
         // 1. Absorb arrays via deterministic set union
         target.evidence = SyncMergeRules.mergeEvidence(target.evidence, absorbed.evidence)
@@ -610,31 +928,220 @@ public final class OfferRepository: Sendable {
         target.attachments = SyncMergeRules.mergeAttachments(target.attachments, absorbed.attachments)
         target.sourceIds = Array(Set(target.sourceIds + absorbed.sourceIds)).sorted()
         target.entityKeys = Array(Set(target.entityKeys + absorbed.entityKeys)).sorted()
-        if !target.isFieldProtected("provider_keys_json"), !absorbed.providerKeys.isEmpty {
+        if allowTermPromotion, !target.isFieldProtected("provider_keys_json"), !absorbed.providerKeys.isEmpty {
             target.providerKeys = target.providerKeys + absorbed.providerKeys
         }
 
-        // 2. Promote richer non-user-locked display fields (e.g., filling missing deadline/cadence/path,
-        //    or upgrading informal community card with official evidence)
-        func promote(_ key: String, _ path: WritableKeyPath<OfferRecord, String?>) {
-            guard !target.isFieldProtected(key), let value = absorbed[keyPath: path],
-                  target[keyPath: path] == nil || preferAbsorbed else { return }
-            target[keyPath: path] = value
+        // 2. Promote richer non-user-locked display fields (filling missing terms, upgrading
+        //    community/personal-stub cards with official evidence, or applying newer official amendments)
+        if allowTermPromotion {
+            func promoteOptional(_ key: String, _ path: WritableKeyPath<OfferRecord, String?>) {
+                guard let value = absorbed[keyPath: path], !value.isEmpty else { return }
+                let existing = target[keyPath: path]
+                guard existing == nil || preferAbsorbedOfficial else { return }
+                if target.isFieldProtected(key) {
+                    if existing != value {
+                        blockedUpdates[key] = DiscoveryFieldChange(
+                            field: key,
+                            previous: existing,
+                            proposed: value,
+                            blockedByUserLock: true
+                        )
+                    }
+                    return
+                }
+                target[keyPath: path] = value
+            }
+            promoteOptional("deadline", \.deadline)
+            promoteOptional("cadence", \.cadence)
+            promoteOptional("path", \.path)
+
+            if preferAbsorbedOfficial, !absorbed.benefit.isEmpty {
+                if target.isFieldProtected("benefit") {
+                    if target.benefit != absorbed.benefit {
+                        blockedUpdates["benefit"] = DiscoveryFieldChange(
+                            field: "benefit",
+                            previous: target.benefit,
+                            proposed: absorbed.benefit,
+                            blockedByUserLock: true
+                        )
+                    }
+                } else {
+                    target.benefit = absorbed.benefit
+                }
+            }
+
+            if absorbed.audience != .unknown, target.audience == .unknown || preferAbsorbedOfficial {
+                if target.isFieldProtected("audience") {
+                    if target.audience != absorbed.audience {
+                        blockedUpdates["audience"] = DiscoveryFieldChange(
+                            field: "audience",
+                            previous: target.audience.rawValue,
+                            proposed: absorbed.audience.rawValue,
+                            blockedByUserLock: true
+                        )
+                    }
+                } else {
+                    target.audience = absorbed.audience
+                }
+            }
+
+            if targetIsPersonalOnly && absorbedHasOfficial {
+                if target.isFieldProtected("category") {
+                    if target.category != absorbed.category {
+                        blockedUpdates["category"] = DiscoveryFieldChange(
+                            field: "category",
+                            previous: target.category.rawValue,
+                            proposed: absorbed.category.rawValue,
+                            blockedByUserLock: true
+                        )
+                    }
+                } else {
+                    target.category = absorbed.category
+                }
+                if !absorbed.title.isEmpty, !target.isFieldProtected("title") {
+                    target.title = absorbed.title
+                }
+            }
+
+            if let incomingFit = absorbed.fitPredicate, target.fitPredicate == nil || preferAbsorbedOfficial {
+                target.fitPredicate = incomingFit
+            }
+
+            Self.refreshEntityKeys(on: &target)
         }
-        promote("deadline", \.deadline)
-        promote("cadence", \.cadence)
-        promote("path", \.path)
-        if !target.isFieldProtected("benefit"), preferAbsorbed, !absorbed.benefit.isEmpty {
-            target.benefit = absorbed.benefit
-        }
-        if target.fitPredicate == nil || (preferAbsorbed && absorbed.fitPredicate != nil) {
-            target.fitPredicate = absorbed.fitPredicate
-        }
+
         target.publishedAt = FieldClock.earliest(target.publishedAt, absorbed.publishedAt)
 
         target.aiUpdatedAt = now
         target.syncDirty = true
         target.localRevision += 1
+    }
+
+    private static func latestOfficialTimestamp(in evidence: [OfferEvidence]) -> String? {
+        evidence
+            .filter { $0.kind == .official }
+            .map(\.observedAt)
+            .reduce(nil as String?) { current, next in
+                FieldClock.latest(current, next)
+            }
+    }
+
+    private static func refreshEntityKeys(on offer: inout OfferRecord) {
+        let currentKeys = IssuerRegistry.extractEntityKeys(
+            issuer: offer.issuer,
+            title: offer.title,
+            text: "\(offer.benefit) \(offer.path ?? "")"
+        )
+        offer.entityKeys = Array(Set(offer.entityKeys + currentKeys + offer.providerKeys)).sorted()
+    }
+
+    private static func discoveryResultID(sourceID: String, card: DiscoverCard) -> String {
+        let keyParts = [
+            sourceID,
+            canonicalIssuerIdentity(card.issuer),
+            normalizeIdentityText(card.title),
+            normalizeIdentityText(card.benefit),
+            card.category.rawValue,
+            card.audience.rawValue,
+            normalizeIdentityText(card.cadence),
+            normalizeIdentityText(card.deadline),
+            normalizeIdentityText(card.path),
+        ]
+        return DeterministicUUID.make(name: "discovery:" + CoreJSON.encode(keyParts))
+    }
+
+    private static func canonicalIssuerIdentity(_ rawIssuer: String) -> String {
+        if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: rawIssuer) {
+            return known.key
+        }
+        let normalized = normalizeIdentityText(rawIssuer)
+        if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: normalized) {
+            return known.key
+        }
+        return normalized
+    }
+
+    /// Normalizes superficial punctuation, whitespace, case, and full-width character variants
+    /// without collapsing distinct numbers, decimal points, percentages, or currency symbols.
+    private static func normalizeIdentityText(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let folded = trimmed.precomposedStringWithCompatibilityMapping.lowercased()
+        let scalars = Array(folded.unicodeScalars)
+        var kept: [Unicode.Scalar] = []
+        kept.reserveCapacity(scalars.count)
+        for idx in scalars.indices {
+            let scalar = scalars[idx]
+            if CharacterSet.alphanumerics.contains(scalar)
+                || scalar == "%" || scalar == "‰"
+                || scalar.properties.generalCategory == .currencySymbol {
+                kept.append(scalar)
+            } else if scalar == ".",
+                      idx > 0, idx + 1 < scalars.count,
+                      CharacterSet.decimalDigits.contains(scalars[idx - 1]),
+                      CharacterSet.decimalDigits.contains(scalars[idx + 1]) {
+                kept.append(scalar)
+            }
+        }
+        return kept.isEmpty ? folded : String(String.UnicodeScalarView(kept))
+    }
+
+    /// Reconnects an unmatched discovery card to a receipt-created personal stub with the exact
+    /// same canonical issuer and trimmed title, without absorbing genuinely distinct offers.
+    private static func matchingPersonalReceiptStub(
+        for card: DiscoverCard,
+        sourceID: String,
+        in db: Database
+    ) throws -> OfferRecord? {
+        let issuerKey = IssuerRegistry.canonicalKey(for: card.issuer)
+        let trimmedTitle = card.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !issuerKey.isEmpty, !trimmedTitle.isEmpty else { return nil }
+        let stubID = DeterministicUUID.make(name: "receipt-offer:" + issuerKey + ":" + trimmedTitle)
+        guard let saved = try OfferRecord.fetchOne(db, key: stubID),
+              saved.deletedAt == nil,
+              !saved.evidence.isEmpty,
+              saved.evidence.allSatisfy({ $0.kind == .personal }),
+              IssuerRegistry.canonicalKey(for: saved.issuer) == issuerKey,
+              saved.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trimmedTitle,
+              !saved.splitFromSourceIds.contains(sourceID) else {
+            return nil
+        }
+        return saved
+    }
+
+    private static func computeTermChanges(
+        previous: OfferRecord,
+        proposed: OfferRecord,
+        blocked: [String: DiscoveryFieldChange]
+    ) -> [DiscoveryFieldChange] {
+        var result: [DiscoveryFieldChange] = []
+        var seenFields: Set<String> = []
+
+        func record(_ field: String, _ old: String?, _ new: String?) {
+            if old != new {
+                result.append(DiscoveryFieldChange(field: field, previous: old, proposed: new, blockedByUserLock: false))
+                seenFields.insert(field)
+            }
+        }
+
+        record("title", previous.title, proposed.title)
+        record("benefit", previous.benefit, proposed.benefit)
+        record("category", previous.category.rawValue, proposed.category.rawValue)
+        record("audience", previous.audience == .unknown ? nil : previous.audience.rawValue,
+               proposed.audience == .unknown ? nil : proposed.audience.rawValue)
+        record("deadline", previous.deadline, proposed.deadline)
+        record("cadence", previous.cadence, proposed.cadence)
+        record("path", previous.path, proposed.path)
+        record("fit_json", previous.fitJSON, proposed.fitJSON)
+
+        for key in blocked.keys.sorted() where !seenFields.contains(key) {
+            if let item = blocked[key] {
+                result.append(item)
+            }
+        }
+        return result
     }
 
     /// Splits selected `sourceIds` out of Offer A into a brand-new independent Offer C,
@@ -796,12 +1303,12 @@ public final class OfferRepository: Sendable {
     }
 }
 
-private extension OfferRecord {
+extension OfferRecord {
     /// Ignore delivery bookkeeping and independent personal actions while a match is in flight.
     func canStillAbsorb(matched base: OfferRecord) -> Bool {
         let current = userFieldTimestamps, previous = base.userFieldTimestamps
         // A lock can change the proposed result without changing the text being reviewed.
-        guard ["benefit", "deadline", "cadence", "path"].allSatisfy({
+        guard ["benefit", "deadline", "cadence", "path", "audience", "category", "provider_keys_json"].allSatisfy({
             current[$0] == previous[$0] && current["unlock:" + $0] == previous["unlock:" + $0]
         }) else { return false }
         return deletedAt == nil && base.deletedAt == nil && issuer == base.issuer && title == base.title

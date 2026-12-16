@@ -122,18 +122,21 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         }
     }
 
-    /// Initializes both cursors on a brand-new library so live watches `> latestRowID`
+    /// Atomically initializes both cursors on a brand-new library so live watches `> latestRowID`
     /// while backfill walks backward from `latestRowID + 1` down to `0`.
     public func initializeCursorsIfNeeded() throws {
         let liveKey = LocalKVKey.streamLiveCursor(streamKey)
         let backfillKey = LocalKVKey.streamBackfillCursor(streamKey)
-        if try sourceRepo.readCursor(key: liveKey) == nil {
-            let maxID = try latestRowID()
-            try sourceRepo.writeCursor(key: liveKey, value: maxID)
-            if try sourceRepo.readCursor(key: backfillKey) == nil {
-                try sourceRepo.writeCursor(key: backfillKey, value: maxID + 1)
-            }
+        if try sourceRepo.readCursor(key: liveKey) != nil,
+           try sourceRepo.readCursor(key: backfillKey) != nil {
+            return
         }
+        let maxID = try latestRowID()
+        _ = try sourceRepo.initializeStreamCursorsIfNeeded(
+            liveKey: liveKey,
+            backfillKey: backfillKey,
+            latestRowID: maxID
+        )
     }
 
     public func pollLive(limit: Int = 100, selectionGeneration: Int64 = 0) async throws -> SourcePageResult {
@@ -169,7 +172,13 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
     public func stepBackfill(pageSize: Int = 100, selectionGeneration: Int64 = 0) async throws -> SourcePageResult {
         try initializeCursorsIfNeeded()
         let backfillKey = LocalKVKey.streamBackfillCursor(streamKey)
-        let floorRowID = (try sourceRepo.readCursor(key: backfillKey)) ?? 0
+        guard let floorRowID = try sourceRepo.readCursor(key: backfillKey) else {
+            throw NSError(
+                domain: "DealRadar.Messages",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Backfill cursor missing after initialization"]
+            )
+        }
         guard floorRowID > 1 else {
             return SourcePageResult(capturedSources: [], rawRowCount: 0, reachedEnd: true)
         }
@@ -201,7 +210,8 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         return SourcePageResult(capturedSources: captured, rawRowCount: rows.count, reachedEnd: reachedEnd)
     }
 
-    /// Re-checks sources with `attachment_retry_attempts` in `1...2` to pick up delayed `.icloud` downloads.
+    /// Re-checks sources with `attachment_retry_attempts` in `1...2` to pick up delayed `.icloud` downloads,
+    /// running the same image ingestion and Vision QR detection as initial capture.
     @discardableResult
     public func retryPendingAttachments() throws -> Int {
         let pending = try sourceRepo.listAttachmentRetrySources()
@@ -214,23 +224,37 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
                 continue
             }
             let paths = try fetchAttachmentPaths(forMessageGUID: guid)
+            let existingHashes = Set(src.assetHashes)
             var newHashes: [String] = []
+            var newVisionCodes: [VisionCodeRegion] = []
             var anyMissing = false
             for path in paths {
                 if FileManager.default.fileExists(atPath: path) {
-                    if let ref = try? ingestImageAttachment(atPath: path, sourceId: src.id) {
-                        newHashes.append(ref.filename)
+                    do {
+                        let (ref, data) = try ingestImageAttachmentWithData(atPath: path, sourceId: src.id)
+                        if !existingHashes.contains(ref.filename) && !newHashes.contains(ref.filename) {
+                            newHashes.append(ref.filename)
+                            appendDetectedQRCodes(
+                                in: data,
+                                assetHash: ref.sha256,
+                                into: &newVisionCodes,
+                                existingCodeCount: src.visionCodes.count
+                            )
+                        }
+                    } catch {
+                        anyMissing = true
                     }
                 } else {
                     anyMissing = true
                 }
             }
-            if !newHashes.isEmpty { materializedCount += 1 }
-            _ = try sourceRepo.updateAttachmentRetry(
+            let updated = try sourceRepo.updateAttachmentRetry(
                 sourceId: src.id,
                 materializedHashes: newHashes,
+                visionCodes: newVisionCodes,
                 stillMissing: anyMissing
             )
+            if updated.revision > src.revision { materializedCount += 1 }
         }
         return materializedCount
     }
@@ -305,22 +329,19 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
 
         for path in row.attachmentPaths {
             if FileManager.default.fileExists(atPath: path) {
-                if let (ref, data) = try? ingestImageAttachmentWithData(atPath: path, sourceId: sourceID) {
-                    assetHashes.append(ref.filename)
-                    if let codes = try? VisionPosterAnalyzer.detectSquareQRCodes(in: data, assetHash: ref.sha256) {
-                        let baseIndex = visionCodes.count
-                        for (i, c) in codes.enumerated() {
-                            visionCodes.append(
-                                VisionCodeRegion(
-                                    id: "QR\(baseIndex + i + 1)",
-                                    kind: c.kind,
-                                    payload: c.payload,
-                                    bbox: c.bbox,
-                                    assetHash: ref.sha256
-                                )
-                            )
-                        }
+                do {
+                    let (ref, data) = try ingestImageAttachmentWithData(atPath: path, sourceId: sourceID)
+                    if !assetHashes.contains(ref.filename) {
+                        assetHashes.append(ref.filename)
+                        appendDetectedQRCodes(
+                            in: data,
+                            assetHash: ref.sha256,
+                            into: &visionCodes,
+                            existingCodeCount: 0
+                        )
                     }
+                } catch {
+                    missingAttachment = true
                 }
             } else {
                 missingAttachment = true
@@ -347,6 +368,29 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
             updatedAt: ISO8601Timestamp.string()
         )
         return try sourceRepo.captureSource(source, cursorKey: cursorKey, cursorValue: cursorValue)
+    }
+
+    private func appendDetectedQRCodes(
+        in data: Data,
+        assetHash: String,
+        into visionCodes: inout [VisionCodeRegion],
+        existingCodeCount: Int
+    ) {
+        guard let codes = try? VisionPosterAnalyzer.detectSquareQRCodes(in: data, assetHash: assetHash) else {
+            return
+        }
+        let baseIndex = existingCodeCount + visionCodes.count
+        for (i, code) in codes.enumerated() {
+            visionCodes.append(
+                VisionCodeRegion(
+                    id: "QR\(baseIndex + i + 1)",
+                    kind: code.kind,
+                    payload: code.payload,
+                    bbox: code.bbox,
+                    assetHash: assetHash
+                )
+            )
+        }
     }
 
     private func ingestImageAttachment(atPath path: String, sourceId: String) throws -> AttachmentRef {
@@ -476,12 +520,13 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
                 FROM message m
                 INNER JOIN message_attachment_join maj ON maj.message_id = m.ROWID
                 INNER JOIN attachment a ON a.ROWID = maj.attachment_id
-                WHERE m.guid = ?;
+                WHERE m.guid = ? OR (COALESCE(m.guid, '') = '' AND CAST(m.ROWID AS TEXT) = ?);
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw sqliteError(db) }
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_text(stmt, 1, (guid as NSString).utf8String, -1, nil)
+            sqlite3_bind_text(stmt, 2, (guid as NSString).utf8String, -1, nil)
             let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "webp", "gif"]
             var paths: [String] = []
             while sqlite3_step(stmt) == SQLITE_ROW {

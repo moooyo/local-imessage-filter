@@ -39,7 +39,7 @@ struct LeanKernelTests {
         guard case .confirmEnrollment(let id, let period, _, let sid) = EvidenceGuard.validateFact(
             fact, source: source, matchedOfferIds: [first.id], targetOffer: decoded
         ) else { Issue.record("Dismissal blocked personal evidence"); return }
-        let recorded = try wallet.recordOfficialEnrollment(offerId: id, periodKey: period, sourceId: sid)
+        let recorded = try wallet.recordOfficialEnrollment(offerId: id, periodKey: #require(period), sourceId: sid)
         #expect(recorded.enrollmentState == .enrolled)
         try repo.setDismissed(offerId: first.id, dismissed: false, now: t2)
         try sync.applyCloudKitBatch(.init(offers: [decoded]))

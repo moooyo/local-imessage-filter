@@ -2,7 +2,20 @@ import CoreGraphics
 import DealRadarCore
 import Foundation
 import ImageIO
+import UniformTypeIdentifiers
 import Vision
+
+public struct PosterImageMaterial: Equatable, Sendable {
+    public let assetHash: String
+    public let filename: String
+    public let imageData: Data
+
+    public init(assetHash: String, filename: String, imageData: Data) {
+        self.assetHash = assetHash
+        self.filename = filename
+        self.imageData = imageData
+    }
+}
 
 public struct PosterVisualAttributionResult: Equatable, Sendable {
     public let offers: [String]
@@ -94,6 +107,26 @@ public enum VisionPosterAnalyzer {
         }
     }
 
+    /// Encodes decodable non-PNG raster images (JPEG/HEIC/WebP) into PNG bytes for multimodal `data:image/png`
+    /// requests while preserving already-PNG data and non-raster test fixtures untouched.
+    public static func pngEncodedImageData(from rawData: Data) -> Data {
+        let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        if rawData.count >= pngSignature.count && rawData.prefix(pngSignature.count).elementsEqual(pngSignature) {
+            return rawData
+        }
+        guard let cgSource = CGImageSourceCreateWithData(rawData as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, nil) else {
+            return rawData
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
+            return rawData
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else { return rawData }
+        return out as Data
+    }
+
     /// Calls VLM to attribute Vision-detected `QR#` regions using visual layout & captions only
     /// (literal decoded URL strings are deliberately withheld from the VLM).
     public static func attributePosterCodes(
@@ -113,10 +146,11 @@ public enum VisionPosterAnalyzer {
 
         请提取海报优惠，并逐一判断每个码（按编号 QR#）的 purpose、ownerOffer 和 isPrimaryAction。
         """
+        let normalizedImage = pngEncodedImageData(from: imagePNGData)
         let req = AIChatRequest(
             systemPrompt: systemPrompt,
             userContent: .multimodalImageAndText(
-                imageBase64PNG: imagePNGData.base64EncodedString(),
+                imageBase64PNG: normalizedImage.base64EncodedString(),
                 text: text
             ),
             jsonSchema: schemaJSON,
@@ -134,7 +168,48 @@ public enum VisionPosterAnalyzer {
             let qrEntries: [PosterCodeAttribution]
         }
         let decoded = try JSONDecoder().decode(RawResp.self, from: data)
-        return PosterVisualAttributionResult(offers: decoded.offers, qrEntries: decoded.qrEntries)
+        return sanitizeAttribution(decoded.offers, decoded.qrEntries, allowedCodes: visionCodes)
+    }
+
+    /// Rejects hallucinated QR IDs outside `allowedCodes` and drops contradictory duplicate attributions
+    /// for the same `qrId` instead of arbitrarily guessing an owner.
+    private static func sanitizeAttribution(
+        _ rawOffers: [String],
+        _ rawEntries: [PosterCodeAttribution],
+        allowedCodes: [VisionCodeRegion]
+    ) -> PosterVisualAttributionResult {
+        var offers: [String] = []
+        var seenOffers: Set<String> = []
+        for offer in rawOffers {
+            let trimmed = offer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seenOffers.insert(trimmed).inserted {
+                offers.append(trimmed)
+            }
+        }
+
+        let allowedIDs = Set(allowedCodes.map(\.id))
+        var groupedByID: [String: [PosterCodeAttribution]] = [:]
+        for entry in rawEntries {
+            let id = entry.qrId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard allowedIDs.contains(id) else { continue }
+            let normalized = PosterCodeAttribution(
+                qrId: id,
+                purpose: entry.purpose,
+                ownerOffer: entry.ownerOffer.trimmingCharacters(in: .whitespacesAndNewlines),
+                isPrimaryAction: entry.isPrimaryAction
+            )
+            groupedByID[id, default: []].append(normalized)
+        }
+
+        var accepted: [PosterCodeAttribution] = []
+        for code in allowedCodes {
+            guard let candidates = groupedByID[code.id], let first = candidates.first else { continue }
+            // Contradictory duplicate attributions for the same QR code must not fabricate a winner.
+            if candidates.allSatisfy({ $0 == first }) {
+                accepted.append(first)
+            }
+        }
+        return PosterVisualAttributionResult(offers: offers, qrEntries: accepted)
     }
 
     public static func describePosition(_ bbox: [Double]) -> String {

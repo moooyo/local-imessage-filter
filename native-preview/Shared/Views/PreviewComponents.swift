@@ -94,6 +94,10 @@ public struct EntitlementStateBadge: View {
             SemanticTag("已使用", systemImage: "checkmark", tone: .neutral)
         case .expired:
             SemanticTag("已过期", systemImage: "exclamationmark.triangle", tone: .neutral)
+        case .fulfilled:
+            SemanticTag("已完成", systemImage: "checkmark.circle", tone: .neutral)
+        case .credited:
+            SemanticTag("已入账", systemImage: "checkmark.circle", tone: .positive)
         }
     }
 }

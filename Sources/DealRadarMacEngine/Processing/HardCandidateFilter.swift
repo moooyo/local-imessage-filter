@@ -66,6 +66,7 @@ public enum HardCandidateFilter {
             IssuerRegistry.extractEntityKeys(issuer: target.issuer, title: target.title, text: target.text)
         )
         guard !targetKeys.isEmpty else { return [] }
+        let targetPrimaryKey = IssuerRegistry.canonicalKey(for: target.issuer)
 
         let targetDate = ISO8601Timestamp.date(from: target.receivedAt) ?? Date()
         let windowDays: Double = (mode == .offerDedup) ? 60.0 : 120.0
@@ -85,9 +86,20 @@ public enum HardCandidateFilter {
                 return false
             }
 
-            // Entity-keys intersection (bridges co-brand bank vs. merchant names!)
-            let candKeys = Set(cand.entityKeys)
-            guard !targetKeys.isDisjoint(with: candKeys) else { return false }
+            // Entity-keys intersection: always recall current issuer/visible fields and provider keys,
+            // retaining historical entity_keys as auxiliary aliases (never replacing the current issuer).
+            let currentKeys = IssuerRegistry.extractEntityKeys(
+                issuer: cand.issuer,
+                title: cand.title,
+                text: "\(cand.benefit) \(cand.path ?? "")"
+            )
+            let providers = Set(currentKeys).union(cand.providerKeys)
+            // Historical aliases may recall reposts, but cannot alone authorize a receipt
+            // from a bank that the user explicitly corrected away.
+            if mode == .factAttribution, cand.isFieldProtected("issuer"),
+               let bank = IssuerRegistry.matchKnownIssuer(rawIssuer: target.issuer), bank.domain == .bank,
+               !providers.contains(bank.key) { return false }
+            guard !targetKeys.isDisjoint(with: providers.union(cand.entityKeys)) else { return false }
 
             // Debit vs. credit conflict when both sides explicitly specify card type
             if let tType = targetCardType,
@@ -103,12 +115,15 @@ public enum HardCandidateFilter {
                 return false
             }
 
-            // Time window check (overlapping deadline or recent 60d / 120d)
+            // Time window check (known long-term validity, overlapping deadline, or recent 60d / 120d)
+            if isLongTermDeadline(cand.deadline) {
+                return true
+            }
             if let candPub = ISO8601Timestamp.date(from: cand.publishedAt) {
                 let deltaDays = abs(targetDate.timeIntervalSince(candPub)) / 86_400.0
                 if deltaDays <= windowDays { return true }
             }
-            if let dl = cand.deadline, dl != "长期",
+            if let dl = cand.deadline,
                let dlDate = CivilDate(isoString: dl)?.date(hour: 23, minute: 59),
                targetDate <= dlDate.addingTimeInterval(35 * 86_400) {
                 return true
@@ -162,6 +177,12 @@ public enum HardCandidateFilter {
             if let cPub = ISO8601Timestamp.date(from: cand.publishedAt) {
                 let days = abs(targetDate.timeIntervalSince(cPub)) / 86_400.0
                 score += max(0.0, 10.0 * (1.0 - min(days, windowDays) / windowDays))
+            }
+
+            // Prefer offers whose current canonical issuer matches the target's primary issuer
+            // over historical-only alias matches.
+            if !targetPrimaryKey.isEmpty, IssuerRegistry.canonicalKey(for: cand.issuer) == targetPrimaryKey {
+                score += 5.0
             }
 
             return (cand, score)
@@ -239,6 +260,14 @@ public enum HardCandidateFilter {
             if types.count == 1 { return types.first }
         }
         return inferCardType(from: "\(offer.title) \(offer.benefit) \(offer.path ?? "")")
+    }
+
+    private static func isLongTermDeadline(_ deadline: String?) -> Bool {
+        guard let deadline else { return false }
+        let trimmed = deadline.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lowered = trimmed.lowercased()
+        return trimmed == "长期" || trimmed == "长期有效" || lowered == "long-term" || lowered == "ongoing"
     }
 
     private static let regionCities = [

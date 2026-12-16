@@ -160,107 +160,135 @@ public final class ReceiptConfirmationService: Sendable {
         _ fact: FactReadItem, sourceId: String, now: String, allowReprocessDismissed: Bool
     ) throws -> ReceiptIngestOutcome {
         try db.write { db in
-            guard var source = try SourceRecord.fetchOne(db, key: sourceId) else {
-                throw ReceiptConfirmationError.sourceNotFound(sourceId)
+            try Self.ingestEntitlementReceipt(
+                fact,
+                sourceId: sourceId,
+                now: now,
+                allowReprocessDismissed: allowReprocessDismissed,
+                in: db
+            )
+        }
+    }
+
+    @discardableResult
+    static func ingestEntitlementReceipt(
+        _ fact: FactReadItem,
+        sourceId: String,
+        now: String,
+        allowReprocessDismissed: Bool = false,
+        in db: Database
+    ) throws -> ReceiptIngestOutcome {
+        guard var source = try SourceRecord.fetchOne(db, key: sourceId) else {
+            throw ReceiptConfirmationError.sourceNotFound(sourceId)
+        }
+        guard fact.category.isPoolReceipt else {
+            throw ReceiptConfirmationError.unsupportedFactCategory(fact.category)
+        }
+
+        let canonicalIssuer: String
+        let validatedEntry: EntitlementLogEntry
+        switch EvidenceGuard.validateFact(fact, source: source) {
+        case .appendEntitlementLog(_, let issuer, let entry):
+            canonicalIssuer = issuer
+            validatedEntry = entry
+        case .rejected(let reason):
+            return .rejected(reason: reason)
+        default:
+            return .rejected(reason: "unexpected_guard_decision")
+        }
+
+        let anchor = validatedEntry.sourceBlock ?? fact.src.trimmingCharacters(in: .whitespacesAndNewlines)
+        let receiptKey = validatedEntry.originKey ?? EvidenceGuard.stableFactKey(sourceId: source.id, anchor: anchor, item: fact)
+
+        if let prior = try Self.findPriorEffect(for: receiptKey, in: db) {
+            if !prior.isTombstoned, Self.removePendingItem(id: receiptKey, from: &source, now: now) {
+                try source.update(db)
             }
-            guard fact.category.isPoolReceipt else {
-                throw ReceiptConfirmationError.unsupportedFactCategory(fact.category)
+            return .alreadyHandled(entitlementId: prior.entitlementId, isTombstoned: prior.isTombstoned)
+        }
+
+        if !allowReprocessDismissed, source.dismissedFactIdsJSON != "[]", source.dismissedFactIds.contains(receiptKey) {
+            if Self.removePendingItem(id: receiptKey, from: &source, now: now) {
+                try source.update(db)
             }
+            return .rejected(reason: "receipt_dismissed")
+        }
 
-            let canonicalIssuer: String
-            let validatedEntry: EntitlementLogEntry
-            switch EvidenceGuard.validateFact(fact, source: source) {
-            case .appendEntitlementLog(_, let issuer, let entry):
-                canonicalIssuer = issuer
-                validatedEntry = entry
-            case .rejected(let reason):
-                return .rejected(reason: reason)
-            default:
-                return .rejected(reason: "unexpected_guard_decision")
-            }
+        if source.pendingFactsJSON != "[]",
+           let existingPending = source.pendingFacts.first(where: { $0.id == receiptKey }) {
+            return .queuedPending(existingPending)
+        }
 
-            let anchor = validatedEntry.sourceBlock ?? fact.src.trimmingCharacters(in: .whitespacesAndNewlines)
-            let receiptKey = validatedEntry.originKey ?? EvidenceGuard.stableFactKey(sourceId: source.id, anchor: anchor, item: fact)
+        guard !canonicalIssuer.isEmpty else { return .rejected(reason: "no_matching_allowance_pool") }
 
-            if let prior = try Self.findPriorEffect(for: receiptKey, in: db) {
-                if !prior.isTombstoned, Self.removePendingItem(id: receiptKey, from: &source, now: now) {
-                    try source.update(db)
-                }
-                return .alreadyHandled(entitlementId: prior.entitlementId, isTombstoned: prior.isTombstoned)
-            }
+        let candidatePools = try EntitlementRecord
+            .filter(
+                Column("deleted_at") == nil
+                    && Column("state") == EntitlementState.available.rawValue
+                    && Column("family") == WalletFamily.allowancePool.rawValue
+                    && Column("canonical_issuer") == canonicalIssuer
+            )
+            .order(Column("id").asc)
+            .fetchAll(db)
+        guard !candidatePools.isEmpty else { return .rejected(reason: "no_matching_allowance_pool") }
 
-            if !allowReprocessDismissed, source.dismissedFactIdsJSON != "[]", source.dismissedFactIds.contains(receiptKey) {
-                if Self.removePendingItem(id: receiptKey, from: &source, now: now) {
-                    try source.update(db)
-                }
-                return .rejected(reason: "receipt_dismissed")
-            }
-
-            if source.pendingFactsJSON != "[]",
-               let existingPending = source.pendingFacts.first(where: { $0.id == receiptKey }) {
-                return .queuedPending(existingPending)
-            }
-
-            guard !canonicalIssuer.isEmpty else { return .rejected(reason: "no_matching_allowance_pool") }
-
-            let candidatePools = try EntitlementRecord
-                .filter(
-                    Column("deleted_at") == nil
-                        && Column("state") == EntitlementState.available.rawValue
-                        && Column("family") == WalletFamily.allowancePool.rawValue
-                        && Column("canonical_issuer") == canonicalIssuer
-                )
-                .order(Column("id").asc)
-                .fetchAll(db)
-            guard !candidatePools.isEmpty else { return .rejected(reason: "no_matching_allowance_pool") }
-
-            let activeHoldings: [HoldingRecord] = fact.cardLast4?.filter(\.isNumber).count == 4
-                ? try HoldingRecord
-                    .filter(Column("active") == true && Column("canonical_institution") == canonicalIssuer)
+        let activeHoldings: [HoldingRecord]
+        if fact.cardLast4?.filter(\.isNumber).count == 4 {
+            let linkedIds = Array(Set(candidatePools.flatMap(\.linkedHoldingIds)))
+            if linkedIds.isEmpty {
+                activeHoldings = []
+            } else {
+                // Fetch active holdings explicitly linked to candidate pools so card-network and
+                // third-party provider pools can match cards issued by a different bank.
+                activeHoldings = try HoldingRecord
+                    .filter(keys: linkedIds)
+                    .filter(Column("active") == true)
                     .order(Column("id").asc)
                     .fetchAll(db)
-                : []
-
-            let decision = EvidenceGuard.routeValidatedEntitlementLog(
-                for: fact, source: source, anchor: anchor, entry: validatedEntry,
-                candidateEntitlements: candidatePools, holdings: activeHoldings
-            )
-
-            switch decision {
-            case .appendTargetedEntitlementLog(let entitlementId, let entry):
-                guard var pool = candidatePools.first(where: { $0.id == entitlementId }) else {
-                    return .rejected(reason: "no_matching_allowance_pool")
-                }
-                let mergedLogs = Self.applyLogEntry(entry, sourceId: source.id, to: &pool, now: now)
-                try pool.update(db)
-
-                let removedPending = Self.removePendingItem(id: receiptKey, from: &source, now: now)
-                let clearedDismissed = Self.removeDismissedId(receiptKey, from: &source, now: now)
-                if removedPending || clearedDismissed { try source.update(db) }
-
-                return .applied(Self.mutationResult(
-                    sourceId: source.id, pending: nil, entitlement: pool,
-                    entry: entry, logs: mergedLogs, originKey: receiptKey, wasNoOp: false
-                ))
-
-            case .queueAmbiguousPendingFact(let pending):
-                var items = source.pendingFacts
-                var sourceChanged = false
-                if !items.contains(where: { $0.id == pending.id }) {
-                    items.append(pending)
-                    source.pendingFacts = items
-                    source.updatedAt = now
-                    sourceChanged = true
-                }
-                if Self.removeDismissedId(pending.id, from: &source, now: now) { sourceChanged = true }
-                if sourceChanged { try source.update(db) }
-                return .queuedPending(pending)
-
-            case .rejected(let reason):
-                return .rejected(reason: reason)
-            default:
-                return .rejected(reason: "unexpected_guard_decision")
             }
+        } else {
+            activeHoldings = []
+        }
+
+        let decision = EvidenceGuard.routeValidatedEntitlementLog(
+            for: fact, source: source, anchor: anchor, entry: validatedEntry,
+            candidateEntitlements: candidatePools, holdings: activeHoldings
+        )
+
+        switch decision {
+        case .appendTargetedEntitlementLog(let entitlementId, let entry):
+            guard var pool = candidatePools.first(where: { $0.id == entitlementId }) else {
+                return .rejected(reason: "no_matching_allowance_pool")
+            }
+            let mergedLogs = Self.applyLogEntry(entry, sourceId: source.id, to: &pool, now: now)
+            try pool.update(db)
+
+            let removedPending = Self.removePendingItem(id: receiptKey, from: &source, now: now)
+            let clearedDismissed = Self.removeDismissedId(receiptKey, from: &source, now: now)
+            if removedPending || clearedDismissed { try source.update(db) }
+
+            return .applied(Self.mutationResult(
+                sourceId: source.id, pending: nil, entitlement: pool,
+                entry: entry, logs: mergedLogs, originKey: receiptKey, wasNoOp: false
+            ))
+
+        case .queueAmbiguousPendingFact(let pending):
+            var items = source.pendingFacts
+            var sourceChanged = false
+            if !items.contains(where: { $0.id == pending.id }) {
+                items.append(pending)
+                source.pendingFacts = items
+                source.updatedAt = now
+                sourceChanged = true
+            }
+            if Self.removeDismissedId(pending.id, from: &source, now: now) { sourceChanged = true }
+            if sourceChanged { try source.update(db) }
+            return .queuedPending(pending)
+
+        case .rejected(let reason):
+            return .rejected(reason: reason)
+        default:
+            return .rejected(reason: "unexpected_guard_decision")
         }
     }
 

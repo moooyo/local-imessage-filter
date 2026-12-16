@@ -2,6 +2,11 @@ import DealRadarAI
 import DealRadarCore
 import Foundation
 
+public enum PipelineDiscoveryError: Error, Equatable, Sendable {
+    case missingPosterMaterial(String)
+    case incompletePosterDiscovery(offers: [String])
+}
+
 public struct SourceProcessingOutcome: Sendable {
     public let sourceId: String
     public let discoveredOfferIds: [String]
@@ -29,11 +34,10 @@ public struct SourceProcessingOutcome: Sendable {
 /// 2. Decoupled `HardCandidateFilter` + `Match` -> flat evidence absorption (`OfferRepository.mergeOffers`).
 /// 3. Automatic `Extract(Fit)` (skipping already-expired offers during backfill), `VisionPosterAnalyzer` (`QR#`),
 ///    and dual-guarded `LinkMetadataAdapter` OpenGraph preview enrichment.
-/// 4. Unified high-recall `FactGate(off) -> 15-field FactRead(b512)` -> `EvidenceGuard` -> Repositories / `pending_facts_json`.
+/// 4. Unified high-recall `FactGate(off) -> 17-field FactRead(b512)` -> `EvidenceGuard` -> Repositories / `pending_facts_json`.
 /// 5. Explicit on-demand Mac actions: `preFillPlanning` (Track) and `generateSummary` (AI Summarize).
 public final class PipelineOrchestrator: Sendable {
     private let offerRepo: OfferRepository
-    private let walletRepo: WalletRepository
     private let sourceRepo: SourceRepository
     private let attachmentStore: AttachmentStore
     private let linkAdapter: LinkMetadataAdapter
@@ -42,7 +46,6 @@ public final class PipelineOrchestrator: Sendable {
 
     public init(
         offerRepository: OfferRepository,
-        walletRepository: WalletRepository,
         sourceRepository: SourceRepository,
         attachmentStore: AttachmentStore,
         linkMetadataAdapter: LinkMetadataAdapter = LinkMetadataAdapter(),
@@ -50,7 +53,6 @@ public final class PipelineOrchestrator: Sendable {
         queue: InferenceQueue = InferenceQueue(maxConcurrency: 2)
     ) {
         self.offerRepo = offerRepository
-        self.walletRepo = walletRepository
         self.sourceRepo = sourceRepository
         self.attachmentStore = attachmentStore
         self.linkAdapter = linkMetadataAdapter
@@ -72,12 +74,29 @@ public final class PipelineOrchestrator: Sendable {
         // Lane 1: Discover (commits BEFORE same-source FactRead runs so mixed "receipt + new offer" resolves cleanly!)
         if source.discoverStatus == .pending {
             do {
-                let cards = try await queue.enqueue(priority: priority) { [transport] in
-                    try await DiscoverCodec.discover(source: source, transport: transport)
+                let (posterAttachments, loadedPosters, missingAttachmentNames) = loadPosterAttachments(for: source)
+                let hasTextMaterial = !source.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || source.evidenceBlocks.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                if !hasTextMaterial {
+                    if loadedPosters.isEmpty && source.attachmentRetryAttempts > 0 {
+                        throw PipelineDiscoveryError.missingPosterMaterial("pending_attachment_download")
+                    }
+                    if !missingAttachmentNames.isEmpty {
+                        throw PipelineDiscoveryError.missingPosterMaterial(
+                            "unreadable_attachments:\(missingAttachmentNames.joined(separator: ","))"
+                        )
+                    }
                 }
 
-                // Extract URL entries from source text and Vision-verified poster QR codes
-                let (posterEntries, posterAttachments) = await collectPosterMaterials(for: source, priority: priority)
+                let cards = try await queue.enqueue(priority: priority) { [transport] in
+                    try await DiscoverCodec.discover(
+                        source: source,
+                        posterImages: loadedPosters,
+                        transport: transport
+                    )
+                }
+
+                // Extract URL entries from source text and scope Vision-verified poster QR codes per offer
                 let textURLs = IssuerRegistry.extractOrderedURLs(from: source.rawText)
                 var textEntries: [OfferEntry] = []
                 for url in textURLs {
@@ -101,13 +120,33 @@ public final class PipelineOrchestrator: Sendable {
                         )
                     )
                 }
-                let combinedEntries = EntryNormalizer.mergeAndSort(posterEntries + textEntries)
+                let sharedTextEntries = EntryNormalizer.mergeAndSort(textEntries)
+
+                let posterCollection = await collectPosterMaterials(
+                    for: source,
+                    attachments: posterAttachments,
+                    loadedPosters: loadedPosters,
+                    priority: priority
+                )
+                if cards.isEmpty && !posterCollection.posterOffers.isEmpty {
+                    throw PipelineDiscoveryError.incompletePosterDiscovery(offers: posterCollection.posterOffers)
+                }
+
+                var posterEntriesByCard: [[OfferEntry]] = Array(repeating: [], count: cards.count)
+                if !cards.isEmpty {
+                    for item in posterCollection.attributedEntries {
+                        if let ownerIndex = Self.resolvePosterOwnerIndex(ownerOffer: item.ownerOffer, cards: cards) {
+                            posterEntriesByCard[ownerIndex].append(item.entry)
+                        }
+                    }
+                }
 
                 let existingOffers = cards.isEmpty ? [] : try offerRepo.fetchActiveOffers()
                 var plans: [OfferRepository.DiscoveryPlan] = []
-                for card in cards {
+                for (idx, card) in cards.enumerated() {
+                    let cardEntries = EntryNormalizer.mergeAndSort(posterEntriesByCard[idx] + sharedTextEntries)
                     let created = offerRepo.discoveryDraft(
-                        card, source: source, entries: combinedEntries, attachments: posterAttachments
+                        card, source: source, entries: cardEntries, attachments: posterAttachments
                     )
                     let target = CandidateTarget(
                         issuer: created.issuer,
@@ -149,11 +188,11 @@ public final class PipelineOrchestrator: Sendable {
                             try await FactAndExtractCodec.extractFit(termsText: terms, transport: transport)
                         }
                     }
-                    plans.append(.init(card: card, target: match, fit: fit))
+                    plans.append(.init(card: card, target: match, fit: fit, scopedEntries: cardEntries))
                 }
                 try Task.checkCancellation()
                 (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
-                    plans, source: source, entries: combinedEntries, attachments: posterAttachments
+                    plans, source: source, entries: sharedTextEntries, attachments: posterAttachments
                 )
             } catch {
                 try sourceRepo.markSourceLaneStatus(sourceId: source.id, discoverStatus: .failed,
@@ -162,7 +201,7 @@ public final class PipelineOrchestrator: Sendable {
             }
         }
 
-        // Lane 2: Unified high-recall FactGate(off) -> 15-field FactRead(b512) -> EvidenceGuard
+        // Lane 2: Unified high-recall FactGate(off) -> 17-field FactRead(b512) -> EvidenceGuard
         var factsApplied = 0
         var pendingQueued = 0
         if source.factStatus == .pending {
@@ -170,25 +209,21 @@ public final class PipelineOrchestrator: Sendable {
                 let hasFact = try await queue.enqueue(priority: priority) { [transport] in
                     try await FactAndExtractCodec.runFactGate(source: source, transport: transport)
                 }
+                var plans: [SourceRepository.FactPlan] = []
                 if hasFact {
                     let facts = try await queue.enqueue(priority: priority) { [transport] in
                         try await FactAndExtractCodec.runFactRead(source: source, transport: transport)
                     }
                     let activeOffers = facts.contains { !$0.category.isPoolReceipt } ? try offerRepo.fetchActiveOffers() : []
                     for fact in facts {
-                        let (applied, queued) = try await applyValidatedFact(
-                            fact,
-                            source: source,
-                            activeOffers: activeOffers,
-                            priority: priority
-                        )
-                        if applied { factsApplied += 1 }
-                        if queued { pendingQueued += 1 }
+                        plans.append(try await planFact(fact, source: source, activeOffers: activeOffers, priority: priority))
                     }
                 }
-                try sourceRepo.markSourceLaneStatus(sourceId: source.id, factStatus: .done)
+                try Task.checkCancellation()
+                (factsApplied, pendingQueued) = try sourceRepo.commitFacts(plans, source: source)
             } catch {
-                try sourceRepo.markSourceLaneStatus(sourceId: source.id, factStatus: .failed, failureReason: String(describing: error))
+                try sourceRepo.markSourceLaneStatus(sourceId: source.id, factStatus: .failed,
+                                                    failureReason: String(describing: error), expectedRevision: source.revision)
                 throw error
             }
         }
@@ -226,70 +261,243 @@ public final class PipelineOrchestrator: Sendable {
 
     // MARK: - Private Helpers
 
-    private func collectPosterMaterials(
-        for source: SourceRecord,
-        priority: InferencePriority
-    ) async -> ([OfferEntry], [AttachmentRef]) {
-        var attachments: [AttachmentRef] = []
-        for filename in source.assetHashes {
-            let parts = filename.split(separator: ".", maxSplits: 1)
-            guard parts.count == 2 else { continue }
-            attachments.append(
-                AttachmentRef(
-                    sha256: String(parts[0]),
-                    ext: String(parts[1]),
-                    role: .poster,
-                    sourceId: source.id
-                )
-            )
-        }
-
-        guard !source.visionCodes.isEmpty,
-              let firstRef = attachments.first,
-              let imgData = try? attachmentStore.readData(for: firstRef) else {
-            return ([], attachments)
-        }
-
-        guard let attr = try? await queue.enqueue(priority: priority, operation: { [transport] in
-            try await VisionPosterAnalyzer.attributePosterCodes(
-                imagePNGData: imgData,
-                visionCodes: source.visionCodes,
-                transport: transport
-            )
-        }) else {
-            return ([], attachments)
-        }
-
-        var entries: [OfferEntry] = []
-        for qr in attr.qrEntries {
-            if case .accepted(let entry) = EvidenceGuard.validatePosterCode(qr, source: source) {
-                entries.append(entry)
-            }
-        }
-        return (entries, attachments)
+    private struct AttributedPosterEntry {
+        let ownerOffer: String
+        let entry: OfferEntry
     }
 
-    private func applyValidatedFact(
-        _ fact: FactReadItem,
-        source: SourceRecord,
-        activeOffers: [OfferRecord],
-        priority: InferencePriority
-    ) async throws -> (applied: Bool, queued: Bool) {
-        if fact.category.isPoolReceipt {
-            let outcome = try sourceRepo.receipts.ingestEntitlementReceipt(fact, sourceId: source.id)
-            switch outcome {
-            case .applied:
-                return (true, false)
-            case .queuedPending:
-                return (false, true)
-            case .alreadyHandled, .rejected:
-                return (false, false)
+    private struct PosterMaterialCollection {
+        let attributedEntries: [AttributedPosterEntry]
+        let posterOffers: [String]
+    }
+
+    private func loadPosterAttachments(
+        for source: SourceRecord
+    ) -> (attachments: [AttachmentRef], loadedPosters: [PosterImageMaterial], missingNames: [String]) {
+        var attachments: [AttachmentRef] = []
+        var loadedPosters: [PosterImageMaterial] = []
+        var missingNames: [String] = []
+
+        for rawFilename in source.assetHashes {
+            let trimmed = rawFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(separator: ".", maxSplits: 1)
+            guard parts.count == 2 else {
+                missingNames.append(trimmed)
+                continue
+            }
+            let ref = AttachmentRef(
+                sha256: String(parts[0]),
+                ext: String(parts[1]),
+                role: .poster,
+                sourceId: source.id
+            )
+            attachments.append(ref)
+            if let imgData = try? attachmentStore.readData(for: ref), !imgData.isEmpty {
+                loadedPosters.append(
+                    PosterImageMaterial(
+                        assetHash: ref.sha256,
+                        filename: ref.filename,
+                        imageData: imgData
+                    )
+                )
+            } else {
+                missingNames.append(ref.filename)
             }
         }
+        return (attachments, loadedPosters, missingNames)
+    }
 
-        var matchedOfferIDs: [String] = []
-        var targetOffer: OfferRecord?
+    /// Attributes Vision-detected QR codes per poster image so multi-image sources pair each image strictly
+    /// with its own codes and never fabricate attribution when attribution fails or lacks evidence.
+    private func collectPosterMaterials(
+        for source: SourceRecord,
+        attachments: [AttachmentRef],
+        loadedPosters: [PosterImageMaterial],
+        priority: InferencePriority
+    ) async -> PosterMaterialCollection {
+        guard !loadedPosters.isEmpty else {
+            return PosterMaterialCollection(attributedEntries: [], posterOffers: [])
+        }
 
+        var usedIDs = Set(source.visionCodes.map(\.id))
+        var nextQRIndex = max(
+            source.visionCodes.count + 1,
+            source.visionCodes.compactMap { region -> Int? in
+                guard region.id.hasPrefix("QR"), let n = Int(region.id.dropFirst(2)) else { return nil }
+                return n + 1
+            }.max() ?? 1
+        )
+
+        var attributed: [AttributedPosterEntry] = []
+        var posterOffers: [String] = []
+        var seenPosterOffers: Set<String> = []
+        for poster in loadedPosters {
+            var mutableCodes = source.visionCodes.filter { region in
+                Self.visionCode(
+                    region,
+                    belongsTo: poster,
+                    totalAttachments: attachments.count,
+                    totalLoadedPosters: loadedPosters.count
+                )
+            }
+
+            // Fallback Vision scan for images materialized via direct retry or manual import without pre-scanned codes.
+            if mutableCodes.isEmpty,
+               let detected = try? VisionPosterAnalyzer.detectSquareQRCodes(in: poster.imageData, assetHash: poster.assetHash),
+               !detected.isEmpty {
+                mutableCodes = detected.map { region in
+                    let assignedID: String
+                    if !usedIDs.contains(region.id) {
+                        assignedID = region.id
+                    } else {
+                        while usedIDs.contains("QR\(nextQRIndex)") { nextQRIndex += 1 }
+                        assignedID = "QR\(nextQRIndex)"
+                        nextQRIndex += 1
+                    }
+                    usedIDs.insert(assignedID)
+                    return VisionCodeRegion(
+                        id: assignedID,
+                        kind: region.kind,
+                        payload: region.payload,
+                        bbox: region.bbox,
+                        assetHash: poster.assetHash
+                    )
+                }
+            }
+
+            guard !mutableCodes.isEmpty else { continue }
+            let codesForPoster = mutableCodes
+
+            let attr: PosterVisualAttributionResult
+            do {
+                attr = try await queue.enqueue(priority: priority) { [transport] in
+                    try await VisionPosterAnalyzer.attributePosterCodes(
+                        imagePNGData: poster.imageData,
+                        visionCodes: codesForPoster,
+                        transport: transport
+                    )
+                }
+            } catch {
+                // Visual attribution failure must leave the QR unattributed rather than fabricating ownership.
+                continue
+            }
+
+            for offerName in attr.offers {
+                let trimmed = offerName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, seenPosterOffers.insert(trimmed).inserted {
+                    posterOffers.append(trimmed)
+                }
+            }
+
+            var scopedSource = source
+            scopedSource.visionCodes = codesForPoster
+            for qr in attr.qrEntries {
+                if case .accepted(let entry) = EvidenceGuard.validatePosterCode(qr, source: scopedSource) {
+                    attributed.append(AttributedPosterEntry(ownerOffer: qr.ownerOffer, entry: entry))
+                }
+            }
+        }
+        return PosterMaterialCollection(attributedEntries: attributed, posterOffers: posterOffers)
+    }
+
+    private static func visionCode(
+        _ region: VisionCodeRegion,
+        belongsTo poster: PosterImageMaterial,
+        totalAttachments: Int,
+        totalLoadedPosters: Int
+    ) -> Bool {
+        if let hash = region.assetHash?.trimmingCharacters(in: .whitespacesAndNewlines), !hash.isEmpty {
+            return poster.assetHash.caseInsensitiveCompare(hash) == .orderedSame
+                || poster.filename.caseInsensitiveCompare(hash) == .orderedSame
+        }
+        // Without an explicit assetHash, ownership is only unambiguous when there is strictly one attachment.
+        return totalAttachments == 1 && totalLoadedPosters == 1
+    }
+
+    /// Resolves a poster QR's `ownerOffer` label to a single `DiscoverCard` index.
+    /// Returns `nil` when zero or multiple cards match so ambiguous or unrelated codes are never fabricated onto another offer.
+    static func resolvePosterOwnerIndex(ownerOffer: String, cards: [DiscoverCard]) -> Int? {
+        let ownerKey = normalizeOwnerMatchText(ownerOffer)
+        guard !ownerKey.isEmpty, !cards.isEmpty else { return nil }
+
+        struct CardKeys {
+            let index: Int
+            let titleKey: String
+            let issuerKey: String
+            let canonicalIssuerKey: String
+            let canonicalBankKey: String
+            let fullKey: String
+            let canonicalFullKey: String
+        }
+
+        let cardKeys: [CardKeys] = cards.enumerated().map { idx, card in
+            let titleKey = normalizeOwnerMatchText(card.title)
+            let issuerKey = normalizeOwnerMatchText(card.issuer)
+            let canonicalName = IssuerRegistry.canonicalName(for: card.issuer)
+            let canonicalIssuerKey = normalizeOwnerMatchText(canonicalName)
+            let canonicalBankKey = IssuerRegistry.canonicalKey(for: card.issuer)
+            return CardKeys(
+                index: idx,
+                titleKey: titleKey,
+                issuerKey: issuerKey,
+                canonicalIssuerKey: canonicalIssuerKey,
+                canonicalBankKey: canonicalBankKey,
+                fullKey: issuerKey + titleKey,
+                canonicalFullKey: canonicalIssuerKey + titleKey
+            )
+        }
+
+        // Tier 1: Exact normalized title or issuer+title match.
+        let exactMatches = cardKeys.filter { key in
+            !key.titleKey.isEmpty
+                && (ownerKey == key.titleKey || ownerKey == key.fullKey || ownerKey == key.canonicalFullKey)
+        }
+        if !exactMatches.isEmpty {
+            return exactMatches.count == 1 ? exactMatches[0].index : nil
+        }
+
+        // Tier 2: Clear title containment (never allowing a bare bank name or conflicting bank to match).
+        let bankKeysInOwner = Set(
+            IssuerRegistry.allIssuers
+                .filter { $0.domain == .bank }
+                .filter { issuer in
+                    let terms = [issuer.canonicalName] + issuer.aliases
+                    return terms.contains { alias in
+                        let normalizedAlias = normalizeOwnerMatchText(alias)
+                        return normalizedAlias.count >= 2 && ownerKey.contains(normalizedAlias)
+                    }
+                }
+                .map(\.key)
+        )
+
+        let containmentMatches = cardKeys.filter { key in
+            guard !key.titleKey.isEmpty else { return false }
+            if !bankKeysInOwner.isEmpty && !bankKeysInOwner.contains(key.canonicalBankKey) {
+                return false
+            }
+            var strippedOwner = ownerKey
+            for prefix in [key.canonicalIssuerKey, key.issuerKey] where !prefix.isEmpty && strippedOwner.hasPrefix(prefix) {
+                strippedOwner = String(strippedOwner.dropFirst(prefix.count))
+                break
+            }
+            guard !strippedOwner.isEmpty, min(strippedOwner.count, key.titleKey.count) >= 2 else {
+                return false
+            }
+            return strippedOwner.contains(key.titleKey) || key.titleKey.contains(strippedOwner)
+        }
+        return containmentMatches.count == 1 ? containmentMatches[0].index : nil
+    }
+
+    private static func normalizeOwnerMatchText(_ text: String) -> String {
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+        return String(folded.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    private func planFact(
+        _ fact: FactReadItem, source: SourceRecord, activeOffers: [OfferRecord], priority: InferencePriority
+    ) async throws -> SourceRepository.FactPlan {
+        guard !fact.category.isPoolReceipt else { return .init(fact: fact) }
         let candTarget = CandidateTarget(
             issuer: fact.issuer,
             title: fact.campaignName ?? "",
@@ -312,56 +520,11 @@ public final class PipelineOrchestrator: Sendable {
                     transport: transport
                 )
             }
-            if let chosen {
-                matchedOfferIDs = [chosen]
-                targetOffer = pool.first(where: { $0.id == chosen })
-            } else if pool.count >= 2 && (fact.campaignName?.isEmpty == false) {
-                // Explicit campaign receipt abstained among >=2 plausible offers -> route to PendingFactItem!
-                matchedOfferIDs = pool.map(\.id)
+            if let chosen, let match = pool.first(where: { $0.id == chosen }) {
+                return .init(fact: fact, target: match)
             }
         }
-
-        let decision = EvidenceGuard.validateFact(
-            fact,
-            source: source,
-            matchedOfferIds: matchedOfferIDs,
-            targetOffer: targetOffer
-        )
-
-        switch decision {
-        case .appendCommunityEvidence(let ev):
-            if let oid = matchedOfferIDs.first {
-                _ = try offerRepo.appendOfferEvidence(offerId: oid, evidence: [ev])
-                return (true, false)
-            }
-            return (false, false)
-
-        case .confirmEnrollment(let offerId, let periodKey, _, let sourceId):
-            _ = try walletRepo.recordOfficialEnrollment(
-                offerId: offerId,
-                periodKey: periodKey,
-                sourceId: sourceId
-            )
-            return (true, false)
-
-        case .recordProgress(let offerId, let periodKey, let snapshot):
-            _ = try walletRepo.recordOfficialProgress(offerId: offerId, periodKey: periodKey, snapshot: snapshot)
-            return (true, false)
-
-        case .grantEntitlements(let records):
-            _ = try walletRepo.grantEntitlements(records)
-            return (true, false)
-
-        case .appendTargetedEntitlementLog, .appendEntitlementLog:
-            return (false, false)
-
-        case .queueAmbiguousPendingFact(let pending):
-            _ = try sourceRepo.queueCampaignFact(sourceId: source.id, item: pending)
-            return (false, true)
-
-        case .rejected:
-            return (false, false)
-        }
+        return .init(fact: fact, unresolved: pool)
     }
 
     private func isOfferExpired(_ offer: OfferRecord, relativeTo now: Date) -> Bool {

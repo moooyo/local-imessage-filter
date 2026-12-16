@@ -587,14 +587,34 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
             }
         }
 
+        var dedupedAssetFilenames = Set<String>()
         var retryChanges: [CKSyncEngine.PendingRecordZoneChange] = []
         for (record, err) in failedRecordSaves {
-            _ = popInFlightSave(for: record)
+            let trackedAttachmentSha: String?
+            if record.recordType == CloudKitRecordCodec.RecordType.attachment {
+                trackedAttachmentSha = popInFlightAttachment(for: record)
+            } else {
+                _ = popInFlightSave(for: record)
+                trackedAttachmentSha = nil
+            }
             if try pauseIfZoneMissing(err, now: now) {
                 paused = true
             } else if err.code == .serverRecordChanged {
                 guard let serverRec = err.serverRecord else {
                     failures.append(CloudKitSyncFailure(stage: "resolve_conflict", recordType: record.recordType, recordID: record.recordID.recordName, message: "serverRecordChanged missing serverRecord"))
+                    continue
+                }
+                if record.recordType == CloudKitRecordCodec.RecordType.attachment {
+                    guard let trackedSha = trackedAttachmentSha else {
+                        failures.append(CloudKitSyncFailure(stage: "resolve_conflict", recordType: record.recordType, recordID: record.recordID.recordName, message: "Rejected untracked attachment conflict"))
+                        continue
+                    }
+                    switch verifyImmutableAttachmentConflict(localRecord: record, serverRecord: serverRec, expectedSha: trackedSha) {
+                    case .success(let filename):
+                        dedupedAssetFilenames.insert(filename)
+                    case .failure(let reason):
+                        failures.append(CloudKitSyncFailure(stage: "resolve_conflict", recordType: serverRec.recordType, recordID: serverRec.recordID.recordName, message: reason.message))
+                    }
                     continue
                 }
                 do {
@@ -617,6 +637,16 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
                 conflicts.append(conflict)
             } else {
                 failures.append(CloudKitSyncFailure(stage: "save_record", recordType: record.recordType, recordID: record.recordID.recordName, message: err.localizedDescription))
+            }
+        }
+
+        if !paused && !dedupedAssetFilenames.isEmpty {
+            try container.writer.write { db in
+                let pending = try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
+                let remaining = pending.filter { !dedupedAssetFilenames.contains($0.lowercased()) }
+                if remaining.count != pending.count {
+                    try LocalKVStore.writeCodable(remaining, key: LocalKVKey.pendingAssetUploads, in: db, now: now)
+                }
             }
         }
 
@@ -802,6 +832,64 @@ public final class CloudKitSyncEngine: NSObject, CKSyncEngineDelegate, @unchecke
         case .userProfile(let rec): encoded = CloudKitRecordCodec.encode(rec)
         }
         return (encoded, resolution.orphanDeletes)
+    }
+
+    private struct AttachmentConflictError: Error {
+        let message: String
+    }
+
+    /// Verifies that a server-side `Attachment` conflict carries the exact same immutable
+    /// content-addressed identity (`recordType`, `recordID`, `sha256`, `ext`) and identical
+    /// readable payload bytes matching the SHA-256 digest before clearing the pending upload.
+    private func verifyImmutableAttachmentConflict(
+        localRecord: CKRecord,
+        serverRecord: CKRecord,
+        expectedSha: String
+    ) -> Result<String, AttachmentConflictError> {
+        guard serverRecord.recordType == CloudKitRecordCodec.RecordType.attachment else {
+            return .failure(.init(message: "Attachment serverRecordChanged returned mismatched recordType '\(serverRecord.recordType)'"))
+        }
+        guard serverRecord.recordID == localRecord.recordID,
+              serverRecord.recordID.recordName == "att:\(expectedSha)" else {
+            return .failure(.init(message: "Attachment serverRecordChanged recordID mismatch"))
+        }
+        guard let localDecoded = CloudKitRecordCodec.decodeAttachmentAsset(from: localRecord) else {
+            return .failure(.init(message: "Local attachment record missing immutable asset payload"))
+        }
+        guard let serverDecoded = CloudKitRecordCodec.decodeAttachmentAsset(from: serverRecord) else {
+            return .failure(.init(message: "Server attachment record missing immutable asset payload"))
+        }
+        guard localDecoded.sha256 == expectedSha,
+              serverDecoded.sha256 == expectedSha,
+              localDecoded.ext == serverDecoded.ext,
+              !localDecoded.ext.isEmpty else {
+            return .failure(.init(message: "Attachment serverRecordChanged identity metadata mismatch"))
+        }
+        let localData: Data
+        let serverData: Data
+        do {
+            localData = try Data(contentsOf: localDecoded.assetFileURL)
+            serverData = try Data(contentsOf: serverDecoded.assetFileURL)
+        } catch {
+            return .failure(.init(message: "Failed to read attachment payload during conflict verification: \(error.localizedDescription)"))
+        }
+        guard AttachmentStore.sha256Hex(of: localData) == expectedSha,
+              AttachmentStore.sha256Hex(of: serverData) == expectedSha,
+              localData == serverData else {
+            return .failure(.init(message: "Attachment serverRecordChanged content digest mismatch"))
+        }
+        return .success("\(expectedSha).\(localDecoded.ext)")
+    }
+
+    private func popInFlightAttachment(for record: CKRecord) -> String? {
+        guard record.recordType == CloudKitRecordCodec.RecordType.attachment,
+              record.recordID.recordName.hasPrefix("att:") else {
+            return nil
+        }
+        let sha = String(record.recordID.recordName.dropFirst(4)).lowercased()
+        return lock.withLock {
+            self.inFlightAssetUploads.remove(sha) != nil ? sha : nil
+        }
     }
 
     private func popInFlightSave(for record: CKRecord) -> InFlightSave? {

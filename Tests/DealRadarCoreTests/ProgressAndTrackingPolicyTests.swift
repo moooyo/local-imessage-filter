@@ -284,8 +284,8 @@ struct ProgressAndTrackingPolicyTests {
             Issue.record("Late progress fact should not be blocked by EvidenceGuard")
             return
         }
-        let afterLateEnroll = try macWallet.recordOfficialEnrollment(offerId: eid, periodKey: ePeriod, sourceId: esid, now: t3)
-        let afterLateProgress = try macWallet.recordOfficialProgress(offerId: pid, periodKey: pPeriod, snapshot: pSnap, now: t3)
+        let afterLateEnroll = try macWallet.recordOfficialEnrollment(offerId: eid, periodKey: #require(ePeriod), sourceId: esid, now: t3)
+        let afterLateProgress = try macWallet.recordOfficialProgress(offerId: pid, periodKey: #require(pPeriod), snapshot: pSnap, now: t3)
         #expect(!afterLateEnroll.trackingEnabled && afterLateEnroll.enrollmentState == .enrolled)
         #expect(!afterLateProgress.trackingEnabled && afterLateProgress.logs.count == 2)
         #expect(BalanceCalculator.headlineProgressSnapshot(from: afterLateProgress.logs)?.id == pSnap.id)

@@ -73,6 +73,7 @@ public final class DatabaseContainer: Sendable {
                     asset_hashes_json         TEXT NOT NULL DEFAULT '[]',
                     pending_facts_json        TEXT NOT NULL DEFAULT '[]',
                     dismissed_fact_ids_json   TEXT NOT NULL DEFAULT '[]',
+                    applied_fact_ids_json     TEXT NOT NULL DEFAULT '[]',
                     created_at                TEXT NOT NULL,
                     updated_at                TEXT NOT NULL,
                     UNIQUE(stream_key, upstream_id)
