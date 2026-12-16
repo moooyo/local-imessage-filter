@@ -254,10 +254,11 @@ struct DiscoveryReconciliationSplitRevisionTests {
         )
         let preview = try offers.previewDiscovery([wxPlan2], source: wx2, entries: [], attachments: [wxAttachment], now: t1)
         let changedFields = Set(preview.first?.termChanges.map(\.field) ?? [])
-        #expect(changedFields == ["benefit", "audience", "deadline", "path", "fit_json"])
+        #expect(changedFields == ["title", "benefit", "audience", "deadline", "path", "fit_json"])
 
         _ = try offers.commitDiscovery([wxPlan2], source: wx2, entries: [], attachments: [wxAttachment], now: t1)
         let wxOffer2 = try #require(try offers.fetchOffer(id: wxOfferID))
+        #expect(wxOffer2.title == "招行12月周三满200返50")
         #expect(wxOffer2.benefit == "周三消费满200返50")
         #expect(wxOffer2.deadline == "2026-12-20")
         #expect(wxOffer2.path == "掌上生活App-精选")

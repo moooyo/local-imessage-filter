@@ -53,6 +53,8 @@ Pending schedules must be reconciled at appropriate time boundaries, resume, syn
 
 ## Interaction and pending items
 
+**Unbound personal reminders (3A).** A reminder with no identified occurrence is a memo. It may be edited or disabled, but is not evidence of participation and cannot consume a quota or mark a business action complete. Confirm enrollment on an actual occurrence in the campaign. A reminder linked to a specific occurrence can still be acted on after its fire time until the real deadline.
+
 **C9 *(Simplified for personal v1)*.** Tapping a notification opens the target record directly in the main app (navigating to the specific period or occurrence where applicable, with no lock-screen progress-entry forms or App Group dependencies). Dismissing a notification never marks an offer used, and navigation never proves external success.
 
 **C10 *(Pending-action summary, no notification-history table)*.** Pending actions are surfaced via a temporary Mac popover (plus Mac menu bar companion) and an expandable iPhone bottom sheet — dismissing returns to the user's original position rather than replacing the primary spaces.

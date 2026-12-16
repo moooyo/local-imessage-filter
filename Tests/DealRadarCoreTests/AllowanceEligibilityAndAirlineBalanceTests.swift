@@ -1043,4 +1043,477 @@ struct AllowanceEligibilityAndAirlineBalanceTests {
             #expect(redeemCount(r4) == 0)
         }
     }
+
+    // MARK: - #15: Strict Evidence-Superset Credential Matching (No Field-Order Ranking)
+
+    @Test("#15: Credential matching requires a unique strict evidence superset and rejects incomparable candidates")
+    func testCredentialMatchingStrictEvidenceSuperset() throws {
+        let t0 = "2026-06-01T10:00:00.000Z"
+        let t1 = "2026-06-01T10:01:00.000Z"
+
+        // 1. Positive control: full-scope candidate strictly dominates pure wildcard candidate.
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sync = SyncApplier(container: db)
+            let exact = EntitlementRecord(
+                id: "v-exact", family: .voucherInstance, issuer: "招商银行", title: "咖啡券", valueDisplay: "30元",
+                credentialCode: "VIP99", linkedHoldingIds: ["card-a"], linkedOfferId: "offer-1", periodKey: "2026-06",
+                createdAt: t0, systemUpdatedAt: t0
+            )
+            let wild = EntitlementRecord(
+                id: "v-wild", family: .voucherInstance, issuer: "招商银行", title: "咖啡券", valueDisplay: "30元",
+                credentialCode: "VIP99", createdAt: t0, systemUpdatedAt: t0
+            )
+            _ = try sync.applyCloudKitBatch(CloudKitInboundBatch(entitlements: [exact, wild]), now: t0)
+            let incoming = EntitlementRecord(
+                originKey: "inc-pos", family: .voucherInstance, issuer: "招商银行", title: "咖啡券", valueDisplay: "30元",
+                credentialCode: "VIP99", linkedHoldingIds: ["card-a"], linkedOfferId: "offer-1", periodKey: "2026-06",
+                createdAt: t1, systemUpdatedAt: t1
+            )
+            let res = try wallet.grantEntitlements([incoming], now: t1)[0]
+            #expect(res.id == "v-exact")
+        }
+
+        // 2. Holding-only vs offer+period+participation are incomparable -> must not rank holding over scope.
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sync = SyncApplier(container: db)
+            let candHoldingOnly = EntitlementRecord(
+                id: "v-holding-only", family: .voucherInstance, issuer: "招商银行", title: "咖啡券", valueDisplay: "30元",
+                credentialCode: "VIP99", linkedHoldingIds: ["card-a"], createdAt: t0, systemUpdatedAt: t0
+            )
+            let candScopeOnly = EntitlementRecord(
+                id: "v-offer-period-part", family: .voucherInstance, issuer: "招商银行", title: "咖啡券", valueDisplay: "30元",
+                credentialCode: "VIP99", linkedOfferId: "offer-1", linkedParticipationId: "part-1", periodKey: "2026-06",
+                createdAt: t0, systemUpdatedAt: t0
+            )
+            _ = try sync.applyCloudKitBatch(CloudKitInboundBatch(entitlements: [candHoldingOnly, candScopeOnly]), now: t0)
+            let incoming = EntitlementRecord(
+                originKey: "inc-neg-2a", family: .voucherInstance, issuer: "招商银行", title: "咖啡券", valueDisplay: "30元",
+                credentialCode: "VIP99", linkedHoldingIds: ["card-a"], linkedOfferId: "offer-1", linkedParticipationId: "part-1", periodKey: "2026-06",
+                createdAt: t1, systemUpdatedAt: t1
+            )
+            #expect(throws: WriteConflict.stale("credential")) {
+                _ = try wallet.grantEntitlements([incoming], now: t1)
+            }
+        }
+
+        // 3. Offer-only vs period-only are incomparable regardless of candidate used/available state.
+        for state in [EntitlementState.used, .available] {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sync = SyncApplier(container: db)
+            let candOfferOnly = EntitlementRecord(
+                id: "v-offer-only", family: .voucherInstance, issuer: "招商银行", title: "咖啡券", valueDisplay: "30元",
+                credentialCode: "VIP88", linkedOfferId: "offer-1", state: state, createdAt: t0, systemUpdatedAt: t0
+            )
+            let candPeriodOnly = EntitlementRecord(
+                id: "v-period-only", family: .voucherInstance, issuer: "招商银行", title: "咖啡券", valueDisplay: "30元",
+                credentialCode: "VIP88", periodKey: "2026-06", createdAt: t0, systemUpdatedAt: t0
+            )
+            _ = try sync.applyCloudKitBatch(CloudKitInboundBatch(entitlements: [candOfferOnly, candPeriodOnly]), now: t0)
+            let incoming = EntitlementRecord(
+                originKey: "inc-neg-2b", family: .voucherInstance, issuer: "招商银行", title: "咖啡券", valueDisplay: "30元",
+                credentialCode: "VIP88", linkedOfferId: "offer-1", periodKey: "2026-06",
+                createdAt: t1, systemUpdatedAt: t1
+            )
+            #expect(throws: WriteConflict.stale("credential")) {
+                _ = try wallet.grantEntitlements([incoming], now: t1)
+            }
+        }
+
+        // 4. Preflight matcher, late-code rules (#10), and non-throwing batch grant resolution.
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sync = SyncApplier(container: db)
+            _ = try wallet.saveHolding(HoldingRecord(id: "card-1234", kind: .card, institution: "招商银行", name: "卡1234", last4: "1234"), now: t0)
+            _ = try wallet.saveHolding(HoldingRecord(id: "card-6789", kind: .card, institution: "招商银行", name: "卡6789", last4: "6789"), now: t0)
+
+            let candOfferOnly = EntitlementRecord(
+                id: "v-preflight-offer", family: .voucherInstance, issuer: "招商银行", title: "咖啡券", valueDisplay: "30元",
+                credentialCode: "AMBIG-1", linkedOfferId: "offer-1", createdAt: t0, systemUpdatedAt: t0
+            )
+            let candPeriodOnly = EntitlementRecord(
+                id: "v-preflight-period", family: .voucherInstance, issuer: "招商银行", title: "咖啡券", valueDisplay: "30元",
+                credentialCode: "AMBIG-1", periodKey: "2026-06", createdAt: t0, systemUpdatedAt: t0
+            )
+            let card6789Coded = EntitlementRecord(
+                id: "v-card-6789", originKey: "origin-6789", family: .voucherInstance, issuer: "招商银行", title: "茶饮券", valueDisplay: "¥30",
+                credentialCode: "SHARED-X", linkedHoldingIds: ["card-6789"], linkedOfferId: "offer-tea", periodKey: "2026-12",
+                rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 3000, amountUnit: .cny),
+                createdAt: t0, systemUpdatedAt: t0
+            )
+            let card1234Codeless = EntitlementRecord(
+                id: "v-card-1234", originKey: "origin-1234", family: .voucherInstance, issuer: "招商银行", title: "茶饮券", valueDisplay: "¥10",
+                credentialCode: nil, linkedHoldingIds: ["card-1234"], linkedOfferId: "offer-tea", periodKey: "2026-12",
+                rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
+                createdAt: t0, systemUpdatedAt: t0
+            )
+            let card6789SameScopeCodeless = EntitlementRecord(
+                id: "v-card-6789-dup", originKey: "origin-6789-dup", family: .voucherInstance, issuer: "招商银行", title: "茶饮券", valueDisplay: "¥30",
+                credentialCode: nil, linkedHoldingIds: ["card-6789"], linkedOfferId: "offer-tea", periodKey: "2026-12",
+                rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 3000, amountUnit: .cny),
+                createdAt: t0, systemUpdatedAt: t0
+            )
+            _ = try sync.applyCloudKitBatch(
+                CloudKitInboundBatch(entitlements: [candOfferOnly, candPeriodOnly, card6789Coded, card1234Codeless, card6789SameScopeCodeless]),
+                now: t0
+            )
+
+            // 4a. Matcher detects incomparable candidates without mutating DB.
+            let ambigIncoming = EntitlementRecord(
+                originKey: "inc-ambig", family: .voucherInstance, issuer: "招商银行", title: "咖啡券", valueDisplay: "30元",
+                credentialCode: "AMBIG-1", linkedOfferId: "offer-1", periodKey: "2026-06",
+                createdAt: t1, systemUpdatedAt: t1
+            )
+            let directMatch = try db.writer.read { rawDB in
+                try WalletRepository.matchCredentialEntitlement(for: ambigIncoming, in: rawDB)
+            }
+            guard case .ambiguous(let matchedCandidates) = directMatch else {
+                Issue.record("Expected direct matcher .ambiguous, got \(directMatch)")
+                return
+            }
+            #expect(matchedCandidates.map(\.id) == ["v-preflight-offer", "v-preflight-period"])
+
+            // 4b. #10 late code: different card + same code is legal (.none), same card + same amount + same code conflicts (.unique).
+            let lateFor1234 = EntitlementRecord(
+                originKey: "origin-1234", family: .voucherInstance, issuer: "招商银行", title: "茶饮券", valueDisplay: "¥10",
+                credentialCode: "SHARED-X", linkedHoldingIds: ["card-1234"], linkedOfferId: "offer-tea", periodKey: "2026-12",
+                rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
+                createdAt: t1, systemUpdatedAt: t1
+            )
+            let lateFor6789Dup = EntitlementRecord(
+                originKey: "origin-6789-dup", family: .voucherInstance, issuer: "招商银行", title: "茶饮券", valueDisplay: "¥30",
+                credentialCode: "SHARED-X", linkedHoldingIds: ["card-6789"], linkedOfferId: "offer-tea", periodKey: "2026-12",
+                rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 3000, amountUnit: .cny),
+                createdAt: t1, systemUpdatedAt: t1
+            )
+            try db.writer.read { rawDB in
+                let legal = try WalletRepository.lateCredentialMatch(applying: lateFor1234, to: card1234Codeless, in: rawDB)
+                #expect(legal == .none)
+                let conflict = try WalletRepository.lateCredentialMatch(applying: lateFor6789Dup, to: card6789SameScopeCodeless, in: rawDB)
+                guard case .unique(let conflicting) = conflict else {
+                    Issue.record("Expected same-scope late code conflict with v-card-6789, got \(conflict)")
+                    return
+                }
+                #expect(conflicting.id == "v-card-6789")
+            }
+
+            // 4c. Non-throwing batch grant applies valid grants (including #10 late code) and returns .ambiguous for conflicts without rolling back.
+            let cleanNew = EntitlementRecord(
+                originKey: "inc-clean", family: .voucherInstance, issuer: "招商银行", title: "新券", valueDisplay: "¥20",
+                credentialCode: "CLEAN-99", linkedHoldingIds: ["card-1234"], createdAt: t1, systemUpdatedAt: t1
+            )
+            let outcomes = try db.writer.write { rawDB in
+                try WalletRepository.grantEntitlementsResolvingAmbiguity(
+                    [ambigIncoming, lateFor1234, lateFor6789Dup, cleanNew],
+                    in: rawDB,
+                    now: t1
+                )
+            }
+            #expect(outcomes.count == 4)
+            guard case .ambiguous(let ambig0) = outcomes[0] else {
+                Issue.record("Expected outcomes[0] .ambiguous, got \(outcomes[0])")
+                return
+            }
+            #expect(ambig0.map(\.id) == ["v-preflight-offer", "v-preflight-period"])
+            guard case .applied(let applied1234) = outcomes[1] else {
+                Issue.record("Expected outcomes[1] .applied for #10 different-card late code, got \(outcomes[1])")
+                return
+            }
+            #expect(applied1234.id == "v-card-1234")
+            #expect(applied1234.credentialCode == "SHARED-X")
+            guard case .ambiguous(let ambig2) = outcomes[2] else {
+                Issue.record("Expected outcomes[2] .ambiguous for same-scope late code conflict, got \(outcomes[2])")
+                return
+            }
+            #expect(ambig2.map(\.id) == ["v-card-6789", "v-card-6789-dup"])
+            guard case .applied(let appliedClean) = outcomes[3] else {
+                Issue.record("Expected outcomes[3] .applied, got \(outcomes[3])")
+                return
+            }
+            #expect(appliedClean.credentialCode == "CLEAN-99")
+            #expect(try wallet.fetchEntitlement(id: "v-card-1234")?.credentialCode == "SHARED-X")
+            #expect(try wallet.fetchEntitlement(id: "v-card-6789-dup")?.credentialCode == nil)
+            #expect(try wallet.fetchEntitlement(id: appliedClean.id)?.credentialCode == "CLEAN-99")
+        }
+    }
+
+    // MARK: - #16: Airline Balance Recompute Across Grants, Unified Observation Clock, Seeded Use, and Bucket Merge
+
+    @Test("#16: Airline redeemable batches invalidate across grant+drop, sub-millisecond clock skew, unverified use, and stale-bucket sync merge")
+    func testAirlineRedeemableInvalidationAcrossGrantsClockSkewSeededUseAndMerge() throws {
+        let t0 = "2026-06-01T10:00:00.000Z"
+        let t1 = "2026-06-01T10:01:00.000Z"
+        let t2 = "2026-06-01T10:02:00.000Z"
+        let t3 = "2026-06-01T10:03:00.000Z"
+        let expDate = CivilDate(year: 2026, month: 12, day: 31)
+        let batch10k = [EntitlementBucket(label: "年底过期", quantity: ScaledQuantity(minorUnits: 1_000_000, unit: .miles), expiresAt: expDate, kind: .redeemableExpiry)]
+        let batch6k = [EntitlementBucket(label: "年底过期", quantity: ScaledQuantity(minorUnits: 600_000, unit: .miles), expiresAt: expDate, kind: .redeemableExpiry)]
+
+        func redeemEventCount(_ ent: EntitlementRecord) -> Int {
+            CalendarPlanner.planAirlineValidityEvents(entitlements: [ent], localTimeZone: shanghaiTZ)
+                .filter { $0.kind == .redeemableExpiry }
+                .count
+        }
+
+        // 3A: Verified 50k + [10k] -> official .grant(+20k) => 70k -> balance-only refresh 55k (dropped 15k) => pending=true, events=0.
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            var ent = try wallet.grantEntitlements([
+                EntitlementRecord(
+                    originKey: "air-3a", family: .pointsMilesAccount, issuer: "国航", title: "凤凰知音",
+                    valueDisplay: "50000", airlineMetadata: AirlineMetadata(programName: "凤凰知音"),
+                    createdAt: t0, systemUpdatedAt: t0
+                )
+            ], now: t0)[0]
+            ent = try wallet.recordAirlineRefresh(
+                basedOn: ent, verifiedMetadata: AirlineMetadata(programName: "凤凰知音"),
+                redeemableBatches: batch10k, availableMiles: ScaledQuantity(minorUnits: 5_000_000, unit: .miles), now: t1
+            )
+            ent = try wallet.grantEntitlements([
+                EntitlementRecord(
+                    originKey: "air-3a", family: .pointsMilesAccount, issuer: "国航", title: "凤凰知音", valueDisplay: "70000",
+                    logs: [EntitlementLogEntry(originKey: "flight-grant", kind: .grant, deltaMinorUnits: 2_000_000, unit: .miles, effectiveAt: t2, origin: .official, createdAt: t2)],
+                    createdAt: t0, systemUpdatedAt: t2
+                )
+            ], now: t2)[0]
+            #expect(BalanceCalculator.remainingBalance(from: ent.logs)?.minorUnits == 7_000_000)
+            ent = try wallet.recordAirlineRefresh(
+                basedOn: ent, verifiedMetadata: AirlineMetadata(programName: "凤凰知音"),
+                redeemableBatches: nil, availableMiles: ScaledQuantity(minorUnits: 5_500_000, unit: .miles), now: t3
+            )
+            #expect(BalanceCalculator.remainingBalance(from: ent.logs)?.minorUnits == 5_500_000)
+            #expect(ent.airlineMetadata.redeemableBatchesPendingVerification)
+            #expect(redeemEventCount(ent) == 0)
+        }
+
+        // 3B: Reauth failure at tsA -> verified refresh at tsA -> balance-only drop at tsB (tsA+1ms) => pending=true, events=0.
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let tsA = "2026-06-01T10:00:00.000Z"
+            let tsB = "2026-06-01T10:00:00.001Z"
+            var ent = try wallet.grantEntitlements([
+                EntitlementRecord(
+                    originKey: "air-3b", family: .pointsMilesAccount, issuer: "国航", title: "凤凰知音",
+                    valueDisplay: "50000", airlineMetadata: AirlineMetadata(programName: "凤凰知音"),
+                    createdAt: t0, systemUpdatedAt: t0
+                )
+            ], now: t0)[0]
+            ent = try wallet.recordAirlineRefresh(basedOn: ent, verifiedMetadata: nil, now: tsA)
+            ent = try wallet.recordAirlineRefresh(
+                basedOn: ent, verifiedMetadata: AirlineMetadata(programName: "凤凰知音"),
+                redeemableBatches: batch10k, availableMiles: ScaledQuantity(minorUnits: 5_000_000, unit: .miles), now: tsA
+            )
+            ent = try wallet.recordAirlineRefresh(
+                basedOn: ent, verifiedMetadata: AirlineMetadata(programName: "凤凰知音"),
+                redeemableBatches: nil, availableMiles: ScaledQuantity(minorUnits: 4_000_000, unit: .miles), now: tsB
+            )
+            #expect(ent.airlineMetadata.redeemableBatchesPendingVerification)
+            #expect(redeemEventCount(ent) == 0)
+        }
+
+        // 3C: Seeded account with redeemableVerifiedAt == nil, then manual use (-15k) => pending=true, events=0; undo restores.
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            var ent = try wallet.grantEntitlements([
+                EntitlementRecord(
+                    originKey: "air-3c", family: .pointsMilesAccount, issuer: "国航", title: "凤凰知音", valueDisplay: "50000",
+                    buckets: batch10k,
+                    airlineMetadata: AirlineMetadata(programName: "凤凰知音", lastRefreshedAt: t0),
+                    logs: [EntitlementLogEntry(originKey: "init-cp", kind: .balanceCheckpoint, deltaMinorUnits: 5_000_000, unit: .miles, effectiveAt: t0, origin: .airlineAPI, createdAt: t0)],
+                    createdAt: t0, systemUpdatedAt: t0
+                )
+            ], now: t0)[0]
+            let useEntry = EntitlementLogEntry(id: "use-15k", originKey: "use-15k", kind: .use, deltaMinorUnits: -1_500_000, unit: .miles, effectiveAt: t1, origin: .manualMac, createdAt: t1)
+            ent = try wallet.recordEntitlementUse(entitlementId: ent.id, entry: useEntry, now: t1)
+            #expect(ent.airlineMetadata.redeemableBatchesPendingVerification)
+            #expect(redeemEventCount(ent) == 0)
+            ent = try wallet.softDeleteEntitlementLog(entitlementId: ent.id, logId: useEntry.id, now: t2)
+            #expect(!ent.airlineMetadata.redeemableBatchesPendingVerification)
+            #expect(redeemEventCount(ent) == 1)
+        }
+
+        // 3D: mergeAirline must keep Device A's newer verified redeemable buckets (T2: 6k) instead of stamping T2 onto Device B's stale T1 buckets (10k) during B's T3 balance-only refresh.
+        do {
+            let dbA = try DatabaseContainer(inMemory: true)
+            let dbB = try DatabaseContainer(inMemory: true)
+            let walletA = WalletRepository(container: dbA)
+            let walletB = WalletRepository(container: dbB)
+            let syncB = SyncApplier(container: dbB)
+
+            var a = try walletA.grantEntitlements([
+                EntitlementRecord(
+                    originKey: "air-3d", family: .pointsMilesAccount, issuer: "国航", title: "凤凰知音",
+                    valueDisplay: "50000", airlineMetadata: AirlineMetadata(programName: "凤凰知音"),
+                    createdAt: t0, systemUpdatedAt: t0
+                )
+            ], now: t0)[0]
+            a = try walletA.recordAirlineRefresh(
+                basedOn: a, verifiedMetadata: AirlineMetadata(programName: "凤凰知音"),
+                redeemableBatches: batch10k, availableMiles: ScaledQuantity(minorUnits: 5_000_000, unit: .miles), now: t1
+            )
+            _ = try syncB.applyCloudKitBatch(CloudKitInboundBatch(entitlements: [a]), now: t1)
+            var b = try #require(try walletB.fetchEntitlement(id: a.id))
+
+            a = try walletA.recordAirlineRefresh(
+                basedOn: a, verifiedMetadata: AirlineMetadata(programName: "凤凰知音"),
+                redeemableBatches: batch6k, availableMiles: ScaledQuantity(minorUnits: 5_000_000, unit: .miles), now: t2
+            )
+            b = try walletB.recordAirlineRefresh(
+                basedOn: b, verifiedMetadata: AirlineMetadata(programName: "凤凰知音"),
+                redeemableBatches: nil, availableMiles: ScaledQuantity(minorUnits: 5_200_000, unit: .miles), now: t3
+            )
+            let aWire = try #require(CloudKitRecordCodec.decodeEntitlement(from: CloudKitRecordCodec.encode(a)))
+            let bWire = try #require(CloudKitRecordCodec.decodeEntitlement(from: CloudKitRecordCodec.encode(b)))
+            let mergedAB = SyncMergeRules.mergeEntitlement(local: aWire, remote: bWire)
+            let mergedBA = SyncMergeRules.mergeEntitlement(local: bWire, remote: aWire)
+            #expect(mergedAB == mergedBA)
+            #expect(mergedAB.airlineMetadata.redeemableVerifiedAt == t2)
+            #expect(mergedAB.totalPositiveRedeemableExpiryMinorUnits == 600_000)
+            #expect(!mergedAB.airlineMetadata.redeemableBatchesPendingVerification)
+            #expect(redeemEventCount(mergedAB) == 1)
+        }
+    }
+
+    // MARK: - #17: Out-of-Order Remote Holding Delete Never Fabricates Eligibility Decision
+
+    @Test("#17: Out-of-order remote holding delete converges identically to in-order delivery and preserves unrestricted pool scope")
+    func testOutOfOrderRemoteHoldingDeletePreservesUnrestrictedPoolScope() throws {
+        let t0 = "2026-06-01T10:00:00.000Z"
+        let t1 = "2026-06-01T10:01:00.000Z"
+        let t2 = "2026-06-01T10:02:00.000Z"
+        let t3 = "2026-06-01T10:03:00.000Z"
+        let t4 = "2026-06-01T10:04:00.000Z"
+
+        let cardA = HoldingRecord(id: "card-a", kind: .card, institution: "招商银行", name: "经典白", createdAt: t0, updatedAt: t0)
+        let pool0 = EntitlementRecord(
+            originKey: "pool-cmb-lounge",
+            family: .allowancePool,
+            issuer: "招商银行",
+            title: "贵宾厅",
+            valueDisplay: "6次",
+            linkedHoldingIds: ["card-a"],
+            logs: [EntitlementLogEntry(originKey: "pool-grant", kind: .grant, deltaMinorUnits: 600, unit: .count, effectiveAt: t0, origin: .official, createdAt: t0)],
+            createdAt: t0,
+            systemUpdatedAt: t0
+        )
+
+        func runDelivery(deleteFirst: Bool) throws -> EntitlementRecord {
+            let dbA = try DatabaseContainer(inMemory: true)
+            let dbB = try DatabaseContainer(inMemory: true)
+            let walletA = WalletRepository(container: dbA)
+            let walletB = WalletRepository(container: dbB)
+            let syncB = SyncApplier(container: dbB)
+
+            _ = try walletA.saveHolding(cardA, now: t0)
+            let p0 = try walletA.grantEntitlements([pool0], now: t0)[0]
+            _ = try syncB.applyCloudKitBatch(CloudKitInboundBatch(holdings: [cardA], entitlements: [p0]), now: t0)
+
+            let pUnrestricted = try walletA.setAllowancePoolEligibility(entitlementId: p0.id, eligibility: .unrestricted, now: t1)
+            try walletA.deleteHolding(id: "card-a", now: t2)
+
+            let deleteBatch = CloudKitInboundBatch(deletedRecordIDs: [PendingCKDelete(recordType: "Holding", recordID: "card-a")])
+            let updateBatch = CloudKitInboundBatch(entitlements: [pUnrestricted])
+            if deleteFirst {
+                _ = try syncB.applyCloudKitBatch(deleteBatch, now: t3)
+                _ = try syncB.applyCloudKitBatch(updateBatch, now: t4)
+            } else {
+                _ = try syncB.applyCloudKitBatch(updateBatch, now: t3)
+                _ = try syncB.applyCloudKitBatch(deleteBatch, now: t4)
+            }
+            return try #require(try walletB.fetchEntitlement(id: p0.id))
+        }
+
+        let inOrder = try runDelivery(deleteFirst: false)
+        let outOfOrder = try runDelivery(deleteFirst: true)
+
+        #expect(inOrder.allowancePoolEligibility == .unrestricted)
+        #expect(outOfOrder.allowancePoolEligibility == .unrestricted)
+        #expect(outOfOrder.isUnrestrictedAllowancePool)
+        #expect(!outOfOrder.isFormerlyLimitedAllowancePool)
+        #expect(outOfOrder.linkedHoldingIds.isEmpty)
+        #expect(outOfOrder.userFieldTimestamps["allowance_eligibility"] == inOrder.userFieldTimestamps["allowance_eligibility"])
+        #expect(outOfOrder.userFieldTimestamps["link:card-a"] == "2026-06-01T10:01:00.000Z")
+        #expect(!outOfOrder.syncDirty)
+
+        // Multi-holding pool: all 3 arrival orders of (pool, delA, delB) + round-trip converge to unrestricted.
+        let cardB = HoldingRecord(id: "card-b", kind: .card, institution: "招商银行", name: "百夫长", createdAt: t0, updatedAt: t0)
+        for order in [["pool", "delA", "delB"], ["delA", "delB", "pool"], ["delA", "pool", "delB"]] {
+            let dbA = try DatabaseContainer(inMemory: true)
+            let dbB = try DatabaseContainer(inMemory: true)
+            let walletA = WalletRepository(container: dbA)
+            let walletB = WalletRepository(container: dbB)
+            let syncA = SyncApplier(container: dbA)
+            let syncB = SyncApplier(container: dbB)
+
+            _ = try walletA.saveHolding(cardA, now: t0)
+            _ = try walletA.saveHolding(cardB, now: t0)
+            let multi = try walletA.grantEntitlements([
+                EntitlementRecord(
+                    originKey: "pool-cmb-multi", family: .allowancePool, issuer: "招商银行",
+                    title: "贵宾厅", valueDisplay: "8次", linkedHoldingIds: ["card-a", "card-b"],
+                    logs: [EntitlementLogEntry(originKey: "g-multi", kind: .grant, deltaMinorUnits: 800, unit: .count, effectiveAt: t0, origin: .official, createdAt: t0)],
+                    createdAt: t0, systemUpdatedAt: t0
+                )
+            ], now: t0)[0]
+            _ = try syncB.applyCloudKitBatch(CloudKitInboundBatch(holdings: [cardA, cardB], entitlements: [multi]), now: t0)
+
+            let pUnres = try walletA.setAllowancePoolEligibility(entitlementId: multi.id, eligibility: .unrestricted, now: t1)
+            try walletA.deleteHolding(id: "card-a", now: t2)
+            try walletA.deleteHolding(id: "card-b", now: t3)
+
+            let times = [t4, "2026-06-01T10:05:00.000Z", "2026-06-01T10:06:00.000Z"]
+            for (idx, step) in order.enumerated() {
+                switch step {
+                case "pool":
+                    _ = try syncB.applyCloudKitBatch(CloudKitInboundBatch(entitlements: [pUnres]), now: times[idx])
+                case "delA":
+                    _ = try syncB.applyCloudKitBatch(CloudKitInboundBatch(deletedRecordIDs: [PendingCKDelete(recordType: "Holding", recordID: "card-a")]), now: times[idx])
+                case "delB":
+                    _ = try syncB.applyCloudKitBatch(CloudKitInboundBatch(deletedRecordIDs: [PendingCKDelete(recordType: "Holding", recordID: "card-b")]), now: times[idx])
+                default: break
+                }
+            }
+            let dirtyB = try syncB.fetchDirtyRecords()
+            _ = try syncA.applyCloudKitBatch(CloudKitInboundBatch(entitlements: dirtyB.entitlements), now: "2026-06-01T10:07:00.000Z")
+            let finalA = try #require(try walletA.fetchEntitlement(id: multi.id))
+            let finalB = try #require(try walletB.fetchEntitlement(id: multi.id))
+            #expect(finalA.allowancePoolEligibility == .unrestricted)
+            #expect(finalB.allowancePoolEligibility == .unrestricted)
+            #expect(finalB.linkedHoldingIds.isEmpty)
+        }
+
+        // Concurrent local deleteHolding on Device B must not override Device A's earlier explicit .unrestricted.
+        do {
+            let dbA = try DatabaseContainer(inMemory: true)
+            let dbB = try DatabaseContainer(inMemory: true)
+            let walletA = WalletRepository(container: dbA)
+            let walletB = WalletRepository(container: dbB)
+            let syncB = SyncApplier(container: dbB)
+            _ = try walletA.saveHolding(cardA, now: t0)
+            let p0 = try walletA.grantEntitlements([pool0], now: t0)[0]
+            _ = try syncB.applyCloudKitBatch(CloudKitInboundBatch(holdings: [cardA], entitlements: [p0]), now: t0)
+
+            let aUnres = try walletA.setAllowancePoolEligibility(entitlementId: p0.id, eligibility: .unrestricted, now: t1)
+            try walletB.deleteHolding(id: "card-a", now: t2)
+            let bAfterDel = try #require(try walletB.fetchEntitlement(id: p0.id))
+            #expect(bAfterDel.isFormerlyLimitedAllowancePool)
+
+            let aWire = try #require(CloudKitRecordCodec.decodeEntitlement(from: CloudKitRecordCodec.encode(aUnres)))
+            let bWire = try #require(CloudKitRecordCodec.decodeEntitlement(from: CloudKitRecordCodec.encode(bAfterDel)))
+            let mergedAB = SyncMergeRules.mergeEntitlement(local: aWire, remote: bWire)
+            let mergedBA = SyncMergeRules.mergeEntitlement(local: bWire, remote: aWire)
+            #expect(mergedAB == mergedBA)
+            #expect(mergedAB.allowancePoolEligibility == .unrestricted)
+            #expect(mergedAB.isUnrestrictedAllowancePool)
+            #expect(mergedAB.linkedHoldingIds.isEmpty)
+        }
+    }
 }

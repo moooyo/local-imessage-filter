@@ -706,12 +706,18 @@ struct ReceiptDisambiguationAndStopLossTests {
         #expect(pending2.candidateOfferIds.isEmpty)
         #expect(pending2.candidateEntitlementIds == ["pool-a", "pool-b"])
 
-        // Once queued, receipt MUST stay pending even if one candidate pool later disappears (retry must never bypass confirmation!)
+        // Once queued, receipt MUST stay pending even if one candidate pool later disappears (retry refreshes candidates, never bypasses confirmation!)
         try db.writer.write { rawDB in
             try rawDB.execute(sql: "UPDATE entitlements SET deleted_at = '2026-12-15T13:05:00Z' WHERE id = 'pool-b'")
         }
         let retryAfterCandidateDisappears = try sources.receipts.ingestEntitlementReceipt(countFact, sourceId: src2.id)
-        #expect(retryAfterCandidateDisappears == .queuedPending(pending2))
+        let expectedRefreshed = PendingFactItem(
+            id: pending2.id,
+            fact: pending2.fact,
+            candidateEntitlementIds: ["pool-a"],
+            createdAt: pending2.createdAt
+        )
+        #expect(retryAfterCandidateDisappears == .queuedPending(expectedRefreshed))
         #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "pool-a")).logs)?.minorUnits == 500)
         try db.writer.write { rawDB in
             try rawDB.execute(sql: "UPDATE entitlements SET deleted_at = NULL WHERE id = 'pool-b'")

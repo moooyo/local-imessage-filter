@@ -77,6 +77,11 @@ public enum OfferVisibility {
         let issuerKey = IssuerRegistry.canonicalKey(for: offer.issuer)
         guard (targetIsBank || targetNetwork != nil), !issuerKey.isEmpty else { return (predicate, false) }
 
+        if let previousIssuer {
+            let prevKey = IssuerRegistry.canonicalKey(for: previousIssuer)
+            if !prevKey.isEmpty && prevKey == issuerKey { return (predicate, false) }
+        }
+
         let audience: AudienceScope? = offer.audience == .newCustomer ? .newCustomer : nil
         let targetClause = targetIsBank
             ? SingleCardClause(bank: offer.canonicalIssuer, audience: audience)
@@ -90,36 +95,44 @@ public enum OfferVisibility {
             return FitPredicate(clauses: clauses, exclusions: [], hasUnmodeledCondition: true, unknownNotes: notes)
         }
 
-        let clauseBankKeys = Set(predicate.clauses.compactMap { $0.bank.map(IssuerRegistry.canonicalKey) }.filter { !$0.isEmpty })
-
-        // Re-reconcile a clause synthesized by an earlier issuer edit (e.g. bank -> network -> bank).
-        if clauseBankKeys.isEmpty, predicate.unknownNotes.contains(issuerCorrectedFitMarker) {
-            let prevNet = previousIssuer.flatMap(cardNetwork(for:))
-            guard let idx = predicate.clauses.firstIndex(where: { c in
-                c.bank == nil && c.cardType == nil && c.minTier == nil && c.specificProduct == nil && c.region == nil
-                    && c.network.map { net in prevNet.map { net == $0 } ?? (net != targetNetwork) } == true
-            }), predicate.clauses[idx] != targetClause else { return (predicate, false) }
-            var remaining = predicate.clauses
-            remaining.remove(at: idx)
-            return (buildReconciled(keeping: remaining), true)
+        func isPreservedCoBrand(_ key: String) -> Bool {
+            if (offer.providerKeysJSON != "[]" && offer.providerKeys.contains(key))
+                || visibleTermKeys(for: offer).contains(key) {
+                return true
+            }
+            let evidenceKeys = evidenceEntityKeys(for: offer.evidence)
+            return evidenceKeys.contains(key) && evidenceKeys.contains(issuerKey)
         }
 
+        // Replace only clauses explicitly traceable to a replaced card-network issuer
+        // (e.g. UnionPay -> CMB, or ICBC -> UnionPay -> CMB); never guess when `previousIssuer` is nil.
+        if let prevNet = previousIssuer.flatMap(cardNetwork(for:)) {
+            let prevNetKey = prevNet.rawValue
+            guard prevNetKey != issuerKey, !isPreservedCoBrand(prevNetKey) else { return (predicate, false) }
+            guard predicate.clauses.contains(where: { $0.bank == nil && $0.network == prevNet }) else {
+                return (predicate, false)
+            }
+            let remaining = predicate.clauses.filter { !($0.bank == nil && $0.network == prevNet) }
+            let rebuilt = buildReconciled(keeping: remaining)
+            return rebuilt == predicate ? (predicate, false) : (rebuilt, true)
+        }
+
+        let clauseBankKeys = Set(predicate.clauses.compactMap { $0.bank.map(IssuerRegistry.canonicalKey) }.filter { !$0.isEmpty })
         guard clauseBankKeys.count == 1, let clauseBankKey = clauseBankKeys.first, clauseBankKey != issuerKey else {
             return (predicate, false)
         }
 
         // Preserve designated partner banks that were never the replaced issuer.
-        let prevBankKey = previousIssuer.flatMap { isBankIssuer($0) ? IssuerRegistry.canonicalKey(for: $0) : nil }
-        if let prevBankKey, !prevBankKey.isEmpty, clauseBankKey != prevBankKey { return (predicate, false) }
-        if prevBankKey == nil, !offer.entityKeys.isEmpty, !offer.entityKeys.contains(clauseBankKey) { return (predicate, false) }
-
-        // Preserve explicit or evidenced co-brand / partner-bank associations.
-        if (offer.providerKeysJSON != "[]" && offer.providerKeys.contains(clauseBankKey))
-            || visibleTermKeys(for: offer).contains(clauseBankKey) {
+        if let previousIssuer {
+            guard isBankIssuer(previousIssuer), IssuerRegistry.canonicalKey(for: previousIssuer) == clauseBankKey else {
+                return (predicate, false)
+            }
+        } else if !offer.entityKeys.isEmpty, !offer.entityKeys.contains(clauseBankKey) {
             return (predicate, false)
         }
-        let evidenceKeys = evidenceEntityKeys(for: offer.evidence)
-        if evidenceKeys.contains(clauseBankKey) && evidenceKeys.contains(issuerKey) { return (predicate, false) }
+
+        // Preserve explicit or evidenced co-brand / partner-bank associations.
+        if isPreservedCoBrand(clauseBankKey) { return (predicate, false) }
 
         let bankless = predicate.clauses.filter { ($0.bank.map(IssuerRegistry.canonicalKey) ?? "").isEmpty }
         return (buildReconciled(keeping: bankless), true)

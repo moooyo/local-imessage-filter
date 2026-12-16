@@ -20,11 +20,15 @@ extension SourceRepository {
     public func confirmPendingEnrollment(
         sourceId: String, pending: PendingFactItem, offer: OfferRecord, periodKey: String,
         holdingID: String? = nil, slot: String? = nil, basedOn base: ParticipationRecord? = nil,
+        verifiedEnrollmentCycle: EnrollmentCycle? = nil,
         now: String = ISO8601Timestamp.string()
     ) throws -> EnrollmentReceiptUndo {
         guard pending.fact.category == .enrollment else { throw WriteConflict.stale("receipt") }
         return try db.write { db in
-            let (source, current, saved, reviewed) = try Self.review(sourceId, pending, offer, periodKey, holdingID, base, in: db)
+            let (source, current, saved, reviewed) = try Self.review(
+                sourceId, pending, offer, periodKey, holdingID, base,
+                verifiedEnrollmentCycle: verifiedEnrollmentCycle, now: now, in: db
+            )
             var record = reviewed
             let windows = CalendarPlanner.enrollmentSlots(for: current, period: periodKey)
             let slot = slot ?? windows.first.flatMap { key in
@@ -48,12 +52,47 @@ extension SourceRepository {
                 }
             }
             record.slot = slot
+            if slot != nil { record.review.selections.insert(.slot) }
             record.participationID = row.id
             try record.transition(to: .applied, in: db)
             try WalletRepository.reconcileRewards(offerId: offer.id, periodKey: periodKey, now: now, in: db)
             return EnrollmentReceiptUndo(scope: undoScope, version: record.version, revision: source.revision,
                 pending: pending, sourceID: source.id, previous: saved, confirmed: row,
                 previousTracking: current.trackedAt, slot: slot)
+        }
+    }
+
+    /// Select an existing unit, not an offer, when several vouchers have the same credential.
+    public func confirmVoucherMatch(_ pending: PendingFactItem, basedOn voucher: EntitlementRecord,
+                                    now: String = ISO8601Timestamp.string()) throws {
+        try db.write { db in
+            guard var record = try ReceiptFact.fetchOne(db, key: pending.id), record.decision == .pending,
+                  record.review == pending, pending.correction == .credential, record.entitlementIDs.isEmpty,
+                  pending.candidateEntitlementIds.contains(voucher.id),
+                  let source = try SourceRecord.fetchOne(db, key: record.sourceID), source.revision == record.sourceRevision,
+                  case .grantEntitlements(var grants) = EvidenceGuard.validate(.init(pending.fact, source: source), match: .unresolved([])),
+                  grants.count == 1 else { throw WriteConflict.stale("receipt") }
+            record.bind(&grants)
+            let candidates: [EntitlementRecord]
+            switch try WalletRepository.matchCredentialEntitlement(for: grants[0], in: db) {
+            case .none: candidates = []
+            case .unique(let asset): candidates = [asset]
+            case .ambiguous(let assets): candidates = assets
+            }
+            guard var asset = candidates.first(where: { $0.id == voucher.id }), asset.deletedAt == nil,
+                  asset.localRevision == voucher.localRevision, asset.state == voucher.state,
+                  asset.credentialCode == voucher.credentialCode else { throw WriteConflict.stale("credential") }
+            try WalletRepository.mergeGrantedEntitlement(&asset, from: grants[0], in: db, now: now)
+            record.entitlementIDs = [asset.id]
+            record.offerID = asset.linkedOfferId
+            record.periodKey = asset.periodKey
+            record.participationID = asset.linkedParticipationId
+            if asset.linkedHoldingIds.count == 1 { record.holdingID = asset.linkedHoldingIds[0] }
+            record.review.correction = nil
+            if let offer = record.offerID, let period = record.periodKey {
+                try WalletRepository.reconcileRewards(offerId: offer, periodKey: period, now: now, in: db)
+            }
+            try record.transition(to: .applied, in: db)
         }
     }
 
@@ -78,7 +117,25 @@ extension SourceRepository {
             case .grantEntitlements(var grants):
                 record.participationID = saved?.id
                 record.bind(&grants)
-                record.entitlementIDs = try WalletRepository.grantEntitlements(grants, in: db, now: now).map(\.id)
+                if record.entitlementIDs.isEmpty {
+                    record.entitlementIDs = try WalletRepository.grantEntitlements(grants, in: db, now: now).map(\.id)
+                } else {
+                    guard record.entitlementIDs.count == grants.count else { throw WriteConflict.stale("receipt") }
+                    for (id, grant) in zip(record.entitlementIDs, grants) {
+                        guard var asset = try EntitlementRecord.fetchOne(db, key: id), asset.deletedAt == nil,
+                              asset.linkedOfferId == nil || asset.linkedOfferId == current.id else { throw WriteConflict.stale("receipt") }
+                        guard case .none = try WalletRepository.lateCredentialMatch(applying: grant, to: asset, in: db)
+                        else { throw WriteConflict.stale("credential") }
+                        if let holdingID, asset.linkedHoldingIds.isEmpty {
+                            asset.linkedHoldingIds = [holdingID]
+                            let field = "link:" + holdingID
+                            asset.userFieldTimestamps[field] = FieldClock.next(now, after: asset.userFieldTimestamps[field])
+                        }
+                        try WalletRepository.mergeGrantedEntitlement(&asset, from: grant, in: db,
+                            now: FieldClock.next(now, after: asset.systemUpdatedAt))
+                    }
+                    try WalletRepository.reconcileRewards(offerId: offer.id, periodKey: periodKey, now: now, in: db)
+                }
             default: throw WriteConflict.stale("receipt")
             }
             try record.transition(to: .applied, in: db)
@@ -88,26 +145,55 @@ extension SourceRepository {
 
     private static func review(
         _ sourceID: String, _ pending: PendingFactItem, _ offer: OfferRecord, _ period: String,
-        _ holdingID: String?, _ base: ParticipationRecord?, in db: Database
+        _ holdingID: String?, _ base: ParticipationRecord?,
+        verifiedEnrollmentCycle: EnrollmentCycle? = nil,
+        now: String = ISO8601Timestamp.string(),
+        in db: Database
     ) throws -> (SourceRecord, OfferRecord, ParticipationRecord?, ReceiptFact) {
         guard let source = try SourceRecord.fetchOne(db, key: sourceID),
               var record = try ReceiptFact.fetchOne(db, key: pending.id), record.decision == .pending,
               record.sourceID == sourceID, record.review == pending, record.sourceRevision == source.revision,
+              !pending.conflictsWithSelection,
               pending.candidateOfferIds.contains(offer.id),
-              let current = try OfferRecord.fetchOne(db, key: offer.id), current.canStillAbsorb(matched: offer),
-              current.planningJSON == offer.planningJSON, !current.splitFromSourceIds.contains(sourceID)
+              var current = try OfferRecord.fetchOne(db, key: offer.id), current.canStillAbsorb(matched: offer),
+              current.planningJSON == offer.planningJSON,
+              current.userFieldTimestamps["planning_json"] == offer.userFieldTimestamps["planning_json"],
+              current.userFieldTimestamps["unlock:planning_json"] == offer.userFieldTimestamps["unlock:planning_json"],
+              !current.splitFromSourceIds.contains(sourceID)
         else { throw WriteConflict.stale("receipt") }
         let evidence = EvidenceGuard.ResolvedFact(pending.fact, source: source)
-        if pending.fact.category == .enrollment {
+        let category = pending.fact.category
+        if category == .enrollment {
             guard case .confirmEnrollment = EvidenceGuard.validate(evidence, match: .selected(current.id)) else {
                 throw WriteConflict.stale("receipt")
             }
         }
-        guard CalendarPlanner.isValidReceiptPeriod(period, for: current),
-              evidence.period.map({ $0 == period || !CalendarPlanner.isValidReceiptPeriod($0, for: current) }) ?? true
-        else { throw WriteConflict.stale("period") }
+        var shouldPersistCycle = false
+        if let verifiedEnrollmentCycle {
+            var rules = current.planningRules ?? OfferPlanningRules()
+            if rules.enrollmentCycle != verifiedEnrollmentCycle {
+                rules.enrollmentCycle = verifiedEnrollmentCycle
+                current.planningRules = rules
+                var ts = current.userFieldTimestamps
+                let unlock = ts.removeValue(forKey: "unlock:planning_json")
+                ts["planning_json"] = FieldClock.next(now, after: ts["planning_json"] ?? unlock)
+                current.userFieldTimestamps = ts
+                current.syncDirty = true
+                current.localRevision += 1
+                shouldPersistCycle = true
+            }
+        }
         let id = DeterministicUUID.participationID(offerId: offer.id, periodKey: period, subjectHoldingId: holdingID)
         let saved = try ParticipationRecord.fetchOne(db, key: id)
+        guard CalendarPlanner.isValidReceiptPeriod(period, for: current, category: category),
+              evidence.period.map({ $0 == period || !CalendarPlanner.isValidReceiptPeriod($0, for: current, category: category) }) ?? true,
+              !CalendarPlanner.requiresVerifiedEnrollmentCycle(
+                  for: current,
+                  explicitPeriod: evidence.period,
+                  hasExistingParticipation: saved != nil,
+                  category: category
+              )
+        else { throw WriteConflict.stale("period") }
         guard base?.id == saved?.id, base?.enrollmentState == saved?.enrollmentState,
               base?.occurrenceStates == saved?.occurrenceStates,
               base?.userFieldTimestamps["tracking_enabled"] == saved?.userFieldTimestamps["tracking_enabled"],
@@ -126,6 +212,12 @@ extension SourceRepository {
             if saved == nil, try ParticipationRecord.filter(Column("offer_id") == current.id && Column("period_key") == period)
                 .fetchCount(db) > 0 { throw WriteConflict.stale("holding") }
         }
+        if shouldPersistCycle {
+            try current.update(db)
+        }
+        record.review.selections = [.offer, .period]
+        if holdingID != nil { record.review.selections.insert(.holding) }
+        record.review.correction = nil
         record.offerID = current.id
         record.periodKey = period
         record.holdingID = holdingID
@@ -170,6 +262,7 @@ extension SourceRepository {
             row.syncDirty = true
             row.localRevision += 1
             try row.update(db)
+            record.review = undo.pending
             record.participationID = nil
             record.offerID = nil
             record.holdingID = nil

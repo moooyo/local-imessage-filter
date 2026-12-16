@@ -242,6 +242,14 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         self.userFieldTsJSON = CoreJSON.encode(userFieldTs)
     }
 
+    static let trackingFields = ["explicit_join", "tracking_enabled", "reminder_level", "auto_tracked_at",
+                                 "auto_track_cleared_at", "campaign_join_at"]
+
+    var latestPlanClock: String? {
+        let stamps = userFieldTimestamps
+        return Self.trackingFields.compactMap { stamps[$0] }.reduce(nil as String?, FieldClock.latest)
+    }
+
     public var occurrenceStates: [String: OccurrenceState] {
         get { CoreJSON.decode([String: OccurrenceState].self, from: occurrenceStatesJSON, default: [:]) }
         set { occurrenceStatesJSON = CoreJSON.encode(newValue) }

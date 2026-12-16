@@ -276,7 +276,23 @@ public struct WalletDetailView: View {
             Text("单张券凭证（独立生效与撤销）")
                 .font(.subheadline.weight(.semibold))
 
-            if detail.entitlement.state == .available {
+            if let pairing = detail.entitlement.rewardMetadata.pairing {
+                Text("券码待核对 · 使用记录和到期提醒不变")
+                    .font(.subheadline.weight(.semibold))
+                Text(detail.entitlement.state == .used ? "请核对哪一个码已使用。" : "请核对哪一个码属于这张未使用的券。")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(pairing.codes, id: \.self) { code in
+                    LabeledContent("待核对", value: code).font(.subheadline.monospaced())
+                }
+                Menu("确认本券对应的码") {
+                    ForEach(pairing.codes, id: \.self) { code in
+                        Button(code) {
+                            do { try store.pairVoucherCode(code, basedOn: detail.entitlement) }
+                            catch { errorMessage = "券码或使用记录已变化，请重新核对。" }
+                        }
+                    }
+                }
+            } else if detail.entitlement.state == .available {
                 if let code = detail.entitlement.credentialCode {
                     VStack(alignment: .leading, spacing: 10) {
                         LabeledContent("示例券码", value: code)

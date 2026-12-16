@@ -38,7 +38,7 @@ public enum EvidenceGuard {
     ]
 
     private static let completedUsageRegex = try! NSRegularExpression(
-        pattern: "(?:(?:已(?:经)?(?:成功|完成|自动|为您|帮您)?(?:成功|完成)?|已完成|本次(?:已)?)(?:核销|扣减|扣除|使用|消耗)|已(?:从|在|于)[^，,。；;！!？?\\n]{1,16}(?:扣减|扣除|核销|使用)|(?:核销|扣减|扣除|使用)(?:成功|完成))"
+        pattern: "(?:(?:已(?:经)?(?:成功|完成|自动|为您|帮您)?(?:成功|完成)?|已完成|本次(?:已)?|另(?:已)?)(?:核销|扣减|扣除|使用|消耗)|已(?:从|在|于)[^，,。；;！!？?\\n]{1,16}(?:扣减|扣除|核销|使用)|(?:核销|扣减|扣除|使用)(?:成功|完成))"
     )
 
     /// An abstention is not a selection, even if there was only one candidate.
@@ -120,26 +120,30 @@ public enum EvidenceGuard {
         }
     }
 
-    /// Only independent action verbs within the original block distinguish same-valued postings.
-    /// A verbatim excerpt can locate a repeated action; changing a descriptive clause cannot invent one.
+    /// An excerpt can locate a repeated action or a numbered unit. A single verb may still
+    /// describe more than one unit or period; its location alone is not an identity.
     private static func actionLocation(_ item: FactReadItem, in text: String) -> (offset: Int?, text: String) {
+        if item.category.isPoolReceipt {
+            return poolActionLocation(item, in: text)
+        }
         let pattern: Regex<Substring>
         switch item.category {
         case .progress, .achievement: pattern = /新增|累计|还差|已达标/
         case .enrollment: pattern = /报名成功|已报名|成功报名|登记成功/
-        case .awardDelivered: pattern = /已发放|已到账|已入账|已发券/
+        case .awardDelivered:
+            if let quote = item.evidenceQuote, !quote.isEmpty, let unit = quote.firstMatch(of: /第[一二三四五六七八九十0-9]+张/),
+               let position = text.range(of: unit.output), text.ranges(of: unit.output).count == 1 {
+                return (text.utf8.distance(from: text.startIndex, to: position.lowerBound), quote)
+            }
+            pattern = /已发放|已到账|已入账|已发券|获赠/
         case .awardPromised: pattern = /发放|到账/
         case .claimUnlocked: pattern = /可领取|待领取|可申领/
-        case .usage: pattern = /核销|已使用|已兑换/
         default: return (nil, text)
         }
         let verbs = text.ranges(of: pattern)
         let quote = (item.evidenceQuote ?? item.summary).trimmingCharacters(in: .whitespacesAndNewlines)
         let excerpts = quote.isEmpty ? [] : text.ranges(of: quote)
-        // "核销成功，本次已使用一次" describes a single use, not two independent debits.
-        let repeated = verbs.count > 1 && (item.category != .usage ||
-            text.ranges(of: /[0-9一二三四五六七八九十]+(?:\.[0-9]+)?[次点]/).count > 1 ||
-            Set(verbs.map { text[$0] }).count < verbs.count)
+        let repeated = verbs.count > 1
         let hits = verbs.filter { verb in excerpts.count == 1 && excerpts[0].overlaps(verb) }
         let verb = repeated ? (hits.count == 1 ? hits.first : nil) : verbs.first
         guard let verb else { return (nil, text) }
@@ -181,63 +185,88 @@ public enum EvidenceGuard {
         let compatible = candidates
         guard !compatible.isEmpty else { return [] }
 
-        // 1. Evaluate cardLast4 evidence independently: customer-wide unlinked pools remain eligible,
-        //    while pools linked exclusively to other cards (including unrecognized cardLast4) are excluded.
-        //    Distinguish the benefit provider (e.g. card network or third-party issuer) from the card-issuing bank
-        //    by honoring recorded pool-to-holding links and card network alignment.
-        let cardCandidates: [EntitlementRecord]?
+        // 1. Lock onto the corresponding action clause before identifying card and service evidence.
+        //    When a block contains multiple independent usage or balance actions, a verbatim excerpt
+        //    narrows card/service resolution to that single clause rather than merging sibling actions.
+        let blockText = source.evidenceBlocks.first(where: { $0.id == anchor })?.text ?? source.rawText
+        let location = poolActionLocation(item, in: blockText)
+        let locatedClause: String? = location.offset != nil ? location.text : nil
+        let actionClauses: [String]
+        if let locatedClause {
+            actionClauses = [locatedClause]
+        } else {
+            actionClauses = switch item.category {
+            case .usage: confirmedUsageClauses(in: blockText)
+            case .balanceCheckpoint: confirmedBalanceClauses(in: blockText)
+            default: []
+            }
+        }
+        let evidenceHaystack = normalizeMatchText(actionClauses.joined(separator: " "))
+        let blockNorm = normalizeMatchText(blockText)
+
+        // 2. Evaluate cardLast4 evidence independently within the resolved action scope:
+        //    customer-wide unlinked pools remain eligible, while pools linked exclusively to other cards
+        //    (including unrecognized cardLast4) are excluded.
+        let clauseCardTails = Array(Set(actionClauses.compactMap { cardTailCue(in: $0) })).sorted()
+        let effectiveCardDigits: String?
         if let rawLast4 = item.cardLast4 {
             let digits = rawLast4.filter(\.isNumber)
             if digits.count == 4 {
-                let knownIssuer = IssuerRegistry.matchKnownIssuer(rawIssuer: item.issuer)
-                let expectedNetwork: CardNetwork? = knownIssuer?.domain == .cardNetwork
-                    ? CardNetwork(rawValue: knownIssuer!.key)
-                    : nil
-                let linkedHoldingIds = Set(compatible.flatMap(\.linkedHoldingIds))
-                let matchingHoldingIds = Set(
-                    holdings
-                        .filter { holding in
-                            guard holding.active, holding.last4?.filter(\.isNumber) == digits else {
-                                return false
-                            }
-                            if IssuerRegistry.canonicalName(for: holding.institution) == canonicalIssuer {
-                                return true
-                            }
-                            let isLinked = linkedHoldingIds.contains(holding.id)
-                            if let expectedNetwork {
-                                if let holdingNetwork = holding.network {
-                                    return holdingNetwork == expectedNetwork
-                                }
-                                return isLinked
-                            }
-                            if knownIssuer?.domain == .bank {
-                                return false
+                if locatedClause != nil,
+                   clauseCardTails.count == 1,
+                   clauseCardTails[0] != digits,
+                   blockText.contains(digits),
+                   !evidenceHaystack.contains(digits) {
+                    effectiveCardDigits = clauseCardTails[0]
+                } else {
+                    effectiveCardDigits = digits
+                }
+            } else {
+                effectiveCardDigits = clauseCardTails.count == 1 ? clauseCardTails[0] : nil
+            }
+        } else {
+            effectiveCardDigits = clauseCardTails.count == 1 ? clauseCardTails[0] : nil
+        }
+
+        let cardCandidates: [EntitlementRecord]?
+        if let digits = effectiveCardDigits {
+            let knownIssuer = IssuerRegistry.matchKnownIssuer(rawIssuer: item.issuer)
+            let expectedNetwork: CardNetwork? = knownIssuer?.domain == .cardNetwork
+                ? CardNetwork(rawValue: knownIssuer!.key)
+                : nil
+            let linkedHoldingIds = Set(compatible.flatMap(\.linkedHoldingIds))
+            let matchingHoldingIds = Set(
+                holdings
+                    .filter { holding in
+                        guard holding.active, holding.last4?.filter(\.isNumber) == digits else {
+                            return false
+                        }
+                        if IssuerRegistry.canonicalName(for: holding.institution) == canonicalIssuer {
+                            return true
+                        }
+                        let isLinked = linkedHoldingIds.contains(holding.id)
+                        if let expectedNetwork {
+                            if let holdingNetwork = holding.network {
+                                return holdingNetwork == expectedNetwork
                             }
                             return isLinked
                         }
-                        .map(\.id)
-                )
-                cardCandidates = compatible.filter { pool in
-                    pool.isUnrestrictedAllowancePool || !matchingHoldingIds.isDisjoint(with: pool.linkedHoldingIds)
-                }
-            } else {
-                cardCandidates = nil
+                        if knownIssuer?.domain == .bank {
+                            return false
+                        }
+                        return isLinked
+                    }
+                    .map(\.id)
+            )
+            cardCandidates = compatible.filter { pool in
+                pool.isUnrestrictedAllowancePool || !matchingHoldingIds.isDisjoint(with: pool.linkedHoldingIds)
             }
         } else {
             cardCandidates = nil
         }
 
-        // 2. Evaluate explicit title / campaignName evidence only within clauses that directly
-        //    modify the completed usage or balance-checkpoint action (never ads, balance notes, or future tense).
-        let blockText = source.evidenceBlocks.first(where: { $0.id == anchor })?.text ?? source.rawText
-        let actionClauses: [String] = switch item.category {
-        case .usage: confirmedUsageClauses(in: blockText)
-        case .balanceCheckpoint: confirmedBalanceClauses(in: blockText)
-        default: []
-        }
-        let evidenceHaystack = normalizeMatchText(actionClauses.joined(separator: " "))
-        let blockNorm = normalizeMatchText(blockText)
-
+        // 3. Evaluate explicit title / campaignName evidence only within the resolved action clauses
+        //    (never ads, balance notes, sibling actions, or future tense).
         let fullTitleMatches = compatible.filter { pool in
             let titleNorm = normalizeMatchText(pool.title)
             return titleNorm.count >= 2 && evidenceHaystack.contains(titleNorm)
@@ -708,9 +737,89 @@ public enum EvidenceGuard {
         return nil
     }
 
-    private static func confirmedUsageClauses(in text: String) -> [String] {
-        let clauseSeparators = CharacterSet(charactersIn: "，,。；;！!？?\n\r")
-        let clauses = text.components(separatedBy: clauseSeparators)
+    private struct ClauseSpan {
+        let text: String
+        let range: Range<String.Index>
+    }
+
+    private struct ConfirmedUsageSpan {
+        let text: String
+        let range: Range<String.Index>
+        let verbRange: Range<String.Index>
+        let verbCore: String
+    }
+
+    private static let poolRestatementPrefixes = ["本次", "此次", "本笔"]
+    private static let poolCumulativeIndicators = ["累计", "共计", "总计"]
+
+    /// Locates an independent usage or balance-checkpoint clause within `text`.
+    /// Balance notes, quota limits, and restatements ("本次已使用1次") cannot fabricate a second debit;
+    /// distinct dated, card-scoped, multi-quantity, or repeated-verb actions still separate cleanly.
+    private static func poolActionLocation(_ item: FactReadItem, in text: String) -> (offset: Int?, text: String) {
+        let quote = (item.evidenceQuote ?? item.summary).trimmingCharacters(in: .whitespacesAndNewlines)
+        let excerpts = quote.isEmpty ? [] : text.ranges(of: quote)
+        let excerpt = excerpts.count == 1 ? excerpts.first : nil
+        switch item.category {
+        case .usage:
+            let spans = confirmedUsageClauseSpans(in: text)
+            let nonCumulative = spans.filter { span in
+                !poolCumulativeIndicators.contains { span.text.contains($0) }
+            }
+            guard nonCumulative.count > 1 else { return (nil, text) }
+
+            let allRestatement = nonCumulative.allSatisfy { span in
+                poolRestatementPrefixes.contains { span.text.hasPrefix($0) }
+            }
+            let actionSpans = nonCumulative.filter { span in
+                guard !allRestatement,
+                      poolRestatementPrefixes.contains(where: { span.text.hasPrefix($0) }),
+                      dateTimeCue(in: span.text) == nil,
+                      cardTailCue(in: span.text) == nil else {
+                    return true
+                }
+                return false
+            }
+            guard actionSpans.count > 1 else { return (nil, text) }
+
+            let quantityCount = actionSpans.filter { hasTransactionQuantity(in: $0.text) }.count
+            let distinctDateCount = Set(actionSpans.compactMap { dateTimeCue(in: $0.text) }).count
+            let distinctCardCount = Set(actionSpans.compactMap { cardTailCue(in: $0.text) }).count
+            let hasRepeatedVerb = Set(actionSpans.map(\.verbCore)).count < actionSpans.count
+            guard quantityCount > 1 || distinctDateCount > 1 || distinctCardCount > 1 || hasRepeatedVerb else {
+                return (nil, text)
+            }
+
+            guard let excerpt else { return (nil, text) }
+            let hits = actionSpans.filter { excerpt.overlaps($0.range) }
+            guard hits.count == 1, let hit = hits.first else { return (nil, text) }
+            return (text.utf8.distance(from: text.startIndex, to: hit.verbRange.lowerBound), hit.text)
+
+        case .balanceCheckpoint:
+            let spans = confirmedBalanceClauseSpans(in: text).filter { hasBalanceQuantity(in: $0.text) }
+            guard spans.count > 1 else { return (nil, text) }
+            guard let excerpt else { return (nil, text) }
+            let hits = spans.filter { excerpt.overlaps($0.range) }
+            guard hits.count == 1, let hit = hits.first else { return (nil, text) }
+            return (text.utf8.distance(from: text.startIndex, to: hit.range.lowerBound), hit.text)
+
+        default:
+            return (nil, text)
+        }
+    }
+
+    private static func clauseSpans(in text: String) -> [ClauseSpan] {
+        text.split(whereSeparator: { "，,。；;！!？?\n\r".contains($0) }).compactMap { slice in
+            var clause = slice.drop(while: \.isWhitespace)
+            while clause.first == "【", let end = clause.firstIndex(of: "】") {
+                clause = clause[clause.index(after: end)...].drop(while: \.isWhitespace)
+            }
+            guard let last = clause.lastIndex(where: { !$0.isWhitespace }) else { return nil }
+            let body = clause[...last]
+            return ClauseSpan(text: String(body), range: body.startIndex..<body.endIndex)
+        }
+    }
+
+    private static func confirmedUsageClauseSpans(in text: String) -> [ConfirmedUsageSpan] {
         let clauseStartBlockers = ["如", "若", "当", "凡", "请", "凭", "待", "未", "不", "将", "可", "需", "须"]
         let prefixMultiCharBlockers = [
             "如果", "假如", "倘若", "一旦", "尚未", "暂未",
@@ -726,13 +835,9 @@ public enum EvidenceGuard {
             "不可", "不能", "无法", "不予", "不支持", "不退", "不享", "则", "即", "将", "可", "请",
         ]
 
-        var matched: [String] = []
-        for rawClause in clauses {
-            var clause = rawClause.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clause.isEmpty else { continue }
-            while clause.hasPrefix("【"), let closeIdx = clause.firstIndex(of: "】") {
-                clause = String(clause[clause.index(after: closeIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+        var matched: [ConfirmedUsageSpan] = []
+        for span in clauseSpans(in: text) {
+            let clause = span.text
             guard !clause.isEmpty, !clauseStartBlockers.contains(where: { clause.hasPrefix($0) }) else { continue }
 
             let nsClause = clause as NSString
@@ -746,29 +851,64 @@ public enum EvidenceGuard {
                     || suffixBlockers.contains(where: { suffix.hasPrefix($0) }) {
                     continue
                 }
-                matched.append(clause)
+                let utf16Start = text.utf16.index(span.range.lowerBound, offsetBy: match.range.location)
+                let utf16End = text.utf16.index(utf16Start, offsetBy: match.range.length)
+                let verbRange = (utf16Start.samePosition(in: text) ?? span.range.lowerBound)..<(utf16End.samePosition(in: text) ?? span.range.upperBound)
+                let verbText = String(clause[range])
+                if verbText.hasPrefix("另"), !verbText.hasPrefix("另已"),
+                   matched.isEmpty || dateTimeCue(in: prefix) == nil || !hasTransactionQuantity(in: suffix) { continue }
+                let verbCore = ["核销", "扣减", "扣除", "使用", "消耗"].first { verbText.contains($0) } ?? verbText
+                matched.append(ConfirmedUsageSpan(text: clause, range: span.range, verbRange: verbRange, verbCore: verbCore))
                 break
             }
         }
         return matched
     }
 
-    private static func confirmedBalanceClauses(in text: String) -> [String] {
-        let clauseSeparators = CharacterSet(charactersIn: "，,。；;！!？?\n\r")
+    private static func confirmedUsageClauses(in text: String) -> [String] {
+        confirmedUsageClauseSpans(in: text).map(\.text)
+    }
+
+    private static func confirmedBalanceClauseSpans(in text: String) -> [ClauseSpan] {
         let cues = ["剩余", "余额", "还剩", "可用", "remaining", "balance"]
         let blockers = ["加赠", "限时", "优惠", "活动", "赠送", "下月", "预计"]
-        return text.components(separatedBy: clauseSeparators).compactMap { raw in
-            var clause = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            while clause.hasPrefix("【"), let closeIdx = clause.firstIndex(of: "】") {
-                clause = String(clause[clause.index(after: closeIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+        return clauseSpans(in: text).filter { span in
+            let clause = span.text
             let lowered = clause.lowercased()
-            guard !clause.isEmpty,
-                  !["如", "若", "将", "可", "请"].contains(where: { clause.hasPrefix($0) }),
-                  !blockers.contains(where: { lowered.contains($0) }),
-                  cues.contains(where: { lowered.contains($0) }) else { return nil }
-            return clause
+            return !clause.isEmpty
+                && !["如", "若", "将", "可", "请"].contains(where: { clause.hasPrefix($0) })
+                && !blockers.contains(where: { lowered.contains($0) })
+                && cues.contains(where: { lowered.contains($0) })
         }
+    }
+
+    private static func confirmedBalanceClauses(in text: String) -> [String] {
+        confirmedBalanceClauseSpans(in: text).map(\.text)
+    }
+
+    private static func hasTransactionQuantity(in clause: String) -> Bool {
+        let stripped = clause.replacing(
+            /(?:剩余|还剩|余额|可用|限(?:用|享|次)?|最多|上限|共计?|累计|总计)\s*[0-9一二两三四五六七八九十]+(?:\.[0-9]+)?\s*[次点]/,
+            with: ""
+        )
+        return stripped.firstMatch(of: /[0-9一二两三四五六七八九十]+(?:\.[0-9]+)?\s*[次点]/) != nil
+    }
+
+    private static func hasBalanceQuantity(in clause: String) -> Bool {
+        let lowered = clause.lowercased()
+        return lowered.firstMatch(of: /[0-9一二两三四五六七八九十]+(?:\.[0-9]+)?\s*[次点]/) != nil
+            || lowered.firstMatch(of: /(?:剩余|还剩|余额|可用|remaining|balance)\s*[:：]?\s*[0-9]+(?:\.[0-9]+)?/) != nil
+    }
+
+    private static func dateTimeCue(in clause: String) -> String? {
+        clause.firstMatch(
+            of: #/(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}月\d{1,2}[日号]?|\d{1,2}/\d{1,2}|(?:周|星期)[一二三四五六日天]|上午|下午|中午|晚上|今日|今天|昨日|昨天|前天)/#
+        ).map { String($0.output) }
+    }
+
+    private static func cardTailCue(in clause: String) -> String? {
+        guard let match = clause.firstMatch(of: /(?:尾号|卡号?\*?)\s*([0-9]{4})/) else { return nil }
+        return String(match.1)
     }
 
     private static func hasConfirmedUsageEvidence(in text: String) -> Bool {

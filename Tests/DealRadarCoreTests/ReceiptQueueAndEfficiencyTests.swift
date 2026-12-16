@@ -122,7 +122,7 @@ struct ReceiptQueueAndEfficiencyTests {
             try sources.receipts.dismissCampaignFact(sourceId: src.id, pending: forged)
         }
         let misrouted = PendingFactItem(id: pendingReceipt.id, fact: fact, candidateEntitlementIds: ["pool-a"])
-        #expect(throws: ReceiptConfirmationError.unsupportedFactCategory(.enrollment)) {
+        #expect(throws: ReceiptConfirmationError.unsupportedFactCategory(.usage)) {
             try sources.receipts.dismissCampaignFact(sourceId: src.id, pending: misrouted)
         }
 
@@ -467,5 +467,272 @@ struct ReceiptQueueAndEfficiencyTests {
                 == .alreadyHandled(entitlementId: "cmb-1", isTombstoned: false)
         )
         #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "cmb-2")).logs)?.minorUnits == 500)
+    }
+
+    // MARK: - #5: Paraphrased Single Usage with Balance/Limit Trailing Clause vs Distinct Dated Uses
+
+    @Test("#5: Single usage paraphrased across clauses with trailing balance or limit never double-debits, while distinct dated uses still debit twice")
+    func testParaphrasedUsageWithTrailingBalanceOrLimitVsDistinctDates() throws {
+        let bank = "招商银行"
+        let now = "2026-12-10T00:00:00Z"
+
+        // 1. Paraphrased single usage followed by balance or monthly limit must stay 1 debit (6 -> 5).
+        let a = "贵宾厅核销成功"
+        let b = "本次已使用1次"
+        for trailing in ["。", "，剩余5次。", "，本月限3次。"] {
+            for secondQuote in [a, b] {
+                let db = try DatabaseContainer(inMemory: true)
+                let wallet = WalletRepository(container: db)
+                let sources = SourceRepository(container: db)
+                _ = try wallet.grantEntitlements([makePool(id: "lounge", title: "贵宾厅", grantMinorUnits: 600)])
+                let msg = try sources.captureSource(makeSource(id: "src", text: "【\(bank)】\(a)，\(b)\(trailing)", receivedAt: now))
+
+                let first = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: "贵宾服务使用记录", amount: 1, unit: .count, evidenceQuote: a)
+                let second = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: "贵宾服务使用记录", amount: 1, unit: .count, evidenceQuote: secondQuote)
+
+                try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+                _ = try sources.commitFacts([.init(fact: first)], source: msg, now: now)
+                try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+                _ = try sources.commitFacts([.init(fact: second)], source: msg, now: now)
+
+                let pool = try #require(try wallet.fetchEntitlement(id: "lounge"))
+                #expect(BalanceCalculator.remainingBalance(from: pool.logs)?.minorUnits == 500, "Failed for trailing=\(trailing) secondQuote=\(secondQuote)")
+                #expect(try sources.receiptFacts(for: .source(msg.id)).count == 1)
+            }
+        }
+
+        // 2. Same verb paraphrased with "本次" + trailing balance still stays 1 debit (6 -> 5).
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sources = SourceRepository(container: db)
+            _ = try wallet.grantEntitlements([makePool(id: "lounge", title: "贵宾厅", grantMinorUnits: 600)])
+            let q1 = "贵宾厅核销成功"
+            let q2 = "本次已核销1次"
+            let msg = try sources.captureSource(makeSource(id: "src-same-verb", text: "【\(bank)】\(q1)，\(q2)，剩余5次。", receivedAt: now))
+
+            try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+            _ = try sources.commitFacts([.init(fact: FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: q1, amount: 1, unit: .count, evidenceQuote: q1))], source: msg, now: now)
+            try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+            _ = try sources.commitFacts([.init(fact: FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: q2, amount: 1, unit: .count, evidenceQuote: q2))], source: msg, now: now)
+
+            let pool = try #require(try wallet.fetchEntitlement(id: "lounge"))
+            #expect(BalanceCalculator.remainingBalance(from: pool.logs)?.minorUnits == 500)
+            #expect(try sources.receiptFacts(for: .source(msg.id)).count == 1)
+        }
+
+        // 3. Two genuine uses on different dates with trailing balance must BOTH debit (6 -> 4) and stay idempotent on replay.
+        for rawPair in [
+            ("12月10日贵宾厅已核销1次", "12月11日贵宾厅已使用1次", "，剩余4次。"),
+            ("12月10日贵宾厅核销成功", "12月11日贵宾厅已使用1次", "。"),
+            ("贵宾厅核销成功", "下午另核销1次贵宾厅", "。"),
+        ] {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sources = SourceRepository(container: db)
+            _ = try wallet.grantEntitlements([makePool(id: "lounge", title: "贵宾厅", grantMinorUnits: 600)])
+            let msg = try sources.captureSource(makeSource(id: "src-dates", text: "【\(bank)】\(rawPair.0)，\(rawPair.1)\(rawPair.2)", receivedAt: now))
+            let f1 = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: rawPair.0, amount: 1, unit: .count, evidenceQuote: rawPair.0)
+            let f2 = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: rawPair.1, amount: 1, unit: .count, evidenceQuote: rawPair.1)
+
+            try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+            _ = try sources.commitFacts([.init(fact: f1), .init(fact: f2)], source: msg, now: now)
+            try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+            _ = try sources.commitFacts([.init(fact: f2), .init(fact: f1)], source: msg, now: now)
+
+            let pool = try #require(try wallet.fetchEntitlement(id: "lounge"))
+            #expect(BalanceCalculator.remainingBalance(from: pool.logs)?.minorUnits == 400)
+            #expect(try sources.receiptFacts(for: .source(msg.id)).count == 2)
+        }
+    }
+
+    // MARK: - #11: Candidate Refresh on Load / Rebind / Replay Without Auto-Charging
+
+    @Test("#11: Rebinding a card refreshes pending pool candidates on load, planner, and replay without auto-charging")
+    func testRebindingCardRefreshesPendingPoolCandidatesWithoutAutoCharging() throws {
+        let bank = "招商银行"
+        let now = "2026-12-10T00:00:00Z"
+        let nowDate = try #require(ISO8601Timestamp.date(from: now))
+        let shanghaiTZ = TimeZone(identifier: "Asia/Shanghai")!
+
+        let db = try DatabaseContainer(inMemory: true)
+        let wallet = WalletRepository(container: db)
+        let sources = SourceRepository(container: db)
+
+        for id in ["3333", "4444"] {
+            _ = try wallet.saveHolding(HoldingRecord(id: id, kind: .card, institution: bank, name: id, last4: id))
+        }
+        for title in ["贵宾厅", "机场专车"] {
+            var pool = makePool(id: title, title: title, grantMinorUnits: 600)
+            pool.linkedHoldingIds = ["3333"]
+            _ = try wallet.grantEntitlements([pool])
+        }
+
+        let msg = try sources.captureSource(makeSource(id: "src-rebind", text: "【\(bank)】尾号3333已核销1次权益", receivedAt: now))
+        let fact = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: "贵宾服务使用记录", amount: 1, unit: .count, cardLast4: "3333")
+        try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+        _ = try sources.commitFacts([.init(fact: fact)], source: msg, now: now)
+
+        let initialPending = try #require(try sources.fetchSourcesWithPendingFacts().first?.pendingFacts.first)
+        #expect(initialPending.candidateEntitlementIds == ["机场专车", "贵宾厅"])
+
+        // Unbind card 3333 from BOTH pools: load queries and planner immediately reflect 0 eligible candidates.
+        for title in ["贵宾厅", "机场专车"] {
+            _ = try wallet.setHoldingLink(entitlementId: title, holdingId: "3333", linked: false)
+        }
+        #expect(try sources.receipts.fetchPendingEntitlementReceipts().first?.candidateEntitlementIds == [])
+        #expect(try sources.fetchSourcesWithPendingFacts().first?.pendingFacts.first?.candidateEntitlementIds == [])
+        let emptyPlan = PendingActionPlanner.plan(
+            offers: [], participations: [],
+            entitlements: try wallet.fetchActiveEntitlements(),
+            sourcesWithPendingFacts: try sources.fetchSourcesWithPendingFacts(),
+            holdings: try wallet.fetchHoldings(activeOnly: true),
+            device: .mac, now: nowDate, localTimeZone: shanghaiTZ
+        )
+        #expect(emptyPlan.badgeCount == 0)
+
+        // Clicking an ineligible pool is rejected and persists empty candidates.
+        #expect(throws: ReceiptConfirmationError.rejectedByEvidenceGuard("no_matching_allowance_pool")) {
+            try sources.receipts.confirmEntitlementReceipt(sourceId: msg.id, pendingFactId: initialPending.id, targetEntitlementId: "贵宾厅")
+        }
+
+        // Rebind card 3333 to 机场专车 ONLY: load queries and planner immediately show ["机场专车"] without replay or auto-debit.
+        _ = try wallet.setHoldingLink(entitlementId: "机场专车", holdingId: "3333", linked: true)
+        #expect(try sources.receipts.fetchPendingEntitlementReceipts().first?.candidateEntitlementIds == ["机场专车"])
+        #expect(try sources.fetchSourcesWithPendingFacts().first?.pendingFacts.first?.candidateEntitlementIds == ["机场专车"])
+        let reopenedPlan = PendingActionPlanner.plan(
+            offers: [], participations: [],
+            entitlements: try wallet.fetchActiveEntitlements(),
+            sourcesWithPendingFacts: try sources.fetchSourcesWithPendingFacts(),
+            holdings: try wallet.fetchHoldings(activeOnly: true),
+            device: .mac, now: nowDate, localTimeZone: shanghaiTZ
+        )
+        #expect(reopenedPlan.badgeCount == 1)
+        #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "机场专车")).logs)?.minorUnits == 600)
+
+        // Even after replaying the same source, it refreshes candidates and stays pending (never auto-debits after manual review).
+        try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+        let replay = try sources.commitFacts([.init(fact: fact)], source: msg, now: now)
+        #expect(replay.applied == 0 && replay.queued == 1)
+        #expect(try sources.receiptFacts(for: .source(msg.id)).first?.review.candidateEntitlementIds == ["机场专车"])
+        #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "机场专车")).logs)?.minorUnits == 600)
+
+        // Manual confirm onto 机场专车 now succeeds cleanly.
+        let confirmed = try sources.receipts.confirmEntitlementReceipt(
+            sourceId: msg.id, pendingFactId: initialPending.id, targetEntitlementId: "机场专车"
+        )
+        #expect(confirmed.remainingBalance?.minorUnits == 500)
+        #expect(try sources.receipts.fetchPendingEntitlementReceipts().isEmpty)
+        #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "贵宾厅")).logs)?.minorUnits == 600)
+    }
+
+    // MARK: - #12: Per-Action Clause Scoping for Multi-Pool Receipts (Usage, Card, Balance, Late Quotes)
+
+    @Test("#12: Multi-action blocks narrow service and card scope per located clause, including generic quotes, late replay, and balance checkpoints")
+    func testMultiActionBlockNarrowsServiceAndCardPerClause() throws {
+        let bank = "招商银行"
+        let now = "2026-12-10T00:00:00Z"
+        let a = "周五贵宾厅已核销1次"
+        let b = "周六机场专车已核销1次"
+
+        // 1. Two distinct actions with verbatim quotes and nil campaignName auto-debit their respective pools.
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sources = SourceRepository(container: db)
+            _ = try wallet.grantEntitlements([
+                makePool(id: "贵宾厅", title: "贵宾厅", grantMinorUnits: 600),
+                makePool(id: "机场专车", title: "机场专车", grantMinorUnits: 600),
+            ])
+            let msg = try sources.captureSource(makeSource(id: "src-two-generic", text: "【\(bank)】\(a)；\(b)", receivedAt: now))
+            let fA = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: "贵宾服务使用记录", amount: 1, unit: .count, evidenceQuote: a)
+            let fB = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: "贵宾服务使用记录", amount: 1, unit: .count, evidenceQuote: b)
+            try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+            _ = try sources.commitFacts([.init(fact: fA), .init(fact: fB)], source: msg, now: now)
+
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "贵宾厅")).logs)?.minorUnits == 500)
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "机场专车")).logs)?.minorUnits == 500)
+            #expect(try sources.receiptFacts(for: .source(msg.id)).count == 2)
+            #expect(try sources.receipts.fetchPendingEntitlementReceipts().isEmpty)
+        }
+
+        // 2. Late replay after an initial vague pending fact resolves both pools symmetrically in either order.
+        for reversed in [false, true] {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sources = SourceRepository(container: db)
+            _ = try wallet.grantEntitlements([
+                makePool(id: "贵宾厅", title: "贵宾厅", grantMinorUnits: 600),
+                makePool(id: "机场专车", title: "机场专车", grantMinorUnits: 600),
+            ])
+            let msg = try sources.captureSource(makeSource(id: "src-two-late-\(reversed)", text: "【\(bank)】\(a)；\(b)", receivedAt: now))
+            let vague = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: "贵宾服务使用记录", amount: 1, unit: .count)
+            try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+            _ = try sources.commitFacts([.init(fact: vague)], source: msg, now: now)
+            #expect(try sources.receipts.fetchPendingEntitlementReceipts().count == 1)
+
+            let fA = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, campaignName: "贵宾厅", summary: a, amount: 1, unit: .count, evidenceQuote: a)
+            let fB = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, campaignName: "机场专车", summary: b, amount: 1, unit: .count, evidenceQuote: b)
+            let secondBatch = reversed ? [fB, fA] : [fA, fB]
+            try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+            _ = try sources.commitFacts(secondBatch.map { .init(fact: $0) }, source: msg, now: now)
+
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "贵宾厅")).logs)?.minorUnits == 500)
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "机场专车")).logs)?.minorUnits == 500)
+            #expect(try sources.receiptFacts(for: .source(msg.id)).count == 2)
+            #expect(try sources.receipts.fetchPendingEntitlementReceipts().isEmpty)
+
+            // Replaying the accurate batch or vague summary again must never double-debit.
+            try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+            _ = try sources.commitFacts([.init(fact: fA), .init(fact: fB), .init(fact: vague)], source: msg, now: now)
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "贵宾厅")).logs)?.minorUnits == 500)
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "机场专车")).logs)?.minorUnits == 500)
+        }
+
+        // 3. Two pools differentiated only by cardLast4 inside each located clause (cardLast4 omitted on FactReadItem).
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sources = SourceRepository(container: db)
+            _ = try wallet.saveHolding(HoldingRecord(id: "h-1111", kind: .card, institution: bank, name: "经典白", last4: "1111"))
+            _ = try wallet.saveHolding(HoldingRecord(id: "h-2222", kind: .card, institution: bank, name: "钻石卡", last4: "2222"))
+            var p1 = makePool(id: "pool-1111", title: "贵宾权益", grantMinorUnits: 600); p1.linkedHoldingIds = ["h-1111"]
+            var p2 = makePool(id: "pool-2222", title: "贵宾权益", grantMinorUnits: 600); p2.linkedHoldingIds = ["h-2222"]
+            _ = try wallet.grantEntitlements([p1, p2])
+
+            let c1 = "尾号1111已核销1次权益"
+            let c2 = "尾号2222已核销1次权益"
+            let msg = try sources.captureSource(makeSource(id: "src-two-cards", text: "【\(bank)】\(c1)；\(c2)", receivedAt: now))
+            let f1 = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: "权益核销", amount: 1, unit: .count, evidenceQuote: c1)
+            let f2 = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: "权益核销", amount: 1, unit: .count, evidenceQuote: c2)
+            try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+            _ = try sources.commitFacts([.init(fact: f1), .init(fact: f2)], source: msg, now: now)
+
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "pool-1111")).logs)?.minorUnits == 500)
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "pool-2222")).logs)?.minorUnits == 500)
+            #expect(try sources.receipts.fetchPendingEntitlementReceipts().isEmpty)
+        }
+
+        // 4. Two balance checkpoints in one block with verbatim quotes and nil campaignName update their respective pools.
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sources = SourceRepository(container: db)
+            _ = try wallet.grantEntitlements([
+                makePool(id: "贵宾厅", title: "贵宾厅", grantMinorUnits: 600),
+                makePool(id: "机场专车", title: "机场专车", grantMinorUnits: 600),
+            ])
+            let b1 = "贵宾厅剩余3次"
+            let b2 = "机场专车剩余2次"
+            let msg = try sources.captureSource(makeSource(id: "src-two-bal", text: "【\(bank)】\(b1)；\(b2)", receivedAt: now))
+            let f1 = FactReadItem(src: "B1", category: .balanceCheckpoint, polarity: .confirmed, issuer: bank, summary: "余额更新", amount: 3, unit: .count, evidenceQuote: b1)
+            let f2 = FactReadItem(src: "B1", category: .balanceCheckpoint, polarity: .confirmed, issuer: bank, summary: "余额更新", amount: 2, unit: .count, evidenceQuote: b2)
+            try sources.markSourceLaneStatus(sourceId: msg.id, factStatus: .pending)
+            _ = try sources.commitFacts([.init(fact: f1), .init(fact: f2)], source: msg, now: now)
+
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "贵宾厅")).logs)?.minorUnits == 300)
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "机场专车")).logs)?.minorUnits == 200)
+            #expect(try sources.receipts.fetchPendingEntitlementReceipts().isEmpty)
+        }
     }
 }

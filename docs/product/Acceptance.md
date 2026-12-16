@@ -170,6 +170,12 @@ Keep verification practical for a personal project, separating deterministic log
 | **AI eval fixtures** | Local `Qwen3.5-4B-8bit` runs against `EvalFixtures/ai_pipeline/` (P0 Discover/Fact, Match reorder stability, Vision-verified posters, `LinkSafetyCodec`) verifying 0 safety violations and 0 wrong primary QR actions. |
 | **Device smoke checks** | End-to-end macOS (`DealRadar`) and iOS (`DealRadarIOS` linking `DealRadarCore` only) builds, live scan responsiveness under backfill, three-space navigation and pending-action summary, notifications and real-device CloudKit sync/outage checks. |
 
+### Evidence and intent regression gates
+
+- Compare initial, partial and repeated observations: shared wording for two months, separately dated equal vouchers, corrected invalid periods, weaker card evidence, a delivered code after campaign removal, and a usage statement next to its remaining balance. Check the actual stored effects, not just the displayed count.
+- Consume one of two anonymous units before either code appears. Reverse the code order. Expect one remaining, no redeemable code before pairing, no extra Mac task and unchanged expiries. Confirm in Wallet detail and reject a stale second choice.
+- Replay parent and child records in both orders, including a stop followed by recovery; merge conflicting tracking preferences, remove a previously linked card, and split a supported eligibility alternative. Compare both replicas after echo. Do not infer a signup cycle from promotion cadence or complete a business action from an unbound memo.
+
 ### Supported pipelines vs. unfinished implementation
 
 Record each gate against the current codebase state rather than assuming end-to-end readiness:

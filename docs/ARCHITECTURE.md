@@ -150,6 +150,10 @@ Receipt identity is independent of campaign assignment and posting. A confirmed 
 
 Progress supplementation and peer merge preserve known amounts and cutoff dates for the same official posting, while retaining tombstones. All receipt periods pass the same validity check whether proposed or entered manually. A correction to automatic attribution must not issue a second enrollment or reverse an explicit user choice. The Mac action badge is the kernel count; non-actionable progress reviews remain browsable without contributing to that count.
 
+Use one matching policy for the first read and supplementation. Index exact identities and codes within a batch, then compare verified action scope. One verb may cover two periods; one use may be described twice next to a balance. Treat interchangeable units as a count only while assignments have identical consequences. Keep unresolved code pairing on the affected vouchers, never in the redeemable code field. An explicit pairing preserves usage and shares a tie-break across its units on replicas.
+
+The local review payload identifies which scope dimensions were chosen; candidate lists do not establish authority. Recompute eligibility from current records. An inbound partial replica is not a command: it must not create a new stop, widen a limited pool, or turn link cleanup into a newer scope choice. Persist genuine decisions and their causal context, not a second history or an independent schedule state machine.
+
 ### 3.1 Core Value Types
 
 ```swift
@@ -480,6 +484,7 @@ public struct FitEvaluation: Equatable, Sendable {
 /// Stored in `offers.planning_json` (pre-filled on reminder opt-in -> merges by `user_field_ts_json["planning_json"]`).
 public struct OfferPlanningRules: Codable, Hashable, Sendable {
     public var enrollmentMode: EnrollmentMode? // .manual | .auto | .none | .unknown
+    public var enrollmentCycle: EnrollmentCycle? // Verified signup frequency; never inferred from reward quota
     public var additionalEnrollmentDeadlines: [String]? // Explicit additional windows; no speculative recurrence
     public var enrollmentDeadline: String?     // ISO civil date ("YYYY-MM-DD") or UTC instant (preserve date-only vs. timed!)
     public var paymentChannel: String?         // e.g. "BoC Pay 扫码支付"
