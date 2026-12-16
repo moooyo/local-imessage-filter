@@ -61,14 +61,14 @@ const groups = [
 const images = Object.fromEntries(
   Object.keys(issuers)
     .filter((k) => k !== "alipayhk")
-    .map((k) => [k, `../../Sources/DealRadarCore/Resources/IssuerLogos/${k}.png`]),
+    .map((k) => [k, `assets/logos/${k}.png`]),
 );
-const poster = "../../EvalFixtures/ai_pipeline/posters/p1_vis_single_offer_enroll_qr_01.png";
+const poster = "assets/poster.png";
 const qr = "sample-code.png";
 const logo = (k) =>
   images[k]
     ? `<img alt="" class="logo" src="${images[k]}">`
-    : `<span class="fallback">${icon(k === "alipayhk" ? "globe" : "note", 20)}</span>`;
+    : `<span class="fallback">${icon(k === "alipayhk" ? "globe" : k === "other" ? "layers" : "note", 18)}</span>`;
 const aliases = {
   cmb: "招行 zhaohang 招商",
   ccb: "建行 jianhang",
@@ -332,7 +332,7 @@ const offers = {
     reward: "每笔合资格交易返 ¥20 刷卡金。",
     term: "12/01–12/31",
     entry: "查看活动海报",
-    source: "活动海报 · 合成示例",
+    source: "活动海报",
     quote: "每周五中石化加油满200返20元，每月最高返60元。",
     manual: true,
   },
@@ -437,7 +437,7 @@ offers.winterFlight = {
   reward: "按实际飞行里程加赠 50%，每人最高 3,000 里。",
   term: "12/18–12/28 登记",
   entry: "打开登记页",
-  source: "官方活动页 · 示例",
+  source: "官方活动页",
   quote: "12 月 18 日至 28 日登记后，次年 1 月搭乘北京出发的指定航班，按飞行里程加赠 50%，最高 3,000 里。",
   manual: true,
 };
@@ -638,6 +638,13 @@ const initial = () => ({
     },
   },
 });
+const emptyAiDraft = () => ({
+  text: "",
+  image: "",
+  imageName: "",
+  sampleKind: "",
+  result: null,
+});
 const session = () => ({
   space: 0,
   org: "",
@@ -656,7 +663,6 @@ const session = () => ({
   airFromPeek: false,
   airEvent: "",
   panels: [],
-  term: "",
   articleScroll: 0,
   wallet: 0,
   status: 0,
@@ -668,7 +674,7 @@ const session = () => ({
   sheet: "",
   target: "",
   query: "",
-  global: false,
+  globalSearch: false,
   expanded: false,
   warning: true,
   scroll: 0,
@@ -681,6 +687,7 @@ const session = () => ({
   consumedEdit: "",
   exportFormat: 0,
   trashPicked: [],
+  aiDraft: emptyAiDraft(),
 });
 let db = initial(),
   mac = session(),

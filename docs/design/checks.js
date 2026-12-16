@@ -191,10 +191,10 @@ m("close", "space:2", "select:unpaired:manual", "walletItemMenu:unpaired", "dele
 m("more", "trash", "purgeConfirm:benefit:unpaired", "purgeYes");
 assert(db.purgedBenefits.includes("unpaired") && !db.trashBenefits.includes("unpaired"), "early purge removes from trash");
 
-// Honest importOffer when cinema is in trash
+// Honest AI poster recognition when cinema is in trash
 reset("arrival");
-m("arrive", "offerMenu:cinema", "delete:cinema", "deleteYes", "import", "importOffer");
-assert(text().includes("已在回收站中") && target("trash"), "importOffer honestly reports trashed cinema");
+m("arrive", "offerMenu:cinema", "delete:cinema", "deleteYes", "import", "aiSample:poster");
+assert(mac.sheet === "aiRecognize" && text().includes("已在回收站中") && target("trash"), "AI poster recognition honestly reports trashed cinema");
 m("close");
 
 // Stopping tracking preserves unsettled prior award & shared transfer row highlights only one owner
@@ -262,7 +262,7 @@ reset();
 const sec4 = pending().filter((r) => r[0] === 3);
 assert(sec4.length === 1 && sec4[0][2].includes("出行达标礼"), "Pending 4th section shows active progress only");
 
-// M4=A: Inline toolbar search, 4-dim filter, and Global search parity (龙腾, notes, quote)
+// M4=A: Inline toolbar search, 4-dim filter, and in-place Global search toggle (no modal!)
 reset();
 enter("inlineSearch", "门店名单");
 assert(discoverList(mac).includes("market"), "inline search indexes personal notes");
@@ -270,19 +270,68 @@ m("clearQ");
 m("space:2");
 enter("inlineSearch", "龙腾");
 assert(walletList(mac).some((x) => x.id === "pool"), "local wallet search indexes 龙腾");
-m("clearQ", "search:global");
-enter("q", "龙腾");
-assert(target("direct:2:pool"), "global search parity indexes 龙腾");
-enter("q", "仅限堂食");
-// dining quote has "每周末限一次"
-enter("q", "每周末限一次");
-assert(target("direct:0:dining"), "global search indexes x.quote");
-m("close", "space:0", "filters");
+m("clearQ", "toggleGlobal");
+assert(!mac.sheet && mac.globalSearch, "toggleGlobal activates in-place Global search without opening a modal");
+assert(find(".searchField.global") && find('.globalPill.on[aria-pressed="true"]'), "Global pill and searchField highlight active");
+assert(find(".globalSearchBar") && text(".globalSearchBar").includes("全局搜索"), "in-place Global search header bar rendered");
+enter("inlineSearch", "博物馆");
+assert(target("direct:0:remote"), "in-place Global search finds unlinked offer 城市艺术周");
+m("direct:0:remote");
+assert(!mac.globalSearch && mac.selected === "remote" && target("back")?.getAttribute("aria-label")?.includes("全局搜索"), "opening result exits Global and preserves back to Global");
+m("back");
+assert(mac.globalSearch && mac.query === "博物馆", "back restores in-place Global search state");
+enter("inlineSearch", "龙腾");
+assert(target("direct:2:pool"), "in-place Global search parity indexes 龙腾");
+enter("inlineSearch", "每周末限一次");
+assert(target("direct:0:dining"), "in-place Global search indexes x.quote");
+m("exitGlobal", "clearQ", "space:0", "filters");
 assert(text().includes("资格") && text().includes("机构") && text().includes("类别") && text().includes("仅看收藏"), "4-dim filter sheet");
 assert(!text().includes("发布时间") && !text().includes("匹配卡片"), "extra filter dimensions removed");
 m("toggleFavFilter");
 assert(mac.scope === 1, "仅看收藏 filter syncs with Favorites scope");
 m("resetFacets", "close");
+
+// Unified "+" New menu with AI 识别 + custom text / poster / card screenshot AI pipeline + clean copy
+reset();
+m("add");
+assert(target("aiRecognize"), "+ New menu includes AI 识别");
+assert(!text().includes("手动填写不触发材料识别"), "removed redundant manual-entry disclaimer");
+m("aiRecognize");
+assert(mac.sheet === "aiRecognize" && find("#aiText") && find("#aiFile"), "AI Recognize sheet renders text & file inputs");
+enter("aiText", "招行经典白金卡 12/28 截止 餐饮满 150 减 30");
+m("runAI");
+assert(
+  text(".aiPipeline").includes("JointGate") &&
+    text(".aiPipeline").includes("Qwen3.5-4B-8bit") &&
+    text(".aiPipeline").includes("Match"),
+  "AI pipeline renders all 3 steps",
+);
+assert(find("#aiOutIssuer").value === "cmb", "AI pipeline detects issuer cmb from 招行");
+assert(find("#aiOutValue").value.includes("150") && find("#aiOutValue").value.includes("30"), "AI pipeline extracts benefit amount");
+assert(find("#aiOutCond").value.includes("12/28"), "AI pipeline extracts deadline 12/28");
+m("commitAI");
+assert(
+  !mac.sheet &&
+    mac.space === 0 &&
+    offers[mac.selected]?.source === "AI 识别" &&
+    offers[mac.selected]?.bank === "cmb",
+  "commitAI creates parsed offer in Discovery",
+);
+const aiOfferKey = mac.selected;
+m("undo");
+assert(!db.order.includes(aiOfferKey), "undo reverts AI-created offer");
+
+// AI poster sample & card screenshot sample
+m("add", "aiRecognize", "aiSample:poster");
+assert(find(".aiImgPreview img") && text(".aiPipeline").includes("Vision / Discover"), "poster sample shows image preview and Vision step");
+m("commitAI");
+assert(mac.space === 0 && mac.selected === "cinema" && db.order.includes("cinema"), "poster sample commits cinema offer");
+m("import", "aiSample:card");
+assert(find(".aiImgPreview img") && find("#aiOutTail").value === "7419", "card screenshot sample parses card preview and last4");
+m("commitAI");
+assert(mac.space === 2 && Object.values(db.cards).some((c) => c[2] === "7419"), "card screenshot commits new card to Wallet");
+m("undo");
+assert(!Object.values(db.cards).some((c) => c[2] === "7419"), "undo reverts AI-imported card");
 
 // M5=A: Favorites hides expired (autumn) while retaining favorited ineligible (apply)
 reset();
@@ -312,9 +361,9 @@ assert(mac.space === 0, "⌘1 switches to Discovery");
 key(",", { metaKey: true });
 assert(mac.sheet === "settings", "⌘, opens Settings");
 key("K", { metaKey: true });
-assert(mac.sheet === "search" && mac.global, "⌘K (uppercase) closes Settings and opens Global search");
+assert(!mac.sheet && mac.globalSearch && document.activeElement === find("#inlineSearch"), "⌘K closes Settings and activates in-place Global search");
 key("Escape");
-assert(!mac.sheet, "Esc closes search");
+assert(!mac.globalSearch, "Esc exits in-place Global search");
 m("select:dining", "save:dining");
 assert(!db.favorites.includes("dining"), "dining unfavorited");
 key("z", { metaKey: true });

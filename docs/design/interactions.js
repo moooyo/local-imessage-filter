@@ -20,7 +20,7 @@ function go(d, n, id = "", org = "", part = "") {
   dismissNotice();
   const last = {
     ...d,
-    sheet: d.sheet === "search" ? "search" : "",
+    sheet: "",
     panels: [],
     articleScroll: $(".article", rootFor())?.scrollTop || 0,
   };
@@ -201,7 +201,7 @@ function create(d, id) {
         });
       } else db.cards[key] = [issuer, title, tail, +id === 3 ? "银行卡" : "会员账户", "未填写"];
     },
-    "已保存示例",
+    "已保存",
     () => {
       if (+id <= 2) go(d, +id, key);
       else {
@@ -218,29 +218,340 @@ function create(d, id) {
   }
 }
 issuers.manual = "个人记录";
+
+const sampleCardImage =
+  "data:image/svg+xml;charset=utf-8," +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="190" viewBox="0 0 320 190">` +
+      `<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#1f3b6e"/><stop offset="100%" stop-color="#0d1b36"/></linearGradient></defs>` +
+      `<rect width="320" height="190" rx="16" fill="url(#g)"/>` +
+      `<text x="24" y="42" fill="#ffffff" font-family="-apple-system,PingFang SC,sans-serif" font-size="16" font-weight="600">招商银行 · 信用卡</text>` +
+      `<text x="24" y="72" fill="#9fc2ff" font-family="-apple-system,PingFang SC,sans-serif" font-size="13">自由人生白金卡 · 银联主卡</text>` +
+      `<text x="24" y="138" fill="#ffffff" font-family="ui-monospace,Menlo,monospace" font-size="20" letter-spacing="2">6225  ****  ****  7419</text>` +
+      `<text x="24" y="166" fill="#9fc2ff" font-family="-apple-system,PingFang SC,sans-serif" font-size="11">已核卡 · 有效期 08/30</text>` +
+      `</svg>`,
+  );
+
+function detectIssuer(raw) {
+  const lower = (raw || "").toLowerCase();
+  for (const [k, name] of Object.entries(issuers)) {
+    if (k === "other" || k === "manual") continue;
+    if (lower.includes(name.toLowerCase()) || lower.includes(k)) return k;
+    const als = (aliases[k] || "").toLowerCase().split(/\s+/).filter(Boolean);
+    if (als.some((token) => lower.includes(token))) return k;
+  }
+  return "manual";
+}
+
+function runAIPipeline(ai) {
+  const raw = (ai.text || "").trim();
+  const hasImg = Boolean(ai.image);
+  const steps = [
+    "JointGate · d3-flash-oQ4e",
+    `${hasImg ? "Vision / Discover" : "Discover / Extract"} · Qwen3.5-4B-8bit`,
+    "Match · 查重与归属",
+  ];
+  const looksOffer = /(满\s*[¥￥]?\d+|减\s*[¥￥]?\d+|返\s*[¥￥]?\d+|里程|积分|立减|半价|折|券|抢购|报名|达标|观影|电影票|加油|餐饮)/.test(
+    raw,
+  );
+  const looksCard =
+    ai.sampleKind === "card" ||
+    (!looksOffer && /(尾号|卡号|主卡|副卡|信用卡|白金卡|金卡|核卡)/.test(raw)) ||
+    (hasImg && !raw && /card|卡/i.test(ai.imageName || ""));
+
+  if (looksCard) {
+    let bank = detectIssuer(raw);
+    if (bank === "manual") bank = "cmb";
+    const nameMatch = raw.match(
+      /([一-龥A-Za-z0-9]{2,12}(?:白金卡|钻石卡|无限卡|金卡|普卡|联名卡|汽车卡|信用卡))/,
+    );
+    const cardName = nameMatch
+      ? nameMatch[1].replace(/^(?:招商银行|招行|建设银行|建行|交通银行|交行|工商银行|工行)/, "") || nameMatch[1]
+      : "自由人生白金卡";
+    const tailMatch = raw.match(/(?:尾号|卡号|\*{4})\s*[:：]?\s*(\d{4})/) || raw.match(/\b(\d{4})\b/);
+    const tail = tailMatch ? tailMatch[1] : ai.sampleKind === "card" ? "7419" : "";
+    const cardType = /visa/i.test(raw)
+      ? "Visa · 主卡"
+      : /master/i.test(raw)
+        ? "Mastercard · 主卡"
+        : raw.includes("副卡")
+          ? "银联 · 副卡"
+          : "银联 · 主卡";
+    const existingCard =
+      Object.keys(db.cards).find((k) => db.cards[k][0] === bank && db.cards[k][1] === cardName) || "";
+    return {
+      kind: "card",
+      bank,
+      cardName,
+      tail,
+      cardType,
+      existingCard,
+      steps,
+      note: existingCard ? "按机构与卡种匹配到已有资料" : "核对机构、卡种与主副卡后录入",
+    };
+  }
+
+  if (ai.sampleKind === "poster" || /观影|电影票/.test(raw)) {
+    const dedup = !live("cinema")
+      ? "trash"
+      : hidden("cinema")
+        ? "hidden"
+        : db.order.includes("cinema")
+          ? "merge"
+          : "new";
+    return {
+      kind: "offer",
+      matchId: "cinema",
+      dedup,
+      bank: "alipay",
+      title: offers.cinema.name,
+      value: offers.cinema.value,
+      type: offers.cinema.type,
+      cond: `${offers.cinema.when} · ${offers.cinema.cond}`,
+      when: offers.cinema.when,
+      fit: 0,
+      match: offers.cinema.match,
+      steps,
+      note: dedup === "merge" ? "命中已有活动，仅合并来源" : "视觉模型已提取海报字段",
+    };
+  }
+
+  const bank = detectIssuer(raw);
+  const type = /(抢购|开抢|秒杀|定时)/.test(raw)
+    ? "定时抢购"
+    : /(里程|积分|亚万|知音|飞行|航段)/.test(raw)
+      ? "积分里程"
+      : /(达标|累计|挑战|满\s*\d+\s*笔)/.test(raw)
+        ? "达标挑战"
+        : /(新户|首刷|办卡|核卡)/.test(raw)
+          ? "办卡礼"
+          : "直接满减";
+
+  let value = "";
+  const mFull = raw.match(
+    /(餐饮|超市|商超|加油|打车|外卖|观影|电影|门店|线下|单笔)?\s*满\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*(?:元)?\s*(?:立)?(减|返)\s*[¥￥]?\s*(\d+(?:\.\d+)?\s*%?)/,
+  );
+  if (mFull) {
+    const scene = mFull[1] && mFull[1] !== "单笔" ? mFull[1] : "";
+    const amt = mFull[4].trim();
+    value = `${scene}满 ¥${mFull[2]} ${mFull[3]} ${amt.includes("%") ? amt : "¥" + amt}`;
+  } else {
+    const mCut = raw.match(/(?:立减|直减|减)\s*[¥￥]?\s*(\d+(?:\.\d+)?)/);
+    const mBonus = raw.match(/(?:加赠|赠送|返)\s*([\d,]+\s*(?:里程|积分|元|刷卡金|点))/);
+    const mDisc = raw.match(/([\d.]+\s*折|第二张半价|买一送一)/);
+    if (mCut) value = `立减 ¥${mCut[1]}`;
+    else if (mBonus) value = `加赠 ${mBonus[1]}`;
+    else if (mDisc) value = mDisc[1];
+    else value = raw ? raw.slice(0, 26) : "海报活动优惠";
+  }
+
+  const mDate = raw.match(/(\d{1,2})\s*[\/月-]\s*(\d{1,2})(?:日)?(?:\s*(\d{1,2}:\d{2}))?\s*(截止|前|结束)?/);
+  const when = mDate ? `${mDate[1]}/${mDate[2]}${mDate[3] ? " " + mDate[3] : ""} 截止` : "12/31 截止";
+
+  const namedCard = Object.values(db.cards).find((c) => raw.includes(c[1]));
+  const bankCard = namedCard || Object.values(db.cards).find((c) => c[0] === bank);
+  const sceneWord = (raw.match(/(餐饮|超市|商超|加油|打车|外卖|观影|出行|咖啡|飞行)/) || [])[1] || "";
+  const extraLimit = (raw.match(/(每[周月日]限\s*\d+\s*次|指定[一-龥]{2,6})/) || [])[1] || "";
+
+  const condParts = [when, namedCard ? namedCard[1] : bankCard ? bankCard[1] : "", extraLimit].filter(Boolean);
+  const cond = condParts.join(" · ") || "条件待核实";
+
+  const title =
+    namedCard && sceneWord
+      ? `${namedCard[1]} · ${sceneWord}${type === "直接满减" ? "满减" : type}`
+      : bank !== "manual" && sceneWord
+        ? `${issuers[bank]} · ${sceneWord}${type === "直接满减" ? "礼遇" : type}`
+        : bank !== "manual"
+          ? `${issuers[bank]} · ${type}`
+          : raw.slice(0, 16) || "新识别活动";
+
+  const existingId =
+    db.order.find(
+      (k) =>
+        live(k) &&
+        !hidden(k) &&
+        offers[k] &&
+        (offers[k].name === title || (offers[k].bank === bank && (db.edits[k] || offers[k].value) === value)),
+    ) || "";
+
+  return {
+    kind: "offer",
+    matchId: existingId,
+    dedup: existingId ? "merge" : "new",
+    bank,
+    title,
+    value,
+    type,
+    cond,
+    when,
+    fit: bankCard ? 0 : 1,
+    match: bankCard ? bankCard[1] : "待核实",
+    steps,
+    note: existingId
+      ? "命中已有活动，确认后合并来源"
+      : bankCard
+        ? `已关联持卡 · ${bankCard[1]}`
+        : "入库后可继续调整资格与规则",
+  };
+}
+
+function handleAIImageFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    mac.aiDraft = mac.aiDraft || emptyAiDraft();
+    mac.aiDraft.image = String(reader.result || "");
+    mac.aiDraft.imageName = file.name || "剪贴板图片.png";
+    mac.aiDraft.sampleKind = "";
+    mac.aiDraft.result = runAIPipeline(mac.aiDraft);
+    showSheet(mac);
+  };
+  reader.readAsDataURL(file);
+}
+
+function commitAI(d) {
+  const ai = d.aiDraft || emptyAiDraft();
+  const res = ai.result;
+  if (!res) return;
+  if (res.kind === "card") {
+    const issuer = field(d, "aiOutIssuer") || res.bank || "cmb";
+    const cName = field(d, "aiOutCardName");
+    const tail = field(d, "aiOutTail");
+    const cType = field(d, "aiOutCardType") || "银联 · 主卡";
+    if (!cName) return invalid(d, "请填写卡种名称。");
+    if (!validSuffix(tail, false)) return invalid(d, "尾号应为四位数字，或留空。");
+    const dup = Object.keys(db.cards).find((k) => db.cards[k][0] === issuer && db.cards[k][1] === cName);
+    if (dup) {
+      d.aiDraft = emptyAiDraft();
+      close(d, true);
+      notify(d, "已有相同卡片记录，未重复录入");
+      return;
+    }
+    const key = "manual" + ++seq;
+    change(
+      d,
+      () => {
+        db.changed = true;
+        db.cards[key] = [issuer, cName, tail, cType, "未填写"];
+        d.aiDraft = emptyAiDraft();
+      },
+      "已录入卡片至卡包",
+      () => {
+        go(d, 2);
+        d.wallet = 0;
+        d.detail = false;
+      },
+    );
+    const l = $(".listing", rootFor());
+    if (l) l.scrollTop = l.scrollHeight;
+    return;
+  }
+
+  const title = field(d, "aiOutTitle");
+  const value = field(d, "aiOutValue");
+  const issuer = field(d, "aiOutIssuer") || res.bank || "manual";
+  const category = field(d, "aiOutType") || res.type || "直接满减";
+  const cond = field(d, "aiOutCond") || res.cond || "条件待核实";
+  if (!title || !value) return invalid(d, "请填写活动名称和收益与门槛。");
+
+  if (res.matchId === "cinema") {
+    if (!live("cinema")) return sheet(d, "unavailable", "cinema");
+    if (hidden("cinema")) return sheet(d, "original", "cinema");
+    change(
+      d,
+      () => {
+        db.changed = true;
+        if (!db.order.includes("cinema")) db.order.unshift("cinema");
+        db.newCount = false;
+        d.aiDraft = emptyAiDraft();
+      },
+      res.dedup === "merge" ? "已合并来源至已有活动" : "AI 识别已入库",
+      () => move(d, 0, "cinema"),
+    );
+    return;
+  }
+
+  if (res.dedup === "merge" && res.matchId && offers[res.matchId]) {
+    const targetId = res.matchId;
+    change(
+      d,
+      () => {
+        db.changed = true;
+        if (value !== offers[targetId].value) db.edits[targetId] = value;
+        d.aiDraft = emptyAiDraft();
+      },
+      "已合并来源至已有活动",
+      () => move(d, 0, targetId),
+    );
+    return;
+  }
+
+  const key = "manual" + ++seq;
+  const when = res.when || "12/31 截止";
+  const matchedCard = Object.values(db.cards).find((c) => c[0] === issuer);
+  change(
+    d,
+    () => {
+      db.changed = true;
+      offers[key] = {
+        bank: issuer,
+        id: key,
+        series: title,
+        name: title,
+        value,
+        type: category,
+        period: "本期",
+        fit: matchedCard ? 0 : 1,
+        match: matchedCard ? matchedCard[1] : "待核实",
+        why: matchedCard
+          ? `你的${matchedCard[1]}符合该机构活动要求，具体名额与门店以官方为准。`
+          : "已由本机 AI 从输入材料提取，资格待核实。",
+        at: "10:05",
+        date: "12/18",
+        when,
+        cond,
+        shortCondition: cond,
+        pace: "按活动细则",
+        rule: ai.text.trim() || "请核对活动原图及官方入口规则。",
+        term: when,
+        limit: "以官方活动细则为准。",
+        reward: value,
+        source: "AI 识别",
+        quote: ai.text.trim() || "已通过本机视觉模型从图片材料中提取。",
+        entry: "查看说明",
+        customPoster: ai.image || "",
+      };
+      db.order.unshift(key);
+      d.aiDraft = emptyAiDraft();
+    },
+    "AI 识别已入库",
+    () => go(d, 0, key),
+  );
+  reveal();
+}
 function guide() {
   $("#help").innerHTML =
-    `<div class="between"><h2>设计稿导览</h2>${tool("close", "closeGuide", "关闭")}</div><p>示例时间为 2026 年 12 月 18 日。点击场景直接定位，或切换标准 / 窄窗口浏览。</p><div class="guideGrid">${[
+    `<div class="between"><h2>设计稿导览</h2>${tool("close", "closeGuide", "关闭")}</div><p>当前基准日期为 2026 年 12 月 18 日。点击场景直接定位，或切换标准 / 窄窗口浏览。</p><div class="guideGrid">${[
       ["discover", "发现与原文", "看条件、收藏、来源与笔记"],
       ["track", "跨期跟踪", "本月进度和上月待发"],
       ["calendar", "日历", "从预计日期返回 11 月奖励"],
       ["wallet", "统一卡包", "两卡共享、卡片资料与使用"],
-      ["ticket", "独立凭证", "查看示例券码，操作可撤销"],
+      ["ticket", "独立凭证", "查看核销券码，操作可撤销"],
       ["todo", "近期待办", "行动角标与回执归属"],
       ["globe", "机构全貌", "先看优惠，再查参与和权益"],
-      ["search", "全局搜索", "招行、龙腾、里程、尚未关联的活动"],
-      ["upload", "导入材料", "活动或卡片预览，不读取本机"],
-      ["note", "手动新建", "不触发识别，保存在内存示例"],
+      ["search", "全局搜索", "原位跨发现、跟踪与卡包搜索"],
+      ["spark", "AI 识别", "粘贴文案、链接或图片，自动解析入库"],
+      ["plus", "新建与录入", "AI 识别或手动新建优惠、跟踪、权益与卡片"],
       ["gear", "设置与运行", "分栏设置、提醒、来源、导出与回收站"],
       ["layers", "初次使用", "本机数据源配置与扫描引导"],
-      ["camera", "原图定位", "放大合成海报与报名码"],
+      ["camera", "原图定位", "放大活动海报与报名码"],
       ["globe", "会员账户", "里程、航段、同日合并提醒"],
       ["flag", "已消费信息", "短信 / 微信分栏查看并标记错例"],
     ]
       .map(([k, t, u], i) => line("scene:" + i, k, t, u))
       .join(
         "",
-      )}</div><p class="fine">本页不是实际应用。外部入口、导入、AI 与系统通知均为模拟。所有编辑都仅在内存中。支持 ↑ ↓ 浏览、⌘1/2/3 切换空间、⌘K 全局搜索、⌘, 设置、⌘N 新建、⌘I 导入、⌘Z 撤销、右键菜单与 Esc 返回。</p>`;
+      )}</div><p class="fine">支持 ↑ ↓ 浏览、⌘1/2/3 切换空间、⌘K 全局搜索、⌘, 设置、⌘N 新建、⌘I AI 识别、⌘Z 撤销、右键菜单与 Esc 返回。</p>`;
   $("#help").showModal();
 }
 function jump(j) {
@@ -255,6 +566,7 @@ function jump(j) {
   mac.panels = [];
   mac.sheet = "";
   mac.target = "";
+  mac.globalSearch = false;
   if (j === 0) go(mac, 0);
   if (j === 1) go(mac, 1, "trip");
   if (j === 2) {
@@ -277,11 +589,11 @@ function jump(j) {
   if (j === 5) mac.sheet = "pending";
   if (j === 6) go(mac, 0, "", "cmb");
   if (j === 7) {
-    mac.sheet = "search";
-    mac.global = true;
-    mac.term = "招行";
+    mac.globalSearch = true;
+    mac.query = "招行";
+    if (narrow()) mac.detail = false;
   }
-  if (j === 8) mac.sheet = "import";
+  if (j === 8) mac.sheet = "aiRecognize";
   if (j === 9) mac.sheet = "add";
   if (j === 10) {
     mac.sheet = "settings";
@@ -820,8 +1132,8 @@ function perform(d, command) {
       return;
     case "copyCode":
       navigator.clipboard?.writeText(benefit(id).code).then(
-        () => notify(d, "已复制示例券码 " + benefit(id).code),
-        () => notify(d, "已复制示例券码 " + benefit(id).code),
+        () => notify(d, "已复制券码 " + benefit(id).code),
+        () => notify(d, "已复制券码 " + benefit(id).code),
       );
       return;
     case "copyExport": {
@@ -1000,7 +1312,7 @@ function perform(d, command) {
     case "personal": {
       const t = field(d, "personal");
       if (!t || t <= "2026-12-18T10:05")
-        return invalid(d, "请选择晚于示例当前时间（12 月 18 日 10:05）的个人时间。");
+        return invalid(d, "请选择晚于当前时间（12 月 18 日 10:05）的个人时间。");
       db.personal[id] = { time: t, enabled: true };
       close(d, true);
       render();
@@ -1089,7 +1401,7 @@ function perform(d, command) {
     case "retry":
       scenario = "normal";
       render();
-      notify(d, "示例任务已重新排队");
+      notify(d, "失败任务已重新排队");
       return;
     case "startScan":
       reset("scan");
@@ -1099,6 +1411,53 @@ function perform(d, command) {
       return;
     case "create":
       create(d, id);
+      return;
+    case "import":
+      return sheet(d, "aiRecognize");
+    case "aiPickFile":
+      $("#aiFile", root)?.click();
+      return;
+    case "aiRemoveImg":
+      d.aiDraft = d.aiDraft || emptyAiDraft();
+      d.aiDraft.image = "";
+      d.aiDraft.imageName = "";
+      if (d.aiDraft.sampleKind === "poster" || d.aiDraft.sampleKind === "card") d.aiDraft.sampleKind = "";
+      d.aiDraft.result = d.aiDraft.text.trim() ? runAIPipeline(d.aiDraft) : null;
+      showSheet(d);
+      return;
+    case "aiClear":
+      d.aiDraft = emptyAiDraft();
+      showSheet(d);
+      return;
+    case "aiSample": {
+      d.aiDraft = emptyAiDraft();
+      d.aiDraft.sampleKind = v;
+      if (v === "text") {
+        d.aiDraft.text = "【招商银行】经典白金卡 12/28 截止，指定餐饮门店单笔满 150 元立减 30 元，每周限 1 次。";
+      } else if (v === "poster") {
+        d.aiDraft.image = poster;
+        d.aiDraft.imageName = "周末观影礼海报.png";
+        d.aiDraft.text = "周末购买指定场次双人电影票，支付宝立减 25 元，12/27 截止。";
+      } else if (v === "card") {
+        d.aiDraft.image = sampleCardImage;
+        d.aiDraft.imageName = "招行信用卡截图.png";
+        d.aiDraft.text = "招商银行 自由人生白金卡 银联主卡 尾号 7419";
+      }
+      d.aiDraft.result = runAIPipeline(d.aiDraft);
+      showSheet(d);
+      return;
+    }
+    case "runAI": {
+      d.aiDraft = d.aiDraft || emptyAiDraft();
+      const textEl = $("#aiText", root);
+      if (textEl) d.aiDraft.text = textEl.value;
+      if (!d.aiDraft.text.trim() && !d.aiDraft.image) return invalid(d, "请先粘贴活动文案或图片。");
+      d.aiDraft.result = runAIPipeline(d.aiDraft);
+      showSheet(d);
+      return;
+    }
+    case "commitAI":
+      commitAI(d);
       return;
     case "facet":
     case "resetFacets":
@@ -1131,17 +1490,23 @@ function perform(d, command) {
       d.query = "";
       d.expanded = false;
       break;
-    case "searchScope":
-      d.global = !!n;
-      showSheet(d);
-      return;
-    case "applySearch":
-    case "expandSearch":
-      d.query = d.term;
-      d.expanded = a === "expandSearch";
-      d.detail = false;
+    case "toggleGlobal":
+      d.globalSearch = !d.globalSearch;
       d.scroll = 0;
-      close(d);
+      d.expanded = false;
+      if (d.globalSearch && narrow()) d.detail = false;
+      render();
+      if (d.globalSearch) {
+        const inp = $("#inlineSearch", root);
+        if (inp) {
+          inp.focus({ preventScroll: true });
+          inp.setSelectionRange(inp.value.length, inp.value.length);
+        }
+      }
+      return;
+    case "exitGlobal":
+      d.globalSearch = false;
+      d.scroll = 0;
       break;
     case "expand":
       d.expanded = true;
@@ -1243,6 +1608,19 @@ document.addEventListener("click", (e) => {
 });
 
 document.addEventListener("change", (e) => {
+  if (e.target.id === "aiFile") {
+    const file = e.target.files?.[0];
+    if (file) handleAIImageFile(file);
+    return;
+  }
+  if (e.target.id === "aiOutIssuer" && mac.aiDraft?.result) {
+    mac.aiDraft.result.bank = e.target.value;
+    return;
+  }
+  if (e.target.id === "aiOutType" && mac.aiDraft?.result) {
+    mac.aiDraft.result.type = e.target.value;
+    return;
+  }
   if (e.target.id !== "scenario") return;
   if (e.target.value === "arrival" && scenario === "normal" && db.newCount) {
     remember();
@@ -1276,11 +1654,64 @@ document.addEventListener("input", (e) => {
     render();
     return;
   }
-  if (e.target.id === "q") {
-    mac.term = e.target.value;
-    $("#hits", rootFor()).innerHTML = searchResults(mac, mac.term, mac.global);
+  if (e.target.id === "aiText") {
+    mac.aiDraft = mac.aiDraft || emptyAiDraft();
+    mac.aiDraft.text = e.target.value;
+    mac.aiDraft.sampleKind = "";
+    const runBtn = $('[data-action="runAI"]', rootFor());
+    if (runBtn) runBtn.disabled = !mac.aiDraft.text.trim() && !mac.aiDraft.image;
+    return;
+  }
+  if (mac.aiDraft?.result) {
+    const map = {
+      aiOutTitle: "title",
+      aiOutValue: "value",
+      aiOutCond: "cond",
+      aiOutCardName: "cardName",
+      aiOutTail: "tail",
+      aiOutCardType: "cardType",
+    };
+    if (map[e.target.id]) {
+      mac.aiDraft.result[map[e.target.id]] = e.target.value;
+      return;
+    }
   }
   if (e.target.id === "useQty") previewDebit(mac);
+});
+
+document.addEventListener("paste", (e) => {
+  if (!["aiRecognize", "import"].includes(mac.sheet)) return;
+  const items = e.clipboardData?.items;
+  if (!items) return;
+  for (const item of items) {
+    if (item.type?.startsWith("image/")) {
+      e.preventDefault();
+      const file = item.getAsFile();
+      if (file) handleAIImageFile(file);
+      return;
+    }
+  }
+});
+
+document.addEventListener("dragover", (e) => {
+  const zone = e.target instanceof Element ? e.target.closest(".aiDropArea") : null;
+  if (!zone) return;
+  e.preventDefault();
+  zone.classList.add("dragging");
+});
+
+document.addEventListener("dragleave", (e) => {
+  const zone = e.target instanceof Element ? e.target.closest(".aiDropArea") : null;
+  if (zone) zone.classList.remove("dragging");
+});
+
+document.addEventListener("drop", (e) => {
+  const zone = e.target instanceof Element ? e.target.closest(".aiDropArea") : null;
+  if (!zone) return;
+  e.preventDefault();
+  zone.classList.remove("dragging");
+  const file = [...(e.dataTransfer?.files || [])].find((f) => f.type.startsWith("image/"));
+  if (file) handleAIImageFile(file);
 });
 
 document.addEventListener("keydown", (e) => {
@@ -1293,6 +1724,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (d.sheet === "validity" && d.airFromPeek) perform(d, "backToAccount");
     else if (d.sheet) perform(d, "panelBack");
+    else if (d.globalSearch) perform(d, "exitGlobal");
     else if (d.detail || d.org || d.last) perform(d, "back");
     return;
   }
@@ -1308,8 +1740,16 @@ document.addEventListener("keydown", (e) => {
   }
   if (mod && keyLower === "k") {
     e.preventDefault();
-    if (d.sheet && d.sheet !== "search") close(d, true);
-    perform(d, "search:global");
+    if (d.sheet) close(d, true);
+    d.globalSearch = true;
+    d.scroll = 0;
+    if (narrow()) d.detail = false;
+    render();
+    const inp = $("#inlineSearch", rootFor());
+    if (inp) {
+      inp.focus({ preventScroll: true });
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    }
     return;
   }
   if (mod && ["1", "2", "3"].includes(e.key)) {
