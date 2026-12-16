@@ -326,7 +326,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var expiresAt: String? {
         get {
             guard storedExpiry == nil, let expiry = voucherView?.expiry,
-                  userFieldTimestamps["expires_at"] == nil else { return storedExpiry }
+                  !isFieldLocked("expires_at") else { return storedExpiry }
             return expiry
         }
         set { storedExpiry = newValue }
@@ -340,7 +340,8 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var sourceIdsJSON: String
     public var deletedAt: String?
     public var createdAt: String
-    public var userFieldTsJSON: String
+    public var lockedFieldsJSON: String
+    public var unlinkedHoldingIdsJSON: String
 
     public enum CodingKeys: String, CodingKey {
         case id
@@ -368,7 +369,8 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         case sourceIdsJSON = "source_ids_json"
         case deletedAt = "deleted_at"
         case createdAt = "created_at"
-        case userFieldTsJSON = "user_field_ts_json"
+        case lockedFieldsJSON = "locked_fields_json"
+        case unlinkedHoldingIdsJSON = "unlinked_holding_ids_json"
     }
 
     public init(
@@ -399,7 +401,8 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         sourceIds: [String] = [],
         deletedAt: String? = nil,
         createdAt: String = ISO8601Timestamp.string(),
-        userFieldTs: [String: String] = [:]
+        lockedFields: Set<String> = [],
+        unlinkedHoldingIds: [String] = []
     ) {
         if let id {
             self.id = id
@@ -445,7 +448,8 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         self.sourceIdsJSON = CoreJSON.encode(Array(Set(sourceIds)).sorted())
         self.deletedAt = deletedAt
         self.createdAt = createdAt
-        self.userFieldTsJSON = CoreJSON.encode(userFieldTs)
+        self.lockedFieldsJSON = CoreJSON.encode(lockedFields.sorted())
+        self.unlinkedHoldingIdsJSON = CoreJSON.encode(Array(Set(unlinkedHoldingIds)).sorted())
     }
 
     public var attachments: [AttachmentRef] {
@@ -469,7 +473,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     /// Explicit card-eligibility scope for `.allowancePool` entitlements.
     /// Non-empty `linkedHoldingIds` always implies `.limitedToLinkedHoldings`.
     /// When `linkedHoldingIds` is empty, an explicit `.allowanceEligibility` value takes precedence;
-    /// otherwise any recorded `link:` tombstone indicates a formerly limited pool rather than a client-wide pool.
+    /// otherwise any recorded `unlinkedHoldingIds` indicates a formerly limited pool rather than a client-wide pool.
     public var allowancePoolEligibility: AllowancePoolEligibility {
         get {
             guard family == .allowancePool else { return .unrestricted }
@@ -479,7 +483,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
             if let explicit = rewardMetadata.allowanceEligibility {
                 return explicit
             }
-            if userFieldTimestamps.keys.contains(where: { $0.hasPrefix("link:") }) {
+            if !unlinkedHoldingIds.isEmpty {
                 return .limitedToLinkedHoldings
             }
             return .unrestricted
@@ -650,8 +654,17 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         set { sourceIdsJSON = CoreJSON.encode(Array(Set(newValue)).sorted()) }
     }
 
-    public var userFieldTimestamps: [String: String] {
-        get { CoreJSON.decode([String: String].self, from: userFieldTsJSON, default: [:]) }
-        set { userFieldTsJSON = CoreJSON.encode(newValue) }
+    public var lockedFields: Set<String> {
+        get { Set(CoreJSON.decode([String].self, from: lockedFieldsJSON, default: [])) }
+        set { lockedFieldsJSON = CoreJSON.encode(newValue.sorted()) }
+    }
+
+    public func isFieldLocked(_ fieldKey: String) -> Bool {
+        lockedFields.contains(fieldKey)
+    }
+
+    public var unlinkedHoldingIds: [String] {
+        get { CoreJSON.decode([String].self, from: unlinkedHoldingIdsJSON, default: []) }
+        set { unlinkedHoldingIdsJSON = CoreJSON.encode(Array(Set(newValue)).sorted()) }
     }
 }

@@ -653,7 +653,6 @@ struct DiscoveryBusinessCorrectnessTests {
             now: t2
         )
         #expect(keepTargetMerged.userNotes == "Target note")
-        #expect(keepTargetMerged.userFieldTimestamps["user_notes"] == t2)
 
         let rawC = try repo.insertOffer(OfferRecord(id: "notes-c", issuer: "招行", title: "C", benefit: "10", category: .directDiscount, publishedAt: t0))
         let rawD = try repo.insertOffer(OfferRecord(id: "notes-d", issuer: "招行", title: "D", benefit: "10", category: .directDiscount, publishedAt: t1))
@@ -666,7 +665,6 @@ struct DiscoveryBusinessCorrectnessTests {
             now: t2
         )
         #expect(keepAbsorbedMerged.userNotes == "D note")
-        #expect(keepAbsorbedMerged.userFieldTimestamps["user_notes"] == t2)
 
         let rawE = try repo.insertOffer(OfferRecord(id: "notes-e", issuer: "招行", title: "E", benefit: "10", category: .directDiscount, publishedAt: t0))
         let rawF = try repo.insertOffer(OfferRecord(id: "notes-f", issuer: "招行", title: "F", benefit: "10", category: .directDiscount, publishedAt: t1))
@@ -679,7 +677,6 @@ struct DiscoveryBusinessCorrectnessTests {
             now: t2
         )
         #expect(customMerged.userNotes == "Custom merged note")
-        #expect(customMerged.userFieldTimestamps["user_notes"] == t2)
 
         // 2. Explicit split blocks merge BEFORE personal field conflict reporting
         let splitSourceOffer = try repo.insertOffer(OfferRecord(

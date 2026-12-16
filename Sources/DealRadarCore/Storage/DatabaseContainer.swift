@@ -212,9 +212,10 @@ public final class DatabaseContainer: Sendable {
                     state                    TEXT NOT NULL DEFAULT 'available',
                     muted                    INTEGER NOT NULL DEFAULT 0,
                     source_ids_json          TEXT NOT NULL DEFAULT '[]',
-                    deleted_at               TEXT,
-                    created_at               TEXT NOT NULL,
-                    user_field_ts_json       TEXT NOT NULL DEFAULT '{}'
+                    deleted_at                TEXT,
+                    created_at                TEXT NOT NULL,
+                    locked_fields_json        TEXT NOT NULL DEFAULT '[]',
+                    unlinked_holding_ids_json TEXT NOT NULL DEFAULT '[]'
                 );
                 CREATE INDEX idx_entitlements_active ON entitlements(deleted_at, state, expires_at);
 

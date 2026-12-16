@@ -100,12 +100,12 @@ struct VoucherGroupReviewTests {
         // User explicitly locks/clears expiry on the row; later evidence must not override it.
         var manual = try lib.rows()[2]
         manual.expiresAt = "2026-12-18"
-        manual.userFieldTimestamps["expires_at"] = "2026-12-15T11:00:00Z"
+        manual.lockedFields.insert("expires_at")
         try lib.database.writer.write { try manual.update($0) }
         #expect(try lib.rows()[2].expiresAt == "2026-12-18")
 
         manual.expiresAt = nil
-        manual.userFieldTimestamps["expires_at"] = "2026-12-15T12:00:00Z"
+        manual.lockedFields.insert("expires_at")
         try lib.database.writer.write { try manual.update($0) }
         #expect(try lib.rows()[2].expiresAt == nil)
         try submit(lib, ["A"], expiry: "2026-12-20")

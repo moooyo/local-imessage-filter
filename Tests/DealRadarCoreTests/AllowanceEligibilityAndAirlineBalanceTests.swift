@@ -290,7 +290,7 @@ struct AllowanceEligibilityAndAirlineBalanceTests {
         #expect(afterDelete.allowancePoolEligibility == .unrestricted)
         #expect(afterDelete.isUnrestrictedAllowancePool)
 
-        // 3. Restricted row with link tombstone in userFieldTimestamps and empty metadataJSON is treated as formerly limited.
+        // 3. Restricted row with historical unlinked holdings and empty metadataJSON is treated as formerly limited.
         var restricted = EntitlementRecord(
             id: "pool-restricted-unlinked",
             family: .allowancePool,
@@ -298,7 +298,7 @@ struct AllowanceEligibilityAndAirlineBalanceTests {
             title: "旧版解绑池",
             valueDisplay: "2次",
             linkedHoldingIds: [],
-            userFieldTs: ["link:card-old": t1]
+            unlinkedHoldingIds: ["card-old"]
         )
         restricted.metadataJSON = "{}"
         #expect(restricted.isFormerlyLimitedAllowancePool)
@@ -653,7 +653,7 @@ struct AllowanceEligibilityAndAirlineBalanceTests {
             #expect(afterUnlink.allowancePoolEligibility == .unrestricted)
             #expect(afterUnlink.isUnrestrictedAllowancePool)
             #expect(!afterUnlink.isFormerlyLimitedAllowancePool)
-            #expect(afterUnlink.userFieldTimestamps["link:card-a"] == nil)
+            #expect(afterUnlink.unlinkedHoldingIds.isEmpty)
         }
 
         // 2. Explicit .unrestricted survives AI re-grant carrying either the old card or another card.

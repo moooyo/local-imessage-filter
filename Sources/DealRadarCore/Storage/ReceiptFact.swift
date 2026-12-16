@@ -4,7 +4,7 @@ import GRDB
 extension EntitlementRecord {
     func canFoldReceiptPlaceholder(for receipt: ReceiptFact, in db: Database) throws -> Bool {
         guard state == .available, sourceIds == [receipt.sourceID], ledger.isEmpty, attachments.isEmpty,
-              userFieldTimestamps.isEmpty, rewardMetadata.voucherGroup == nil, (rewardMetadata.fulfillsIds ?? []).isEmpty else { return false }
+              lockedFields.isEmpty, unlinkedHoldingIds.isEmpty, rewardMetadata.voucherGroup == nil, (rewardMetadata.fulfillsIds ?? []).isEmpty else { return false }
         return try ReceiptFact.filter(sql: """
             source_id = ? AND id != ? AND EXISTS (SELECT 1 FROM json_each(entitlement_ids) WHERE value = ?)
             """, arguments: [receipt.sourceID, receipt.id, id]).fetchCount(db) == 0
@@ -162,9 +162,9 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                 }
             }
             for var asset in try EntitlementRecord.fetchAll(db, keys: entitlementIDs) where asset.deletedAt == nil {
-                if let holdingID, asset.userFieldTimestamps["link:" + holdingID] == nil {
+                if let holdingID, !asset.unlinkedHoldingIds.contains(holdingID) {
                     asset.linkedHoldingIds.removeAll { $0 == holdingID }
-                    asset.userFieldTimestamps["link:" + holdingID] = now
+                    asset.unlinkedHoldingIds.append(holdingID)
                 }
                 asset.linkedParticipationId = nil
                 if newPeriod { asset.periodKey = nil }
