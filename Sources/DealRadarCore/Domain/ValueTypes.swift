@@ -7,8 +7,8 @@ public enum DeterministicUUID {
     /// Fixed Rewards Filter namespace UUID for deterministic record IDs.
     public static let namespace = UUID(uuidString: "7B4E2F10-9C3A-4E81-B6D2-3A5F09E1C4A8")!
 
-    /// Generates an RFC 4122 version-5 deterministic UUID string (36-char uppercase ASCII,
-    /// compatible with CloudKit CKRecord.ID.recordName) from `name` under `namespace`.
+    /// Generates an RFC 4122 version-5 deterministic UUID string (36-char uppercase ASCII)
+    /// from `name` under `namespace`.
     public static func make(name: String, namespace: UUID = DeterministicUUID.namespace) -> String {
         var nsBytes = [UInt8](repeating: 0, count: 16)
         withUnsafeBytes(of: namespace.uuid) { raw in
@@ -51,19 +51,72 @@ public enum DeterministicUUID {
 }
 
 public enum ISO8601Timestamp {
-    public static func string(from date: Date = Date()) -> String {
+    private static let formatterLock = NSLock()
+    private static let utcTimeZone = TimeZone(secondsFromGMT: 0)!
+    static let shanghaiTimeZone = TimeZone(identifier: "Asia/Shanghai") ?? utcTimeZone
+
+    static let utcGregorianCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = utcTimeZone
+        return cal
+    }()
+
+    static let shanghaiGregorianCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = shanghaiTimeZone
+        return cal
+    }()
+
+    static let utcISO8601Calendar: Calendar = {
+        var cal = Calendar(identifier: .iso8601)
+        cal.timeZone = utcTimeZone
+        return cal
+    }()
+
+    static func gregorianCalendar(for timeZone: TimeZone) -> Calendar {
+        if timeZone == shanghaiTimeZone { return shanghaiGregorianCalendar }
+        if timeZone == utcTimeZone { return utcGregorianCalendar }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        return cal
+    }
+
+    static func gregorianCalendar(forIdentifier timeZoneIdentifier: String) -> Calendar {
+        if timeZoneIdentifier == "Asia/Shanghai" { return shanghaiGregorianCalendar }
+        if timeZoneIdentifier == "UTC" || timeZoneIdentifier == "GMT" { return utcGregorianCalendar }
+        return gregorianCalendar(for: TimeZone(identifier: timeZoneIdentifier) ?? utcTimeZone)
+    }
+
+    private nonisolated(unsafe) static let fractionalFormatter: ISO8601DateFormatter = {
         let fmt = ISO8601DateFormatter()
         fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        fmt.timeZone = TimeZone(secondsFromGMT: 0)
-        return fmt.string(from: date)
+        fmt.timeZone = utcTimeZone
+        return fmt
+    }()
+
+    private nonisolated(unsafe) static let wholeSecondFormatter: ISO8601DateFormatter = {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime]
+        fmt.timeZone = utcTimeZone
+        return fmt
+    }()
+
+    public static func string(from date: Date = Date()) -> String {
+        formatterLock.withLock {
+            fractionalFormatter.string(from: date)
+        }
     }
 
     public static func date(from string: String) -> Date? {
-        let fmt = ISO8601DateFormatter()
-        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = fmt.date(from: string) { return d }
-        fmt.formatOptions = [.withInternetDateTime]
-        return fmt.date(from: string)
+        formatterLock.withLock {
+            fractionalFormatter.date(from: string) ?? wholeSecondFormatter.date(from: string)
+        }
+    }
+
+    public static func civilDate(from date: Date, timeZoneIdentifier: String = "Asia/Shanghai") -> CivilDate {
+        let cal = gregorianCalendar(forIdentifier: timeZoneIdentifier)
+        let comps = cal.dateComponents([.year, .month, .day], from: date)
+        return CivilDate(year: comps.year ?? 1970, month: comps.month ?? 1, day: comps.day ?? 1)
     }
 
     public static func civilDate(from timestamp: String, timeZoneIdentifier: String = "Asia/Shanghai") -> CivilDate? {
@@ -71,8 +124,7 @@ public enum ISO8601Timestamp {
             if timestamp.count == 10 { return direct }
         }
         guard let date = date(from: timestamp) else { return nil }
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: timeZoneIdentifier) ?? TimeZone(secondsFromGMT: 0)!
+        let cal = gregorianCalendar(forIdentifier: timeZoneIdentifier)
         let comps = cal.dateComponents([.year, .month, .day], from: date)
         guard let y = comps.year, let m = comps.month, let d = comps.day else { return nil }
         return CivilDate(year: y, month: m, day: d)
@@ -183,15 +235,13 @@ public struct CivilDate: Codable, Hashable, Comparable, Sendable, CustomStringCo
     public var description: String { isoString }
 
     public func date(in timeZoneIdentifier: String = "Asia/Shanghai", hour: Int = 9, minute: Int = 0) -> Date? {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: timeZoneIdentifier) ?? TimeZone(secondsFromGMT: 0)!
+        let cal = ISO8601Timestamp.gregorianCalendar(forIdentifier: timeZoneIdentifier)
         let comps = DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: 0)
         return cal.date(from: comps)
     }
 
     public func addingDays(_ days: Int) -> CivilDate {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let cal = ISO8601Timestamp.utcGregorianCalendar
         guard let base = cal.date(from: DateComponents(year: year, month: month, day: day, hour: 12)),
               let next = cal.date(byAdding: .day, value: days, to: base) else {
             return self

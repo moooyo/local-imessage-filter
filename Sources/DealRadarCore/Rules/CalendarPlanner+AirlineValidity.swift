@@ -33,10 +33,12 @@ extension CalendarPlanner {
                 tzID = localTimeZone.identifier
             }
 
+            let buckets = ent.buckets
+
             // 1) Redeemable expiry batches (strictly separate from qualifying; optional batchID separates same-day batches)
-            if !meta.redeemableBatchesPendingVerification && !ent.hasDisprovedRedeemableExpiryBatches {
+            if !meta.redeemableBatchesPendingVerification && !ent.hasDisprovedRedeemableExpiryBatches(using: buckets) {
                 var redeemGroups: [AirlineEventIdentity: (miles: Int64, buckets: [EntitlementBucket])] = [:]
-                for bucket in ent.buckets where bucket.kind == .redeemableExpiry {
+                for bucket in buckets where bucket.kind == .redeemableExpiry {
                     guard bucket.quantity.minorUnits > 0, let expDate = bucket.expiresAt else { continue }
                     let identity = AirlineEventIdentity(
                         entitlementID: ent.id,
@@ -78,7 +80,7 @@ extension CalendarPlanner {
             }
             var qualByDate: [CivilDate: QualAccumulator] = [:]
 
-            for bucket in ent.buckets {
+            for bucket in buckets {
                 guard let expDate = bucket.expiresAt else { continue }
                 switch bucket.kind {
                 case .redeemableExpiry:

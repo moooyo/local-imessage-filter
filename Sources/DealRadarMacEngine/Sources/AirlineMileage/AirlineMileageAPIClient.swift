@@ -161,7 +161,7 @@ public enum AirlineMileageAPIClient {
 
             var request = URLRequest(url: url)
             request.httpMethod = endpoint.method
-            request.timeoutInterval = 12
+            request.timeoutInterval = timeoutSeconds
             request.httpShouldHandleCookies = false
             request.setValue(credential.userAgent, forHTTPHeaderField: "User-Agent")
             request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
@@ -314,6 +314,15 @@ public enum AirlineMileageAPIClient {
         return "value"
     }
 
+    /// Redacts query parameter values from a URL while preserving parameter names for diagnostics.
+    public static func redactURLQuery(_ urlString: String) -> String {
+        guard var comps = URLComponents(string: urlString) else { return urlString }
+        if let items = comps.queryItems, !items.isEmpty {
+            comps.queryItems = items.map { URLQueryItem(name: $0.name, value: "<redacted>") }
+        }
+        return comps.string ?? urlString
+    }
+
     /// Exports a redacted, privacy-safe summary of captured API endpoints (URLs, methods, header NAMES only, JSON key schemas)
     /// with ZERO cookies, tokens, member numbers, or personal info.
     public static func sanitizedAPIDiagnostic(for entitlementId: String) -> String? {
@@ -325,13 +334,7 @@ public enum AirlineMileageAPIClient {
             "Endpoints (\(cred.endpoints.count)):"
         ]
         for (idx, ep) in cred.endpoints.enumerated() {
-            let safeURL: String = {
-                guard var comps = URLComponents(string: ep.urlString) else { return ep.urlString }
-                if let items = comps.queryItems, !items.isEmpty {
-                    comps.queryItems = items.map { URLQueryItem(name: $0.name, value: "<redacted>") }
-                }
-                return comps.string ?? ep.urlString
-            }()
+            let safeURL = redactURLQuery(ep.urlString)
             lines.append("[\(idx + 1)] \(ep.method) \(safeURL)")
             if !ep.extraHeaders.isEmpty {
                 lines.append("    Headers: \(ep.extraHeaders.keys.sorted().joined(separator: ", "))")

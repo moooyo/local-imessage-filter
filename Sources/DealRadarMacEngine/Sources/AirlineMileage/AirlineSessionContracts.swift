@@ -164,7 +164,6 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
     public var tierName: String?
     public var memberNumberMasked: String?
     public var availableBalance: Double?
-    public var signedDelta: Double?
     public var qualifyingSegments: Double?
     public var qualifyingMiles: Double?
     public var expiringBatches: [ParsedMileageExpiryBatch]
@@ -176,7 +175,6 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
         tierName: String? = nil,
         memberNumberMasked: String? = nil,
         availableBalance: Double? = nil,
-        signedDelta: Double? = nil,
         qualifyingSegments: Double? = nil,
         qualifyingMiles: Double? = nil,
         expiringBatches: [ParsedMileageExpiryBatch] = [],
@@ -187,7 +185,6 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
         self.tierName = tierName
         self.memberNumberMasked = memberNumberMasked
         self.availableBalance = availableBalance
-        self.signedDelta = signedDelta
         self.qualifyingSegments = qualifyingSegments.map { max(0, $0) }
         self.qualifyingMiles = qualifyingMiles.map { max(0, $0) }
         self.expiringBatches = expiringBatches
@@ -196,7 +193,6 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
 
     public var hasUsefulData: Bool {
         availableBalance != nil
-            || signedDelta != nil
             || qualifyingSegments != nil
             || qualifyingMiles != nil
             || !expiringBatches.isEmpty
@@ -303,8 +299,8 @@ public final class AirlineMileageRefreshService: Sendable {
                 meta.qualifyingSegments = ScaledQuantity(double: qs, unit: .count)
             }
             let buckets: [EntitlementBucket] = snapshot.expiringBatches.map { b in
-                let expCivil = ISO8601Timestamp.civilDate(from: ISO8601Timestamp.string(from: b.expireDate))
-                let label = b.note.isEmpty ? "\(expCivil?.isoString ?? "") 到期里程" : b.note
+                let expCivil = ISO8601Timestamp.civilDate(from: b.expireDate)
+                let label = b.note.isEmpty ? "\(expCivil.isoString) 到期里程" : b.note
                 return EntitlementBucket(
                     label: label,
                     quantity: ScaledQuantity(double: b.milesAmount, unit: .miles),

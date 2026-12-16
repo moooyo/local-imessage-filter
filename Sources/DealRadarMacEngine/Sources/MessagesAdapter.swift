@@ -427,9 +427,17 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         }
     }
 
+    private static let supportedImageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "webp", "gif"]
+
+    private static func expandedImagePath(rawFilename: String, mimeType: String) -> String? {
+        let expanded = (rawFilename as NSString).expandingTildeInPath
+        let ext = (expanded as NSString).pathExtension.lowercased()
+        guard mimeType.hasPrefix("image/") || supportedImageExtensions.contains(ext) else { return nil }
+        return expanded
+    }
+
     private func fetchImageAttachmentsBatch(forRowIDs rowIDs: [Int64], db: OpaquePointer) -> [Int64: [String]] {
         var result: [Int64: [String]] = [:]
-        let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "webp", "gif"]
         let chunkSize = 500
         var offset = 0
         while offset < rowIDs.count {
@@ -451,9 +459,7 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
                 let mid = sqlite3_column_int64(stmt, 0)
                 guard let raw = sqlite3_column_text(stmt, 1).map({ String(cString: $0) }) else { continue }
                 let mime = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? ""
-                let expanded = (raw as NSString).expandingTildeInPath
-                let ext = (expanded as NSString).pathExtension.lowercased()
-                if mime.hasPrefix("image/") || imageExts.contains(ext) {
+                if let expanded = Self.expandedImagePath(rawFilename: raw, mimeType: mime) {
                     result[mid, default: []].append(expanded)
                 }
             }
@@ -475,14 +481,11 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_text(stmt, 1, (guid as NSString).utf8String, -1, nil)
             sqlite3_bind_text(stmt, 2, (guid as NSString).utf8String, -1, nil)
-            let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "webp", "gif"]
             var paths: [String] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let raw = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }) else { continue }
                 let mime = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
-                let expanded = (raw as NSString).expandingTildeInPath
-                let ext = (expanded as NSString).pathExtension.lowercased()
-                if mime.hasPrefix("image/") || imageExts.contains(ext) {
+                if let expanded = Self.expandedImagePath(rawFilename: raw, mimeType: mime) {
                     paths.append(expanded)
                 }
             }

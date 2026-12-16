@@ -601,9 +601,9 @@ public final class OfferRepository: Sendable {
 
     // MARK: - Mac-Only Flat Offer Consolidation (Merge & Evidence Split)
 
-    /// Mac-only flat evidence absorption: absorbs Offer B into Offer A, promotes richer non-user-locked fields,
+    /// Local flat evidence absorption: absorbs Offer B into Offer A, promotes richer non-user-locked fields,
     /// reconciles `entitlements.linked_offer_id` and `participations` (under A's deterministic UUIDv5 ID),
-    /// and hard-deletes B (enqueueing CloudKit deletion).
+    /// and hard-deletes B.
     /// Surfaces conflicting non-empty personal decisions explicitly via `OfferRepositoryError.mergePersonalFieldConflict`
     /// unless an explicit `resolution` is supplied.
     @discardableResult
@@ -871,7 +871,7 @@ public final class OfferRepository: Sendable {
         reconcileBoolDecision("is_favorite", \.isFavorite)
         reconcileBoolDecision("is_dismissed", \.isDismissed)
 
-        // Tracking state conflict check (canonical clocks are applied once with participations in mergeOffers).
+        // Tracking state conflict check (applied once with participations in mergeOffers).
         let aTrack = target.campaignTrackingState
         let bTrack = absorbed.campaignTrackingState
         if (aTrack.isExplicitlyStopped && bTrack.isTracked) || (bTrack.isExplicitlyStopped && aTrack.isTracked),
@@ -1426,8 +1426,8 @@ public final class OfferRepository: Sendable {
 
             let splitIssuer = Self.inferSplitIssuer(
                 originalIssuer: original.issuer,
-                newTitle: newTitle,
-                newBenefit: newBenefit,
+                evidenceKeys: splitEvidenceKeys,
+                textKeys: splitTextKeys,
                 extractedEvidence: extractedEvidence,
                 splitSources: splitSources,
                 movingEntitlements: movingEnts
@@ -1647,15 +1647,13 @@ public final class OfferRepository: Sendable {
 
     private static func inferSplitIssuer(
         originalIssuer: String,
-        newTitle: String?,
-        newBenefit: String?,
+        evidenceKeys: Set<String>,
+        textKeys: Set<String>,
         extractedEvidence: [OfferEvidence],
         splitSources: [SourceRecord],
         movingEntitlements: [EntitlementRecord]
     ) -> String {
         let origKey = IssuerRegistry.canonicalKey(for: originalIssuer)
-        let evidenceKeys = derivedKeys(evidence: extractedEvidence, sources: splitSources, entitlements: movingEntitlements)
-        let textKeys = Set(IssuerRegistry.extractEntityKeys(issuer: "", title: newTitle ?? "", text: newBenefit ?? ""))
         let allSplitKeys = evidenceKeys.union(textKeys)
 
         if !origKey.isEmpty, allSplitKeys.contains(origKey) {
@@ -1744,12 +1742,9 @@ public final class OfferRepository: Sendable {
                 .filter(sql: "deleted_at IS NOT NULL AND julianday(deleted_at) <= julianday(?)", arguments: [cutoffISO])
                 .fetchAll(db)
             for offer in expiredOffers {
-                let parts = try ParticipationRecord
+                try ParticipationRecord
                     .filter(Column("offer_id") == offer.id)
-                    .fetchAll(db)
-                for part in parts {
-                    try part.delete(db)
-                }
+                    .deleteAll(db)
                 try ReceiptFact.retire(offerID: offer.id, in: db)
                 // Independent owned entitlements are NEVER cascade-deleted (only leave linked_offer_id tolerant / intact).
                 try offer.delete(db)
@@ -1768,7 +1763,7 @@ public final class OfferRepository: Sendable {
 }
 
 extension OfferRecord {
-    /// Ignore delivery bookkeeping and independent personal actions while a match is in flight.
+    /// Ignore independent personal actions (e.g. favorites) while a match is in flight.
     func canStillAbsorb(matched base: OfferRecord) -> Bool {
         let current = userFieldTimestamps, previous = base.userFieldTimestamps
         // A lock can change the proposed result without changing the text being reviewed.

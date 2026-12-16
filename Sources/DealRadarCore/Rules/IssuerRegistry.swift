@@ -367,11 +367,20 @@ public enum IssuerRegistry {
     public static let chineseExplicitRegions = chineseMainlandRegions + ["香港", "澳门"]
 
     private static let mainlandRegionPattern = "(\(chineseMainlandRegions.joined(separator: "|")))[省市]?"
+    private static let leadingMainlandRegionRegex = try! NSRegularExpression(pattern: "^\(mainlandRegionPattern)")
+    private static let trailingMainlandRegionRegex = try! NSRegularExpression(pattern: "\(mainlandRegionPattern)$")
+
+    private static func firstMatchRange(_ regex: NSRegularExpression, in string: String) -> Range<String.Index>? {
+        guard let match = regex.firstMatch(in: string, range: NSRange(string.startIndex..<string.endIndex, in: string)) else {
+            return nil
+        }
+        return Range(match.range, in: string)
+    }
 
     private static func stripLeadingRegionPrefix(_ raw: String) -> String {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.contains("香港") && !s.contains("澳门") else { return s }
-        if let range = s.range(of: "^\(mainlandRegionPattern)", options: .regularExpression) {
+        if let range = firstMatchRange(leadingMainlandRegionRegex, in: s) {
             let candidate = String(s[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if candidate.count >= 2 { return candidate }
         }
@@ -383,12 +392,12 @@ public enum IssuerRegistry {
         for suffix in ["信用卡中心", "信用卡", "借记卡", "总行", "分行", "支行"] where s.hasSuffix(suffix) && s.count > suffix.count + 1 {
             s = String(s.dropLast(suffix.count))
         }
-        if let range = s.range(of: "\(mainlandRegionPattern)$", options: .regularExpression) {
+        if let range = firstMatchRange(trailingMainlandRegionRegex, in: s) {
             let candidate = String(s[..<range.lowerBound])
             if candidate.count >= 2 { s = candidate }
         }
         if !raw.contains("香港") && !raw.contains("澳门"),
-           let range = s.range(of: "^\(mainlandRegionPattern)", options: .regularExpression) {
+           let range = firstMatchRange(leadingMainlandRegionRegex, in: s) {
             let candidate = String(s[range.upperBound...])
             if candidate.count >= 2 { s = candidate }
         }

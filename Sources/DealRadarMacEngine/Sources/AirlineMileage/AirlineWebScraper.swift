@@ -12,8 +12,6 @@ public enum AirlineWebScraper {
     private static let lastURLDefaultsPrefix = "com.dealradar.mileage.lastCapturedURL."
 
     public static let desktopSafariUserAgent = AirlineMileageAPIClient.defaultDesktopSafariUserAgent
-    public static let mobileSafariUserAgent =
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
     public static func lastCapturedURL(for accountID: UUID) -> URL? {
         guard let raw = UserDefaults.standard.string(forKey: lastURLDefaultsPrefix + accountID.uuidString),
@@ -463,15 +461,7 @@ public enum AirlineWebScraper {
             return allowedRoots.isEmpty || allowedRoots.contains { cleanDom == $0 || cleanDom.hasSuffix(".\($0)") }
         }.count
 
-        let safePageURL: String = {
-            guard let u = webView.url, var comps = URLComponents(url: u, resolvingAgainstBaseURL: false) else {
-                return "(none)"
-            }
-            if let items = comps.queryItems, !items.isEmpty {
-                comps.queryItems = items.map { URLQueryItem(name: $0.name, value: "<redacted>") }
-            }
-            return comps.string ?? u.absoluteString
-        }()
+        let safePageURL = webView.url.map { AirlineMileageAPIClient.redactURLQuery($0.absoluteString) } ?? "(none)"
 
         var lines: [String] = [
             "Airline: \(issuerName)",
@@ -490,13 +480,7 @@ public enum AirlineWebScraper {
                 continue
             }
             let method = (req["method"] as? String)?.uppercased() ?? "GET"
-            let safeURL: String = {
-                guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return urlStr }
-                if let items = comps.queryItems, !items.isEmpty {
-                    comps.queryItems = items.map { URLQueryItem(name: $0.name, value: "<redacted>") }
-                }
-                return comps.string ?? urlStr
-            }()
+            let safeURL = AirlineMileageAPIClient.redactURLQuery(urlStr)
             let dedupKey = "\(method) \(safeURL)"
             guard seenKeys.insert(dedupKey).inserted else { continue }
             idx += 1

@@ -34,6 +34,24 @@ public final class LocalSearchEngine: @unchecked Sendable {
         ["办卡", "首刷", "新户礼", "开卡礼"],
     ]
 
+    private static let normalizedSynonymsByTerm: [String: [String]] = {
+        var map: [String: [String]] = [:]
+        for group in domainSynonyms {
+            let normalizedGroup = group.map { toSimplifiedLower($0) }
+            for term in normalizedGroup {
+                map[term, default: []].append(contentsOf: normalizedGroup)
+            }
+        }
+        return map
+    }()
+
+    private struct PreparedQueryTerm {
+        let text: String
+        let providerKey: String
+        let synonyms: [String]
+        let isPinyinEligible: Bool
+    }
+
     private struct IndexedOffer {
         let offer: OfferRecord
         let simplifiedLower: String
@@ -71,11 +89,29 @@ public final class LocalSearchEngine: @unchecked Sendable {
     ) -> [SearchHit] {
         let snapshot = lock.withLock { self.index }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let queryTerms = tokenizeQuery(trimmed).map { (text: $0, providerKey: IssuerRegistry.canonicalKey(for: $0)) }
+        let queryTerms: [PreparedQueryTerm] = tokenizeQuery(trimmed).map { term in
+            PreparedQueryTerm(
+                text: term,
+                providerKey: IssuerRegistry.canonicalKey(for: term),
+                synonyms: Self.normalizedSynonymsByTerm[term] ?? [],
+                isPinyinEligible: term.allSatisfy(\.isASCII) && term.count >= 2
+            )
+        }
+        let hasFitToken = tokens.contains {
+            if case .fitStatus = $0 { return true }
+            return false
+        }
 
         var hits: [SearchHit] = []
         for entry in snapshot {
             let offer = entry.offer
+            let precomputedFit: FitStatus? = (hasFitToken && offer.isDismissed == (scope == .dismissed))
+                ? FitEvaluator.evaluate(
+                    offer: offer,
+                    holdings: holdings,
+                    catalogInitialized: catalogInitialized
+                )
+                : nil
 
             guard OfferVisibility.includes(
                 offer,
@@ -83,13 +119,16 @@ public final class LocalSearchEngine: @unchecked Sendable {
                 holdings: holdings,
                 catalogInitialized: catalogInitialized,
                 includeIneligible: includeIneligible,
-                providerKeys: entry.providerKeys, now: now
+                providerKeys: entry.providerKeys,
+                now: now,
+                evaluatedFit: precomputedFit
             ) else { continue }
             if !matchesTokenFilters(
                 entry: entry,
                 tokens: tokens,
                 holdings: holdings,
-                catalogInitialized: catalogInitialized
+                catalogInitialized: catalogInitialized,
+                evaluatedFit: precomputedFit
             ) {
                 continue
             }
@@ -102,7 +141,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
             var totalScore = 0.0
             var matchedAll = true
             for term in queryTerms {
-                let termScore = scoreTerm(term.text, providerKey: term.providerKey, against: entry)
+                let termScore = scoreTerm(term, against: entry)
                 if termScore <= 0 {
                     matchedAll = false
                     break
@@ -223,27 +262,26 @@ public final class LocalSearchEngine: @unchecked Sendable {
         return terms
     }
 
-    private func scoreTerm(_ term: String, providerKey: String, against entry: IndexedOffer) -> Double {
+    private func scoreTerm(_ term: PreparedQueryTerm, against entry: IndexedOffer) -> Double {
         var best = 0.0
 
         // 1. Direct substring match (title / issuer / full text)
-        if entry.issuerLower.contains(term) {
+        if entry.issuerLower.contains(term.text) {
             best = max(best, 30.0)
-        } else if entry.titleLower.contains(term) {
+        } else if entry.titleLower.contains(term.text) {
             best = max(best, 25.0)
-        } else if entry.simplifiedLower.contains(term) {
+        } else if entry.simplifiedLower.contains(term.text) {
             best = max(best, 15.0)
         }
 
         // 2. Unified indexed provider key match (covers issuer aliases, payment channels, fit banks, and explicit keys)
-        if !providerKey.isEmpty && entry.providerKeys.contains(providerKey) {
+        if !term.providerKey.isEmpty && entry.providerKeys.contains(term.providerKey) {
             best = max(best, 28.0)
         }
 
         // 3. Domain synonym expansion (e.g., "贵宾厅" <-> "龙腾", "加油" <-> "中石化")
-        for group in Self.domainSynonyms where group.contains(where: { Self.toSimplifiedLower($0) == term }) {
-            for syn in group {
-                let norm = Self.toSimplifiedLower(syn)
+        if !term.synonyms.isEmpty {
+            for norm in term.synonyms {
                 if entry.titleLower.contains(norm) {
                     best = max(best, 20.0)
                     break
@@ -255,10 +293,10 @@ public final class LocalSearchEngine: @unchecked Sendable {
         }
 
         // 4. ASCII Pinyin full / initial match (e.g., "zhaohang", "zh", "fanxian", "fx")
-        if term.allSatisfy(\.isASCII) && term.count >= 2 {
-            if entry.pinyinFull.contains(term) {
+        if term.isPinyinEligible {
+            if entry.pinyinFull.contains(term.text) {
                 best = max(best, 18.0)
-            } else if entry.pinyinInitials.contains(term) {
+            } else if entry.pinyinInitials.contains(term.text) {
                 best = max(best, 14.0)
             }
         }
@@ -270,7 +308,8 @@ public final class LocalSearchEngine: @unchecked Sendable {
         entry: IndexedOffer,
         tokens: [SearchTokenFilter],
         holdings: [HoldingRecord],
-        catalogInitialized: Bool
+        catalogInitialized: Bool,
+        evaluatedFit: FitStatus?
     ) -> Bool {
         let offer = entry.offer
         for token in tokens {
@@ -285,7 +324,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
             case .favoriteOnly:
                 if !offer.isFavorite { return false }
             case .fitStatus(let expected):
-                let actual = FitEvaluator.evaluate(
+                let actual = evaluatedFit ?? FitEvaluator.evaluate(
                     offer: offer,
                     holdings: holdings,
                     catalogInitialized: catalogInitialized

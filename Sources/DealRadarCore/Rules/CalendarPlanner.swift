@@ -251,14 +251,20 @@ public enum CalendarPlanner {
         offer.campaignTrackingState.isExplicitlyStopped
     }
 
+    public static func isLongTermDeadline(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lowered = trimmed.lowercased()
+        return trimmed == "长期"
+            || trimmed == "长期有效"
+            || lowered == "long-term"
+            || lowered == "ongoing"
+    }
+
     static func parseDeadline(_ raw: String) -> ParsedDeadline? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lowered = trimmed.lowercased()
-        guard !trimmed.isEmpty,
-              trimmed != "长期",
-              trimmed != "长期有效",
-              lowered != "long-term",
-              lowered != "ongoing" else { return nil }
+        guard !trimmed.isEmpty, !isLongTermDeadline(trimmed) else { return nil }
         if let instant = ISO8601Timestamp.date(from: trimmed) {
             return .timed(instant)
         }
@@ -285,8 +291,12 @@ public enum CalendarPlanner {
     }
 
     static func governingTimeZone(for offer: OfferRecord) -> TimeZone {
-        offer.planningRules?.dropSchedule.flatMap { TimeZone(identifier: $0.timezone) }
-            ?? TimeZone(identifier: "Asia/Shanghai")!
+        governingTimeZone(for: offer.planningRules)
+    }
+
+    static func governingTimeZone(for planning: OfferPlanningRules?) -> TimeZone {
+        planning?.dropSchedule.flatMap { TimeZone(identifier: $0.timezone) }
+            ?? ISO8601Timestamp.shanghaiTimeZone
     }
 
     /// Exclusive upper-bound instant (`fireDate < cutoff`) for a parsed deadline in its governing time zone.
@@ -317,8 +327,7 @@ public enum CalendarPlanner {
     }
 
     static func civilDate(of date: Date, in timeZone: TimeZone) -> CivilDate {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = timeZone
+        let cal = ISO8601Timestamp.gregorianCalendar(for: timeZone)
         let comps = cal.dateComponents([.year, .month, .day], from: date)
         return CivilDate(year: comps.year ?? 1970, month: comps.month ?? 1, day: comps.day ?? 1)
     }
@@ -365,8 +374,7 @@ public enum CalendarPlanner {
 
     static func isoWeekBounds(year: Int, week: Int) -> (start: CivilDate, end: CivilDate)? {
         guard (1900...2200).contains(year), (1...53).contains(week) else { return nil }
-        var cal = Calendar(identifier: .iso8601)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let cal = ISO8601Timestamp.utcISO8601Calendar
         let comps = DateComponents(hour: 12, weekday: 2, weekOfYear: week, yearForWeekOfYear: year)
         guard let monday = cal.date(from: comps) else { return nil }
         let check = cal.dateComponents([.yearForWeekOfYear, .weekOfYear, .year, .month, .day], from: monday)
@@ -380,8 +388,7 @@ public enum CalendarPlanner {
 
     static func monthBounds(year: Int, month: Int) -> (start: CivilDate, end: CivilDate)? {
         guard (1900...2200).contains(year), (1...12).contains(month) else { return nil }
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let cal = ISO8601Timestamp.utcGregorianCalendar
         guard let first = cal.date(from: DateComponents(year: year, month: month, day: 1, hour: 12)),
               let range = cal.range(of: .day, in: .month, for: first) else {
             return nil

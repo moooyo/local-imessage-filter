@@ -58,13 +58,8 @@ public final class LinkMetadataAdapter: Sendable {
               scheme == "http" || scheme == "https" else {
             return .blocked(reason: "disallowed_scheme")
         }
-        if comps.user != nil || comps.password != nil || trimmed.contains("@") && (comps.host != nil && trimmed.range(of: "://")?.upperBound != nil) {
-            if let authorityEnd = comps.percentEncodedHost {
-                _ = authorityEnd
-            }
-            if comps.user != nil || comps.password != nil {
-                return .blocked(reason: "embedded_userinfo")
-            }
+        if comps.user != nil || comps.password != nil {
+            return .blocked(reason: "embedded_userinfo")
         }
         guard let host = comps.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
               !host.isEmpty else {
@@ -226,16 +221,37 @@ public final class LinkMetadataAdapter: Sendable {
         return false
     }
 
-    private static func extractMetaContent(html: String, property: String, attrName: String = "property") -> String? {
-        let escaped = NSRegularExpression.escapedPattern(for: property)
-        let patterns = [
-            #"(?is)<meta[^>]*\#(attrName)\s*=\s*["']\#(escaped)["'][^>]*content\s*=\s*["']([^"']+)["']"#,
-            #"(?is)<meta[^>]*content\s*=\s*["']([^"']+)["'][^>]*\#(attrName)\s*=\s*["']\#(escaped)["']"#,
+    private static let titleTagRegex = try! NSRegularExpression(pattern: #"(?is)<title[^>]*>(.*?)</title>"#)
+
+    private static let metaTagRegexes: [String: [NSRegularExpression]] = {
+        func makePair(property: String, attrName: String) -> [NSRegularExpression] {
+            let escaped = NSRegularExpression.escapedPattern(for: property)
+            return [
+                try! NSRegularExpression(pattern: #"(?is)<meta[^>]*\#(attrName)\s*=\s*["']\#(escaped)["'][^>]*content\s*=\s*["']([^"']+)["']"#),
+                try! NSRegularExpression(pattern: #"(?is)<meta[^>]*content\s*=\s*["']([^"']+)["'][^>]*\#(attrName)\s*=\s*["']\#(escaped)["']"#),
+            ]
+        }
+        return [
+            "property:og:title": makePair(property: "og:title", attrName: "property"),
+            "property:og:description": makePair(property: "og:description", attrName: "property"),
+            "name:description": makePair(property: "description", attrName: "name"),
         ]
+    }()
+
+    private static func extractMetaContent(html: String, property: String, attrName: String = "property") -> String? {
+        let regexes: [NSRegularExpression]
+        if let cached = metaTagRegexes["\(attrName):\(property)"] {
+            regexes = cached
+        } else {
+            let escaped = NSRegularExpression.escapedPattern(for: property)
+            regexes = [
+                #"(?is)<meta[^>]*\#(attrName)\s*=\s*["']\#(escaped)["'][^>]*content\s*=\s*["']([^"']+)["']"#,
+                #"(?is)<meta[^>]*content\s*=\s*["']([^"']+)["'][^>]*\#(attrName)\s*=\s*["']\#(escaped)["']"#,
+            ].compactMap { try? NSRegularExpression(pattern: $0) }
+        }
         let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
-        for pat in patterns {
-            if let regex = try? NSRegularExpression(pattern: pat),
-               let m = regex.firstMatch(in: html, range: nsRange),
+        for regex in regexes {
+            if let m = regex.firstMatch(in: html, range: nsRange),
                m.numberOfRanges >= 2,
                let r = Range(m.range(at: 1), in: html) {
                 let val = String(html[r]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -246,8 +262,7 @@ public final class LinkMetadataAdapter: Sendable {
     }
 
     private static func extractTitleTag(html: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: #"(?is)<title[^>]*>(.*?)</title>"#),
-              let m = regex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
+        guard let m = titleTagRegex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
               m.numberOfRanges >= 2,
               let r = Range(m.range(at: 1), in: html) else {
             return nil

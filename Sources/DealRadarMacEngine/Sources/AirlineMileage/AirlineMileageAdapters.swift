@@ -227,7 +227,6 @@ enum AirlineAdapterParsingHelpers {
     /// and unions expiry batches deduplicated by calendar day.
     static func mergeSnapshots(_ snapshots: [ParsedMileageSnapshot], issuerName: String) -> ParsedMileageSnapshot {
         var balance: Double?
-        var delta: Double?
         var qualifyingSegments: Double?
         var qualifyingMiles: Double?
         var tierName: String?
@@ -237,9 +236,6 @@ enum AirlineAdapterParsingHelpers {
         for snap in snapshots {
             if balance == nil, let b = snap.availableBalance {
                 balance = b
-            }
-            if delta == nil, let d = snap.signedDelta {
-                delta = d
             }
             if qualifyingSegments == nil, let seg = snap.qualifyingSegments {
                 qualifyingSegments = seg
@@ -277,7 +273,6 @@ enum AirlineAdapterParsingHelpers {
             tierName: tierName,
             memberNumberMasked: memberMasked,
             availableBalance: balance,
-            signedDelta: delta,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
             expiringBatches: mergedBatches,

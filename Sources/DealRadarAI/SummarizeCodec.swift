@@ -42,18 +42,14 @@ public enum SummarizeCodec {
         return sanitizeMarkdown(resp.content)
     }
 
+    private static let htmlTagRegex = try! NSRegularExpression(pattern: #"<[^>]+>"#)
+    private static let unsafeSchemeRegex = try! NSRegularExpression(pattern: #"(?i)\b(javascript|file|data):[^\s)\]]+"#)
+
     /// Strips `<think>...</think>`, raw HTML tags, and unsafe URL schemes (`javascript:`, `file:`, `data:`).
     public static func sanitizeMarkdown(_ raw: String) -> String {
-        var s = raw
-        if let think = try? NSRegularExpression(pattern: #"<think>.*?</think>"#, options: [.dotMatchesLineSeparators]) {
-            s = think.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: "")
-        }
-        if let html = try? NSRegularExpression(pattern: #"<[^>]+>"#, options: []) {
-            s = html.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: "")
-        }
-        if let unsafeScheme = try? NSRegularExpression(pattern: #"(?i)\b(javascript|file|data):[^\s)\]]+"#, options: []) {
-            s = unsafeScheme.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: "")
-        }
+        var s = OMLXClient.stripThinkingBlocks(raw)
+        s = htmlTagRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: "")
+        s = unsafeSchemeRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: "")
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

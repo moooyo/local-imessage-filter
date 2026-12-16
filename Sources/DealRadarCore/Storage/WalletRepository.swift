@@ -1722,12 +1722,12 @@ public final class WalletRepository: Sendable {
                   rec.family == .pointsMilesAccount else { throw WriteConflict.inactive }
             guard rec.metadataJSON == base.metadataJSON, rec.buckets == base.buckets,
                   rec.logs == base.logs else { throw WriteConflict.stale("airline") }
+            var priorMeta = rec.airlineMetadata
             let latestPrior = [
-                rec.airlineMetadata.observationAt,
-                rec.airlineMetadata.lastRefreshedAt,
-                rec.airlineMetadata.redeemableVerifiedAt,
-                rec.airlineMetadata.calibratedAt,
-                rec.airlineMetadata.redeemableInvalidatedAt,
+                priorMeta.lastRefreshedAt,
+                priorMeta.redeemableVerifiedAt,
+                priorMeta.calibratedAt,
+                priorMeta.redeemableInvalidatedAt,
                 rec.ledger
                     .filter { $0.deletedAt == nil && $0.unit == .miles }
                     .map(\.effectiveAt)
@@ -1735,11 +1735,10 @@ public final class WalletRepository: Sendable {
             ].compactMap { $0 }.reduce(nil as String?) { FieldClock.latest($0, $1) }
             let observation = FieldClock.next(now, after: latestPrior)
             if var metadata = verifiedMetadata {
-                metadata.observationAt = observation
-                metadata.calibratedAt = rec.airlineMetadata.calibratedAt
-                metadata.redeemableVerifiedAt = rec.airlineMetadata.redeemableVerifiedAt
-                metadata.redeemableInvalidatedAt = rec.airlineMetadata.redeemableInvalidatedAt
-                metadata.redeemableBatchesPendingVerification = rec.airlineMetadata.redeemableBatchesPendingVerification
+                metadata.calibratedAt = priorMeta.calibratedAt
+                metadata.redeemableVerifiedAt = priorMeta.redeemableVerifiedAt
+                metadata.redeemableInvalidatedAt = priorMeta.redeemableInvalidatedAt
+                metadata.redeemableBatchesPendingVerification = priorMeta.redeemableBatchesPendingVerification
                 metadata.sessionNeedsReauth = false
                 metadata.lastRefreshedAt = observation
                 if let redeemableBatches {
@@ -1762,9 +1761,9 @@ public final class WalletRepository: Sendable {
                 }
                 Self.reconcileAirlineCalibrationMetadata(&rec)
             } else {
-                if rec.airlineMetadata.sessionNeedsReauth { return rec }
-                rec.airlineMetadata.sessionNeedsReauth = true
-                rec.airlineMetadata.observationAt = observation
+                if priorMeta.sessionNeedsReauth { return rec }
+                priorMeta.sessionNeedsReauth = true
+                rec.airlineMetadata = priorMeta
             }
             try rec.update(db)
             return rec
