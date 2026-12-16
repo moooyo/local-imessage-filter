@@ -409,11 +409,34 @@ public final class OfferRepository: Sendable {
             guard Set(offer.splitFromSourceIds).isDisjoint(with: incoming) else {
                 throw OfferRepositoryError.mergeBlockedByExplicitSplit
             }
-            if let v = updatedTitle, !offer.isFieldProtected("title") { offer.title = v }
-            if let v = updatedBenefit, !offer.isFieldProtected("benefit") { offer.benefit = v }
-            if let v = updatedCadence, !offer.isFieldProtected("cadence") { offer.cadence = v }
-            if let v = updatedDeadline, !offer.isFieldProtected("deadline") { offer.deadline = v }
-            if let v = updatedPath, !offer.isFieldProtected("path") { offer.path = v }
+            let changeSourceId = newEvidence.first?.sourceId
+                ?? newEntries.first?.sourceId
+                ?? newAttachments.first?.sourceId
+            if let v = updatedTitle, !offer.isFieldProtected("title") {
+                let prev = offer.title
+                offer.title = v
+                offer.appendFieldChange(field: "title", previous: prev, current: v, changedAt: now, sourceId: changeSourceId)
+            }
+            if let v = updatedBenefit, !offer.isFieldProtected("benefit") {
+                let prev = offer.benefit
+                offer.benefit = v
+                offer.appendFieldChange(field: "benefit", previous: prev, current: v, changedAt: now, sourceId: changeSourceId)
+            }
+            if let v = updatedCadence, !offer.isFieldProtected("cadence") {
+                let prev = offer.cadence
+                offer.cadence = v
+                offer.appendFieldChange(field: "cadence", previous: prev, current: v, changedAt: now, sourceId: changeSourceId)
+            }
+            if let v = updatedDeadline, !offer.isFieldProtected("deadline") {
+                let prev = offer.deadline
+                offer.deadline = v
+                offer.appendFieldChange(field: "deadline", previous: prev, current: v, changedAt: now, sourceId: changeSourceId)
+            }
+            if let v = updatedPath, !offer.isFieldProtected("path") {
+                let prev = offer.path
+                offer.path = v
+                offer.appendFieldChange(field: "path", previous: prev, current: v, changedAt: now, sourceId: changeSourceId)
+            }
             if let fitPredicate {
                 let (reconciled, _) = OfferVisibility.reconciledFitPredicate(
                     fitPredicate,

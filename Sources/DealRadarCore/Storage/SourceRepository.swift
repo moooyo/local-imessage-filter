@@ -405,4 +405,259 @@ public final class SourceRepository: Sendable {
             )
         }
     }
+
+    // MARK: - Consumed Message Log (SMS vs WeChat Separated) & Error-Case Tagging
+
+    private struct FlaggedErrorCaseJSONLRow: Encodable {
+        let sourceId: String
+        let channel: String
+        let kind: String
+        let streamKey: String
+        let senderId: String?
+        let receivedAt: String
+        let rawText: String
+        let outcome: String
+        let linkedOfferIds: [String]
+        let linkedReceiptFactIds: [String]
+        let errorCategory: String?
+        let errorNote: String?
+        let flaggedAt: String?
+
+        enum CodingKeys: String, CodingKey {
+            case sourceId = "source_id"
+            case channel
+            case kind
+            case streamKey = "stream_key"
+            case senderId = "sender_id"
+            case receivedAt = "received_at"
+            case rawText = "raw_text"
+            case outcome
+            case linkedOfferIds = "linked_offer_ids"
+            case linkedReceiptFactIds = "linked_receipt_fact_ids"
+            case errorCategory = "error_category"
+            case errorNote = "error_note"
+            case flaggedAt = "flagged_at"
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(sourceId, forKey: .sourceId)
+            try c.encode(channel, forKey: .channel)
+            try c.encode(kind, forKey: .kind)
+            try c.encode(streamKey, forKey: .streamKey)
+            try c.encode(senderId, forKey: .senderId)
+            try c.encode(receivedAt, forKey: .receivedAt)
+            try c.encode(rawText, forKey: .rawText)
+            try c.encode(outcome, forKey: .outcome)
+            try c.encode(linkedOfferIds, forKey: .linkedOfferIds)
+            try c.encode(linkedReceiptFactIds, forKey: .linkedReceiptFactIds)
+            try c.encode(errorCategory, forKey: .errorCategory)
+            try c.encode(errorNote, forKey: .errorNote)
+            try c.encode(flaggedAt, forKey: .flaggedAt)
+        }
+    }
+
+    public func fetchConsumedSources(
+        channel: ConsumedSourceChannel? = nil,
+        outcome: SourceConsumptionOutcome? = nil,
+        flaggedOnly: Bool = false,
+        limit: Int = 200
+    ) throws -> [ConsumedSourceSummary] {
+        guard limit > 0 else { return [] }
+        return try db.read { db in
+            try Self.queryConsumedSources(
+                channel: channel,
+                outcome: outcome,
+                flaggedOnly: flaggedOnly,
+                limit: limit,
+                in: db
+            )
+        }
+    }
+
+    @discardableResult
+    public func flagSourceError(
+        id: String,
+        category: SourceErrorCategory,
+        note: String? = nil,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> SourceRecord {
+        try db.write { db in
+            guard var src = try SourceRecord.fetchOne(db, key: id) else {
+                throw SourceRepositoryError.sourceNotFound(id)
+            }
+            src.errorFlag = true
+            src.errorCategory = category
+            let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+            src.errorNote = (trimmed?.isEmpty == false) ? trimmed : nil
+            src.flaggedAt = now
+            src.updatedAt = now
+            try src.update(db)
+            return src
+        }
+    }
+
+    @discardableResult
+    public func clearSourceError(
+        id: String,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> SourceRecord {
+        try db.write { db in
+            guard var src = try SourceRecord.fetchOne(db, key: id) else {
+                throw SourceRepositoryError.sourceNotFound(id)
+            }
+            src.errorFlag = false
+            src.errorCategory = nil
+            src.errorNote = nil
+            src.flaggedAt = nil
+            src.updatedAt = now
+            try src.update(db)
+            return src
+        }
+    }
+
+    public func exportFlaggedErrorCasesJSONL(channel: ConsumedSourceChannel? = nil) throws -> String {
+        let summaries = try db.read { db in
+            try Self.queryConsumedSources(
+                channel: channel,
+                outcome: nil,
+                flaggedOnly: true,
+                limit: nil,
+                in: db
+            )
+        }
+        guard !summaries.isEmpty else { return "" }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        var lines: [String] = []
+        lines.reserveCapacity(summaries.count)
+        for item in summaries {
+            let payload = FlaggedErrorCaseJSONLRow(
+                sourceId: item.source.id,
+                channel: item.channel.rawValue,
+                kind: item.source.kind.rawValue,
+                streamKey: item.source.streamKey,
+                senderId: item.source.senderId,
+                receivedAt: item.source.receivedAt,
+                rawText: item.source.rawText,
+                outcome: item.outcome.rawValue,
+                linkedOfferIds: item.linkedOfferIds,
+                linkedReceiptFactIds: item.linkedReceiptFactIds,
+                errorCategory: item.source.errorCategory?.rawValue,
+                errorNote: item.source.errorNote,
+                flaggedAt: item.source.flaggedAt
+            )
+            let data = try encoder.encode(payload)
+            if let line = String(data: data, encoding: .utf8) {
+                lines.append(line)
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func queryConsumedSources(
+        channel: ConsumedSourceChannel?,
+        outcome: SourceConsumptionOutcome?,
+        flaggedOnly: Bool,
+        limit: Int?,
+        in db: Database
+    ) throws -> [ConsumedSourceSummary] {
+        var req = SourceRecord.all()
+        if let channel {
+            let kinds: [String] = switch channel {
+            case .sms:
+                [SourceKind.messages.rawValue]
+            case .wechat:
+                [SourceKind.wxGroup.rawValue, SourceKind.wxOfficial.rawValue]
+            case .manualImport:
+                [SourceKind.manual.rawValue, SourceKind.poster.rawValue]
+            }
+            req = req.filter(kinds.contains(Column("kind")))
+        }
+        if flaggedOnly {
+            req = req.filter(Column("error_flag") == true)
+        }
+        req = req.order(sql: "julianday(received_at) DESC, id ASC")
+        if outcome == nil, let limit {
+            req = req.limit(limit)
+        }
+
+        let sources = try req.fetchAll(db)
+        guard !sources.isEmpty else { return [] }
+
+        let sourceIDs = Set(sources.map(\.id))
+        var offerIDsBySource: [String: Set<String>] = [:]
+        var factIDsBySource: [String: Set<String>] = [:]
+
+        // 1. Linked offers from discovery_results
+        let discoveryRows = try Row.fetchAll(
+            db,
+            sql: "SELECT source_id, offer_id FROM discovery_results WHERE offer_id IS NOT NULL"
+        )
+        for row in discoveryRows {
+            guard let srcId: String = row["source_id"],
+                  sourceIDs.contains(srcId),
+                  let offerId: String = row["offer_id"] else { continue }
+            offerIDsBySource[srcId, default: []].insert(offerId)
+        }
+
+        // 2. Linked offers from offers.source_ids_json
+        let offerRows = try Row.fetchAll(
+            db,
+            sql: "SELECT id, source_ids_json FROM offers WHERE source_ids_json != '[]'"
+        )
+        for row in offerRows {
+            guard let offerId: String = row["id"],
+                  let rawJSON: String = row["source_ids_json"] else { continue }
+            for srcId in CoreJSON.decode([String].self, from: rawJSON, default: []) where sourceIDs.contains(srcId) {
+                offerIDsBySource[srcId, default: []].insert(offerId)
+            }
+        }
+
+        // 3. Linked receipt_facts
+        let factRows = try Row.fetchAll(
+            db,
+            sql: "SELECT id, source_id FROM receipt_facts"
+        )
+        for row in factRows {
+            guard let factId: String = row["id"],
+                  let srcId: String = row["source_id"],
+                  sourceIDs.contains(srcId) else { continue }
+            factIDsBySource[srcId, default: []].insert(factId)
+        }
+
+        var summaries: [ConsumedSourceSummary] = []
+        summaries.reserveCapacity(limit.map { min($0, sources.count) } ?? sources.count)
+
+        for src in sources {
+            let linkedOffers = Array(offerIDsBySource[src.id] ?? []).sorted()
+            let linkedFacts = Array(factIDsBySource[src.id] ?? []).sorted()
+            let computedOutcome: SourceConsumptionOutcome
+            if src.discoverStatus == .failed || src.factStatus == .failed {
+                computedOutcome = .failed
+            } else if src.discoverStatus == .pending || src.factStatus == .pending {
+                computedOutcome = .pending
+            } else if !linkedOffers.isEmpty || !linkedFacts.isEmpty {
+                computedOutcome = .ingested
+            } else {
+                computedOutcome = .filteredOut
+            }
+            if let outcome, computedOutcome != outcome {
+                continue
+            }
+            summaries.append(
+                ConsumedSourceSummary(
+                    source: src,
+                    channel: src.kind.consumedChannel,
+                    outcome: computedOutcome,
+                    linkedOfferIds: linkedOffers,
+                    linkedReceiptFactIds: linkedFacts
+                )
+            )
+            if let limit, summaries.count >= limit {
+                break
+            }
+        }
+        return summaries
+    }
 }

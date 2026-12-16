@@ -243,7 +243,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
                     eventIdentity: item.identity, kind: .expiringEntitlement(entitlementId: item.identity.targetRecordID),
                     title: item.title, subtitle: item.detail, dueDisplay: day
                 ))
-            case .pendingFactConfirmation, .overduePayoutCheck:
+            case .pendingFactConfirmation, .overduePayoutCheck, .activeProgress, .estimatedPayout:
                 continue
             }
         }

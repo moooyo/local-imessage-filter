@@ -9,12 +9,14 @@ public enum OfferScope: Sendable {
 public enum OfferVisibility {
     public static func includes(
         _ offer: OfferRecord, scope: OfferScope, holdings: [HoldingRecord],
-        catalogInitialized: Bool, includeIneligible: Bool = false, now: Date = Date()
+        catalogInitialized: Bool, includeIneligible: Bool = false,
+        ignoredSeriesKeys: Set<String> = [], now: Date = Date()
     ) -> Bool {
         includes(
             offer, scope: scope, holdings: holdings,
             catalogInitialized: catalogInitialized,
             includeIneligible: includeIneligible,
+            ignoredSeriesKeys: ignoredSeriesKeys,
             providerKeys: nil, now: now
         )
     }
@@ -22,6 +24,7 @@ public enum OfferVisibility {
     static func includes(
         _ offer: OfferRecord, scope: OfferScope, holdings: [HoldingRecord],
         catalogInitialized: Bool, includeIneligible: Bool = false,
+        ignoredSeriesKeys: Set<String> = [],
         providerKeys: Set<String>?, now: Date,
         evaluatedFit: FitStatus? = nil
     ) -> Bool {
@@ -31,7 +34,13 @@ public enum OfferVisibility {
         case .global, .dismissed: return true
         case .favorites: return offer.isFavorite && !hasEnded(offer, now: now)
         case .discovery:
-            guard !hasEnded(offer, now: now), isAssociated(offer, holdings: holdings, providerKeys: providerKeys) else { return false }
+            if !ignoredSeriesKeys.isEmpty && ignoredSeriesKeys.contains(offer.effectiveSeriesKey) {
+                return false
+            }
+            guard !hasEnded(offer, now: now),
+                  offer.isManual || isAssociated(offer, holdings: holdings, providerKeys: providerKeys) else {
+                return false
+            }
             if includeIneligible { return true }
             let fit = evaluatedFit ?? FitEvaluator.evaluate(
                 offer: offer, holdings: holdings, catalogInitialized: catalogInitialized

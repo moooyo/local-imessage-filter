@@ -120,6 +120,50 @@ public final class WalletRepository: Sendable {
         }
     }
 
+    public func fetchIgnoredSeries() throws -> [String] {
+        try fetchUserProfile().ignoredSeriesKeys
+    }
+
+    @discardableResult
+    public func ignoreSeries(
+        key: String,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> UserProfileRecord {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try db.write { db in
+            var profile = try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID)
+                ?? UserProfileRecord(updatedAt: now)
+            guard !trimmed.isEmpty else { return profile }
+            var keys = profile.ignoredSeriesKeys
+            if !keys.contains(trimmed) {
+                keys.append(trimmed)
+                profile.ignoredSeriesKeys = keys
+            }
+            profile.updatedAt = now
+            try profile.save(db)
+            return profile
+        }
+    }
+
+    @discardableResult
+    public func unignoreSeries(
+        key: String,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> UserProfileRecord {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try db.write { db in
+            var profile = try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID)
+                ?? UserProfileRecord(updatedAt: now)
+            guard !trimmed.isEmpty else { return profile }
+            var keys = profile.ignoredSeriesKeys
+            keys.removeAll { $0 == trimmed }
+            profile.ignoredSeriesKeys = keys
+            profile.updatedAt = now
+            try profile.save(db)
+            return profile
+        }
+    }
+
     // MARK: - Holdings
 
     @discardableResult

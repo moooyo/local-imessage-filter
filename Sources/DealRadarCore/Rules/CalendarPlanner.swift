@@ -15,13 +15,21 @@ public struct CalendarEventOptions: OptionSet, Hashable, Sendable {
     public static let airlineValidity = Self(rawValue: 1 << 2)
     public static let personalReminders = Self(rawValue: 1 << 3)
     public static let campaignDeadlines = Self(rawValue: 1 << 4)
+    public static let linkedClaimDeadlines = Self(rawValue: 1 << 5)
+    public static let estimatedPayouts = Self(rawValue: 1 << 6)
 
     /// Default unified projection preserving historical behavior.
     public static let `default`: Self = [.trackedOccurrences, .walletExpiries, .airlineValidity]
-    /// Tracking-space calendar: tracked occurrences, distinct campaign deadlines, and active personal reminders.
-    public static let trackingWorkspace: Self = [.trackedOccurrences, .campaignDeadlines, .personalReminders]
+    /// Tracking-space calendar: tracked occurrences, distinct campaign deadlines, active personal reminders,
+    /// linked claimable deadlines, and informational estimated payout dates.
+    public static let trackingWorkspace: Self = [
+        .trackedOccurrences, .campaignDeadlines, .personalReminders, .linkedClaimDeadlines, .estimatedPayouts
+    ]
     /// All calendar sources combined.
-    public static let all: Self = [.trackedOccurrences, .walletExpiries, .airlineValidity, .personalReminders, .campaignDeadlines]
+    public static let all: Self = [
+        .trackedOccurrences, .walletExpiries, .airlineValidity, .personalReminders,
+        .campaignDeadlines, .linkedClaimDeadlines, .estimatedPayouts
+    ]
 }
 
 struct ProjectedWalletEvent: Equatable {
@@ -321,6 +329,12 @@ public enum CalendarPlanner {
         }
 
         // 4. Non-airline wallet expiries & official promised payout deadlines (shared projection)
+        let trackedOfferIDs = Set(
+            offers.filter { $0.deletedAt == nil && $0.trackingState != .untracked }.map(\.id)
+                + participations.map(\.offerId)
+        )
+        let trackedParticipationIDs = Set(participations.map(\.id))
+
         if options.contains(.walletExpiries) {
             for walletEvent in projectWalletEvents(entitlements: entitlements, localTimeZone: localTimeZone)
             where walletEvent.localDate >= startCivil && walletEvent.localDate <= endCivil {
@@ -344,7 +358,80 @@ public enum CalendarPlanner {
                         occurrenceState: nil,
                         airlineEvent: nil,
                         isMuted: walletEvent.isMuted,
-                        remindersEnabled: !walletEvent.isMuted
+                        remindersEnabled: !walletEvent.isMuted,
+                        isInformational: false
+                    )
+                )
+            }
+        }
+
+        // 4B. Linked claimable reward deadlines for tracked campaigns (when full walletExpiries is not active)
+        if options.contains(.linkedClaimDeadlines) && !options.contains(.walletExpiries) {
+            var seenLinkedClaimIDs = Set<String>()
+            for ent in entitlements where seenLinkedClaimIDs.insert(ent.id).inserted {
+                guard ent.deletedAt == nil,
+                      ent.state == .claimable,
+                      !isAirlineValidityAccount(ent),
+                      let expStr = ent.expiresAt,
+                      let parsed = parseDeadline(expStr) else { continue }
+                let isLinked = (ent.linkedOfferId.map { trackedOfferIDs.contains($0) } ?? false)
+                    || (ent.linkedParticipationId.map { trackedParticipationIDs.contains($0) } ?? false)
+                guard isLinked else { continue }
+                if let bal = BalanceCalculator.remainingBalance(from: ent.logs), bal.minorUnits <= 0 {
+                    continue
+                }
+                let (localDate, exactTime) = resolveDeadline(parsed, in: localTimeZone)
+                guard localDate >= startCivil && localDate <= endCivil else { continue }
+                events.append(
+                    CalendarEvent(
+                        identity: .walletExpiry(entitlementID: ent.id),
+                        localDate: localDate,
+                        exactTime: exactTime,
+                        governingTimeZoneID: localTimeZone.identifier,
+                        issuer: ent.issuer,
+                        title: "\(ent.issuer) · \(ent.title)",
+                        subtitle: "领取截止",
+                        periodKey: ent.periodKey,
+                        occurrenceState: nil,
+                        airlineEvent: nil,
+                        isMuted: ent.muted,
+                        remindersEnabled: !ent.muted,
+                        isInformational: false
+                    )
+                )
+            }
+        }
+
+        // 4C. Informational estimated payout dates for promised rewards (never triggers reminders or pending badges)
+        if options.contains(.estimatedPayouts) {
+            var seenEstimatedIDs = Set<String>()
+            for ent in entitlements where seenEstimatedIDs.insert(ent.id).inserted {
+                guard ent.deletedAt == nil,
+                      ent.state == .promised,
+                      let estStr = ent.rewardMetadata.estimatedPayoutDate,
+                      let parsed = parseDeadline(estStr) else { continue }
+                if !options.contains(.walletExpiries) {
+                    let isLinked = (ent.linkedOfferId.map { trackedOfferIDs.contains($0) } ?? false)
+                        || (ent.linkedParticipationId.map { trackedParticipationIDs.contains($0) } ?? false)
+                    guard isLinked else { continue }
+                }
+                let (localDate, exactTime) = resolveDeadline(parsed, in: localTimeZone)
+                guard localDate >= startCivil && localDate <= endCivil else { continue }
+                events.append(
+                    CalendarEvent(
+                        identity: .estimatedPayout(entitlementID: ent.id),
+                        localDate: localDate,
+                        exactTime: exactTime,
+                        governingTimeZoneID: localTimeZone.identifier,
+                        issuer: ent.issuer,
+                        title: "\(ent.issuer) · \(ent.title)",
+                        subtitle: "预计发放 · 仅供参考",
+                        periodKey: ent.periodKey,
+                        occurrenceState: nil,
+                        airlineEvent: nil,
+                        isMuted: ent.muted,
+                        remindersEnabled: false,
+                        isInformational: true
                     )
                 )
             }

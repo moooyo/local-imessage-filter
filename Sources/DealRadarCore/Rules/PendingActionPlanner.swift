@@ -64,6 +64,11 @@ public enum PendingActionSection: Int, Codable, Hashable, Comparable, CaseIterab
     case needsConfirmation = 0
     case expiringWallet = 1
     case trackedDeadlinesAndDrops = 2
+    case activeProgress = 3
+
+    public var countsTowardBadge: Bool {
+        self != .activeProgress
+    }
 
     public static func < (lhs: PendingActionSection, rhs: PendingActionSection) -> Bool {
         lhs.rawValue < rhs.rawValue
@@ -123,7 +128,11 @@ public struct PendingActionSummary: Equatable, Sendable {
     }
 
     public var badgeCount: Int {
-        items.count
+        items.filter(\.section.countsTowardBadge).count
+    }
+
+    public var actionableItems: [PendingActionItem] {
+        items.filter(\.section.countsTowardBadge)
     }
 
     public func items(in section: PendingActionSection) -> [PendingActionItem] {
@@ -147,6 +156,7 @@ public struct CalendarEvent: Equatable, Hashable, Sendable {
     public let airlineEvent: AirlineValidityEvent?
     public let isMuted: Bool
     public let remindersEnabled: Bool
+    public let isInformational: Bool
 
     public init(
         identity: ActionEventIdentity,
@@ -160,7 +170,8 @@ public struct CalendarEvent: Equatable, Hashable, Sendable {
         occurrenceState: EnrollmentState?,
         airlineEvent: AirlineValidityEvent?,
         isMuted: Bool,
-        remindersEnabled: Bool
+        remindersEnabled: Bool,
+        isInformational: Bool = false
     ) {
         self.identity = identity
         self.localDate = localDate
@@ -174,6 +185,7 @@ public struct CalendarEvent: Equatable, Hashable, Sendable {
         self.airlineEvent = airlineEvent
         self.isMuted = isMuted
         self.remindersEnabled = remindersEnabled
+        self.isInformational = isInformational
     }
 }
 
@@ -363,6 +375,34 @@ public enum PendingActionPlanner {
             )
         }
 
+        // MARK: Section 4 — Active Progress Snapshots (Uncounted)
+        let activeOffersByID = Dictionary(
+            uniqueKeysWithValues: offers
+                .filter { $0.deletedAt == nil && !$0.trackingState.isExplicitlyStopped }
+                .map { ($0.id, $0) }
+        )
+        for part in participations where part.trackingEnabled && part.enrollmentState != .skipped {
+            guard let offer = activeOffersByID[part.offerId],
+                  let latest = BalanceCalculator.headlineProgressSnapshot(from: part.logs) else {
+                continue
+            }
+            let detail = formatProgressDetail(snapshot: latest, offer: offer)
+            let identity = ActionEventIdentity.activeProgress(participationID: part.id)
+            byIdentity[identity] = PendingActionItem(
+                identity: identity,
+                section: .activeProgress,
+                title: "\(offer.issuer) · \(offer.title)",
+                detail: detail,
+                localDate: today,
+                exactTime: nil,
+                governingTimeZoneID: localTimeZone.identifier,
+                isMuted: false,
+                remindersEnabled: false,
+                requiresFitVerification: false,
+                airlineEvent: nil
+            )
+        }
+
         let sorted = byIdentity.values.sorted { lhs, rhs in
             if lhs.section != rhs.section { return lhs.section < rhs.section }
             if lhs.localDate != rhs.localDate { return lhs.localDate < rhs.localDate }
@@ -370,5 +410,36 @@ public enum PendingActionPlanner {
             return lhs.identity.stableID < rhs.identity.stableID
         }
         return PendingActionSummary(items: sorted)
+    }
+
+    private static func formatProgressDetail(snapshot: ProgressSnapshot, offer: OfferRecord) -> String {
+        let trimmedLabel = snapshot.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        var summary: String
+        if let val = snapshot.value {
+            let formatted = val.formattedString
+            if trimmedLabel.isEmpty {
+                summary = formatted
+            } else if trimmedLabel.contains(formatted) {
+                summary = trimmedLabel
+            } else {
+                summary = "\(trimmedLabel) (\(formatted))"
+            }
+            if let tiers = offer.planningRules?.tiers, !tiers.isEmpty {
+                let matchingTiers = tiers.filter { $0.threshold.unit == val.unit }
+                let targetTier = matchingTiers
+                    .sorted { $0.threshold.minorUnits < $1.threshold.minorUnits }
+                    .first { $0.threshold.minorUnits > val.minorUnits }
+                    ?? matchingTiers.max { $0.threshold.minorUnits < $1.threshold.minorUnits }
+                if let targetTier {
+                    summary += " / 目标 \(targetTier.threshold.formattedString)"
+                }
+            }
+        } else {
+            summary = trimmedLabel.isEmpty ? "进度已更新" : trimmedLabel
+        }
+        if let cutoff = snapshot.cutoffDate {
+            summary += " · 截至 \(cutoff.isoString)"
+        }
+        return summary
     }
 }

@@ -341,6 +341,7 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var quietStartHour: Int
     public var quietEndHour: Int
     public var daytimeReminderHour: Int
+    public var ignoredSeriesJSON: String
     public var updatedAt: String
 
     public enum CodingKeys: String, CodingKey {
@@ -349,6 +350,7 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
         case quietStartHour = "quiet_start_hour"
         case quietEndHour = "quiet_end_hour"
         case daytimeReminderHour = "daytime_reminder_hour"
+        case ignoredSeriesJSON = "ignored_series_json"
         case updatedAt = "updated_at"
     }
 
@@ -358,13 +360,28 @@ public struct UserProfileRecord: Codable, Hashable, Sendable, FetchableRecord, P
         quietStartHour: Int = 23,
         quietEndHour: Int = 8,
         daytimeReminderHour: Int = 10,
-        updatedAt: String = ISO8601Timestamp.string()
+        updatedAt: String = ISO8601Timestamp.string(),
+        ignoredSeriesKeys: [String] = []
     ) {
         self.id = id
         self.catalogInitialized = catalogInitialized
         self.quietStartHour = quietStartHour
         self.quietEndHour = quietEndHour
         self.daytimeReminderHour = max(0, min(23, daytimeReminderHour))
+        let normalizedSeries = Array(
+            Set(ignoredSeriesKeys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        ).sorted()
+        self.ignoredSeriesJSON = CoreJSON.encode(normalizedSeries)
         self.updatedAt = updatedAt
+    }
+
+    public var ignoredSeriesKeys: [String] {
+        get { CoreJSON.decode([String].self, from: ignoredSeriesJSON, default: []) }
+        set {
+            let normalized = Array(
+                Set(newValue.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+            ).sorted()
+            ignoredSeriesJSON = CoreJSON.encode(normalized)
+        }
     }
 }

@@ -53,6 +53,67 @@ extension OfferRepository {
         }
     }
 
+    /// Atomically restores all soft-deleted offers in `offerIds` inside a single write transaction.
+    @discardableResult
+    public func restoreOffers(
+        offerIds: [String],
+        now: String = ISO8601Timestamp.string()
+    ) throws -> [OfferRecord] {
+        var seen = Set<String>()
+        let orderedIDs = offerIds.filter { seen.insert($0).inserted }
+        guard !orderedIDs.isEmpty else { return [] }
+        return try db.write { db in
+            let trashed = try OfferRecord
+                .filter(orderedIDs.contains(Column("id")) && Column("deleted_at") != nil)
+                .fetchAll(db)
+            var byID = Dictionary(uniqueKeysWithValues: trashed.map { ($0.id, $0) })
+            var restored: [OfferRecord] = []
+            for id in orderedIDs {
+                guard var offer = byID.removeValue(forKey: id) else { continue }
+                offer.deletedAt = nil
+                try offer.update(db)
+                restored.append(offer)
+            }
+            return restored
+        }
+    }
+
+    /// Permanently hard-deletes a single offer, cascading linked `participations` and retiring
+    /// `receipt_facts` while strictly preserving independent owned `entitlements`.
+    public func purgeOffer(offerId: String) throws {
+        try db.write { db in
+            guard let offer = try OfferRecord.fetchOne(db, key: offerId) else {
+                throw OfferRepositoryError.offerNotFound(offerId)
+            }
+            try Self.hardDeleteOffer(offer, in: db)
+        }
+    }
+
+    /// Atomically purges all soft-deleted offers and all soft-deleted entitlements from 30-day trash,
+    /// preserving all active independent entitlements.
+    @discardableResult
+    public func emptyTrash(
+        now: String = ISO8601Timestamp.string()
+    ) throws -> (offersPurged: Int, entitlementsPurged: Int) {
+        try db.write { db in
+            let trashedOffers = try OfferRecord
+                .filter(Column("deleted_at") != nil)
+                .fetchAll(db)
+            for offer in trashedOffers {
+                try Self.hardDeleteOffer(offer, in: db)
+            }
+
+            let trashedEntitlements = try EntitlementRecord
+                .filter(Column("deleted_at") != nil)
+                .fetchAll(db)
+            for ent in trashedEntitlements {
+                try WalletRepository.purgeEntitlement(id: ent.id, in: db, now: now)
+            }
+
+            return (offersPurged: trashedOffers.count, entitlementsPurged: trashedEntitlements.count)
+        }
+    }
+
     /// Hard-deletes trash offers and independently trashed entitlements at or before the supplied retention cutoff,
     /// cascading offer purge to linked `participations` while strictly preserving active independent owned `entitlements` (Q1/B6/Q3).
     @discardableResult
@@ -63,12 +124,7 @@ extension OfferRepository {
                 .filter(sql: "deleted_at IS NOT NULL AND julianday(deleted_at) <= julianday(?)", arguments: [cutoffISO])
                 .fetchAll(db)
             for offer in expiredOffers {
-                try ParticipationRecord
-                    .filter(Column("offer_id") == offer.id)
-                    .deleteAll(db)
-                try ReceiptFact.retire(offerID: offer.id, in: db)
-                // Independent owned entitlements are NEVER cascade-deleted (only leave linked_offer_id tolerant / intact).
-                try offer.delete(db)
+                try Self.hardDeleteOffer(offer, in: db)
             }
 
             let expiredEntitlements = try EntitlementRecord
@@ -80,5 +136,14 @@ extension OfferRepository {
 
             return expiredOffers.count + expiredEntitlements.count
         }
+    }
+
+    private static func hardDeleteOffer(_ offer: OfferRecord, in db: Database) throws {
+        try ParticipationRecord
+            .filter(Column("offer_id") == offer.id)
+            .deleteAll(db)
+        try ReceiptFact.retire(offerID: offer.id, in: db)
+        // Independent owned entitlements are NEVER cascade-deleted (only leave linked_offer_id tolerant / intact).
+        try offer.delete(db)
     }
 }
