@@ -114,7 +114,11 @@ struct ReceiptObservationTests {
         #expect(throws: WriteConflict.stale("period")) {
             try repo.confirmPendingEnrollment(sourceId: msg.id, pending: item, offer: offer, periodKey: invalid)
         }
-        try repo.confirmPendingEnrollment(sourceId: msg.id, pending: item, offer: offer, periodKey: period)
+        #expect(throws: WriteConflict.stale("period")) {
+            try repo.confirmPendingEnrollment(sourceId: msg.id, pending: item, offer: offer, periodKey: period)
+        }
+        try repo.confirmPendingEnrollment(sourceId: msg.id, pending: item, offer: offer, periodKey: period,
+                                          verifiedEnrollmentCycle: .monthly)
         #expect(try wallet.fetchParticipations().map(\.periodKey) == [period])
     }
 

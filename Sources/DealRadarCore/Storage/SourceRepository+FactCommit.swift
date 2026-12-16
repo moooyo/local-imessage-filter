@@ -53,7 +53,7 @@ extension SourceRepository {
             }
             // Enrollment first: a receipt-only campaign can own progress and rewards in the same batch.
             let candidates = plans.filter { !$0.fact.category.isPoolReceipt }
-            let ordered = try Self.observations(candidates, source: current, now: now, in: db)
+            let (ordered, pairings) = try Self.observations(candidates, source: current, in: db)
             var batchOwners: [String: Set<String>] = [:]
             var grants: [EntitlementRecord] = []
             var grantFacts: [String] = []
@@ -74,7 +74,7 @@ extension SourceRepository {
                         if previous.category == .enrollment, let owner = previous.offerID {
                             batchOwners[ownerKey, default: []].insert(owner)
                         }
-                        try previous.enrich(evidence, target: plan.target, now: now, in: db)
+                        if try previous.enrich(evidence, target: plan.target, now: now, in: db) { queued += 1 }
                         continue
                     case .pending:
                         let combined = previous.review.fact.fillingMissing(from: evidence.item)
@@ -219,6 +219,18 @@ extension SourceRepository {
                     try record.update(db)
                 }
             }
+            // A batch of N new codes changes one owner once, not N copies of an N-member list.
+            for (members, codes) in pairings {
+                guard let id = members.first, var owner = try EntitlementRecord.fetchOne(db, key: id), owner.deletedAt == nil else { continue }
+                var group = owner.rewardMetadata.voucherGroup ?? .init(members: members, codes: [])
+                guard group.members == members, !codes.isSubset(of: group.codes) else { continue }
+                group.codes = codes.union(group.codes).sorted()
+                owner.rewardMetadata.voucherGroup = group
+                owner.systemUpdatedAt = FieldClock.next(now, after: owner.systemUpdatedAt)
+                owner.syncDirty = true
+                owner.localRevision += 1
+                try owner.update(db)
+            }
             current.factStatus = .done
             current.failureReason = nil
             current.updatedAt = now
@@ -262,13 +274,17 @@ struct CampaignScope {
             periodSet.formUnion(unsettled.compactMap(\.periodKey))
         }
         periods = periodSet.sorted()
-        if let explicit = evidence.period {
-            guard CalendarPlanner.isValidReceiptPeriod(explicit, for: offer, category: fact.category) else { needsReview = true; return }
+        switch CalendarPlanner.receiptPeriodStatus(for: evidence.period, offer: offer, category: fact.category) {
+        case .valid(let explicit):
             period = explicit
-        } else {
+        case .invalid:
+            needsReview = true
+            return
+        case .missing:
             // Never invent a new month from a delivery timestamp. Only an existing single valid
             // period containing that day, or a genuinely one-time offer, is safe to infer.
             let effectiveCycle = offer.planningRules?.enrollmentCycle
+            let cadence = offer.cadence?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if let day = ISO8601Timestamp.civilDate(from: source.receivedAt, timeZoneIdentifier: source.sourceTimezone),
                let key = periods.first, periods.count == 1,
                CalendarPlanner.isValidReceiptPeriod(key, for: offer, category: fact.category),
@@ -279,7 +295,7 @@ struct CampaignScope {
                 period = "one_time"
             } else if periods.isEmpty,
                       (fact.category == .enrollment && effectiveCycle == .oneTime)
-                        || (effectiveCycle == nil && offer.cadence == nil && offer.deadline == nil && offer.planningRules?.periodQuota == nil) {
+                        || (effectiveCycle == nil && cadence.isEmpty && offer.deadline == nil && offer.planningRules?.periodQuota == nil) {
                 period = "one_time"
             }
         }
@@ -328,8 +344,23 @@ struct CampaignScope {
 }
 
 extension CalendarPlanner {
+    public enum ReceiptPeriodStatus: Hashable, Sendable {
+        case missing
+        case invalid(String)
+        case valid(String)
+    }
+
+    public struct ReceiptPeriodResolution: Hashable, Sendable {
+        public let modelStatus: ReceiptPeriodStatus
+        public let activeCycle: EnrollmentCycle?
+        public let needsCycleVerification: Bool
+        public let needsManualInput: Bool
+        public let effectivePeriod: String?
+        public let isValid: Bool
+    }
+
     /// Returns the canonical granularity of a receipt period key, or `nil` when malformed.
-    public static func periodGranularity(for key: String) -> EnrollmentCycle? {
+    private static func periodGranularity(for key: String) -> EnrollmentCycle? {
         guard key == key.trimmingCharacters(in: .whitespacesAndNewlines),
               !key.isEmpty,
               !key.contains("--"),
@@ -353,25 +384,45 @@ extension CalendarPlanner {
         return nil
     }
 
-    /// True when an undated enrollment receipt targets an offer that only has free-text marketing
-    /// `cadence` (no verified signup cycle or structured enrollment rule) and no existing participation.
-    public static func requiresVerifiedEnrollmentCycle(
-        for offer: OfferRecord,
-        explicitPeriod: String?,
-        hasExistingParticipation: Bool = false,
+    static func receiptPeriodStatus(
+        for rawPeriod: String?,
+        offer: OfferRecord,
         category: FactCategory = .enrollment
-    ) -> Bool {
-        guard category == .enrollment else { return false }
-        guard !hasExistingParticipation else { return false }
-        if let rawExplicit = explicitPeriod?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawExplicit.isEmpty {
-            return false
-        }
-        let hasVerifiedRule = offer.planningRules?.enrollmentCycle != nil
-            || (offer.planningRules?.enrollmentMode != nil && offer.planningRules?.enrollmentDeadline != nil)
-        guard !hasVerifiedRule else { return false }
+    ) -> ReceiptPeriodStatus {
+        let trimmed = rawPeriod?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return .missing }
+        return isValidReceiptPeriod(trimmed, for: offer, category: category) ? .valid(trimmed) : .invalid(trimmed)
+    }
+
+    /// A missing and an invalid model period convey equally little about the signup cycle.
+    /// Keep the picker visible until the user commits, even while previewing a cycle.
+    public static func resolveReceiptPeriod(
+        modelPeriod: String?, manualInput: String? = nil, for offer: OfferRecord,
+        selectedCycle: EnrollmentCycle? = nil, hasExistingParticipation: Bool = false,
+        category: FactCategory = .enrollment
+    ) -> ReceiptPeriodResolution {
+        let rules = offer.planningRules
+        let status = receiptPeriodStatus(for: modelPeriod, offer: offer, category: category)
+        let confirmed: String? = if case .valid(let key) = status { key } else { nil }
         let cadence = offer.cadence?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return !cadence.isEmpty || offer.planningRules?.periodQuota != nil
+        let needsCycle = category == .enrollment && !hasExistingParticipation && confirmed == nil
+            && rules?.enrollmentCycle == nil && (rules?.enrollmentMode == nil || rules?.enrollmentDeadline == nil)
+            && (!cadence.isEmpty || rules?.periodQuota != nil)
+        let cycle = selectedCycle ?? rules?.enrollmentCycle
+        let automatic = confirmed ?? (category == .enrollment && cycle == .oneTime ? "one_time" : nil)
+        let draft = manualInput?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let period = automatic ?? (draft.isEmpty ? nil : draft)
+        var preview = offer
+        if let selectedCycle {
+            var updated = rules ?? OfferPlanningRules()
+            updated.enrollmentCycle = selectedCycle
+            preview.planningRules = updated
+        }
+        let valid = (!needsCycle || selectedCycle != nil) && period.map {
+            isValidReceiptPeriod($0, for: preview, category: category)
+        } == true
+        return ReceiptPeriodResolution(modelStatus: status, activeCycle: cycle, needsCycleVerification: needsCycle,
+            needsManualInput: automatic == nil, effectivePeriod: period, isValid: valid)
     }
 
     public static func isValidReceiptPeriod(

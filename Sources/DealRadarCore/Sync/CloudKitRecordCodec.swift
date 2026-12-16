@@ -272,7 +272,7 @@ public enum CloudKitRecordCodec {
         r["canonical_issuer"] = ent.canonicalIssuer as CKRecordValue
         r["title"] = ent.title as CKRecordValue
         r["value_display"] = ent.valueDisplay as CKRecordValue
-        r["credential_code"] = ent.credentialCode as CKRecordValue?
+        r["credential_code"] = ent.storedCode as CKRecordValue?
         r["entry_url"] = ent.entryURL as CKRecordValue?
         r["attachments_json"] = ent.attachmentsJSON as CKRecordValue
         r["linked_holding_ids_json"] = ent.linkedHoldingIdsJSON as CKRecordValue

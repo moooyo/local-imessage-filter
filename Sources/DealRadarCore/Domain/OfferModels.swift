@@ -115,7 +115,6 @@ public struct OfferEvidence: Codable, Hashable, Sendable {
     public let observedAt: String
     /// Current offer fields supported by this evidence source (nil when unattributed; never stores historical values).
     var supportedFields: [String]?
-    var supportedProviders: [String]?
     var supportedFitClauses: [SingleCardClause]?
 
     public init(
@@ -137,21 +136,15 @@ public struct OfferEvidence: Codable, Hashable, Sendable {
         self.regionBBox = regionBBox
         self.observedAt = observedAt
         self.supportedFields = nil
-        self.supportedProviders = nil
         self.supportedFitClauses = nil
     }
 
     func withSupport(
         fields: [String]?,
-        providers: [String]? = nil,
         fitClauses: [SingleCardClause]? = nil
     ) -> OfferEvidence {
         var copy = self
         copy.supportedFields = fields.map { Array(Set($0)).sorted() }
-        copy.supportedProviders = providers.flatMap { list in
-            let normalized = OfferVisibility.normalizeProviderKeys(list)
-            return normalized.isEmpty ? nil : normalized
-        }
         copy.supportedFitClauses = fitClauses.flatMap { list in
             var unique: [SingleCardClause] = []
             for clause in list where !unique.contains(clause) { unique.append(clause) }
@@ -766,7 +759,6 @@ extension OfferRecord {
             "issuer": IssuerRegistry.canonicalKey(for: issuer), "title": title, "benefit": benefit,
             "category": category.rawValue, "audience": audience == .unknown ? nil : audience.rawValue,
             "cadence": cadence, "deadline": deadline, "path": path, "fit_json": fitJSON,
-            "provider_keys_json": providerKeys.isEmpty ? nil : providerKeysJSON
         ]
         return values.compactMapValues { value in
             value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? value : nil
@@ -781,11 +773,10 @@ extension OfferRecord {
         guard evidence.contains(where: { $0.supportedFields != nil }) else { return evidence }
         let current = evidenceFields, original = source.evidenceFields
         let supported = Set(current.keys.filter { current[$0] == original[$0] })
-        let providers = Set(providerKeys), clauses = fitPredicate?.clauses ?? []
+        let clauses = fitPredicate?.clauses ?? []
         return evidence.map { item in
             guard let fields = item.supportedFields else { return item }
             return item.withSupport(fields: fields.filter(supported.contains),
-                providers: item.supportedProviders?.filter(providers.contains),
                 fitClauses: item.supportedFitClauses?.filter(clauses.contains))
         }
     }

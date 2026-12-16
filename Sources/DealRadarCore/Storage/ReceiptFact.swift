@@ -1,6 +1,16 @@
 import Foundation
 import GRDB
 
+extension EntitlementRecord {
+    func canFoldReceiptPlaceholder(for receipt: ReceiptFact, in db: Database) throws -> Bool {
+        guard state == .available, sourceIds == [receipt.sourceID], ledger.isEmpty, attachments.isEmpty,
+              userFieldTimestamps.isEmpty, rewardMetadata.voucherGroup == nil, (rewardMetadata.fulfillsIds ?? []).isEmpty else { return false }
+        return try ReceiptFact.filter(sql: """
+            source_id = ? AND id != ? AND EXISTS (SELECT 1 FROM json_each(entitlement_ids) WHERE value = ?)
+            """, arguments: [receipt.sourceID, receipt.id, id]).fetchCount(db) == 0
+    }
+}
+
 /// One source-local decision, not an event history. Business records remain the authority for balances and status.
 public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "receipt_facts"
@@ -175,9 +185,9 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
     }
 
     /// Applying supplemental evidence must preserve the posting identity and all user changes.
-    func enrich(_ evidence: EvidenceGuard.ResolvedFact, target: OfferRecord?, now: String, in db: Database) throws {
+    func enrich(_ evidence: EvidenceGuard.ResolvedFact, target: OfferRecord?, now: String, in db: Database) throws -> Bool {
         guard evidence.key == id, evidence.period == nil || periodKey == nil || evidence.period == periodKey,
-              evidence.item != review.fact || (offerID == nil && target != nil) else { return }
+              evidence.item != review.fact || (offerID == nil && target != nil) else { return false }
         var updated = self
         let enriched = review.fact.fillingMissing(from: evidence.item)
         var resolved = EvidenceGuard.ResolvedFact(enriched, source: evidence.source)
@@ -192,20 +202,23 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                 updated.holdingID = scope.holdingID
             }
         }
-        guard enriched != review.fact || evidence.offset != evidenceOffset || updated.offerID != offerID else { return }
+        guard enriched != review.fact || evidence.offset != evidenceOffset || updated.offerID != offerID else { return false }
         let match = updated.offerID.map(EvidenceGuard.OfferMatch.selected) ?? .unresolved([])
         switch EvidenceGuard.validate(resolved, match: match) {
         case .grantEntitlements(var grants):
-            guard grants.count == entitlementIDs.count else { return }
+            guard grants.count == entitlementIDs.count else { return false }
             updated.bind(&grants)
             for (target, incoming) in zip(entitlementIDs, grants) {
                 guard var row = try EntitlementRecord.fetchOne(db, key: target), row.deletedAt == nil else { continue }
-                guard case .none = try WalletRepository.lateCredentialMatch(applying: incoming, to: row, in: db) else {
+                let conflicts = try WalletRepository.lateCredentialMatch(applying: incoming, to: row, in: db).candidates
+                if !conflicts.isEmpty {
                     updated.review.fact = enriched
-                    updated.review.candidateOfferIds = updated.offerID.map { [$0] } ?? review.candidateOfferIds
+                    updated.sourceRevision = evidence.source.revision
+                    let alternatives = try row.canFoldReceiptPlaceholder(for: self, in: db) ? conflicts.map(\.id) : []
+                    updated.review.candidateEntitlementIds = [row.id] + alternatives
                     updated.review.correction = .credential
                     try updated.transition(to: .pending, in: db)
-                    return
+                    return true
                 }
                 try WalletRepository.mergeGrantedEntitlement(&row, from: incoming, in: db,
                     now: FieldClock.next(now, after: row.systemUpdatedAt))
@@ -226,7 +239,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                 }
             }
         case .confirmEnrollment: break
-        default: return
+        default: return false
         }
         if evidenceOffset == nil { updated.evidenceOffset = evidence.offset }
         updated.sourceRevision = evidence.source.revision
@@ -235,6 +248,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
             updated.version += 1
             try updated.update(db)
         }
+        return false
     }
 
     /// Narrow both actual ownership and unresolved candidates before decoding review payloads.

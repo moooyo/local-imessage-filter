@@ -198,7 +198,7 @@ public enum SyncMergeRules {
         merged.canonicalIssuer = IssuerRegistry.canonicalName(for: merged.issuer)
         merged.title = pickUserOrSys("title", local.title, remote.title)
         merged.valueDisplay = pickUserOrSys("value_display", local.valueDisplay, remote.valueDisplay)
-        merged.credentialCode = pickUserOrSys("credential_code", local.credentialCode, remote.credentialCode)
+        merged.storedCode = pickUserOrSys("credential_code", local.storedCode, remote.storedCode)
         merged.entryURL = pickUserOrSys("entry_url", local.entryURL, remote.entryURL)
         merged.expectedPayoutDeadline = pickUserOrSys("expected_payout_deadline", local.expectedPayoutDeadline, remote.expectedPayoutDeadline)
         merged.expiresAt = pickUserOrSys("expires_at", local.expiresAt, remote.expiresAt)
@@ -214,18 +214,9 @@ public enum SyncMergeRules {
         }
 
         if merged.family == .voucherInstance {
-            // Select the whole pairing, not a lexicographic winner per code (which can duplicate a code).
-            let a = local.rewardMetadata, b = remote.rewardMetadata
-            if a.pairingDecisionID != b.pairingDecisionID {
-                let choice = pickUserOrSys("voucher_pairing", a.pairingDecisionID, b.pairingDecisionID)
-                let chosen = choice == a.pairingDecisionID ? local : remote
-                merged.credentialCode = chosen.credentialCode
-                merged.rewardMetadata.pairingDecisionID = choice
-                merged.rewardMetadata.pairing = chosen.rewardMetadata.pairing
-            } else if let group = a.pairing ?? b.pairing, merged.credentialCode == nil {
-                let codes = Set((a.pairing?.codes ?? []) + (b.pairing?.codes ?? []))
-                merged.rewardMetadata.pairing = .init(entitlementIDs: group.entitlementIDs, codes: codes.sorted())
-            }
+            let group = RewardMetadata.VoucherGroup.merge(local.rewardMetadata.voucherGroup, remote.rewardMetadata.voucherGroup)
+            if let group { merged.rewardMetadata.voucherGroup = group }
+            merged.projectedGroup = RewardMetadata.VoucherGroup.merge(local.projectedGroup, remote.projectedGroup)
         }
 
         // Set unions
@@ -469,7 +460,6 @@ public enum SyncMergeRules {
                     let clauses = (old.supportedFitClauses ?? []) + (item.supportedFitClauses ?? [])
                     byKey[item.dedupKey] = winner.withSupport(
                         fields: (old.supportedFields ?? []) + (item.supportedFields ?? []),
-                        providers: (old.supportedProviders ?? []) + (item.supportedProviders ?? []),
                         fitClauses: clauses.sorted { CoreJSON.encode($0) < CoreJSON.encode($1) })
                 }
             } else {

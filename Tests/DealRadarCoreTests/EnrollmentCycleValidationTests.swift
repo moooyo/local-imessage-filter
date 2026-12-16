@@ -147,10 +147,10 @@ struct EnrollmentCycleValidationTests {
     func monthlyQuotaIsNotAnEnrollmentCycle() throws {
         var offer = makeOffer(cadence: "每月有礼")
         offer.planningRules = .init(enrollmentMode: .manual, periodQuota: .init(count: 1, period: .monthly))
-        #expect(CalendarPlanner.requiresVerifiedEnrollmentCycle(for: offer, explicitPeriod: nil))
+        #expect(CalendarPlanner.resolveReceiptPeriod(modelPeriod: nil, for: offer).needsCycleVerification)
         #expect(CalendarPlanner.isValidReceiptPeriod("2026-Q4", for: offer))
         offer.planningRules?.enrollmentCycle = .monthly
-        #expect(!CalendarPlanner.requiresVerifiedEnrollmentCycle(for: offer, explicitPeriod: nil))
+        #expect(!CalendarPlanner.resolveReceiptPeriod(modelPeriod: nil, for: offer).needsCycleVerification)
         #expect(!CalendarPlanner.isValidReceiptPeriod("2026-Q4", for: offer))
         #expect(CalendarPlanner.isValidReceiptPeriod("2026-12", for: offer))
     }
@@ -340,9 +340,95 @@ struct EnrollmentCycleValidationTests {
         #expect(try wallet.fetchParticipation(offerId: b.id, periodKey: "2026-12")?.enrollmentState == .enrolled)
     }
 
-    @Test("Correction of illegal month still works on unverified marketing cadence and respects verified cycle when set")
+    @Test("Invalid explicit periods do not bypass unverified signup cycle guard (malformed, out of deadline, invalid one_time)")
+    func invalidExplicitPeriodsDoNotBypassCycleVerification() throws {
+        let invalidPeriods = ["2026-13", "2026-02-30", "2027-01", "one_time"]
+        let unverifiedOffers: [OfferRecord] = [
+            makeOffer(id: "offer-cadence", cadence: "每月有礼", deadline: "2026-12-31", cycle: nil),
+            OfferRecord(
+                id: "offer-quota",
+                issuer: issuer,
+                title: campaign,
+                benefit: "奖励",
+                category: .taskCampaign,
+                cadence: nil,
+                deadline: "2026-12-31",
+                planningRules: .init(enrollmentMode: .manual, periodQuota: .init(count: 1, period: .monthly)),
+                publishedAt: "2026-10-01T00:00:00Z"
+            ),
+        ]
+
+        for template in unverifiedOffers {
+            for invalid in invalidPeriods {
+                if invalid == "one_time", template.cadence == nil {
+                    // Explicit "one_time" without contradicting marketing cadence is valid for a quota-only offer.
+                    #expect(!CalendarPlanner.resolveReceiptPeriod(modelPeriod: invalid, for: template).needsCycleVerification)
+                    continue
+                }
+                #expect(
+                    CalendarPlanner.resolveReceiptPeriod(modelPeriod: invalid, for: template).needsCycleVerification,
+                    "Invalid period \(invalid) must still require cycle verification on \(template.id)"
+                )
+
+                let db = try DatabaseContainer(inMemory: true)
+                let offers = OfferRepository(container: db)
+                let sources = SourceRepository(container: db)
+                let wallet = WalletRepository(container: db)
+
+                let offer = try offers.insertOffer(template)
+                let src = try makeSource(sources, id: "invalid-\(template.id)-\(invalid)")
+                let commit = try sources.commitFacts(
+                    [.init(fact: enrollmentFact(period: invalid), unresolved: [offer])],
+                    source: src,
+                    now: now
+                )
+                #expect(commit.queued == 1 && commit.applied == 0)
+
+                let pending = try #require(try sources.fetchSourcesWithPendingFacts().first?.pendingFacts.first)
+                for attempt in ["2026", "2026-12", "2026-Q4", invalid] {
+                    #expect(throws: WriteConflict.stale("period")) {
+                        try sources.confirmPendingEnrollment(
+                            sourceId: src.id,
+                            pending: pending,
+                            offer: offer,
+                            periodKey: attempt,
+                            now: now
+                        )
+                    }
+                }
+                #expect(try wallet.fetchParticipations().isEmpty)
+
+                // Mismatched verified cycle rolls back atomically; matching verified cycle allows legitimate correction.
+                #expect(throws: WriteConflict.stale("period")) {
+                    try sources.confirmPendingEnrollment(
+                        sourceId: src.id,
+                        pending: pending,
+                        offer: offer,
+                        periodKey: "2026",
+                        verifiedEnrollmentCycle: .monthly,
+                        now: now
+                    )
+                }
+                #expect(try offers.fetchOffer(id: offer.id)?.planningRules?.enrollmentCycle == nil)
+
+                _ = try sources.confirmPendingEnrollment(
+                    sourceId: src.id,
+                    pending: pending,
+                    offer: offer,
+                    periodKey: "2026-12",
+                    verifiedEnrollmentCycle: .monthly,
+                    now: now
+                )
+                #expect(try offers.fetchOffer(id: offer.id)?.planningRules?.enrollmentCycle == .monthly)
+                #expect(try wallet.fetchParticipations().map(\.periodKey) == ["2026-12"])
+            }
+        }
+    }
+
+    @Test("Correction of illegal month requires verification on unverified marketing cadence and works once verified or tracked")
     func illegalMonthCorrectionWorksWithoutBlanketBan() throws {
-        // 1. Unverified marketing cadence: illegal month "2026-13" can be corrected to "2026-12".
+        // 1. Unverified marketing cadence: illegal month "2026-13" cannot bypass verification,
+        //    but can still be corrected onto an existing tracked participation or via atomic Mac verification.
         do {
             let db = try DatabaseContainer(inMemory: true)
             let offers = OfferRepository(container: db)
@@ -350,7 +436,8 @@ struct EnrollmentCycleValidationTests {
             let wallet = WalletRepository(container: db)
 
             let offer = try offers.insertOffer(makeOffer(cadence: "每月有礼", cycle: nil))
-            let src = try makeSource(sources, id: "illegal-unverified")
+            let tracked = try wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-12", now: now)
+            let src = try makeSource(sources, id: "illegal-unverified-tracked")
             let res = try sources.commitFacts(
                 [.init(fact: enrollmentFact(period: "2026-13"), target: offer)],
                 source: src,
@@ -358,11 +445,20 @@ struct EnrollmentCycleValidationTests {
             )
             #expect(res.queued == 1)
             let pending = try #require(try sources.fetchSourcesWithPendingFacts().first?.pendingFacts.first)
-            #expect(throws: WriteConflict.stale("period")) {
-                try sources.confirmPendingEnrollment(sourceId: src.id, pending: pending, offer: offer, periodKey: "2026-13", now: now)
+            for rejected in ["2026-13", "2026", "2026-11"] {
+                #expect(throws: WriteConflict.stale("period")) {
+                    try sources.confirmPendingEnrollment(sourceId: src.id, pending: pending, offer: offer, periodKey: rejected, now: now)
+                }
             }
-            _ = try sources.confirmPendingEnrollment(sourceId: src.id, pending: pending, offer: offer, periodKey: "2026-12", now: now)
-            #expect(try wallet.fetchParticipations().map(\.periodKey) == ["2026-12"])
+            _ = try sources.confirmPendingEnrollment(
+                sourceId: src.id,
+                pending: pending,
+                offer: offer,
+                periodKey: "2026-12",
+                basedOn: tracked,
+                now: now
+            )
+            #expect(try wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12")?.enrollmentState == .enrolled)
         }
 
         // 2. Verified monthly cycle: illegal month "2026-13" rejects non-monthly corrections and accepts "2026-12".

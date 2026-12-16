@@ -170,58 +170,54 @@ public enum PendingActionPlanner {
         var byIdentity: [ActionEventIdentity: PendingActionItem] = [:]
 
         // MARK: Section 1 — Needs Confirmation (Mac Only: receipt_facts)
-        if device == .mac {
-            let hasLinkedEntitlements = entitlements.contains { !$0.linkedHoldingIds.isEmpty }
+        if device == .mac && !sourcesWithPendingFacts.isEmpty {
+            let availablePoolIDs = Set(
+                entitlements.lazy
+                    .filter {
+                        $0.deletedAt == nil
+                            && $0.family == .allowancePool
+                            && $0.state == .available
+                            && !$0.isFormerlyLimitedAllowancePool
+                    }
+                    .map(\.id)
+            )
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = localTimeZone
+            var parsedTimestamps: [String: (exact: Date?, civil: CivilDate)] = [:]
+
             for source in sourcesWithPendingFacts {
                 for pendingFact in source.pendingFacts where pendingFact.fact.category != .progress {
-                    let hasActionableTarget: Bool
-                    if pendingFact.isAmbiguousEntitlementPoolReceipt {
-                        let missingHoldingsContext = pendingFact.fact.cardLast4?.filter(\.isNumber).count == 4
-                            && holdings.isEmpty
-                            && hasLinkedEntitlements
-                        if missingHoldingsContext {
-                            let availableIDs = Set(
-                                entitlements
-                                    .filter {
-                                        $0.deletedAt == nil
-                                            && $0.family == .allowancePool
-                                            && $0.state == .available
-                                            && !$0.isFormerlyLimitedAllowancePool
-                                    }
-                                    .map(\.id)
-                            )
-                            hasActionableTarget = pendingFact.candidateEntitlementIds.contains { availableIDs.contains($0) }
-                        } else {
-                            let anchor = pendingFact.fact.src.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let eligible = EvidenceGuard.resolveAllowancePoolCandidates(
-                                for: pendingFact.fact,
-                                source: source,
-                                anchor: anchor,
-                                candidateEntitlements: entitlements,
-                                holdings: holdings
-                            )
-                            hasActionableTarget = !eligible.isEmpty
-                        }
-                    } else {
-                        hasActionableTarget = !pendingFact.candidateOfferIds.isEmpty || !pendingFact.candidateEntitlementIds.isEmpty
-                    }
+                    let hasActionableTarget = pendingFact.isAmbiguousEntitlementPoolReceipt
+                        ? pendingFact.candidateEntitlementIds.contains { availablePoolIDs.contains($0) }
+                        : (!pendingFact.candidateOfferIds.isEmpty || !pendingFact.candidateEntitlementIds.isEmpty)
                     guard hasActionableTarget else { continue }
                     let identity = ActionEventIdentity.pendingFactConfirmation(
                         sourceID: source.id,
                         pendingFactID: pendingFact.id
                     )
-                    let obsDate = ISO8601Timestamp.civilDate(
-                        from: pendingFact.createdAt,
-                        timeZoneIdentifier: localTimeZone.identifier
-                    ) ?? today
+                    let ts = parsedTimestamps[pendingFact.createdAt] ?? {
+                        let exact = ISO8601Timestamp.date(from: pendingFact.createdAt)
+                        let civil: CivilDate
+                        if pendingFact.createdAt.count == 10, let direct = CivilDate(isoString: pendingFact.createdAt) {
+                            civil = direct
+                        } else if let exact {
+                            let c = calendar.dateComponents([.year, .month, .day], from: exact)
+                            civil = c.year.flatMap { y in c.month.flatMap { m in c.day.map { CivilDate(year: y, month: m, day: $0) } } } ?? today
+                        } else {
+                            civil = today
+                        }
+                        let entry = (exact, civil)
+                        parsedTimestamps[pendingFact.createdAt] = entry
+                        return entry
+                    }()
                     let title = "\(pendingFact.fact.issuer) · \(pendingFact.fact.campaignName ?? pendingFact.fact.summary)"
                     byIdentity[identity] = PendingActionItem(
                         identity: identity,
                         section: .needsConfirmation,
                         title: title,
                         detail: pendingFact.fact.summary,
-                        localDate: obsDate,
-                        exactTime: ISO8601Timestamp.date(from: pendingFact.createdAt),
+                        localDate: ts.civil,
+                        exactTime: ts.exact,
                         governingTimeZoneID: localTimeZone.identifier,
                         isMuted: false,
                         remindersEnabled: false,

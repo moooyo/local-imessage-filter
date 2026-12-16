@@ -189,8 +189,31 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
         public let codes: [String]
     }
     public internal(set) var pairing: VoucherPairing?
-    /// A common tie-break for every unit in a manual pairing, even on two offline devices.
-    var pairingDecisionID: String?
+    /// One atomic value on the first stable member. Peers never merge individual choices.
+    struct VoucherGroup: Codable, Hashable, Sendable {
+        let members: [String]
+        var codes: [String]
+        var assignments: [String: String] = [:]
+        var decidedAt: String?
+
+        static func merge(_ a: Self?, _ b: Self?) -> Self? {
+            guard let a, let b else { return a ?? b }
+            guard a.members == b.members else { return FieldClock.pick(a, b, at: a.decidedAt, b.decidedAt) }
+            // Resolve the decision, not individual codes. New evidence cannot break a tie.
+            return Self(members: a.members, codes: Set(a.codes + b.codes).sorted(),
+                assignments: FieldClock.pick(a.assignments, b.assignments, at: a.decidedAt, b.decidedAt),
+                decidedAt: FieldClock.latest(a.decidedAt, b.decidedAt))
+        }
+
+        var remaining: VoucherPairing? {
+            let assigned = Set(assignments.values)
+            let available = codes.filter { !assigned.contains($0) }
+            let unmatched = members.filter { assignments[$0] == nil }
+            guard !available.isEmpty, !unmatched.isEmpty else { return nil }
+            return VoucherPairing(entitlementIDs: unmatched, codes: available)
+        }
+    }
+    var voucherGroup: VoucherGroup?
     public var rewardKind: RewardKind?
     public var amountMinorUnits: Int64?
     public var amountUnit: MeasureUnit?
@@ -224,7 +247,7 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
     }
 
     public var isEmpty: Bool {
-        pairing == nil && pairingDecisionID == nil && rewardKind == nil
+        voucherGroup == nil && rewardKind == nil
             && amountMinorUnits == nil
             && amountUnit == nil
             && estimatedPayoutDate == nil
@@ -247,7 +270,13 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var canonicalIssuer: String
     public var title: String
     public var valueDisplay: String
-    public var credentialCode: String?
+    // Read projections are never persisted as a second credential or sent to CloudKit.
+    var storedCode: String?
+    var projectedGroup: RewardMetadata.VoucherGroup?
+    public var credentialCode: String? {
+        get { projectedGroup?.assignments[id] ?? storedCode }
+        set { storedCode = newValue }
+    }
     public var entryURL: String?
     public var attachmentsJSON: String
     public var linkedHoldingIdsJSON: String
@@ -279,7 +308,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         case canonicalIssuer = "canonical_issuer"
         case title
         case valueDisplay = "value_display"
-        case credentialCode = "credential_code"
+        case storedCode = "credential_code"
         case entryURL = "entry_url"
         case attachmentsJSON = "attachments_json"
         case linkedHoldingIdsJSON = "linked_holding_ids_json"
@@ -351,7 +380,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         self.canonicalIssuer = canonicalIssuer ?? IssuerRegistry.canonicalName(for: issuer)
         self.title = title
         self.valueDisplay = valueDisplay
-        self.credentialCode = credentialCode
+        self.storedCode = credentialCode
         self.entryURL = entryURL
         self.attachmentsJSON = CoreJSON.encode(attachments)
         let normalizedHoldingIds = Array(Set(linkedHoldingIds)).sorted()
@@ -530,11 +559,15 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var rewardMetadata: RewardMetadata {
         get {
             guard family != .pointsMilesAccount else { return RewardMetadata() }
-            return CoreJSON.decode(RewardMetadata.self, from: metadataJSON, default: RewardMetadata())
+            var value = CoreJSON.decode(RewardMetadata.self, from: metadataJSON, default: RewardMetadata())
+            if let projectedGroup, projectedGroup.assignments[id] == nil { value.pairing = projectedGroup.remaining }
+            return value
         }
         set {
             guard family != .pointsMilesAccount else { return }
-            metadataJSON = newValue.isEmpty ? "{}" : CoreJSON.encode(newValue)
+            var stored = newValue
+            stored.pairing = nil
+            metadataJSON = stored.isEmpty ? "{}" : CoreJSON.encode(stored)
         }
     }
 

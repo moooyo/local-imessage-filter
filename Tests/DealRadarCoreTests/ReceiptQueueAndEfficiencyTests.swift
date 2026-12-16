@@ -735,4 +735,170 @@ struct ReceiptQueueAndEfficiencyTests {
             #expect(try sources.receipts.fetchPendingEntitlementReceipts().isEmpty)
         }
     }
+
+    @Test("Review #3: Attachment replay upgrades unlocated multi-action pending stub while protecting manual review, dismiss, and undo")
+    func testAttachmentReplayUpgradesUnlocatedMultiActionPendingWhileProtectingManualDecisions() throws {
+        let bank = "招商银行"
+        let now = "2026-12-10T01:00:00Z"
+        let a = "周五贵宾厅已核销1次"
+        let b = "周六机场专车已核销1次"
+
+        func makeFact(_ quote: String?) -> SourceRepository.FactPlan {
+            .init(fact: FactReadItem(
+                src: "B1", category: .usage, polarity: .confirmed, issuer: bank,
+                summary: "使用记录", amount: 1, unit: .count, evidenceQuote: quote
+            ))
+        }
+
+        // 1. All four attachment / retry orderings converge symmetrically on two debits and stay idempotent on reverse replay.
+        for phase in ["direct", "retry", "before", "after"] {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sources = SourceRepository(container: db)
+            _ = try wallet.grantEntitlements([
+                makePool(id: "贵宾厅", title: "贵宾厅", grantMinorUnits: 600),
+                makePool(id: "机场专车", title: "机场专车", grantMinorUnits: 600),
+            ])
+            var src = try sources.captureSource(makeSource(id: "src-\(phase)", text: "\(a)；\(b)", receivedAt: now))
+            func attach() throws {
+                src = try sources.updateAttachmentRetry(sourceId: src.id, materializedHashes: ["synthetic-poster"], now: now)
+            }
+            func run(_ plans: [SourceRepository.FactPlan]) throws {
+                try sources.markSourceLaneStatus(sourceId: src.id, discoverStatus: .done, factStatus: .pending, now: now)
+                _ = try sources.commitFacts(plans, source: src, now: now)
+            }
+
+            if phase == "before" { try attach() }
+            try run([makeFact(nil)])
+            if phase == "after" { try attach() }
+            if phase == "retry" { try run([makeFact(nil)]) }
+
+            try run([makeFact(a), makeFact(b)])
+            try run([makeFact(b), makeFact(a)])
+
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "贵宾厅")).logs)?.minorUnits == 500, "phase=\(phase)")
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "机场专车")).logs)?.minorUnits == 500, "phase=\(phase)")
+            let facts = try sources.receiptFacts(for: .source(src.id))
+            #expect(facts.map(\.decision) == [.applied, .applied], "phase=\(phase)")
+            #expect(try sources.receipts.fetchPendingEntitlementReceipts().isEmpty, "phase=\(phase)")
+        }
+
+        // 2. Manual confirm followed by undo (restoring pending) must never auto-debit on later located replay.
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sources = SourceRepository(container: db)
+            _ = try wallet.grantEntitlements([
+                makePool(id: "贵宾厅", title: "贵宾厅", grantMinorUnits: 600),
+                makePool(id: "机场专车", title: "机场专车", grantMinorUnits: 600),
+            ])
+            let src = try sources.captureSource(makeSource(id: "src-undo", text: "\(a)；\(b)", receivedAt: now))
+            try sources.markSourceLaneStatus(sourceId: src.id, factStatus: .pending, now: now)
+            _ = try sources.commitFacts([makeFact(nil)], source: src, now: now)
+            let pending = try #require(try sources.receipts.fetchPendingEntitlementReceipts().first)
+            let confirmed = try sources.receipts.confirmEntitlementReceipt(
+                sourceId: src.id, pendingFactId: pending.pendingFactId, targetEntitlementId: "贵宾厅", now: now
+            )
+            let handle = try #require(confirmed.undoHandle)
+            _ = try sources.receipts.undoEntitlementReceiptConfirmation(handle, restorePendingFact: true, now: now)
+
+            try sources.markSourceLaneStatus(sourceId: src.id, factStatus: .pending, now: now)
+            _ = try sources.commitFacts([makeFact(a), makeFact(b)], source: src, now: now)
+
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "贵宾厅")).logs)?.minorUnits == 600)
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "机场专车")).logs)?.minorUnits == 600)
+        }
+
+        // 3. Manual dismissal must never auto-debit on later located replay.
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sources = SourceRepository(container: db)
+            _ = try wallet.grantEntitlements([
+                makePool(id: "贵宾厅", title: "贵宾厅", grantMinorUnits: 600),
+                makePool(id: "机场专车", title: "机场专车", grantMinorUnits: 600),
+            ])
+            let src = try sources.captureSource(makeSource(id: "src-dismiss", text: "\(a)；\(b)", receivedAt: now))
+            try sources.markSourceLaneStatus(sourceId: src.id, factStatus: .pending, now: now)
+            _ = try sources.commitFacts([makeFact(nil)], source: src, now: now)
+            let pending = try #require(try sources.receipts.fetchPendingEntitlementReceipts().first)
+            _ = try sources.receipts.dismissEntitlementReceipt(sourceId: src.id, pendingFactId: pending.pendingFactId, now: now)
+
+            try sources.markSourceLaneStatus(sourceId: src.id, factStatus: .pending, now: now)
+            _ = try sources.commitFacts([makeFact(a), makeFact(b)], source: src, now: now)
+
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "贵宾厅")).logs)?.minorUnits == 600)
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "机场专车")).logs)?.minorUnits == 600)
+            #expect(try sources.receiptFacts(for: .source(src.id)).map(\.decision) == [.dismissed])
+        }
+
+        // 4. An already-located ambiguous pool receipt whose candidate count drops to 1 must stay pending, never auto-debit.
+        do {
+            let db = try DatabaseContainer(inMemory: true)
+            let wallet = WalletRepository(container: db)
+            let sources = SourceRepository(container: db)
+            _ = try wallet.saveHolding(HoldingRecord(id: "1111", kind: .card, institution: bank, name: "1111", last4: "1111"))
+            _ = try wallet.saveHolding(HoldingRecord(id: "2222", kind: .card, institution: bank, name: "2222", last4: "2222"))
+            var p1 = makePool(id: "lounge-1", title: "贵宾厅", grantMinorUnits: 600); p1.linkedHoldingIds = ["1111", "2222"]
+            var p2 = makePool(id: "lounge-2", title: "贵宾厅", grantMinorUnits: 600); p2.linkedHoldingIds = ["1111", "2222"]
+            _ = try wallet.grantEntitlements([p1, p2, makePool(id: "car", title: "机场专车", grantMinorUnits: 600)])
+
+            let clauseA = "周五尾号1111贵宾厅已核销1次"
+            let src = try sources.captureSource(makeSource(id: "src-located-shrink", text: "\(clauseA)；\(b)", receivedAt: now))
+            try sources.markSourceLaneStatus(sourceId: src.id, factStatus: .pending, now: now)
+            _ = try sources.commitFacts([makeFact(clauseA), makeFact(b)], source: src, now: now)
+            #expect(try sources.receipts.fetchPendingEntitlementReceipts().first?.candidateEntitlementIds == ["lounge-1", "lounge-2"])
+
+            _ = try wallet.setHoldingLink(entitlementId: "lounge-1", holdingId: "1111", linked: false)
+            try sources.markSourceLaneStatus(sourceId: src.id, factStatus: .pending, now: now)
+            _ = try sources.commitFacts([makeFact(clauseA)], source: src, now: now)
+
+            #expect(try sources.receipts.fetchPendingEntitlementReceipts().first?.candidateEntitlementIds == ["lounge-2"])
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "lounge-2")).logs)?.minorUnits == 600)
+            #expect(BalanceCalculator.remainingBalance(from: try #require(try wallet.fetchEntitlement(id: "car")).logs)?.minorUnits == 500)
+        }
+    }
+
+    @Test("Review #6: Pending snapshot projects stale pool candidates cheaply while confirm tap still revalidates")
+    func testPendingSnapshotProjectsStalePoolCandidatesCheaplyWhileTapRevalidates() throws {
+        let bank = "招商银行"
+        let now = "2026-12-10T01:00:00Z"
+        let nowDate = try #require(ISO8601Timestamp.date(from: now))
+        let tz = TimeZone(identifier: "Asia/Shanghai")!
+
+        // Stale manually-constructed pending pool references to deleted, expired, or formerly-limited pools are excluded from badgeCount.
+        var deletedPool = makePool(id: "p-del", title: "贵宾厅", grantMinorUnits: 500)
+        deletedPool.deletedAt = now
+        var expiredPool = makePool(id: "p-exp", title: "专车", grantMinorUnits: 500)
+        expiredPool.state = .expired
+        var formerlyLimited = makePool(id: "p-lim", title: "接送", grantMinorUnits: 500)
+        formerlyLimited.linkedHoldingIds = ["h1"]
+        formerlyLimited.linkedHoldingIds = []
+        let activePool = makePool(id: "p-ok", title: "贵宾厅", grantMinorUnits: 500)
+
+        var staleSource = makeSource(id: "s-stale", text: "本次已核销1次权益", receivedAt: now)
+        staleSource.pendingFacts = [
+            PendingFactItem(
+                id: "pf-dead",
+                fact: FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: "核销1次", amount: 1, unit: .count),
+                candidateEntitlementIds: ["p-del", "p-exp", "p-lim"],
+                createdAt: now
+            ),
+            PendingFactItem(
+                id: "pf-live",
+                fact: FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: bank, summary: "核销1次", amount: 1, unit: .count),
+                candidateEntitlementIds: ["p-del", "p-ok"],
+                createdAt: now
+            ),
+        ]
+
+        let plan = PendingActionPlanner.plan(
+            offers: [], participations: [],
+            entitlements: [deletedPool, expiredPool, formerlyLimited, activePool],
+            sourcesWithPendingFacts: [staleSource],
+            device: .mac, now: nowDate, localTimeZone: tz
+        )
+        #expect(plan.badgeCount == 1)
+        #expect(plan.items.map(\.identity) == [.pendingFactConfirmation(sourceID: "s-stale", pendingFactID: "pf-live")])
+    }
 }
