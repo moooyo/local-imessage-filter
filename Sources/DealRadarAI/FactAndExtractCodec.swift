@@ -62,11 +62,7 @@ public enum FactAndExtractCodec {
             maxTokens: 32
         )
         let resp = try await transport.send(req)
-        guard resp.finishReason == "stop" else {
-            throw OMLXClientError.truncatedResponse(finishReason: resp.finishReason)
-        }
-        let data = try OMLXClient.extractJSONData(from: resp.content)
-        return try JSONDecoder().decode(FactGateResponse.self, from: data).hasFact
+        return try OMLXClient.decodeJSONResponse(FactGateResponse.self, from: resp).hasFact
     }
 
     // MARK: - 2. FactRead (b512 + off fallback)
@@ -268,11 +264,7 @@ public enum FactAndExtractCodec {
             maxTokens: 512
         )
         let resp = try await transport.send(req)
-        guard resp.finishReason == "stop" else {
-            throw OMLXClientError.truncatedResponse(finishReason: resp.finishReason)
-        }
-        let data = try OMLXClient.extractJSONData(from: resp.content)
-        let raw = try JSONDecoder().decode(RawFitResponse.self, from: data)
+        let raw = try OMLXClient.decodeJSONResponse(RawFitResponse.self, from: resp)
         return FitPredicate(
             clauses: raw.clauses,
             exclusions: raw.exclusions,
