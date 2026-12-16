@@ -86,8 +86,8 @@ public struct NotificationReconcileSummary: Equatable, Sendable {
     }
 }
 
-/// Stable-ID diff reconciler for scheduled notifications (`wallet:`, `airline:`, `occ:`, `payout:`).
-/// Runs deterministically on foreground launch, sync commit, and local mutations; enforces iOS 60-request cap.
+/// Stable-ID diff reconciler for scheduled Mac notifications (`wallet:`, `airline:`, `occ:`, `payout:`).
+/// Runs deterministically on foreground launch and local mutations using a single atomic DB snapshot.
 public final class NotificationReconciler: Sendable {
     public static let managedPrefixes = [
         "wallet:",
@@ -112,26 +112,18 @@ public final class NotificationReconciler: Sendable {
 
     @discardableResult
     public func reconcile(
-        device: ReminderDeviceRole,
-        syncEnabled: Bool,
         now: Date = Date(),
         horizonDays: Int = 30,
         localTimeZone: TimeZone = .current
     ) async throws -> NotificationReconcileSummary {
-        let offers = try offerRepo.fetchActiveOffers()
-        let participations = try walletRepo.fetchParticipations()
-        let entitlements = try walletRepo.fetchActiveEntitlements()
-        let holdings = try walletRepo.fetchHoldings(activeOnly: true)
-        let profile = try walletRepo.fetchUserProfile()
+        let snapshot = try walletRepo.fetchNotificationSnapshot()
 
         let desired = CalendarPlanner.planReminders(
-            offers: offers,
-            participations: participations,
-            entitlements: entitlements,
-            holdings: holdings,
-            profile: profile,
-            device: device,
-            syncEnabled: syncEnabled,
+            offers: snapshot.offers,
+            participations: snapshot.participations,
+            entitlements: snapshot.entitlements,
+            holdings: snapshot.holdings,
+            profile: snapshot.profile,
             now: now,
             horizonDays: horizonDays,
             localTimeZone: localTimeZone
@@ -176,7 +168,7 @@ public final class NotificationReconciler: Sendable {
         )
     }
 
-    /// Clears all Rewards Filter managed reminders (e.g. when user disables sync on iPhone, E8).
+    /// Clears all Rewards Filter managed reminders.
     public func clearAllManagedReminders() async {
         let existing = await client.pendingRequests()
         let managedIDs = existing

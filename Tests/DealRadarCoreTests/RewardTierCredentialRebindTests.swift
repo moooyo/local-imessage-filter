@@ -23,8 +23,7 @@ struct RewardTierCredentialRebindTests {
                 category: .taskCampaign,
                 deadline: "2026-12-31",
                 publishedAt: t0,
-                createdAt: t0,
-                aiUpdatedAt: t0
+                createdAt: t0
             )
         )
     }
@@ -169,8 +168,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher),
                 state: .claimable,
                 sourceIds: ["noncash-mixed"],
-                createdAt: t0,
-                systemUpdatedAt: t0
+                createdAt: t0
             )
             let breakfastClaim = EntitlementRecord(
                 originKey: "noncash-breakfast",
@@ -184,8 +182,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher),
                 state: .claimable,
                 sourceIds: ["noncash-mixed"],
-                createdAt: t0,
-                systemUpdatedAt: t0
+                createdAt: t0
             )
             let deliver = EntitlementRecord(
                 originKey: "noncash-deliver",
@@ -200,8 +197,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher),
                 state: .available,
                 sourceIds: ["noncash-deliver"],
-                createdAt: t1,
-                systemUpdatedAt: t1
+                createdAt: t1
             )
             _ = try wallet.grantEntitlements([upgradeClaim, breakfastClaim], now: t0)
             _ = try wallet.grantEntitlements([deliver], now: t1)
@@ -260,8 +256,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 2000, amountUnit: .cny),
                 state: .claimable,
                 sourceIds: ["exp-batch"],
-                createdAt: t0,
-                systemUpdatedAt: t0
+                createdAt: t0
             )
             let late = EntitlementRecord(
                 originKey: "exp-late",
@@ -276,8 +271,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 2000, amountUnit: .cny),
                 state: .claimable,
                 sourceIds: ["exp-batch"],
-                createdAt: t0,
-                systemUpdatedAt: t0
+                createdAt: t0
             )
             let deliver = EntitlementRecord(
                 originKey: "exp-deliver",
@@ -292,8 +286,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher),
                 state: .available,
                 sourceIds: ["exp-deliver"],
-                createdAt: t1,
-                systemUpdatedAt: t1
+                createdAt: t1
             )
             _ = try wallet.grantEntitlements([early, late], now: t0)
             _ = try wallet.grantEntitlements([deliver], now: t1)
@@ -363,8 +356,7 @@ struct RewardTierCredentialRebindTests {
                     periodKey: period,
                     state: .available,
                     sourceIds: ["reminder-unscoped"],
-                    createdAt: t2,
-                    systemUpdatedAt: t2
+                    createdAt: t2
                 )
                 #expect(throws: WriteConflict.stale("credential")) {
                     _ = try wallet.grantEntitlements([ambiguous], now: t3)
@@ -393,8 +385,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
                 state: .available,
                 sourceIds: ["s1"],
-                createdAt: t0,
-                systemUpdatedAt: t0
+                createdAt: t0
             )
             let v2DiffAmount = EntitlementRecord(
                 originKey: "same-card-20",
@@ -409,8 +400,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 2000, amountUnit: .cny),
                 state: .available,
                 sourceIds: ["s2"],
-                createdAt: t1,
-                systemUpdatedAt: t1
+                createdAt: t1
             )
             let v3DiffCard = EntitlementRecord(
                 originKey: "other-card-10",
@@ -425,8 +415,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
                 state: .available,
                 sourceIds: ["s3"],
-                createdAt: t2,
-                systemUpdatedAt: t2
+                createdAt: t2
             )
 
             _ = try wallet.grantEntitlements([v1, v2DiffAmount, v3DiffCard], now: t3)
@@ -453,8 +442,7 @@ struct RewardTierCredentialRebindTests {
                 periodKey: period,
                 state: .available,
                 sourceIds: ["s1"],
-                createdAt: t0,
-                systemUpdatedAt: t0
+                createdAt: t0
             )
             let enriched = EntitlementRecord(
                 originKey: "enrich-followup",
@@ -469,8 +457,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1500, amountUnit: .cny),
                 state: .available,
                 sourceIds: ["s2"],
-                createdAt: t1,
-                systemUpdatedAt: t1
+                createdAt: t1
             )
             let first = try wallet.grantEntitlements([initial], now: t0)
             let second = try wallet.grantEntitlements([enriched], now: t1)
@@ -509,8 +496,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
                 state: .available,
                 sourceIds: ["s1"],
-                createdAt: t0,
-                systemUpdatedAt: t0
+                createdAt: t0
             )
             let incoming2222 = EntitlementRecord(
                 originKey: "direct-card-2222",
@@ -525,8 +511,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
                 state: .available,
                 sourceIds: ["s2"],
-                createdAt: t1,
-                systemUpdatedAt: t1
+                createdAt: t1
             )
             _ = try wallet.grantEntitlements([existing], now: t0)
             _ = try wallet.grantEntitlements([incoming2222], now: t1)
@@ -581,7 +566,6 @@ struct RewardTierCredentialRebindTests {
                 offers: try offers.fetchActiveOffers(),
                 participations: try wallet.fetchParticipations(),
                 entitlements: entitlements,
-                device: .mac,
                 now: ISO8601Timestamp.date(from: t3)!,
                 localTimeZone: shanghaiTZ
             ).items
@@ -625,8 +609,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
                 state: .available,
                 sourceIds: ["s1"],
-                createdAt: t1,
-                systemUpdatedAt: t1
+                createdAt: t1
             )
             let g2222 = EntitlementRecord(
                 originKey: "g-2222",
@@ -641,8 +624,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 2000, amountUnit: .cny),
                 state: .available,
                 sourceIds: ["s2"],
-                createdAt: t1,
-                systemUpdatedAt: t1
+                createdAt: t1
             )
             let gUnscoped = EntitlementRecord(
                 originKey: "g-unscoped",
@@ -655,8 +637,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
                 state: .claimable,
                 sourceIds: ["s3"],
-                createdAt: t0,
-                systemUpdatedAt: t0
+                createdAt: t0
             )
             _ = try wallet.grantEntitlements([g1111, g2222, gUnscoped], now: t1)
 
@@ -704,8 +685,7 @@ struct RewardTierCredentialRebindTests {
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
                 state: .available,
                 sourceIds: ["s1"],
-                createdAt: t0,
-                systemUpdatedAt: t0
+                createdAt: t0
             )
             _ = try wallet.grantEntitlements([gCard], now: t0)
             _ = try wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: period, subjectHoldingId: nil, now: t1)

@@ -12,7 +12,6 @@ public enum EntitlementLogKind: String, Codable, Hashable, CaseIterable, Sendabl
 
 public enum EntitlementOrigin: String, Codable, Hashable, CaseIterable, Sendable {
     case manualMac = "manual_mac"
-    case manualIphone = "manual_iphone"
     case official
     case airlineAPI = "airline_api"
 }
@@ -190,40 +189,57 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
         public let hasExpiryEvidence: Bool
     }
     public internal(set) var pairing: VoucherPairing?
-    /// One atomic value on the first stable member. Peers never merge individual choices.
+    /// Single-Mac atomic voucher group snapshot replicated across all surviving group members.
+    /// Deleting or purging any member atomically updates surviving siblings in one SQLite transaction.
     struct VoucherGroup: Codable, Hashable, Sendable {
-        let members: [String]
+        var revision: Int64 = 1
+        var members: [String]
         var codes: [String] = []
         // Only credential-specific evidence belongs here. Conflicting dates imply no deadline.
         var expiriesByCode: [String: [String]]?
         var assignments: [String: String] = [:]
+        // Explicitly known deleted credentials; prevents replay/duplicate-SMS resurrection while survivors exist.
+        var retiredCodes: [String]?
+        // Set when an unassigned member is deleted so later pairing never assumes elimination onto remaining codes (1A).
+        var hadUnassignedDeletion: Bool?
         var decidedAt: String?
 
+        var retiredCodeSet: Set<String> { Set(retiredCodes ?? []) }
+
         mutating func observe(_ code: String, expiry: String?) {
+            guard !retiredCodeSet.contains(code) else { return }
+            if !codes.contains(code) { codes = Set(codes + [code]).sorted() }
             guard let expiry else { return }
             if expiriesByCode == nil { expiriesByCode = [:] }
             let dates = expiriesByCode?[code] ?? []
             expiriesByCode?[code] = Set(dates + [expiry]).sorted()
         }
 
-        static func merge(_ a: Self?, _ b: Self?) -> Self? {
-            guard let a, let b else { return a ?? b }
-            guard a.members == b.members else { return FieldClock.pick(a, b, at: a.decidedAt, b.decidedAt) }
-            // Resolve the decision, not individual codes. New evidence cannot break a tie.
-            let dates = (a.expiriesByCode ?? [:]).merging(b.expiriesByCode ?? [:]) { Set($0 + $1).sorted() }
-            return Self(members: a.members, codes: Set(a.codes + b.codes).sorted(),
-                expiriesByCode: dates.isEmpty ? nil : dates,
-                assignments: FieldClock.pick(a.assignments, b.assignments, at: a.decidedAt, b.decidedAt),
-                decidedAt: FieldClock.latest(a.decidedAt, b.decidedAt))
+        mutating func retireCode(_ code: String) {
+            codes.removeAll { $0 == code }
+            expiriesByCode?.removeValue(forKey: code)
+            if expiriesByCode?.isEmpty == true { expiriesByCode = nil }
+            assignments = assignments.filter { $0.value != code }
+            retiredCodes = Set((retiredCodes ?? []) + [code]).sorted()
+        }
+
+        mutating func unretireCode(_ code: String) {
+            guard var retired = retiredCodes else { return }
+            retired.removeAll { $0 == code }
+            retiredCodes = retired.isEmpty ? nil : retired
         }
 
         var remaining: VoucherPairing? {
             let assigned = Set(assignments.values)
-            let available = codes.filter { !assigned.contains($0) }
+            let retired = retiredCodeSet
+            let available = codes.filter { !assigned.contains($0) && !retired.contains($0) }
             let unmatched = members.filter { assignments[$0] == nil }
             guard !available.isEmpty, !unmatched.isEmpty else { return nil }
-            return VoucherPairing(entitlementIDs: unmatched, codes: available,
-                hasExpiryEvidence: available.contains { expiriesByCode?[$0]?.isEmpty == false })
+            return VoucherPairing(
+                entitlementIDs: unmatched,
+                codes: available,
+                hasExpiryEvidence: available.contains { expiriesByCode?[$0]?.isEmpty == false }
+            )
         }
     }
     var voucherGroup: VoucherGroup?
@@ -285,8 +301,9 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var valueDisplay: String
     // Read projections are never persisted as a second credential or sent to CloudKit.
     var storedCode: String?
-    // A single unit's result, not a second copy of the group's decision.
+    // A single unit's projected group view.
     struct VoucherView: Hashable, Sendable {
+        let revision: Int64
         let members: [String]
         let decidedAt: String?
         let code: String?
@@ -322,11 +339,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var muted: Bool
     public var sourceIdsJSON: String
     public var deletedAt: String?
-    public var ckSystemFields: Data?
-    public var syncDirty: Bool
-    public var localRevision: Int64
     public var createdAt: String
-    public var systemUpdatedAt: String
     public var userFieldTsJSON: String
 
     public enum CodingKeys: String, CodingKey {
@@ -354,11 +367,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         case muted
         case sourceIdsJSON = "source_ids_json"
         case deletedAt = "deleted_at"
-        case ckSystemFields = "ck_system_fields"
-        case syncDirty = "sync_dirty"
-        case localRevision = "local_revision"
         case createdAt = "created_at"
-        case systemUpdatedAt = "system_updated_at"
         case userFieldTsJSON = "user_field_ts_json"
     }
 
@@ -389,11 +398,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         muted: Bool = false,
         sourceIds: [String] = [],
         deletedAt: String? = nil,
-        ckSystemFields: Data? = nil,
-        syncDirty: Bool = true,
-        localRevision: Int64 = 1,
         createdAt: String = ISO8601Timestamp.string(),
-        systemUpdatedAt: String = ISO8601Timestamp.string(),
         userFieldTs: [String: String] = [:]
     ) {
         if let id {
@@ -439,11 +444,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         self.muted = muted
         self.sourceIdsJSON = CoreJSON.encode(Array(Set(sourceIds)).sorted())
         self.deletedAt = deletedAt
-        self.ckSystemFields = ckSystemFields
-        self.syncDirty = syncDirty
-        self.localRevision = localRevision
         self.createdAt = createdAt
-        self.systemUpdatedAt = systemUpdatedAt
         self.userFieldTsJSON = CoreJSON.encode(userFieldTs)
     }
 
@@ -630,7 +631,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         }
         set {
             if family == .voucherInstance {
-                ledger = SyncMergeRules.mergeEntitlementLogs(ledger, newValue)
+                ledger = LocalMerge.mergeEntitlementLogs(ledger, newValue)
             } else {
                 ledger = newValue
             }

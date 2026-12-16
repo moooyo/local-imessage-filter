@@ -146,8 +146,8 @@ public struct CalendarEvent: Equatable, Hashable, Sendable {
 }
 
 /// Derives the 7-day Pending Actions summary and entry badge directly from business records (C10, S20).
-/// Decoupled from OS notification state: muting an entitlement, disabling reminders, changing primary device,
-/// denying OS permission, or hitting the iOS 60-request cap never hides a real pending action.
+/// Decoupled from OS notification state: muting an entitlement, disabling reminders, or denying OS
+/// notification permission never hides a real pending action.
 public enum PendingActionPlanner {
     public static let defaultWindowDays = 7
 
@@ -158,7 +158,6 @@ public enum PendingActionPlanner {
         sourcesWithPendingFacts: [SourceRecord] = [],
         holdings: [HoldingRecord] = [],
         profile: UserProfileRecord = UserProfileRecord(),
-        device: ReminderDeviceRole,
         now: Date = Date(),
         windowDays: Int = PendingActionPlanner.defaultWindowDays,
         localTimeZone: TimeZone = .current
@@ -169,8 +168,8 @@ public enum PendingActionPlanner {
 
         var byIdentity: [ActionEventIdentity: PendingActionItem] = [:]
 
-        // MARK: Section 1 — Needs Confirmation (Mac Only: receipt_facts)
-        if device == .mac && !sourcesWithPendingFacts.isEmpty {
+        // MARK: Section 1 — Needs Confirmation (receipt_facts)
+        if !sourcesWithPendingFacts.isEmpty {
             let availablePoolIDs = Set(
                 entitlements.lazy
                     .filter {

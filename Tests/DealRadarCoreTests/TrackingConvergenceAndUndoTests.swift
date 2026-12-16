@@ -1,9 +1,8 @@
-import CloudKit
 import Foundation
 import Testing
 @testable import DealRadarCore
 
-@Suite("Campaign tracking convergence (#10) and automatic-tracking undo (#16)")
+@Suite("Campaign tracking lifecycle (#10) and automatic-tracking undo (#16)")
 struct TrackingConvergenceAndUndoTests {
     private let t0 = "2026-12-10T08:00:00.000Z"
     private let t1 = "2026-12-10T08:30:00.000Z"
@@ -13,12 +12,11 @@ struct TrackingConvergenceAndUndoTests {
     private let t5 = "2026-12-10T09:15:00.000Z"
     private let t6 = "2026-12-10T09:20:00.000Z"
 
-    private struct Replica {
+    private struct LocalHost {
         let container: DatabaseContainer
         let offers: OfferRepository
         let wallet: WalletRepository
         let sources: SourceRepository
-        let sync: SyncApplier
 
         init() throws {
             let db = try DatabaseContainer(inMemory: true)
@@ -26,56 +24,6 @@ struct TrackingConvergenceAndUndoTests {
             offers = OfferRepository(container: db)
             wallet = WalletRepository(container: db)
             sources = SourceRepository(container: db)
-            sync = SyncApplier(container: db)
-        }
-
-        func wireDirtyBatch() throws -> (CloudKitInboundBatch, [SyncedRecordAck], [PendingCKDelete]) {
-            let dirty = try sync.fetchDirtyRecords()
-            let ckOffers = dirty.offers.map { CloudKitRecordCodec.encode($0) }
-            let ckParts = dirty.participations.map { CloudKitRecordCodec.encode($0) }
-            let ckEnts = dirty.entitlements.map { CloudKitRecordCodec.encode($0) }
-            let ckHoldings = dirty.holdings.map { CloudKitRecordCodec.encode($0) }
-            let ckProfiles = dirty.userProfiles.map { CloudKitRecordCodec.encode($0) }
-
-            let batch = CloudKitInboundBatch(
-                userProfiles: ckProfiles.compactMap { CloudKitRecordCodec.decodeUserProfile(from: $0) },
-                holdings: ckHoldings.compactMap { CloudKitRecordCodec.decodeHolding(from: $0) },
-                offers: ckOffers.compactMap { CloudKitRecordCodec.decodeOffer(from: $0) },
-                participations: ckParts.compactMap { CloudKitRecordCodec.decodeParticipation(from: $0) },
-                entitlements: ckEnts.compactMap { CloudKitRecordCodec.decodeEntitlement(from: $0) },
-                deletedRecordIDs: dirty.pendingDeletes
-            )
-
-            var acks: [SyncedRecordAck] = []
-            for (rec, ck) in zip(dirty.offers, ckOffers) {
-                acks.append(.init(tableName: OfferRecord.databaseTableName, id: rec.id, sentLocalRevision: rec.localRevision, ckSystemFields: CloudKitRecordCodec.encodeSystemFields(of: ck)))
-            }
-            for (rec, ck) in zip(dirty.participations, ckParts) {
-                acks.append(.init(tableName: ParticipationRecord.databaseTableName, id: rec.id, sentLocalRevision: rec.localRevision, ckSystemFields: CloudKitRecordCodec.encodeSystemFields(of: ck)))
-            }
-            for (rec, ck) in zip(dirty.entitlements, ckEnts) {
-                acks.append(.init(tableName: EntitlementRecord.databaseTableName, id: rec.id, sentLocalRevision: rec.localRevision, ckSystemFields: CloudKitRecordCodec.encodeSystemFields(of: ck)))
-            }
-            for (rec, ck) in zip(dirty.holdings, ckHoldings) {
-                acks.append(.init(tableName: HoldingRecord.databaseTableName, id: rec.id, sentLocalRevision: rec.localRevision, ckSystemFields: CloudKitRecordCodec.encodeSystemFields(of: ck)))
-            }
-            for (rec, ck) in zip(dirty.userProfiles, ckProfiles) {
-                acks.append(.init(tableName: UserProfileRecord.databaseTableName, id: rec.id, sentLocalRevision: rec.localRevision, ckSystemFields: CloudKitRecordCodec.encodeSystemFields(of: ck)))
-            }
-            return (batch, acks, dirty.pendingDeletes)
-        }
-
-        func pushDirty(to peer: Replica, now: String) throws {
-            let (batch, acks, deletes) = try wireDirtyBatch()
-            _ = try peer.sync.applyCloudKitBatch(batch, now: now)
-            _ = try sync.markSyncedIfRevisionMatches(acks: acks, acknowledgedDeletes: deletes, now: now)
-        }
-
-        func syncBidirectionally(with peer: Replica, now: String) throws {
-            try pushDirty(to: peer, now: now)
-            try peer.pushDirty(to: self, now: now)
-            try pushDirty(to: peer, now: now)
-            try peer.pushDirty(to: self, now: now)
         }
     }
 
@@ -93,216 +41,76 @@ struct TrackingConvergenceAndUndoTests {
                 enrollmentDeadline: "2027-01-20"
             ),
             publishedAt: t0,
-            createdAt: t0,
-            aiUpdatedAt: t0
+            createdAt: t0
         )
     }
 
-    private func wireOffer(_ offer: OfferRecord) throws -> OfferRecord {
-        try #require(CloudKitRecordCodec.decodeOffer(from: CloudKitRecordCodec.encode(offer)))
-    }
+    // MARK: - #10: Stop vs Later Explicit Join & Same-Tick Local Rejoin
 
-    private func wireParticipation(_ part: ParticipationRecord) throws -> ParticipationRecord {
-        try #require(CloudKitRecordCodec.decodeParticipation(from: CloudKitRecordCodec.encode(part)))
-    }
+    @Test("#10: Explicit rejoin resumes campaign and only chosen period while stopped periods remain inactive")
+    func stopThenExplicitRejoinResumesOnlyChosenPeriod() throws {
+        let mac = try LocalHost()
 
-    // MARK: - #10: Offline Stop vs Late Offline Explicit Join (Order-Independent)
-
-    enum DeliveryOrder: CaseIterable {
-        case macFirst
-        case phoneFirst
-        case childBeforeParentThenStaleReplay
-        case parentBeforeChildThenStaleReplay
-    }
-
-    @Test(
-        "#10: Late explicit join resumes campaign and only chosen period across all delivery orders and stale replays",
-        arguments: DeliveryOrder.allCases
-    )
-    func offlineStopVsLaterExplicitJoinConvergesWithoutSplitBrain(order: DeliveryOrder) throws {
-        let mac = try Replica()
-        let iphone = try Replica()
-
-        let offer = try mac.offers.insertOffer(makeOffer("offer-10-\(order)"))
-        let initialDec = try mac.wallet.enableTrackingAndReminders(
+        let offer = try mac.offers.insertOffer(makeOffer("offer-10-rejoin"))
+        _ = try mac.wallet.enableTrackingAndReminders(
             offerId: offer.id, periodKey: "2026-12", reminderLevel: .normal, now: t0
         )
-        try mac.syncBidirectionally(with: iphone, now: t0)
-
-        // Offline on iPhone before Mac's stop: explicitly joins 2026-11 at t1 < t2 (Mac never saw this row).
-        let staleNov = try iphone.wallet.enableTrackingAndReminders(
+        _ = try mac.wallet.enableTrackingAndReminders(
             offerId: offer.id, periodKey: "2026-11", reminderLevel: .normal, now: t1
         )
-        // Offline on Mac: explicitly stops the campaign at t2.
         try mac.wallet.stopTracking(offerId: offer.id, now: t2)
-        let stoppedOfferSnapshot = try #require(try mac.offers.fetchOffer(id: offer.id))
-        // Offline on iPhone after Mac's stop: explicitly joins 2027-01 at t3 > t2.
-        let joinedJan = try iphone.wallet.enableTrackingAndReminders(
+        _ = try mac.wallet.enableTrackingAndReminders(
             offerId: offer.id, periodKey: "2027-01", reminderLevel: .normal, now: t3
         )
-        let phoneOfferSnapshot = try #require(try iphone.offers.fetchOffer(id: offer.id))
 
-        switch order {
-        case .macFirst:
-            try mac.syncBidirectionally(with: iphone, now: t4)
-        case .phoneFirst:
-            try iphone.syncBidirectionally(with: mac, now: t4)
-        case .childBeforeParentThenStaleReplay:
-            // Deliver iPhone's new 2027-01 child to Mac BEFORE iPhone's parent OfferRecord arrives.
-            _ = try mac.sync.applyCloudKitBatch(
-                CloudKitInboundBatch(participations: [try wireParticipation(joinedJan), try wireParticipation(staleNov)]),
-                now: t4
-            )
-            // Even before iPhone's OfferRecord arrives, Mac must already be out of split-brain.
-            let macOfferMid = try #require(try mac.offers.fetchOffer(id: offer.id))
-            #expect(!CalendarPlanner.isCampaignExplicitlyStopped(macOfferMid))
-            #expect(macOfferMid.trackedAt == t3)
+        let resumedOffer = try #require(try mac.offers.fetchOffer(id: offer.id))
+        let pNov = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-11"))
+        let pDec = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
+        let pJan = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-01"))
 
-            _ = try mac.sync.applyCloudKitBatch(
-                CloudKitInboundBatch(offers: [try wireOffer(phoneOfferSnapshot)]),
-                now: t4
-            )
-            // Deliver Mac's stopped parent to iPhone BEFORE Mac's stopped 2026-12 child.
-            _ = try iphone.sync.applyCloudKitBatch(
-                CloudKitInboundBatch(offers: [try wireOffer(stoppedOfferSnapshot)]),
-                now: t4
-            )
-            try mac.syncBidirectionally(with: iphone, now: t4)
-            // Replay stale pre-stop children and stale stopped parent on both replicas.
-            let staleReplay = CloudKitInboundBatch(
-                offers: [try wireOffer(stoppedOfferSnapshot)],
-                participations: [try wireParticipation(initialDec), try wireParticipation(staleNov)]
-            )
-            _ = try mac.sync.applyCloudKitBatch(staleReplay, now: t4)
-            _ = try iphone.sync.applyCloudKitBatch(staleReplay, now: t4)
-        case .parentBeforeChildThenStaleReplay:
-            _ = try mac.sync.applyCloudKitBatch(
-                CloudKitInboundBatch(offers: [try wireOffer(phoneOfferSnapshot)]),
-                now: t4
-            )
-            _ = try mac.sync.applyCloudKitBatch(
-                CloudKitInboundBatch(participations: [try wireParticipation(staleNov), try wireParticipation(joinedJan)]),
-                now: t4
-            )
-            _ = try iphone.sync.applyCloudKitBatch(
-                CloudKitInboundBatch(offers: [try wireOffer(stoppedOfferSnapshot)]),
-                now: t4
-            )
-            try iphone.syncBidirectionally(with: mac, now: t4)
-            let staleReplay = CloudKitInboundBatch(
-                offers: [try wireOffer(stoppedOfferSnapshot)],
-                participations: [try wireParticipation(initialDec), try wireParticipation(staleNov)]
-            )
-            _ = try mac.sync.applyCloudKitBatch(staleReplay, now: t4)
-            _ = try iphone.sync.applyCloudKitBatch(staleReplay, now: t4)
-        }
+        #expect(!CalendarPlanner.isCampaignExplicitlyStopped(resumedOffer))
+        #expect(resumedOffer.trackedAt == t3)
 
-        for replica in [mac, iphone] {
-            let convergedOffer = try #require(try replica.offers.fetchOffer(id: offer.id))
-            let pNov = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-11"))
-            let pDec = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
-            let pJan = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-01"))
+        // Only the chosen post-stop period (2027-01) is active; earlier periods remain stopped.
+        #expect(!pNov.trackingEnabled && pNov.reminderLevel == .off)
+        #expect(!pDec.trackingEnabled && pDec.reminderLevel == .off)
+        #expect(pJan.trackingEnabled && pJan.reminderLevel == .normal)
 
-            #expect(!CalendarPlanner.isCampaignExplicitlyStopped(convergedOffer))
-            #expect(convergedOffer.trackedAt == t3)
-
-            // Only the chosen post-stop period (2027-01) is active; earlier periods remain stopped.
-            #expect(!pNov.trackingEnabled && pNov.reminderLevel == .off)
-            #expect(!pDec.trackingEnabled && pDec.reminderLevel == .off)
-            #expect(pJan.trackingEnabled && pJan.reminderLevel == .normal)
-
-            // Normal operations on 2027-01 succeed; earlier stopped periods stay inactive.
-            let enrolled = try replica.wallet.confirmEnrollment(
-                offerId: offer.id, periodKey: "2027-01", state: .enrolled, now: t5
-            )
-            #expect(enrolled.enrollmentState == .enrolled)
-            let muted = try replica.wallet.setReminderLevel(
-                offerId: offer.id, periodKey: "2027-01", level: .off, now: t5
-            )
-            #expect(muted.reminderLevel == .off)
-            let snap = ProgressSnapshot(
-                label: "Spent 100",
-                value: ScaledQuantity(minorUnits: 10_000, unit: .cny),
-                progressKind: .total,
-                cutoffDate: CivilDate(year: 2027, month: 1, day: 5),
-                origin: .manualIphone,
-                createdAt: t5
-            )
-            let progressed = try replica.wallet.recordManualProgress(snap, basedOn: muted, now: t5)
-            #expect(progressed.logs.count == 1)
-
-            #expect(throws: WriteConflict.inactive) {
-                try replica.wallet.setReminderLevel(offerId: offer.id, periodKey: "2026-12", level: .normal, now: t5)
-            }
-            #expect(throws: WriteConflict.inactive) {
-                try replica.wallet.confirmEnrollment(offerId: offer.id, periodKey: "2026-11", state: .enrolled, now: t5)
-            }
-        }
-    }
-
-    @Test("#10: Exact timestamp tie between explicit stop and explicit join resolves in favor of stop", arguments: [true, false])
-    func exactTieBetweenStopAndExplicitJoinResolvesToStop(childFirst: Bool) throws {
-        let mac = try Replica()
-        let iphone = try Replica()
-
-        let offer = try mac.offers.insertOffer(makeOffer("offer-tie-\(childFirst)"))
-        _ = try mac.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-12", reminderLevel: .normal, now: t0)
-        try mac.syncBidirectionally(with: iphone, now: t0)
-
-        // Concurrent edits at the EXACT SAME timestamp t2.
-        try mac.wallet.stopTracking(offerId: offer.id, now: t2)
-        let joinedJan = try iphone.wallet.enableTrackingAndReminders(
-            offerId: offer.id, periodKey: "2027-01", reminderLevel: .normal, now: t2
+        // Normal operations on 2027-01 succeed; earlier stopped periods stay inactive.
+        let enrolled = try mac.wallet.confirmEnrollment(
+            offerId: offer.id, periodKey: "2027-01", state: .enrolled, now: t5
         )
-        _ = try iphone.wallet.savePersonalReminder(
-            PersonalReminderTime(id: "pr-tie", fireAt: "2027-01-15T02:00:00.000Z", timeZone: "Asia/Shanghai"),
-            basedOn: joinedJan,
-            now: t2
+        #expect(enrolled.enrollmentState == .enrolled)
+        let muted = try mac.wallet.setReminderLevel(
+            offerId: offer.id, periodKey: "2027-01", level: .off, now: t5
         )
+        #expect(muted.reminderLevel == .off)
+        let snap = ProgressSnapshot(
+            label: "Spent 100",
+            value: ScaledQuantity(minorUnits: 10_000, unit: .cny),
+            progressKind: .total,
+            cutoffDate: CivilDate(year: 2027, month: 1, day: 5),
+            origin: .manualMac,
+            createdAt: t5
+        )
+        let progressed = try mac.wallet.recordManualProgress(snap, basedOn: muted, now: t5)
+        #expect(progressed.logs.count == 1)
 
-        let phoneOffer = try #require(try iphone.offers.fetchOffer(id: offer.id))
-        let phoneJan = try #require(try iphone.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-01"))
-        let batches = childFirst
-            ? [CloudKitInboundBatch(participations: [try wireParticipation(phoneJan)]), CloudKitInboundBatch(offers: [try wireOffer(phoneOffer)])]
-            : [CloudKitInboundBatch(offers: [try wireOffer(phoneOffer)]), CloudKitInboundBatch(participations: [try wireParticipation(phoneJan)])]
-        for batch in batches {
-            _ = try mac.sync.applyCloudKitBatch(batch, now: t3)
+        #expect(throws: WriteConflict.inactive) {
+            try mac.wallet.setReminderLevel(offerId: offer.id, periodKey: "2026-12", level: .normal, now: t5)
         }
-        try mac.syncBidirectionally(with: iphone, now: t3)
-
-        for replica in [mac, iphone] {
-            let convergedOffer = try #require(try replica.offers.fetchOffer(id: offer.id))
-            let pDec = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
-            let pJan = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-01"))
-            #expect(CalendarPlanner.isCampaignExplicitlyStopped(convergedOffer))
-            #expect(convergedOffer.trackedAt == nil)
-            #expect(!pDec.trackingEnabled && pDec.reminderLevel == .off)
-            #expect(!pJan.trackingEnabled && pJan.reminderLevel == .off)
-            #expect(pJan.personalReminders.first?.deletedAt == t2)
+        #expect(throws: WriteConflict.inactive) {
+            try mac.wallet.confirmEnrollment(offerId: offer.id, periodKey: "2026-11", state: .enrolled, now: t5)
         }
-
-        // Also verify mergeServerRecordChanged tie resolution returns stopped offer and stops child.
-        let conflictPeer = try Replica()
-        let baseOffer = try conflictPeer.offers.insertOffer(makeOffer("offer-tie-conflict-\(childFirst)"))
-        _ = try conflictPeer.wallet.enableTrackingAndReminders(offerId: baseOffer.id, periodKey: "2027-01", reminderLevel: .normal, now: t2)
-        var serverStopped = try #require(try conflictPeer.offers.fetchOffer(id: baseOffer.id))
-        serverStopped.applyCanonicalTrackingState(joinedAt: t0, stoppedAt: t2, autoTrackedAt: nil, autoTrackClearedAt: nil)
-        let resolved = try conflictPeer.sync.mergeServerRecordChanged(.offer(serverStopped), now: t3)
-        if case .offer(let mergedOffer) = resolved.output {
-            #expect(CalendarPlanner.isCampaignExplicitlyStopped(mergedOffer))
-            #expect(mergedOffer.trackedAt == nil)
-        } else {
-            Issue.record("Expected .offer output from mergeServerRecordChanged")
-        }
-        let stoppedChild = try #require(try conflictPeer.wallet.fetchParticipation(offerId: baseOffer.id, periodKey: "2027-01"))
-        #expect(!stoppedChild.trackingEnabled && stoppedChild.reminderLevel == .off)
 
         // Sequential local stop then rejoin in the same clock tick remains strictly ordered (rejoin wins).
-        let local = try Replica()
-        let seqOffer = try local.offers.insertOffer(makeOffer("offer-seq-same-tick-\(childFirst)"))
+        let local = try LocalHost()
+        let seqOffer = try local.offers.insertOffer(makeOffer("offer-seq-same-tick"))
         _ = try local.wallet.enableTrackingAndReminders(offerId: seqOffer.id, periodKey: "2026-12", now: t0)
         try local.wallet.stopTracking(offerId: seqOffer.id, now: t2)
-        let rejoined = try local.wallet.enableTrackingAndReminders(offerId: seqOffer.id, periodKey: "2027-01", reminderLevel: .normal, now: t2)
+        let rejoined = try local.wallet.enableTrackingAndReminders(
+            offerId: seqOffer.id, periodKey: "2027-01", reminderLevel: .normal, now: t2
+        )
         let afterRejoin = try #require(try local.offers.fetchOffer(id: seqOffer.id))
         #expect(!CalendarPlanner.isCampaignExplicitlyStopped(afterRejoin))
         #expect(afterRejoin.trackedAt != nil)
@@ -311,46 +119,40 @@ struct TrackingConvergenceAndUndoTests {
 
     @Test("#10: Late automatic tracking never overrides explicit stop, while post-rejoin automatic tracking stays active")
     func automaticTrackingRespectsStopAndPostRejoinEpoch() throws {
-        let mac = try Replica()
-        let iphone = try Replica()
+        let mac = try LocalHost()
 
         let offer = try mac.offers.insertOffer(makeOffer("offer-auto-vs-stop"))
         _ = try mac.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-12", now: t0)
-        try mac.syncBidirectionally(with: iphone, now: t0)
 
-        // Mac stops at t2; offline iPhone receives an official enrollment receipt at t3 > t2.
+        // Stop at t2; an official enrollment receipt arrives at t3 > t2.
         try mac.wallet.stopTracking(offerId: offer.id, now: t2)
-        let srcOffline = SourceRecord(
-            id: "src-offline-auto", kind: .messages, streamKey: "sms:synthetic", upstreamId: "u-off-1",
+        let srcPostStop = SourceRecord(
+            id: "src-post-stop-auto", kind: .messages, streamKey: "sms:synthetic", upstreamId: "u-off-1",
             senderId: "95500", receivedAt: t3, sourceTimezone: "Asia/Shanghai",
             discoverStatus: .done, factStatus: .pending,
             rawText: "Monthly Spend Challenge 2027-01 enrollment confirmed",
             blocks: [SourceBlock(id: "B1", author: "95500", text: "Monthly Spend Challenge 2027-01 enrollment confirmed")],
             createdAt: t3, updatedAt: t3
         )
-        try iphone.sources.captureSource(srcOffline, now: t3)
+        try mac.sources.captureSource(srcPostStop, now: t3)
         let factJan = FactReadItem(
             src: "B1", category: .enrollment, polarity: .confirmed,
             issuer: "SyntheticBank", campaignName: "Monthly Spend Challenge",
             summary: "Enrolled 2027-01", period: "2027-01"
         )
-        _ = try iphone.sources.commitFacts(
-            [.init(fact: factJan, target: try #require(try iphone.offers.fetchOffer(id: offer.id)))],
-            source: srcOffline, now: t3
+        _ = try mac.sources.commitFacts(
+            [.init(fact: factJan, target: try #require(try mac.offers.fetchOffer(id: offer.id)))],
+            source: srcPostStop, now: t3
         )
 
-        try mac.syncBidirectionally(with: iphone, now: t4)
+        let stoppedOffer = try #require(try mac.offers.fetchOffer(id: offer.id))
+        let pJanStopped = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-01"))
+        #expect(CalendarPlanner.isCampaignExplicitlyStopped(stoppedOffer))
+        #expect(stoppedOffer.trackedAt == nil)
+        #expect(pJanStopped.enrollmentState == .enrolled)
+        #expect(!pJanStopped.trackingEnabled)
 
-        for replica in [mac, iphone] {
-            let o = try #require(try replica.offers.fetchOffer(id: offer.id))
-            let pJan = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-01"))
-            #expect(CalendarPlanner.isCampaignExplicitlyStopped(o))
-            #expect(o.trackedAt == nil)
-            #expect(pJan.enrollmentState == .enrolled)
-            #expect(!pJan.trackingEnabled)
-        }
-
-        // Now Mac explicitly rejoins 2027-02 at t5, and a subsequent official receipt for 2027-03 arrives at t6 > t5.
+        // Now explicitly rejoin 2027-02 at t5, and a subsequent official receipt for 2027-03 arrives at t6 > t5.
         _ = try mac.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2027-02", reminderLevel: .normal, now: t5)
         let srcPostRejoin = SourceRecord(
             id: "src-post-rejoin", kind: .messages, streamKey: "sms:synthetic", upstreamId: "u-post-1",
@@ -370,32 +172,27 @@ struct TrackingConvergenceAndUndoTests {
             [.init(fact: factMar, target: try #require(try mac.offers.fetchOffer(id: offer.id)))],
             source: srcPostRejoin, now: t6
         )
-        try mac.syncBidirectionally(with: iphone, now: t6)
 
-        for replica in [mac, iphone] {
-            let o = try #require(try replica.offers.fetchOffer(id: offer.id))
-            let pDec = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
-            let pJan = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-01"))
-            let pFeb = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-02"))
-            let pMar = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-03"))
-            #expect(!CalendarPlanner.isCampaignExplicitlyStopped(o))
-            #expect(o.trackedAt == t5)
-            #expect(!pDec.trackingEnabled)
-            #expect(!pJan.trackingEnabled)
-            #expect(pFeb.trackingEnabled && pFeb.reminderLevel == .normal)
-            #expect(pMar.trackingEnabled && pMar.enrollmentState == .enrolled)
-        }
+        let o = try #require(try mac.offers.fetchOffer(id: offer.id))
+        let pDec = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
+        let pJan = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-01"))
+        let pFeb = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-02"))
+        let pMar = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-03"))
+        #expect(!CalendarPlanner.isCampaignExplicitlyStopped(o))
+        #expect(o.trackedAt == t5)
+        #expect(!pDec.trackingEnabled)
+        #expect(!pJan.trackingEnabled)
+        #expect(pFeb.trackingEnabled && pFeb.reminderLevel == .normal)
+        #expect(pMar.trackingEnabled && pMar.enrollmentState == .enrolled)
     }
 
-    // MARK: - #16: Undo Pending Enrollment Restores Untracked State Locally and Across Sync
+    // MARK: - #16: Undo Pending Enrollment Restores Untracked State
 
-    @Test("#16: Undoing automatic enrollment tracking restores untracked state (not stopped) across sync and re-confirmation")
-    func undoPendingEnrollmentRestoresUntrackedAcrossSyncAndAllowsReconfirmAndFutureReceipts() throws {
-        let mac = try Replica()
-        let iphone = try Replica()
+    @Test("#16: Undoing automatic enrollment tracking restores untracked state (not stopped) and allows re-confirmation")
+    func undoPendingEnrollmentRestoresUntrackedAndAllowsReconfirmAndFutureReceipts() throws {
+        let mac = try LocalHost()
 
         let offer = try mac.offers.insertOffer(makeOffer("offer-16-undo"))
-        try mac.syncBidirectionally(with: iphone, now: t0)
 
         // Ambiguous enrollment SMS without explicit period -> queued for Mac review.
         let src1 = SourceRecord(
@@ -417,41 +214,25 @@ struct TrackingConvergenceAndUndoTests {
         #expect(queued.queued == 1)
         let pending = try #require(try mac.sources.fetchSourcesWithPendingFacts().first?.pendingFacts.first)
 
-        // Confirm on 2026-12 -> auto-tracks, then sync to iPhone BEFORE undo so iPhone observes tracked state.
+        // Confirm on 2026-12 -> auto-tracks.
         let undo1 = try mac.sources.confirmPendingEnrollment(
             sourceId: src1.id, pending: pending, offer: savedOffer, periodKey: "2026-12", now: t1
         )
-        let staleConfirmedOffer = try #require(try mac.offers.fetchOffer(id: offer.id))
-        let staleConfirmedPart = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
-        #expect(staleConfirmedOffer.trackedAt != nil && staleConfirmedPart.trackingEnabled)
-        try mac.syncBidirectionally(with: iphone, now: t1)
+        let confirmedOffer = try #require(try mac.offers.fetchOffer(id: offer.id))
+        let confirmedPart = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
+        #expect(confirmedOffer.trackedAt != nil && confirmedPart.trackingEnabled)
 
-        // Undo on Mac -> locally removes source attribution and reverts tracking without explicit stop.
+        // Undo -> removes source attribution and reverts tracking without explicit stop.
         try mac.sources.undoPendingEnrollment(undo1, now: t2)
-        let macImmediatelyAfterUndo = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
-        #expect(macImmediatelyAfterUndo.sourceIds.isEmpty)
-
-        // Sync undo to iPhone (which already saw the pre-undo tracked state) + replay stale confirmed snapshots.
-        try mac.syncBidirectionally(with: iphone, now: t2)
-        _ = try iphone.sync.applyCloudKitBatch(
-            CloudKitInboundBatch(
-                offers: [try wireOffer(staleConfirmedOffer)],
-                participations: [try wireParticipation(staleConfirmedPart)]
-            ),
-            now: t2
-        )
-
-        for replica in [mac, iphone] {
-            let afterUndoOffer = try #require(try replica.offers.fetchOffer(id: offer.id))
-            let afterUndoPart = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
-            #expect(afterUndoOffer.trackedAt == nil)
-            #expect(!CalendarPlanner.isCampaignExplicitlyStopped(afterUndoOffer))
-            #expect(afterUndoOffer.userFieldTimestamps["tracked_at"] == nil)
-            #expect(afterUndoPart.sourceIds.isEmpty)
-            #expect(!afterUndoPart.trackingEnabled)
-            #expect(afterUndoPart.enrollmentState == .notEnrolled)
-            #expect(afterUndoPart.userFieldTimestamps["tracking_enabled"] == nil)
-        }
+        let afterUndoOffer = try #require(try mac.offers.fetchOffer(id: offer.id))
+        let afterUndoPart = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
+        #expect(afterUndoOffer.trackedAt == nil)
+        #expect(!CalendarPlanner.isCampaignExplicitlyStopped(afterUndoOffer))
+        #expect(afterUndoOffer.userFieldTimestamps["tracked_at"] == nil)
+        #expect(afterUndoPart.sourceIds.isEmpty)
+        #expect(!afterUndoPart.trackingEnabled)
+        #expect(afterUndoPart.enrollmentState == .notEnrolled)
+        #expect(afterUndoPart.userFieldTimestamps["tracking_enabled"] == nil)
 
         // Re-confirm on the SAME period (2026-12) -> auto-tracks again!
         let restored1 = try #require(try mac.sources.fetchSourcesWithPendingFacts().first?.pendingFacts.first)
@@ -506,20 +287,17 @@ struct TrackingConvergenceAndUndoTests {
         let pFeb = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2027-02"))
         #expect(pFeb.enrollmentState == .enrolled && pFeb.trackingEnabled)
 
-        // Sync to iPhone: manual confirmEnrollment on 2026-12 succeeds (never poisoned as inactive/stopped).
-        try mac.syncBidirectionally(with: iphone, now: t6)
-        for replica in [mac, iphone] {
-            let enrolledDec = try replica.wallet.confirmEnrollment(
-                offerId: offer.id, periodKey: "2026-12", state: .enrolled, now: t6
-            )
-            #expect(enrolledDec.enrollmentState == .enrolled && enrolledDec.trackingEnabled)
-        }
+        // Manual confirmEnrollment on 2026-12 succeeds (never poisoned as inactive/stopped).
+        let enrolledDec = try mac.wallet.confirmEnrollment(
+            offerId: offer.id, periodKey: "2026-12", state: .enrolled, now: t6
+        )
+        #expect(enrolledDec.enrollmentState == .enrolled && enrolledDec.trackingEnabled)
     }
 
-    @Test("#16: Undo preserves explicit stop, concurrent explicit join, and manual OfferRepository merge compatibility")
-    func undoPreservesExplicitStopExplicitJoinAndManualOfferMerge() throws {
+    @Test("#16: Undo preserves explicit stop and manual OfferRepository merge compatibility")
+    func undoPreservesExplicitStopAndManualOfferMerge() throws {
         // 1) Confirm + undo on a truly stopped offer preserves explicit stop.
-        let r1 = try Replica()
+        let r1 = try LocalHost()
         let stoppedOffer = try r1.offers.insertOffer(makeOffer("offer-stopped-undo"))
         _ = try r1.wallet.enableTrackingAndReminders(offerId: stoppedOffer.id, periodKey: "2026-11", now: t0)
         try r1.wallet.stopTracking(offerId: stoppedOffer.id, now: t1)
@@ -550,51 +328,8 @@ struct TrackingConvergenceAndUndoTests {
         #expect(CalendarPlanner.isCampaignExplicitlyStopped(stillStopped))
         #expect(stillStopped.trackedAt == nil)
 
-        // 2) Concurrent offline undo on Mac vs explicit join on iPhone -> explicit join wins.
-        let mac = try Replica()
-        let iphone = try Replica()
-        let offer2 = try mac.offers.insertOffer(makeOffer("offer-undo-vs-join"))
-        try mac.syncBidirectionally(with: iphone, now: t0)
-        let src2 = SourceRecord(
-            id: "src-uvj", kind: .messages, streamKey: "sms:synthetic", upstreamId: "msg-uvj",
-            senderId: "95500", receivedAt: t1, sourceTimezone: "Asia/Shanghai",
-            discoverStatus: .done, factStatus: .pending,
-            rawText: "Monthly Spend Challenge enrollment confirmed",
-            blocks: [SourceBlock(id: "B1", author: "95500", text: "Monthly Spend Challenge enrollment confirmed")],
-            createdAt: t1, updatedAt: t1
-        )
-        try mac.sources.captureSource(src2, now: t1)
-        _ = try mac.sources.commitFacts(
-            [.init(fact: fact, target: try #require(try mac.offers.fetchOffer(id: offer2.id)))],
-            source: src2, now: t1
-        )
-        let pending2 = try #require(try mac.sources.fetchSourcesWithPendingFacts().first?.pendingFacts.first)
-        let undo2 = try mac.sources.confirmPendingEnrollment(
-            sourceId: src2.id,
-            pending: pending2,
-            offer: try #require(try mac.offers.fetchOffer(id: offer2.id)),
-            periodKey: "2026-12",
-            now: t1
-        )
-        try mac.syncBidirectionally(with: iphone, now: t1)
-
-        // Offline: iPhone explicitly joins 2027-01 at t2, while Mac undoes 2026-12 at t3.
-        _ = try iphone.wallet.enableTrackingAndReminders(offerId: offer2.id, periodKey: "2027-01", reminderLevel: .normal, now: t2)
-        try mac.sources.undoPendingEnrollment(undo2, now: t3)
-        try mac.syncBidirectionally(with: iphone, now: t4)
-
-        for replica in [mac, iphone] {
-            let o = try #require(try replica.offers.fetchOffer(id: offer2.id))
-            let pDec = try #require(try replica.wallet.fetchParticipation(offerId: offer2.id, periodKey: "2026-12"))
-            let pJan = try #require(try replica.wallet.fetchParticipation(offerId: offer2.id, periodKey: "2027-01"))
-            #expect(!CalendarPlanner.isCampaignExplicitlyStopped(o))
-            #expect(o.trackedAt == t2)
-            #expect(!pDec.trackingEnabled)
-            #expect(pJan.trackingEnabled && pJan.reminderLevel == .normal)
-        }
-
-        // 3) Manual OfferRepository.mergeOffers treats an undone offer as untracked (no bogus tracked_at conflict).
-        let mergeHost = try Replica()
+        // 2) Manual OfferRepository.mergeOffers treats an undone offer as untracked (no bogus tracked_at conflict).
+        let mergeHost = try LocalHost()
         let undoneOffer = try mergeHost.offers.insertOffer(makeOffer("offer-merge-undone"))
         let activeOffer = try mergeHost.offers.insertOffer(makeOffer("offer-merge-active"))
         _ = try mergeHost.wallet.enableTrackingAndReminders(offerId: activeOffer.id, periodKey: "2026-12", now: t0)
@@ -628,10 +363,9 @@ struct TrackingConvergenceAndUndoTests {
 
     // MARK: - Review #16-#19: Resume Boundary, Merge/Split Tracking Intent, Post-Fire Personal Reminder
 
-    @Test("Adding a later period preserves campaign resume boundary and post-resume reminders across sync")
+    @Test("Adding a later period preserves campaign resume boundary and post-resume reminders")
     func laterExplicitPeriodJoinPreservesResumeBoundaryAndReminders() throws {
-        let mac = try Replica()
-        let iphone = try Replica()
+        let mac = try LocalHost()
         let offer = try mac.offers.insertOffer(makeOffer("offer-rev16"))
 
         _ = try mac.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-03", now: "2026-03-05T10:00:00Z")
@@ -645,48 +379,26 @@ struct TrackingConvergenceAndUndoTests {
             basedOn: pMay,
             now: "2026-05-02T10:02:00Z"
         )
-        try mac.syncBidirectionally(with: iphone, now: "2026-05-02T10:05:00Z")
 
         // Appending June must not move the April resume boundary forward.
         _ = try mac.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-06", now: "2026-05-03T10:00:00Z")
         let afterJune = try #require(try mac.offers.fetchOffer(id: offer.id))
         #expect(afterJune.effectiveTrackingJoinedAt == "2026-04-01T10:00:00Z")
 
-        _ = try mac.sync.applyCloudKitBatch(CloudKitInboundBatch(offers: [try wireOffer(afterJune)]), now: "2026-05-03T10:05:00Z")
-        try mac.syncBidirectionally(with: iphone, now: "2026-05-03T10:06:00Z")
-
-        for replica in [mac, iphone] {
-            let pMar = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-03"))
-            let pMayAfter = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-05"))
-            let pJunAfter = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-06"))
-            let prAfter = try #require(pMayAfter.personalReminders.first(where: { $0.id == "pr-may" }))
-            #expect(!pMar.trackingEnabled)
-            #expect(pMayAfter.trackingEnabled && pMayAfter.reminderLevel == .normal)
-            #expect(prAfter.isActive && prAfter.deletedAt == nil)
-            #expect(pJunAfter.trackingEnabled && pJunAfter.userFieldTimestamps["explicit_join"] == "2026-05-03T10:00:00Z")
-        }
-
-        // An intermediate offline stop between May and June still stops May while June's later join resumes.
-        var midStop = try #require(try mac.offers.fetchOffer(id: offer.id))
-        midStop.applyCanonicalTrackingState(
-            joinedAt: midStop.effectiveTrackingJoinedAt,
-            stoppedAt: "2026-05-02T12:00:00Z",
-            autoTrackedAt: nil,
-            autoTrackClearedAt: nil
-        )
-        _ = try mac.sync.applyCloudKitBatch(CloudKitInboundBatch(offers: [try wireOffer(midStop)]), now: "2026-05-03T10:10:00Z")
-        let stoppedMay = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-05"))
-        let survivingJun = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-06"))
-        let resumedOffer = try #require(try mac.offers.fetchOffer(id: offer.id))
-        #expect(!CalendarPlanner.isCampaignExplicitlyStopped(resumedOffer))
-        #expect(!stoppedMay.trackingEnabled && stoppedMay.personalReminders.first?.deletedAt == "2026-05-02T12:00:00Z")
-        #expect(survivingJun.trackingEnabled)
+        let pMar = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-03"))
+        let pMayAfter = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-05"))
+        let pJunAfter = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-06"))
+        let prAfter = try #require(pMayAfter.personalReminders.first(where: { $0.id == "pr-may" }))
+        #expect(!pMar.trackingEnabled)
+        #expect(pMayAfter.trackingEnabled && pMayAfter.reminderLevel == .normal)
+        #expect(prAfter.isActive && prAfter.deletedAt == nil)
+        #expect(pJunAfter.trackingEnabled && pJunAfter.userFieldTimestamps["explicit_join"] == "2026-05-03T10:00:00Z")
     }
 
     @Test("Manual merge preserves migrated active periods over historic target stop and cleans up reminders on stop choice")
     func mergeOffersReconcilesActiveMigrationAndStopCleanup() throws {
         // 1) Both active; target A had a historic stop newer than absorbed B's join.
-        let r1 = try Replica()
+        let r1 = try LocalHost()
         let offerA = try r1.offers.insertOffer(makeOffer("offer-rev17-A"))
         let offerB = try r1.offers.insertOffer(makeOffer("offer-rev17-B"))
         _ = try r1.wallet.enableTrackingAndReminders(offerId: offerA.id, periodKey: "2026-03", now: "2026-03-01T10:00:00Z")
@@ -701,7 +413,6 @@ struct TrackingConvergenceAndUndoTests {
         )
 
         let mergedA = try r1.offers.mergeOffers(sourceOfferId: offerB.id, into: offerA.id, now: "2026-04-05T10:00:00Z")
-        _ = try r1.sync.applyCloudKitBatch(CloudKitInboundBatch(offers: [try wireOffer(mergedA)]), now: "2026-04-05T10:05:00Z")
         let movedMay = try #require(try r1.wallet.fetchParticipation(offerId: offerA.id, periodKey: "2026-05"))
         let prB = try #require(movedMay.personalReminders.first(where: { $0.id == "pr-b-may" }))
         #expect(!CalendarPlanner.isCampaignExplicitlyStopped(mergedA))
@@ -709,7 +420,7 @@ struct TrackingConvergenceAndUndoTests {
         #expect(prB.isActive && prB.deletedAt == nil)
 
         // 2) Choosing stopped target clears migrated personal reminders and stamps tracking clocks via the unified rule.
-        let r2 = try Replica()
+        let r2 = try LocalHost()
         let stoppedA = try r2.offers.insertOffer(makeOffer("offer-rev17-stop-A"))
         let activeB = try r2.offers.insertOffer(makeOffer("offer-rev17-stop-B"))
         _ = try r2.wallet.enableTrackingAndReminders(offerId: stoppedA.id, periodKey: "2026-04", now: "2026-04-01T10:00:00Z")
@@ -737,7 +448,7 @@ struct TrackingConvergenceAndUndoTests {
 
     @Test("Splitting out an auto-tracked enrollment migrates auto tracking without explicit lock and clears orphan")
     func splitEvidenceSeparatesAutoTrackingFromExplicitDecisions() throws {
-        let host = try Replica()
+        let host = try LocalHost()
         let baseOffer = OfferRecord(
             id: "offer-rev18",
             issuer: "CMB",
@@ -750,8 +461,7 @@ struct TrackingConvergenceAndUndoTests {
             ],
             sourceIds: ["src-18-a", "src-18-b"],
             publishedAt: t0,
-            createdAt: t0,
-            aiUpdatedAt: t0
+            createdAt: t0
         )
         _ = try host.offers.insertOffer(baseOffer)
         let srcB = SourceRecord(
@@ -787,16 +497,11 @@ struct TrackingConvergenceAndUndoTests {
         #expect(splitOff.trackedAt != nil)
         #expect(splitOff.userFieldTimestamps["auto_tracked_at"] != nil)
         #expect(splitOff.userFieldTimestamps["tracked_at"] == nil)
-
-        // Replaying the stale pre-split snapshot must not resurrect the orphan auto-track on remaining.
-        _ = try host.sync.applyCloudKitBatch(CloudKitInboundBatch(offers: [try wireOffer(preSplit)]), now: t3)
-        let remainingAfterReplay = try #require(try host.offers.fetchOffer(id: remaining.id))
-        #expect(remainingAfterReplay.trackedAt == nil && !CalendarPlanner.isCampaignExplicitlyStopped(remainingAfterReplay))
     }
 
     @Test("Personal reminder can be acted on and undone after firing until its actual target deadline")
     func personalReminderActionAndUndoAllowedAfterFireUntilDeadline() throws {
-        let host = try Replica()
+        let host = try LocalHost()
         let offer = try host.offers.insertOffer(OfferRecord(
             id: "offer-rev19",
             issuer: "CMB",
@@ -806,8 +511,7 @@ struct TrackingConvergenceAndUndoTests {
             deadline: "2026-04-30",
             planningRules: OfferPlanningRules(enrollmentMode: .manual, enrollmentDeadline: "2026-04-20"),
             publishedAt: "2026-04-01T00:00:00Z",
-            createdAt: "2026-04-01T00:00:00Z",
-            aiUpdatedAt: "2026-04-01T00:00:00Z"
+            createdAt: "2026-04-01T00:00:00Z"
         ))
         var part = try host.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-04", now: "2026-04-01T08:00:00Z")
         part = try host.wallet.savePersonalReminder(
@@ -824,14 +528,14 @@ struct TrackingConvergenceAndUndoTests {
         let shanghai = TimeZone(identifier: "Asia/Shanghai")!
         let beforeFirePlanned = CalendarPlanner.planReminders(
             offers: [offer], participations: [part], entitlements: [],
-            profile: UserProfileRecord(), device: .iphone, syncEnabled: true,
+            profile: UserProfileRecord(),
             now: try #require(ISO8601Timestamp.date(from: "2026-04-10T08:00:00+08:00")),
             localTimeZone: shanghai
         )
         #expect(beforeFirePlanned.count == 2)
         let afterFirePlanned = CalendarPlanner.planReminders(
             offers: [offer], participations: [part], entitlements: [],
-            profile: UserProfileRecord(), device: .iphone, syncEnabled: true,
+            profile: UserProfileRecord(),
             now: try #require(ISO8601Timestamp.date(from: "2026-04-10T09:05:00+08:00")),
             localTimeZone: shanghai
         )
@@ -858,143 +562,6 @@ struct TrackingConvergenceAndUndoTests {
         }
     }
 
-    // MARK: - Audit #18: Out-of-order & Concurrent Rejoin Tracking Convergence
-
-    @Test("Audit #18: Out-of-order post-rejoin confirmation and concurrent rejoin converge without forging a stop")
-    func outOfOrderAndConcurrentRejoinConvergeWithoutForgedStop() throws {
-        let a0 = "2026-04-01T08:00:00Z"
-        let a1 = "2026-04-01T10:00:00Z"
-        let a2 = "2026-04-02T10:00:00Z"
-        let a3 = "2026-04-03T10:00:00Z"
-        let a4 = "2026-04-04T10:00:00Z"
-
-        func runScenario(outOfOrder: Bool, concurrentRejoin: Bool, duplicateStale: Bool) throws {
-            let mac = try Replica()
-            let iphone = try Replica()
-            let offer = try mac.offers.insertOffer(makeOffer("offer-18-\(outOfOrder)-\(concurrentRejoin)-\(duplicateStale)"))
-            _ = try mac.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-04", reminderLevel: .normal, now: a0)
-            try mac.wallet.stopTracking(offerId: offer.id, now: a1)
-
-            let initOffer = try #require(try mac.offers.fetchOffer(id: offer.id))
-            let initParts = try mac.wallet.fetchParticipations(offerId: offer.id)
-            _ = try iphone.sync.applyCloudKitBatch(
-                CloudKitInboundBatch(offers: [try wireOffer(initOffer)], participations: try initParts.map(wireParticipation)),
-                now: a1
-            )
-
-            _ = try mac.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-04", reminderLevel: .normal, now: a2)
-            let pMay = try mac.wallet.confirmEnrollment(offerId: offer.id, periodKey: "2026-05", state: .enrolled, now: a3)
-            let macOfferT2 = try #require(try mac.offers.fetchOffer(id: offer.id))
-            let pAprT2 = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-04"))
-
-            if concurrentRejoin {
-                _ = try iphone.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-06", reminderLevel: .normal, now: a4)
-            }
-
-            if outOfOrder {
-                let b1Offers = concurrentRejoin ? [try wireOffer(macOfferT2)] : []
-                _ = try iphone.sync.applyCloudKitBatch(
-                    CloudKitInboundBatch(offers: b1Offers, participations: [try wireParticipation(pMay)]),
-                    now: "2026-04-05T00:00:00Z"
-                )
-                if duplicateStale {
-                    _ = try iphone.sync.applyCloudKitBatch(
-                        CloudKitInboundBatch(offers: [try wireOffer(initOffer)], participations: [try wireParticipation(pMay)]),
-                        now: "2026-04-05T00:00:30Z"
-                    )
-                }
-                _ = try iphone.sync.applyCloudKitBatch(
-                    CloudKitInboundBatch(offers: [try wireOffer(macOfferT2)], participations: [try wireParticipation(pAprT2)]),
-                    now: "2026-04-05T00:01:00Z"
-                )
-            } else {
-                _ = try iphone.sync.applyCloudKitBatch(
-                    CloudKitInboundBatch(offers: [try wireOffer(macOfferT2)], participations: [try wireParticipation(pAprT2), try wireParticipation(pMay)]),
-                    now: "2026-04-05T00:00:00Z"
-                )
-            }
-
-            let iosDirty = try iphone.sync.fetchDirtyRecords()
-            _ = try mac.sync.applyCloudKitBatch(
-                CloudKitInboundBatch(offers: iosDirty.offers, participations: iosDirty.participations),
-                now: "2026-04-05T00:02:00Z"
-            )
-            let macDirty = try mac.sync.fetchDirtyRecords()
-            _ = try iphone.sync.applyCloudKitBatch(
-                CloudKitInboundBatch(offers: macDirty.offers, participations: macDirty.participations),
-                now: "2026-04-05T00:03:00Z"
-            )
-
-            for replica in [mac, iphone] {
-                let off = try #require(try replica.offers.fetchOffer(id: offer.id))
-                let apr = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-04"))
-                let may = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-05"))
-                #expect(off.trackedAt != nil && !CalendarPlanner.isCampaignExplicitlyStopped(off))
-                #expect(apr.trackingEnabled && apr.reminderLevel == .normal)
-                #expect(may.trackingEnabled && may.enrollmentState == .enrolled)
-                if concurrentRejoin {
-                    let jun = try #require(try replica.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-06"))
-                    #expect(jun.trackingEnabled && jun.reminderLevel == .normal)
-                }
-            }
-        }
-
-        try runScenario(outOfOrder: false, concurrentRejoin: false, duplicateStale: false)
-        try runScenario(outOfOrder: true, concurrentRejoin: false, duplicateStale: false)
-        try runScenario(outOfOrder: true, concurrentRejoin: true, duplicateStale: false)
-        try runScenario(outOfOrder: true, concurrentRejoin: true, duplicateStale: true)
-
-        // Legacy/incomplete pMay (no campaign_join_at) arriving before parent offer still converges when parent arrives.
-        let macLegacy = try Replica()
-        let iosLegacy = try Replica()
-        let legOffer = try macLegacy.offers.insertOffer(makeOffer("offer-18-legacy"))
-        _ = try macLegacy.wallet.enableTrackingAndReminders(offerId: legOffer.id, periodKey: "2026-04", reminderLevel: .normal, now: a0)
-        try macLegacy.wallet.stopTracking(offerId: legOffer.id, now: a1)
-        _ = try iosLegacy.sync.applyCloudKitBatch(
-            CloudKitInboundBatch(
-                offers: [try wireOffer(try #require(try macLegacy.offers.fetchOffer(id: legOffer.id)))],
-                participations: try macLegacy.wallet.fetchParticipations(offerId: legOffer.id).map(wireParticipation)
-            ),
-            now: a1
-        )
-        _ = try macLegacy.wallet.enableTrackingAndReminders(offerId: legOffer.id, periodKey: "2026-04", reminderLevel: .normal, now: a2)
-        var legacyMay = try macLegacy.wallet.confirmEnrollment(offerId: legOffer.id, periodKey: "2026-05", state: .enrolled, now: a3)
-        var strippedTS = legacyMay.userFieldTimestamps
-        strippedTS.removeValue(forKey: "campaign_join_at")
-        legacyMay.userFieldTimestamps = strippedTS
-        _ = try iosLegacy.sync.applyCloudKitBatch(
-            CloudKitInboundBatch(participations: [try wireParticipation(legacyMay)]),
-            now: "2026-04-05T00:00:00Z"
-        )
-        _ = try iosLegacy.sync.applyCloudKitBatch(
-            CloudKitInboundBatch(
-                offers: [try wireOffer(try #require(try macLegacy.offers.fetchOffer(id: legOffer.id)))],
-                participations: [try wireParticipation(try #require(try macLegacy.wallet.fetchParticipation(offerId: legOffer.id, periodKey: "2026-04")))]
-            ),
-            now: "2026-04-05T00:01:00Z"
-        )
-        let legDirty = try iosLegacy.sync.fetchDirtyRecords()
-        _ = try macLegacy.sync.applyCloudKitBatch(CloudKitInboundBatch(offers: legDirty.offers, participations: legDirty.participations), now: "2026-04-05T00:02:00Z")
-        #expect(try #require(try macLegacy.wallet.fetchParticipation(offerId: legOffer.id, periodKey: "2026-05")).trackingEnabled)
-        #expect(try #require(try iosLegacy.wallet.fetchParticipation(offerId: legOffer.id, periodKey: "2026-05")).trackingEnabled)
-
-        // Real stop priority boundary: pre-stop offline confirmEnrollment under pre-stop epoch (t0 < t1 < t3) stays stopped.
-        let macStop = try Replica()
-        let iosStop = try Replica()
-        let stopOffer = try macStop.offers.insertOffer(makeOffer("offer-18-stop-wins"))
-        _ = try macStop.wallet.enableTrackingAndReminders(offerId: stopOffer.id, periodKey: "2026-04", reminderLevel: .normal, now: a0)
-        try macStop.syncBidirectionally(with: iosStop, now: a0)
-        try macStop.wallet.stopTracking(offerId: stopOffer.id, now: a1)
-        _ = try iosStop.wallet.confirmEnrollment(offerId: stopOffer.id, periodKey: "2026-05", state: .enrolled, now: a3)
-        try macStop.syncBidirectionally(with: iosStop, now: a4)
-        for replica in [macStop, iosStop] {
-            let off = try #require(try replica.offers.fetchOffer(id: stopOffer.id))
-            let may = try #require(try replica.wallet.fetchParticipation(offerId: stopOffer.id, periodKey: "2026-05"))
-            #expect(CalendarPlanner.isCampaignExplicitlyStopped(off))
-            #expect(!may.trackingEnabled)
-        }
-    }
-
     // MARK: - Audit #19: Explicit Merge Tracking & Reminder Decisions
 
     @Test("Audit #19: mergeOffers honors explicit tracking choices and preserves active periods and reminders across collisions")
@@ -1007,7 +574,7 @@ struct TrackingConvergenceAndUndoTests {
 
         // 1) A tracked(.mustGrab)@t1 < B stopped@t5, keepTarget -> target active + mustGrab + personal reminder survive.
         do {
-            let r = try Replica()
+            let r = try LocalHost()
             _ = try r.offers.insertOffer(makeOffer("m19-a1"))
             _ = try r.offers.insertOffer(makeOffer("m19-b1"))
             let pA = try r.wallet.enableTrackingAndReminders(offerId: "m19-a1", periodKey: "2026-04", reminderLevel: .mustGrab, now: a1)
@@ -1031,10 +598,9 @@ struct TrackingConvergenceAndUndoTests {
             #expect(p.personalReminders.first { $0.id == "pr-a1" }?.isActive == true)
         }
 
-        // 2) A stopped@t5 > B tracked(.normal)@t1, keepAbsorbed -> absorbed active + normal + personal reminder survive and sync cleanly.
+        // 2) A stopped@t5 > B tracked(.normal)@t1, keepAbsorbed -> absorbed active + normal + personal reminder survive.
         do {
-            let mac = try Replica()
-            let iphone = try Replica()
+            let mac = try LocalHost()
             _ = try mac.offers.insertOffer(makeOffer("m19-a2"))
             _ = try mac.offers.insertOffer(makeOffer("m19-b2"))
             let pB = try mac.wallet.enableTrackingAndReminders(offerId: "m19-b2", periodKey: "2026-04", reminderLevel: .normal, now: a1)
@@ -1045,7 +611,6 @@ struct TrackingConvergenceAndUndoTests {
             )
             _ = try mac.wallet.enableTrackingAndReminders(offerId: "m19-a2", periodKey: "2026-04", reminderLevel: .normal, now: a2)
             try mac.wallet.stopTracking(offerId: "m19-a2", now: a5)
-            try mac.syncBidirectionally(with: iphone, now: a5)
 
             let merged = try mac.offers.mergeOffers(
                 sourceOfferId: "m19-b2",
@@ -1053,21 +618,17 @@ struct TrackingConvergenceAndUndoTests {
                 resolution: OfferMergeResolution(fieldChoices: ["tracked_at": .keepAbsorbed]),
                 now: aMerge
             )
+            let off = try #require(try mac.offers.fetchOffer(id: "m19-a2"))
+            let p = try #require(try mac.wallet.fetchParticipation(offerId: "m19-a2", periodKey: "2026-04"))
             #expect(merged.trackedAt != nil && !CalendarPlanner.isCampaignExplicitlyStopped(merged))
-            try mac.syncBidirectionally(with: iphone, now: aMerge)
-
-            for replica in [mac, iphone] {
-                let off = try #require(try replica.offers.fetchOffer(id: "m19-a2"))
-                let p = try #require(try replica.wallet.fetchParticipation(offerId: "m19-a2", periodKey: "2026-04"))
-                #expect(off.trackedAt != nil && !CalendarPlanner.isCampaignExplicitlyStopped(off))
-                #expect(p.trackingEnabled && p.reminderLevel == .normal)
-                #expect(p.personalReminders.first { $0.id == "pr-b2" }?.isActive == true)
-            }
+            #expect(off.trackedAt != nil && !CalendarPlanner.isCampaignExplicitlyStopped(off))
+            #expect(p.trackingEnabled && p.reminderLevel == .normal)
+            #expect(p.personalReminders.first { $0.id == "pr-b2" }?.isActive == true)
         }
 
         // 3) No offer conflict (both tracked): B historically stopped Apr@t2 then rejoined May@t3; A tracks Apr@t1.
         do {
-            let r = try Replica()
+            let r = try LocalHost()
             _ = try r.offers.insertOffer(makeOffer("m19-a3"))
             _ = try r.offers.insertOffer(makeOffer("m19-b3"))
             _ = try r.wallet.enableTrackingAndReminders(offerId: "m19-a3", periodKey: "2026-04", reminderLevel: .normal, now: a1)
@@ -1085,26 +646,20 @@ struct TrackingConvergenceAndUndoTests {
 
         // 4) Symmetric no offer conflict: A historically stopped Apr@t2 then rejoined May@t3; B tracks Apr@t1(.mustGrab).
         do {
-            let mac = try Replica()
-            let iphone = try Replica()
+            let mac = try LocalHost()
             _ = try mac.offers.insertOffer(makeOffer("m19-a4"))
             _ = try mac.offers.insertOffer(makeOffer("m19-b4"))
             _ = try mac.wallet.enableTrackingAndReminders(offerId: "m19-b4", periodKey: "2026-04", reminderLevel: .mustGrab, now: a1)
             _ = try mac.wallet.enableTrackingAndReminders(offerId: "m19-a4", periodKey: "2026-04", reminderLevel: .normal, now: a1)
             try mac.wallet.stopTracking(offerId: "m19-a4", now: a2)
             _ = try mac.wallet.enableTrackingAndReminders(offerId: "m19-a4", periodKey: "2026-05", reminderLevel: .normal, now: a3)
-            try mac.syncBidirectionally(with: iphone, now: a3)
 
             let merged = try mac.offers.mergeOffers(sourceOfferId: "m19-b4", into: "m19-a4", resolution: nil, now: aMerge)
             #expect(merged.trackedAt != nil)
-            try mac.syncBidirectionally(with: iphone, now: aMerge)
-
-            for replica in [mac, iphone] {
-                let pApr = try #require(try replica.wallet.fetchParticipation(offerId: "m19-a4", periodKey: "2026-04"))
-                let pMay = try #require(try replica.wallet.fetchParticipation(offerId: "m19-a4", periodKey: "2026-05"))
-                #expect(pApr.trackingEnabled && pApr.reminderLevel == .mustGrab)
-                #expect(pMay.trackingEnabled && pMay.reminderLevel == .normal)
-            }
+            let pApr = try #require(try mac.wallet.fetchParticipation(offerId: "m19-a4", periodKey: "2026-04"))
+            let pMay = try #require(try mac.wallet.fetchParticipation(offerId: "m19-a4", periodKey: "2026-05"))
+            #expect(pApr.trackingEnabled && pApr.reminderLevel == .mustGrab)
+            #expect(pMay.trackingEnabled && pMay.reminderLevel == .normal)
         }
     }
 }

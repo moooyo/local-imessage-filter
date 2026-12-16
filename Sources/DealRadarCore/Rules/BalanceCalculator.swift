@@ -20,14 +20,14 @@ public enum BalanceCalculator {
     /// Evaluates active progress logs while keeping cumulative totals, incremental deltas,
     /// remaining-gap notices, and achievement notices strictly separated:
     /// - Effective day is `cutoffDate`, falling back to `createdAt`'s civil date for user-confirmed origins
-    ///   (`.manualMac`, `.manualIphone`, `.screenshot`).
+    ///   (`.manualMac`, `.screenshot`).
     /// - Undated or older/same-day official snapshots never displace a user-confirmed snapshot.
     /// - Independent `.delta` entries are deduplicated by `mergeKey` and added to `latestTotal` ONLY when
     ///   both have known effective days, matching units, distinct sources, and `deltaDay > totalDay`.
     /// - Deltas with `deltaDay < totalDay` are superseded by `latestTotal`; same-day, undated, unit-mismatched,
     ///   or baseline-less deltas are preserved in `incomparableDeltas` and never treated as cumulative totals.
     public static func progressSummary(from logs: [ProgressSnapshot]) -> ProgressSummary {
-        let active = SyncMergeRules.mergeProgressLogs(logs, []).filter { $0.deletedAt == nil }
+        let active = LocalMerge.mergeProgressLogs(logs, []).filter { $0.deletedAt == nil }
         let byKind = Dictionary(grouping: active, by: \.progressKind)
         let deltas = byKind[.delta] ?? []
         let latestTotal = selectLatestSnapshot(from: byKind[.total] ?? [])

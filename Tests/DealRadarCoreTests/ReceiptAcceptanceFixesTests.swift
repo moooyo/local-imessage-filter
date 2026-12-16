@@ -36,8 +36,7 @@ struct ReceiptAcceptanceFixesTests {
                 )
             ],
             state: state,
-            createdAt: createdAt,
-            systemUpdatedAt: createdAt
+            createdAt: createdAt
         )
     }
 

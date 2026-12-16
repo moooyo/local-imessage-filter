@@ -20,8 +20,7 @@ struct RewardLifecycleAllocationTests {
                 category: .taskCampaign,
                 deadline: "2026-12-31",
                 publishedAt: t0,
-                createdAt: t0,
-                aiUpdatedAt: t0
+                createdAt: t0
             )
         )
     }
@@ -409,8 +408,7 @@ struct RewardLifecycleAllocationTests {
                     linkedOfferId: offer.id,
                     periodKey: period,
                     state: .claimable,
-                    createdAt: t0,
-                    systemUpdatedAt: t0
+                    createdAt: t0
                 )
                 let rightB = EntitlementRecord(
                     id: "right-b",
@@ -424,8 +422,7 @@ struct RewardLifecycleAllocationTests {
                         ? RewardMetadata(rewardKind: .voucher, amountMinorUnits: 5000, amountUnit: .cny)
                         : nil,
                     state: .claimable,
-                    createdAt: t0,
-                    systemUpdatedAt: t0
+                    createdAt: t0
                 )
                 let grant = EntitlementRecord(
                     id: "grant-10",
@@ -438,8 +435,7 @@ struct RewardLifecycleAllocationTests {
                     periodKey: period,
                     rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
                     state: .available,
-                    createdAt: t1,
-                    systemUpdatedAt: t1
+                    createdAt: t1
                 )
 
                 _ = try wallet.grantEntitlements([rightA, rightB], now: t0)
@@ -465,8 +461,7 @@ struct RewardLifecycleAllocationTests {
                 periodKey: period,
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
                 state: .claimable,
-                createdAt: t0,
-                systemUpdatedAt: t0
+                createdAt: t0
             )
             let right50 = EntitlementRecord(
                 id: "right-50",
@@ -478,8 +473,7 @@ struct RewardLifecycleAllocationTests {
                 periodKey: period,
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 5000, amountUnit: .cny),
                 state: .claimable,
-                createdAt: t0,
-                systemUpdatedAt: t0
+                createdAt: t0
             )
             let grant = EntitlementRecord(
                 id: "grant-10",
@@ -492,8 +486,7 @@ struct RewardLifecycleAllocationTests {
                 periodKey: period,
                 rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
                 state: .available,
-                createdAt: t1,
-                systemUpdatedAt: t1
+                createdAt: t1
             )
             _ = try wallet.grantEntitlements([right10, right50], now: t0)
             _ = try wallet.grantEntitlements([grant], now: t1)
@@ -517,8 +510,7 @@ struct RewardLifecycleAllocationTests {
                 periodKey: period,
                 rewardMetadata: RewardMetadata(rewardKind: .voucher),
                 state: .claimable,
-                createdAt: t0,
-                systemUpdatedAt: t0
+                createdAt: t0
             )
             let nonCashDeliver = EntitlementRecord(
                 id: "nc-deliver",
@@ -531,8 +523,7 @@ struct RewardLifecycleAllocationTests {
                 periodKey: period,
                 rewardMetadata: RewardMetadata(rewardKind: .voucher),
                 state: .available,
-                createdAt: t1,
-                systemUpdatedAt: t1
+                createdAt: t1
             )
             if reverse {
                 _ = try wallet.grantEntitlements([nonCashDeliver], now: t1)
@@ -556,13 +547,13 @@ struct RewardLifecycleAllocationTests {
             id: "dec-claim", family: .recurringClaimRight, issuer: "招行", title: "Coffee",
             valueDisplay: "¥10", linkedOfferId: offer.id, periodKey: "2026-12",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
-            state: .claimable, createdAt: t0, systemUpdatedAt: t0
+            state: .claimable, createdAt: t0
         )
         let janDeliver = EntitlementRecord(
             id: "jan-deliver", family: .voucherInstance, issuer: "招行", title: "Coffee",
             valueDisplay: "¥10", credentialCode: "JAN-1", linkedOfferId: offer.id, periodKey: "2027-01",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1000, amountUnit: .cny),
-            state: .available, createdAt: t1, systemUpdatedAt: t1
+            state: .available, createdAt: t1
         )
         _ = try wallet.grantEntitlements([decClaim, janDeliver], now: t1)
         #expect(try wallet.fetchEntitlement(id: "dec-claim")?.state == .claimable)
@@ -572,25 +563,25 @@ struct RewardLifecycleAllocationTests {
             id: "c1-claim", family: .recurringClaimRight, issuer: "招行", title: "Coffee",
             valueDisplay: "¥20", linkedOfferId: offer.id, linkedParticipationId: "part-card1", periodKey: "2027-02",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 2000, amountUnit: .cny),
-            state: .claimable, createdAt: t0, systemUpdatedAt: t0
+            state: .claimable, createdAt: t0
         )
         let card2Claim = EntitlementRecord(
             id: "c2-claim", family: .recurringClaimRight, issuer: "招行", title: "Coffee",
             valueDisplay: "¥20", linkedOfferId: offer.id, linkedParticipationId: "part-card2", periodKey: "2027-02",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 2000, amountUnit: .cny),
-            state: .claimable, createdAt: t0, systemUpdatedAt: t0
+            state: .claimable, createdAt: t0
         )
         let unscopedDeliver = EntitlementRecord(
             id: "unscoped-deliver", family: .voucherInstance, issuer: "招行", title: "Coffee",
             valueDisplay: "¥20", credentialCode: "UNSCOPED-1", linkedOfferId: offer.id, periodKey: "2027-02",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 2000, amountUnit: .cny),
-            state: .available, createdAt: t1, systemUpdatedAt: t1
+            state: .available, createdAt: t1
         )
         let card1CashCredit = EntitlementRecord(
             id: "c1-cash", family: .recurringClaimRight, issuer: "招行", title: "Coffee",
             valueDisplay: "¥20", linkedOfferId: offer.id, linkedParticipationId: "part-card1", periodKey: "2027-02",
             rewardMetadata: RewardMetadata(rewardKind: .cashCredit, amountMinorUnits: 2000, amountUnit: .cny),
-            state: .credited, createdAt: t1, systemUpdatedAt: t1
+            state: .credited, createdAt: t1
         )
         _ = try wallet.grantEntitlements([card1Claim, card2Claim, unscopedDeliver, card1CashCredit], now: t1)
         #expect(try wallet.fetchEntitlement(id: "c1-claim")?.state == .claimable)
@@ -601,7 +592,7 @@ struct RewardLifecycleAllocationTests {
             id: "used-v", family: .voucherInstance, issuer: "招行", title: "Coffee",
             valueDisplay: "¥15", credentialCode: "USED-1", linkedOfferId: offer.id, periodKey: "2027-03",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1500, amountUnit: .cny),
-            state: .available, createdAt: t1, systemUpdatedAt: t1
+            state: .available, createdAt: t1
         )
         _ = try wallet.grantEntitlements([usedVoucher], now: t1)
         _ = try wallet.recordEntitlementUse(
@@ -613,7 +604,7 @@ struct RewardLifecycleAllocationTests {
             id: "late-for-used", family: .recurringClaimRight, issuer: "招行", title: "Coffee",
             valueDisplay: "¥15", linkedOfferId: offer.id, periodKey: "2027-03",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 1500, amountUnit: .cny),
-            state: .claimable, createdAt: t0, systemUpdatedAt: t0
+            state: .claimable, createdAt: t0
         )
         _ = try wallet.grantEntitlements([lateClaimForUsed], now: t2)
         let reloadedUsed = try #require(try wallet.fetchEntitlement(id: "used-v"))
@@ -626,14 +617,14 @@ struct RewardLifecycleAllocationTests {
             id: "locked-claim", family: .recurringClaimRight, issuer: "招行", title: "Coffee",
             valueDisplay: "¥30", linkedOfferId: offer.id, periodKey: "2027-04",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 3000, amountUnit: .cny),
-            state: .claimable, createdAt: t0, systemUpdatedAt: t0,
+            state: .claimable, createdAt: t0,
             userFieldTs: ["state": t0]
         )
         let deliverForLocked = EntitlementRecord(
             id: "deliver-locked", family: .voucherInstance, issuer: "招行", title: "Coffee",
             valueDisplay: "¥30", credentialCode: "LOCK-30", linkedOfferId: offer.id, periodKey: "2027-04",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 3000, amountUnit: .cny),
-            state: .available, createdAt: t1, systemUpdatedAt: t1
+            state: .available, createdAt: t1
         )
         _ = try wallet.grantEntitlements([lockedClaim, deliverForLocked], now: t1)
         #expect(try wallet.fetchEntitlement(id: "locked-claim")?.state == .claimable)
@@ -643,20 +634,20 @@ struct RewardLifecycleAllocationTests {
             id: "deliver-cap", family: .voucherInstance, issuer: "招行", title: "Coffee",
             valueDisplay: "¥40", credentialCode: "CAP-40", linkedOfferId: offer.id, periodKey: "2027-05",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 4000, amountUnit: .cny, fulfillsIds: ["locked-fulfilled"]),
-            state: .available, createdAt: t1, systemUpdatedAt: t1
+            state: .available, createdAt: t1
         )
         let lockedFulfilled = EntitlementRecord(
             id: "locked-fulfilled", family: .recurringClaimRight, issuer: "招行", title: "Coffee",
             valueDisplay: "¥40", linkedOfferId: offer.id, periodKey: "2027-05",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 4000, amountUnit: .cny, fulfilledByIds: ["deliver-cap"]),
-            state: .fulfilled, createdAt: t0, systemUpdatedAt: t0,
+            state: .fulfilled, createdAt: t0,
             userFieldTs: ["state": t1]
         )
         let extraClaim = EntitlementRecord(
             id: "extra-claim", family: .recurringClaimRight, issuer: "招行", title: "Coffee",
             valueDisplay: "¥40", linkedOfferId: offer.id, periodKey: "2027-05",
             rewardMetadata: RewardMetadata(rewardKind: .voucher, amountMinorUnits: 4000, amountUnit: .cny),
-            state: .claimable, createdAt: t0, systemUpdatedAt: t0
+            state: .claimable, createdAt: t0
         )
         _ = try wallet.grantEntitlements([deliverCap, lockedFulfilled, extraClaim], now: t2)
         #expect(try wallet.fetchEntitlement(id: "locked-fulfilled")?.state == .fulfilled)

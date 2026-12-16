@@ -30,8 +30,6 @@ struct DiscoveryOwnershipTests {
         try repo.mergeOffers(sourceOfferId: first.created[0], into: target.id)
         _ = try repo.softDeleteOffer(offerId: first.created[1], now: t0)
         _ = try repo.purgeExpiredTrash(olderThan: try #require(ISO8601Timestamp.date(from: t1)))
-        let sync = SyncApplier(container: db)
-        try sync.markSyncedIfRevisionMatches(acks: [], acknowledgedDeletes: sync.fetchDirtyRecords().pendingDeletes)
         let updated = try sources.updateAttachmentRetry(sourceId: input.id, materializedHashes: ["image.png"])
         let reopened = try DatabaseContainer(databaseURL: url)
         let latest = OfferRepository(container: reopened)
@@ -41,10 +39,6 @@ struct DiscoveryOwnershipTests {
         #expect(applied.created.count == 1)
         #expect(try latest.fetchActiveOffers().map(\.title).sorted() == ["C", "Target"])
         #expect(try latest.fetchOffer(id: target.id)?.attachments == [photo])
-        let uploads = try reopened.writer.read { db in
-            try LocalKVStore.readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db)
-        }
-        #expect(uploads == [photo.filename])
     }
 
     @Test func splitRedirectsDelayedMaterialAndPreservesSharedPoster() throws {
@@ -66,7 +60,6 @@ struct DiscoveryOwnershipTests {
         let photo = AttachmentRef(sha256: "late", ext: "jpg", role: .poster, sourceId: b.id)
         let result = try repo.commitDiscovery([plan("B", before)], source: updated, entries: [], attachments: [photo])
         #expect(result.merged == [split.splitOff.id])
-        try SyncApplier(container: db).applyCloudKitBatch(.init(offers: [before]))
         #expect(try repo.fetchOffer(id: id)?.attachments == [photoA])
         #expect(try repo.fetchOffer(id: split.splitOff.id)?.attachments.contains(photo) == true)
     }
@@ -87,9 +80,8 @@ struct DiscoveryOwnershipTests {
         }
         try db.writer.read { db in
             let outputs = try Int.fetchOne(db, sql: "SELECT count(*) FROM discovery_results")
-            let assets = try LocalKVRecord.fetchOne(db, key: LocalKVKey.pendingAssetUploads)
             let count = try OfferRecord.fetchCount(db)
-            #expect(outputs == 0 && assets == nil && count == 0)
+            #expect(outputs == 0 && count == 0)
         }
     }
 }

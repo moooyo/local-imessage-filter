@@ -31,7 +31,7 @@ public extension AirlineAuthSessionCredential {
 }
 
 /// Live `AirlineMileageDirectClient` implementation backed by `AirlineMileageAPIClient` and
-/// `AirlineMileageAdapterRegistry`, injected by macOS/iOS composition roots into `MileageOperationsService`.
+/// `AirlineMileageAdapterRegistry` for macOS airline session refreshes.
 public struct LiveAirlineMileageDirectClient: AirlineMileageDirectClient {
     public init() {}
 

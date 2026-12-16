@@ -62,21 +62,6 @@ public enum TrackingStatusFilter: String, CaseIterable, Identifiable, Hashable, 
     }
 }
 
-/// Device-role capability boundary enforced by the shared contract.
-public struct WorkspaceDeviceCapabilities: Hashable, Sendable {
-    public let isMac: Bool
-    /// Only Mac resolves ambiguous personal receipts (`receipt_facts`).
-    public let canConfirmReceipts: Bool
-
-    public init(isMac: Bool, canConfirmReceipts: Bool) {
-        self.isMac = isMac
-        self.canConfirmReceipts = canConfirmReceipts
-    }
-
-    public static let mac = WorkspaceDeviceCapabilities(isMac: true, canConfirmReceipts: true)
-    public static let iphone = WorkspaceDeviceCapabilities(isMac: false, canConfirmReceipts: false)
-}
-
 // MARK: - Targeted Undo & Transient Feedback
 
 /// Field- and entry-scoped undo descriptor. Reverting an action must only undo
@@ -353,12 +338,10 @@ public struct PendingProjection: Hashable, Sendable {
 
 // MARK: - Stable Shared Read/Write Interface
 
-/// Stable read/write contract consumed by both Mac and iPhone SwiftUI shells.
-/// Real GRDB/CloudKit-backed implementations can conform to this protocol later
-/// without changing view wiring.
+/// Stable read/write contract consumed by the Mac SwiftUI shell.
+/// Production local GRDB-backed implementations conform to this protocol without changing view wiring.
 @MainActor
 public protocol RewardsWorkspaceContract: AnyObject {
-    var capabilities: WorkspaceDeviceCapabilities { get }
     var referenceDate: CivilDate { get }
     var holdings: [HoldingRecord] { get }
     var activeToast: WorkspaceToast? { get }

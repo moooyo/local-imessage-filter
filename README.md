@@ -1,29 +1,29 @@
 # DealRadar (Local iMessage Filter)
 
-DealRadar is the Swift project for **Rewards Filter**, a personal offer discovery, campaign tracking and benefits app for Mac with an optional iPhone companion.
+DealRadar is the Swift project for **Rewards Filter**, a single-Mac local personal offer discovery, campaign tracking and benefits app. (The earlier iOS companion app and CloudKit sync layer were retired on 2026-12-17 in favor of a pure single-Mac local architecture.)
 
-Start with the [product requirements](docs/PRD.md), [decision register](docs/product/Decisions.md) and [acceptance scenarios](docs/product/Acceptance.md). These describe the target product, not a list of features already shipped. The existing build still contains earlier workflows.
+Start with the [product requirements](docs/PRD.md), [decision register](docs/product/Decisions.md) and [acceptance scenarios](docs/product/Acceptance.md). These describe the target product, not a list of features already shipped.
 
 Two documents define the target architecture:
 
-- [Application architecture](docs/ARCHITECTURE.md) — device roles, local storage, business rules, workspaces, planning, notifications, CloudKit sync and integrity.
+- [Application architecture](docs/ARCHITECTURE.md) — local storage, business rules, workspaces, planning, notifications and data integrity.
 - [AI recognition pipeline](docs/AI_ARCHITECTURE.md) — source context, discovery, matching, structured fact extraction, visual QR posters, on-demand summaries and evaluation.
 
 Start implementation from their [shared handoff](docs/ARCHITECTURE.md#5-mac-acquisition-ai-pipeline--account-refresh). Earlier engineering studies are background material, not additional pipeline stages.
 
 ## Interactive design reference
 
-Open [the dual-device prototype](docs/design/index.html) locally in a browser. No server, model, login or real user data is required. See [the walkthrough and limitations](docs/design/README.md) and [Step 4 design brief](docs/STEP4_UI_DESIGN_BRIEF.md). Discovery, Tracking and the unified Wallet are the only primary destinations. The pending panel summarizes upcoming actions without replacing the current workspace.
+Open [the interactive design prototype](docs/design/index.html) locally in a browser. No server, model, login or real user data is required. See [the walkthrough and limitations](docs/design/README.md) and [Step 4 design brief](docs/STEP4_UI_DESIGN_BRIEF.md). Discovery, Tracking and the unified Wallet are the only primary destinations. The pending panel summarizes upcoming actions without replacing the current workspace.
 
 ## Development baseline
 
-Target macOS and iOS 26+ with Xcode 26+ and Swift 6.2+. The Mac target uses local oMLX with `Qwen3.5-4B-8bit`. Automatic Messages monitoring requires Full Disk Access on the Mac; manual use does not. Phone actions and search must work without an online Mac.
+Target macOS 26+ with Xcode 26+ and Swift 6.2+. Ongoing recognition uses local oMLX with `Qwen3.5-4B-8bit` (with an optional temporary remote OpenAI-compatible HTTP endpoint for the one-time initial full history scan). Automatic Messages monitoring requires Full Disk Access on the Mac; manual use does not.
 
 [Package.swift](Package.swift) currently exports three library products:
 
-- [DealRadarCore](Sources/DealRadarCore) — domain, GRDB persistence, eligibility, offline search, reminders and CloudKit.
-- [DealRadarAI](Sources/DealRadarAI) — recognition contracts, model transport and visual analysis for the Mac.
-- [DealRadarMacEngine](Sources/DealRadarMacEngine) — Mac input adapters, processing orchestration and account services.
+- [DealRadarCore](Sources/DealRadarCore) — domain, local GRDB SQLite persistence, eligibility, offline search, reminders and local notification reconciliation.
+- [DealRadarAI](Sources/DealRadarAI) — recognition contracts, model transport and visual analysis.
+- [DealRadarMacEngine](Sources/DealRadarMacEngine) — Mac input adapters, processing orchestration and airline account services.
 
 Build and test the Swift package on a Mac with the full Xcode developer directory selected:
 
@@ -32,9 +32,9 @@ swift build
 swift test
 ```
 
-These commands do not build either native app. The [isolated SwiftUI preview](native-preview/README.md) includes Mac and iPhone targets backed only by synthetic data. It exercises the UI contract, not a signed CloudKit deployment. Use fresh, disposable libraries for kernel tests: the unreleased clean schema has changed, with no legacy migration. Step 4 still requires a production Mac executable and replacement of stale dependencies in the [iOS project](ios/project.yml).
+These commands build and test the library kernel. The [isolated macOS SwiftUI preview](native-preview/README.md) runs against synthetic in-memory data to exercise the UI contract (`RewardsWorkspaceContract`). Use fresh, disposable libraries for kernel tests: the unreleased clean schema (`v1_mac_local`) has no legacy migration. Step 4 still requires building the production Mac app shell.
 
-Do not treat older packaging scripts or iOS screens as release evidence. The kernel has no built-in library backup or full restore. Per-item trash, targeted undo and sync protection remain independent.
+Do not treat older packaging scripts as release evidence. The kernel has no built-in library backup or full restore. Per-item 30-day trash and targeted undo remain independent.
 
 ## Archived historical designs
 

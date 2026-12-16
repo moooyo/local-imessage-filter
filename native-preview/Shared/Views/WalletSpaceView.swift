@@ -424,8 +424,7 @@ public struct WalletDetailView: View {
         case (.calibration, _): return "手动校准"
         case (.grant, _): return "权益发放"
         case (.use, .official): return "已确认回执核销"
-        case (.use, .manualMac): return "Mac 手动扣减"
-        case (.use, .manualIphone): return "iPhone 手动扣减"
+        case (.use, .manualMac): return "手动扣减"
         case (.use, .airlineAPI): return "航司同步扣减"
         }
     }

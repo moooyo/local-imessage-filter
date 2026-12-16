@@ -518,8 +518,6 @@ public final class ReceiptConfirmationService: Sendable {
                 else { throw WriteConflict.stale("receipt") }
                 logs[idx].deletedAt = now
                 entitlement.logs = logs
-                entitlement.syncDirty = true
-                entitlement.localRevision += 1
                 try entitlement.update(db)
 
                 if restorePendingFact, let pending = handle.pendingFact,
@@ -575,12 +573,9 @@ public final class ReceiptConfirmationService: Sendable {
         _ entry: EntitlementLogEntry, sourceId: String, to entitlement: inout EntitlementRecord,
         existingLogs: [EntitlementLogEntry]? = nil, now: String
     ) -> [EntitlementLogEntry] {
-        let merged = SyncMergeRules.mergeEntitlementLogs(existingLogs ?? entitlement.logs, [entry])
+        let merged = LocalMerge.mergeEntitlementLogs(existingLogs ?? entitlement.logs, [entry])
         entitlement.logs = merged
         entitlement.sourceIds = Array(Set(entitlement.sourceIds + [sourceId])).sorted()
-        entitlement.systemUpdatedAt = max(now, entitlement.systemUpdatedAt)
-        entitlement.syncDirty = true
-        entitlement.localRevision += 1
         return merged
     }
 

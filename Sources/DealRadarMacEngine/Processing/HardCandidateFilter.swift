@@ -270,13 +270,8 @@ public enum HardCandidateFilter {
         return trimmed == "长期" || trimmed == "长期有效" || lowered == "long-term" || lowered == "ongoing"
     }
 
-    private static let regionCities = [
-        "北京", "上海", "深圳", "广州", "杭州", "南京", "成都", "武汉", "重庆", "天津",
-        "苏州", "厦门", "宁波", "青岛", "大连", "香港", "澳门", "广东", "江苏", "浙江",
-    ]
-
     private static func inferExplicitRegion(from text: String) -> String? {
-        let found = regionCities.filter { text.contains($0) }
+        let found = IssuerRegistry.chineseExplicitRegions.filter { text.contains($0) }
         return found.count == 1 ? found[0] : nil
     }
 }

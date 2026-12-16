@@ -486,7 +486,7 @@ struct EnrollmentCycleValidationTests {
         }
     }
 
-    // MARK: - Compound Periods (Quarterly Signup + Monthly Progress) & Sync Persistence
+    // MARK: - Compound Periods (Quarterly Signup + Monthly Progress) & Storage Persistence
 
     @Test("Quarterly signup accepts monthly progress while rejecting coarser yearly or one_time progress")
     func compoundQuarterlySignupAllowsFinerMonthlyProgress() throws {
@@ -521,18 +521,13 @@ struct EnrollmentCycleValidationTests {
         }
     }
 
-    @Test("OfferPlanningRules.enrollmentCycle survives SQLite and CloudKit codec round-trips")
-    func enrollmentCyclePersistsAcrossStorageAndCodec() throws {
+    @Test("OfferPlanningRules.enrollmentCycle survives SQLite round-trips")
+    func enrollmentCyclePersistsAcrossStorage() throws {
         let db = try DatabaseContainer(inMemory: true)
         let offers = OfferRepository(container: db)
         let saved = try offers.insertOffer(makeOffer(cycle: .quarterly))
         let fetched = try #require(try offers.fetchOffer(id: saved.id))
         #expect(fetched.planningRules?.enrollmentCycle == .quarterly)
-
-        let encoded = CloudKitRecordCodec.encode(fetched)
-        let decoded = try #require(CloudKitRecordCodec.decodeOffer(from: encoded))
-        #expect(decoded.planningRules?.enrollmentCycle == .quarterly)
-
     }
 
     @Test("Atomic Mac confirmation with verifiedEnrollmentCycle rolls back on mismatch, persists rule on match, and preserves rule on undo")
@@ -579,7 +574,6 @@ struct EnrollmentCycleValidationTests {
         let verifiedOffer = try #require(try offers.fetchOffer(id: offer.id))
         #expect(verifiedOffer.planningRules?.enrollmentCycle == .quarterly)
         #expect(verifiedOffer.userFieldTimestamps["planning_json"] != nil)
-        #expect(verifiedOffer.syncDirty)
         #expect(try wallet.fetchParticipations().map(\.periodKey) == ["2026-Q4"])
 
         // Undoing the enrollment reopens only the receipt while keeping the verified rule on the offer.

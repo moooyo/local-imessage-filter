@@ -13,6 +13,14 @@ private final class LevelAwareMockNotificationClient: NotificationCenterClient, 
         self.reportMustGrabInSnapshot = reportMustGrabInSnapshot
     }
 
+    func seed(_ snapshots: [PendingNotificationSnapshot]) {
+        lock.withLock {
+            for snap in snapshots {
+                stored[snap.identifier] = (snap, snap.isMustGrab)
+            }
+        }
+    }
+
     func pendingRequests() async -> [PendingNotificationSnapshot] {
         lock.withLock { stored.values.map(\.snapshot) }
     }
@@ -107,7 +115,7 @@ struct PlanningAndNotificationRegressionTests {
         )
         let pendingAfterEnd = PendingActionPlanner.plan(
             offers: [expiredCutoffOffer], participations: [leakPart], entitlements: [],
-            device: .mac, now: dec19, localTimeZone: tzSH
+            now: dec19, localTimeZone: tzSH
         )
         let calendarDec = CalendarPlanner.planCalendarEvents(
             offers: [expiredCutoffOffer], participations: [leakPart], entitlements: [],
@@ -131,11 +139,11 @@ struct PlanningAndNotificationRegressionTests {
         let sameDayPart = ParticipationRecord(offerId: sameDayOffer.id, periodKey: "2026-12", trackingEnabled: true, reminderLevel: .normal)
         let beforeCutoff = PendingActionPlanner.plan(
             offers: [sameDayOffer], participations: [sameDayPart], entitlements: [],
-            device: .iphone, now: try iso("2026-12-18T17:00:00+08:00"), localTimeZone: tzSH
+            now: try iso("2026-12-18T17:00:00+08:00"), localTimeZone: tzSH
         )
         let afterCutoff = PendingActionPlanner.plan(
             offers: [sameDayOffer], participations: [sameDayPart], entitlements: [],
-            device: .iphone, now: try iso("2026-12-18T19:00:00+08:00"), localTimeZone: tzSH
+            now: try iso("2026-12-18T19:00:00+08:00"), localTimeZone: tzSH
         )
         #expect(beforeCutoff.badgeCount == 1)
         #expect(afterCutoff.badgeCount == 0)
@@ -249,7 +257,7 @@ struct PlanningAndNotificationRegressionTests {
         let reconciler = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mock)
 
         // Quiet 23:00-08:00; daytimeReminderHour = 7 also exercises date-only deferral to 08:00.
-        _ = try walletRepo.updateUserProfile(primaryReminderDevice: .iphone, quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 7)
+        _ = try walletRepo.updateUserProfile(quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 7)
 
         let enrollOffer = try offerRepo.insertOffer(OfferRecord(
             id: "offer-item18-enroll",
@@ -301,7 +309,7 @@ struct PlanningAndNotificationRegressionTests {
         ])
 
         let night = try iso("2026-12-19T20:00:00+08:00")
-        _ = try await reconciler.reconcile(device: .iphone, syncEnabled: true, now: night, localTimeZone: tzSH)
+        _ = try await reconciler.reconcile(now: night, localTimeZone: tzSH)
         let beforeIDs = Set(await mock.pendingRequests().map(\.identifier))
         #expect(beforeIDs.contains { $0.hasSuffix(":1h") })
         #expect(beforeIDs.contains("payout:ent-item18-payout:d+1"))
@@ -310,14 +318,14 @@ struct PlanningAndNotificationRegressionTests {
 
         // Reconcile at 07:56: raw 07:00/07:30 passed, but deferred 08:00 is still in the future.
         let morning0756 = try iso("2026-12-20T07:56:00+08:00")
-        let s2 = try await reconciler.reconcile(device: .iphone, syncEnabled: true, now: morning0756, localTimeZone: tzSH)
+        let s2 = try await reconciler.reconcile(now: morning0756, localTimeZone: tzSH)
         let afterIDs = Set(await mock.pendingRequests().map(\.identifier))
         #expect(s2.removedCount == 0)
         #expect(afterIDs == beforeIDs)
 
         // After 08:01, the 08:00 deferred reminders are no longer desired.
         let morning0801 = try iso("2026-12-20T08:01:00+08:00")
-        _ = try await reconciler.reconcile(device: .iphone, syncEnabled: true, now: morning0801, localTimeZone: tzSH)
+        _ = try await reconciler.reconcile(now: morning0801, localTimeZone: tzSH)
         let postIDs = Set(await mock.pendingRequests().map(\.identifier))
         #expect(!postIDs.contains { $0.hasSuffix(":1h") })
         #expect(!postIDs.contains("payout:ent-item18-payout:d+1"))
@@ -335,7 +343,7 @@ struct PlanningAndNotificationRegressionTests {
         let mock = LevelAwareMockNotificationClient()
         let reconciler = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mock)
 
-        let profile = try walletRepo.updateUserProfile(primaryReminderDevice: .iphone, quietStartHour: 23, quietEndHour: 8)
+        let profile = try walletRepo.updateUserProfile(quietStartHour: 23, quietEndHour: 8)
         let midnightDrop = try offerRepo.insertOffer(OfferRecord(
             id: "offer-item19-drop",
             issuer: "SPDB",
@@ -351,12 +359,12 @@ struct PlanningAndNotificationRegressionTests {
         ))
         _ = try walletRepo.enableTrackingAndReminders(offerId: midnightDrop.id, periodKey: "2026-12", reminderLevel: .normal, now: "2026-12-19T10:00:00Z")
 
-        _ = try await reconciler.reconcile(device: .iphone, syncEnabled: true, now: try iso("2026-12-19T20:00:00+08:00"), localTimeZone: tzSH)
+        _ = try await reconciler.reconcile(now: try iso("2026-12-19T20:00:00+08:00"), localTimeZone: tzSH)
         let fired1 = mock.simulateDeliver(upTo: try iso("2026-12-19T22:50:00+08:00"))
         #expect(fired1.count == 1)
 
         // Reconcile at 22:51 after 22:50 alert already fired -> must NOT schedule a 22:59 duplicate!
-        _ = try await reconciler.reconcile(device: .iphone, syncEnabled: true, now: try iso("2026-12-19T22:51:00+08:00"), localTimeZone: tzSH)
+        _ = try await reconciler.reconcile(now: try iso("2026-12-19T22:51:00+08:00"), localTimeZone: tzSH)
         #expect(await mock.pendingRequests().isEmpty)
         let fired2 = mock.simulateDeliver(upTo: try iso("2026-12-19T22:59:00+08:00"))
         #expect(fired2.isEmpty)
@@ -384,7 +392,7 @@ struct PlanningAndNotificationRegressionTests {
         let now = try iso("2026-12-19T12:00:00+08:00")
         let dedupReminders = CalendarPlanner.planReminders(
             offers: [dedupOffer], participations: [dedupPart], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH
+            profile: profile, now: now, localTimeZone: tzSH
         )
         #expect(dedupReminders.count == 1)
         #expect(dedupReminders[0].kind == .trackedDeadline)
@@ -412,7 +420,7 @@ struct PlanningAndNotificationRegressionTests {
         )
         let ineligReminders = CalendarPlanner.planReminders(
             offers: [ineligOffer], participations: [ineligPart], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH
+            profile: profile, now: now, localTimeZone: tzSH
         )
         #expect(ineligReminders.isEmpty)
     }
@@ -429,7 +437,7 @@ struct PlanningAndNotificationRegressionTests {
         let recPhone = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mockPhone)
         let recLegacy = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mockLegacyPhone)
 
-        _ = try walletRepo.updateUserProfile(primaryReminderDevice: .auto, quietStartHour: 23, quietEndHour: 8)
+        _ = try walletRepo.updateUserProfile(quietStartHour: 23, quietEndHour: 8)
         let dropOffer = try offerRepo.insertOffer(OfferRecord(
             id: "offer-item20-drop",
             issuer: "CMB",
@@ -446,8 +454,8 @@ struct PlanningAndNotificationRegressionTests {
         _ = try walletRepo.enableTrackingAndReminders(offerId: dropOffer.id, periodKey: "2026-12", reminderLevel: .normal, now: "2026-12-19T00:00:00Z")
 
         let now = try iso("2026-12-19T12:00:00+08:00")
-        _ = try await recPhone.reconcile(device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH)
-        _ = try await recLegacy.reconcile(device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH)
+        _ = try await recPhone.reconcile(now: now, localTimeZone: tzSH)
+        _ = try await recLegacy.reconcile(now: now, localTimeZone: tzSH)
         let dropID = try #require(mockPhone.stored.keys.first { $0.contains(":drop:") })
         #expect(mockPhone.stored[dropID]?.isMustGrab == false)
 
@@ -455,8 +463,8 @@ struct PlanningAndNotificationRegressionTests {
         _ = try walletRepo.setReminderLevel(offerId: dropOffer.id, periodKey: "2026-12", level: .mustGrab, now: "2026-12-19T12:01:00Z")
         mockPhone.resetLog()
         mockLegacyPhone.resetLog()
-        let upSummary = try await recPhone.reconcile(device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH)
-        _ = try await recLegacy.reconcile(device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH)
+        let upSummary = try await recPhone.reconcile(now: now, localTimeZone: tzSH)
+        _ = try await recLegacy.reconcile(now: now, localTimeZone: tzSH)
         #expect(upSummary.addedCount == 1)
         #expect(upSummary.unchangedCount == 0)
         #expect(mockPhone.stored[dropID]?.isMustGrab == true)
@@ -464,14 +472,14 @@ struct PlanningAndNotificationRegressionTests {
 
         // Steady state while .mustGrab: unchanged.
         mockPhone.resetLog()
-        let steadySummary = try await recPhone.reconcile(device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH)
+        let steadySummary = try await recPhone.reconcile(now: now, localTimeZone: tzSH)
         #expect(steadySummary.addedCount == 0)
         #expect(steadySummary.unchangedCount == 1)
 
         // Downgrade .mustGrab -> .normal: same stableID, rescheduled with isMustGrab == false.
         _ = try walletRepo.setReminderLevel(offerId: dropOffer.id, periodKey: "2026-12", level: .normal, now: "2026-12-19T12:02:00Z")
         mockPhone.resetLog()
-        let downSummary = try await recPhone.reconcile(device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH)
+        let downSummary = try await recPhone.reconcile(now: now, localTimeZone: tzSH)
         #expect(downSummary.addedCount == 1)
         #expect(downSummary.unchangedCount == 0)
         #expect(mockPhone.stored[dropID]?.isMustGrab == false)
@@ -482,7 +490,7 @@ struct PlanningAndNotificationRegressionTests {
     @Test("Item 21: points/miles accounts with account-level expiresAt never double-count or leak stale/calibrated wallet expiry")
     func testAirlineAccountExcludedFromGenericWalletExpiry() throws {
         let now = try iso("2026-12-15T09:00:00+08:00")
-        let profile = UserProfileRecord(primaryReminderDevice: .iphone, daytimeReminderHour: 10)
+        let profile = UserProfileRecord(daytimeReminderHour: 10)
 
         let healthyAir = EntitlementRecord(
             id: "air-item21",
@@ -496,9 +504,9 @@ struct PlanningAndNotificationRegressionTests {
             ],
             airlineMetadata: AirlineMetadata(programName: "Eastern Miles", accountTimeZone: "Asia/Shanghai")
         )
-        let pendingHealthy = PendingActionPlanner.plan(offers: [], participations: [], entitlements: [healthyAir], device: .iphone, now: now, localTimeZone: tzSH)
+        let pendingHealthy = PendingActionPlanner.plan(offers: [], participations: [], entitlements: [healthyAir], now: now, localTimeZone: tzSH)
         let calHealthy = CalendarPlanner.planCalendarEvents(offers: [], participations: [], entitlements: [healthyAir], year: 2026, month: 12, localTimeZone: tzSH)
-        let remHealthy = CalendarPlanner.planReminders(offers: [], participations: [], entitlements: [healthyAir], profile: profile, device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH)
+        let remHealthy = CalendarPlanner.planReminders(offers: [], participations: [], entitlements: [healthyAir], profile: profile, now: now, localTimeZone: tzSH)
         #expect(pendingHealthy.badgeCount == 1)
         #expect(pendingHealthy.items.allSatisfy { $0.identity.stableID.hasPrefix("airline:") })
         #expect(calHealthy.count == 1)
@@ -509,9 +517,9 @@ struct PlanningAndNotificationRegressionTests {
         var staleMeta = staleAir.airlineMetadata
         staleMeta.sessionNeedsReauth = true
         staleAir.airlineMetadata = staleMeta
-        #expect(PendingActionPlanner.plan(offers: [], participations: [], entitlements: [staleAir], device: .iphone, now: now, localTimeZone: tzSH).badgeCount == 0)
+        #expect(PendingActionPlanner.plan(offers: [], participations: [], entitlements: [staleAir], now: now, localTimeZone: tzSH).badgeCount == 0)
         #expect(CalendarPlanner.planCalendarEvents(offers: [], participations: [], entitlements: [staleAir], year: 2026, month: 12, localTimeZone: tzSH).isEmpty)
-        #expect(CalendarPlanner.planReminders(offers: [], participations: [], entitlements: [staleAir], profile: profile, device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH).isEmpty)
+        #expect(CalendarPlanner.planReminders(offers: [], participations: [], entitlements: [staleAir], profile: profile, now: now, localTimeZone: tzSH).isEmpty)
 
         // Account-level expiresAt without verified expiry batches -> zero events.
         let totalOnlyAir = EntitlementRecord(
@@ -523,8 +531,8 @@ struct PlanningAndNotificationRegressionTests {
             expiresAt: "2026-12-20",
             buckets: []
         )
-        #expect(PendingActionPlanner.plan(offers: [], participations: [], entitlements: [totalOnlyAir], device: .iphone, now: now, localTimeZone: tzSH).badgeCount == 0)
-        #expect(CalendarPlanner.planReminders(offers: [], participations: [], entitlements: [totalOnlyAir], profile: profile, device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH).isEmpty)
+        #expect(PendingActionPlanner.plan(offers: [], participations: [], entitlements: [totalOnlyAir], now: now, localTimeZone: tzSH).badgeCount == 0)
+        #expect(CalendarPlanner.planReminders(offers: [], participations: [], entitlements: [totalOnlyAir], profile: profile, now: now, localTimeZone: tzSH).isEmpty)
     }
 
     // MARK: - Item 22: Quota Exhaustion Across Periods & Historical Confirmed Preservation
@@ -550,7 +558,7 @@ struct PlanningAndNotificationRegressionTests {
         friPart.setOccurrenceState(.enrolled, for: dec4ID, now: "2026-12-03T10:00:00+08:00")
 
         let calDec = CalendarPlanner.planCalendarEvents(offers: [friOffer], participations: [friPart], entitlements: [], year: 2026, month: 12, localTimeZone: tzSH)
-        let pendDec = PendingActionPlanner.plan(offers: [friOffer], participations: [friPart], entitlements: [], device: .mac, now: try iso("2026-12-10T09:00:00+08:00"), localTimeZone: tzSH)
+        let pendDec = PendingActionPlanner.plan(offers: [friOffer], participations: [friPart], entitlements: [], now: try iso("2026-12-10T09:00:00+08:00"), localTimeZone: tzSH)
         #expect(calDec.count == 1)
         #expect(calDec[0].localDate == CivilDate(year: 2026, month: 12, day: 4))
         #expect(calDec[0].subtitle == "已报名")
@@ -628,18 +636,17 @@ struct PlanningAndNotificationRegressionTests {
         )
         let pendingLA = PendingActionPlanner.plan(
             offers: [cnOffer], participations: [cnPart], entitlements: [],
-            device: .iphone, now: nowAfterCNExpiry, localTimeZone: tzLA
+            now: nowAfterCNExpiry, localTimeZone: tzLA
         )
         #expect(occLA.isEmpty)
         #expect(pendingLA.badgeCount == 0)
 
         // Quiet-hour deferral in Honolulu (UTC-10, quiet 23-08, daytimeHour=23):
         // 1d lead (Dec 19 23:00 HST) defers to Dec 20 08:00 HST = Dec 21 02:00 +08:00 (2h past SH expiry) -> dropped!
-        let hstProfile = UserProfileRecord(primaryReminderDevice: .iphone, quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 23)
+        let hstProfile = UserProfileRecord(quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 23)
         let remHST = CalendarPlanner.planReminders(
             offers: [cnOffer], participations: [cnPart], entitlements: [],
-            profile: hstProfile, device: .iphone, syncEnabled: true,
-            now: try iso("2026-12-19T00:00:00Z"), localTimeZone: tzHST
+            profile: hstProfile, now: try iso("2026-12-19T00:00:00Z"), localTimeZone: tzHST
         )
         #expect(remHST.isEmpty)
 
@@ -660,8 +667,8 @@ struct PlanningAndNotificationRegressionTests {
             trackedAt: "2026-12-10T00:00:00Z"
         )
         let usPart = ParticipationRecord(offerId: usOffer.id, periodKey: "2026-12", trackingEnabled: true, reminderLevel: .normal)
-        let usPendingNY = PendingActionPlanner.plan(offers: [usOffer], participations: [usPart], entitlements: [], device: .iphone, now: nowAfterCNExpiry, localTimeZone: tzNY)
-        let usPendingSH = PendingActionPlanner.plan(offers: [usOffer], participations: [usPart], entitlements: [], device: .iphone, now: nowAfterCNExpiry, localTimeZone: tzSH)
+        let usPendingNY = PendingActionPlanner.plan(offers: [usOffer], participations: [usPart], entitlements: [], now: nowAfterCNExpiry, localTimeZone: tzNY)
+        let usPendingSH = PendingActionPlanner.plan(offers: [usOffer], participations: [usPart], entitlements: [], now: nowAfterCNExpiry, localTimeZone: tzSH)
         let usEnrollNY = usPendingNY.items.filter { $0.identity.stableID.contains(":enrollment:") }
         let usEnrollSH = usPendingSH.items.filter { $0.identity.stableID.contains(":enrollment:") }
         #expect(usEnrollNY.count == 1)
@@ -716,10 +723,10 @@ struct PlanningAndNotificationRegressionTests {
         p2a = try walletRepo.recordPeriodQuotaUse(offerId: multiDayOffer.id, periodKey: "2026-12", useActionId: "win-dec1", now: "2026-12-01T12:00:00Z")
 
         let nowDec10 = try iso("2026-12-10T09:00:00+08:00")
-        let profile = UserProfileRecord(primaryReminderDevice: .iphone, daytimeReminderHour: 10)
+        let profile = UserProfileRecord(daytimeReminderHour: 10)
         #expect(CalendarPlanner.expandTrackedOccurrences(offers: [multiDayOffer], participations: [p2a], from: nowDec10, to: try iso("2026-12-31T23:59:59+08:00"), localTimeZone: tzSH).isEmpty)
-        #expect(PendingActionPlanner.plan(offers: [multiDayOffer], participations: [p2a], entitlements: [], device: .iphone, now: nowDec10, windowDays: 14, localTimeZone: tzSH).badgeCount == 0)
-        #expect(CalendarPlanner.planReminders(offers: [multiDayOffer], participations: [p2a], entitlements: [], profile: profile, device: .iphone, syncEnabled: true, now: nowDec10, localTimeZone: tzSH).isEmpty)
+        #expect(PendingActionPlanner.plan(offers: [multiDayOffer], participations: [p2a], entitlements: [], now: nowDec10, windowDays: 14, localTimeZone: tzSH).badgeCount == 0)
+        #expect(CalendarPlanner.planReminders(offers: [multiDayOffer], participations: [p2a], entitlements: [], profile: profile, now: nowDec10, localTimeZone: tzSH).isEmpty)
 
         // Calendar preserves historical confirmed Dec 1 while suppressing unconfirmed Dec 11 & Dec 21.
         let cal2a = CalendarPlanner.planCalendarEvents(offers: [multiDayOffer], participations: [p2a], entitlements: [], year: 2026, month: 12, localTimeZone: tzSH)
@@ -765,9 +772,9 @@ struct PlanningAndNotificationRegressionTests {
         )
 
         #expect(CalendarPlanner.expandTrackedOccurrences(offers: [hybridOffer], participations: [octPart, novPart, decPart], from: nowDec10, to: try iso("2026-12-31T23:59:59+08:00"), localTimeZone: tzSH).isEmpty)
-        let pending2b = PendingActionPlanner.plan(offers: [hybridOffer], participations: [octPart, novPart, decPart], entitlements: [unsettledNovClaim], device: .iphone, now: nowDec10, localTimeZone: tzSH)
+        let pending2b = PendingActionPlanner.plan(offers: [hybridOffer], participations: [octPart, novPart, decPart], entitlements: [unsettledNovClaim], now: nowDec10, localTimeZone: tzSH)
         #expect(pending2b.items.map(\.identity) == [.walletExpiry(entitlementID: unsettledNovClaim.id)])
-        #expect(CalendarPlanner.planReminders(offers: [hybridOffer], participations: [octPart, novPart, decPart], entitlements: [], profile: profile, device: .iphone, syncEnabled: true, now: nowDec10, localTimeZone: tzSH).isEmpty)
+        #expect(CalendarPlanner.planReminders(offers: [hybridOffer], participations: [octPart, novPart, decPart], entitlements: [], profile: profile, now: nowDec10, localTimeZone: tzSH).isEmpty)
 
         let decEnrollID = OccurrenceIdentity(participationID: decPart.id, offerID: hybridOffer.id, periodKey: "2026-12", kind: .enrollmentWindow, slotKey: "2026-12-15")
         #expect(throws: WriteConflict.inactive) {
@@ -799,8 +806,8 @@ struct PlanningAndNotificationRegressionTests {
         // 4A: Undated quotaUseId on monthly "2026-12" must NOT exhaust all remaining Fridays under .weekly cap.
         let undatedPart = ParticipationRecord(offerId: weeklyOffer.id, periodKey: "2026-12", trackingEnabled: true, reminderLevel: .normal, quotaUseIds: ["use-dec4"])
         let occ4a = CalendarPlanner.expandTrackedOccurrences(offers: [weeklyOffer], participations: [undatedPart], from: nowDec10, to: decEnd, localTimeZone: tzSH)
-        let pend4a = PendingActionPlanner.plan(offers: [weeklyOffer], participations: [undatedPart], entitlements: [], device: .iphone, now: nowDec10, localTimeZone: tzSH)
-        let rem4a = CalendarPlanner.planReminders(offers: [weeklyOffer], participations: [undatedPart], entitlements: [], profile: UserProfileRecord(primaryReminderDevice: .iphone), device: .iphone, syncEnabled: true, now: nowDec10, localTimeZone: tzSH)
+        let pend4a = PendingActionPlanner.plan(offers: [weeklyOffer], participations: [undatedPart], entitlements: [], now: nowDec10, localTimeZone: tzSH)
+        let rem4a = CalendarPlanner.planReminders(offers: [weeklyOffer], participations: [undatedPart], entitlements: [], profile: UserProfileRecord(), now: nowDec10, localTimeZone: tzSH)
         #expect(occ4a.map(\.localDate.isoString) == ["2026-12-11", "2026-12-18", "2026-12-25"])
         #expect(pend4a.badgeCount == 1)
         #expect(rem4a.count == 3)
@@ -871,7 +878,7 @@ struct PlanningAndNotificationRegressionTests {
 
     @Test("Group 24: personal reminders cancel when offer expires, when quiet-hour deferral crosses deadline, or when quota is exhausted")
     func testPersonalReminderExpiryAndQuietDeferralRevalidation() throws {
-        let profile = UserProfileRecord(primaryReminderDevice: .iphone, quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 10)
+        let profile = UserProfileRecord(quietStartHour: 23, quietEndHour: 8, daytimeReminderHour: 10)
 
         // 3A: Timed offer ends 07:45+08:00; personal reminder at 07:30+08:00 defers to 08:00+08:00 (>= 07:45) -> cancelled!
         let earlyEndOffer = OfferRecord(
@@ -895,8 +902,7 @@ struct PlanningAndNotificationRegressionTests {
         )
         let rem3a = CalendarPlanner.planReminders(
             offers: [earlyEndOffer], participations: [earlyEndPart], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true,
-            now: try iso("2026-12-19T20:00:00+08:00"), localTimeZone: tzSH
+            profile: profile, now: try iso("2026-12-19T20:00:00+08:00"), localTimeZone: tzSH
         )
         #expect(rem3a.filter { $0.kind == .personalReminder }.isEmpty)
 
@@ -922,8 +928,7 @@ struct PlanningAndNotificationRegressionTests {
         )
         let rem3b = CalendarPlanner.planReminders(
             offers: [expiredOffer], participations: [expiredPart], entitlements: [],
-            profile: profile, device: .iphone, syncEnabled: true,
-            now: try iso("2026-12-20T09:00:00+08:00"), localTimeZone: tzSH
+            profile: profile, now: try iso("2026-12-20T09:00:00+08:00"), localTimeZone: tzSH
         )
         #expect(rem3b.isEmpty)
 
@@ -952,7 +957,7 @@ struct PlanningAndNotificationRegressionTests {
     func testUnknownEnrollmentModePromptsVerificationWithoutMandatoryReminder() throws {
         let now = try iso("2026-12-20T09:00:00+08:00")
         let decEnd = try iso("2026-12-31T00:00:00+08:00")
-        let profile = UserProfileRecord(catalogInitialized: true, primaryReminderDevice: .iphone)
+        let profile = UserProfileRecord(catalogInitialized: true)
 
         let unkOffer = OfferRecord(
             id: "offer-g36-unknown",
@@ -967,8 +972,8 @@ struct PlanningAndNotificationRegressionTests {
         let unkPart = ParticipationRecord(offerId: unkOffer.id, periodKey: "2026-12", trackingEnabled: true, reminderLevel: .normal)
 
         let occ = CalendarPlanner.expandTrackedOccurrences(offers: [unkOffer], participations: [unkPart], from: now, to: decEnd, localTimeZone: tzSH)
-        let rem = CalendarPlanner.planReminders(offers: [unkOffer], participations: [unkPart], entitlements: [], profile: profile, device: .iphone, syncEnabled: true, now: now, localTimeZone: tzSH)
-        let pending = PendingActionPlanner.plan(offers: [unkOffer], participations: [unkPart], entitlements: [], profile: profile, device: .iphone, now: now, localTimeZone: tzSH)
+        let rem = CalendarPlanner.planReminders(offers: [unkOffer], participations: [unkPart], entitlements: [], profile: profile, now: now, localTimeZone: tzSH)
+        let pending = PendingActionPlanner.plan(offers: [unkOffer], participations: [unkPart], entitlements: [], profile: profile, now: now, localTimeZone: tzSH)
 
         #expect(occ.count == 1)
         #expect(occ[0].label == "核对报名方式")
@@ -995,5 +1000,50 @@ struct PlanningAndNotificationRegressionTests {
         #expect(bothOcc[0].requiresFitVerification)
         #expect(bothOcc[0].requiresEnrollmentVerification)
         #expect(bothOcc[0].label == "核对资格与报名方式")
+    }
+
+    @Test("NotificationReconciler computes minimal stable-ID diffs, removes muted items & preserves unrelated alerts")
+    func testNotificationReconcilerDiff() async throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: db)
+        let walletRepo = WalletRepository(container: db)
+        let mockCenter = LevelAwareMockNotificationClient(reportMustGrabInSnapshot: true)
+        let reconciler = NotificationReconciler(offerRepository: offerRepo, walletRepository: walletRepo, client: mockCenter)
+
+        let now = try #require(ISO8601Timestamp.date(from: "2026-12-10T02:00:00Z")) // 10:00 CST
+
+        // Seed an unrelated non-managed notification (must never be removed!) and a stale managed notification.
+        mockCenter.seed([
+            PendingNotificationSnapshot(identifier: "system:unrelated", title: "Other", body: "Keep", fireDate: nil),
+            PendingNotificationSnapshot(identifier: "wallet:stale-old:1d", title: "Old", body: "Gone", fireDate: now.addingTimeInterval(3600)),
+        ])
+
+        let voucher = EntitlementRecord(id: "ent-1", family: .voucherInstance, issuer: "招行", title: "25元券", valueDisplay: "¥25", expiresAt: "2026-12-20")
+        _ = try walletRepo.grantEntitlements([voucher])
+
+        // First reconcile: adds 7d + 1d for ent-1, removes stale-old, keeps system:unrelated.
+        let s1 = try await reconciler.reconcile(now: now, horizonDays: 20, localTimeZone: tzSH)
+        #expect(s1.desiredCount == 2)
+        #expect(s1.addedCount == 2)
+        #expect(s1.removedCount == 1)
+        #expect(mockCenter.stored["system:unrelated"] != nil)
+        #expect(mockCenter.stored["wallet:ent-1:7d"] != nil)
+        #expect(mockCenter.stored["wallet:ent-1:1d"] != nil)
+
+        // Second reconcile with no state change: 0 added, 0 removed, 2 unchanged.
+        let s2 = try await reconciler.reconcile(now: now, horizonDays: 20, localTimeZone: tzSH)
+        #expect(s2.addedCount == 0 && s2.removedCount == 0 && s2.unchangedCount == 2)
+
+        // Mute voucher (Q1) -> both wallet reminders removed cleanly.
+        _ = try walletRepo.setEntitlementMuted(entitlementId: "ent-1", muted: true)
+        let s3 = try await reconciler.reconcile(now: now, horizonDays: 20, localTimeZone: tzSH)
+        #expect(s3.desiredCount == 0 && s3.removedCount == 2)
+        #expect(Set(mockCenter.stored.keys) == ["system:unrelated"])
+
+        // Clear all managed reminders keeps unrelated notifications intact.
+        _ = try walletRepo.setEntitlementMuted(entitlementId: "ent-1", muted: false)
+        _ = try await reconciler.reconcile(now: now, horizonDays: 20, localTimeZone: tzSH)
+        await reconciler.clearAllManagedReminders()
+        #expect(Set(mockCenter.stored.keys) == ["system:unrelated"])
     }
 }

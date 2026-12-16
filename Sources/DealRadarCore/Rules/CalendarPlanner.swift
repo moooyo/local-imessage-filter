@@ -25,14 +25,13 @@ struct ProjectedWalletEvent: Equatable {
     var displayTitle: String { "\(issuer) · \(title)" }
 }
 
-/// Scheduled-only notification, calendar, and airline validity planner:
+/// Scheduled-only notification, calendar, and airline validity planner (Mac local):
 /// 1. Automatic wallet expiry & verified airline validity (Q1, C5, Decision D): 7d + 1d before.
 /// 2. Opt-in tracked campaign enrollment/deadline (C3): 1d + 1h for timed; designated daytime hour for date-only (never 18:00 or 1h).
-/// 3. Opt-in timed drops (C4, Q2): 10m before opening; `must_grab` dual-schedules on Mac + iPhone; quiet-hour pre-alert for ordinary drops (C7).
+/// 3. Opt-in timed drops (C4): 10m before opening; `must_grab` runs on schedule during quiet hours; quiet-hour pre-alert for ordinary drops (C7).
 /// 4. Bounded overdue payout checks (C6): at most D+1 and D+8 for `state == .promised` with an explicit official `expectedPayoutDeadline`.
-/// 5. Offline iPhone personal reminder times (C3) with deduplication against rule-based schedules.
+/// 5. Personal reminder times (C3) with deduplication against rule-based schedules.
 public enum CalendarPlanner {
-    public static let iosRequestCap = 60
 
     // MARK: - Shared Non-Airline Wallet & Promised Payout Projection
 
@@ -254,7 +253,12 @@ public enum CalendarPlanner {
 
     static func parseDeadline(_ raw: String) -> ParsedDeadline? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != "长期" else { return nil }
+        let lowered = trimmed.lowercased()
+        guard !trimmed.isEmpty,
+              trimmed != "长期",
+              trimmed != "长期有效",
+              lowered != "long-term",
+              lowered != "ongoing" else { return nil }
         if let instant = ISO8601Timestamp.date(from: trimmed) {
             return .timed(instant)
         }

@@ -1,7 +1,7 @@
 import Foundation
 import GRDB
 
-/// Private GRDB SQLite container (WAL mode, five synced and four local tables, no App Group).
+/// Private Mac-local GRDB SQLite container (WAL mode, 9 local tables, no App Group, no CloudKit sync).
 /// Supports both on-disk `DatabasePool` for production apps and in-memory `DatabaseQueue` for fast unit tests.
 public final class DatabaseContainer: Sendable {
     public let writer: any DatabaseWriter
@@ -47,13 +47,13 @@ public final class DatabaseContainer: Sendable {
         try defaultLibraryRoot().appendingPathComponent("library.sqlite")
     }
 
-    // MARK: - v1 Clean-Slate Schema
+    // MARK: - v1 Clean-Slate Local Mac Schema
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
-        migrator.registerMigration("v1_receipt_facts") { db in
+        migrator.registerMigration("v1_mac_local") { db in
             try db.execute(sql: """
-                -- 1. [Mac local] Authorized inputs, host-assigned B#/QR# anchors, revisioning, bounded attachment retries & dual-lane status
+                -- 1. Authorized inputs, host-assigned B#/QR# anchors, revisioning, bounded attachment retries & dual-lane status
                 CREATE TABLE sources (
                     id                        TEXT PRIMARY KEY,
                     kind                      TEXT NOT NULL,
@@ -79,23 +79,24 @@ public final class DatabaseContainer: Sendable {
                 CREATE INDEX idx_sources_pending
                     ON sources(received_at DESC)
                     WHERE discover_status = 'pending' OR fact_status = 'pending';
-                -- Mac-local current decisions, not a replay journal. Effect IDs refer to synchronized objects.
+
+                -- 2. Current receipt review decisions and applied effect references.
                 CREATE TABLE receipt_facts (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    id              TEXT PRIMARY KEY NOT NULL,
+                    source_id       TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
                     source_revision INTEGER NOT NULL,
-                    anchor TEXT NOT NULL,
-                    category TEXT NOT NULL,
+                    anchor          TEXT NOT NULL,
+                    category        TEXT NOT NULL,
                     evidence_offset INTEGER,
-                    decision TEXT NOT NULL CHECK(decision IN ('pending','applied','dismissed','retired')),
-                    version INTEGER NOT NULL,
-                    review_json TEXT NOT NULL,
-                    offer_id TEXT,
-                    period_key TEXT,
-                    holding_id TEXT,
-                    slot TEXT,
+                    decision        TEXT NOT NULL CHECK(decision IN ('pending','applied','dismissed','retired')),
+                    version         INTEGER NOT NULL,
+                    review_json     TEXT NOT NULL,
+                    offer_id        TEXT,
+                    period_key      TEXT,
+                    holding_id      TEXT,
+                    slot            TEXT,
                     participation_id TEXT,
-                    log_id TEXT,
+                    log_id          TEXT,
                     entitlement_ids TEXT NOT NULL DEFAULT '[]'
                 );
                 CREATE INDEX idx_facts_source ON receipt_facts(source_id, anchor, category);
@@ -104,7 +105,7 @@ public final class DatabaseContainer: Sendable {
                 CREATE INDEX idx_facts_part ON receipt_facts(participation_id);
                 CREATE INDEX idx_facts_log ON receipt_facts(log_id);
 
-                -- 2. [Synced] Discoverable offers (flat evidence absorption, split AI fit vs. user planning, synced attachments, per-field timestamps)
+                -- 3. Discoverable offers (flat evidence absorption, split AI fit vs. user planning, local attachments, AI-lock timestamps)
                 CREATE TABLE offers (
                     id                         TEXT PRIMARY KEY,
                     issuer                     TEXT NOT NULL,
@@ -134,26 +135,21 @@ public final class DatabaseContainer: Sendable {
                     tracked_at                 TEXT,
                     published_at               TEXT NOT NULL,
                     deleted_at                 TEXT,
-                    ck_system_fields           BLOB,
-                    sync_dirty                 INTEGER NOT NULL DEFAULT 1,
-                    local_revision             INTEGER NOT NULL DEFAULT 0,
                     created_at                 TEXT NOT NULL,
-                    ai_updated_at              TEXT NOT NULL,
                     user_field_ts_json         TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE INDEX idx_offers_feed ON offers(deleted_at, category, published_at DESC);
                 CREATE INDEX idx_offers_issuer ON offers(deleted_at, canonical_issuer);
 
-                -- Local ownership of individual discovery outputs, not a synced deletion journal.
-                -- A null owner retires this exact result for the lifetime of its source.
+                -- 4. Ownership of individual discovery outputs; a null owner retires this exact result for the lifetime of its source.
                 CREATE TABLE discovery_results (
                     result_id TEXT PRIMARY KEY NOT NULL,
                     source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-                    offer_id TEXT REFERENCES offers(id) ON DELETE SET NULL
+                    offer_id  TEXT REFERENCES offers(id) ON DELETE SET NULL
                 );
                 CREATE INDEX idx_discovery_owner ON discovery_results(offer_id, source_id);
 
-                -- 3. [Synced] Personal catalog (cards, accounts, memberships & regions)
+                -- 5. Personal catalog (cards, accounts, memberships & regions)
                 CREATE TABLE holdings (
                     id                    TEXT PRIMARY KEY,
                     kind                  TEXT NOT NULL,
@@ -167,89 +163,72 @@ public final class DatabaseContainer: Sendable {
                     region                TEXT,
                     metadata_json         TEXT NOT NULL DEFAULT '{}',
                     active                INTEGER NOT NULL DEFAULT 1,
-                    user_field_ts_json    TEXT NOT NULL DEFAULT '{}',
-                    ck_system_fields      BLOB,
-                    sync_dirty            INTEGER NOT NULL DEFAULT 1,
-                    local_revision        INTEGER NOT NULL DEFAULT 0,
                     created_at            TEXT NOT NULL,
                     updated_at            TEXT NOT NULL
                 );
 
-                -- 4. [Synced] Scoped participation per (offer, period, optional holding) with deterministic UUIDv5 scope ID
+                -- 6. Scoped participation per (offer, period, optional holding) with deterministic UUIDv5 scope ID
                 CREATE TABLE participations (
-                    id                 TEXT PRIMARY KEY,
-                    offer_id           TEXT NOT NULL,
-                    period_key         TEXT NOT NULL,
-                    subject_holding_id TEXT,
-                    enrollment_state   TEXT NOT NULL DEFAULT 'not_enrolled',
-                    tracking_enabled   INTEGER NOT NULL DEFAULT 0,
-                    reminder_level     TEXT NOT NULL DEFAULT 'off',
-                    occurrence_states_json TEXT NOT NULL DEFAULT '{}',
+                    id                      TEXT PRIMARY KEY,
+                    offer_id                TEXT NOT NULL,
+                    period_key              TEXT NOT NULL,
+                    subject_holding_id      TEXT,
+                    enrollment_state        TEXT NOT NULL DEFAULT 'not_enrolled',
+                    tracking_enabled        INTEGER NOT NULL DEFAULT 0,
+                    reminder_level          TEXT NOT NULL DEFAULT 'off',
+                    occurrence_states_json  TEXT NOT NULL DEFAULT '{}',
                     personal_reminders_json TEXT NOT NULL DEFAULT '[]',
-                    quota_use_ids_json TEXT NOT NULL DEFAULT '[]',
-                    logs_json          TEXT NOT NULL DEFAULT '[]',
-                    source_ids_json    TEXT NOT NULL DEFAULT '[]',
-                    ck_system_fields   BLOB,
-                    sync_dirty         INTEGER NOT NULL DEFAULT 1,
-                    local_revision     INTEGER NOT NULL DEFAULT 0,
-                    created_at         TEXT NOT NULL,
-                    ai_updated_at      TEXT NOT NULL,
-                    user_field_ts_json TEXT NOT NULL DEFAULT '{}'
+                    quota_use_ids_json      TEXT NOT NULL DEFAULT '[]',
+                    logs_json               TEXT NOT NULL DEFAULT '[]',
+                    source_ids_json         TEXT NOT NULL DEFAULT '[]',
+                    created_at              TEXT NOT NULL,
+                    user_field_ts_json      TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE UNIQUE INDEX idx_participations_scope
                     ON participations(offer_id, period_key, COALESCE(subject_holding_id, ''));
 
-                -- 5. [Synced] Benefits wallet (6 independent families) with deterministic AI UUIDv5 ID & synced attachments
+                -- 7. Benefits wallet (6 independent families) with deterministic AI UUIDv5 ID
                 CREATE TABLE entitlements (
-                    id                      TEXT PRIMARY KEY,
-                    origin_key              TEXT UNIQUE,
-                    family                  TEXT NOT NULL,
-                    issuer                  TEXT NOT NULL,
-                    canonical_issuer        TEXT NOT NULL,
-                    title                   TEXT NOT NULL,
-                    value_display           TEXT NOT NULL,
-                    credential_code         TEXT,
-                    entry_url               TEXT,
-                    attachments_json        TEXT NOT NULL DEFAULT '[]',
-                    linked_holding_ids_json TEXT NOT NULL DEFAULT '[]',
-                    linked_offer_id         TEXT,
-                    linked_participation_id TEXT,
-                    period_key              TEXT,
-                    issuance_batch_id       TEXT,
-                    expires_at              TEXT,
+                    id                       TEXT PRIMARY KEY,
+                    origin_key               TEXT UNIQUE,
+                    family                   TEXT NOT NULL,
+                    issuer                   TEXT NOT NULL,
+                    canonical_issuer         TEXT NOT NULL,
+                    title                    TEXT NOT NULL,
+                    value_display            TEXT NOT NULL,
+                    credential_code          TEXT,
+                    entry_url                TEXT,
+                    attachments_json         TEXT NOT NULL DEFAULT '[]',
+                    linked_holding_ids_json  TEXT NOT NULL DEFAULT '[]',
+                    linked_offer_id          TEXT,
+                    linked_participation_id  TEXT,
+                    period_key               TEXT,
+                    issuance_batch_id        TEXT,
+                    expires_at               TEXT,
                     expected_payout_deadline TEXT,
-                    buckets_json            TEXT NOT NULL DEFAULT '[]',
-                    metadata_json           TEXT NOT NULL DEFAULT '{}',
-                    logs_json               TEXT NOT NULL DEFAULT '[]',
-                    state                   TEXT NOT NULL DEFAULT 'available',
-                    muted                   INTEGER NOT NULL DEFAULT 0,
-                    source_ids_json         TEXT NOT NULL DEFAULT '[]',
-                    deleted_at              TEXT,
-                    ck_system_fields        BLOB,
-                    sync_dirty              INTEGER NOT NULL DEFAULT 1,
-                    local_revision          INTEGER NOT NULL DEFAULT 0,
-                    created_at              TEXT NOT NULL,
-                    system_updated_at       TEXT NOT NULL,
-                    user_field_ts_json      TEXT NOT NULL DEFAULT '{}'
+                    buckets_json             TEXT NOT NULL DEFAULT '[]',
+                    metadata_json            TEXT NOT NULL DEFAULT '{}',
+                    logs_json                TEXT NOT NULL DEFAULT '[]',
+                    state                    TEXT NOT NULL DEFAULT 'available',
+                    muted                    INTEGER NOT NULL DEFAULT 0,
+                    source_ids_json          TEXT NOT NULL DEFAULT '[]',
+                    deleted_at               TEXT,
+                    created_at               TEXT NOT NULL,
+                    user_field_ts_json       TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE INDEX idx_entitlements_active ON entitlements(deleted_at, state, expires_at);
 
-                -- 6. [Synced] Personal profile, interest rules, quiet hours & reminder routing preferences
+                -- 8. Personal profile, quiet hours & reminder preferences
                 CREATE TABLE user_profile (
-                    id                      TEXT PRIMARY KEY,
-                    catalog_initialized     INTEGER NOT NULL DEFAULT 0,
-                    primary_reminder_device TEXT NOT NULL DEFAULT 'auto',
-                    quiet_start_hour        INTEGER NOT NULL DEFAULT 23,
-                    quiet_end_hour          INTEGER NOT NULL DEFAULT 8,
-                    daytime_reminder_hour   INTEGER NOT NULL DEFAULT 10,
-                    ck_system_fields        BLOB,
-                    sync_dirty              INTEGER NOT NULL DEFAULT 1,
-                    local_revision          INTEGER NOT NULL DEFAULT 0,
-                    user_field_ts_json      TEXT NOT NULL DEFAULT '{}',
-                    updated_at              TEXT NOT NULL
+                    id                    TEXT PRIMARY KEY,
+                    catalog_initialized   INTEGER NOT NULL DEFAULT 0,
+                    quiet_start_hour      INTEGER NOT NULL DEFAULT 23,
+                    quiet_end_hour        INTEGER NOT NULL DEFAULT 8,
+                    daytime_reminder_hour INTEGER NOT NULL DEFAULT 10,
+                    updated_at            TEXT NOT NULL
                 );
 
-                -- 7. [Device local] Atomic control state
+                -- 9. Atomic local control state (stream cursors & source selection generation)
                 CREATE TABLE local_kv (
                     key        TEXT PRIMARY KEY,
                     value_blob BLOB NOT NULL,
@@ -262,9 +241,8 @@ public final class DatabaseContainer: Sendable {
             try db.execute(
                 sql: """
                     INSERT OR IGNORE INTO user_profile (
-                        id, catalog_initialized, primary_reminder_device,
-                        quiet_start_hour, quiet_end_hour, sync_dirty, local_revision, user_field_ts_json, updated_at
-                    ) VALUES ('default', 0, 'auto', 23, 8, 0, 0, '{}', ?)
+                        id, catalog_initialized, quiet_start_hour, quiet_end_hour, daytime_reminder_hour, updated_at
+                    ) VALUES ('default', 0, 23, 8, 10, ?)
                 """,
                 arguments: [now]
             )
@@ -273,12 +251,9 @@ public final class DatabaseContainer: Sendable {
     }
 }
 
-// MARK: - Local KV Keys & Pending CloudKit Delete Helper
+// MARK: - Local KV Keys & Helpers
 
 public enum LocalKVKey {
-    public static let pendingCKDeletes = "pending_ck_deletes"
-    public static let pendingAssetUploads = "pending_asset_uploads"
-    public static let ckSyncEngineState = "ck_sync_engine_state"
     public static let selectionGeneration = "selection_generation"
 
     public static func streamLiveCursor(_ streamKey: String) -> String {
@@ -290,37 +265,7 @@ public enum LocalKVKey {
     }
 }
 
-public struct PendingCKDelete: Codable, Hashable, Sendable {
-    public let recordType: String
-    public let recordID: String
-
-    public init(recordType: String, recordID: String) {
-        self.recordType = recordType
-        self.recordID = recordID
-    }
-}
-
 public enum LocalKVStore {
-    static func queueAssets(_ refs: [AttachmentRef], in db: Database, now: String) throws {
-        guard !refs.isEmpty else { return }
-        let existing = try readCodable([String].self, key: LocalKVKey.pendingAssetUploads, in: db) ?? []
-        var seen = Set(existing)
-        let additions = refs.map(\.filename).filter { seen.insert($0).inserted }
-        if !additions.isEmpty {
-            try writeCodable(existing + additions, key: LocalKVKey.pendingAssetUploads, in: db, now: now)
-        }
-    }
-
-    public static func appendPendingCKDeletes(_ deletes: [PendingCKDelete], in db: Database, now: String = ISO8601Timestamp.string()) throws {
-        guard !deletes.isEmpty else { return }
-        var existing = try readCodable([PendingCKDelete].self, key: LocalKVKey.pendingCKDeletes, in: db) ?? []
-        var seen = Set(existing)
-        for item in deletes where seen.insert(item).inserted {
-            existing.append(item)
-        }
-        try writeCodable(existing, key: LocalKVKey.pendingCKDeletes, in: db, now: now)
-    }
-
     public static func readCodable<T: Decodable>(_ type: T.Type, key: String, in db: Database) throws -> T? {
         guard let row = try LocalKVRecord.fetchOne(db, key: key) else { return nil }
         return try JSONDecoder().decode(type, from: row.valueBlob)

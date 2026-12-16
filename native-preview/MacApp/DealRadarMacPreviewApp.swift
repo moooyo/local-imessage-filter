@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct DealRadarMacPreviewApp: App {
-    @State private var store = SyntheticWorkspaceStore(capabilities: .mac)
+    @State private var store = SyntheticWorkspaceStore()
 
     var body: some Scene {
         WindowGroup("Rewards Filter · Mac 预览") {

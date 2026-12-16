@@ -7,7 +7,6 @@ import Observation
 @MainActor
 @Observable
 public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
-    public let capabilities: WorkspaceDeviceCapabilities
     public let referenceDate: CivilDate
 
     public private(set) var holdings: [HoldingRecord] = []
@@ -29,17 +28,15 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
 
     private let previewZone = TimeZone(identifier: "Asia/Shanghai")!
     private var previewInstant: Date { referenceDate.date(in: previewZone.identifier, hour: 10, minute: 15)! }
-    private var manualOrigin: EntitlementOrigin { capabilities.isMac ? .manualMac : .manualIphone }
+    private var manualOrigin: EntitlementOrigin { .manualMac }
 
-    public init(capabilities: WorkspaceDeviceCapabilities) {
-        self.capabilities = capabilities
+    public init() {
         self.referenceDate = SyntheticWorkspaceFixtures.referenceDate
         (offerRepo, walletRepo, sourceRepo) = Self.makeSeededRepositories()
         reload()
     }
 
-    internal init(capabilities: WorkspaceDeviceCapabilities, container: DatabaseContainer) {
-        self.capabilities = capabilities
+    internal init(container: DatabaseContainer) {
         self.referenceDate = SyntheticWorkspaceFixtures.referenceDate
         self.offerRepo = OfferRepository(container: container)
         self.walletRepo = WalletRepository(container: container)
@@ -186,7 +183,6 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func pendingReceipts() -> [SyntheticPendingReceipt] {
-        guard capabilities.canConfirmReceipts else { return [] }
         var poolReceipts: [SyntheticPendingReceipt] = []
         var campaignReceipts: [SyntheticPendingReceipt] = []
 
@@ -231,7 +227,6 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         let summary = PendingActionPlanner.plan(
             offers: offers, participations: participations, entitlements: entitlements,
             sourcesWithPendingFacts: pendingSources, holdings: holdings, profile: profile,
-            device: capabilities.canConfirmReceipts ? .mac : .iphone,
             now: previewInstant, localTimeZone: previewZone
         )
         var deadlines: [PreviewPendingItem] = [], expiries: [PreviewPendingItem] = []
@@ -360,9 +355,6 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
 
     @discardableResult
     public func confirmReceipt(receiptId: String, choice: ReceiptConfirmationChoice) throws -> TargetedUndoToken? {
-        guard capabilities.canConfirmReceipts else {
-            throw WorkspaceWriteError.unsupportedOnDevice("待核对回执仅支持在 Mac 上确认。")
-        }
         guard let (source, pending) = locatePendingFact(id: receiptId) else {
             throw WorkspaceWriteError.staleState("这条回执已处理。")
         }

@@ -57,188 +57,30 @@ struct TimeAndEntryBoundaryTests {
         #expect(FieldClock.key(advancedFromWhole) > FieldClock.key(wholeZ))
     }
 
-    @Test func lateIntermediateVersionCannotReplaceNewerTerms() {
-        let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
-        for start in [wholeZ, milliZ, plus08, minus05] {
-            let versions = [start, halfSecZ, "2026-12-01T00:00:00.900Z"].enumerated().map { i, stamp in
-                OfferRecord(id: "offer", issuer: "Bank", title: "v\(i)", benefit: "10", category: .taskCampaign, aiUpdatedAt: stamp)
-            }
-            for order in orders {
-                let merged = order.dropFirst().reduce(versions[order[0]]) {
-                    SyncMergeRules.mergeOffer(local: $0, remote: versions[$1])
-                }
-                #expect(merged.title == "v2" && merged.aiUpdatedAt == versions[2].aiUpdatedAt)
-            }
-        }
-    }
+    @Test func localMergeUnifiesClocksAndBreaksEqualInstantTiesDeterministically() {
+        let logHalfA = ProgressSnapshot(id: "log-half", label: "Half", origin: .official, createdAt: halfSecZ, deletedAt: halfSecZ)
+        let logHalfB = ProgressSnapshot(id: "log-half", label: "Half", origin: .official, createdAt: halfSecZ, deletedAt: wholeZ)
+        let logEarly = ProgressSnapshot(id: "log-early", label: "Early", origin: .official, createdAt: plus08)
+        let logLate = ProgressSnapshot(id: "log-late", label: "Late", origin: .official, createdAt: plusOneHourZ)
+        let mergedLogsAB = LocalMerge.mergeProgressLogs([logHalfA, logLate], [logHalfB, logEarly])
+        let mergedLogsBA = LocalMerge.mergeProgressLogs([logHalfB, logEarly], [logHalfA, logLate])
+        #expect(mergedLogsAB == mergedLogsBA)
+        #expect(mergedLogsAB.map(\.id) == ["log-early", "log-half", "log-late"])
+        #expect(mergedLogsAB.first { $0.id == "log-half" }?.deletedAt == halfSecZ)
 
-    @Test func syncMergeUnifiesClocksAcrossEntitiesAndConvergesBothWays() {
-        // 1. Offer clocks (publishedAt, createdAt, aiUpdatedAt, unlock vs lock)
-        let offerA = OfferRecord(
-            id: "o1",
-            issuer: "Bank",
-            title: "LockedOld",
-            benefit: "10",
-            category: .taskCampaign,
-            publishedAt: plus08,
-            createdAt: wholeZ,
-            aiUpdatedAt: wholeZ,
-            userFieldTs: ["title": plus08, "benefit": wholeZ]
-        )
-        let offerB = OfferRecord(
-            id: "o1",
-            issuer: "Bank",
-            title: "UnlockedFresh",
-            benefit: "20",
-            category: .taskCampaign,
-            publishedAt: plusOneHourZ,
-            createdAt: halfSecZ,
-            aiUpdatedAt: halfSecZ,
-            userFieldTs: ["unlock:title": wholeZ, "benefit": halfSecZ]
-        )
-        let offerAB = SyncMergeRules.mergeOffer(local: offerA, remote: offerB)
-        let offerBA = SyncMergeRules.mergeOffer(local: offerB, remote: offerA)
-        #expect(offerAB == offerBA)
-        #expect(offerAB.publishedAt == plus08)
-        #expect(offerAB.createdAt == wholeZ)
-        #expect(offerAB.aiUpdatedAt == halfSecZ)
-        #expect(!offerAB.isFieldProtected("title") && offerAB.title == "UnlockedFresh")
-        #expect(offerAB.benefit == "20")
+        let tie1 = ProgressSnapshot(id: "a", label: "A", origin: .official, createdAt: plus08)
+        let tie2 = ProgressSnapshot(id: "b", label: "B", origin: .official, createdAt: wholeZ)
+        #expect(LocalMerge.mergeProgressLogs([tie1], [tie2]) == LocalMerge.mergeProgressLogs([tie2], [tie1]))
+        #expect(LocalMerge.mergeProgressLogs([tie1], [tie2]).map(\.id) == ["a", "b"])
 
-        // 2. Participation clocks + personal reminder tombstones + progress log sorting/tombstones
-        let partA = ParticipationRecord(
-            id: "p1",
-            offerId: "o1",
-            periodKey: "2026-12",
-            personalReminders: [
-                PersonalReminderTime(id: "r1", fireAt: plusOneHourZ, updatedAt: wholeZ, deletedAt: wholeZ)
-            ],
-            logs: [
-                ProgressSnapshot(id: "log-half", label: "Half", origin: .official, createdAt: halfSecZ, deletedAt: halfSecZ),
-                ProgressSnapshot(id: "log-late", label: "Late", origin: .official, createdAt: plusOneHourZ)
-            ],
-            createdAt: plusOneHourZ,
-            aiUpdatedAt: wholeZ
-        )
-        let partB = ParticipationRecord(
-            id: "p1",
-            offerId: "o1",
-            periodKey: "2026-12",
-            personalReminders: [
-                PersonalReminderTime(id: "r1", fireAt: plusOneHourZ, updatedAt: halfSecZ, deletedAt: halfSecZ)
-            ],
-            logs: [
-                ProgressSnapshot(id: "log-half", label: "Half", origin: .official, createdAt: halfSecZ, deletedAt: wholeZ),
-                ProgressSnapshot(id: "log-early", label: "Early", origin: .official, createdAt: plus08)
-            ],
-            createdAt: plus08,
-            aiUpdatedAt: halfSecZ
-        )
-        let partAB = SyncMergeRules.mergeParticipation(local: partA, remote: partB)
-        let partBA = SyncMergeRules.mergeParticipation(local: partB, remote: partA)
-        #expect(partAB == partBA)
-        #expect(partAB.createdAt == plus08)
-        #expect(partAB.aiUpdatedAt == halfSecZ)
-        #expect(partAB.personalReminders.first?.deletedAt == halfSecZ)
-        #expect(partAB.logs.map(\.id) == ["log-early", "log-half", "log-late"])
-        #expect(partAB.logs.first { $0.id == "log-half" }?.deletedAt == halfSecZ)
-
-        // 3. Entitlement & airline clocks + ledger tombstones
-        var metaA = AirlineMetadata(qualifyingMiles: .init(minorUnits: 1000, unit: .miles), lastRefreshedAt: wholeZ)
-        metaA.calibratedAt = plus08
-        metaA.redeemableVerifiedAt = wholeZ
-        var metaB = AirlineMetadata(qualifyingMiles: .init(minorUnits: 2000, unit: .miles), lastRefreshedAt: halfSecZ)
-        metaB.redeemableVerifiedAt = halfSecZ
-
-        let entA = EntitlementRecord(
-            id: "e1",
-            family: .pointsMilesAccount,
-            issuer: "Air",
-            title: "Miles",
-            valueDisplay: "1000",
-            airlineMetadata: metaA,
-            logs: [
-                EntitlementLogEntry(id: "el1", kind: .grant, deltaMinorUnits: 100, unit: .miles,
-                                    effectiveAt: plus08, origin: .official, createdAt: wholeZ, deletedAt: wholeZ)
-            ],
-            createdAt: halfSecZ,
-            systemUpdatedAt: wholeZ
-        )
-        let entB = EntitlementRecord(
-            id: "e1",
-            family: .pointsMilesAccount,
-            issuer: "Air",
-            title: "Miles",
-            valueDisplay: "2000",
-            airlineMetadata: metaB,
-            logs: [
-                EntitlementLogEntry(id: "el1", kind: .grant, deltaMinorUnits: 100, unit: .miles,
-                                    effectiveAt: plus08, origin: .official, createdAt: wholeZ, deletedAt: halfSecZ)
-            ],
-            createdAt: wholeZ,
-            systemUpdatedAt: halfSecZ
-        )
-        let entAB = SyncMergeRules.mergeEntitlement(local: entA, remote: entB)
-        let entBA = SyncMergeRules.mergeEntitlement(local: entB, remote: entA)
-        #expect(entAB == entBA)
-        #expect(entAB.createdAt == wholeZ)
-        #expect(entAB.systemUpdatedAt == halfSecZ)
-        #expect(entAB.airlineMetadata.qualifyingMiles?.minorUnits == 2000)
-        #expect(entAB.airlineMetadata.redeemableVerifiedAt == halfSecZ)
-        #expect(!entAB.airlineMetadata.redeemableBatchesPendingVerification)
-        #expect(entAB.logs.first?.deletedAt == halfSecZ)
-
-        // 4. Holding & UserProfile clocks
-        let holdA = HoldingRecord(id: "h1", kind: .card, institution: "Bank", name: "Card", createdAt: halfSecZ, updatedAt: wholeZ)
-        let holdB = HoldingRecord(id: "h1", kind: .card, institution: "Bank", name: "Card", createdAt: plus08, updatedAt: halfSecZ)
-        let holdAB = SyncMergeRules.mergeHolding(local: holdA, remote: holdB)
-        let holdBA = SyncMergeRules.mergeHolding(local: holdB, remote: holdA)
-        #expect(holdAB == holdBA)
-        #expect(holdAB.createdAt == plus08)
-        #expect(holdAB.updatedAt == halfSecZ)
-
-        let profA = UserProfileRecord(quietStartHour: 22, updatedAt: wholeZ)
-        let profB = UserProfileRecord(quietStartHour: 23, updatedAt: halfSecZ)
-        let profAB = SyncMergeRules.mergeUserProfile(local: profA, remote: profB)
-        let profBA = SyncMergeRules.mergeUserProfile(local: profB, remote: profA)
-        #expect(profAB == profBA)
-        #expect(profAB.quietStartHour == 23)
-        #expect(profAB.updatedAt == halfSecZ)
-    }
-
-    @Test func equalInstantClockTiesConvergeAcrossWireFormats() {
-        let leftOffer = OfferRecord(
-            id: "tie-offer",
-            issuer: "Bank",
-            title: "Alpha",
-            benefit: "10",
-            category: .directDiscount,
-            publishedAt: plus08,
-            createdAt: wholeZ,
-            aiUpdatedAt: minus05,
-            userFieldTs: ["title": plus08]
-        )
-        let rightOffer = OfferRecord(
-            id: "tie-offer",
-            issuer: "Bank",
-            title: "Beta",
-            benefit: "10",
-            category: .directDiscount,
-            publishedAt: wholeZ,
-            createdAt: milliZ,
-            aiUpdatedAt: milliZ,
-            userFieldTs: ["title": wholeZ]
-        )
-        let mergedLR = SyncMergeRules.mergeOffer(local: leftOffer, remote: rightOffer)
-        let mergedRL = SyncMergeRules.mergeOffer(local: rightOffer, remote: leftOffer)
-        #expect(mergedLR == mergedRL)
-        #expect(SyncMergeRules.mergeOffer(local: mergedLR, remote: leftOffer) == mergedLR)
-        #expect(SyncMergeRules.mergeOffer(local: mergedLR, remote: rightOffer) == mergedLR)
-
-        let log1 = ProgressSnapshot(id: "a", label: "A", origin: .official, createdAt: plus08)
-        let log2 = ProgressSnapshot(id: "b", label: "B", origin: .official, createdAt: wholeZ)
-        #expect(SyncMergeRules.mergeProgressLogs([log1], [log2]) == SyncMergeRules.mergeProgressLogs([log2], [log1]))
-        #expect(SyncMergeRules.mergeProgressLogs([log1], [log2]).map(\.id) == ["a", "b"])
+        let entLogA = EntitlementLogEntry(id: "el1", kind: .grant, deltaMinorUnits: 100, unit: .miles,
+                                          effectiveAt: plus08, origin: .official, createdAt: wholeZ, deletedAt: wholeZ)
+        let entLogB = EntitlementLogEntry(id: "el1", kind: .grant, deltaMinorUnits: 100, unit: .miles,
+                                          effectiveAt: plus08, origin: .official, createdAt: wholeZ, deletedAt: halfSecZ)
+        let mergedEntAB = LocalMerge.mergeEntitlementLogs([entLogA], [entLogB])
+        let mergedEntBA = LocalMerge.mergeEntitlementLogs([entLogB], [entLogA])
+        #expect(mergedEntAB == mergedEntBA)
+        #expect(mergedEntAB.first?.deletedAt == halfSecZ)
     }
 
     @Test func sameLinkMultiSourceMergeIsOrderIndependentAndRestoresPerSourceAttributesOnSplit() throws {
@@ -397,65 +239,5 @@ struct TimeAndEntryBoundaryTests {
         #expect(merged.fromPoster)
         #expect(merged.keepingSources(["src-poster"]) == poster)
         #expect(merged.removingSources(["src-poster"]) == manual)
-    }
-
-    @Test func staleReplayAfterSplitPrunesRemovedSourceAttributesInBothSyncOrders() {
-        let sms = OfferEntry(
-            label: "短信链接",
-            kind: .url,
-            value: "https://promo.bank.invalid/go",
-            purpose: .lookup,
-            fromPoster: false,
-            sourceId: "a"
-        )
-        let poster = OfferEntry(
-            label: "海报报名二维码",
-            kind: .url,
-            value: "https://promo.bank.invalid/go",
-            purpose: .enrollment,
-            fromPoster: true,
-            sourceId: "b",
-            previewTitle: "海报预览"
-        )
-        let evidenceA = OfferEvidence(sourceId: "a", kind: .official, note: "SMS", observedAt: wholeZ)
-        let evidenceB = OfferEvidence(sourceId: "b", kind: .official, note: "Poster", observedAt: halfSecZ)
-
-        let staleBeforeSplit = OfferRecord(
-            id: "shared-offer",
-            issuer: "Bank",
-            title: "Promo",
-            benefit: "50",
-            category: .taskCampaign,
-            entries: EntryNormalizer.mergeAndSort([sms, poster]),
-            evidence: [evidenceA, evidenceB],
-            sourceIds: ["a", "b"],
-            publishedAt: wholeZ,
-            createdAt: wholeZ,
-            aiUpdatedAt: halfSecZ
-        )
-        let afterSplit = OfferRecord(
-            id: "shared-offer",
-            issuer: "Bank",
-            title: "Promo",
-            benefit: "50",
-            category: .taskCampaign,
-            entries: [sms],
-            evidence: [evidenceA],
-            splitFromSourceIds: ["b"],
-            sourceIds: ["a"],
-            publishedAt: wholeZ,
-            createdAt: wholeZ,
-            aiUpdatedAt: halfSecZ
-        )
-
-        for (local, remote) in [(afterSplit, staleBeforeSplit), (staleBeforeSplit, afterSplit)] {
-            let merged = SyncMergeRules.mergeOffer(local: local, remote: remote)
-            #expect(merged.sourceIds == ["a"])
-            #expect(merged.splitFromSourceIds == ["b"])
-            #expect(merged.entries == [sms])
-            #expect(merged.entries.first?.fromPoster == false)
-            #expect(merged.entries.first?.label == "短信链接")
-            #expect(merged.entries.first?.purpose == .lookup)
-        }
     }
 }

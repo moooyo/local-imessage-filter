@@ -71,7 +71,7 @@ struct DiscoverySplitRevisionIssuerTests {
                 path: "掌上生活App",
                 evidence: [OfferEvidence(sourceId: s1.id, blockId: "B1", kind: .official, note: s1.rawText, observedAt: t0)],
                 sourceIds: [s1.id],
-                publishedAt: t0, createdAt: t0, aiUpdatedAt: t0
+                publishedAt: t0, createdAt: t0
             )
         )
         let offerB = try offerRepo.insertOffer(
@@ -85,7 +85,7 @@ struct DiscoverySplitRevisionIssuerTests {
                 deadline: "2026-12-31",
                 evidence: [OfferEvidence(sourceId: s2.id, blockId: "B1", kind: .official, note: s2.rawText, observedAt: t1)],
                 sourceIds: [s2.id],
-                publishedAt: t1, createdAt: t1, aiUpdatedAt: t1
+                publishedAt: t1, createdAt: t1
             )
         )
 
@@ -606,8 +606,8 @@ struct DiscoverySplitRevisionIssuerTests {
 
     // MARK: - #19: Manual issuer correction reconciles stale fitPredicate while preserving genuine co-brands
 
-    @Test("#19: correcting misattributed bank issuer reconciles stale fitPredicate, visibility, and search, and survives sync and reanalysis")
-    func manualIssuerCorrectionReconcilesStaleFitPredicateAndSurvivesSyncAndReanalysis() throws {
+    @Test("#19: correcting misattributed bank issuer reconciles stale fitPredicate, visibility, and search, and survives reanalysis")
+    func manualIssuerCorrectionReconcilesStaleFitPredicateAndSurvivesReanalysis() throws {
         let db = try DatabaseContainer(inMemory: true)
         let offerRepo = OfferRepository(container: db)
         let sourceRepo = SourceRepository(container: db)
@@ -651,18 +651,6 @@ struct DiscoverySplitRevisionIssuerTests {
         #expect(engine.search(query: "", tokens: [.issuer("招商银行")], scope: .global, now: nowDate).isEmpty)
         #expect(engine.search(query: "中信", scope: .global, now: nowDate).map(\.offer.id) == [offerId])
         #expect(engine.search(query: "", tokens: [.issuer("中信银行")], scope: .global, now: nowDate).map(\.offer.id) == [offerId])
-
-        // Sync-time protection: even if a remote replica carries a newer aiUpdatedAt with the old CMB fitPredicate,
-        // read-time reconciliation keeps CITIC pending and excludes CMB.
-        var remoteWithStaleFit = discovered
-        remoteWithStaleFit.aiUpdatedAt = t2
-        remoteWithStaleFit.fitPredicate = staleFit
-        let merged = SyncMergeRules.mergeOffer(local: corrected, remote: remoteWithStaleFit)
-        #expect(merged.canonicalIssuer == "中信银行" && merged.isFieldProtected("issuer"))
-        #expect(OfferVisibility.providerKeys(for: merged) == ["citic"])
-        #expect(FitEvaluator.evaluate(offer: merged, holdings: [citicCredit], catalogInitialized: true) == .pending)
-        #expect(FitEvaluator.evaluate(offer: merged, holdings: [cmbCredit], catalogInitialized: true) == .ineligible)
-        #expect(LocalSearchEngine(offers: [merged]).search(query: "", tokens: [.issuer("招商银行")], scope: .global, now: nowDate).isEmpty)
 
         // Reanalysis protection (#18 + #19): a delayed poster on the same source that still extracts
         // bank=招商银行 must surface blockedByUserLock on fit_json and not re-pollute fitPredicate with CMB.

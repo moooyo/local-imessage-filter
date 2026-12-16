@@ -19,10 +19,10 @@ struct DiscoveryReconciliationSplitRevisionTests {
         name: "建设银行龙卡银联信用卡", network: .unionpay, tier: .platinum, cardType: .credit, last4: "2222"
     )
 
-    // MARK: - #23: Unified write/sync eligibility reconciliation without read-time divergence
+    // MARK: - #23: Unified write eligibility reconciliation without read-time divergence
 
-    @Test("#23: bank -> card network -> bank persists reconciled fit, survives unlock & sync, and preserves co-brands")
-    func multiStepIssuerReconciliationUnlockSyncAndCoBrands() throws {
+    @Test("#23: bank -> card network -> bank persists reconciled fit, survives unlock, and preserves co-brands")
+    func multiStepIssuerReconciliationUnlockAndCoBrands() throws {
         let db = try DatabaseContainer(inMemory: true)
         let sources = SourceRepository(container: db)
         let offers = OfferRepository(container: db)
@@ -57,7 +57,6 @@ struct DiscoveryReconciliationSplitRevisionTests {
         let step2 = try offers.updateOfferFields(
             offerId: step1.id, patch: .init(issuer: "中国建设银行"), basedOn: step1, now: t2
         )
-        #expect(step2.aiUpdatedAt > step1.aiUpdatedAt)
         #expect(step2.fitPredicate == (try offers.fetchOffer(id: step2.id))?.fitPredicate)
         #expect(step2.fitPredicate?.clauses.compactMap(\.bank) == ["中国建设银行"])
         #expect(OfferVisibility.providerKeys(for: step2) == ["ccb"])
@@ -67,15 +66,6 @@ struct DiscoveryReconciliationSplitRevisionTests {
         #expect(unlocked.fitPredicate?.clauses.compactMap(\.bank) == ["中国建设银行"])
         #expect(OfferVisibility.includes(unlocked, scope: .discovery, holdings: [ccbUnionPay], catalogInitialized: true, now: refNow))
         #expect(!OfferVisibility.includes(unlocked, scope: .discovery, holdings: [cmbVisa], catalogInitialized: true, now: refNow))
-
-        // Syncing against an older replica with newer aiUpdatedAt + stale CMB fit reconciles commutatively.
-        var staleRemote = orig
-        staleRemote.aiUpdatedAt = "2026-12-10T10:08:00Z"
-        staleRemote.fitPredicate = cmbFit
-        let mergedLR = SyncMergeRules.mergeOffer(local: unlocked, remote: staleRemote)
-        let mergedRL = SyncMergeRules.mergeOffer(local: staleRemote, remote: unlocked)
-        #expect(mergedLR.fitPredicate == mergedRL.fitPredicate)
-        #expect(mergedLR.fitPredicate?.clauses.compactMap(\.bank) == ["中国建设银行"])
 
         // Positive control: genuine co-brand evidence (UnionPay + CMB) preserves CMB partner bank clause.
         let coSrc = try sources.captureSource(SourceRecord(

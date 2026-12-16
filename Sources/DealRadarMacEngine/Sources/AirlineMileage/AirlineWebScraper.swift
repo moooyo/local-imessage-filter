@@ -3,8 +3,8 @@ import Foundation
 #if canImport(WebKit)
 import WebKit
 
-/// Cross-platform (macOS & iOS) manager for per-airline interactive login `WKWebsiteDataStore` sessions.
-/// Extracts device-local Keychain `AirlineAuthSessionCredential`s (Cookies + Auth Tokens + discovered official JSON API endpoints)
+/// macOS manager for per-airline interactive login `WKWebsiteDataStore` sessions.
+/// Extracts Mac Keychain `AirlineAuthSessionCredential`s (Cookies + Auth Tokens + discovered official JSON API endpoints)
 /// so subsequent refreshes run directly via `AirlineMileageAPIClient` over `URLSession` without launching WebView.
 @MainActor
 public enum AirlineWebScraper {
@@ -257,19 +257,27 @@ public enum AirlineWebScraper {
     /// directly from the login WebView. Never scrapes rendered DOM text.
     public static func extractCredential(
         from webView: WKWebView,
-        issuerName: String
+        issuerName: String,
+        entitlementId: String? = nil
     ) async -> (credential: AirlineAuthSessionCredential?, capturedRequestCount: Int) {
         let finalURL = webView.url?.absoluteString ?? ""
         let rawRequests = (try? await webView.evaluateJavaScript(
             "Array.isArray(window.__dealRadarCapturedRequests) ? window.__dealRadarCapturedRequests : []"
         ) as? [[String: Any]]) ?? []
-        let cred = await buildCredential(from: webView, issuerName: issuerName, finalURL: finalURL, rawRequests: rawRequests)
+        let cred = await buildCredential(
+            from: webView,
+            issuerName: issuerName,
+            entitlementId: entitlementId,
+            finalURL: finalURL,
+            rawRequests: rawRequests
+        )
         return (cred, rawRequests.count)
     }
 
     private static func buildCredential(
         from webView: WKWebView,
         issuerName: String,
+        entitlementId: String?,
         finalURL: String,
         rawRequests: [[String: Any]]
     ) async -> AirlineAuthSessionCredential? {
@@ -369,9 +377,10 @@ public enum AirlineWebScraper {
             endpointsByKey["\(method) \(urlStr)"] = ep
         }
 
-        // Preserve any previously verified endpoints for this airline if this capture only visited one sub-page
+        // Preserve any previously verified endpoints for this airline account if this capture only visited one sub-page
         // (e.g., user visited "balance" on one click and "expiry list" on another).
-        if let existing = AirlineKeychainStore.load(entitlementId: IssuerRegistry.canonicalName(for: issuerName)) {
+        let keychainKey = entitlementId ?? IssuerRegistry.canonicalName(for: issuerName)
+        if let existing = AirlineKeychainStore.load(entitlementId: keychainKey) {
             for oldEP in existing.endpoints {
                 let key = "\(oldEP.method) \(oldEP.urlString)"
                 if endpointsByKey[key] == nil {

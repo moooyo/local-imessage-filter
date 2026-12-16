@@ -134,10 +134,8 @@ extension SourceRepository {
                     record.review = pending
                 } else if case .appendCommunityEvidence(let note) = decision {
                     guard var offer = target, !offer.splitFromSourceIds.contains(current.id) else { continue }
-                    offer.evidence = SyncMergeRules.mergeEvidence(offer.evidence, [note])
+                    offer.evidence = LocalMerge.mergeEvidence(offer.evidence, [note])
                     offer.sourceIds = Set(offer.sourceIds + [current.id]).sorted()
-                    offer.syncDirty = true
-                    offer.localRevision += 1
                     try offer.update(db)
                     record.offerID = offer.id
                     record.decision = .applied
@@ -239,7 +237,7 @@ extension SourceRepository {
             title: evidence.campaign, benefit: "", category: .taskCampaign,
             evidence: [.init(sourceId: source.id, blockId: evidence.anchor, kind: .personal,
                              note: fact.summary, observedAt: source.receivedAt)],
-            sourceIds: [source.id], publishedAt: source.receivedAt, createdAt: now, aiUpdatedAt: now)
+            sourceIds: [source.id], publishedAt: source.receivedAt, createdAt: now)
         try row.insert(db)
         return row
     }
