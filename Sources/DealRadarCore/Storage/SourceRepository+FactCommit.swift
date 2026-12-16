@@ -308,7 +308,7 @@ struct CampaignScope {
         }
         participation = inPeriod.first { $0.subjectHoldingId == holdingID }
         guard fact.category == .enrollment else { return }
-        if let row = participation, row.enrollmentState != .enrolled, row.userFieldTimestamps["enrollment_state"] != nil {
+        if let row = participation, row.enrollmentState != .enrolled, row.enrollmentLocked {
             needsReview = true
         }
         slots = CalendarPlanner.enrollmentSlots(for: offer, period: period)

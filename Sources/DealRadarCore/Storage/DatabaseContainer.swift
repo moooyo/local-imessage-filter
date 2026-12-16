@@ -133,6 +133,7 @@ public final class DatabaseContainer: Sendable {
                     is_dismissed               INTEGER NOT NULL DEFAULT 0,
                     is_favorite                INTEGER NOT NULL DEFAULT 0,
                     tracked_at                 TEXT,
+                    tracking_state             TEXT NOT NULL DEFAULT 'untracked',
                     published_at               TEXT NOT NULL,
                     deleted_at                 TEXT,
                     created_at                 TEXT NOT NULL,
@@ -174,15 +175,17 @@ public final class DatabaseContainer: Sendable {
                     period_key              TEXT NOT NULL,
                     subject_holding_id      TEXT,
                     enrollment_state        TEXT NOT NULL DEFAULT 'not_enrolled',
+                    enrollment_locked       INTEGER NOT NULL DEFAULT 0,
                     tracking_enabled        INTEGER NOT NULL DEFAULT 0,
+                    tracking_source         TEXT NOT NULL DEFAULT 'none',
+                    tracking_generation     INTEGER NOT NULL DEFAULT 0,
                     reminder_level          TEXT NOT NULL DEFAULT 'off',
                     occurrence_states_json  TEXT NOT NULL DEFAULT '{}',
                     personal_reminders_json TEXT NOT NULL DEFAULT '[]',
                     quota_use_ids_json      TEXT NOT NULL DEFAULT '[]',
                     logs_json               TEXT NOT NULL DEFAULT '[]',
                     source_ids_json         TEXT NOT NULL DEFAULT '[]',
-                    created_at              TEXT NOT NULL,
-                    user_field_ts_json      TEXT NOT NULL DEFAULT '{}'
+                    created_at              TEXT NOT NULL
                 );
                 CREATE UNIQUE INDEX idx_participations_scope
                     ON participations(offer_id, period_key, COALESCE(subject_holding_id, ''));

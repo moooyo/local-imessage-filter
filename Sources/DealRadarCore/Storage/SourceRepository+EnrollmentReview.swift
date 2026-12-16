@@ -45,10 +45,11 @@ extension SourceRepository {
                     row.occurrenceStates[key] = .init(status: .enrolled, updatedAt: FieldClock.next(now, after: row.occurrenceStates[key]?.updatedAt))
                 } else {
                     row.enrollmentState = .enrolled
-                    row.userFieldTimestamps["enrollment_state"] = FieldClock.next(now, after: row.userFieldTimestamps["enrollment_state"])
+                    row.enrollmentLocked = true
                 }
-                if row.userFieldTimestamps["tracking_enabled"] == nil && !CalendarPlanner.isCampaignExplicitlyStopped(current) {
+                if row.trackingSource == .none && !CalendarPlanner.isCampaignExplicitlyStopped(current) {
                     row.trackingEnabled = true
+                    row.trackingSource = .auto
                 }
             }
             record.slot = slot
@@ -218,8 +219,10 @@ extension SourceRepository {
         }
         guard base?.id == saved?.id, base?.enrollmentState == saved?.enrollmentState,
               base?.occurrenceStates == saved?.occurrenceStates,
-              base?.userFieldTimestamps["tracking_enabled"] == saved?.userFieldTimestamps["tracking_enabled"],
-              base?.userFieldTimestamps["enrollment_state"] == saved?.userFieldTimestamps["enrollment_state"]
+              base?.trackingEnabled == saved?.trackingEnabled,
+              base?.trackingSource == saved?.trackingSource,
+              base?.trackingGeneration == saved?.trackingGeneration,
+              base?.enrollmentLocked == saved?.enrollmentLocked
         else { throw WriteConflict.stale("participation") }
         // Existing periods and holdings are suggestions, not a whitelist of legal targets.
         if let holdingID {
@@ -257,8 +260,9 @@ extension SourceRepository {
                   var offer = try OfferRecord.fetchOne(db, key: confirmed.offerId), offer.deletedAt == nil,
                   row.enrollmentState == confirmed.enrollmentState, row.occurrenceStates == confirmed.occurrenceStates,
                   row.sourceIds == confirmed.sourceIds, row.trackingEnabled == confirmed.trackingEnabled,
-                  row.userFieldTimestamps["enrollment_state"] == confirmed.userFieldTimestamps["enrollment_state"],
-                  row.userFieldTimestamps["tracking_enabled"] == confirmed.userFieldTimestamps["tracking_enabled"]
+                  row.enrollmentLocked == confirmed.enrollmentLocked,
+                  row.trackingSource == confirmed.trackingSource,
+                  row.trackingGeneration == confirmed.trackingGeneration
             else { throw WriteConflict.stale("receipt") }
             if let slot = undo.slot {
                 let key = "enrollment:" + slot
@@ -266,7 +270,7 @@ extension SourceRepository {
                                                            updatedAt: FieldClock.next(now, after: row.occurrenceStates[key]?.updatedAt))
             } else if row.enrollmentState != undo.previous?.enrollmentState {
                 row.enrollmentState = undo.previous?.enrollmentState ?? .notEnrolled
-                row.userFieldTimestamps["enrollment_state"] = FieldClock.next(now, after: row.userFieldTimestamps["enrollment_state"])
+                row.enrollmentLocked = undo.previous?.enrollmentLocked ?? false
             }
             try WalletRepository.revertAutomaticTracking(
                 for: &row,

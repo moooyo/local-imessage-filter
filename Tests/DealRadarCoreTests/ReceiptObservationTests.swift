@@ -322,7 +322,7 @@ struct ReceiptObservationTests {
         try read(actions(nil), repo, msg)
         let old = try #require(wallet.fetchParticipations().first)
         #expect(old.enrollmentState == .notEnrolled && old.logs.allSatisfy { $0.deletedAt != nil })
-        #expect(old.userFieldTimestamps["enrollment_state"] == nil)
+        #expect(!old.enrollmentLocked)
         let pending = try #require(repo.fetchSourcesWithPendingFacts().first?.pendingFacts)
         #expect(pending.count == 3 && pending.allSatisfy { $0.fact.cardLast4 == "6789" })
         for item in pending {

@@ -228,11 +228,11 @@ struct TrackingConvergenceAndUndoTests {
         let afterUndoPart = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
         #expect(afterUndoOffer.trackedAt == nil)
         #expect(!CalendarPlanner.isCampaignExplicitlyStopped(afterUndoOffer))
-        #expect(afterUndoOffer.userFieldTimestamps["tracked_at"] == nil)
+        #expect(afterUndoOffer.trackingState == .untracked)
         #expect(afterUndoPart.sourceIds.isEmpty)
         #expect(!afterUndoPart.trackingEnabled)
         #expect(afterUndoPart.enrollmentState == .notEnrolled)
-        #expect(afterUndoPart.userFieldTimestamps["tracking_enabled"] == nil)
+        #expect(afterUndoPart.trackingSource == .none)
 
         // Re-confirm on the SAME period (2026-12) -> auto-tracks again!
         let restored1 = try #require(try mac.sources.fetchSourcesWithPendingFacts().first?.pendingFacts.first)
@@ -383,7 +383,8 @@ struct TrackingConvergenceAndUndoTests {
         // Appending June must not move the April resume boundary forward.
         _ = try mac.wallet.enableTrackingAndReminders(offerId: offer.id, periodKey: "2026-06", now: "2026-05-03T10:00:00Z")
         let afterJune = try #require(try mac.offers.fetchOffer(id: offer.id))
-        #expect(afterJune.effectiveTrackingJoinedAt == "2026-04-01T10:00:00Z")
+        #expect(afterJune.trackedAt == "2026-04-01T10:00:00Z")
+        #expect(afterJune.trackingState == .explicitTracked)
 
         let pMar = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-03"))
         let pMayAfter = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-05"))
@@ -392,7 +393,7 @@ struct TrackingConvergenceAndUndoTests {
         #expect(!pMar.trackingEnabled)
         #expect(pMayAfter.trackingEnabled && pMayAfter.reminderLevel == .normal)
         #expect(prAfter.isActive && prAfter.deletedAt == nil)
-        #expect(pJunAfter.trackingEnabled && pJunAfter.userFieldTimestamps["explicit_join"] == "2026-05-03T10:00:00Z")
+        #expect(pJunAfter.trackingEnabled && pJunAfter.trackingSource == .explicit)
     }
 
     @Test("Manual merge preserves migrated active periods over historic target stop and cleans up reminders on stop choice")
@@ -443,7 +444,7 @@ struct TrackingConvergenceAndUndoTests {
         #expect(CalendarPlanner.isCampaignExplicitlyStopped(mergedStop))
         #expect(!movedStopped.trackingEnabled && movedStopped.reminderLevel == .off)
         #expect(!prStopped.isActive && prStopped.deletedAt == "2026-04-04T10:00:00Z")
-        #expect(movedStopped.userFieldTimestamps["tracking_enabled"] == "2026-04-04T10:00:00Z")
+        #expect(movedStopped.trackingSource == .stopped)
     }
 
     @Test("Splitting out an auto-tracked enrollment migrates auto tracking without explicit lock and clears orphan")
@@ -483,7 +484,7 @@ struct TrackingConvergenceAndUndoTests {
             now: t1
         )
         let preSplit = try #require(try host.offers.fetchOffer(id: baseOffer.id))
-        #expect(preSplit.trackedAt != nil && preSplit.userFieldTimestamps["tracked_at"] == nil)
+        #expect(preSplit.trackedAt != nil && preSplit.trackingState == .autoTracked)
 
         let (remaining, splitOff) = try host.offers.splitEvidence(
             from: baseOffer.id,
@@ -492,11 +493,10 @@ struct TrackingConvergenceAndUndoTests {
             now: t2
         )
         #expect(remaining.trackedAt == nil)
-        #expect(remaining.userFieldTimestamps["tracked_at"] == nil)
+        #expect(remaining.trackingState == .untracked)
         #expect(!CalendarPlanner.isCampaignExplicitlyStopped(remaining))
         #expect(splitOff.trackedAt != nil)
-        #expect(splitOff.userFieldTimestamps["auto_tracked_at"] != nil)
-        #expect(splitOff.userFieldTimestamps["tracked_at"] == nil)
+        #expect(splitOff.trackingState == .autoTracked)
     }
 
     @Test("Personal reminder can be acted on and undone after firing until its actual target deadline")

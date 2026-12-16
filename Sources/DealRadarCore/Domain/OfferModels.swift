@@ -352,6 +352,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
     public var isDismissed: Bool
     public var isFavorite: Bool
     public var trackedAt: String?
+    public var trackingState: CampaignTrackingState
     public var publishedAt: String
     public var deletedAt: String?
 
@@ -385,6 +386,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         case isDismissed = "is_dismissed"
         case isFavorite = "is_favorite"
         case trackedAt = "tracked_at"
+        case trackingState = "tracking_state"
         case publishedAt = "published_at"
         case deletedAt = "deleted_at"
         case createdAt = "created_at"
@@ -418,6 +420,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         isDismissed: Bool = false,
         isFavorite: Bool = false,
         trackedAt: String? = nil,
+        trackingState: CampaignTrackingState? = nil,
         publishedAt: String = ISO8601Timestamp.string(),
         deletedAt: String? = nil,
         createdAt: String = ISO8601Timestamp.string(),
@@ -449,6 +452,7 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         self.isDismissed = isDismissed
         self.isFavorite = isFavorite
         self.trackedAt = trackedAt
+        self.trackingState = trackingState ?? (trackedAt != nil ? .explicitTracked : .untracked)
         self.publishedAt = publishedAt
         self.deletedAt = deletedAt
         self.createdAt = createdAt
@@ -516,194 +520,55 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         userFieldTimestamps[fieldKey] != nil
     }
 
-    // MARK: - Canonical Tracking Clocks (Stored in Synced `user_field_ts_json`)
+    // MARK: - Campaign Tracking State (Explicit Local Enum)
 
-    enum CampaignTrackingState: Equatable {
-        case explicitlyStopped(at: String)
-        case explicitlyTracked(since: String)
-        case automaticallyTracked(at: String)
+    public enum CampaignTrackingState: String, Codable, Hashable, CaseIterable, Sendable {
         case untracked
+        case autoTracked = "auto_tracked"
+        case explicitTracked = "explicit_tracked"
+        case explicitStopped = "explicit_stopped"
 
-        var isExplicitlyStopped: Bool {
-            if case .explicitlyStopped = self { return true }
-            return false
-        }
-
-        var explicitJoin: String? {
-            if case .explicitlyTracked(let since) = self { return since }
-            return nil
-        }
-
-        var isTracked: Bool {
-            switch self {
-            case .explicitlyTracked, .automaticallyTracked: return true
-            case .explicitlyStopped, .untracked: return false
-            }
-        }
+        public var isExplicitlyStopped: Bool { self == .explicitStopped }
+        public var isExplicitlyTracked: Bool { self == .explicitTracked }
+        public var isTracked: Bool { self == .explicitTracked || self == .autoTracked }
     }
 
-    static let trackingJoinedTSKey = "tracking_joined_at"
-    static let trackingStoppedTSKey = "tracking_stopped_at"
-    static let autoTrackedTSKey = "auto_tracked_at"
-    static let autoTrackClearedTSKey = "auto_track_cleared_at"
+    var campaignTrackingState: CampaignTrackingState { trackingState }
 
-    /// Current meaning of `userFieldTimestamps["tracked_at"]`: explicit user tracking decision
-    /// (explicit join when `trackedAt != nil`, explicit stop when `trackedAt == nil`, including
-    /// resolutions written by `OfferRepository.mergeOffers`). Automatic tracking and its undo
-    /// never write `"tracked_at"`.
-    var effectiveTrackingJoinedAt: String? {
-        let ts = userFieldTimestamps
-        let explicitJoin = trackedAt != nil ? ts["tracked_at"] : nil
-        return FieldClock.latest(ts[Self.trackingJoinedTSKey], explicitJoin)
+    /// Clears automatic tracking without marking the campaign explicitly stopped.
+    mutating func clearAutomaticTracking() {
+        guard trackingState == .autoTracked else { return }
+        trackingState = .untracked
+        trackedAt = nil
     }
 
-    var effectiveTrackingStoppedAt: String? {
-        let ts = userFieldTimestamps
-        let explicitStop = trackedAt == nil ? ts["tracked_at"] : nil
-        return FieldClock.latest(ts[Self.trackingStoppedTSKey], explicitStop)
-    }
-
-    var effectiveAutoTrackedAt: String? {
-        let ts = userFieldTimestamps
-        if let autoAt = ts[Self.autoTrackedTSKey] { return autoAt }
-        if effectiveTrackingJoinedAt == nil, effectiveTrackingStoppedAt == nil {
-            return trackedAt
-        }
-        return nil
-    }
-
-    var autoTrackClearedAt: String? {
-        userFieldTimestamps[Self.autoTrackClearedTSKey]
-    }
-
-    /// Single canonical decision for a campaign's tracking intent from its four monotonic clocks.
-    /// Ties between explicit stop and explicit join resolve to stop; automatic tracking never
-    /// overrides an explicit stop.
-    static func resolveCampaignTrackingState(
-        joinedAt: String?,
-        stoppedAt: String?,
-        autoTrackedAt: String?,
-        autoTrackClearedAt: String?
-    ) -> CampaignTrackingState {
-        if let stoppedAt, joinedAt == nil || FieldClock.key(stoppedAt) >= FieldClock.key(joinedAt) {
-            return .explicitlyStopped(at: stoppedAt)
-        }
-        if let joinedAt {
-            return .explicitlyTracked(since: joinedAt)
-        }
-        if let autoTrackedAt,
-           autoTrackClearedAt == nil || FieldClock.key(autoTrackedAt) > FieldClock.key(autoTrackClearedAt) {
-            return .automaticallyTracked(at: autoTrackedAt)
-        }
-        return .untracked
-    }
-
-    var campaignTrackingState: CampaignTrackingState {
-        Self.resolveCampaignTrackingState(
-            joinedAt: effectiveTrackingJoinedAt,
-            stoppedAt: effectiveTrackingStoppedAt,
-            autoTrackedAt: effectiveAutoTrackedAt,
-            autoTrackClearedAt: autoTrackClearedAt
-        )
-    }
-
-    /// Derives `trackedAt` and `userFieldTimestamps["tracked_at"]` purely from the four
-    /// monotonic tracking clocks via `resolveCampaignTrackingState`.
-    mutating func applyCanonicalTrackingState(
-        joinedAt: String?,
-        stoppedAt: String?,
-        autoTrackedAt: String?,
-        autoTrackClearedAt: String?
-    ) {
-        var ts = userFieldTimestamps
-        ts[Self.trackingJoinedTSKey] = joinedAt
-        ts[Self.trackingStoppedTSKey] = stoppedAt
-        ts[Self.autoTrackedTSKey] = autoTrackedAt
-        ts[Self.autoTrackClearedTSKey] = autoTrackClearedAt
-
-        switch Self.resolveCampaignTrackingState(
-            joinedAt: joinedAt,
-            stoppedAt: stoppedAt,
-            autoTrackedAt: autoTrackedAt,
-            autoTrackClearedAt: autoTrackClearedAt
-        ) {
-        case .explicitlyStopped(let at):
-            trackedAt = nil
-            ts["tracked_at"] = at
-        case .explicitlyTracked(let since):
-            trackedAt = since
-            ts["tracked_at"] = since
-        case .automaticallyTracked(let at):
-            trackedAt = at
-            ts.removeValue(forKey: "tracked_at")
-        case .untracked:
-            trackedAt = nil
-            ts.removeValue(forKey: "tracked_at")
-        }
-        userFieldTimestamps = ts
-    }
-
-    /// Clears automatic tracking monotonically without marking the campaign explicitly stopped.
-    mutating func clearAutomaticTracking(now: String) {
-        let clearTS = FieldClock.next(
-            now,
-            after: FieldClock.latest(effectiveAutoTrackedAt, autoTrackClearedAt)
-        )
-        applyCanonicalTrackingState(
-            joinedAt: effectiveTrackingJoinedAt,
-            stoppedAt: effectiveTrackingStoppedAt,
-            autoTrackedAt: effectiveAutoTrackedAt,
-            autoTrackClearedAt: clearTS
-        )
-    }
-
-    /// Applies the canonical merged tracking intent of `self` and `absorbed` using `campaignTrackingState`.
+    /// Applies the merged tracking intent of `self` and `absorbed` inside `mergeOffers`.
     mutating func applyMergedTracking(
         from absorbed: OfferRecord,
         keepTargetOnConflict: Bool?,
-        latestParticipationClock: String?,
         now: String
     ) {
-        let aState = campaignTrackingState, bState = absorbed.campaignTrackingState
-        let conflict = (aState.isExplicitlyStopped && bState.isTracked)
-            || (bState.isExplicitlyStopped && aState.isTracked)
-        let targetStopped = effectiveTrackingStoppedAt
-        let targetJoined = effectiveTrackingJoinedAt
-        let autoAt = FieldClock.latest(effectiveAutoTrackedAt, absorbed.effectiveAutoTrackedAt)
-        let autoCleared = FieldClock.latest(autoTrackClearedAt, absorbed.autoTrackClearedAt)
-        let latestClock = [
-            targetStopped, absorbed.effectiveTrackingStoppedAt,
-            targetJoined, absorbed.effectiveTrackingJoinedAt,
-            userFieldTimestamps["tracked_at"], absorbed.userFieldTimestamps["tracked_at"],
-            latestParticipationClock,
-        ].compactMap { $0 }.reduce(nil as String?, FieldClock.latest)
-
+        let a = trackingState, b = absorbed.trackingState
+        let conflict = (a.isExplicitlyStopped && b.isTracked) || (b.isExplicitlyStopped && a.isTracked)
         let desiredStopped = conflict
-            ? (keepTargetOnConflict == true ? aState.isExplicitlyStopped : bState.isExplicitlyStopped)
-            : (aState.isExplicitlyStopped || bState.isExplicitlyStopped)
-        let desiredExplicit = conflict
-            ? !desiredStopped
-            : (targetJoined != nil || absorbed.effectiveTrackingJoinedAt != nil)
+            ? (keepTargetOnConflict == true ? a.isExplicitlyStopped : b.isExplicitlyStopped)
+            : (a.isExplicitlyStopped || b.isExplicitlyStopped)
 
         if desiredStopped {
-            let stopTS = FieldClock.next(now, after: latestClock)
-            applyCanonicalTrackingState(joinedAt: targetJoined, stoppedAt: stopTS, autoTrackedAt: autoAt, autoTrackClearedAt: autoCleared)
-        } else if desiredExplicit {
-            let existingValidJoin: String? = {
-                if let a = targetJoined, targetStopped == nil || FieldClock.key(a) > FieldClock.key(targetStopped) { return a }
-                if !conflict, let b = absorbed.effectiveTrackingJoinedAt, targetStopped == nil || FieldClock.key(b) > FieldClock.key(targetStopped) { return b }
-                return nil
-            }()
-            let joinTS = existingValidJoin ?? FieldClock.next(now, after: latestClock)
-            applyCanonicalTrackingState(joinedAt: joinTS, stoppedAt: targetStopped, autoTrackedAt: autoAt, autoTrackClearedAt: autoCleared)
-        } else if aState.isTracked || bState.isTracked {
-            let cleared = autoTrackClearedAt
-            let baseAuto = autoAt ?? now
-            let nextAuto = (cleared != nil && FieldClock.key(baseAuto) <= FieldClock.key(cleared))
-                ? FieldClock.next(now, after: cleared) : baseAuto
-            applyCanonicalTrackingState(joinedAt: nil, stoppedAt: nil, autoTrackedAt: nextAuto, autoTrackClearedAt: cleared)
+            trackingState = .explicitStopped
+            trackedAt = nil
+        } else if conflict {
+            trackingState = .explicitTracked
+            trackedAt = (keepTargetOnConflict == true ? trackedAt : absorbed.trackedAt) ?? now
+        } else if a.isExplicitlyTracked || b.isExplicitlyTracked {
+            trackingState = .explicitTracked
+            trackedAt = (a.isExplicitlyTracked ? trackedAt : absorbed.trackedAt) ?? trackedAt ?? absorbed.trackedAt ?? now
+        } else if a.isTracked || b.isTracked {
+            trackingState = .autoTracked
+            trackedAt = FieldClock.latest(trackedAt, absorbed.trackedAt) ?? now
         } else {
-            applyCanonicalTrackingState(joinedAt: nil, stoppedAt: nil, autoTrackedAt: effectiveAutoTrackedAt, autoTrackClearedAt: autoTrackClearedAt)
+            trackingState = .untracked
+            trackedAt = nil
         }
     }
 
@@ -717,20 +582,19 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         now: String
     ) {
         let activeMoving = movingParts.filter(\.trackingEnabled)
-        if let splitJoinedAt = FieldClock.earliest(activeMoving.compactMap { $0.userFieldTimestamps["explicit_join"] }) {
-            splitOff.applyCanonicalTrackingState(joinedAt: splitJoinedAt, stoppedAt: nil, autoTrackedAt: nil, autoTrackClearedAt: nil)
+        if activeMoving.contains(where: { $0.trackingSource == .explicit }) {
+            splitOff.trackingState = .explicitTracked
+            splitOff.trackedAt = remaining.trackedAt ?? now
         } else if !activeMoving.isEmpty {
-            let autoAt = activeMoving
-                .compactMap { $0.userFieldTimestamps["auto_tracked_at"] ?? $0.userFieldTimestamps["tracking_enabled"] }
-                .reduce(nil as String?, FieldClock.latest)
-                ?? remaining.effectiveAutoTrackedAt ?? remaining.trackedAt ?? now
-            splitOff.applyCanonicalTrackingState(joinedAt: nil, stoppedAt: nil, autoTrackedAt: autoAt, autoTrackClearedAt: nil)
+            splitOff.trackingState = .autoTracked
+            splitOff.trackedAt = remaining.trackedAt ?? now
         } else {
-            splitOff.applyCanonicalTrackingState(joinedAt: nil, stoppedAt: nil, autoTrackedAt: nil, autoTrackClearedAt: nil)
+            splitOff.trackingState = .untracked
+            splitOff.trackedAt = nil
         }
-        if case .automaticallyTracked = remaining.campaignTrackingState,
+        if remaining.trackingState == .autoTracked,
            !stayingParts.contains(where: \.trackingEnabled) {
-            remaining.clearAutomaticTracking(now: now)
+            remaining.clearAutomaticTracking()
         }
     }
 }
