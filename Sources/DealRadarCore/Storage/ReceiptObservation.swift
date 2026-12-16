@@ -83,8 +83,9 @@ extension SourceRepository {
 
     /// Combine duplicate proposals before looking up prior decisions. Distinct codes occupy
     /// separate units of the same issuance, not additional units on top of its stated count.
-    static func observations(_ plans: [FactPlan], source: SourceRecord, now: String, in db: Database) throws -> [Observation] {
-        guard !plans.isEmpty else { return [] }
+    static func observations(_ plans: [FactPlan], source: SourceRecord, in db: Database) throws
+        -> (ordered: [Observation], pairings: [[String]: Set<String>]) {
+        guard !plans.isEmpty else { return ([], [:]) }
         let stored = try ReceiptFact.filter(Column("source_id") == source.id).order(Column("id")).fetchAll(db)
         var result: [Observation] = []
         var byCode: [String: [Int]] = [:]
@@ -92,6 +93,11 @@ extension SourceRepository {
             .sorted { (priority($0.1), $0.1.key) < (priority($1.1), $1.1.key) }
         for (plan, input) in inputs {
             guard input.item.polarity != .negatedOrFailed, input.hasValidQuote else { continue }
+            // No suggestion may change an existing unit unless it passes the same personal
+            // delivery gate as a new grant. A quote alone does not establish authority.
+            if input.item.category == .awardDelivered, input.code != nil {
+                guard case .grantEntitlements = EvidenceGuard.validate(input, match: .unresolved([])) else { continue }
+            }
             let batch = input.item.category == .awardDelivered && input.reward != .cashCredit && input.code == nil
             let count = batch ? max(1, input.item.quantity ?? 1) : 1
             let indices = input.code.map { byCode[$0, default: []] } ?? Array(result.indices)
@@ -119,6 +125,13 @@ extension SourceRepository {
             result[i].previous = remaining.removeValue(forKey: result[i].evidence.key)
         }
         var deferred = Set<Int>()
+        var groups: [[String]: Set<String>] = [:]
+        var assets: [String: EntitlementRecord] = [:]
+        if !remaining.isEmpty, result.contains(where: { $0.previous == nil && $0.evidence.code != nil }) {
+            let ids = Set(remaining.values.flatMap(\.entitlementIDs))
+            let rows = try EntitlementRecord.fetchAll(db, keys: Array(ids))
+            assets = Dictionary(uniqueKeysWithValues: WalletRepository.projectVoucherGroups(rows).map { ($0.id, $0) })
+        }
         for i in result.indices where result[i].previous == nil && !remaining.isEmpty {
             let evidence = result[i].evidence, target = result[i].plan.target?.id
             let candidates = remaining.values.filter { $0.review.fact.matches(evidence, offset: $0.evidenceOffset) }
@@ -129,10 +142,11 @@ extension SourceRepository {
             let compatible = scoped.isEmpty ? candidates : scoped
             guard !compatible.isEmpty else { continue }
             let match: ReceiptFact?
-            if compatible.count == 1 { match = compatible[0] }
-            else if let code = evidence.code {
-                match = try matchVoucher(code, among: compatible, now: now, in: db)
-            } else {
+            if let code = evidence.code, evidence.item.category == .awardDelivered,
+               compatible.count > 1 || compatible.contains(where: { $0.entitlementIDs.contains { assets[$0]?.projectedGroup != nil } }) {
+                match = matchVoucher(code, among: compatible, assets: assets, groups: &groups)
+            } else if compatible.count == 1 { match = compatible[0] }
+            else {
                 let precise = compatible.filter { $0.evidenceOffset == evidence.offset && $0.review.fact.expiresAt == evidence.expiry }
                 if let exact = compatible.first(where: { $0.id == evidence.key }) { match = exact }
                 else if precise.count == 1 { match = precise[0] }
@@ -147,7 +161,8 @@ extension SourceRepository {
             result[i].evidence.key = match.id
         }
         let resolved = result.indices.filter { !deferred.contains($0) }.map { result[$0] }
-        return resolved.filter { $0.plan.fact.category == .enrollment } + resolved.filter { $0.plan.fact.category != .enrollment }
+        let ordered = resolved.filter { $0.plan.fact.category == .enrollment } + resolved.filter { $0.plan.fact.category != .enrollment }
+        return (ordered, groups)
     }
 
     private static func priority(_ evidence: EvidenceGuard.ResolvedFact) -> Int {
@@ -156,31 +171,30 @@ extension SourceRepository {
     }
 
     /// A quantity establishes inventory, not which of the anonymous units was consumed.
-    private static func matchVoucher(_ code: String, among facts: [ReceiptFact], now: String, in db: Database) throws -> ReceiptFact? {
-        let ids = facts.flatMap(\.entitlementIDs).sorted()
-        let rows = try EntitlementRecord.fetchAll(db, keys: ids)
+    private static func matchVoucher(
+        _ code: String, among facts: [ReceiptFact], assets: [String: EntitlementRecord],
+        groups: inout [[String]: Set<String>]
+    ) -> ReceiptFact? {
+        let rows = facts.flatMap(\.entitlementIDs).compactMap { assets[$0] }
         if let assigned = rows.first(where: { $0.credentialCode == code }) {
+            // The group owns manual assignments. Do not copy them into individual facts on replay.
+            guard assigned.projectedGroup == nil else { return nil }
             return facts.first { $0.entitlementIDs.contains(assigned.id) }
         }
         let unassigned = rows.filter { $0.credentialCode == nil && $0.deletedAt == nil }
-        let options = facts.filter { fact in fact.entitlementIDs.isEmpty || unassigned.contains { fact.entitlementIDs.contains($0.id) } }
+        let ids = Set(unassigned.map(\.id))
+        let options = facts.filter { $0.entitlementIDs.isEmpty || !ids.isDisjoint(with: $0.entitlementIDs) }
         guard let first = options.first else { return nil }
         let equivalent = options.allSatisfy { $0.decision == first.decision && $0.offerID == first.offerID &&
             $0.periodKey == first.periodKey && $0.holdingID == first.holdingID && $0.review.fact == first.review.fact &&
             $0.review.selections == first.review.selections } && unassigned.allSatisfy {
                 $0.state == unassigned.first?.state && $0.expiresAt == unassigned.first?.expiresAt &&
-                $0.logs == unassigned.first?.logs && $0.rewardMetadata.pairing == nil
+                $0.logs == unassigned.first?.logs && $0.projectedGroup == nil
             }
         if equivalent { return options.min { $0.id < $1.id } }
-        let candidates = Set(unassigned.flatMap { $0.rewardMetadata.pairing?.codes ?? [] } + [code]).sorted()
-        let group = RewardMetadata.VoucherPairing(entitlementIDs: unassigned.map(\.id).sorted(), codes: candidates)
-        for var row in unassigned where row.rewardMetadata.pairing != group {
-            row.rewardMetadata.pairing = group
-            row.systemUpdatedAt = FieldClock.next(now, after: row.systemUpdatedAt)
-            row.syncDirty = true
-            row.localRevision += 1
-            try row.update(db)
-        }
+        guard !ids.isEmpty, options.allSatisfy({ $0.decision == .applied }) else { return nil }
+        let members = unassigned.first?.projectedGroup?.members ?? ids.sorted()
+        groups[members, default: []].insert(code)
         return nil
     }
 }

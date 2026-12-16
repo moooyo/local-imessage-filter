@@ -18,7 +18,6 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
     private var participations: [ParticipationRecord] = []
     private var entitlements: [EntitlementRecord] = []
     private var pendingSources: [SourceRecord] = []
-    private var pendingEntitlementReceipts: [PendingEntitlementReceipt] = []
 
     @ObservationIgnored private var offerRepo: OfferRepository
     @ObservationIgnored private var walletRepo: WalletRepository
@@ -188,10 +187,10 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
 
     public func pendingReceipts() -> [SyntheticPendingReceipt] {
         guard capabilities.canConfirmReceipts else { return [] }
-        let sourceById = Dictionary(uniqueKeysWithValues: pendingSources.map { ($0.id, $0) })
-        var result: [SyntheticPendingReceipt] = []
+        var poolReceipts: [SyntheticPendingReceipt] = []
+        var campaignReceipts: [SyntheticPendingReceipt] = []
 
-        func project(_ item: PendingFactItem, source: SourceRecord?, target: ReceiptTargetKind) -> SyntheticPendingReceipt {
+        func project(_ item: PendingFactItem, source: SourceRecord, target: ReceiptTargetKind) -> SyntheticPendingReceipt {
             let meta = catalog.receiptMeta[item.id]
             let defaultHeadline: String
             switch target {
@@ -205,27 +204,27 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             return SyntheticPendingReceipt(
                 pendingFact: item,
                 headline: meta?.headline ?? defaultHeadline,
-                rawExcerpt: source?.rawText ?? item.fact.summary,
+                rawExcerpt: source.rawText,
                 receivedDisplay: meta?.receivedDisplay ?? String(item.createdAt.prefix(10)),
                 targetKind: target
             )
         }
 
-        for pending in pendingEntitlementReceipts {
-            guard let amount = pending.item.fact.amount, let unit = pending.item.fact.unit else { continue }
-            let quantity = ScaledQuantity(double: abs(amount), unit: unit)
-            let target: ReceiptTargetKind = pending.item.fact.category == .balanceCheckpoint
-                ? .sharedPoolBalanceCheckpoint(balance: quantity)
-                : .sharedPoolUsage(quantity: quantity)
-            result.append(project(pending.item, source: sourceById[pending.sourceId], target: target))
-        }
         for source in pendingSources {
-            for item in source.pendingFacts where !item.isAmbiguousEntitlementPoolReceipt &&
-                (!item.candidateOfferIds.isEmpty || !item.candidateEntitlementIds.isEmpty) {
-                result.append(project(item, source: source, target: .campaignCandidates(offerIds: item.candidateOfferIds)))
+            for item in source.pendingFacts {
+                if item.isAmbiguousEntitlementPoolReceipt {
+                    guard let amount = item.fact.amount, let unit = item.fact.unit else { continue }
+                    let quantity = ScaledQuantity(double: abs(amount), unit: unit)
+                    let target: ReceiptTargetKind = item.fact.category == .balanceCheckpoint
+                        ? .sharedPoolBalanceCheckpoint(balance: quantity)
+                        : .sharedPoolUsage(quantity: quantity)
+                    poolReceipts.append(project(item, source: source, target: target))
+                } else if !item.candidateOfferIds.isEmpty || !item.candidateEntitlementIds.isEmpty {
+                    campaignReceipts.append(project(item, source: source, target: .campaignCandidates(offerIds: item.candidateOfferIds)))
+                }
             }
         }
-        return result
+        return poolReceipts + campaignReceipts
     }
 
     public func pendingProjection() -> PendingProjection {
@@ -435,29 +434,19 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             throw WorkspaceWriteError.recordNotFound("所选活动不可用。")
         }
 
-        var previewOffer = offer
-        if let verifiedEnrollmentCycle {
-            var rules = previewOffer.planningRules ?? OfferPlanningRules()
-            rules.enrollmentCycle = verifiedEnrollmentCycle
-            previewOffer.planningRules = rules
-        }
         let category = pending.fact.category
         let trimmedChosen = period?.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitChosen = trimmedChosen?.isEmpty == false ? trimmedChosen : nil
-        let rawModelPeriod = pending.fact.period?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let validModelPeriod = rawModelPeriod.flatMap {
-            !$0.isEmpty && CalendarPlanner.isValidReceiptPeriod($0, for: previewOffer, category: category) ? $0 : nil
-        }
-        let autoOneTime: String? = (category == .enrollment
-            && previewOffer.planningRules?.enrollmentCycle == .oneTime
-            && explicitChosen == nil && validModelPeriod == nil) ? "one_time" : nil
-        guard let periodKey = explicitChosen ?? validModelPeriod ?? autoOneTime else {
-            if CalendarPlanner.requiresVerifiedEnrollmentCycle(
-                for: previewOffer,
-                explicitPeriod: rawModelPeriod,
-                hasExistingParticipation: false,
-                category: category
-            ) {
+        let resolution = CalendarPlanner.resolveReceiptPeriod(
+            modelPeriod: pending.fact.period,
+            manualInput: explicitChosen,
+            for: offer,
+            selectedCycle: verifiedEnrollmentCycle,
+            hasExistingParticipation: false,
+            category: category
+        )
+        guard let periodKey = explicitChosen ?? resolution.effectivePeriod else {
+            if resolution.needsCycleVerification && verifiedEnrollmentCycle == nil {
                 throw WorkspaceWriteError.staleState("请先核实活动报名周期并填写匹配期次。")
             }
             throw WorkspaceWriteError.staleState("请先核对回执期次。")
@@ -488,12 +477,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             )
             effect = .boundOffer(undo)
         } catch WriteConflict.stale("period") {
-            if CalendarPlanner.requiresVerifiedEnrollmentCycle(
-                for: previewOffer,
-                explicitPeriod: rawModelPeriod,
-                hasExistingParticipation: existing != nil,
-                category: category
-            ) {
+            if resolution.needsCycleVerification && verifiedEnrollmentCycle == nil && existing == nil {
                 throw WorkspaceWriteError.staleState("活动仅标有营销周期文案，请先在 Mac 核实真实报名周期。")
             }
             throw WorkspaceWriteError.staleState("回执期次与活动报名周期或截止日期不符。")
@@ -591,7 +575,6 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         participations = (try? walletRepo.fetchParticipations()) ?? []
         entitlements = (try? walletRepo.fetchActiveEntitlements()) ?? []
         pendingSources = (try? sourceRepo.fetchSourcesWithPendingFacts()) ?? []
-        pendingEntitlementReceipts = (try? sourceRepo.receipts.fetchPendingEntitlementReceipts()) ?? []
     }
 
     private func recordManualUse(

@@ -208,13 +208,13 @@ public final class ReceiptConfirmationService: Sendable {
             }
             if priorFact.decision == .retired { return .rejected(reason: "receipt_retired") }
             if priorFact.decision == .pending {
-                // Only an unlocated initial pending stub receiving newly located multi-action evidence
-                // may re-route through candidate resolution; any other pending receipt refreshes live
-                // eligibility without auto-charging after manual review was required.
+                // Only an unlocated pending stub with no prior execution or manual selection may re-route
+                // when newly located multi-action evidence arrives; version is strictly a stale-op guard.
                 let canUpgradeUnlocatedPending = priorFact.evidenceOffset == nil
                     && evidence.offset != nil
-                    && priorFact.version == 1
                     && priorFact.entitlementIDs.isEmpty
+                    && priorFact.logID == nil
+                    && priorFact.review.selections.isEmpty
                 if !canUpgradeUnlocatedPending {
                     var cache: [String: (pools: [EntitlementRecord], holdings: [HoldingRecord])] = [:]
                     let refreshed = try Self.refreshedPendingPoolItem(

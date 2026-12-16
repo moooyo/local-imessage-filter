@@ -277,6 +277,31 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertEqual(store.walletSummaryMetrics().availableVoucherCount, 1)
     }
 
+    func testLateCredentialConflictCanBeResolvedInThePanel() throws {
+        for keepBoth in [false, true] {
+            let db = try DatabaseContainer(inMemory: true)
+            let repo = SourceRepository(container: db), wallet = WalletRepository(container: db)
+            func send(_ sourceId: String, code: String?) throws {
+                let source = try repo.captureSource(.init(id: sourceId, kind: .messages, streamKey: "test", upstreamId: sourceId,
+                    receivedAt: "2026-12-11T08:00:00Z", discoverStatus: .done, rawText: "已发放10元券，券码AAA"))
+                try repo.markSourceLaneStatus(sourceId: sourceId, factStatus: .pending)
+                let fact = FactReadItem(src: "B1", category: .awardDelivered, polarity: .confirmed, issuer: "Bank",
+                    summary: "Gift", amount: 10, unit: .cny, credentialCode: code, rewardKind: .voucher)
+                _ = try repo.commitFacts([.init(fact: fact)], source: source)
+            }
+            try send("first", code: "AAA")
+            try send("second", code: nil)
+            try send("second", code: "AAA")
+            let store = SyntheticWorkspaceStore(capabilities: .mac, container: db)
+            let pending = try XCTUnwrap(store.pendingProjection().receipts.first)
+            XCTAssertEqual(pending.pendingFact.candidateEntitlementIds.count, 2)
+            let chosen = try XCTUnwrap(wallet.fetchActiveEntitlements().first { ($0.credentialCode == nil) == keepBoth })
+            _ = try store.confirmReceipt(receiptId: pending.id, choice: .matchVoucher(entitlementId: chosen.id))
+            XCTAssertTrue(store.pendingReceipts().isEmpty)
+            XCTAssertEqual(store.walletSummaryMetrics().availableVoucherCount, keepBoth ? 2 : 1)
+        }
+    }
+
     func testWalletTargetedUndoPreservesIndependentPeerActions() throws {
         let store = SyntheticWorkspaceStore(capabilities: .iphone)
         let voucherA = SyntheticWorkspaceFixtures.EntitlementID.coffeeVoucherA
@@ -480,7 +505,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         let dining = try XCTUnwrap(try offerRepo.fetchOffer(id: SyntheticWorkspaceFixtures.OfferID.winterDining))
 
         // Valid explicit model period cannot be overwritten by manual input.
-        let validResolved = PendingPanelView.periodControlState(
+        let validResolved = CalendarPlanner.resolveReceiptPeriod(
             modelPeriod: "2026-12",
             manualInput: "2026-11",
             for: dining
@@ -489,7 +514,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertEqual(validResolved.effectivePeriod, "2026-12")
 
         // Invalid model period requires manual input and passes only the corrected period.
-        let invalidWithoutManual = PendingPanelView.periodControlState(
+        let invalidWithoutManual = CalendarPlanner.resolveReceiptPeriod(
             modelPeriod: "2026-13",
             manualInput: "",
             for: dining
@@ -497,7 +522,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertTrue(invalidWithoutManual.needsManualInput)
         XCTAssertNil(invalidWithoutManual.effectivePeriod)
 
-        let invalidWithCorrection = PendingPanelView.periodControlState(
+        let invalidWithCorrection = CalendarPlanner.resolveReceiptPeriod(
             modelPeriod: "2026-13",
             manualInput: " 2026-12 ",
             for: dining
@@ -687,42 +712,38 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertEqual(commit.queued, 1)
 
         // UI state requires verifying the real signup cycle before submitting an undated enrollment.
-        let beforeState = PendingPanelView.periodControlState(
+        let beforeState = CalendarPlanner.resolveReceiptPeriod(
             modelPeriod: nil,
             manualInput: "2026-12",
-            selectedCycle: nil,
-            for: fuzzyOffer
+            for: fuzzyOffer, selectedCycle: nil
         )
         XCTAssertTrue(beforeState.needsCycleVerification)
         XCTAssertTrue(beforeState.needsManualInput)
-        XCTAssertFalse(beforeState.isPeriodValid)
+        XCTAssertFalse(beforeState.isValid)
 
         // Selecting quarterly validates YYYY-Q# and rejects monthly; selecting one_time resolves "one_time" directly.
-        let quarterlyWrong = PendingPanelView.periodControlState(
+        let quarterlyWrong = CalendarPlanner.resolveReceiptPeriod(
             modelPeriod: nil,
             manualInput: "2026-12",
-            selectedCycle: .quarterly,
-            for: fuzzyOffer
+            for: fuzzyOffer, selectedCycle: .quarterly
         )
-        XCTAssertFalse(quarterlyWrong.isPeriodValid)
-        let quarterlyRight = PendingPanelView.periodControlState(
+        XCTAssertFalse(quarterlyWrong.isValid)
+        let quarterlyRight = CalendarPlanner.resolveReceiptPeriod(
             modelPeriod: nil,
             manualInput: "2026-Q4",
-            selectedCycle: .quarterly,
-            for: fuzzyOffer
+            for: fuzzyOffer, selectedCycle: .quarterly
         )
-        XCTAssertTrue(quarterlyRight.isPeriodValid)
+        XCTAssertTrue(quarterlyRight.isValid)
         XCTAssertEqual(quarterlyRight.effectivePeriod, "2026-Q4")
 
-        let oneTimeState = PendingPanelView.periodControlState(
+        let oneTimeState = CalendarPlanner.resolveReceiptPeriod(
             modelPeriod: nil,
             manualInput: nil,
-            selectedCycle: .oneTime,
-            for: fuzzyOffer
+            for: fuzzyOffer, selectedCycle: .oneTime
         )
         XCTAssertFalse(oneTimeState.needsManualInput)
         XCTAssertEqual(oneTimeState.effectivePeriod, "one_time")
-        XCTAssertTrue(oneTimeState.isPeriodValid)
+        XCTAssertTrue(oneTimeState.isValid)
 
         let store = SyntheticWorkspaceStore(capabilities: .mac, container: container)
         let receipt = try XCTUnwrap(store.pendingReceipts().first)
@@ -748,5 +769,127 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertTrue(store.performUndo(undo))
         XCTAssertEqual(store.pendingReceipts().count, 1)
         XCTAssertEqual(try offerRepo.fetchOffer(id: fuzzyOffer.id)?.planningRules?.enrollmentCycle, .quarterly)
+    }
+
+    func testInvalidModelPeriodCannotBypassMacCycleVerificationInUIOrStore() throws {
+        let now = "2026-12-18T02:25:00Z"
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        let walletRepo = WalletRepository(container: container)
+        let sourceRepo = SourceRepository(container: container)
+
+        let fuzzyOffer = try offerRepo.insertOffer(OfferRecord(
+            id: "offer-fuzzy-invalid",
+            issuer: "招商银行",
+            title: "每月有礼挑战",
+            benefit: "达标赠券",
+            category: .taskCampaign,
+            cadence: "每月有礼",
+            deadline: "2026-12-31",
+            publishedAt: "2026-10-01T00:00:00Z"
+        ))
+
+        // Malformed ("2026-13") and out-of-deadline ("2027-01") model periods must require cycle verification in UI.
+        for badPeriod in ["2026-13", "2027-01", "one_time"] {
+            let unverifiedState = CalendarPlanner.resolveReceiptPeriod(
+                modelPeriod: badPeriod,
+                manualInput: "2026",
+                for: fuzzyOffer, selectedCycle: nil
+            )
+            XCTAssertTrue(unverifiedState.needsCycleVerification, "Invalid period \(badPeriod) must require cycle verification")
+            XCTAssertTrue(unverifiedState.needsManualInput)
+            XCTAssertFalse(unverifiedState.isValid)
+
+            let monthlyWrong = CalendarPlanner.resolveReceiptPeriod(
+                modelPeriod: badPeriod,
+                manualInput: "2026",
+                for: fuzzyOffer, selectedCycle: .monthly
+            )
+            XCTAssertFalse(monthlyWrong.isValid)
+
+            let monthlyRight = CalendarPlanner.resolveReceiptPeriod(
+                modelPeriod: badPeriod,
+                manualInput: " 2026-12 ",
+                for: fuzzyOffer, selectedCycle: .monthly
+            )
+            XCTAssertTrue(monthlyRight.isValid)
+            XCTAssertEqual(monthlyRight.effectivePeriod, "2026-12")
+
+            let oneTime = CalendarPlanner.resolveReceiptPeriod(
+                modelPeriod: badPeriod,
+                manualInput: nil,
+                for: fuzzyOffer, selectedCycle: .oneTime
+            )
+            XCTAssertFalse(oneTime.needsManualInput)
+            XCTAssertEqual(oneTime.effectivePeriod, "one_time")
+            XCTAssertTrue(oneTime.isValid)
+        }
+
+        // Valid explicit model period remains valid without cycle verification and is not overwritten by manual input.
+        let validExplicit = CalendarPlanner.resolveReceiptPeriod(
+            modelPeriod: "2026-12",
+            manualInput: "2026",
+            for: fuzzyOffer, selectedCycle: nil
+        )
+        XCTAssertFalse(validExplicit.needsCycleVerification)
+        XCTAssertFalse(validExplicit.needsManualInput)
+        XCTAssertEqual(validExplicit.effectivePeriod, "2026-12")
+        XCTAssertTrue(validExplicit.isValid)
+
+        // End-to-end store confirmation: invalid "2026-13" blocks yearly/monthly without verifiedCycle,
+        // rolls back mismatched cycle, and succeeds with verified monthly + "2026-12".
+        let src = try sourceRepo.captureSource(
+            SourceRecord(
+                id: "src-fuzzy-bad-period",
+                kind: .messages,
+                streamKey: "synthetic:messages",
+                receivedAt: now,
+                discoverStatus: .done,
+                factStatus: .pending,
+                rawText: "【招商银行】每月有礼挑战您已报名成功。"
+            ),
+            now: now
+        )
+        let badFact = FactReadItem(
+            src: "B1",
+            category: .enrollment,
+            polarity: .confirmed,
+            issuer: "招商银行",
+            campaignName: "每月有礼挑战",
+            summary: "已报名成功",
+            period: "2026-13"
+        )
+        let commit = try sourceRepo.commitFacts([.init(fact: badFact, unresolved: [fuzzyOffer])], source: src, now: now)
+        XCTAssertEqual(commit.queued, 1)
+
+        let store = SyntheticWorkspaceStore(capabilities: .mac, container: container)
+        let receipt = try XCTUnwrap(store.pendingReceipts().first)
+
+        XCTAssertThrowsError(try store.confirmReceipt(
+            receiptId: receipt.id,
+            choice: .bindOffer(offerId: fuzzyOffer.id, period: nil)
+        ))
+        XCTAssertThrowsError(try store.confirmReceipt(
+            receiptId: receipt.id,
+            choice: .bindOffer(offerId: fuzzyOffer.id, period: "2026")
+        ))
+        XCTAssertThrowsError(try store.confirmReceipt(
+            receiptId: receipt.id,
+            choice: .bindOffer(offerId: fuzzyOffer.id, period: "2026-12")
+        ))
+        XCTAssertThrowsError(try store.confirmReceipt(
+            receiptId: receipt.id,
+            choice: .bindOffer(offerId: fuzzyOffer.id, period: "2026", verifiedCycle: .monthly)
+        ))
+        XCTAssertNil(try offerRepo.fetchOffer(id: fuzzyOffer.id)?.planningRules?.enrollmentCycle)
+        XCTAssertTrue(try walletRepo.fetchParticipations().isEmpty)
+
+        _ = try store.confirmReceipt(
+            receiptId: receipt.id,
+            choice: .bindOffer(offerId: fuzzyOffer.id, period: "2026-12", verifiedCycle: .monthly)
+        )
+        XCTAssertEqual(try offerRepo.fetchOffer(id: fuzzyOffer.id)?.planningRules?.enrollmentCycle, .monthly)
+        XCTAssertEqual(try walletRepo.fetchParticipations().map(\.periodKey), ["2026-12"])
+        XCTAssertTrue(store.pendingReceipts().isEmpty)
     }
 }

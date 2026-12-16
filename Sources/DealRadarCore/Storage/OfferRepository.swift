@@ -215,7 +215,7 @@ public final class OfferRepository: Sendable {
             createdAt: now,
             aiUpdatedAt: now
         )
-        draft.evidence = [initialEvidence.withSupport(fields: Array(draft.evidenceFields.keys), providers: draft.providerKeys)]
+        draft.evidence = [initialEvidence.withSupport(fields: Array(draft.evidenceFields.keys))]
         return draft
     }
 
@@ -296,7 +296,7 @@ public final class OfferRepository: Sendable {
             if let fit = plan.fit {
                 draft.evidence = draft.evidence.map { ev in
                     let fields = (ev.supportedFields ?? []) + ["fit_json"]
-                    return ev.withSupport(fields: fields, providers: ev.supportedProviders, fitClauses: fit.clauses)
+                    return ev.withSupport(fields: fields, fitClauses: fit.clauses)
                 }
             }
             let result = try Row.fetchOne(db, sql: "SELECT offer_id FROM discovery_results WHERE result_id = ?",
@@ -1477,7 +1477,6 @@ public final class OfferRepository: Sendable {
                 title: original.isFieldProtected("title") ? original.title : "",
                 text: lockedText
             ))
-            remainingSupportedKeys.formUnion(remainingEvidence.compactMap(\.supportedProviders).flatMap { $0 })
             if original.isFieldProtected("provider_keys_json") {
                 remainingSupportedKeys.formUnion(original.providerKeys)
             }

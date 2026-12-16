@@ -944,23 +944,51 @@ public final class WalletRepository: Sendable {
 
     public func fetchEntitlement(id: String) throws -> EntitlementRecord? {
         try db.read { db in
-            try EntitlementRecord.fetchOne(db, key: id)
+            guard let row = try EntitlementRecord.fetchOne(db, key: id) else { return nil }
+            guard row.family == .voucherInstance, let batch = row.issuanceBatchId else { return row }
+            let members = try EntitlementRecord.filter(Column("issuance_batch_id") == batch && Column("deleted_at") == nil).fetchAll(db)
+            return Self.projectVoucherGroups(members).first { $0.id == id } ?? row
         }
     }
 
     public func fetchActiveEntitlements() throws -> [EntitlementRecord] {
         try db.read { db in
-            try EntitlementRecord
-                .filter(Column("deleted_at") == nil)
-                .order(Column("expires_at").ascNullsLast, Column("created_at").desc)
-                .fetchAll(db)
+            let rows = try EntitlementRecord.filter(Column("deleted_at") == nil)
+                .order(Column("expires_at").ascNullsLast, Column("created_at").desc).fetchAll(db)
+            return Self.projectVoucherGroups(rows)
         }
+    }
+
+    /// Hide the entire decision until all members have arrived. The projection does not
+    /// alter the wire payload, the usage ledger, per-unit expiry or the wallet count.
+    static func projectVoucherGroups(_ rows: [EntitlementRecord]) -> [EntitlementRecord] {
+        let owners = rows.filter { $0.family == .voucherInstance && $0.metadataJSON.contains("\"voucherGroup\"") }
+        guard !owners.isEmpty else { return rows }
+        let positions = Dictionary(uniqueKeysWithValues: rows.indices.map { (rows[$0].id, $0) })
+        var result = rows
+        for owner in owners {
+            guard let group = owner.rewardMetadata.voucherGroup, group.members.first == owner.id else { continue }
+            let indices = group.members.compactMap { positions[$0] }
+            guard indices.count == group.members.count, indices.allSatisfy({
+                rows[$0].issuanceBatchId == owner.issuanceBatchId && rows[$0].storedCode == nil && rows[$0].deletedAt == nil
+            }) else { continue }
+            for index in indices { result[index].projectedGroup = group }
+        }
+        return result
     }
 
     enum CredentialMatch: Equatable, Sendable {
         case none
         case unique(EntitlementRecord)
         case ambiguous([EntitlementRecord])
+
+        var candidates: [EntitlementRecord] {
+            switch self {
+            case .none: []
+            case .unique(let row): [row]
+            case .ambiguous(let rows): rows
+            }
+        }
     }
 
     enum GrantOutcome: Equatable, Sendable {
@@ -1012,7 +1040,8 @@ public final class WalletRepository: Sendable {
         for raw in records {
             var rec = raw
             rec.canonicalIssuer = IssuerRegistry.canonicalName(for: rec.issuer)
-            rec.credentialCode = nonEmpty(rec.credentialCode)
+            rec.projectedGroup = nil
+            rec.storedCode = nonEmpty(rec.storedCode)
             rec.periodKey = nonEmpty(rec.periodKey)
             if let originKey = rec.originKey, !originKey.isEmpty {
                 rec.id = DeterministicUUID.entitlementID(originKey: originKey)
@@ -1204,13 +1233,16 @@ public final class WalletRepository: Sendable {
         let incomingPeriod = nonEmpty(incoming.periodKey)
         let incomingPart = nonEmpty(incoming.linkedParticipationId)
 
-        let candidates: [(record: EntitlementRecord, evidence: CredentialEvidence)] = try EntitlementRecord
-            .filter(
-                Column("canonical_issuer") == incoming.canonicalIssuer
-                    && Column("family") == WalletFamily.voucherInstance.rawValue
-                    && Column("credential_code") == code
-            )
-            .fetchAll(db)
+        // A manually paired credential belongs to its assigned unit, not necessarily the owner.
+        let matches = try EntitlementRecord.fetchAll(db, sql: """
+            SELECT * FROM entitlements WHERE canonical_issuer = ? AND family = ? AND
+            (credential_code = ? OR id IN (
+                SELECT a.key FROM entitlements AS owner, json_each(owner.metadata_json, '$.voucherGroup.assignments') AS a
+                WHERE owner.deleted_at IS NULL AND owner.canonical_issuer = ?
+                  AND instr(owner.metadata_json, '"voucherGroup"') > 0 AND a.value = ?
+            ))
+            """, arguments: [incoming.canonicalIssuer, WalletFamily.voucherInstance.rawValue, code, incoming.canonicalIssuer, code])
+        let candidates: [(record: EntitlementRecord, evidence: CredentialEvidence)] = try matches
             .compactMap { cand in
                 if let excludingId, cand.id == excludingId { return nil }
                 guard !cand.isCashCredit,
@@ -1240,7 +1272,13 @@ public final class WalletRepository: Sendable {
                 if incomingOffer != nil && nonEmpty(cand.linkedOfferId) != nil { evidence.insert(.offer) }
                 if incomingPeriod != nil && nonEmpty(cand.periodKey) != nil { evidence.insert(.period) }
                 if incomingAmount != nil && candAmount != nil { evidence.insert(.amount) }
-                return (cand, evidence)
+                var candidate = cand
+                if candidate.storedCode == nil, let batch = candidate.issuanceBatchId {
+                    let members = try EntitlementRecord.filter(Column("issuance_batch_id") == batch).fetchAll(db)
+                    guard let resolved = projectVoucherGroups(members).first(where: { $0.id == cand.id && $0.credentialCode == code }) else { return nil }
+                    candidate = resolved
+                }
+                return (candidate, evidence)
             }
 
         let active = candidates.filter { $0.record.deletedAt == nil }
@@ -1554,34 +1592,27 @@ public final class WalletRepository: Sendable {
         }
     }
 
-    /// A user can identify a voucher from its detail without changing the usage ledger.
+    /// Save a complete decision on the same owner for every step, including the final pair.
     public func pairVoucherCode(_ code: String, basedOn base: EntitlementRecord,
                                 now: String = ISO8601Timestamp.string()) throws {
         try db.write { db in
-            guard let group = base.rewardMetadata.pairing, group.codes.contains(code), group.entitlementIDs.contains(base.id)
+            guard var group = base.projectedGroup, let ownerID = group.members.first,
+                  let remaining = group.remaining, remaining.codes.contains(code), remaining.entitlementIDs.contains(base.id),
+                  var owner = try EntitlementRecord.fetchOne(db, key: ownerID), owner.rewardMetadata.voucherGroup == group
             else { throw WriteConflict.stale("credential") }
-            let rows = try EntitlementRecord.fetchAll(db, keys: group.entitlementIDs)
-            guard rows.count == group.entitlementIDs.count, rows.allSatisfy({
-                $0.deletedAt == nil && $0.family == .voucherInstance && $0.credentialCode == nil &&
-                $0.rewardMetadata.pairing == group && $0.issuanceBatchId == base.issuanceBatchId
+            let rows = try EntitlementRecord.fetchAll(db, keys: group.members)
+            guard rows.count == group.members.count, rows.allSatisfy({
+                $0.deletedAt == nil && $0.family == .voucherInstance && $0.storedCode == nil && $0.issuanceBatchId == base.issuanceBatchId
             }), rows.first(where: { $0.id == base.id })?.state == base.state else { throw WriteConflict.stale("credential") }
-            let ids = group.entitlementIDs.filter { $0 != base.id }
-            let codes = group.codes.filter { $0 != code }
-            let decision = UUID().uuidString
-            let stamp = FieldClock.next(now, after: rows.compactMap { $0.userFieldTimestamps["voucher_pairing"] }
-                .max { FieldClock.key($0) < FieldClock.key($1) })
-            for var row in rows {
-                var meta = row.rewardMetadata
-                row.credentialCode = row.id == base.id ? code : (ids.count == 1 && codes.count == 1 ? codes[0] : nil)
-                meta.pairing = row.credentialCode == nil && !codes.isEmpty ? .init(entitlementIDs: ids, codes: codes) : nil
-                meta.pairingDecisionID = decision
-                row.rewardMetadata = meta
-                row.userFieldTimestamps["voucher_pairing"] = stamp
-                if row.credentialCode != nil { row.userFieldTimestamps["credential_code"] = stamp }
-                row.localRevision += 1
-                row.syncDirty = true
-                try row.update(db)
+            group.assignments[base.id] = code
+            if let last = group.remaining, last.entitlementIDs.count == 1, last.codes.count == 1 {
+                group.assignments[last.entitlementIDs[0]] = last.codes[0]
             }
+            group.decidedAt = FieldClock.next(now, after: group.decidedAt)
+            owner.rewardMetadata.voucherGroup = group
+            owner.syncDirty = true
+            owner.localRevision += 1
+            try owner.update(db)
         }
     }
 

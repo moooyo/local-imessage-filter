@@ -188,21 +188,13 @@ public enum EvidenceGuard {
         // 1. Lock onto the corresponding action clause before identifying card and service evidence.
         //    When a block contains multiple independent usage or balance actions, a verbatim excerpt
         //    narrows card/service resolution to that single clause rather than merging sibling actions.
-        let blockText = source.evidenceBlocks.first(where: { $0.id == anchor })?.text ?? source.rawText
-        let location = poolActionLocation(item, in: blockText)
-        let locatedClause: String? = location.offset != nil ? location.text : nil
-        let actionClauses: [String]
-        if let locatedClause {
-            actionClauses = [locatedClause]
-        } else {
-            actionClauses = switch item.category {
-            case .usage: confirmedUsageClauses(in: blockText)
-            case .balanceCheckpoint: confirmedBalanceClauses(in: blockText)
-            default: []
-            }
-        }
+        let blockText = source.blocksJSON == "[]"
+            ? source.rawText
+            : (source.evidenceBlocks.first(where: { $0.id == anchor })?.text ?? source.rawText)
+        let scope = poolActionScope(item, in: blockText)
+        let locatedClause: String? = scope.offset != nil ? scope.clauses.first : nil
+        let actionClauses = scope.clauses
         let evidenceHaystack = normalizeMatchText(actionClauses.joined(separator: " "))
-        let blockNorm = normalizeMatchText(blockText)
 
         // 2. Evaluate cardLast4 evidence independently within the resolved action scope:
         //    customer-wide unlinked pools remain eligible, while pools linked exclusively to other cards
@@ -273,7 +265,7 @@ public enum EvidenceGuard {
         }
         let rawCampaign = item.campaignName.map(normalizeMatchText) ?? ""
         let explicitCampaign = (!rawCampaign.isEmpty && !actionClauses.isEmpty
-            && blockNorm.contains(rawCampaign) && !evidenceHaystack.contains(rawCampaign))
+            && !evidenceHaystack.contains(rawCampaign) && normalizeMatchText(blockText).contains(rawCampaign))
             ? "" : rawCampaign
         let campaignMatches: [EntitlementRecord]
         if explicitCampaign.count >= 2 {
@@ -303,7 +295,7 @@ public enum EvidenceGuard {
             serviceCandidates = nil
         }
 
-        // 3. Reconcile card and service evidence without letting one silently drop conflicting evidence.
+        // 4. Reconcile card and service evidence without letting one silently drop conflicting evidence.
         switch (cardCandidates, serviceCandidates) {
         case (nil, nil):
             return compatible
@@ -751,21 +743,43 @@ public enum EvidenceGuard {
 
     private static let poolRestatementPrefixes = ["本次", "此次", "本笔"]
     private static let poolCumulativeIndicators = ["累计", "共计", "总计"]
+    private static let usageClauseStartBlockers = ["如", "若", "当", "凡", "请", "凭", "待", "未", "不", "将", "可", "需", "须"]
+    private static let usagePrefixMultiCharBlockers = [
+        "如果", "假如", "倘若", "一旦", "尚未", "暂未",
+        "不会", "不可", "不能", "不予", "无需", "未曾",
+        "将会", "将要", "即将", "需要", "可以",
+        "请凭", "请于", "请到", "请出示", "请扫码",
+        "到店", "出示", "扫码", "前往", "逾期", "免扣",
+    ]
+    private static let usageImmediatePrefixBlockers = ["未", "不", "非", "免", "如", "若", "将", "待", "可", "需", "须", "请", "凭"]
+    private static let usageSuffixBlockers = [
+        "码", "券码", "凭证", "二维码", "规则", "说明", "方式", "流程", "指南", "提醒", "失败",
+        "后", "前", "时", "之际", "之时", "之后", "之前", "以后", "以前",
+        "不可", "不能", "无法", "不予", "不支持", "不退", "不享", "则", "即", "将", "可", "请",
+    ]
+    private static let usageVerbCores = ["核销", "扣减", "扣除", "使用", "消耗"]
+    private static let balanceClauseCues = ["剩余", "余额", "还剩", "可用", "remaining", "balance"]
+    private static let balanceClauseBlockers = ["加赠", "限时", "优惠", "活动", "赠送", "下月", "预计"]
+    private static let balanceClauseStartBlockers = ["如", "若", "将", "可", "请"]
 
-    /// Locates an independent usage or balance-checkpoint clause within `text`.
+    /// Locates an independent usage or balance-checkpoint clause within `text` and returns the resolved action clauses in one pass.
     /// Balance notes, quota limits, and restatements ("本次已使用1次") cannot fabricate a second debit;
     /// distinct dated, card-scoped, multi-quantity, or repeated-verb actions still separate cleanly.
-    private static func poolActionLocation(_ item: FactReadItem, in text: String) -> (offset: Int?, text: String) {
-        let quote = (item.evidenceQuote ?? item.summary).trimmingCharacters(in: .whitespacesAndNewlines)
-        let excerpts = quote.isEmpty ? [] : text.ranges(of: quote)
-        let excerpt = excerpts.count == 1 ? excerpts.first : nil
+    private static func poolActionScope(_ item: FactReadItem, in text: String) -> (offset: Int?, clauses: [String]) {
+        func uniqueExcerptRange() -> Range<String.Index>? {
+            let quote = (item.evidenceQuote ?? item.summary).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !quote.isEmpty else { return nil }
+            let excerpts = text.ranges(of: quote)
+            return excerpts.count == 1 ? excerpts.first : nil
+        }
+
         switch item.category {
         case .usage:
             let spans = confirmedUsageClauseSpans(in: text)
             let nonCumulative = spans.filter { span in
                 !poolCumulativeIndicators.contains { span.text.contains($0) }
             }
-            guard nonCumulative.count > 1 else { return (nil, text) }
+            guard nonCumulative.count > 1 else { return (nil, spans.map(\.text)) }
 
             let allRestatement = nonCumulative.allSatisfy { span in
                 poolRestatementPrefixes.contains { span.text.hasPrefix($0) }
@@ -779,32 +793,38 @@ public enum EvidenceGuard {
                 }
                 return false
             }
-            guard actionSpans.count > 1 else { return (nil, text) }
+            guard actionSpans.count > 1 else { return (nil, spans.map(\.text)) }
 
             let quantityCount = actionSpans.filter { hasTransactionQuantity(in: $0.text) }.count
             let distinctDateCount = Set(actionSpans.compactMap { dateTimeCue(in: $0.text) }).count
             let distinctCardCount = Set(actionSpans.compactMap { cardTailCue(in: $0.text) }).count
             let hasRepeatedVerb = Set(actionSpans.map(\.verbCore)).count < actionSpans.count
             guard quantityCount > 1 || distinctDateCount > 1 || distinctCardCount > 1 || hasRepeatedVerb else {
-                return (nil, text)
+                return (nil, spans.map(\.text))
             }
 
-            guard let excerpt else { return (nil, text) }
+            guard let excerpt = uniqueExcerptRange() else { return (nil, spans.map(\.text)) }
             let hits = actionSpans.filter { excerpt.overlaps($0.range) }
-            guard hits.count == 1, let hit = hits.first else { return (nil, text) }
-            return (text.utf8.distance(from: text.startIndex, to: hit.verbRange.lowerBound), hit.text)
+            guard hits.count == 1, let hit = hits.first else { return (nil, spans.map(\.text)) }
+            return (text.utf8.distance(from: text.startIndex, to: hit.verbRange.lowerBound), [hit.text])
 
         case .balanceCheckpoint:
-            let spans = confirmedBalanceClauseSpans(in: text).filter { hasBalanceQuantity(in: $0.text) }
-            guard spans.count > 1 else { return (nil, text) }
-            guard let excerpt else { return (nil, text) }
+            let allSpans = confirmedBalanceClauseSpans(in: text)
+            let spans = allSpans.filter { hasBalanceQuantity(in: $0.text) }
+            guard spans.count > 1 else { return (nil, allSpans.map(\.text)) }
+            guard let excerpt = uniqueExcerptRange() else { return (nil, allSpans.map(\.text)) }
             let hits = spans.filter { excerpt.overlaps($0.range) }
-            guard hits.count == 1, let hit = hits.first else { return (nil, text) }
-            return (text.utf8.distance(from: text.startIndex, to: hit.range.lowerBound), hit.text)
+            guard hits.count == 1, let hit = hits.first else { return (nil, allSpans.map(\.text)) }
+            return (text.utf8.distance(from: text.startIndex, to: hit.range.lowerBound), [hit.text])
 
         default:
-            return (nil, text)
+            return (nil, [])
         }
+    }
+
+    private static func poolActionLocation(_ item: FactReadItem, in text: String) -> (offset: Int?, text: String) {
+        let scope = poolActionScope(item, in: text)
+        return scope.offset != nil ? (scope.offset, scope.clauses[0]) : (nil, text)
     }
 
     private static func clauseSpans(in text: String) -> [ClauseSpan] {
@@ -820,25 +840,10 @@ public enum EvidenceGuard {
     }
 
     private static func confirmedUsageClauseSpans(in text: String) -> [ConfirmedUsageSpan] {
-        let clauseStartBlockers = ["如", "若", "当", "凡", "请", "凭", "待", "未", "不", "将", "可", "需", "须"]
-        let prefixMultiCharBlockers = [
-            "如果", "假如", "倘若", "一旦", "尚未", "暂未",
-            "不会", "不可", "不能", "不予", "无需", "未曾",
-            "将会", "将要", "即将", "需要", "可以",
-            "请凭", "请于", "请到", "请出示", "请扫码",
-            "到店", "出示", "扫码", "前往", "逾期", "免扣",
-        ]
-        let immediatePrefixBlockers = ["未", "不", "非", "免", "如", "若", "将", "待", "可", "需", "须", "请", "凭"]
-        let suffixBlockers = [
-            "码", "券码", "凭证", "二维码", "规则", "说明", "方式", "流程", "指南", "提醒", "失败",
-            "后", "前", "时", "之际", "之时", "之后", "之前", "以后", "以前",
-            "不可", "不能", "无法", "不予", "不支持", "不退", "不享", "则", "即", "将", "可", "请",
-        ]
-
         var matched: [ConfirmedUsageSpan] = []
         for span in clauseSpans(in: text) {
             let clause = span.text
-            guard !clause.isEmpty, !clauseStartBlockers.contains(where: { clause.hasPrefix($0) }) else { continue }
+            guard !clause.isEmpty, !usageClauseStartBlockers.contains(where: { clause.hasPrefix($0) }) else { continue }
 
             let nsClause = clause as NSString
             let matches = completedUsageRegex.matches(in: clause, range: NSRange(location: 0, length: nsClause.length))
@@ -846,9 +851,9 @@ public enum EvidenceGuard {
                 guard let range = Range(match.range, in: clause) else { continue }
                 let prefix = String(clause[..<range.lowerBound])
                 let suffix = String(clause[range.upperBound...])
-                if prefixMultiCharBlockers.contains(where: { prefix.contains($0) })
-                    || immediatePrefixBlockers.contains(where: { prefix.hasSuffix($0) })
-                    || suffixBlockers.contains(where: { suffix.hasPrefix($0) }) {
+                if usagePrefixMultiCharBlockers.contains(where: { prefix.contains($0) })
+                    || usageImmediatePrefixBlockers.contains(where: { prefix.hasSuffix($0) })
+                    || usageSuffixBlockers.contains(where: { suffix.hasPrefix($0) }) {
                     continue
                 }
                 let utf16Start = text.utf16.index(span.range.lowerBound, offsetBy: match.range.location)
@@ -857,7 +862,7 @@ public enum EvidenceGuard {
                 let verbText = String(clause[range])
                 if verbText.hasPrefix("另"), !verbText.hasPrefix("另已"),
                    matched.isEmpty || dateTimeCue(in: prefix) == nil || !hasTransactionQuantity(in: suffix) { continue }
-                let verbCore = ["核销", "扣减", "扣除", "使用", "消耗"].first { verbText.contains($0) } ?? verbText
+                let verbCore = usageVerbCores.first { verbText.contains($0) } ?? verbText
                 matched.append(ConfirmedUsageSpan(text: clause, range: span.range, verbRange: verbRange, verbCore: verbCore))
                 break
             }
@@ -865,25 +870,15 @@ public enum EvidenceGuard {
         return matched
     }
 
-    private static func confirmedUsageClauses(in text: String) -> [String] {
-        confirmedUsageClauseSpans(in: text).map(\.text)
-    }
-
     private static func confirmedBalanceClauseSpans(in text: String) -> [ClauseSpan] {
-        let cues = ["剩余", "余额", "还剩", "可用", "remaining", "balance"]
-        let blockers = ["加赠", "限时", "优惠", "活动", "赠送", "下月", "预计"]
-        return clauseSpans(in: text).filter { span in
+        clauseSpans(in: text).filter { span in
             let clause = span.text
             let lowered = clause.lowercased()
             return !clause.isEmpty
-                && !["如", "若", "将", "可", "请"].contains(where: { clause.hasPrefix($0) })
-                && !blockers.contains(where: { lowered.contains($0) })
-                && cues.contains(where: { lowered.contains($0) })
+                && !balanceClauseStartBlockers.contains(where: { clause.hasPrefix($0) })
+                && !balanceClauseBlockers.contains(where: { lowered.contains($0) })
+                && balanceClauseCues.contains(where: { lowered.contains($0) })
         }
-    }
-
-    private static func confirmedBalanceClauses(in text: String) -> [String] {
-        confirmedBalanceClauseSpans(in: text).map(\.text)
     }
 
     private static func hasTransactionQuantity(in clause: String) -> Bool {
@@ -912,7 +907,7 @@ public enum EvidenceGuard {
     }
 
     private static func hasConfirmedUsageEvidence(in text: String) -> Bool {
-        !confirmedUsageClauses(in: text).isEmpty
+        !confirmedUsageClauseSpans(in: text).isEmpty
     }
 
     private static func normalizeMatchText(_ raw: String) -> String {

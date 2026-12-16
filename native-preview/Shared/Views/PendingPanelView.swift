@@ -123,18 +123,9 @@ public struct PendingPanelView: View {
     private struct CandidatePeriodChoice: Identifiable {
         let detail: OfferDetailProjection
         let cycleKey: String
-        let state: PeriodControlState
+        let state: CalendarPlanner.ReceiptPeriodResolution
 
         var id: String { detail.id }
-    }
-
-    struct PeriodControlState: Equatable {
-        let activeCycle: EnrollmentCycle?
-        let needsCycleVerification: Bool
-        let needsManualInput: Bool
-        let effectivePeriod: String?
-        let isPeriodValid: Bool
-        let placeholder: String
     }
 
     static func cycleLabel(_ cycle: EnrollmentCycle) -> String {
@@ -157,61 +148,6 @@ public struct PendingPanelView: View {
         case .yearly: return "回执期次，例如 2026"
         case .oneTime: return "one_time"
         }
-    }
-
-    /// Evaluates cycle verification and period granularity requirements for Mac receipt review.
-    static func periodControlState(
-        modelPeriod: String?,
-        manualInput: String?,
-        selectedCycle: EnrollmentCycle? = nil,
-        hasExistingParticipation: Bool = false,
-        category: FactCategory = .enrollment,
-        for offer: OfferRecord
-    ) -> PeriodControlState {
-        var previewOffer = offer
-        if let selectedCycle {
-            var rules = previewOffer.planningRules ?? OfferPlanningRules()
-            rules.enrollmentCycle = selectedCycle
-            previewOffer.planningRules = rules
-        }
-        let activeCycle = previewOffer.planningRules?.enrollmentCycle
-        let trimmedModel = modelPeriod?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let explicitModel = trimmedModel?.isEmpty == false ? trimmedModel : nil
-        let needsCycleVerification = CalendarPlanner.requiresVerifiedEnrollmentCycle(
-            for: offer,
-            explicitPeriod: explicitModel,
-            hasExistingParticipation: hasExistingParticipation,
-            category: category
-        )
-        let needsManualInput: Bool
-        let effectivePeriod: String?
-        if let explicitModel, CalendarPlanner.isValidReceiptPeriod(explicitModel, for: previewOffer, category: category) {
-            needsManualInput = false
-            effectivePeriod = explicitModel
-        } else if category == .enrollment && activeCycle == .oneTime {
-            needsManualInput = false
-            effectivePeriod = "one_time"
-        } else {
-            needsManualInput = true
-            let trimmedManual = manualInput?.trimmingCharacters(in: .whitespacesAndNewlines)
-            effectivePeriod = trimmedManual?.isEmpty == false ? trimmedManual : nil
-        }
-        let isPeriodValid: Bool
-        if needsCycleVerification && selectedCycle == nil {
-            isPeriodValid = false
-        } else if let effectivePeriod {
-            isPeriodValid = CalendarPlanner.isValidReceiptPeriod(effectivePeriod, for: previewOffer, category: category)
-        } else {
-            isPeriodValid = false
-        }
-        return PeriodControlState(
-            activeCycle: activeCycle,
-            needsCycleVerification: needsCycleVerification,
-            needsManualInput: needsManualInput,
-            effectivePeriod: effectivePeriod,
-            isPeriodValid: isPeriodValid,
-            placeholder: periodPlaceholder(for: activeCycle)
-        )
     }
 
     private func selection(_ entries: Binding<[String: String]>, for id: String) -> Binding<String> {
@@ -270,28 +206,28 @@ public struct PendingPanelView: View {
             }
             let canBind = !item.conflictsWithSelection && item.candidateEntitlementIds.isEmpty
             let candidateDetails = (canBind ? offerIds : []).compactMap { store.offerDetail(offerId: $0) }
-            let trimmedModelPeriod = item.fact.period?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let rawModelPeriod = trimmedModelPeriod?.isEmpty == false ? trimmedModelPeriod : nil
             let candidateStates: [CandidatePeriodChoice] = candidateDetails.map { detail in
                 let cycleKey = receipt.id + ":" + detail.id
                 let manualPeriod = periods[receipt.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let existingMatch = !manualPeriod.isEmpty && store.hasParticipation(offerId: detail.id, periodKey: manualPeriod)
-                let state = Self.periodControlState(
-                    modelPeriod: rawModelPeriod,
+                let state = CalendarPlanner.resolveReceiptPeriod(
+                    modelPeriod: item.fact.period,
                     manualInput: periods[receipt.id],
-                    selectedCycle: cycles[cycleKey],
+                    for: detail.offer, selectedCycle: cycles[cycleKey],
                     hasExistingParticipation: existingMatch,
-                    category: item.fact.category,
-                    for: detail.offer
+                    category: item.fact.category
                 )
                 return CandidatePeriodChoice(detail: detail, cycleKey: cycleKey, state: state)
             }
             let needsManualPeriod = candidateStates.contains { $0.state.needsManualInput }
-            let activePlaceholder = candidateStates.first(where: { $0.state.needsManualInput })?.state.placeholder
-                ?? "回执期次，例如 2026-12"
+            let invalidModelPeriod: String? = candidateStates.lazy.compactMap { candidate in
+                if case .invalid(let raw) = candidate.state.modelStatus { return raw }
+                return nil
+            }.first
+            let activePlaceholder = Self.periodPlaceholder(for: candidateStates.first { $0.state.needsManualInput }?.state.activeCycle)
             VStack(alignment: .leading, spacing: 6) {
                 if needsManualPeriod {
-                    if let invalidPeriod = rawModelPeriod {
+                    if let invalidPeriod = invalidModelPeriod {
                         Text("原提取期次「\(invalidPeriod)」对候选活动无效，请手动填写有效期次。")
                             .font(.caption)
                             .foregroundStyle(.orange)
@@ -313,7 +249,10 @@ public struct PendingPanelView: View {
                     }
                 }
                 if !item.candidateEntitlementIds.isEmpty {
-                    Text("同码券不止一张。请核对这条回执对应哪一张，不会新增券。")
+                    let hasPlaceholder = item.candidateEntitlementIds.contains { id in
+                        store.entitlementDetail(entitlementId: id, contextHoldingId: nil).map { $0.entitlement.credentialCode == nil } == true
+                    }
+                    Text(hasPlaceholder ? "补出的券码与已有券相同。若不是同一张，请保留两张。" : "请核对这条回执对应哪张同码券，不会新增券。")
                         .font(.caption).foregroundStyle(.secondary)
                     ForEach(item.candidateEntitlementIds, id: \.self) { id in
                         if let detail = store.entitlementDetail(entitlementId: id, contextHoldingId: nil) {
@@ -323,7 +262,8 @@ public struct PendingPanelView: View {
                             let label = [unit.title, detail.linkedOfferTitle, unit.periodKey, unit.valueDisplay,
                                          suffixes.isEmpty ? nil : "尾号 " + suffixes,
                                          unit.state == .used ? "已使用" : "未使用"].compactMap { $0 }.joined(separator: " · ")
-                            Button(label) { confirm(receiptId: receipt.id, choice: .matchVoucher(entitlementId: id)) }
+                            let action = unit.credentialCode == nil ? "独立券，保留两张" : (hasPlaceholder ? "同一张，合并到" : "关联到")
+                            Button(action + " · " + label) { confirm(receiptId: receipt.id, choice: .matchVoucher(entitlementId: id)) }
                         }
                     }
                 } else if item.conflictsWithSelection {
@@ -387,7 +327,7 @@ public struct PendingPanelView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(!state.isPeriodValid)
+                    .disabled(!state.isValid)
                 }
                 Button(item.conflictsWithSelection ? "保留原选择，忽略冲突" : "忽略这条回执") {
                     confirm(receiptId: receipt.id, choice: .ignore)
