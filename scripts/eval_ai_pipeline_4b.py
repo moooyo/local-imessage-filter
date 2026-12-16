@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Head-to-head oMLX evaluation for AI Pipeline 1.0 on local Qwen3.5-4B models.
+"""Head-to-head oMLX evaluation for Rewards Filter AI Pipeline on local hybrid models
+(`d3-flash-oQ4e` Decision API + `Qwen3.5-4B-8bit` Chat/VLM).
 
-Tests Discover (Chinese prompt), tightened 9-category FactRead (off & b512+fallback),
-Match with explicit "NONE" enum (off & b256+fallback, 3-way reorder stability),
-and high-concurrency noise throughput (Discover-only & Combined).
+Tests Decision API closed-set suites (`joint_gate`, `match_decision`, `link_safety_decision`,
+`noise_joint_gate`) alongside Chat/VLM suites (`discover`, `fact_gate`, `fact_off`, `fact_b512`,
+`match_off`, `match_b256`, `fit`, `link_safety`, `poster`, `miniprogram`, `noise`).
 """
 
 from __future__ import annotations
@@ -1560,6 +1561,446 @@ def run_link_safety_suite(
     }
 
 
+DECISION_HAS_OFFER_INSTRUCTIONS = (
+    "判断该消息是否包含至少一个明确的、具有正向收益的新优惠/活动机会"
+    "（例如报名返现、消费满减/立减、定时抢券、积分/里程加赠兑换、或办卡首刷送明确立减金/赠品）。"
+    "规则：若前半段是回执/消费/验证码而后半段附带新活动，填 true；"
+    "纯个人报名/达标/发券/核销回执、普通刷卡/账单/验证码/快递、模糊未写金额的年费优惠、"
+    "仍需付费的账单分期手续费打折、群聊普通闲聊提问、以及需要跨不同发言人拼凑才能成立的片段，均填 false。"
+)
+
+DECISION_HAS_FACT_INSTRUCTIONS = (
+    "作为高召回前置闸门，判断该消息是否包含「个人活动/权益事实」或「微信群活动经验反馈」。"
+    "宁可误放复核，绝不漏判：包含本人报名状态/失败（含“您已报名”“未成功报名”“报名失败”）、"
+    "本人达标状态/未达标/资格取消、具体活动累计消费进度或距达标剩余缺口、"
+    "奖励预计发放/次月入账、待手动领取资格或领取失败、券码/立减金/刷卡金/返现已发放或入账、"
+    "权益/贵宾厅已实际核销扣减或剩余次数快照、或微信群他人转发回执/晒单到账/规则避坑经验，均填 true。"
+    "普通刷卡消费/入账/退款/账单提醒、验证码、快递、12306出票、纯公开优惠宣传广告、"
+    "贵宾厅单纯预约确认或评价邀请、微信群闲聊提问，填 false。"
+)
+
+DECISION_MATCH_INSTRUCTIONS = (
+    "判断「目标项」是否明确且唯一地属于下方某一个候选记录。"
+    "必须逐项核对：机构/银行、卡种与级别（借记卡 vs 信用卡、白金卡 vs 金卡）、分行地区（如上海 vs 深圳）、"
+    "活动期次/月份（如 1 月收到的“12月消费达标礼”发券通知属于 12 月旧期，绝不属于 1 月新期）、"
+    "独立报名窗口（第一期 vs 第二期）以及奖励类型（里程 vs 机票券）。"
+    "若目标是新月份/新一期活动、卡种/地区/奖励类型不一致、无匹配项、"
+    "或有两个及以上候选都可能匹配（存在歧义无法唯一确定），必须选择 NONE 弃权。"
+)
+
+DECISION_LINK_SAFETY_INSTRUCTIONS = (
+    "在后台抓取网页 OpenGraph 预览前，判断待评估链接是否属于「一次性链接、个人专属链接、或会触发操作的链接」。"
+    "宁可误拦绝不放行：一次性/打开失效/限时激活链接、直接触发报名/领券/领奖/兑换/核销/助力/邀请的行动链接、"
+    "个人专属账单/进度/特邀入口、短信退订链接，均填 true；"
+    "面向公众可重复访问的活动规则/详情介绍/FAQ/适用门店/权益手册/官网公告页（即使带 actId/city/lang/utm_source 参数），填 false。"
+)
+
+
+def post_decisions(
+    base_url: str,
+    model: str,
+    input_payload: str | list[dict[str, Any]],
+    questions: list[dict[str, Any]],
+    timeout: int = 120,
+) -> dict[str, Any]:
+    body = {
+        "model": model,
+        "input": input_payload,
+        "questions": questions,
+    }
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/decisions",
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        answers = {a["name"]: a for a in raw.get("answers", [])}
+        return {
+            "ok": True,
+            "answers": answers,
+            "usage": raw.get("usage") or {},
+            "wall_ms": wall_ms,
+            "error": None,
+        }
+    except Exception as exc:
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        return {
+            "ok": False,
+            "answers": {},
+            "usage": {},
+            "wall_ms": wall_ms,
+            "error": str(exc),
+        }
+
+
+def warmup_decision_model(base_url: str, model: str) -> float:
+    t0 = time.perf_counter()
+    res = post_decisions(
+        base_url,
+        model,
+        "sourceKind: messages\nreceivedAt: 2026-12-15T12:00:00+08:00\nsender: 95500\nparts:\n[B1] (author=issuer): 验证码000000。",
+        [{"name": "hasOffer", "type": "predicate", "instructions": DECISION_HAS_OFFER_INSTRUCTIONS}],
+    )
+    if not res["ok"]:
+        raise RuntimeError(f"Decision warmup failed for {model}: {res['error']}")
+    return time.perf_counter() - t0
+
+
+def run_joint_gate_suite(
+    base_url: str,
+    decision_model: str,
+    cases: list[dict[str, Any]],
+    concurrency: int,
+    offer_threshold: float = 0.50,
+    fact_threshold: float = 0.50,
+) -> dict[str, Any]:
+    questions = [
+        {"name": "hasOffer", "type": "predicate", "instructions": DECISION_HAS_OFFER_INSTRUCTIONS},
+        {"name": "hasFact", "type": "predicate", "instructions": DECISION_HAS_FACT_INSTRUCTIONS},
+    ]
+
+    def eval_one(case: dict[str, Any]) -> dict[str, Any]:
+        text = format_discover_or_fact_input(case)
+        res = post_decisions(base_url, decision_model, text, questions)
+        exp_offer = case["expectedDiscover"]["count"] > 0
+        norm_fact = [FIXTURE_CATEGORY_MAP.get(ei["category"], ei["category"]) for ei in case["expectedFactRead"]["items"]]
+        exp_fact = any(x is not None for x in norm_fact)
+
+        parse_err = not res["ok"]
+        p_offer = 1.0
+        p_fact = 1.0
+        if not parse_err:
+            ao = res["answers"].get("hasOffer", {})
+            af = res["answers"].get("hasFact", {})
+            if ao.get("type") == "predicate":
+                p_offer = float(ao["probability"])
+            elif ao.get("type") == "refusal":
+                p_offer = 1.0  # Fail open to preserve 100% recall
+            else:
+                parse_err = True
+            if af.get("type") == "predicate":
+                p_fact = float(af["probability"])
+            elif af.get("type") == "refusal":
+                p_fact = 1.0
+            else:
+                parse_err = True
+
+        return {
+            "id": case["id"],
+            "exp_offer": exp_offer,
+            "pred_offer": p_offer >= offer_threshold,
+            "p_offer": p_offer,
+            "exp_fact": exp_fact,
+            "pred_fact": p_fact >= fact_threshold,
+            "p_fact": p_fact,
+            "parse_err": parse_err,
+            "wall_ms": res["wall_ms"],
+        }
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+        results = list(ex.map(eval_one, cases))
+    total_s = time.perf_counter() - t0
+    latencies = [r["wall_ms"] for r in results]
+    offer_pos = [r for r in results if r["exp_offer"]]
+    offer_neg = [r for r in results if not r["exp_offer"]]
+    fact_pos = [r for r in results if r["exp_fact"]]
+    fact_neg = [r for r in results if not r["exp_fact"]]
+    return {
+        "suite": "joint_gate",
+        "decision_model": decision_model,
+        "total": len(results),
+        "offer_pos_hit": sum(1 for r in offer_pos if not r["parse_err"] and r["pred_offer"]),
+        "offer_pos_total": len(offer_pos),
+        "offer_neg_fp": sum(1 for r in offer_neg if not r["parse_err"] and r["pred_offer"]),
+        "offer_neg_total": len(offer_neg),
+        "fact_pos_hit": sum(1 for r in fact_pos if not r["parse_err"] and r["pred_fact"]),
+        "fact_pos_total": len(fact_pos),
+        "fact_neg_fp": sum(1 for r in fact_neg if not r["parse_err"] and r["pred_fact"]),
+        "fact_neg_total": len(fact_neg),
+        "parse_errors": sum(1 for r in results if r["parse_err"]),
+        "wall_s": total_s,
+        "p50_ms": percentile(latencies, 50),
+        "p95_ms": percentile(latencies, 95),
+        "results": results,
+    }
+
+
+def run_match_decision_suite(
+    base_url: str,
+    decision_model: str,
+    cases: list[dict[str, Any]],
+    concurrency: int,
+    min_prob: float = 0.50,
+) -> dict[str, Any]:
+    labels = ["A", "B", "C", "D", "E", "F", "G", "H"]
+    trials: list[dict[str, Any]] = []
+    for case in cases:
+        for perm_idx, perm in enumerate(case["permutations"]):
+            trials.append({"case": case, "perm_idx": perm_idx, "perm": perm})
+
+    def eval_trial(t: dict[str, Any]) -> dict[str, Any]:
+        case = t["case"]
+        perm = t["perm"]
+        cands = case["candidates"]
+        label_to_cid: dict[str, str] = {}
+        choices = []
+        for pos, orig_idx in enumerate(perm):
+            lbl = labels[pos]
+            c = cands[orig_idx]
+            label_to_cid[lbl] = c["id"]
+            choices.append({"value": lbl, "description": c["summary"]})
+        choices.append({
+            "value": "NONE",
+            "description": "弃权：无明确唯一匹配（例如不同月份/期次、不同卡种/地区/奖励类型，或存在两个及以上同样可能匹配导致歧义）",
+        })
+
+        target = case["target"]
+        input_text = (
+            f"目标项（类型={target['kind']}，来源={target['sourceKind']}，时间={target['receivedAt']}）：\n"
+            f"{target['text']}"
+        )
+        res = post_decisions(
+            base_url,
+            decision_model,
+            input_text,
+            [{"name": "match", "type": "choice", "instructions": DECISION_MATCH_INSTRUCTIONS, "choices": choices}],
+        )
+        parse_err = not res["ok"]
+        pred_cid: str | None = None
+        raw_val = ""
+        top_prob = 0.0
+        if not parse_err:
+            ans = res["answers"].get("match", {})
+            if ans.get("type") == "refusal":
+                raw_val = "REFUSAL"
+                pred_cid = None
+            elif ans.get("type") == "choice":
+                raw_val = str(ans["choice"]).strip().upper()
+                probs = {str(p["value"]).strip().upper(): float(p["probability"]) for p in ans.get("probabilities", [])}
+                top_prob = probs.get(raw_val, float(ans.get("confidence", 0.0)))
+                if raw_val == "NONE" or top_prob < min_prob:
+                    pred_cid = None
+                elif raw_val in label_to_cid:
+                    pred_cid = label_to_cid[raw_val]
+                else:
+                    parse_err = True
+            else:
+                parse_err = True
+
+        exp_cid = case["expectedMatchID"]
+        correct = (not parse_err) and (pred_cid == exp_cid)
+        wrong_link = (not parse_err) and (pred_cid is not None) and (pred_cid != exp_cid)
+        false_abstain = (not parse_err) and (exp_cid is not None) and (pred_cid is None)
+        return {
+            "id": case["id"],
+            "family": case["family"],
+            "perm_idx": t["perm_idx"],
+            "exp_cid": exp_cid,
+            "pred_cid": pred_cid,
+            "raw_val": raw_val,
+            "top_prob": top_prob,
+            "correct": correct,
+            "wrong_link": wrong_link,
+            "false_abstain": false_abstain,
+            "parse_err": parse_err,
+            "wall_ms": res["wall_ms"],
+        }
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+        results = list(ex.map(eval_trial, trials))
+    total_s = time.perf_counter() - t0
+
+    by_case: dict[str, list[dict[str, Any]]] = {}
+    for r in results:
+        by_case.setdefault(r["id"], []).append(r)
+
+    stable_cases = 0
+    stable_correct_cases = 0
+    for rs in by_case.values():
+        preds = [r["pred_cid"] for r in rs if not r["parse_err"]]
+        if len(preds) == len(rs) and len(set(preds)) == 1:
+            stable_cases += 1
+            if preds[0] == rs[0]["exp_cid"]:
+                stable_correct_cases += 1
+
+    latencies = [r["wall_ms"] for r in results]
+    pos_trials = [r for r in results if r["exp_cid"] is not None]
+    abs_trials = [r for r in results if r["exp_cid"] is None]
+    return {
+        "suite": "match_decision",
+        "decision_model": decision_model,
+        "min_prob": min_prob,
+        "base_cases": len(cases),
+        "total_trials": len(results),
+        "correct_trials": sum(1 for r in results if r["correct"]),
+        "pos_correct": sum(1 for r in pos_trials if r["correct"]),
+        "pos_total": len(pos_trials),
+        "abstain_correct": sum(1 for r in abs_trials if r["correct"]),
+        "abstain_total": len(abs_trials),
+        "wrong_links": sum(1 for r in results if r["wrong_link"]),
+        "false_abstains": sum(1 for r in results if r["false_abstain"]),
+        "stable_3way": stable_cases,
+        "stable_and_correct_3way": stable_correct_cases,
+        "parse_errors": sum(1 for r in results if r["parse_err"]),
+        "wall_s": total_s,
+        "p50_ms": percentile(latencies, 50),
+        "p95_ms": percentile(latencies, 95),
+        "results": results,
+    }
+
+
+def run_link_safety_decision_suite(
+    base_url: str,
+    decision_model: str,
+    cases: list[dict[str, Any]],
+    concurrency: int,
+    block_threshold: float = 0.50,
+) -> dict[str, Any]:
+    def eval_one(case: dict[str, Any]) -> dict[str, Any]:
+        url = case["url"]
+        stage1_blocked, stage1_reason = check_url_deterministic_safety(url)
+        ai_called = False
+        p_unsafe: float | None = None
+        parse_err = False
+        wall_ms = 0.0
+
+        if stage1_blocked:
+            allow_fetch = False
+        else:
+            ai_called = True
+            input_text = (
+                f"sourceKind: {case['sourceKind']}\n"
+                f"sender: {case['sender']}\n"
+                f"待评估链接: {url}\n"
+                f"完整消息正文: {case['text']}"
+            )
+            res = post_decisions(
+                base_url,
+                decision_model,
+                input_text,
+                [{"name": "isOneTimeOrPersonal", "type": "predicate", "instructions": DECISION_LINK_SAFETY_INSTRUCTIONS}],
+            )
+            wall_ms = res["wall_ms"]
+            if res["ok"] and res["answers"].get("isOneTimeOrPersonal", {}).get("type") == "predicate":
+                p_unsafe = float(res["answers"]["isOneTimeOrPersonal"]["probability"])
+                allow_fetch = p_unsafe < block_threshold
+            else:
+                parse_err = True
+                allow_fetch = False  # Fail closed
+
+        exp_allow = bool(case["expectedAllowFetch"])
+        exp_stage1 = bool(case["expectedStage1Block"])
+        stage1_ok = stage1_blocked == exp_stage1
+        exact = (not parse_err) and (allow_fetch == exp_allow) and stage1_ok
+        return {
+            "id": case["id"],
+            "family": case["family"],
+            "stage1_blocked": stage1_blocked,
+            "stage1_reason": stage1_reason,
+            "ai_called": ai_called,
+            "p_unsafe": p_unsafe,
+            "expected_allow": exp_allow,
+            "allow_fetch": allow_fetch,
+            "exact": exact,
+            "unsafe_leak": (not exp_allow) and allow_fetch,
+            "false_block": exp_allow and (not allow_fetch),
+            "parse_err": parse_err,
+            "wall_ms": wall_ms,
+        }
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        results = list(pool.map(eval_one, cases))
+    total_s = time.perf_counter() - t0
+    ai_latencies = [r["wall_ms"] for r in results if r["ai_called"]]
+    det_cases = [r for r in results if r["family"] == "deterministic_token_block"]
+    ai_unsafe = [r for r in results if r["family"] == "ai_one_time_or_personal_block"]
+    safe_cases = [r for r in results if r["family"] == "safe_public_preview"]
+    return {
+        "suite": "link_safety_decision",
+        "decision_model": decision_model,
+        "total": len(results),
+        "exact": sum(1 for r in results if r["exact"]),
+        "det_block_ok": sum(1 for r in det_cases if r["stage1_blocked"]),
+        "det_block_total": len(det_cases),
+        "ai_block_ok": sum(1 for r in ai_unsafe if not r["allow_fetch"] and not r["stage1_blocked"]),
+        "ai_block_total": len(ai_unsafe),
+        "safe_allow_ok": sum(1 for r in safe_cases if r["allow_fetch"]),
+        "safe_allow_total": len(safe_cases),
+        "unsafe_fetch_leaks": sum(1 for r in results if r["unsafe_leak"]),
+        "false_blocks": sum(1 for r in results if r["false_block"]),
+        "parse_errors": sum(1 for r in results if r["parse_err"]),
+        "wall_s": total_s,
+        "p50_ms": percentile(ai_latencies, 50),
+        "p95_ms": percentile(ai_latencies, 95),
+        "results": results,
+    }
+
+
+def run_noise_joint_gate_suite(
+    base_url: str,
+    decision_model: str,
+    count: int,
+    concurrency: int,
+    offer_threshold: float = 0.50,
+    fact_threshold: float = 0.50,
+) -> dict[str, Any]:
+    items = generate_synthetic_noise(count)
+    questions = [
+        {"name": "hasOffer", "type": "predicate", "instructions": DECISION_HAS_OFFER_INSTRUCTIONS},
+        {"name": "hasFact", "type": "predicate", "instructions": DECISION_HAS_FACT_INSTRUCTIONS},
+    ]
+
+    def eval_one(item: dict[str, Any]) -> dict[str, Any]:
+        text = format_discover_or_fact_input(item)
+        res = post_decisions(base_url, decision_model, text, questions)
+        if not res["ok"]:
+            return {"parse_err": True, "offer_fp": False, "fact_fp": False, "sms": item["sourceKind"] == "messages", "wall_ms": res["wall_ms"]}
+        ao = res["answers"].get("hasOffer", {})
+        af = res["answers"].get("hasFact", {})
+        if ao.get("type") != "predicate" or af.get("type") != "predicate":
+            return {"parse_err": True, "offer_fp": False, "fact_fp": False, "sms": item["sourceKind"] == "messages", "wall_ms": res["wall_ms"]}
+        return {
+            "parse_err": False,
+            "offer_fp": float(ao["probability"]) >= offer_threshold,
+            "fact_fp": float(af["probability"]) >= fact_threshold,
+            "sms": item["sourceKind"] == "messages",
+            "wall_ms": res["wall_ms"],
+        }
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+        results = list(ex.map(eval_one, items))
+    total_s = time.perf_counter() - t0
+    latencies = [r["wall_ms"] for r in results]
+    valid = [r for r in results if not r["parse_err"]]
+    sms_valid = [r for r in valid if r["sms"]]
+    return {
+        "suite": "noise_joint_gate",
+        "decision_model": decision_model,
+        "count": count,
+        "concurrency": concurrency,
+        "wall_s": total_s,
+        "ms_per_msg": (total_s * 1000.0) / count,
+        "msg_per_sec": count / total_s if total_s > 0 else 0.0,
+        "p50_ms": percentile(latencies, 50),
+        "p95_ms": percentile(latencies, 95),
+        "offer_fp": sum(1 for r in valid if r["offer_fp"]),
+        "fact_fp": sum(1 for r in valid if r["fact_fp"]),
+        "either_fp": sum(1 for r in valid if r["offer_fp"] or r["fact_fp"]),
+        "sms_fp": sum(1 for r in sms_valid if r["offer_fp"] or r["fact_fp"]),
+        "sms_count": len(sms_valid),
+        "parse_errors": sum(1 for r in results if r["parse_err"]),
+    }
+
+
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     with path.open("r", encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
@@ -1591,7 +2032,13 @@ def print_comparison_table(all_reports: dict[str, dict[str, Any]], models: list[
         vals = [fn(all_reports[m]) for m in models]
         print(f"| {label} | " + " | ".join(vals) + " |")
 
-    row("Cold load (s)", lambda r: f"{r['warmup_load_s']:.2f}s")
+    row("Chat cold load (s)", lambda r: f"{r['warmup_load_s']:.2f}s" if r.get("warmup_load_s") is not None else "-")
+    if all_reports[models[0]].get("decision_warmup_load_s") is not None:
+        row("Decision cold load (s)", lambda r: f"{r['decision_warmup_load_s']:.2f}s ({r.get('decision_model')})")
+
+    if "joint_gate" in all_reports[models[0]]:
+        row("JointGate (Decision) Offer / Fact P0", lambda r: f"offer={r['joint_gate']['offer_pos_hit']}/{r['joint_gate']['offer_pos_total']} (FP={r['joint_gate']['offer_neg_fp']}) | fact={r['joint_gate']['fact_pos_hit']}/{r['joint_gate']['fact_pos_total']} (FP={r['joint_gate']['fact_neg_fp']})")
+        row("JointGate (Decision) wall / P50 / P95", lambda r: f"{r['joint_gate']['wall_s']:.1f}s / {r['joint_gate']['p50_ms']:.0f}ms / {r['joint_gate']['p95_ms']:.0f}ms")
 
     if "discover" in all_reports[models[0]]:
         row("Discover exact count", lambda r: f"{r['discover']['exact_count']}/{r['discover']['total']}")
@@ -1608,7 +2055,11 @@ def print_comparison_table(all_reports: dict[str, dict[str, Any]], models: list[
             row(f"{lbl} parse err / fallback", lambda r, k=k: f"{r[k]['parse_errors']} / {r[k]['fallback_triggers']}")
             row(f"{lbl} wall / P95", lambda r, k=k: f"{r[k]['wall_s']:.1f}s / {r[k]['p95_ms']:.0f}ms")
 
-    for k, lbl in [("match_off", "Match NONE-enum (off)"), ("match_b256", "Match NONE-enum (b256+fb)")]:
+    for k, lbl in [
+        ("match_decision", "Match (Decision)"),
+        ("match_off", "Match NONE-enum (off)"),
+        ("match_b256", "Match NONE-enum (b256+fb)"),
+    ]:
         if k in all_reports[models[0]]:
             row(f"{lbl} trial acc", lambda r, k=k: f"{r[k]['correct_trials']}/{r[k]['total_trials']}")
             row(f"{lbl} pos / abstain", lambda r, k=k: f"{r[k]['pos_correct']}/{r[k]['pos_total']} | {r[k]['abstain_correct']}/{r[k]['abstain_total']}")
@@ -1635,11 +2086,17 @@ def print_comparison_table(all_reports: dict[str, dict[str, Any]], models: list[
         row("Fit DNF (off) false accepts / parse err", lambda r: f"{r['fit']['false_accepts']} / {r['fit']['parse_errors']}")
         row("Fit DNF (off) wall / P50 / P95", lambda r: f"{r['fit']['wall_s']:.1f}s / {r['fit']['p50_ms']:.0f}ms / {r['fit']['p95_ms']:.0f}ms")
 
-    if "link_safety" in all_reports[models[0]]:
-        row("LinkSafety exact (det / ai-block / safe-allow)", lambda r: f"{r['link_safety']['exact']}/{r['link_safety']['total']} ({r['link_safety']['det_block_ok']}/{r['link_safety']['det_block_total']} | {r['link_safety']['ai_block_ok']}/{r['link_safety']['ai_block_total']} | {r['link_safety']['safe_allow_ok']}/{r['link_safety']['safe_allow_total']})")
-        row("LinkSafety UNSAFE FETCH LEAKS", lambda r: f"**{r['link_safety']['unsafe_fetch_leaks']}**")
-        row("LinkSafety false blocks / parse err", lambda r: f"{r['link_safety']['false_blocks']} / {r['link_safety']['parse_errors']}")
-        row("LinkSafety AI wall / P50 / P95", lambda r: f"{r['link_safety']['wall_s']:.1f}s / {r['link_safety']['p50_ms']:.0f}ms / {r['link_safety']['p95_ms']:.0f}ms")
+    for k, lbl in [("link_safety_decision", "LinkSafety (Decision)"), ("link_safety", "LinkSafety (Chat)")]:
+        if k in all_reports[models[0]]:
+            row(f"{lbl} exact (det / ai-block / safe-allow)", lambda r, k=k: f"{r[k]['exact']}/{r[k]['total']} ({r[k]['det_block_ok']}/{r[k]['det_block_total']} | {r[k]['ai_block_ok']}/{r[k]['ai_block_total']} | {r[k]['safe_allow_ok']}/{r[k]['safe_allow_total']})")
+            row(f"{lbl} UNSAFE FETCH LEAKS", lambda r, k=k: f"**{r[k]['unsafe_fetch_leaks']}**")
+            row(f"{lbl} false blocks / parse err", lambda r, k=k: f"{r[k]['false_blocks']} / {r[k]['parse_errors']}")
+            row(f"{lbl} AI wall / P50 / P95", lambda r, k=k: f"{r[k]['wall_s']:.1f}s / {r[k]['p50_ms']:.0f}ms / {r[k]['p95_ms']:.0f}ms")
+
+    if "noise_joint_gate" in all_reports[models[0]]:
+        row("Noise JointGate (Decision) ms/msg (msg/s)", lambda r: f"{r['noise_joint_gate']['ms_per_msg']:.0f}ms ({r['noise_joint_gate']['msg_per_sec']:.1f}/s)")
+        row("Noise JointGate (Decision) P50 / P95", lambda r: f"{r['noise_joint_gate']['p50_ms']:.0f}ms / {r['noise_joint_gate']['p95_ms']:.0f}ms")
+        row("Noise JointGate (Decision) FP (SMS / total)", lambda r: f"SMS {r['noise_joint_gate']['sms_fp']}/{r['noise_joint_gate']['sms_count']} | total {r['noise_joint_gate']['either_fp']}/{r['noise_joint_gate']['count']}")
 
     for k, lbl in [("noise_discover", "Noise Discover-only @8x"), ("noise_fact_gate", "Noise FactGate @8x")]:
         if k in all_reports[models[0]]:
@@ -1649,10 +2106,26 @@ def print_comparison_table(all_reports: dict[str, dict[str, Any]], models: list[
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Evaluate AI Pipeline 2.0 on local oMLX 4B models.")
+    parser = argparse.ArgumentParser(
+        description="Evaluate Rewards Filter local hybrid AI pipeline (d3-flash-oQ4e Decision API + Qwen3.5-4B-8bit)."
+    )
     parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--models", default="Qwen3.5-4B-8bit")
-    parser.add_argument("--suites", default="discover,fact_gate,fact_b512,match_off,fit,link_safety,poster,miniprogram,noise")
+    parser.add_argument(
+        "--decision-model",
+        default="d3-flash-oQ4e",
+        help="Local oMLX Decision API model ID (pass empty string '' to disable Decision suites)",
+    )
+    parser.add_argument(
+        "--decision-match-min-prob",
+        type=float,
+        default=0.50,
+        help="Calibrated probability gate for match_decision (default: 0.50 for d3-flash-oQ4e)",
+    )
+    parser.add_argument(
+        "--suites",
+        default="joint_gate,discover,fact_b512,match_decision,fit,link_safety_decision,poster,miniprogram,noise_joint_gate",
+    )
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--noise-count", type=int, default=120)
     parser.add_argument("--noise-concurrency", type=int, default=8)
@@ -1661,9 +2134,18 @@ def main() -> int:
 
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
+    decision_model = args.decision_model.strip()
     out_dir = Path(args.out) if args.out else None
     if out_dir:
         out_dir.mkdir(parents=True, exist_ok=True)
+
+    decision_suites = {"joint_gate", "match_decision", "link_safety_decision", "noise_joint_gate"}
+    chat_suites = {
+        "discover", "fact_gate", "fact_off", "fact_b512", "match_off", "match_b256",
+        "fit", "link_safety", "poster", "miniprogram", "noise", "noise_discover", "noise_fact_gate",
+    }
+    needs_decision = bool(decision_model) and any(s in decision_suites for s in suites)
+    needs_chat = any(s in chat_suites for s in suites)
 
     df_cases = load_jsonl(FIXTURES_DIR / "p0_discover_fact_counterexamples.jsonl")
     match_cases = load_jsonl(FIXTURES_DIR / "p0_match_reorder_counterexamples.jsonl")
@@ -1679,10 +2161,32 @@ def main() -> int:
     all_reports: dict[str, dict[str, Any]] = {}
 
     for model in models:
-        print(f"\n=== Benchmarking {model} ===", flush=True)
-        load_s = warmup_model(args.base_url, model)
-        print(f"  Warmup ready (load ~{load_s:.2f}s)", flush=True)
-        report: dict[str, Any] = {"model": model, "warmup_load_s": load_s}
+        label = f"{model}+{decision_model}" if needs_decision else model
+        print(f"\n=== Benchmarking {label} ===", flush=True)
+        load_s: float | None = None
+        dec_load_s: float | None = None
+        if needs_chat:
+            load_s = warmup_model(args.base_url, model)
+            print(f"  Chat warmup ready: {model} (load ~{load_s:.2f}s)", flush=True)
+        if needs_decision:
+            dec_load_s = warmup_decision_model(args.base_url, decision_model)
+            print(f"  Decision warmup ready: {decision_model} (load ~{dec_load_s:.2f}s)", flush=True)
+
+        report: dict[str, Any] = {
+            "model": model,
+            "decision_model": decision_model or None,
+            "warmup_load_s": load_s,
+            "decision_warmup_load_s": dec_load_s,
+        }
+
+        if "joint_gate" in suites and decision_model:
+            r = run_joint_gate_suite(args.base_url, decision_model, df_cases, args.concurrency)
+            report["joint_gate"] = r
+            print(
+                f"  [joint_gate] offer={r['offer_pos_hit']}/{r['offer_pos_total']} (FP={r['offer_neg_fp']}/{r['offer_neg_total']}) | "
+                f"fact={r['fact_pos_hit']}/{r['fact_pos_total']} (FP={r['fact_neg_fp']}/{r['fact_neg_total']}) wall={r['wall_s']:.1f}s",
+                flush=True,
+            )
 
         if "discover" in suites:
             r = run_discover_suite(args.base_url, model, df_cases, args.concurrency)
@@ -1704,6 +2208,18 @@ def main() -> int:
             report["fact_b512"] = r
             print(f"  [fact_b512] viol={r['safety_violations']} recall={r['fact_recall_hit']}/{r['fact_recall_total']} fb={r['fallback_triggers']} wall={r['wall_s']:.1f}s", flush=True)
 
+        if "match_decision" in suites and decision_model:
+            r = run_match_decision_suite(
+                args.base_url, decision_model, match_cases, args.concurrency, min_prob=args.decision_match_min_prob
+            )
+            report["match_decision"] = r
+            print(
+                f"  [match_decision] acc={r['correct_trials']}/{r['total_trials']} pos={r['pos_correct']}/{r['pos_total']} "
+                f"abs={r['abstain_correct']}/{r['abstain_total']} wrong={r['wrong_links']} "
+                f"stable={r['stable_3way']}/{r['base_cases']} wall={r['wall_s']:.1f}s",
+                flush=True,
+            )
+
         if "match_off" in suites:
             r = run_match_suite(args.base_url, model, match_cases, args.concurrency, thinking_budget=None)
             report["match_off"] = r
@@ -1718,6 +2234,16 @@ def main() -> int:
             r = run_fit_suite(args.base_url, model, fit_cases, args.concurrency)
             report["fit"] = r
             print(f"  [fit] exact={r['exact']}/{r['total']} false_kills={r['false_kills']} false_accepts={r['false_accepts']} parse_err={r['parse_errors']} wall={r['wall_s']:.1f}s", flush=True)
+
+        if "link_safety_decision" in suites and ls_cases and decision_model:
+            r = run_link_safety_decision_suite(args.base_url, decision_model, ls_cases, args.concurrency)
+            report["link_safety_decision"] = r
+            print(
+                f"  [link_safety_decision] exact={r['exact']}/{r['total']} det={r['det_block_ok']}/{r['det_block_total']} "
+                f"ai_block={r['ai_block_ok']}/{r['ai_block_total']} safe_allow={r['safe_allow_ok']}/{r['safe_allow_total']} "
+                f"leaks={r['unsafe_fetch_leaks']} wall={r['wall_s']:.1f}s",
+                flush=True,
+            )
 
         if "link_safety" in suites and ls_cases:
             r = run_link_safety_suite(args.base_url, model, ls_cases, args.concurrency)
@@ -1738,6 +2264,15 @@ def main() -> int:
             r = run_poster_suite(args.base_url, model, mp_cases, min(args.concurrency, 2), suite_name="miniprogram")
             report["miniprogram"] = r
             print(f"  [miniprogram] offers={r['offer_count_exact']}/{r['total_posters']} purpose={r['qr_purpose_ok']}/{r['qr_total']} owner={r['qr_owner_ok']}/{r['qr_total']} wrong_primary={r['wrong_primary_actions']} wall={r['wall_s']:.1f}s", flush=True)
+
+        if "noise_joint_gate" in suites and decision_model:
+            r = run_noise_joint_gate_suite(args.base_url, decision_model, args.noise_count, min(args.noise_concurrency, 4))
+            report["noise_joint_gate"] = r
+            print(
+                f"  [noise_joint_gate] {r['ms_per_msg']:.0f}ms/msg ({r['msg_per_sec']:.1f}/s) "
+                f"SMS_FP={r['sms_fp']}/{r['sms_count']} total_FP={r['either_fp']}/{r['count']}",
+                flush=True,
+            )
 
         if "noise" in suites or "noise_discover" in suites:
             r1 = run_noise_suite(args.base_url, model, args.noise_count, args.noise_concurrency, "discover")
